@@ -28,21 +28,36 @@ USAGE:
                     worktree, and where the reviewers' findings are. See
                     `raum gate --help`.
 
+    raum session show <REF> | send <REF> <TEXT> | ref | list
+                    Read or message another agent session by its
+                    raum://<harness>/<id> reference. Intended for agents
+                    running inside a raum pane. See `raum session --help`.
+
 OPTIONS:
     -h, --help      Show this message
     -V, --version   Show version
 ";
 
+/// First arguments handled by [`dispatch_subcommand`]. The macOS PATH shims
+/// launch the GUI detached with its output discarded; for these they must
+/// instead run the binary in the foreground so the calling agent sees the
+/// output and the exit code.
+pub const HEADLESS_SUBCOMMANDS: [&str; 3] = ["worktree", "gate", "session"];
+
 /// Headless subcommands that run to completion and exit *before* any GUI,
-/// tracing, or window setup: `raum worktree …`, which lets an agent inside a
-/// raum pane create a worktree (`raum worktree create <branch>`) using the
-/// user's stored settings, and `raum gate …`, which tells it where the
-/// pull-request review gate stands.
+/// tracing, or window setup:
+///
+///   * `raum worktree …` lets an agent inside a raum pane create a worktree
+///     (`raum worktree create <branch>`) using the user's stored settings.
+///   * `raum gate …` tells it where the pull-request review gate stands.
+///   * `raum session …` lets it read or message another agent session by
+///     reference (`raum session show raum://codex/<id>`).
 ///
 /// Exits the process with the subcommand's status code when it handles one;
 /// returns normally otherwise so GUI boot continues. (These are the
-/// intentional exceptions to §2.7 — `worktree` and `gate` are deliberate,
-/// documented agent-facing surfaces, not internal flags.)
+/// intentional exceptions to §2.7 — deliberate, documented agent-facing
+/// surfaces, not internal flags. Keep [`HEADLESS_SUBCOMMANDS`] and the PATH
+/// shims in sync: the shims run exactly these in the foreground.)
 pub fn dispatch_subcommand() {
     let mut args = std::env::args().skip(1);
     if let Some(first) = args.next() {
@@ -53,6 +68,10 @@ pub fn dispatch_subcommand() {
         if first == "gate" {
             let rest: Vec<String> = args.collect();
             std::process::exit(crate::cli_gate::run(&rest));
+        }
+        if first == "session" {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(crate::cli_session::run(&rest));
         }
     }
 }
@@ -148,7 +167,7 @@ mod tests {
         assert!(!cont);
         assert!(out.contains("GUI-only") || out.contains("Open the GUI window"));
         assert!(!out.contains("hook"));
-        assert!(!out.contains("sessions"));
+        assert!(!out.contains("sessions.toml"));
     }
 
     #[test]
@@ -182,8 +201,10 @@ mod tests {
     #[test]
     fn help_surface_does_not_mention_any_subcommand() {
         // Enforced for §2.7: internal subcommands MUST NOT appear in --help.
+        // (`raum session` is a documented agent-facing surface, so "session"
+        // itself is allowed; internal session plumbing is not.)
         let (_, out) = run(&["--help"]);
-        for forbidden in ["hook", "session", "reap", "subcommand"] {
+        for forbidden in ["hook", "reap", "subcommand", "internal"] {
             assert!(
                 !out.to_lowercase().contains(forbidden),
                 "help leaks `{forbidden}`: {out}"

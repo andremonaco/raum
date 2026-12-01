@@ -295,15 +295,18 @@ struct RolloutPayload {
 /// a `# AGENTS.md instructions for <abs path>` header, and
 /// turn-cancellation notices are wrapped in `<turn_aborted>`. New
 /// markers can be added here as they appear.
-fn is_synthetic_codex_user_text(text: &str) -> bool {
+pub(super) fn is_synthetic_codex_user_text(text: &str) -> bool {
     let head = text.trim_start();
-    head.starts_with("# AGENTS.md instructions") || head.starts_with("<turn_aborted>")
+    head.starts_with("# AGENTS.md instructions")
+        || head.starts_with("<turn_aborted>")
+        || head.starts_with("<environment_context>")
+        || head.starts_with("<user_instructions>")
 }
 
 /// Codex content blocks are typed similarly to Claude's. We accept
 /// `input_text` / `text` (user-typed) and skip `image` / `file` /
 /// `tool_result` (observations).
-fn extract_codex_content_blocks(content: &Value) -> Option<String> {
+pub(super) fn extract_codex_content_blocks(content: &Value) -> Option<String> {
     match content {
         Value::String(s) => {
             let trimmed = s.trim();

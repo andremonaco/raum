@@ -149,7 +149,7 @@ pub(super) fn parse_claude_user_prompts(jsonl_path: &Path) -> Vec<String> {
 /// `content` field. Returns `None` for tool-result observations and other
 /// non-prompt entries (including slash-command stubs whose body is
 /// nothing but `<command-*>`/`<local-command-*>` machinery).
-fn extract_user_prompt_text(content: &Value) -> Option<String> {
+pub(super) fn extract_user_prompt_text(content: &Value) -> Option<String> {
     match content {
         Value::String(s) => clean_claude_user_text(s),
         Value::Array(blocks) => {
