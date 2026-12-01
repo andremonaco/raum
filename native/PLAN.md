@@ -725,6 +725,93 @@ reads motion timing from the merged CSS, and makes sure `dev`'s web layout
 motion on the surfaces under see-through shell panes stays in step with the
 native animation. Done when the frontend checks from assignment C pass.
 
+## Wave 5 (in progress, parallel to wave 4): migration off the web terminal
+
+Wave 4 is design. Wave 5 is the migration itself: agent panes stop having a
+web terminal at all, and the backend takes over what the web terminal used to
+provide (text for search and notifications, history, reboot snapshots). It
+runs in parallel with wave 4 and therefore touches no file wave 4 owns
+(`native/RaumTerm/**`, `frontend/src/lib/nativeGrid.ts`, `[data-native-grid]`
+CSS). Everything that needs Swift is collected in wave 6.
+
+Invariants every wave-5 agent must keep (these are the app's recovery
+contracts; breaking one loses user work):
+
+- **Quit flush.** On quit, everything debounced is written before exit.
+- **Rehydrate-ready.** A pane does not decide spawn-vs-reattach before the
+  backend says its session rows are known.
+- **Snapshot GC keep-set.** Snapshots of sessions that still exist are never
+  garbage-collected, including when the tmux server is cold after a reboot.
+- **Recoverable teardown.** A failed recovery keeps the pane on its session
+  behind the Recover overlay; it never silently spawns a fresh harness.
+- **Session visibility.** Every live tmux session stays visible and closable.
+- **Without the native library** (or with the opt-out key) the app behaves
+  exactly as the plain web app does today.
+
+### J — Agent panes without a web terminal (`headless-pane`)
+
+Owns `frontend/src/components/terminal-pane.tsx`, its tests
+(`terminal-pane*.test.tsx`), and a new `frontend/src/lib/headlessTerminal.ts`
+with its test.
+
+Today an agent pane drawn by the native grid still mounts an xterm (and its
+Wraith renderer) underneath, idle, because `TerminalPane`'s spawn, reattach
+and recovery logic is written against an xterm `Terminal`. Give that logic a
+terminal that is not one: a small object with the surface `TerminalPane`
+calls (the same idea as a null device), which renders nothing, parses
+nothing, and reports the grid size the native terminal reports. A pane uses
+it when the native grid is active and the pane is an agent kind; otherwise it
+uses xterm exactly as today. Everything in `TerminalPane` that only makes
+sense with a real web terminal (renderer reporting, web paste and key
+handlers, copy-on-select, scrollback paging, backfill, snapshot scheduling,
+the find bar's search addon) is skipped for a headless pane, not faked.
+Overlays that are plain web UI (recover, waking cover, history, exit state)
+keep working.
+
+### K — Backend history and snapshots for native sessions (`backend-history`)
+
+Owns `src-tauri/src/native_term.rs`, `src-tauri/src/commands/terminal/snapshot.rs`
+and new files beside it, additive changes to `crates/raum-tmux/src/manager.rs`,
+and setup wiring in `src-tauri/src/lib.rs`.
+
+- **Seed on attach.** When a session starts being routed to the native grid
+  and is not on the alternate screen, feed tmux's scrollback and screen
+  (escape-preserving capture) to the grid before any live output, so a native
+  terminal starts with its history. Alternate-screen sessions keep the
+  existing first-size repaint.
+- **Snapshots from tmux.** For sessions drawn natively, the backend takes the
+  reboot snapshot itself: debounced on output activity, captured from tmux,
+  written through the existing snapshot store, flushed on quit, and honoured
+  by the existing GC keep-set. No web terminal is involved.
+- **Replay after reboot.** When a recovered session is drawn natively, its
+  stored snapshot is fed to the grid under the live screen, as the web path
+  does for xterm.
+
+### L — Text features from the backend (`native-text`)
+
+Owns `frontend/src/lib/scrollbackSearch.ts`, `frontend/src/lib/terminalSnippet.ts`,
+their tests, and any new helper file beside them.
+
+Cross-pane search and notification snippets read xterm buffers, so they see
+nothing from a natively drawn session. For those sessions, read the text from
+the backend instead (`terminal_capture_text` and the history capture), with
+the same results shape, so search and snippets cover every pane again.
+`isNativeBodySession` from `nativeGrid.ts` (read-only) says which sessions
+are native.
+
+## Wave 6 (after waves 4 and 5): what needs Swift, then shells
+
+Collected here because wave 4 owns the Swift package right now.
+
+- Find in a native terminal (Ghostty search behind the web find bar).
+- Per-harness keys in native terminals: Shift+Enter (`CSI 13;2u` for Codex,
+  `ESC CR` for Claude Code and OpenCode), image paste (Cmd+V with an image
+  sends Ctrl+V), file drop into a pane.
+- Then: shell panes drawn natively (uses K's seeding and snapshots), which
+  removes the last web terminal from the grid.
+- Then: delete the web grid's chrome and the per-pane web terminal code that
+  nothing reaches any more.
+
 ## Deferred, with the reason
 
 - **Backend owns layout state.** The Rust layout model exists and matches the
@@ -736,7 +823,4 @@ native animation. Done when the frontend checks from assignment C pass.
 
 ## Later waves
 
-1. **Remove the web terminal under agent panes**; find wired to Ghostty search.
-2. **Shell panes on native terminals**; history from the backend, snapshots
-   from tmux.
-3. **Delete the web grid.**
+Everything remaining is in waves 5 and 6 above.
