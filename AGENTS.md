@@ -9,7 +9,7 @@
 | Layer | Technology |
 |---|---|
 | Desktop shell | Tauri v2 |
-| Backend language | Rust (edition 2024, MSRV 1.85, stable) |
+| Backend language | Rust (edition 2024, MSRV 1.90, stable) |
 | Frontend framework | Solid.js + TypeScript (ES2022) |
 | Frontend build | Vite + bun |
 | Styling | Tailwind CSS + Kobalte UI primitives + CVA |
@@ -32,8 +32,9 @@ src-tauri/
   src/
     lib.rs         # Tauri setup + command registration
     state.rs       # AppHandleState (ConfigStore, adapters, …)
-    commands/      # Tauri IPC handlers: agent, config, files, hotkeys, layouts,
-                   #   notifications, project, search, terminal, worktree
+    commands/      # Tauri IPC handlers: agent, config, files, github (PRs + review
+                   #   gate), hotkeys, layouts, notifications, project, search,
+                   #   terminal, worktree
 frontend/
   src/
     app.tsx        # root component, rehydrates runtime layout from TOML on launch
@@ -73,6 +74,42 @@ task deps:audit     # cargo-deny check
 task hooks:install  # wire prek pre-commit + pre-push git hooks
 task hooks          # run all prek hooks against every file (dry-run equivalent)
 ```
+
+## Pull request workflow: the review gate
+
+Every pull request in this repo goes through raum's **review gate** before it
+may merge. It is one step, the same for every agent, and it runs by itself —
+do not start it, replace it, or work around it.
+
+1. Open the pull request normally (`gh pr create`), not as a draft.
+2. raum notices it and runs the configured reviewers in the background, in
+   your worktree: by default one that ships (reviews, fixes, pushes) and a
+   read-only second opinion, on whichever agent harnesses are installed. A
+   reviewer may commit and push fixes — `git pull` before you keep working on
+   the branch.
+3. `raum gate status --wait` blocks until the gate has finished. Exit `0`:
+   nothing blocks the merge. Exit `1`: it failed — the command prints each
+   reviewer's log file; read the findings, fix them, commit, push. The push
+   starts the gate again. Exit `3`: still running or not picked up yet.
+4. **Never merge while `raum gate status` exits non-zero**, and never set the
+   `raum/review-gate` commit status by hand. Only the user can skip the gate
+   (GitHub tab in raum).
+
+If `RAUM_REVIEW_GATE=1` is in your environment you *are* a gate reviewer:
+review the pull request, do not open another one, and end with the
+`RAUM_GATE: PASS` / `RAUM_GATE: FAIL` line you were asked for.
+
+Reviewers and behaviour are configured in **Settings → Pull requests**
+(`[pull_requests.review_gate]` in `config.toml`); the gate only exists while
+the GitHub integration is connected. See `docs/github-integration.md`,
+"Review gate". Code: `src-tauri/src/commands/github/review_gate.rs` (service),
+`crates/raum-core/src/review/gate.rs` (the ship/review instructions, per-harness
+headless invocation and permissions, verdict parsing).
+
+The gate is harness-agnostic and must stay so: reviewers are roles, raum owns
+their instructions and passes them as the prompt. Never make it depend on a
+slash command or skill only one harness has; a new harness is one more arm in
+`render_gate_command` and `default_flags`.
 
 ## Target directory layout (why this matters)
 

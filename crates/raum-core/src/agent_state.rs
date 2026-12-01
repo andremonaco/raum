@@ -387,6 +387,38 @@ impl AgentStateMachine {
         }
     }
 
+    /// The pane visibly shows a dialog waiting for the user (see
+    /// [`crate::harness::screen`]) while the machine believes a turn is
+    /// running: no hook reported the prompt, or the harness has none.
+    /// Working → Waiting. Only from `Working` — a dialog on an idle pane is
+    /// a menu the user opened, not the agent asking for something.
+    pub fn on_screen_blocked(&mut self) -> Option<AgentStateChanged> {
+        if self.state != AgentState::Working {
+            return None;
+        }
+        self.activity_armed = false;
+        self.transition(AgentState::Waiting, Reliability::EventDriven)
+    }
+
+    /// The pane visibly shows no dialog any more: the prompt was answered
+    /// or dismissed in the harness's own TUI, which no hook reports.
+    /// Waiting → Working when the turn is visibly running again, Waiting →
+    /// Idle when the input box is at rest.
+    pub fn on_screen_unblocked(&mut self, working: bool) -> Option<AgentStateChanged> {
+        if self.state != AgentState::Waiting {
+            return None;
+        }
+        // Armed either way: if "at rest" was a misread of a turn that is in
+        // fact running, its output still reclaims Working.
+        self.activity_armed = true;
+        let next = if working {
+            AgentState::Working
+        } else {
+            AgentState::Idle
+        };
+        self.transition(next, Reliability::EventDriven)
+    }
+
     /// Activity/silence heuristic tick. The caller supplies the age of the
     /// last stdout chunk observed on the pane.
     ///
@@ -646,6 +678,26 @@ mod tests {
         let mut m = sm();
         let change = m.on_hook_event(&ev("PermissionRequest")).unwrap();
         assert_eq!(change.to, AgentState::Waiting);
+    }
+
+    #[test]
+    fn screen_readings_only_move_the_blocked_dimension() {
+        let mut m = AgentStateMachine::new(SessionId::new("s"), AgentKind::ClaudeCode);
+        // Idle pane with a dialog: a menu the user opened.
+        assert!(m.on_screen_blocked().is_none());
+        m.on_hook_event(&ev("UserPromptSubmit"));
+        let blocked = m.on_screen_blocked().unwrap();
+        assert_eq!(
+            (blocked.from, blocked.to),
+            (AgentState::Working, AgentState::Waiting)
+        );
+        assert!(m.on_screen_blocked().is_none());
+        let resumed = m.on_screen_unblocked(true).unwrap();
+        assert_eq!(resumed.to, AgentState::Working);
+        // Not waiting: an unblocked reading changes nothing.
+        assert!(m.on_screen_unblocked(false).is_none());
+        m.on_hook_event(&ev("PermissionRequest"));
+        assert_eq!(m.on_screen_unblocked(false).unwrap().to, AgentState::Idle);
     }
 
     #[test]

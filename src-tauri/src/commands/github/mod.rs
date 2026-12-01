@@ -19,6 +19,8 @@
 //! * [`repo_service`] — deployments and releases for the active project.
 //! * [`search`] — spotlight pull-request search.
 //! * [`merge`] — repo merge policy and `gh pr merge`.
+//! * [`review_gate`] — the automatic review a pull request must pass before
+//!   it may merge.
 
 #![allow(dead_code)]
 
@@ -26,6 +28,7 @@ pub mod gh;
 mod merge;
 pub mod pr_service;
 mod repo_service;
+pub mod review_gate;
 mod search;
 mod types;
 
@@ -43,6 +46,8 @@ pub use merge::*;
 pub use pr_service::*;
 #[allow(unused_imports)]
 pub use repo_service::*;
+#[allow(unused_imports)]
+pub use review_gate::*;
 #[allow(unused_imports)]
 pub use search::*;
 // The wire types are only named across the IPC boundary, never by this crate.

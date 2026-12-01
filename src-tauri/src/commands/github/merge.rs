@@ -51,6 +51,17 @@ pub async fn github_pr_merge(
     delete_branch: bool,
     auto: bool,
 ) -> Result<MergeOutcome, String> {
+    // The review gate is enforced here, not only on the button, so no caller
+    // of this command can merge around it.
+    if let Some(reason) =
+        super::review_gate::service_handle(&state).and_then(|gate| gate.merge_blocker(&path))
+    {
+        return Ok(MergeOutcome {
+            ok: false,
+            auto_merge_enabled: false,
+            message: reason,
+        });
+    }
     let number = number.to_string();
     let mut args = vec!["pr", "merge", &number, method.flag()];
     if auto {

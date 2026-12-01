@@ -45,7 +45,14 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import "wraithterm/css/xterm.css";
 
 import type { AgentKind } from "../lib/agentKind";
-import { applyAgentStateToTerminal, isHarnessKind, markOutput } from "../stores/terminalStore";
+import {
+  applyAgentStateToTerminal,
+  isHarnessKind,
+  markOutput,
+  terminalStore,
+} from "../stores/terminalStore";
+import { RaumCobweb } from "./icons/raum-cobweb";
+import { copySessionReference } from "../lib/sessionReference";
 import { type AgentState, seedAcknowledged, updateSessionState } from "../stores/agentStore";
 import { isTabAlive, isTabPendingReset } from "../stores/runtimeLayoutStore";
 import { type AttachPriority, acquireAttachSlot } from "../lib/attachScheduler";
@@ -89,9 +96,6 @@ import { getCurrentXtermTheme, subscribeThemeChange } from "../lib/theme/themeCo
 import { FALLBACK_XTERM_THEME } from "../lib/theme/toXtermTheme";
 import { ChevronDownIcon, CopyIcon } from "./icons";
 import { PaneFindOverlay } from "./terminal-grid/pane-find-overlay";
-import PromptOverlay from "./prompt-overlay";
-import { mouseIdle } from "../lib/globalMouseIdle";
-import { showPromptOverlay } from "../lib/appearancePrefs";
 // CONTRACT C — read-only broadcast membership, created by the FLEET lane. Imported
 // by exact name even though the module may not exist until that lane lands.
 import { isBroadcastActive, isBroadcastMember, broadcastMemberIds } from "../lib/broadcastStore";
@@ -350,6 +354,11 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
   // Whether a `terminal_respawn_dead` is in flight from the Recover
   // button. Disables the button + dims the overlay for visual feedback.
   const [respawningDead, setRespawningDead] = createSignal<boolean>(false);
+  // Set while a session whose tmux pane is gone (parked since the last
+  // reboot) is brought back on first visit. Drives the "been a while" cover so
+  // the pane never sits blank while the harness resumes. `longAway` picks the
+  // copy: a session untouched for a day or more gets the cobweb line.
+  const [waking, setWaking] = createSignal<{ longAway: boolean } | null>(null);
   let unlistenProcessExited: UnlistenFn | null = null;
   let unlistenBridgeLost: UnlistenFn | null = null;
 
@@ -429,6 +438,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
   // keeping tmux, the PTY, and xterm's fitted geometry close enough that TUI
   // redraws remain live and correctly wrapped.
   let stopGridClassObserver: (() => void) | null = null;
+  // Removes the surface frame's `transitionend` listener (layout-motion
+  // resize commit — see where it is installed).
+  let stopLayoutMotionCommit: (() => void) | null = null;
   // Whether an interactive drag saw at least one ResizeObserver tick. The
   // MutationObserver uses this as a cheap "final flush owed" flag because the
   // last pointerup style mutation and the last ResizeObserver callback do not
@@ -458,6 +470,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
   let contextActionsRef: {
     copySelection: () => Promise<void> | void;
     copyAll: () => Promise<void> | void;
+    copySessionReference: () => Promise<void> | void;
     paste: () => Promise<void> | void;
     selectAll: () => void;
     clear: () => void;
@@ -823,6 +836,20 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         theme: getCurrentXtermTheme() ?? FALLBACK_XTERM_THEME,
       });
       term = new Terminal(terminalOptions);
+      // OSC 8 hyperlinks (what Claude Code & co. emit for URLs). Without
+      // this xterm falls back to `confirm()` + `window.open()`, both dead
+      // in the Tauri webview — a plain click did nothing. Same routing and
+      // hover tracking as the WebLinksAddon below.
+      term.options.linkHandler = {
+        activate: (event, uri) => {
+          event.preventDefault();
+          void openUrl(uri).catch((e) => {
+            console.warn("[TerminalPane] openUrl failed", e);
+          });
+        },
+        hover: (_event, uri) => setHoveredLink(uri),
+        leave: () => setHoveredLink(null),
+      };
       fit = new FitAddon();
       search = new SearchAddon();
       serializeAddon = new SerializeAddon();
@@ -1547,6 +1574,13 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     // resumes its own conversation via `--resume <id>`. The Rust path
     // already creates the missing tmux session lazily when it sees
     // `resume_after_attach: true` and no live session.
+    const LONG_AWAY_MS = 24 * 60 * 60 * 1000;
+    const isLongAway = (targetSessionId: string): boolean => {
+      const record = terminalStore.byId[targetSessionId];
+      if (!record) return false;
+      const lastTouched = record.lastPrompt?.submittedAtMs ?? record.created_unix * 1000;
+      return Date.now() - lastTouched >= LONG_AWAY_MS;
+    };
     const tryRecoverAfterReboot = (targetSessionId: string): void => {
       if (hasSpawned) return;
       if (!isHarnessKind(props.kind)) return;
@@ -1564,6 +1598,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       lastRows = rows;
       setSessionId(targetSessionId);
       setRespawningDead(true);
+      setWaking({ longAway: isLongAway(targetSessionId) });
       const respawnChannel = rotateOutputChannel(true);
       logLifecycle("recover", paneId, targetSessionId);
       void invoke<ReconnectResult>("terminal_respawn_dead", {
@@ -1579,6 +1614,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       })
         .then(async (result) => {
           setRespawningDead(false);
+          setWaking(null);
           markInteractive();
           if (result.historyStatus === "unavailable") {
             setErrorMsg(result.message ?? "Provider recovery is unavailable for this pane");
@@ -1635,9 +1671,16 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         .catch((e) => {
           console.warn("[TerminalPane] reboot-recover terminal_respawn_dead failed", e);
           setRespawningDead(false);
-          setErrorMsg(String(e));
-          hasSpawned = false;
-          persistedSessionMissing = true;
+          setWaking(null);
+          // A hard failure here says nothing about the conversation: the
+          // tracked row (and its `harness_session_id`) is still on disk. Keep
+          // the pane on its session behind the Recover overlay instead of
+          // releasing the spawn gate — that silently replaced the pane with a
+          // fresh, empty harness and orphaned the old conversation.
+          writeLocalSnapshotFallback(targetSessionId);
+          setSessionId(targetSessionId);
+          setExitState({ code: 0 });
+          setErrorMsg(`Could not bring this session back: ${String(e)}`);
         })
         .finally(settleInitialAttach);
     };
@@ -1743,6 +1786,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
             }
           }
           setSessionId(id);
+          // A fresh session is live — whatever the failed reattach/recover
+          // before it reported no longer describes this pane.
+          setErrorMsg(null);
           props.onSpawned?.(id);
           markInteractive();
         })
@@ -2051,6 +2097,27 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       });
     }
 
+    // Layout motion commit. The surface frame glides to a new rect on a CSS
+    // transition (split, close, swap, maximize/restore — `.surface-motion` in
+    // styles.css), so the ResizeObserver above sees a stream of intermediate
+    // sizes and a harness correctly holds its refit behind the settle window.
+    // When the transition ends nothing more is coming: commit straight away
+    // so the terminal snaps to its final cols/rows right as the pane lands,
+    // not a settle window later.
+    const surfaceFrame = (host as HTMLElement).closest<HTMLElement>(".terminal-surface-frame");
+    if (surfaceFrame) {
+      const onLayoutTransitionEnd = (e: TransitionEvent): void => {
+        if (e.target !== surfaceFrame) return;
+        const p = e.propertyName;
+        if (p !== "left" && p !== "right" && p !== "top" && p !== "bottom") return;
+        if (!hasSpawned || isDragging()) return;
+        scheduleResize("geometry-commit");
+      };
+      surfaceFrame.addEventListener("transitionend", onLayoutTransitionEnd);
+      stopLayoutMotionCommit = () =>
+        surfaceFrame.removeEventListener("transitionend", onLayoutTransitionEnd);
+    }
+
     // After fonts load (or a 500 ms safety timeout), kick the first measurement.
     // `document.fonts.ready` never rejects but can stall indefinitely on
     // offline / blocked-font networks — the race keeps us responsive.
@@ -2312,6 +2379,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     contextActionsRef = {
       copySelection,
       copyAll: copyAllBuffer,
+      copySessionReference: async () => {
+        await copySessionReference(sessionId());
+      },
       paste: pasteFromClipboard,
       selectAll: () => term?.selectAll(),
       clear: clearBuffer,
@@ -2463,6 +2533,8 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       /* best-effort */
     }
     stopGridClassObserver = null;
+    stopLayoutMotionCommit?.();
+    stopLayoutMotionCommit = null;
     try {
       fit?.dispose();
     } catch {
@@ -2514,7 +2586,10 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         // menu can offer "Open Link" for it.
         e.preventDefault();
         setContextMenuLink(hoveredLink);
-        setContextMenu({ x: e.clientX, y: e.clientY });
+        // The menu is `absolute` inside this shell, so convert the viewport
+        // click point into shell-local coordinates.
+        const rect = e.currentTarget.getBoundingClientRect();
+        setContextMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top });
       }}
     >
       <div
@@ -2543,18 +2618,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
             term?.focus();
           }}
         />
-      </Show>
-      <Show
-        when={
-          showPromptOverlay() &&
-          isHarnessKind(props.kind) &&
-          !props.active &&
-          !exitState() &&
-          bridgeRecoveryUiState() === "idle" &&
-          !historyOverlay()
-        }
-      >
-        <PromptOverlay sessionId={sessionId()} visible={mouseIdle()} />
       </Show>
       <Show when={hasDetachedHistory()}>
         <button
@@ -2639,6 +2702,27 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
                   )}
                 </For>
               </div>
+            </div>
+          </div>
+        )}
+      </Show>
+      <Show when={waking()}>
+        {(wake) => (
+          <div
+            class="pane-waking absolute inset-0 z-10 flex select-none items-center justify-center bg-background"
+            role="status"
+            aria-live="polite"
+          >
+            <RaumCobweb class="pane-waking__web pointer-events-none absolute top-0 left-0 h-28 w-28 max-h-[70%] text-foreground-subtle" />
+            <div class="flex flex-col items-center gap-1 px-4 text-center">
+              <span class="font-mono text-sm font-medium text-foreground">
+                {wake().longAway ? "Been a while since you were here." : "Waking this session…"}
+              </span>
+              <span class="font-mono text-[11px] text-muted-foreground">
+                {wake().longAway
+                  ? "Dusting off the conversation where you left it…"
+                  : "Picking the conversation back up…"}
+              </span>
             </div>
           </div>
         )}
@@ -2752,10 +2836,18 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
               />
               <div
                 class="floating-surface absolute z-50 min-w-[10rem] rounded-lg border border-border-subtle bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]"
-                style={{
-                  // Clamp into the pane so the menu never overflows the edge.
-                  left: `${Math.min(pos().x, (host?.getBoundingClientRect().right ?? pos().x) - 168)}px`,
-                  top: `${pos().y}px`,
+                style={{ left: `${pos().x}px`, top: `${pos().y}px` }}
+                ref={(el) => {
+                  // Clamp into the pane once laid out so the menu never
+                  // overflows the right/bottom edge.
+                  queueMicrotask(() => {
+                    const shell = el.offsetParent;
+                    if (!(shell instanceof HTMLElement)) return;
+                    const maxX = shell.clientWidth - el.offsetWidth - 4;
+                    const maxY = shell.clientHeight - el.offsetHeight - 4;
+                    el.style.left = `${Math.max(4, Math.min(pos().x, maxX))}px`;
+                    el.style.top = `${Math.max(4, Math.min(pos().y, maxY))}px`;
+                  });
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
               >
@@ -2794,6 +2886,16 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
                 >
                   Copy All
                 </button>
+                <Show when={isHarnessKind(props.kind)}>
+                  <button
+                    type="button"
+                    class="focus-ring flex w-full items-center rounded-md px-2 py-1.5 text-left font-mono text-[12px] text-foreground hover:bg-hover"
+                    title="Copy a reference you can paste into another agent so it can read or message this session"
+                    onClick={() => run(() => contextActionsRef?.copySessionReference())}
+                  >
+                    Copy Session Reference
+                  </button>
+                </Show>
                 <button
                   type="button"
                   class="focus-ring flex w-full items-center rounded-md px-2 py-1.5 text-left font-mono text-[12px] text-foreground hover:bg-hover"

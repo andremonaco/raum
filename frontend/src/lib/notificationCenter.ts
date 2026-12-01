@@ -231,16 +231,35 @@ export function pendingPermissionForSession(sessionId: string): PendingPermissio
   return pendingPermissions().find((p) => p.sessionId === sessionId && p.requestId);
 }
 
+/**
+ * Key prefix of a prompt raum read off the pane itself rather than being
+ * told about by the harness (backend `commands::agent::screen`). Such an
+ * entry stands in only while nothing better describes the session's prompt.
+ */
+const SCREEN_KEY_PREFIX = "screen:";
+
 function addPendingPermission(entry: PendingPermission): boolean {
   if (!entry.permissionKey) return false;
-  if (pendingPermissions().some((p) => p.permissionKey === entry.permissionKey)) return false;
-  setPendingPermissions((prev) => [...prev, entry]);
+  const current = pendingPermissions();
+  if (current.some((p) => p.permissionKey === entry.permissionKey)) return false;
+  const sameSession = (p: PendingPermission) =>
+    entry.sessionId !== null && p.sessionId === entry.sessionId;
+  if (entry.permissionKey.startsWith(SCREEN_KEY_PREFIX)) {
+    // The harness already reported this prompt; the screen adds nothing.
+    if (current.some(sameSession)) return false;
+  }
+  setPendingPermissions((prev) => [
+    // A harness-reported request supersedes the screen's stand-in for it.
+    ...prev.filter((p) => !(sameSession(p) && p.permissionKey.startsWith(SCREEN_KEY_PREFIX))),
+    entry,
+  ]);
   return true;
 }
 
 /**
- * Drop an open request — answered here, answered in the harness's own TUI,
- * or expired by the socket sweeper. Idempotent.
+ * Drop an open request — answered here (`replyPermission`), answered
+ * elsewhere (`permission-resolved`), or collected unanswered by the backend
+ * (`permission-expired`: TUI answer, abort, new prompt, deadline). Idempotent.
  */
 export function clearPendingPermission(permissionKey: string): void {
   setPendingPermissions((prev) => prev.filter((p) => p.permissionKey !== permissionKey));
@@ -679,6 +698,18 @@ function composePrTransition(payload: GithubPrTransitionPayload): {
       label = `${n} merged`;
       bucket = "pass";
       break;
+    case "gate_passed":
+      title = `${n} passed the review gate`;
+      body = pr.title;
+      label = `${n} review gate passed`;
+      bucket = "pass";
+      break;
+    case "gate_failed":
+      title = `${n} did not pass the review gate`;
+      body = pr.title;
+      label = `${n} review gate needs you`;
+      bucket = "fail";
+      break;
   }
 
   return {
@@ -827,6 +858,18 @@ function handlePermissionExpired(payload: PermissionExpiredPayload): void {
   if (payload.session_id) void clearOsNotifications(payload.session_id, ["needs_input"]);
 }
 
+/**
+ * A request was answered somewhere this module didn't see: the OS banner's
+ * Allow/Deny action, the harness's own UI (OpenCode's `permission.replied`),
+ * or a reply for a request the backend no longer has parked. Only the entry
+ * goes — the banner is either already consumed by the action or dismissed by
+ * the `waiting → !waiting` edge, and a sibling request's banner must stay.
+ */
+function handlePermissionResolved(payload: PermissionExpiredPayload): void {
+  if (!payload.permission_key) return;
+  clearPendingPermission(payload.permission_key);
+}
+
 interface NotificationClickedPayload {
   sessionId?: string | null;
 }
@@ -875,6 +918,13 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     "permission-expired",
     (ev) => {
       handlePermissionExpired(ev.payload);
+    },
+  );
+
+  const unlistenPermissionResolved = await listen<PermissionExpiredPayload>(
+    "permission-resolved",
+    (ev) => {
+      handlePermissionResolved(ev.payload);
     },
   );
 
@@ -948,6 +998,7 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     unlistenRemoved();
     unlistenPermission();
     unlistenPermissionExpired();
+    unlistenPermissionResolved();
     unlistenPrTransition();
     unlistenDeploymentTransition();
     unlistenClick();
@@ -1091,6 +1142,11 @@ export function __handleSessionRemovedForTests(sessionId: string): void {
 /** @internal — drive the socket sweeper's expiry handler from tests. */
 export function __handlePermissionExpiredForTests(payload: PermissionExpiredPayload): void {
   handlePermissionExpired(payload);
+}
+
+/** @internal — drive the backend's "answered elsewhere" handler from tests. */
+export function __handlePermissionResolvedForTests(payload: PermissionExpiredPayload): void {
+  handlePermissionResolved(payload);
 }
 
 /** @internal — mark a pending permission as cleared for tests. */

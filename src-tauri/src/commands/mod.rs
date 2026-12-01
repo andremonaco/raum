@@ -21,6 +21,7 @@ pub mod project;
 pub mod review;
 pub mod search;
 pub mod server_restart;
+pub mod session_ref;
 pub mod terminal;
 pub mod tmux_health;
 pub mod updater;

@@ -13,13 +13,15 @@
 //! — every supported CLI accepts a positional first prompt argument.
 
 pub mod brief;
+pub mod gate;
 pub mod inject;
 pub mod transcript;
 
 pub use brief::{BriefInputs, render_review_brief};
-pub use inject::inject_opencode_brief;
+pub use inject::{append_opencode_prompt, inject_opencode_brief, submit_opencode_tui_prompt};
 pub use transcript::{
-    discover_claude_session_id, discover_codex_session_id, discover_opencode_session_id_via_cli,
-    discover_session_id_by_prompt, discover_transcript_path, harness_session_id_matches_cwd,
+    ConversationMessage, ConversationRole, discover_claude_session_id, discover_codex_session_id,
+    discover_opencode_session_id_via_cli, discover_session_id_by_prompt, discover_transcript_path,
+    harness_session_id_matches_cwd, read_conversation_from_disk, read_opencode_conversation,
     read_session_user_prompts, read_session_user_prompts_for_id,
 };

@@ -49,7 +49,7 @@ export const PermissionBadge: Component = () => {
     <button
       type="button"
       class={cx(
-        "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "rounded-md px-2 py-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         color(),
       )}
       onClick={onClick}
@@ -72,10 +72,10 @@ export const ToggleRow: Component<{
   disabled?: boolean;
 }> = (props) => {
   return (
-    <label class="flex cursor-pointer items-center justify-between gap-3 rounded border border-border bg-card/30 px-3 py-2">
+    <label class="flex cursor-pointer items-center justify-between gap-6 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5 transition-colors hover:bg-card/70">
       <div class="min-w-0 flex-1">
-        <p class="text-xs text-foreground">{props.label}</p>
-        <p class="text-[10px] text-muted-foreground">{props.description}</p>
+        <p class="text-[13px] font-medium text-foreground">{props.label}</p>
+        <p class="mt-1 text-xs leading-relaxed text-muted-foreground">{props.description}</p>
       </div>
       {/* Custom toggle switch */}
       <button
@@ -84,7 +84,7 @@ export const ToggleRow: Component<{
         aria-checked={props.checked}
         disabled={props.disabled}
         class={cx(
-          "relative h-4 w-7 shrink-0 rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50",
+          "relative h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50",
           props.checked ? "bg-primary" : "bg-input",
         )}
         onClick={(e) => {
@@ -94,8 +94,8 @@ export const ToggleRow: Component<{
       >
         <span
           class={cx(
-            "block size-3 rounded-full bg-background shadow-sm transition-transform",
-            props.checked ? "translate-x-3" : "translate-x-0",
+            "block size-4 rounded-full bg-background shadow-sm transition-transform duration-200",
+            props.checked ? "translate-x-4" : "translate-x-0",
           )}
         />
       </button>
@@ -126,7 +126,7 @@ export const StatusPill: Component<{
   return (
     <span
       class={cx(
-        "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+        "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium",
         color(),
       )}
     >

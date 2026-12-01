@@ -166,6 +166,8 @@ Every session moves through `idle → working → waiting → completed` (or
 - Hook events delivered through `RAUM_EVENT_SOCK` (Claude Code, Codex).
 - SSE events from the OpenCode HTTP server.
 - OSC 9 payloads scraped from the live attached-pane PTY stream (Codex).
+- Screen readings of the pane itself (all harnesses) — see "Screen readings
+  override hooks" below.
 - A silence-heuristic fallback: per-harness threshold in ms (default 500;
   overridable via `agent_defaults.silence_threshold_ms`). If the pane has
   been silent longer than the threshold and the harness has no live event
@@ -184,9 +186,152 @@ The waiting-state classifier is payload-aware:
 - Unknown notifications are ignored rather than being collapsed into
   `waiting`.
 
+### Screen readings override hooks
+
+Hooks report what a harness chose to tell raum. No harness reports a prompt
+that was answered or dismissed in its own TUI, and Claude Code leaves the
+blocking `PermissionRequest` hook running when that happens. So raum also
+reads each harness pane directly (`tmux capture-pane` plus the window title)
+and applies one rule: **what is visible on screen overrides what a hook
+claimed.**
+
+- A dialog is visible while the machine believes a turn is running →
+  `working → waiting`, whether or not any hook fired. The prompt appears in
+  the "Needs you" rail as a focus-only row.
+- The machine is `waiting`, or a permission request is parked, but two
+  consecutive readings show no dialog → parked requests for the session are
+  retired (`permission-expired`) and the session leaves `waiting`
+  (`→ working` if a turn is visibly running, `→ idle` if the input box is at
+  rest).
+- A reading that matches no rule, or that shows dialog-like text no rule
+  recognises, is *uncertain* and changes nothing.
+
+Readings are driven by output, not by a free-running poll: a waiting pane is
+read when it draws, a working pane once its output has been quiet for 500 ms.
+Idle panes are never read, and a batch of panes costs one tmux invocation.
+
+The rules are data, one file per harness
+(`crates/raum-core/src/harness/screen_rules/*.toml`, grammar in
+`harness/screen.rs`). A file of the same name in
+`<config>/screen-rules/` (`claude-code.toml`, `codex.toml`, `opencode.toml`)
+replaces the built-in set at the next launch — a harness rewording a dialog
+is a rule edit, not a release. A file that does not compile is logged and
+ignored. Two per-harness switches matter:
+
+| Harness | `dialog_shown_while_hook_parked` | `clears_waiting` | Why |
+|---|---|---|---|
+| Claude Code | yes | yes | Draws its dialog while raum's hook is parked; a parked request with no dialog is stale. |
+| Codex | no | yes | Runs the hook *before* drawing its prompt, so an empty screen proves nothing while raum holds the hook. |
+| OpenCode | no | no | Its event stream reports both `permission.asked` and `permission.replied`; the screen only adds blockers. |
+
+`RAUM_SCREEN_STATE=off` disables the watcher (hooks-only behaviour). The
+latest reading is exposed as `screen` on `agent_list` / `agent_snapshot`
+rows. Code: `src-tauri/src/commands/agent/screen.rs` (watcher),
+`crates/raum-core/src/harness/screen.rs` (rules engine).
+
 State transitions emit `agent-state-changed` on the Tauri event bus, where
 the notifications subsystem (§11), the top-row filters (§8), and the
 sidebar agent list (§9) subscribe.
+
+## Panes follow their agent into a worktree
+
+An agent started in the project root often creates a worktree for the
+feature and carries on there. raum moves the harness pane along, so it is
+filed under the worktree where the work happens. Two signals, neither tied
+to one harness:
+
+- **Working directory.** Every hook payload carries the session's `cwd`.
+  When it crosses from one worktree of the project into another (Claude
+  Code's `EnterWorktree`, a `cd` the harness keeps), the pane moves there —
+  and back when the agent returns. Hooks fired from inside a subagent
+  (payload has an `agent_id`) are ignored, so a subagent isolated in its own
+  worktree does not drag the pane with it. Harnesses without hook payloads
+  (OpenCode) only get the second signal.
+- **`raum worktree create`.** Run from a harness pane, the CLI reports the
+  new worktree over the event socket and the pane moves into it. The agent's
+  own working directory is not changed. `--no-follow` opts out, for an agent
+  creating a worktree for someone else.
+
+The move rewrites the session's `worktree_id` in `state/sessions.toml`, so
+the pane is restored under the new worktree after a restart. In the window,
+a tab sharing its pane is split out into its own pane; the sidebar scope
+follows only if the moved pane was the focused one and the scope was pinned
+to the worktree it left. Shell panes never move. Code:
+`src-tauri/src/commands/terminal/relocate.rs`,
+`frontend/src/lib/sessionRelocation.ts`.
+
+## Session references
+
+A session reference lets one agent look at, or talk to, another agent's
+conversation — across harnesses.
+
+**Copy.** Right-click a harness pane (or its tab) → **Copy Session
+Reference**. The clipboard gets one line:
+
+```
+raum://codex/01a230b6-… (Codex session in raum — read it with `raum session show raum://codex/01a230b6-…`, message it with `raum session send raum://codex/01a230b6-… "<text>"`)
+```
+
+The reference is built on the harness's own session id (`<harness>` is
+`claude-code`, `codex` or `opencode`), not on raum's pane id, so it stays valid
+when the pane is re-created and after it is closed. The id is recorded on the
+session's first prompt; before that there is nothing to copy.
+
+**Paste.** Paste the line into any other harness pane. The agent resolves it
+with the headless `raum session` CLI (the `raum` skill installed into each
+harness teaches it; the line itself spells the commands out as a fallback):
+
+| Command | What it does |
+| --- | --- |
+| `raum session show <ref> [--last N \| --all] [--json]` | Print the conversation: user and assistant messages, tool calls as one line each. Last 40 messages by default. Read-only. |
+| `raum session send <ref> <text>` | Deliver `<text>` as a prompt to the pane running that session, labelled as coming from another agent with the command to reply. `-` reads the text from stdin. |
+| `raum session ref` | Print the calling pane's own reference. |
+| `raum session list [--json]` | List the sessions raum is tracking. |
+
+**Where the messages come from.**
+
+- Claude Code — `~/.claude/projects/<project>/<id>.jsonl`.
+- Codex — `~/.codex/sessions/<Y>/<M>/<D>/rollout-…-<id>.jsonl`.
+- OpenCode — `GET /session/<id>/message` on the pane's pinned port while the
+  pane is up, otherwise `opencode export <id>` (`opencode session export <id>`
+  on newer releases).
+
+Thinking blocks, tool results, sub-agent sidechains and harness-injected
+context are left out.
+
+**How `send` delivers.** `state/sessions.toml` maps the harness session id to
+its pane. Claude Code and Codex get a bracketed paste through tmux followed by
+Enter; OpenCode gets `POST /tui/append-prompt` + `/tui/submit-prompt`. The
+running raum app is not involved, so delivery works from any pane as long as
+the target pane is alive.
+
+Submitting is the risky half: in a dialog Enter confirms the highlighted
+choice, and in a prompt box it also sends whatever the user had typed. So
+`send` reads the target's visible screen and refuses, with nothing submitted:
+
+- when the target's last recorded state is `waiting` (a permission prompt or a
+  question is on screen);
+- when the screen itself looks like a dialog — a numbered menu with a selection
+  glyph, or a confirm/cancel key hint. This covers what the recorded state
+  cannot: it lags the pane by the store's write debounce, and it knows nothing
+  of update offers, trust dialogs or pickers;
+- when the message does not show up in the prompt box within 2.5 s (a modal
+  ignores inserted text, so seeing it is the positive signal that a prompt box
+  has focus);
+- when the message shares the prompt box with other text — a draft the user
+  has not sent. The message is backspaced out again so the draft is left as it
+  was.
+
+Each message is bracketed by `[raum-msg-<id> …` and `[/raum-msg-<id>]`; those
+two markers are what `send` looks for on screen.
+
+`raum session` reads `state/sessions.toml` strictly read-only. Unlike the app
+it never quarantines a file it cannot parse — the `raum` on `PATH` may be a
+different build from the running app — and reports the parse error instead.
+
+On macOS the `raum` command on `PATH` is a launcher script. It runs
+`raum worktree …`, `raum gate …` and `raum session …` in the foreground so their output and
+exit code reach the caller; everything else still opens the app detached.
 
 ## Missing-binary + minimum-version handling
 

@@ -154,7 +154,9 @@ export type PrTransitionKind =
   | "checks_failed"
   | "review_approved"
   | "changes_requested"
-  | "merged";
+  | "merged"
+  | "gate_passed"
+  | "gate_failed";
 
 /** `github-pr-transition` — a notification-worthy edge crossed. */
 export interface GithubPrTransitionPayload {
@@ -189,6 +191,83 @@ export interface GithubDeploymentTransitionPayload {
   env: DeploymentEnv;
 }
 
+/* ---------- review gate ---------- */
+
+/** Mirrors `GateStatus` in `review_gate.rs`. `running`, `failed` and `error`
+ *  keep the pull request from merging. */
+export type GateStatus = "running" | "passed" | "failed" | "error" | "overridden" | "exempt";
+
+export type ReviewerStatus = "queued" | "running" | "passed" | "failed" | "error";
+
+/** Harnesses a reviewer can run on (`AgentKind` minus the shell). */
+export type ReviewerHarness = "claude-code" | "codex" | "opencode";
+
+export interface ReviewerRun {
+  id: string;
+  label: string;
+  /** What this run resolved to; null when no agent harness is installed. */
+  harness: ReviewerHarness | null;
+  status: ReviewerStatus;
+  /** Unix milliseconds. */
+  startedAt: number | null;
+  finishedAt: number | null;
+  /** Why it errored; null for a clean pass or fail. */
+  detail: string | null;
+  logPath: string;
+}
+
+export interface ReviewGate {
+  /** `host/owner/repo#number`. */
+  key: string;
+  number: number;
+  /** Worktree the reviewers run in. */
+  path: string;
+  status: GateStatus;
+  headSha: string;
+  reviewedSha: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+  reviewers: ReviewerRun[];
+}
+
+/** `github-review-gate-changed` */
+export interface GithubReviewGateChangedPayload {
+  path: string;
+  gate: ReviewGate | null;
+}
+
+export interface GateSnapshot {
+  /** Switched on and has at least one reviewer to run. */
+  active: boolean;
+  gates: ReviewGate[];
+}
+
+/** `[pull_requests.review_gate]` exactly as `config.toml` spells it. */
+/** `ship` reviews, fixes and pushes; `review` only reads. */
+export type GateRole = "ship" | "review";
+
+export interface GateReviewerConfig {
+  id: string;
+  label: string;
+  role: GateRole;
+  /** Unset = automatic: whichever installed harness is not already taken. */
+  harness?: ReviewerHarness | null;
+  /** Empty/unset = raum's built-in instructions for the role. */
+  prompt?: string;
+  /** Unset = raum's built-in permissions for that harness and role. */
+  flags?: string | null;
+  enabled: boolean;
+}
+
+export interface ReviewGateConfig {
+  enabled: boolean;
+  enabled_at_unix?: number | null;
+  publish_status: boolean;
+  rerun_on_push: boolean;
+  timeout_minutes: number;
+  reviewers: GateReviewerConfig[];
+}
+
 /* ---------- Tauri command names + arg shapes ---------- */
 
 export const GITHUB_COMMANDS = {
@@ -208,4 +287,14 @@ export const GITHUB_COMMANDS = {
   repoSubscribe: "github_repo_subscribe",
   /** { slug: string } => void */
   repoRefresh: "github_repo_refresh",
+  /** () => GateSnapshot */
+  gateList: "review_gate_list",
+  /** { path: string } => void — review the PR on this worktree again */
+  gateRerun: "review_gate_rerun",
+  /** { path: string } => void — let this head merge without a passing review */
+  gateSkip: "review_gate_skip",
+  /** { path: string; reviewerId: string } => string — tail of the transcript */
+  gateLog: "review_gate_log",
+  /** { gate: ReviewGateConfig } => ReviewGateConfig */
+  gateConfigSet: "config_set_review_gate",
 } as const;

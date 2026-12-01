@@ -39,18 +39,31 @@ pub async fn terminal_send_keys<R: Runtime>(
         };
         if let Some(change) = change {
             // Evict any parked permission writers for this session so a
-            // stale `PendingRequest` can't match a future reply.
-            if let Ok(slot) = state.event_socket.lock()
-                && let Some(handle) = slot.as_ref()
-            {
-                let evicted = handle.pending.drop_session(&session_id);
-                if evicted > 0 {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        evicted,
-                        "drop_session on abort evicted parked permission writers",
-                    );
-                }
+            // stale `PendingRequest` can't match a future reply — and tell
+            // the webview about each one. The deadline sweeper only reports
+            // requests that are still parked, so an eviction that stays
+            // silent here leaves the request's Allow/Deny row in the UI for
+            // good: it resurfaces, ahead of the live one, the next time the
+            // session asks for something.
+            let evicted = state
+                .event_socket
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|h| h.pending.evict_session(&session_id)))
+                .unwrap_or_default();
+            if !evicted.is_empty() {
+                tracing::debug!(
+                    session_id = %session_id,
+                    evicted = evicted.len(),
+                    "abort evicted parked permission writers",
+                );
+            }
+            for key in &evicted {
+                crate::commands::permission::emit_permission_expired(
+                    &app,
+                    key.session_id.as_deref(),
+                    &key.request_id,
+                );
             }
             if let Err(e) = app.emit("agent-state-changed", &change) {
                 tracing::warn!(error = %e, "agent-state-changed emit on abort failed");

@@ -1,0 +1,53 @@
+# Screen rules for Codex CLI. See `harness::screen` for the grammar.
+
+# Codex runs the PermissionRequest hook BEFORE drawing its own approval
+# prompt: while raum's hook is parked the screen shows no dialog at all, so
+# "no dialog visible" proves nothing about a parked request.
+dialog_shown_while_hook_parked = false
+clears_waiting = true
+
+dialog_hints = [
+    "esc to cancel",
+    "allow command?",
+    "[y/n]",
+    "enter to confirm",
+    "enter to submit",
+    "do you want to",
+    "would you like to",
+    "do you trust",
+    "trust this folder?",
+]
+
+[[rules]]
+id = "title_action_required"
+state = "blocked"
+region = "title"
+all = ["action required"]
+
+[[rules]]
+id = "approval_prompt"
+state = "blocked"
+region = "bottom:30"
+any = [
+    "press enter to confirm or esc to cancel",
+    "allow command?",
+    "enter to submit answer",
+    "enter to submit all",
+]
+
+[[rules]]
+id = "title_spinner"
+state = "working"
+region = "title"
+regex = ['(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)']
+
+# "Working (12s • esc to interrupt)"
+[[rules]]
+id = "status_timer"
+state = "working"
+region = "bottom:12"
+line_regex = ['\((?:\d+[hm] )*\d+s • [^)]*to interrupt\)']
+
+# No idle rule on purpose: tmux reports the host name as the title of a pane
+# whose program never set one, so "some title, no spinner" is not evidence.
+# A Codex pane leaves Waiting through the screen only by visibly working.

@@ -207,6 +207,29 @@ impl TerminalRegistry {
         self.ghosts.get(session_id).map(GhostEntry::list_item)
     }
 
+    /// Rebind a session (live entry or ghost) to another worktree. Returns
+    /// the updated list item, or `None` when the session is unknown or
+    /// already bound to `worktree_id`.
+    pub fn set_worktree(
+        &mut self,
+        session_id: &str,
+        worktree_id: &str,
+    ) -> Option<TerminalListItem> {
+        if let Some(e) = self.entries.get_mut(session_id) {
+            if e.worktree_id.as_deref() == Some(worktree_id) {
+                return None;
+            }
+            e.worktree_id = Some(worktree_id.to_string());
+            return Some(e.list_item());
+        }
+        let g = self.ghosts.get_mut(session_id)?;
+        if g.worktree_id.as_deref() == Some(worktree_id) {
+            return None;
+        }
+        g.worktree_id = Some(worktree_id.to_string());
+        Some(g.list_item())
+    }
+
     pub fn list(&self) -> Vec<TerminalListItem> {
         let mut out: Vec<TerminalListItem> = self
             .entries

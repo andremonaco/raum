@@ -68,6 +68,107 @@ deployments leaving the pending state. The usual focus gate applies: an OS
 banner only when raum is in the background, otherwise the in-app toast and the
 attention rail.
 
+## Review gate
+
+The review gate is the one step every pull request goes through before raum
+lets it merge. It is the same step whichever agent or person opened the pull
+request, and it is **off until you switch it on** in **Settings → Pull
+requests** — it starts agent runs, and those cost money. Like everything on
+this page it only exists while `gh` is installed and logged in.
+
+**What happens.** When a worktree's branch gets a pull request, raum runs the
+reviewers you configured — one after the other, in that worktree, in the
+background. Nothing opens a pane.
+
+**Any harness.** A reviewer is a *role*, not a feature of one harness. raum
+brings its own instructions and passes them as the prompt, so the gate behaves
+the same on Claude Code, Codex and OpenCode and depends on no slash command
+that only one of them ships. Out of the box there are two reviewers:
+
+| Reviewer       | Role     | What it does |
+| -------------- | -------- | ------------ |
+| Ship           | `ship`   | Reads the diff against the base branch, fixes real problems with minimal changes, commits and pushes. Never merges. |
+| Second opinion | `review` | Reads the same diff and reports findings. Changes nothing. |
+
+Neither is tied to a harness. Each runs on whichever agent harness you have
+installed, and a reviewer avoids a harness an earlier reviewer of the same run
+already uses — with Claude Code and Codex installed, one ships and the other
+gives the second opinion; with only one harness installed, both run on it. The
+GitHub tab shows which harness each reviewer landed on (`Ship · Claude Code`).
+
+| Harness     | Headless entry point | Ship permissions | Review permissions |
+| ----------- | -------------------- | ---------------- | ------------------ |
+| Claude Code | `claude -p`          | edits, `git`, `gh` (not `gh pr merge`) | read-only `git` / `gh pr view` |
+| Codex       | `codex exec`         | workspace-write sandbox plus the repo's `.git` dir and network | read-only sandbox |
+| OpenCode    | `opencode run`       | whatever your `opencode.json` allows | same — OpenCode has no permission flags |
+
+The same ship routine is installed into every harness as the `raum-ship`
+skill, so you can ask any agent to ship a branch by hand and get what the gate
+does.
+
+Each reviewer ends its reply with `RAUM_GATE: PASS` or `RAUM_GATE: FAIL`. The
+gate passes when every reviewer says pass. A reviewer that crashes, runs past
+the time limit or never gives a verdict fails the gate — no answer is not a
+pass. Every reviewer always runs, even when an earlier one fails: the second
+is an independent read.
+
+**Where you see it.** The worktree's GitHub tab gets a **Gate** item in the
+status line and a *Review gate* block listing the reviewers; unfold one to
+read its transcript, live while it runs. The collapsed worktree row shows
+`reviewing` or `gate ✗` next to the PR number while the gate blocks, and the
+verdict arrives as a notification like any other PR event.
+
+**What "mergeable only afterwards" means.** Until the gate passes:
+
+- the merge button reads *Review gate* and is disabled, including
+  *Merge when green*;
+- the merge command itself refuses, so nothing inside raum merges around it;
+- with *Report the verdict to GitHub* on (the default), the pull request
+  carries a `raum/review-gate` commit status — pending while the reviewers
+  run, then success or failure. It shows up in `gh pr checks` and in the
+  checks list. **Add `raum/review-gate` as a required status check in the
+  branch protection rule** to make GitHub itself refuse the merge; without
+  that, someone can still merge on github.com or with `gh pr merge`.
+
+**Run it again, or skip it.** *run* in the Review gate block starts the review
+from scratch. *skip…* (asks twice) lets this head merge without a passing
+review and reports the status as "Skipped by the user in raum". New commits
+start the gate again when *Review again when new commits are pushed* is on; a
+fix a reviewer pushed itself does not count as new. With that toggle off, later
+commits are not reviewed — do not combine that with a required status check,
+because the new commit never gets a status.
+
+**Which pull requests.** Open, non-draft pull requests of a branch that is
+checked out in a worktree of the **active project**. Pull requests that were
+already open when you switched the gate on are exempt (marked *exempt*, with
+*run* to review them anyway), so the toggle never starts a review for
+everything at once. A pull request opened right after a push is picked up
+within seconds even while raum is in the background; one opened much later
+while raum is unfocused, or in a project that is not the active one, is picked
+up when you come back to it.
+
+**Reviewers.** In Settings → Pull requests each reviewer has a name and a
+role, and can be reordered, disabled or removed. That is all one needs.
+*Customize* opens the overrides: pin it to one harness, replace the built-in
+instructions with your own (a slash command or prose; `{number}`, `{title}`,
+`{url}`, `{branch}` and `{base}` are filled in), or replace the built-in
+permission flags. If your project's ship should run tests, give the reviewer
+flags that allow it, e.g. for Claude Code
+`--permission-mode acceptEdits --allowedTools "Bash(git:*),Bash(gh:*),Bash(task:*)"`.
+A custom slash command only works on a harness that has it — pin the harness
+when you use one. See
+[`[pull_requests.review_gate]`](./config.md#pull_requestsreview_gate).
+
+**For agents.** raum's agent skill tells every harness about the gate, and
+`raum gate status [--wait] [--json]` reports it from inside a pane: exit code
+`0` nothing blocks the merge, `1` failed or unfinished, `3` still running. The
+output lists each reviewer's log file, so the authoring agent can read the
+findings, fix them and push.
+
+**Files.** Verdicts are kept in `~/.config/raum/state/review-gates.json`,
+transcripts in `~/.config/raum/state/review-gate-logs/` (one per reviewer and
+pull request, overwritten by the next run).
+
 ## Refresh rate and API budget
 
 There is no push channel for GitHub clients, so raum polls, at a rate that
@@ -84,8 +185,9 @@ follows the state.
 | all         | window unfocused, project inactive | paused   |
 
 A push from a pane is picked up immediately: raum watches the remote ref and
-jumps the affected worktree into the fast tick, so a fresh PR shows up without
-waiting for the slow poll.
+follows the affected worktrees at the 10 s tick for up to a minute — also
+while the window is unfocused — so a fresh PR shows up, and reaches the review
+gate, without waiting for the slow poll.
 
 Five actively building pull requests cost roughly 1 800 requests per hour
 against GitHub's authenticated limit of 5 000. Settled pull requests cost
@@ -113,6 +215,18 @@ add the scope with `gh auth refresh -s repo_deployment`.
 **No PR chip on a branch that has a PR.** raum resolves the PR through `gh`
 from the worktree directory, using the `origin` remote only. A branch pushed
 to a different remote is not picked up in this version.
+
+**The review gate never starts.** It needs all of: the toggle on in Settings →
+Pull requests, at least one enabled reviewer with a prompt, a non-draft pull
+request, and the branch checked out in a worktree of the active project. A
+pull request that predates the toggle shows *exempt* — press *run*.
+
+**A reviewer shows "error".** Unfold it in the GitHub tab. "No agent harness
+is installed" means none of `claude`, `codex`, `opencode` is on your `PATH`. "Finished without a
+RAUM_GATE verdict line" usually means the harness was denied a tool it needed
+and gave up: widen the reviewer's flags. "Exited with an error" with an empty
+log means the binary is missing or the flags are wrong for the headless form —
+`codex exec --help` lists what it accepts.
 
 **Everything is hidden.** Confirm the prerequisite row says `✓ active`, then
 confirm the project is the active one — polling runs only for the project you

@@ -54,6 +54,22 @@ pub(super) struct PermissionNotificationEvent {
     pub payload: serde_json::Value,
 }
 
+/// The working directory a hook payload reports for the session's own
+/// (main) agent. Claude Code and Codex put `cwd` at the top level of every
+/// hook payload. Hooks fired from inside a subagent carry an `agent_id` and
+/// share the pane's `$RAUM_SESSION`; a subagent isolated in its own worktree
+/// must not drag the pane along, so those are skipped.
+fn hook_session_cwd(payload: &serde_json::Value) -> Option<String> {
+    if payload.get("agent_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    payload
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
+}
+
 fn fallback_permission_key(ev: &HookEvent) -> String {
     let mut hasher = DefaultHasher::new();
     ev.harness.hash(&mut hasher);
@@ -109,6 +125,17 @@ pub async fn drive_event_socket<R: Runtime>(
     app: AppHandle<R>,
 ) {
     while let Some(ev) = rx.recv().await {
+        // raum's own CLI, not a harness: `raum worktree create` ran inside a
+        // pane. Handled before the harness lookup (its `harness` is "raum")
+        // and never routed to a state machine.
+        if ev.event == raum_hooks::WORKTREE_CREATED_EVENT {
+            let decoded = decode_payload(&ev.payload);
+            let path = decoded.get("path").and_then(serde_json::Value::as_str);
+            if let Some((session_id, path)) = ev.session_id.as_deref().zip(path) {
+                crate::commands::terminal::on_worktree_created(&app, session_id, path).await;
+            }
+            continue;
+        }
         let Some(kind) = agent_kind_from_wire(&ev.harness) else {
             warn!(
                 harness = %ev.harness,
@@ -146,15 +173,27 @@ pub async fn drive_event_socket<R: Runtime>(
             }
             let permission_key = ev.request_id.clone().or_else(|| ev.session_id.clone());
             if let Some(permission_key) = permission_key {
-                let payload = serde_json::json!({
-                    "session_id": ev.session_id,
-                    "permission_key": permission_key,
-                });
-                if let Err(e) = app.emit("permission-expired", &payload) {
-                    warn!(error = %e, "permission-expired emit failed");
-                }
+                crate::commands::permission::emit_permission_expired(
+                    &app,
+                    ev.session_id.as_deref(),
+                    &permission_key,
+                );
             }
             continue;
+        }
+        // A request id on anything but the request itself is the harness
+        // reporting that request answered in its own UI (OpenCode's
+        // `permission.replied`). Nothing is parked on raum's side for it and
+        // no expiry will ever follow, so this is the only chance to retire
+        // the webview's entry.
+        if ev.event != "PermissionRequest"
+            && let Some(request_id) = ev.request_id.as_deref()
+        {
+            crate::commands::permission::emit_permission_resolved(
+                &app,
+                ev.session_id.as_deref(),
+                request_id,
+            );
         }
         // Diagnostic surface: record "we received a hook from X at T"
         // so the Harness Health panel can tell the user whether the
@@ -187,21 +226,34 @@ pub async fn drive_event_socket<R: Runtime>(
             changes: Vec<AgentStateChanged>,
             prompt_update: Option<PromptUpdated>,
             harness_session_id: Option<(String, String)>,
+            /// Working directory the hook reported for the session itself
+            /// (see `hook_session_cwd`).
+            cwd: Option<String>,
             /// Whether `route_target` resolved a machine — gates the
             /// permission notification below.
             routable: bool,
         }
-        let siblings_parked = ev.event == "PostToolUse"
+        let tool_result = raum_hooks::is_tool_result_event(&ev.event);
+        let siblings_parked = tool_result
             && ev.session_id.as_deref().is_some_and(|sid| {
                 state.event_socket.lock().is_ok_and(|slot| {
                     slot.as_ref()
                         .is_some_and(|h| h.pending.parked_for_session(sid) > 0)
                 })
             });
+        // A tool call the user interrupted (Esc / Ctrl-C) reports as a
+        // failure too. The abort already took the machine to Idle; counting
+        // this as activity would bounce it straight back to Working.
+        let interrupted = ev.event == "PostToolUseFailure"
+            && decode_payload(&ev.payload)
+                .get("is_interrupt")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
         let Drained {
             changes,
             prompt_update,
             harness_session_id,
+            cwd,
             routable,
         } = {
             let Ok(mut registry) = state.agents.lock() else {
@@ -215,13 +267,13 @@ pub async fn drive_event_socket<R: Runtime>(
             // onto the wrong machine or insert phantom rows into
             // sessions.toml via `update_session_harness_id`.
             //
-            // `PostToolUse` is the Working edge for a prompt answered in
-            // the harness TUI (the socket server evicted its parked
-            // request just before forwarding this). While sibling
+            // `PostToolUse` / `PostToolUseFailure` is the Working edge for
+            // a prompt answered in the harness TUI (the socket server
+            // evicted its parked request just before forwarding this). While sibling
             // requests are still parked the session is still blocked on
             // a prompt, so leave the machine in Waiting — mirrors the
             // reply path in `commands::permission`.
-            let routed = if siblings_parked {
+            let routed = if siblings_parked || interrupted {
                 registry
                     .route_target(kind, ev.session_id.as_deref())
                     .map(|_| Vec::new())
@@ -270,10 +322,16 @@ pub async fn drive_event_socket<R: Runtime>(
             } else {
                 None
             };
+            let cwd = if routable {
+                hook_session_cwd(decoded.as_ref())
+            } else {
+                None
+            };
             Drained {
                 changes,
                 prompt_update,
                 harness_session_id,
+                cwd,
                 routable,
             }
         };
@@ -305,6 +363,11 @@ pub async fn drive_event_socket<R: Runtime>(
                     "persist harness_session_id: config_store lock poisoned",
                 ),
             }
+        }
+        // The agent moved into another worktree of its project (or back):
+        // move the pane with it. A map lookup unless the cwd changed.
+        if let Some((session_id, cwd)) = ev.session_id.as_deref().zip(cwd.as_deref()) {
+            crate::commands::terminal::observe_hook_cwd(&app, session_id, cwd).await;
         }
         for change in changes {
             // Broadcast buffer fills silently when the bridge task is

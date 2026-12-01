@@ -41,6 +41,14 @@ ignore = [
     # "resolved when upstream updates" situation as the entries above.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
+    # zvariant / zbus_names / zvariant_derive are unmaintained: their code
+    # moved into zbus 6. Linux-only, reached through zbus 5 from
+    # tauri-plugin-opener and tauri-plugin-single-instance, whose newest 2.x
+    # releases (2.7.3 / 2.5.5) still depend on zbus 5. No vulnerability is
+    # reported; drop these once both plugins move to zbus 6.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
 ]
 
 # ---------------------------------------------------------------------------

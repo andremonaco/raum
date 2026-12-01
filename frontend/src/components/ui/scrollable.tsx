@@ -1,3 +1,5 @@
+// Keep first: must run before overlayscrollbars feature-detects ScrollTimeline.
+import "../../lib/disableScrollTimeline";
 import { OverlayScrollbarsComponent } from "overlayscrollbars-solid";
 import type { JSX, ParentComponent } from "solid-js";
 

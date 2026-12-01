@@ -34,9 +34,9 @@ export const ViewTabBar: Component<ViewTabBarProps> = (props) => {
       aria-label="Worktree views"
       // `sticky top-0` pins the bar to the top of the open worktree tab's
       // single scroll viewport so it never scrolls away (§8) while the tab state
-      // lives in WorktreeDetail (its keep-alive owner). `bg-background` masks the
+      // lives in WorktreeDetail (its keep-alive owner). `bg-canvas` masks the
       // rows scrolling beneath it.
-      class="sticky top-0 z-10 flex h-8 shrink-0 items-stretch gap-1 border-b border-border-subtle bg-background px-1"
+      class="sticky top-0 z-10 flex h-8 shrink-0 items-stretch gap-1 border-b border-border-subtle bg-canvas px-1"
       onKeyDown={(e) => {
         if (e.key === "ArrowRight") {
           e.preventDefault();

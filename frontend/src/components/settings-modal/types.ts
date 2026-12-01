@@ -11,11 +11,14 @@ export type SectionId =
   | "notifications"
   | "harnesses"
   | "worktrees"
+  | "pull-requests"
   | "updates";
 
 export interface Section {
   id: SectionId;
   label: string;
+  /** One line under the page title. */
+  description: string;
   icon: () => JSXElement;
 }
 

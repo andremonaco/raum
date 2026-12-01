@@ -32,6 +32,7 @@ mod persistence;
 mod query;
 mod registry;
 mod runtime;
+mod screen;
 mod silence;
 mod spawn;
 
@@ -48,6 +49,7 @@ pub use runtime::{
     RegisterOptions, drive_event_socket, ensure_bridge_running, prepare_harness_launch_fast_async,
     register_harness_session_runtime, register_harness_session_runtime_opts,
 };
+pub use screen::spawn_screen_watch;
 pub use silence::spawn_silence_tick;
 pub use spawn::{agent_spawn, spawn_harness_launch_refresh};
 
@@ -58,11 +60,23 @@ pub use spawn::{agent_spawn, spawn_harness_launch_refresh};
 // must be re-exported from this `mod.rs` alongside their public function.
 #[doc(hidden)]
 pub use diagnostics::{__cmd__harness_selftest, __cmd__hooks_diagnostics, __cmd__hooks_selftest};
+pub use diagnostics::{
+    __tauri_command_name_harness_selftest, __tauri_command_name_hooks_diagnostics,
+    __tauri_command_name_hooks_selftest,
+};
 #[doc(hidden)]
 pub use models::{__cmd__list_harness_models, __cmd__list_harness_models_refresh};
+pub use models::{
+    __tauri_command_name_list_harness_models, __tauri_command_name_list_harness_models_refresh,
+};
 #[doc(hidden)]
 pub use query::{
     __cmd__agent_ack_state, __cmd__agent_list, __cmd__agent_snapshot, __cmd__agent_state,
 };
+pub use query::{
+    __tauri_command_name_agent_ack_state, __tauri_command_name_agent_list,
+    __tauri_command_name_agent_snapshot, __tauri_command_name_agent_state,
+};
 #[doc(hidden)]
 pub use spawn::__cmd__agent_spawn;
+pub use spawn::__tauri_command_name_agent_spawn;

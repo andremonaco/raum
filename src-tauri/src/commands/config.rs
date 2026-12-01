@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use raum_core::agent::AgentKind;
-use raum_core::config::{ActiveLayoutState, Config, NESTED_PATH_PATTERN};
+use raum_core::config::{ActiveLayoutState, Config, NESTED_PATH_PATTERN, ReviewGateConfig};
 use raum_core::harness::launch::ModelOverride;
 use raum_core::prereqs::{self, HarnessReport, PrereqReport};
 use raum_hydration::validate_path_pattern;
@@ -213,6 +213,71 @@ pub fn config_set_commit_model(
     store.write_config(&cfg).map_err(|e| e.to_string())
 }
 
+/// Persist the pull-request review gate (Settings → Pull requests) and return
+/// what was stored. Switching the gate on stamps `enabled_at_unix`, the line
+/// between pull requests that are reviewed and older ones that are exempt;
+/// the stamp is otherwise the backend's to keep, whatever the caller sent.
+#[tauri::command(async)]
+pub fn config_set_review_gate(
+    state: tauri::State<'_, AppHandleState>,
+    gate: ReviewGateConfig,
+) -> Result<ReviewGateConfig, String> {
+    let stored = {
+        let store = state.config_store.lock().map_err(|e| e.to_string())?;
+        let mut cfg: Config = store.read_config().map_err(|e| e.to_string())?;
+        let previous = &cfg.pull_requests.review_gate;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let next = normalize_review_gate(gate, previous, now)?;
+        cfg.pull_requests.review_gate = next.clone();
+        store.write_config(&cfg).map_err(|e| e.to_string())?;
+        next
+    };
+    if let Some(svc) = crate::commands::github::review_gate::service_handle(&state) {
+        svc.config_changed();
+    }
+    Ok(stored)
+}
+
+/// Validate and tidy a gate config coming from the settings UI.
+pub(crate) fn normalize_review_gate(
+    mut gate: ReviewGateConfig,
+    previous: &ReviewGateConfig,
+    now_unix: u64,
+) -> Result<ReviewGateConfig, String> {
+    gate.enabled_at_unix = match (gate.enabled, previous.enabled) {
+        (false, _) => None,
+        (true, true) => previous.enabled_at_unix.or(Some(now_unix)),
+        (true, false) => Some(now_unix),
+    };
+    gate.timeout_minutes = gate.timeout_minutes.clamp(1, 24 * 60);
+    let mut seen = std::collections::HashSet::new();
+    for reviewer in &mut gate.reviewers {
+        reviewer.id = reviewer.id.trim().to_string();
+        reviewer.label = reviewer.label.trim().to_string();
+        reviewer.flags = reviewer
+            .flags
+            .take()
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty());
+        if reviewer.id.is_empty() {
+            return Err("Every reviewer needs an id.".to_string());
+        }
+        reviewer.prompt = reviewer.prompt.trim().to_string();
+        if reviewer.harness == Some(AgentKind::Shell) {
+            return Err(format!(
+                "Reviewer \"{}\" needs an agent harness, not a shell.",
+                reviewer.id
+            ));
+        }
+        if !seen.insert(reviewer.id.clone()) {
+            return Err(format!("Reviewer id \"{}\" is used twice.", reviewer.id));
+        }
+    }
+    Ok(gate)
+}
+
 /// Toggle Claude Code's fullscreen (alt-screen) rendering. When `enabled`
 /// is `true` (default) raum injects `CLAUDE_CODE_NO_FLICKER=1` into newly
 /// spawned panes so Claude paints the alt-screen and doesn't poison
@@ -348,4 +413,57 @@ pub fn config_set_worktree_path_pattern(
     cfg.worktree_config.path_pattern.clone_from(&effective);
     store.write_config(&cfg).map_err(|e| e.to_string())?;
     Ok(effective)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enabled(on: bool) -> ReviewGateConfig {
+        ReviewGateConfig {
+            enabled: on,
+            ..ReviewGateConfig::default()
+        }
+    }
+
+    /// `enabled_at_unix` is the line between reviewed and exempt pull
+    /// requests: stamped when the gate goes on, kept while it stays on,
+    /// cleared when it goes off — and never taken from the caller.
+    #[test]
+    fn switching_the_gate_on_stamps_the_exemption_line_once() {
+        let mut forged = enabled(true);
+        forged.enabled_at_unix = Some(1);
+        let on = normalize_review_gate(forged, &enabled(false), 500).unwrap();
+        assert_eq!(on.enabled_at_unix, Some(500));
+
+        let still_on = normalize_review_gate(enabled(true), &on, 900).unwrap();
+        assert_eq!(still_on.enabled_at_unix, Some(500));
+
+        let off = normalize_review_gate(enabled(false), &still_on, 950).unwrap();
+        assert_eq!(off.enabled_at_unix, None);
+    }
+
+    #[test]
+    fn reviewers_are_tidied_and_validated() {
+        let mut gate = enabled(true);
+        gate.timeout_minutes = 0;
+        gate.reviewers[0].id = "  ship ".to_string();
+        gate.reviewers[0].flags = Some("   ".to_string());
+        let stored = normalize_review_gate(gate, &enabled(true), 0).unwrap();
+        assert_eq!(stored.timeout_minutes, 1);
+        assert_eq!(stored.reviewers[0].id, "ship");
+        assert_eq!(stored.reviewers[0].flags, None);
+
+        let mut duplicate = enabled(true);
+        duplicate.reviewers[1].id = "ship".to_string();
+        assert!(normalize_review_gate(duplicate, &enabled(true), 0).is_err());
+
+        let mut shell = enabled(true);
+        shell.reviewers[0].harness = Some(AgentKind::Shell);
+        assert!(normalize_review_gate(shell, &enabled(true), 0).is_err());
+
+        let mut nameless = enabled(true);
+        nameless.reviewers[0].id = " ".to_string();
+        assert!(normalize_review_gate(nameless, &enabled(true), 0).is_err());
+    }
 }

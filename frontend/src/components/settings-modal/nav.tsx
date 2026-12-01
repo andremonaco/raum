@@ -8,14 +8,15 @@ export const SECTIONS: Section[] = [
   {
     id: "appearance",
     label: "Appearance",
+    description: "Theme for the app chrome, terminals and the file editor.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -28,14 +29,15 @@ export const SECTIONS: Section[] = [
   {
     id: "projects",
     label: "Projects",
+    description: "How project tabs behave in the top bar.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -49,14 +51,15 @@ export const SECTIONS: Section[] = [
   {
     id: "terminals",
     label: "Terminals",
+    description: "Lifecycle of terminals and harness panes.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -70,14 +73,15 @@ export const SECTIONS: Section[] = [
   {
     id: "notifications",
     label: "Notifications",
+    description: "When raum gets your attention, and how.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -89,14 +93,15 @@ export const SECTIONS: Section[] = [
   {
     id: "harnesses",
     label: "Harnesses",
+    description: "The agent CLIs raum launches, and the flags they start with.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -109,14 +114,15 @@ export const SECTIONS: Section[] = [
   {
     id: "worktrees",
     label: "Worktrees",
+    description: "Where new git worktrees are created.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -130,16 +136,42 @@ export const SECTIONS: Section[] = [
     ),
   },
   {
-    id: "updates",
-    label: "Updates",
+    id: "pull-requests",
+    label: "Pull requests",
+    description: "The review gate every pull request passes before merge.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        class="size-3 shrink-0"
+        class="size-4 shrink-0"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        {/* Pull-request glyph: a branch node feeding into the base line. */}
+        <circle cx="6" cy="6" r="2" />
+        <circle cx="6" cy="18" r="2" />
+        <circle cx="18" cy="18" r="2" />
+        <path d="M6 8v8" />
+        <path d="M18 16V9a3 3 0 0 0-3-3h-3" />
+        <path d="M14 3.5 11.5 6 14 8.5" />
+      </svg>
+    ),
+  },
+  {
+    id: "updates",
+    label: "Updates",
+    description: "Installed version and how raum keeps itself current.",
+    icon: () => (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        class="size-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.75"
         stroke-linecap="round"
         stroke-linejoin="round"
       >

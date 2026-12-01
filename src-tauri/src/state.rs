@@ -53,6 +53,10 @@ pub struct AppHandleState {
     /// [`Self::status_service`]: populated during Tauri `setup`, `None` when
     /// that failed — the PR chip then simply never appears.
     pub github_pr: Mutex<Option<crate::commands::github::GithubPrService>>,
+    /// Pull-request review gate: runs the configured reviewers in the
+    /// background and decides whether a PR may merge. Fed by
+    /// [`Self::github_pr`]; `None` when setup failed — nothing is gated then.
+    pub review_gate: Mutex<Option<crate::commands::github::ReviewGateService>>,
     /// Deployments + releases poll service for the active project.
     pub github_repo: Mutex<Option<crate::commands::github::GithubRepoService>>,
     /// §7.6 — hook-event UDS socket handle. Populated once during Tauri
@@ -87,6 +91,10 @@ pub struct AppHandleState {
     /// Per-session "the webview is not rendering this pane" flags — see
     /// [`OutputDelivery`].
     pub output_delivery: Arc<OutputDelivery>,
+    /// Last working directory each harness session reported through its
+    /// hooks. Lets `commands::terminal::relocate` notice a session crossing
+    /// into another worktree and move its pane along.
+    pub session_cwds: crate::commands::terminal::SessionCwdTracker,
     /// Per-session resize/attach geometry gate. `terminal_resize` and
     /// `terminal_reattach` both mutate the same tmux window + PTY viewport;
     /// serialize those operations per session so a live user drag cannot
@@ -336,12 +344,14 @@ impl Default for AppHandleState {
             git_watchers: Mutex::new(HashMap::new()),
             status_service: Mutex::new(None),
             github_pr: Mutex::new(None),
+            review_gate: Mutex::new(None),
             github_repo: Mutex::new(None),
             event_socket: Mutex::new(None),
             harness_runtimes: HarnessRuntimeRegistry::new(),
             channel_event_tx: Mutex::new(None),
             session_activity: Arc::new(SessionActivity::new()),
             output_delivery: Arc::new(OutputDelivery::default()),
+            session_cwds: crate::commands::terminal::SessionCwdTracker::default(),
             terminal_resize_locks: Mutex::new(HashMap::new()),
             last_hook_at: Arc::new(Mutex::new(None)),
             review_links: Mutex::new(HashMap::new()),

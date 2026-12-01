@@ -1,6 +1,8 @@
 //! raum Tauri host. Entry point wires plugins and exposes the command surface.
 
 mod cli;
+mod cli_gate;
+mod cli_session;
 mod cli_worktree;
 mod commands;
 mod git;
@@ -260,6 +262,8 @@ pub fn run() {
             commands::review::record_review_link,
             commands::review::clear_review_link,
             commands::review::session_first_prompt,
+            // Session references (clipboard half; `raum session` resolves them).
+            commands::session_ref::session_reference,
             commands::agent::agent_list,
             commands::agent::agent_spawn,
             commands::agent::agent_state,
@@ -322,6 +326,10 @@ pub fn run() {
             commands::github::github_pr_merge,
             commands::github::github_repo_subscribe,
             commands::github::github_repo_refresh,
+            commands::github::review_gate_list,
+            commands::github::review_gate_rerun,
+            commands::github::review_gate_skip,
+            commands::github::review_gate_log,
             commands::git_log,
             commands::git_commit_files,
             commands::git_diff_commit,
@@ -348,6 +356,7 @@ pub fn run() {
             commands::config_set_harness_flags,
             commands::config_set_commit_harness,
             commands::config_set_commit_model,
+            commands::config_set_review_gate,
             commands::config_set_claude_fullscreen,
             commands::config_set_worktree_path_pattern,
             commands::config_set_appearance_theme,
@@ -477,6 +486,11 @@ pub fn run() {
             // PTY output, and lets fresh output reclaim Working when a
             // follow-up start hook is missed.
             commands::agent::spawn_silence_tick(app.handle());
+
+            // Screen watcher: reads what each harness pane visibly shows
+            // and lets that override what hooks claimed — a prompt answered
+            // in the harness's own TUI is reported by no hook.
+            commands::agent::spawn_screen_watch(app.handle());
 
             // Apply the server-wide tmux options that make every PTY-attached
             // `tmux attach-session` client transparent (no prefix key, no
@@ -1295,6 +1309,13 @@ fn bootstrap_github_services(app: &mut tauri::App) {
         *slot = Some(pr.clone());
     } else {
         warn!("bootstrap_github_services: github_pr mutex poisoned");
+    }
+    if let Ok(mut slot) = state.review_gate.lock() {
+        *slot = Some(commands::github::ReviewGateService::new(
+            app.handle().clone(),
+        ));
+    } else {
+        warn!("bootstrap_github_services: review_gate mutex poisoned");
     }
     if let Ok(mut slot) = state.github_repo.lock() {
         *slot = Some(repo.clone());

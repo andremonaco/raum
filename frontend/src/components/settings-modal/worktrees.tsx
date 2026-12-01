@@ -22,7 +22,7 @@ const PresetRow: Component<{
       onClick={() => !props.disabled && props.onSelect()}
       disabled={props.disabled}
       class={cx(
-        "flex items-start gap-2 rounded border px-3 py-2 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
+        "flex items-start gap-2 rounded-md border px-3 py-2 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
         props.checked
           ? "border-primary/60 bg-primary/10"
           : "border-border bg-card/30 hover:bg-accent/50",
@@ -30,15 +30,15 @@ const PresetRow: Component<{
     >
       <span
         class={cx(
-          "mt-0.5 block size-3 shrink-0 rounded-full border-2",
+          "mt-0.5 block size-3.5 shrink-0 rounded-full border-2",
           props.checked ? "border-primary bg-primary" : "border-muted-foreground/40",
         )}
         aria-hidden="true"
       />
       <div class="min-w-0 flex-1">
-        <p class="text-xs text-foreground">{props.title}</p>
-        <p class="text-[10px] text-muted-foreground">{props.description}</p>
-        <p class="mt-1 truncate font-mono text-[10px] text-muted-foreground/80">{props.pattern}</p>
+        <p class="text-[13px] text-foreground">{props.title}</p>
+        <p class="text-xs text-muted-foreground">{props.description}</p>
+        <p class="mt-1 truncate font-mono text-xs text-muted-foreground/80">{props.pattern}</p>
       </div>
     </button>
   );
@@ -145,12 +145,10 @@ export const WorktreesSection: Component<{ active: boolean }> = (props) => {
   );
 
   return (
-    <div class="flex flex-col gap-4">
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">
-          Worktree location
-        </h4>
-        <p class="text-[10px] text-muted-foreground">
+    <div class="flex flex-col gap-8">
+      <div class="flex flex-col gap-3">
+        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Worktree location</h4>
+        <p class="text-xs text-muted-foreground">
           Where raum puts new git worktrees. Tokens are substituted at create time.
         </p>
         <div class="flex flex-col gap-1.5">
@@ -183,17 +181,17 @@ export const WorktreesSection: Component<{ active: boolean }> = (props) => {
 
       <Show when={preset() === "custom"}>
         <div class="flex flex-col gap-1.5">
-          <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Custom pattern</h4>
+          <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Custom pattern</h4>
           <input
             type="text"
-            class="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs text-foreground focus:border-ring focus:outline-none disabled:opacity-50"
+            class="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground focus:border-ring focus:outline-none disabled:opacity-50"
             placeholder="{repo-root}/.raum/{branch-slug}"
             value={customDraft()}
             onInput={(e) => setCustomDraft(e.currentTarget.value)}
             onBlur={commitCustom}
             disabled={saving()}
           />
-          <p class="text-[10px] text-muted-foreground">
+          <p class="text-xs text-muted-foreground">
             Tokens: <code class="rounded bg-muted px-1 py-px font-mono">{"{repo-root}"}</code>,{" "}
             <code class="rounded bg-muted px-1 py-px font-mono">{"{base-folder}"}</code>,{" "}
             <code class="rounded bg-muted px-1 py-px font-mono">{"{parent-dir}"}</code>,{" "}
@@ -203,10 +201,10 @@ export const WorktreesSection: Component<{ active: boolean }> = (props) => {
         </div>
       </Show>
 
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Preview</h4>
-        <div class="rounded border border-border bg-card/30 px-3 py-2">
-          <p class="text-[10px] text-muted-foreground">
+      <div class="flex flex-col gap-3">
+        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Preview</h4>
+        <div class="rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
+          <p class="text-xs text-muted-foreground">
             Example for branch{" "}
             <code class="rounded bg-muted px-1 py-px font-mono">{previewBranch}</code>
             <Show
@@ -218,14 +216,17 @@ export const WorktreesSection: Component<{ active: boolean }> = (props) => {
             </Show>
             :
           </p>
-          <p class="mt-1 truncate font-mono text-xs text-foreground" data-testid="worktree-preview">
+          <p
+            class="mt-1 truncate font-mono text-[13px] text-foreground"
+            data-testid="worktree-preview"
+          >
             {previewPath()}
           </p>
         </div>
       </div>
 
       <Show when={saveError()}>
-        <div class="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[10px] text-destructive">
+        <div class="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {saveError()}
         </div>
       </Show>

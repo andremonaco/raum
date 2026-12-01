@@ -40,6 +40,7 @@ import {
   pathToLeaf,
   projectToRects,
   removeLeaf,
+  split,
   splitAtLeaf,
   splitAtRoot,
   swapLeaves,
@@ -302,9 +303,11 @@ const [focusedPaneId, setFocusedPaneId] = createSignal<string | null>(null);
 const [minimizedPaneIds, setMinimizedPaneIds] = createSignal<ReadonlySet<string>>(new Set());
 let maximizeAnimTimer: ReturnType<typeof setTimeout> | null = null;
 
-// Slightly longer than the spring transition (180 ms) so the window outlasts
-// the overshoot tail and the surface stays glued to the chrome end-to-end.
-const MAXIMIZE_ANIM_MS = 240;
+// Must outlast the whole maximize/restore choreography in styles.css: the
+// target's `--pane-zoom` travel (320 ms) and the siblings' delayed fade-in
+// (100 ms + 220 ms). While it is open the target stays lifted above its
+// neighbours and the divider grips stay hidden.
+const MAXIMIZE_ANIM_MS = 380;
 
 function pulseMaximizeAnim(targetId: string | null): void {
   setMaximizeAnim(true);
@@ -419,15 +422,28 @@ export function minimizePane(paneId: string, opts?: { recordHistory?: boolean })
   scheduleActiveSave();
 }
 
-/** Lift a previously-minimized pane back into the grid. Reuses the
- *  spawn-style auto-placement (`splitFocusedOrRoot`) so the pane lands
- *  next to the focused leaf — same gesture as opening a new harness. */
+/** Smallest share of the grid (per axis) a just-restored pane may land on.
+ *  Below this the focused-leaf split is abandoned for a root-edge slot. */
+const RESTORE_MIN_SIDE = 0.3;
+/** Share of the grid a restored pane takes when it is placed at the root. */
+const RESTORE_ROOT_SHARE = 0.4;
+
+/** Lift a previously-minimized pane back into the grid. Pulling a pane out of
+ *  the dock means the user wants to work in it, so it must come back visible
+ *  and usably large:
+ *    - any maximize is dropped (a maximized sibling would otherwise cover the
+ *      restored pane entirely);
+ *    - it lands next to the focused leaf like a spawn, unless that slot would
+ *      be a sliver (crowded grid) — then it takes `RESTORE_ROOT_SHARE` of the
+ *      whole grid at the right edge instead. */
 export function restorePane(paneId: string): void {
   const mins = minimizedPaneIds();
   if (!mins.has(paneId)) return;
   // Snapshot pre-restore (pane in dock, not in tree) so Cmd+Z re-minimizes
-  // it. Safe single push: insertExistingPaneFocused does not record history.
+  // it (and re-maximizes whatever was maximized). Safe single push: neither
+  // clearMaximize nor insertExistingPaneFocused records history.
   pushLayoutHistory();
+  clearMaximize();
   const nextSet = new Set(mins);
   nextSet.delete(paneId);
   setMinimizedPaneIds(nextSet);
@@ -445,6 +461,18 @@ export function restorePane(paneId: string): void {
     return;
   }
   insertExistingPaneFocused(paneId);
+
+  const placed = currentTree();
+  const rect = projectToRects(placed, LAYOUT_UNIT).find((r) => r.id === paneId);
+  if (tree && rect && Math.min(rect.w, rect.h) < RESTORE_MIN_SIDE * LAYOUT_UNIT) {
+    // `compact` folds the wrapper into a same-axis root, keeping the share.
+    const roomy = compact(
+      split("row", [tree, leaf(paneId)], [1 - RESTORE_ROOT_SHARE, RESTORE_ROOT_SHARE]),
+    );
+    setRuntimeLayoutStore("tree", roomy);
+    rebuildCells();
+    scheduleActiveSave();
+  }
 }
 
 /** Pull a single tab out of a multi-tab pane and stash it in the dock as its
@@ -1377,6 +1405,42 @@ export function replaceTabsSessionId(oldSessionId: string, newSessionId: string)
   if (!changed) return;
   rebuildCells();
   scheduleActiveSave();
+}
+
+/** A harness moved itself into another worktree of its project
+ *  (`terminal-session-relocated`): rebind the pane hosting `sessionId` so the
+ *  sidebar scope files it under `worktreeId`.
+ *
+ *  Scoping is per pane (`pruneTreeByScope` reads `pane.worktreeId`), so a tab
+ *  that shares its pane is split out first and its siblings stay where they
+ *  are: into the dock when the pane is minimized, next to it otherwise. The
+ *  tab id is kept, so the xterm surface stays mounted.
+ *
+ *  Returns the id of the pane now hosting the session, or null when no tab
+ *  references it (an orphan that was never placed in the layout). */
+export function relocateSessionPane(sessionId: string, worktreeId: string): string | null {
+  if (!sessionId || !worktreeId) return null;
+  const host = Object.values(runtimeLayoutStore.panes).find((pane) =>
+    pane.tabs.some((tab) => tab.sessionId === sessionId),
+  );
+  const tabId = host?.tabs.find((tab) => tab.sessionId === sessionId)?.id;
+  if (!host || !tabId) return null;
+
+  let paneId = host.id;
+  if (host.tabs.length > 1) {
+    const split = isPaneMinimized(paneId)
+      ? minimizeTab(paneId, tabId)
+      : detachCellTab(paneId, tabId);
+    if (split) paneId = split;
+  }
+  const pane = runtimeLayoutStore.panes[paneId];
+  const tabIdx = pane?.tabs.findIndex((tab) => tab.id === tabId) ?? -1;
+  if (!pane || tabIdx === -1) return null;
+  setRuntimeLayoutStore("panes", paneId, "tabs", tabIdx, { worktreeId });
+  if (pane.tabs.length === 1) setRuntimeLayoutStore("panes", paneId, "worktreeId", worktreeId);
+  rebuildCells();
+  scheduleActiveSave();
+  return paneId;
 }
 
 /** Legacy: set sessionId on the active tab. */

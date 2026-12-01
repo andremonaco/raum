@@ -214,6 +214,10 @@ pub enum PrTransitionKind {
     ReviewApproved,
     ChangesRequested,
     Merged,
+    /// The review gate finished and every reviewer passed.
+    GatePassed,
+    /// The review gate finished with a failing or unfinished reviewer.
+    GateFailed,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

@@ -1,8 +1,6 @@
 import { Component, For, Show, createSignal, onCleanup } from "solid-js";
-import { invoke } from "@tauri-apps/api/core";
 
 import { cx } from "~/lib/cva";
-import { setShowPromptOverlay, showPromptOverlay } from "~/lib/appearancePrefs";
 import {
   DEFAULT_THEME_ID,
   THEME_CATALOG,
@@ -26,8 +24,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
-
-import { ToggleRow } from "./shared";
 
 /**
  * Curated VSCode theme picker. Drives `lib/theme/themeController` —
@@ -127,10 +123,10 @@ const ThemePickerSection: Component = () => {
   const triggerLabel = (): string => (isCustom() ? `Custom: ${selectedLabel()}` : selectedLabel());
 
   return (
-    <div class="flex flex-col gap-1.5">
-      <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Theme</h4>
-      <div class="flex flex-col gap-2 rounded border border-border bg-card/30 px-3 py-3">
-        <p class="text-[10px] text-muted-foreground">
+    <div class="flex flex-col gap-3">
+      <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Theme</h4>
+      <div class="flex flex-col gap-3.5 rounded-xl border border-border-subtle bg-card/40 px-4 py-4">
+        <p class="text-xs leading-relaxed text-muted-foreground">
           Built on the VSCode theme JSON format — the same shape used by Dracula, Tokyo Night,
           GitHub, Catppuccin, and friends. Switching retints chrome, terminals, and the file editor
           without remounting anything.
@@ -142,12 +138,12 @@ const ThemePickerSection: Component = () => {
               as="button"
               type="button"
               disabled={busy()}
-              class="flex flex-1 items-center justify-between gap-2 rounded border border-border bg-background px-2 py-1 text-xs text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
+              class="flex flex-1 items-center justify-between gap-2 h-9 rounded-lg border border-border bg-background px-3 text-[13px] text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
             >
               <span class="truncate">{triggerLabel()}</span>
               <svg
                 xmlns="http://www.w3.org/2000/svg"
-                class="size-3 shrink-0 text-muted-foreground"
+                class="size-3.5 shrink-0 text-muted-foreground"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
@@ -161,20 +157,20 @@ const ThemePickerSection: Component = () => {
             </DropdownMenuTrigger>
             <DropdownMenuPortal>
               <DropdownMenuContent class="max-h-[320px] min-w-[var(--kb-popper-anchor-width)] overflow-y-auto">
-                <div class="px-2 py-1 text-[9px] uppercase tracking-wider text-muted-foreground/70">
+                <div class="px-2 py-1 text-[11px] uppercase tracking-wider text-muted-foreground/70">
                   Dark
                 </div>
                 <For each={dark}>
                   {(entry) => (
                     <DropdownMenuItem
-                      class="text-xs"
+                      class="text-[13px]"
                       onSelect={() => void pickCurated(entry.id)}
                       onMouseEnter={() => hoverPreview(entry.id)}
                       onFocus={() => hoverPreview(entry.id)}
                     >
                       <CheckIcon
                         class={cx(
-                          "size-3",
+                          "size-3.5",
                           selectedId() === entry.id ? "opacity-100" : "opacity-0",
                         )}
                       />
@@ -183,20 +179,20 @@ const ThemePickerSection: Component = () => {
                   )}
                 </For>
                 <DropdownMenuSeparator />
-                <div class="px-2 py-1 text-[9px] uppercase tracking-wider text-muted-foreground/70">
+                <div class="px-2 py-1 text-[11px] uppercase tracking-wider text-muted-foreground/70">
                   Light
                 </div>
                 <For each={light}>
                   {(entry) => (
                     <DropdownMenuItem
-                      class="text-xs"
+                      class="text-[13px]"
                       onSelect={() => void pickCurated(entry.id)}
                       onMouseEnter={() => hoverPreview(entry.id)}
                       onFocus={() => hoverPreview(entry.id)}
                     >
                       <CheckIcon
                         class={cx(
-                          "size-3",
+                          "size-3.5",
                           selectedId() === entry.id ? "opacity-100" : "opacity-0",
                         )}
                       />
@@ -205,8 +201,8 @@ const ThemePickerSection: Component = () => {
                   )}
                 </For>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem class="text-xs" onSelect={() => void pickCustom()}>
-                  <CheckIcon class={cx("size-3", isCustom() ? "opacity-100" : "opacity-0")} />
+                <DropdownMenuItem class="text-[13px]" onSelect={() => void pickCustom()}>
+                  <CheckIcon class={cx("size-3.5", isCustom() ? "opacity-100" : "opacity-0")} />
                   <span>Load custom .json…</span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
@@ -215,18 +211,18 @@ const ThemePickerSection: Component = () => {
         </div>
 
         <Show when={error()}>
-          <p class="text-[10px] text-destructive">{error()}</p>
+          <p class="text-xs text-destructive">{error()}</p>
         </Show>
 
         <button
           type="button"
           onClick={() => setShowAttribution((v) => !v)}
-          class="flex items-center gap-1 self-start text-[10px] text-muted-foreground/70 transition-colors hover:text-foreground"
+          class="flex items-center gap-1 self-start text-xs text-muted-foreground/70 transition-colors hover:text-foreground"
         >
           <span>{showAttribution() ? "Hide" : "Show"} attributions</span>
         </button>
         <Show when={showAttribution()}>
-          <div class="rounded border border-border/70 bg-background/40 px-2 py-1.5 text-[10px] leading-snug text-muted-foreground">
+          <div class="rounded-md border border-border/70 bg-background/40 px-2 py-1.5 text-xs leading-snug text-muted-foreground">
             <p class="mb-1">
               Curated themes are sourced from{" "}
               <code class="font-mono text-muted-foreground/90">tm-themes</code> (Shiki). Each theme
@@ -252,48 +248,10 @@ const ThemePickerSection: Component = () => {
   );
 };
 
-/**
- * Toggle for the per-pane prompt overlay (the glanceable banner that
- * fades the original task and latest direction over each agent
- * pane). The signal is shared via `appearancePrefs` so live panes
- * re-render the moment the user flips this switch.
- */
-const PromptOverlayToggle: Component = () => {
-  const [saving, setSaving] = createSignal(false);
-  const handleChange = async (v: boolean) => {
-    // Update the local signal immediately so every pane reacts on the
-    // next tick; only roll back if the backend write fails.
-    const previous = showPromptOverlay();
-    setShowPromptOverlay(v);
-    setSaving(true);
-    try {
-      await invoke("config_set_appearance_show_prompt_overlay", { enabled: v });
-    } catch (e) {
-      console.warn("config_set_appearance_show_prompt_overlay failed", e);
-      setShowPromptOverlay(previous);
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <div class="flex flex-col gap-1.5">
-      <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Pane overlay</h4>
-      <ToggleRow
-        label="Show task overlay on panes"
-        description="Fades the first and last prompt over each agent pane. Hides on mouse movement."
-        checked={showPromptOverlay()}
-        onChange={(v) => void handleChange(v)}
-        disabled={saving()}
-      />
-    </div>
-  );
-};
-
 export const AppearanceSection: Component = () => {
   return (
-    <div class="flex flex-col gap-4">
+    <div class="flex flex-col gap-8">
       <ThemePickerSection />
-      <PromptOverlayToggle />
     </div>
   );
 };

@@ -1,17 +1,19 @@
 /**
  * General settings modal for raum.
  *
- * Two-pane layout (inspired by Canopy):
- *   - Left  — narrow nav sidebar listing settings sections
- *   - Right — content panel for the active section
+ * One sheet, two columns:
+ *   - Left  — section nav on a slightly quieter tint of the same surface
+ *   - Right — the active section as a page: large title, one-line
+ *             description, then its groups at reading width
  *
  * Sections:
- *   - Appearance    — theme picker + per-pane prompt overlay toggle
+ *   - Appearance    — theme picker
  *   - Projects      — top-bar tab behaviour (auto-hide inactive projects)
  *   - Terminals     — terminal/harness lifecycle (auto-dock inactive terminals)
  *   - Notifications — OS permission + when-to-notify toggles + sound
  *   - Harnesses     — per-harness extra CLI flags appended at spawn time
  *   - Worktrees     — worktree path-pattern preset + custom editor
+ *   - Pull requests — the review gate and who reviews
  *   - Updates       — in-app updater + release-channel hooks
  */
 
@@ -26,6 +28,7 @@ import { AppearanceSection } from "./appearance";
 import { HarnessesSection } from "./harnesses";
 import { NotificationsSection } from "./notifications";
 import { ProjectsSection } from "./projects";
+import { PullRequestsSection } from "./pull-requests";
 import { SECTIONS } from "./nav";
 import { TerminalsSection } from "./terminals";
 import type { SectionId } from "./types";
@@ -65,6 +68,9 @@ const SectionContent: Component<{ section: SectionId; open: boolean }> = (props)
       <div class={cx(props.section === "worktrees" ? "" : "hidden")}>
         <WorktreesSection active={props.section === "worktrees"} />
       </div>
+      <div class={cx(props.section === "pull-requests" ? "" : "hidden")}>
+        <PullRequestsSection />
+      </div>
       <div class={cx(props.section === "updates" ? "" : "hidden")}>
         <UpdatesSection />
       </div>
@@ -101,40 +107,35 @@ export const SettingsModal: Component<SettingsModalProps> = (props) => {
     ),
   );
 
+  const activePage = () => SECTIONS.find((s) => s.id === activeSection());
+
   return (
     <DialogPrimitive open={props.open} onOpenChange={(o) => !o && props.onClose()}>
       <DialogPrimitive.Portal>
         {/* Overlay */}
         <DialogPrimitive.Overlay class="data-[expanded]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:fade-in-0 fixed inset-0 z-50 bg-scrim-strong" />
 
-        {/* Modal shell */}
-        <DialogPrimitive.Content class="floating-surface data-[expanded]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:fade-in-0 data-[closed]:zoom-out-95 data-[expanded]:zoom-in-95 fixed top-[50%] left-[50%] z-50 flex h-[min(780px,calc(100vh-2rem))] max-h-[780px] w-[min(1000px,calc(100vw-2rem))] max-w-[1000px] translate-x-[-50%] translate-y-[-50%] flex-col overflow-hidden rounded-xl border border-border-subtle bg-popover duration-200 focus:outline-none">
-          {/* Title row (visually hidden, for accessibility) */}
-          <DialogPrimitive.Title class="sr-only">Settings</DialogPrimitive.Title>
-
-          {/* Body: left sidebar + right content */}
-          <div class="flex min-h-0 flex-1 overflow-hidden">
-            {/* Left nav sidebar */}
-            <div class="flex w-40 shrink-0 flex-col border-r border-border-subtle bg-panel">
-              {/* Sidebar header */}
-              <div class="flex h-9 items-center px-3">
-                <span class="text-xs text-foreground">Settings</span>
-              </div>
-
-              {/* Nav items */}
-              <Scrollable class="min-h-0 flex-1 px-1.5 pb-1.5">
-                <p class="mb-0.5 px-1.5 pt-2 text-[9px] uppercase tracking-wider text-muted-foreground/50">
-                  General
-                </p>
+        {/* Modal shell — one sheet. The nav is a quieter column of the same
+            surface; the page sits beside it at reading width. No card inside
+            a card: hierarchy comes from type and spacing, not nested borders. */}
+        <DialogPrimitive.Content class="floating-surface data-[expanded]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[expanded]:fade-in-0 data-[closed]:zoom-out-95 data-[expanded]:zoom-in-95 fixed top-[50%] left-[50%] z-50 flex h-[min(760px,calc(100vh-3rem))] w-[min(1040px,calc(100vw-3rem))] translate-x-[-50%] translate-y-[-50%] overflow-hidden rounded-2xl border border-[var(--pane-border-focus)] bg-terminal-bg duration-200 focus:outline-none">
+          {/* Left nav */}
+          <div class="flex w-60 shrink-0 flex-col border-r border-border-subtle bg-canvas/60">
+            <DialogPrimitive.Title class="px-6 pt-7 pb-5 text-[15px] font-semibold tracking-tight text-foreground">
+              Settings
+            </DialogPrimitive.Title>
+            <Scrollable class="min-h-0 flex-1 px-3 pb-3">
+              <nav class="flex flex-col gap-0.5">
                 <For each={SECTIONS}>
                   {(section) => (
                     <button
                       type="button"
+                      aria-current={activeSection() === section.id ? "page" : undefined}
                       class={cx(
-                        "flex w-full items-center gap-2 rounded px-1.5 py-1 text-[11px] transition-colors focus:outline-none focus-visible:outline-none",
+                        "flex h-9 w-full items-center gap-3 rounded-lg px-3 text-[13px] transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         activeSection() === section.id
-                          ? "bg-accent text-accent-foreground font-medium"
-                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                          ? "bg-selected font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-hover hover:text-foreground",
                       )}
                       onClick={() => setActiveSection(section.id)}
                     >
@@ -143,40 +144,43 @@ export const SettingsModal: Component<SettingsModalProps> = (props) => {
                     </button>
                   )}
                 </For>
-              </Scrollable>
-            </div>
+              </nav>
+            </Scrollable>
+          </div>
 
-            {/* Right content */}
-            <div class="flex min-w-0 flex-1 flex-col">
-              {/* Content header bar */}
-              <div class="flex h-9 shrink-0 items-center justify-between border-b border-border px-4">
-                <span class="text-xs text-foreground">
-                  {SECTIONS.find((s) => s.id === activeSection())?.label}
-                </span>
-                <DialogPrimitive.CloseButton
-                  class="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label="Close settings"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    class="size-3.5"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M18 6L6 18M6 6l12 12" />
-                  </svg>
-                </DialogPrimitive.CloseButton>
-              </div>
+          {/* Page */}
+          <div class="relative flex min-w-0 flex-1 flex-col">
+            <DialogPrimitive.CloseButton
+              class="absolute top-5 right-5 z-10 rounded-lg p-2 text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label="Close settings"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                class="size-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M18 6L6 18M6 6l12 12" />
+              </svg>
+            </DialogPrimitive.CloseButton>
 
-              {/* Scrollable content area */}
-              <Scrollable class="min-h-0 flex-1 px-4 py-4">
+            <Scrollable class="min-h-0 flex-1">
+              <div class="mx-auto w-full max-w-[680px] px-10 pt-10 pb-12">
+                <header class="mb-9 pr-10">
+                  <h2 class="text-[22px] leading-tight font-semibold tracking-tight text-foreground">
+                    {activePage()?.label}
+                  </h2>
+                  <p class="mt-2 text-[13px] leading-relaxed text-muted-foreground">
+                    {activePage()?.description}
+                  </p>
+                </header>
                 <SectionContent section={activeSection()} open={props.open} />
-              </Scrollable>
-            </div>
+              </div>
+            </Scrollable>
           </div>
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>

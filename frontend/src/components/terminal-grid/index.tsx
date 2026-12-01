@@ -41,6 +41,7 @@ import {
   createSignal,
   onCleanup,
   onMount,
+  untrack,
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -61,6 +62,7 @@ import {
 } from "../../lib/paneDnD";
 import { WINDOW_RESIZE_ACTIVE_CLASS, installWindowResizeClass } from "../../lib/gridResizeClass";
 import { useNativeGrid } from "../../lib/nativeGrid";
+import { createPaneEnterTracker } from "../../lib/paneMotion";
 import { timeMemoSettle } from "../../lib/perf";
 import {
   projectionPrewarmSteps,
@@ -629,6 +631,17 @@ export const TerminalGrid: Component = () => {
     onCleanup(() => window.removeEventListener("raum:spawn-requested", onSpawn));
   });
 
+  // Pane entrance: mark cells that just joined the layout so their chrome and
+  // surface play `pane-enter`. Diffed over ALL cells (not the active project's)
+  // so switching projects never reads as panes being "added". Held off until
+  // the saved layout has rehydrated — a restored grid appears in place.
+  const paneEnterTracker = createPaneEnterTracker();
+  createEffect(() => {
+    const ids = runtimeLayoutStore.cells.map((c) => c.id);
+    paneEnterTracker.update(ids, untrack(activeLayoutHydrationSettled));
+  });
+  onCleanup(() => paneEnterTracker.dispose());
+
   // Window-resize 1:1: stamp `window-resize-active` on the grid root while
   // the OS window is mid-resize so styles.css zeroes the `.leaf-frame`
   // position transition (panes track the new geometry instead of lagging it).
@@ -800,17 +813,13 @@ export const TerminalGrid: Component = () => {
 
   return (
     <div class="flex h-full w-full flex-col">
-      {/* The grid canvas fills the entire main region with zero outer
-        padding — the chrome (top-row, sidebar, dock) is `bg-background`
-        and the canvas is `var(--selected)`, so the colour contrast IS the
-        visual separation, no padding moat required. This keeps the gap
-        between the top-row buttons and the canvas equal to the top-row's
-        own internal slack (≈6 px above buttons, 6 px below = canvas top),
-        and matches the canvas's left/right/bottom against sidebar/right
-        edge/dock with the same hairline contrast on every side. */}
-      <div class="flex-1 min-h-0 overflow-hidden bg-background">
+      {/* The grid has no surface of its own: it is painted with the same
+        `bg-canvas` as the top-row, sidebar and dock, and panes float on it
+        as cards. The gutter around and between panes comes from
+        `--pane-gap` (see styles.css), not from a tinted tray. */}
+      <div class="flex-1 min-h-0 overflow-hidden bg-canvas">
         <div
-          class="relative h-full w-full overflow-hidden rounded-xl"
+          class="relative h-full w-full overflow-hidden"
           classList={{ "maximize-anim": maximizeAnim() }}
           ref={setRootEl}
           data-dnd-root="true"
@@ -834,7 +843,7 @@ export const TerminalGrid: Component = () => {
               buttons would be a dead end. Offer the one action that unblocks
               everything: add a project. */}
           <Show when={showFirstRunCta()}>
-            <div class="absolute inset-0 z-10 grid place-items-center bg-surface-sunken">
+            <div class="absolute inset-0 z-10 grid place-items-center">
               <div class="flex max-w-sm flex-col items-center gap-4 px-6 text-center">
                 <FolderIcon class="size-9 text-foreground-subtle" />
                 <div class="flex flex-col gap-1">
@@ -863,7 +872,7 @@ export const TerminalGrid: Component = () => {
               Buttons that need a project are disabled until one is active. */}
           <Show when={showSpawnGrid()}>
             <div
-              class="absolute inset-0 z-10 grid h-full w-full gap-px bg-border-subtle"
+              class="absolute inset-0 z-10 grid h-full w-full gap-[var(--pane-gap)] p-[calc(var(--pane-gap)/2)]"
               style={{
                 "grid-template-columns": `repeat(${Math.min(availableKinds()?.length ?? 1, 2)}, 1fr)`,
               }}
@@ -875,7 +884,7 @@ export const TerminalGrid: Component = () => {
                   return (
                     <button
                       type="button"
-                      class="group flex flex-col items-center justify-center gap-3 bg-surface-sunken text-foreground-dim transition-colors duration-[var(--motion-base)] ease-[var(--motion-ease)] hover:bg-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-sunken disabled:hover:text-foreground-dim"
+                      class="group flex flex-col items-center justify-center gap-3 rounded-[var(--pane-radius)] border border-[var(--pane-border)] bg-terminal-bg text-foreground-dim shadow-[var(--pane-shadow)] transition-[color,border-color,box-shadow] duration-[var(--motion-base)] ease-[var(--motion-ease)] hover:border-[var(--pane-border-focus)] hover:text-foreground hover:shadow-[var(--pane-shadow-focus)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--pane-border)] disabled:hover:text-foreground-dim disabled:hover:shadow-[var(--pane-shadow)]"
                       disabled={disabled()}
                       title={disabled() ? "Add a project before spawning a harness" : undefined}
                       onClick={() => {
@@ -952,7 +961,7 @@ export const TerminalGrid: Component = () => {
 
             {/* Hide dividers while a pane is maximized: there's nothing to
                 resize when one pane fills the canvas, and the chrome frame
-                renders transparent (only the 28 px header is opaque), so
+                renders transparent (only the header is opaque), so
                 the small grip pills would otherwise show through the
                 maximized terminal. */}
             <Show when={effectiveMaximizedPaneId() === null}>

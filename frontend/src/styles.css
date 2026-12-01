@@ -97,6 +97,8 @@ textarea,
   /* Extended surface tokens. `surface-base` is a pure alias of `background`
      kept for future extensibility (name the concept, not the container). */
   --color-surface-base: var(--background);
+  /* App canvas — the single shell colour panes float on. */
+  --color-canvas: var(--app-canvas);
   --color-surface-raised: var(--surface-raised);
   --color-surface-sunken: var(--surface-sunken);
   --color-panel: var(--panel);
@@ -229,7 +231,31 @@ textarea,
   --motion-base: 180ms;
   --motion-slow: 240ms;
   --motion-ease: cubic-bezier(0.2, 0.9, 0.25, 1);
+  /*
+   * App canvas — the ONE colour the whole shell (top row, sidebar, dock and
+   * the space between panes) is painted with. Panes are cards floating on
+   * it. Derived from the theme's `--background` rather than read from the
+   * theme JSON so every VSCode theme gets a canvas that sits a step below
+   * its own pane fill: dark themes need a deeper mix to register at all,
+   * light themes only a light grey (see the `[data-kb-theme="light"]`
+   * override below).
+   */
+  --app-canvas: color-mix(in oklab, var(--background) 68%, #000);
+  /* Pane elevation. The focused pane lifts a little further off the canvas;
+     that lift (plus the dimmed neighbours) is the whole focus cue. */
+  --pane-border: color-mix(in oklab, var(--foreground) 11%, transparent);
+  --pane-border-focus: color-mix(in oklab, var(--foreground) 24%, transparent);
+  --pane-shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 14px -8px rgb(0 0 0 / 0.6);
+  --pane-shadow-focus: 0 2px 4px rgb(0 0 0 / 0.5), 0 12px 24px -10px rgb(0 0 0 / 0.75);
   color-scheme: dark;
+}
+
+:root[data-kb-theme="light"] {
+  --app-canvas: color-mix(in oklab, var(--background) 93%, #000);
+  --pane-border: color-mix(in oklab, var(--foreground) 12%, transparent);
+  --pane-border-focus: color-mix(in oklab, var(--foreground) 22%, transparent);
+  --pane-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 4px 12px -6px rgb(0 0 0 / 0.12);
+  --pane-shadow-focus: 0 1px 3px rgb(0 0 0 / 0.1), 0 12px 26px -10px rgb(0 0 0 / 0.22);
 }
 
 /*
@@ -293,7 +319,7 @@ textarea,
 html,
 body,
 #root {
-  background: var(--background);
+  background: var(--app-canvas);
   color: var(--foreground);
   font-family: var(--font-mono);
 }
@@ -303,18 +329,32 @@ body,
  *  BSP terminal grid — floating windows, magnetic DnD.
  * ══════════════════════════════════════════════════════════════════════
  *
- *  Design language: windows on dark felt.
- *  Each pane is a rounded, elevated card with a built-in gutter
- *  (--pane-gap) so the grid reads as a set of individual windows rather
- *  than tiles. Dragging lifts the pane off the surface; split previews
+ *  Design language: windows floating over the app.
+ *  The shell has ONE colour (`--app-canvas`); there is no separate grid
+ *  surface. Each pane is a rounded, elevated card with a built-in gutter
+ *  (--pane-gap) laid directly on that canvas, so the app reads as a set of
+ *  individual windows rather than tiles in a tray. Dragging lifts the pane off the surface; split previews
  *  are communicated by the live pane reflow itself.
  *  Edge magnets (macOS Magnet style) fire within 72px of any outer
  *  border and fill half the viewport with a confident snap preview.
  */
 
 :root {
-  --pane-gap: 6px;
+  --pane-gap: 10px;
   --pane-radius: 12px;
+  /* Pane motion. ONE curve for everything that moves a pane: it leaves fast
+     and spends most of its time settling, with no overshoot, so a pane reads
+     as a physical sheet coming to rest rather than a box being re-laid-out.
+     Two durations, scaled to distance travelled: `--pane-move` for a reflow
+     (split, close, swap — a pane shifts by part of the grid) and `--pane-zoom`
+     for maximize/restore (a pane crosses the whole grid). Chrome frames and
+     the live terminal surfaces read the same tokens, so they can never drift
+     onto different timelines. */
+  --pane-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --pane-move: 240ms;
+  --pane-zoom: 320ms;
+  /* A pane in flight (maximize/restore) lifts further off the canvas. */
+  --pane-shadow-lift: 0 4px 10px rgb(0 0 0 / 0.4), 0 28px 56px -18px rgb(0 0 0 / 0.7);
   --accent-split: 56 189 248; /* sky-400 */
   --accent-swap: 52 211 153; /* emerald-400 */
   --drag-dx: 0px;
@@ -322,15 +362,12 @@ body,
 }
 
 /* ── Grid canvas ────────────────────────────────────────────────────── */
-/* Canvas is painted with `--selected` — the same token the active project
- * tab uses — so the grid reads as a single "inner workspace" framed by
- * the U-shape chrome (top-row / sidebar / dock, all on `--background`).
- * The parent wrapper in TerminalGrid carries the solid `--background`
- * that `--selected`'s transparent overlay mixes into, which keeps the
- * effective color identical to a selected project tab on any theme. */
+/* The grid has no fill of its own: it shows the app canvas its ancestors
+ * paint, so panes float over the same colour as the top row, sidebar and
+ * dock instead of sitting in a tinted tray. */
 
 [data-dnd-root] {
-  background-color: var(--selected);
+  background-color: transparent;
   /* Outer gutter is a transparent border, not a calc() subtraction on the
      pane's `right`/`bottom`. The browser resolves the padding box once and
      absolute children anchor against it symmetrically, so every edge is
@@ -357,46 +394,56 @@ body,
   bottom: calc(100% - var(--y-pct) - var(--h-pct) + var(--inset));
   border-radius: var(--pane-radius);
   overflow: hidden;
-  /* Pane fill = terminal canvas with a hairline vertical sheen. The sheen
-     mixes a tiny bit of the foreground tone, so it reads as a soft highlight
-     in dark mode and a soft shadow in light mode (auto-adapting to theme). */
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklab, var(--terminal-bg) 96%, var(--foreground)) 0%,
-    var(--terminal-bg) 100%
-  );
-  /* Real 1px border so the window edge is unmistakable against the darker
-     canvas behind. Shadow is kept inside the `--pane-gap` gutter so its
-     bleed doesn't make the canvas-to-pane gap read as uneven. Inset
-     highlight remains a subtle light glint. */
-  border: 1px solid var(--border);
-  box-shadow:
-    0 1px 0 rgba(255, 255, 255, 0.03) inset,
-    0 1px 2px rgb(0 0 0 / 0.45);
+  /* Flat pane fill — header and body share it, so the pane is one sheet
+     with no title bar of a different colour. (Both frame layers override
+     this to transparent; the header and the terminal shell paint it.) */
+  background: var(--terminal-bg);
+  /* Hairline edge + soft drop shadow lift the card off the app canvas. The
+     shadow's tight layer stays inside the `--pane-gap` gutter so gaps read
+     even. */
+  border: 1px solid var(--pane-border);
+  box-shadow: var(--pane-shadow);
   /* Unified layout-settle motion. Every place that drives a pane's slot —
      idle reflow (this rule), dnd-active sibling reflow (below), and
-     maximize/restore — now shares ONE curve (`--motion-ease`), ONE duration
-     (160ms), and ONE property model (left/right/top/bottom, matching how the
-     frame is actually positioned above). The old spring overshoot
-     (cubic-bezier(0.34,1.56,0.64,1)) read as a wobble/bounce on release; the
-     decelerate-only `--motion-ease` settles crisply. Animating right/bottom
-     (not width/height) is what keeps the trailing edges from shearing when a
-     pane reflows — the previous mismatch (left/top vs. width/height) moved
-     two corners on different timelines. */
+     maximize/restore — shares ONE curve (`--pane-ease`) and ONE property
+     model (left/right/top/bottom, matching how the frame is actually
+     positioned above). No overshoot: a spring reads as a wobble on release.
+     Animating right/bottom (not width/height) is what keeps the trailing
+     edges from shearing when a pane reflows — a left/top vs. width/height
+     split moves two corners on different timelines. The live terminal
+     surface runs the identical transition (`.surface-motion`, below), so a
+     pane's frame and its contents always travel together. */
   transition:
-    left 160ms var(--motion-ease),
-    right 160ms var(--motion-ease),
-    top 160ms var(--motion-ease),
-    bottom 160ms var(--motion-ease),
-    box-shadow 220ms ease,
-    transform 220ms var(--motion-ease);
+    left var(--pane-move) var(--pane-ease),
+    right var(--pane-move) var(--pane-ease),
+    top var(--pane-move) var(--pane-ease),
+    bottom var(--pane-move) var(--pane-ease),
+    border-color 180ms ease-out,
+    box-shadow 240ms ease,
+    transform var(--pane-move) var(--pane-ease);
+}
+
+/* A pane that just joined the grid (split, spawn, restore from the dock)
+   resolves into its slot — a short fade with a hair of scale — while its
+   neighbours glide aside to make room. `backwards` only: the animation must
+   not hold a transform after it ends, or it would outrank the drag/snap
+   transforms. Stamped on the chrome frame AND the terminal surface (both are
+   `.leaf-frame`s over the same rect) so header and contents arrive as one. */
+.leaf-frame.pane-entering {
+  animation: pane-enter 280ms var(--pane-ease) backwards;
+}
+@keyframes pane-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
 }
 
 /* While a divider is being dragged, suppress position transitions so the
-   pane tracks the pointer 1:1 instead of fighting with 160ms easing.
+   pane tracks the pointer 1:1 instead of fighting with the settle easing.
    `.window-resize-active` (stamped by lib/gridResizeClass.ts while the OS
    window is mid-resize) gets the same treatment: percentage rects recompute
-   on every browser layout pass during a window drag-resize, and the 160ms
+   on every browser layout pass during a window drag-resize, and the
    settle would make panes lag the window edge — zeroing the transition keeps
    the grid pinned 1:1 to the new geometry, then the class clears on a short
    debounce so the settle curve returns on release. */
@@ -405,92 +452,43 @@ body,
   transition: none;
 }
 
-/* Focus treatment — LUMINANCE INVERSION.
-   The 28px header strip of the focused pane flips to `--foreground`
-   (bright on dark theme, dark on light theme). No accent color, no glow,
-   no pulse — the pure-contrast inversion is the cue. Unfocused panes keep
-   their terminal body fully bright and their header dims slightly via the
-   :has() rule below, so the focused pane wins on peripheral luma.
-
-   Paint is confined to the header + its direct children, so xterm's
-   canvas path is untouched. Guarded :not(.dnd-active) so the drag state's
-   neutral treatment owns the look while a move is in flight. */
+/* Focus treatment — ELEVATION, not colour.
+   The focused pane lifts further off the canvas (deeper shadow, a firmer
+   hairline edge) while unfocused panes recede via the :has() rules below.
+   The header never changes colour: it is the same sheet as the terminal
+   body. No accent, no glow, no pulse. */
 .leaf-frame.pane-selected {
-  box-shadow:
-    inset 0 0 0 1px color-mix(in oklab, var(--foreground) 26%, transparent),
-    0 1px 2px rgb(0 0 0 / 0.45);
-}
-
-[data-dnd-root]:not(.dnd-active) .leaf-frame.pane-selected .pane-drag-handle {
-  background: var(--foreground);
-  border-bottom-color: color-mix(in oklab, var(--foreground) 40%, var(--background));
-}
-
-/* Child overrides so tabs + chrome buttons read against the inverted
-   header. Tailwind utilities resolve to 1-class selectors (0,1,0); these
-   compound selectors win on specificity without !important. */
-[data-dnd-root]:not(.dnd-active) .leaf-frame.pane-selected .pane-drag-handle .pane-header-tab {
-  color: color-mix(in oklab, var(--background) 72%, var(--foreground));
-}
-/* Idle tabs keep a faint resting chip against the inverted (bright) header
-   so they read as tabs even when not hovered/active — the dark-header
-   counterpart is TabItem's resting `bg-hover`. Scoped to
-   `.text-foreground-subtle` so the warning/success-tinted tabs and the
-   active tab (both of which paint their own background) stay untouched.
-   Placed before the :hover rule so hover's stronger fill wins the
-   equal-specificity tie. */
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-selected
-  .pane-drag-handle
-  .pane-header-tab.text-foreground-subtle {
-  background: color-mix(in oklab, var(--background) 8%, transparent);
-}
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-selected
-  .pane-drag-handle
-  .pane-header-tab:hover {
-  background: color-mix(in oklab, var(--background) 14%, transparent);
-  color: var(--background);
-}
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-selected
-  .pane-drag-handle
-  .pane-header-tab.bg-selected,
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-selected
-  .pane-drag-handle
-  .pane-header-tab.text-foreground {
-  background: color-mix(in oklab, var(--background) 20%, transparent);
-  color: var(--background);
-}
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-selected
-  .pane-drag-handle
-  .pane-header-chrome-button {
-  color: color-mix(in oklab, var(--background) 58%, var(--foreground));
-}
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-selected
-  .pane-drag-handle
-  .pane-header-chrome-button:hover {
-  background: color-mix(in oklab, var(--background) 14%, transparent);
-  color: var(--background);
+  border-color: var(--pane-border-focus);
+  box-shadow: var(--pane-shadow-focus);
 }
 
 /* Dim the *header* of non-focused panes — and only when some pane IS
    focused. The :has() guard means a grid with no focused pane (e.g.,
    fresh app launch before any click) keeps every header at full
    brightness; the dim only kicks in once the user has "claimed" a
-   pane. Terminal bodies are never dimmed. */
+   pane. Must equal the body opacity below: header and body are one sheet,
+   and a mismatch would bring back a visibly different title bar. */
 [data-dnd-root]:has(.leaf-frame.pane-selected) .leaf-frame:not(.pane-selected) .pane-drag-handle {
-  opacity: 0.62;
+  opacity: 0.6;
+}
+
+/* Same rule for the terminal body: unfocused panes recede so the focused
+   one reads as "where typing goes". The body lives on the surface layer
+   (not the chrome frame), hence the separate `.surface-focused` marker.
+   Opacity only — compositor work, no repaint of the xterm canvas. Kept
+   legible enough to watch an agent stream from the corner of your eye. */
+.terminal-surface-layer:has(.terminal-surface-frame.surface-focused)
+  .terminal-surface-frame:not(.surface-focused)
+  .terminal-surface-body {
+  opacity: 0.6;
+}
+.terminal-surface-body {
+  transition: opacity 180ms ease-out;
 }
 .leaf-frame .pane-drag-handle {
   transition:
     opacity 180ms ease-out,
-    background 180ms ease-out,
-    border-bottom-color 180ms ease-out,
-    box-shadow 180ms ease-out;
+    background 180ms ease-out;
 }
 
 /* Unread-completed pane chrome — surfaced when the active tab's harness
@@ -544,10 +542,17 @@ body,
      to their new slots; they just don't ease/overshoot. */
   .leaf-frame,
   [data-dnd-root].dnd-active .leaf-frame:not(.pane-dragging):not(.surface-dragging-source),
-  [data-dnd-root].maximize-anim .terminal-surface-frame,
   .drop-zone-landing {
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
     transition-timing-function: linear !important;
+  }
+  /* No recede/zoom scale and no entrance: panes just appear in place. */
+  .leaf-frame:not(.pane-dragging):not(.surface-dragging-source) {
+    transform: none !important;
+  }
+  .leaf-frame.pane-entering {
+    animation: none !important;
   }
   .leaf-frame.pane-dragging,
   .terminal-surface-frame.surface-dragging-source {
@@ -568,10 +573,10 @@ body,
    colored stripes, glows, or accent borders; quiet bg shifts only.
    The dnd-active guard mirrors `.pane-selected`'s — the drag preview
    owns the visual while a drop is in flight. */
-[data-dnd-root]:not(.dnd-active)
-  .leaf-frame.pane-review-linked:not(.pane-selected)
-  .pane-drag-handle {
-  background: color-mix(in oklab, var(--foreground) 5%, transparent);
+[data-dnd-root]:not(.dnd-active) .leaf-frame.pane-review-linked .pane-drag-handle {
+  /* Opaque mix (the header paints the pane fill itself) matching the 3%
+     body tint below, so header and body stay one sheet. */
+  background: color-mix(in oklab, var(--foreground) 3%, var(--terminal-bg));
 }
 [data-dnd-root]:not(.dnd-active) .leaf-frame.pane-review-linked .terminal-chrome-body {
   /* Quiet body tint on every linked pane so the pair reads as one
@@ -585,9 +590,9 @@ body,
    reviews, all linked panes light up — acceptable for v1 and lets the
    user spot the linked set without per-pair JS. */
 [data-dnd-root]:has(.leaf-frame[data-review-linked="true"]:hover)
-  .leaf-frame[data-review-linked="true"]:not(.pane-selected)
+  .leaf-frame[data-review-linked="true"]
   .pane-drag-handle {
-  background: color-mix(in oklab, var(--foreground) 9%, transparent);
+  background: color-mix(in oklab, var(--foreground) 7%, var(--terminal-bg));
 }
 
 /* The Review Tether — the only visual cue for the linked-pair state.
@@ -772,17 +777,18 @@ body,
      pane-shrink note by `.drop-arrow`). Pure transform — no relayout, so xterm
      never refits. */
   transform: scale(var(--dnd-pane-shrink, 0.965));
-  /* Same curve/duration/property model as the base reflow above — the
-     frame is positioned with left/right/top/bottom, so we MUST animate
-     those four (not width/height) or the trailing edges shear during the
-     drag preview reflow. */
+  /* Same curve/property model as the base reflow above — the frame is
+     positioned with left/right/top/bottom, so we MUST animate those four
+     (not width/height) or the trailing edges shear during the drag preview
+     reflow. A touch quicker than an idle reflow: this one answers a pointer
+     that is still moving. */
   transition:
-    left 160ms var(--motion-ease),
-    right 160ms var(--motion-ease),
-    top 160ms var(--motion-ease),
-    bottom 160ms var(--motion-ease),
-    box-shadow 220ms ease,
-    transform 220ms var(--motion-ease);
+    left 200ms var(--pane-ease),
+    right 200ms var(--pane-ease),
+    top 200ms var(--pane-ease),
+    bottom 200ms var(--pane-ease),
+    box-shadow 240ms ease,
+    transform var(--pane-move) var(--pane-ease);
 }
 
 /* DRAGGING: the pane itself lifts and follows the cursor. No separate
@@ -832,56 +838,82 @@ body,
   }
 }
 
-/* Maximized pane fills the canvas completely (no gutter, no border, no
-   radius). The grid canvas itself owns the rounded outer edge — keeping a
-   pane-level border + radius here would draw a hairline rectangle inside
-   the canvas's rounded clip and read as a leftover frame around an
-   otherwise full-bleed terminal. */
+/* Maximized pane takes the whole grid area but stays a floating card: it
+   keeps the same gutter, radius, edge and shadow as any other pane, so
+   maximizing never turns the window into a full-bleed terminal. */
 .leaf-frame.pane-maximized {
-  left: 0 !important;
-  top: 0 !important;
-  right: 0 !important;
-  bottom: 0 !important;
+  left: var(--inset) !important;
+  top: var(--inset) !important;
+  right: var(--inset) !important;
+  bottom: var(--inset) !important;
   z-index: 30;
-  border-color: transparent;
-  border-radius: 0;
-  box-shadow: none;
 }
 
-/* During a maximize/restore toggle, extend the chrome's spring position
-   transition to the surface frame so the live xterm pixels grow/shrink in
-   lockstep with the chrome card. The base `.terminal-surface-frame` rule
-   below sets `transition: none` (intentional — surfaces normally jump on
-   layout changes to avoid resize lag against xterm's fitted geometry); this
-   class wins by source order while the maximize-anim window is open
-   (~240 ms) and reverts to the no-transition default once it closes. */
-[data-dnd-root].maximize-anim .terminal-surface-frame {
-  /* Mirror the unified `.leaf-frame` settle (160ms `--motion-ease`,
-     left/right/top/bottom) so the surface grows/shrinks in lockstep with
-     the chrome card during a maximize/restore — no spring overshoot. */
+/* ── Maximize / restore choreography ─────────────────────────────────
+   Two things move, on one clock:
+
+     1. The TARGET pane (`.pane-max-anim-target`, on its chrome frame and its
+        terminal surface) travels between its slot and the full grid over
+        `--pane-zoom`, lifted above its neighbours with a deeper shadow while
+        it is in flight.
+     2. Its SIBLINGS recede: they fade out and sink a hair as the target grows
+        over them, and come back up to meet it as it shrinks home.
+
+   `.maximize-anim` is stamped on the grid root for the length of a toggle
+   (`MAXIMIZE_ANIM_MS` in runtimeLayoutStore — keep it longer than
+   `--pane-zoom`, and than the sibling fade-in's delay + duration). */
+[data-dnd-root].maximize-anim .leaf-frame.pane-max-anim-target {
+  z-index: 30;
   transition:
-    left 160ms var(--motion-ease),
-    right 160ms var(--motion-ease),
-    top 160ms var(--motion-ease),
-    bottom 160ms var(--motion-ease);
+    left var(--pane-zoom) var(--pane-ease),
+    right var(--pane-zoom) var(--pane-ease),
+    top var(--pane-zoom) var(--pane-ease),
+    bottom var(--pane-zoom) var(--pane-ease),
+    border-color 180ms ease-out,
+    box-shadow 240ms ease;
+}
+[data-dnd-root].maximize-anim .terminal-chrome-frame.pane-max-anim-target {
+  box-shadow: var(--pane-shadow-lift);
 }
 
-/* Hide every leaf-frame that isn't the maximized one — both while a pane
-   is maximized AND for the duration of the restore animation. The chrome
-   layer (`.terminal-chrome-layer { z-index: 20 }`) sits above the surface
-   layer (`z-index: 1`), so without this the headers + frames of sibling
-   panes would paint on top of the maximized terminal — visible as
-   leftover header bars peeking around the maximized pane. The two
-   selectors cover both phases:
-     • `:has(.pane-maximized)` — steady maximized state + maximize phase.
-     • `.maximize-anim ... :not(.pane-max-anim-target)` — restore phase,
-       where `.pane-maximized` has already been removed from the in-flight
-       pane but its position is still springing back into its slot.
-   `.pane-max-anim-target` is set on the chrome AND surface of the pane
-   actually animating, so both halves of it stay painted while every
-   other pane is hidden. */
-[data-dnd-root]:has(.leaf-frame.pane-maximized) .leaf-frame:not(.pane-maximized),
+/* Restore: siblings rise back in. The short delay lets the target clear most
+   of the distance first (the curve is front-loaded), so sibling headers fade
+   in around the shrinking pane rather than on top of it — the chrome layer
+   sits above the whole surface layer, so an undelayed fade would ghost those
+   headers over the still-large terminal. */
 [data-dnd-root].maximize-anim .leaf-frame:not(.pane-max-anim-target) {
+  transition:
+    opacity 220ms ease-out 100ms,
+    transform var(--pane-zoom) var(--pane-ease);
+}
+
+/* Maximized (steady state + the maximize phase): siblings are faded out and
+   sunk. Outranks the restore rule above, so it wins while both match. The
+   terminal surfaces keep their own inline `visibility`; opacity is what
+   takes them out, which is compositor-only. */
+[data-dnd-root]:has(.leaf-frame.pane-maximized) .leaf-frame:not(.pane-maximized) {
+  opacity: 0;
+  transform: scale(0.97);
+  transition:
+    opacity 140ms ease-out,
+    transform var(--pane-zoom) var(--pane-ease);
+}
+/* Chrome frames also drop out of hit-testing/paint once the fade is done:
+   their headers would otherwise sit, invisible but live, above the maximized
+   terminal. The delayed `visibility` flip is what lets the fade play first;
+   on restore it flips back immediately (the restore rule lists no
+   `visibility` transition). */
+[data-dnd-root]:has(.leaf-frame.pane-maximized) .terminal-chrome-frame:not(.pane-maximized) {
+  visibility: hidden;
+  transition:
+    opacity 140ms ease-out,
+    transform var(--pane-zoom) var(--pane-ease),
+    visibility 0s linear 140ms;
+}
+
+/* Divider grips come back once the grid has settled, not mid-flight over the
+   shrinking pane. */
+[data-dnd-root].maximize-anim .pane-divider {
   visibility: hidden;
 }
 
@@ -895,6 +927,25 @@ body,
   box-shadow: none;
   transition: none;
   container-type: inline-size;
+}
+
+/* The live terminal travels WITH its chrome frame. `.surface-motion` is set
+   by <TerminalSurfaceHost> once a surface has been on screen for a frame, so
+   every reflow of a pane the user can see (split, close, swap, layout change)
+   moves header and contents on the same curve — without it the frame glides
+   while the terminal teleports, which is the single cheapest-looking thing a
+   tiling grid can do. A surface that is only now being shown (tab switch,
+   project switch) does not have the class yet and lands directly on its rect
+   instead of flying in from wherever it was last parked. xterm is not refit
+   per frame: the resize pump debounces the stream and commits once on
+   `transitionend` (see terminal-pane.tsx). The divider-drag / window-resize
+   rule above (`transition: none`) outranks this, so those stay 1:1. */
+.terminal-surface-frame.surface-motion {
+  transition:
+    left var(--pane-move) var(--pane-ease),
+    right var(--pane-move) var(--pane-ease),
+    top var(--pane-move) var(--pane-ease),
+    bottom var(--pane-move) var(--pane-ease);
 }
 
 /* Source surface during a drag: rides the same `--drag-dx`/`--drag-dy`
@@ -928,7 +979,9 @@ body,
 
 .terminal-surface-body {
   position: absolute;
-  top: 28px;
+  /* Header height (h-8). Flush, not overlapping: the header is the same
+     colour as the body, so nothing may show through a translucent one. */
+  top: 32px;
   right: 1px;
   bottom: 1px;
   left: 1px;
@@ -957,19 +1010,32 @@ body,
   pointer-events: none;
 }
 
-/* Header: matches the pane's rounded top corners and the subtle gradient.
-   Background is a small top-down sheen on `--surface-raised` so the header
-   reads as a shallow lift over the pane body on any theme — replaces the
-   hardcoded `#141418 → #0d0d0f` dark-only gradient. */
+/* Header: not a title bar. It paints the same flat fill as the terminal
+   body below it and carries no divider line, so title, tabs and window
+   controls sit directly on the pane's own sheet. */
 .pane-drag-handle {
-  border-top-left-radius: var(--pane-radius);
-  border-top-right-radius: var(--pane-radius);
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklab, var(--surface-raised) 92%, #000) 0%,
-    var(--surface-raised) 100%
-  );
-  border-bottom: 1px solid var(--border-subtle);
+  border-top-left-radius: calc(var(--pane-radius) - 1px);
+  border-top-right-radius: calc(var(--pane-radius) - 1px);
+  background: var(--terminal-bg);
+}
+
+/* Harness logos in the pane title are monochrome: they take the title's
+   text tone (which already carries waiting / completed state) instead of
+   their brand colours, so the header stays plain text on the sheet. */
+.pane-header-tab > svg path {
+  fill: currentColor;
+}
+
+/* Window controls stay out of the way until the pane is hovered or
+   focused — at rest the header reads as just the title. */
+.pane-header-controls {
+  opacity: 0.45;
+  transition: opacity 150ms ease-out;
+}
+.leaf-frame:hover .pane-header-controls,
+.leaf-frame.pane-selected .pane-header-controls,
+.pane-header-controls:focus-within {
+  opacity: 1;
 }
 
 .terminal-pane-shell {
@@ -1771,6 +1837,28 @@ body,
   }
 }
 
+/* Cover shown over a pane while a session parked since the last reboot is
+   brought back on first visit (terminal-pane.tsx, `waking`). Opaque, so the
+   empty xterm underneath never shows; the cobweb in the corner breathes
+   slowly to say "working" without a spinner. */
+.pane-waking {
+  animation: pane-waking-in 180ms ease-out backwards;
+}
+.pane-waking__web {
+  animation: grid-skeleton-breathe 2.4s ease-in-out infinite;
+}
+@keyframes pane-waking-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pane-waking,
+  .pane-waking__web {
+    animation: none;
+  }
+}
+
 @keyframes wiggle {
   0%,
   100% {
@@ -1805,6 +1893,52 @@ body,
 .harness-pulse {
   animation: harness-pulse 1.1s ease-in-out infinite;
   transform-origin: center;
+}
+
+/* Working indicator on a pane tab: three dots rolling in a wave, the
+   "typing…" idiom. Monochrome (`currentColor`) so it follows the tab's own
+   text tone and adds
+   no accent color to the chrome. Transform + opacity only, so it never
+   triggers layout or repaints the xterm canvas below. */
+.tab-working-dots {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 3px;
+  height: 10px;
+  padding-inline: 2px;
+}
+.tab-working-dots > i {
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.35;
+  animation: tab-working-dot 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.tab-working-dots > i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.tab-working-dots > i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+@keyframes tab-working-dot {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0) scale(0.85);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-working-dots > i {
+    animation: none;
+    opacity: 0.8;
+  }
 }
 
 .no-scrollbar {
@@ -1869,6 +2003,30 @@ body,
 .os-theme-raum--hidden {
   visibility: hidden;
   pointer-events: none;
+}
+
+/*
+ * Breathing room between the pane edge and the terminal cells. The padding
+ * must live on `.xterm` itself: FitAddon subtracts this element's padding
+ * when it computes cols/rows, so the grid tmux is told about stays exact.
+ * (Padding on the host div would be counted as usable space and clip the
+ * last row/column.) No right padding — FitAddon already reserves a 14px
+ * scrollbar gutter there, which we hide, so the right edge has its margin.
+ */
+.terminal-pane-shell .xterm {
+  padding: 8px 0 8px 10px;
+}
+
+/*
+ * xterm.js v6 ships `.xterm .xterm-viewport { background-color: #000 }` and
+ * only themes the inner scrollable element + canvas. The viewport spans the
+ * whole `.xterm` padding box, so without this the padding above reads as a
+ * black frame around the cells — and turns the pane header into a visible
+ * bar. Paint it with the pane's own fill so header, padding and cells are
+ * one sheet.
+ */
+.terminal-pane-shell .xterm .xterm-viewport {
+  background-color: var(--terminal-bg);
 }
 
 /*
@@ -2020,7 +2178,7 @@ body,
   position: relative;
   flex: 1;
   padding: 3px;
-  background: var(--selected, var(--background));
+  background: transparent;
   overflow: hidden;
 }
 .raum-mock__pane {
@@ -2031,8 +2189,8 @@ body,
   padding: 7px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: color-mix(in oklab, var(--background) 92%, var(--foreground) 4%);
-  box-shadow: inset 0 1px 0 color-mix(in oklab, var(--foreground) 6%, transparent);
+  background: var(--terminal-bg);
+  box-shadow: var(--pane-shadow);
   transform-origin: center;
   overflow: hidden;
   will-change: left, top, width, height, opacity, transform;

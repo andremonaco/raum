@@ -203,40 +203,40 @@ export const UpdatesSection: Component = () => {
   };
 
   return (
-    <div class="flex flex-col gap-4">
+    <div class="flex flex-col gap-8">
       {/* Current version */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Installed</h4>
-        <div class="flex items-center justify-between rounded border border-border bg-card/30 px-3 py-2">
+      <div class="flex flex-col gap-3">
+        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Installed</h4>
+        <div class="flex items-center justify-between rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
           <div class="min-w-0 flex-1">
-            <p class="text-xs text-foreground">Current version</p>
-            <p class="text-[10px] text-muted-foreground">The version of raum you're running.</p>
+            <p class="text-[13px] text-foreground">Current version</p>
+            <p class="text-xs text-muted-foreground">The version of raum you're running.</p>
           </div>
-          <code class="shrink-0 rounded bg-background px-2 py-0.5 font-mono text-[11px] text-foreground">
+          <code class="shrink-0 rounded bg-background px-2 py-0.5 font-mono text-[13px] text-foreground">
             {currentVersion() ?? "…"}
           </code>
         </div>
       </div>
 
       {/* Check + install */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Updates</h4>
-        <div class="flex flex-col gap-2 rounded border border-border bg-card/30 px-3 py-2">
+      <div class="flex flex-col gap-3">
+        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Updates</h4>
+        <div class="flex flex-col gap-2 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
           <div class="flex items-center justify-between gap-3">
             <div class="min-w-0 flex-1">
               <Show when={phase().kind === "idle" || phase().kind === "checking"}>
-                <p class="text-xs text-foreground">
+                <p class="text-[13px] text-foreground">
                   {phase().kind === "checking"
                     ? "Contacting GitHub Releases…"
                     : "Check for a newer build."}
                 </p>
-                <p class="text-[10px] text-muted-foreground">
+                <p class="text-xs text-muted-foreground">
                   Every update is verified before it's installed, so you only get genuine releases.
                 </p>
               </Show>
               <Show when={phase().kind === "up-to-date"}>
-                <p class="text-xs text-success">raum is up to date.</p>
-                <p class="text-[10px] text-muted-foreground">
+                <p class="text-[13px] text-success">raum is up to date.</p>
+                <p class="text-xs text-muted-foreground">
                   You're running the latest published release.
                 </p>
               </Show>
@@ -252,11 +252,11 @@ export const UpdatesSection: Component = () => {
                   };
                   return (
                     <>
-                      <p class="text-xs text-foreground">
+                      <p class="text-[13px] text-foreground">
                         Update available:{" "}
                         <span class="font-mono text-warning">{p.update.version}</span>
                       </p>
-                      <p class="text-[10px] text-muted-foreground">
+                      <p class="text-xs text-muted-foreground">
                         {canSelfUpdate()
                           ? `Released ${
                               p.update.date ?? "recently"
@@ -264,13 +264,13 @@ export const UpdatesSection: Component = () => {
                           : fallbackCopy()}
                       </p>
                       <Show when={!canSelfUpdate() && installFlavor() === "homebrew"}>
-                        <div class="mt-2 flex items-center gap-2 rounded border border-border bg-background px-2 py-1">
-                          <code class="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
+                        <div class="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-2 py-1">
+                          <code class="min-w-0 flex-1 truncate font-mono text-[13px] text-foreground">
                             {BREW_UPGRADE_COMMAND}
                           </code>
                           <button
                             type="button"
-                            class="shrink-0 rounded border border-border bg-card/30 px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent"
+                            class="shrink-0 rounded-xl border border-border-subtle bg-card/40 px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
                             onClick={() => void copyBrewCommand()}
                             title={brewCopied() ? "Copied to clipboard" : "Copy to clipboard"}
                           >
@@ -289,7 +289,7 @@ export const UpdatesSection: Component = () => {
                   const pct = progressPct();
                   return (
                     <>
-                      <p class="text-xs text-foreground">
+                      <p class="text-[13px] text-foreground">
                         Downloading {p.update.version}
                         {pct !== null ? ` — ${pct}%` : "…"}
                       </p>
@@ -311,8 +311,10 @@ export const UpdatesSection: Component = () => {
                   if (p.kind !== "installed") return null;
                   return (
                     <>
-                      <p class="text-xs text-success">Installed {p.version} — ready to relaunch.</p>
-                      <p class="text-[10px] text-muted-foreground">
+                      <p class="text-[13px] text-success">
+                        Installed {p.version} — ready to relaunch.
+                      </p>
+                      <p class="text-xs text-muted-foreground">
                         Your terminals and running agents will come back exactly where they left
                         off.
                       </p>
@@ -326,8 +328,8 @@ export const UpdatesSection: Component = () => {
                   if (p.kind !== "error") return null;
                   return (
                     <>
-                      <p class="text-xs text-destructive">Update failed</p>
-                      <p class="text-[10px] text-muted-foreground" title={p.message}>
+                      <p class="text-[13px] text-destructive">Update failed</p>
+                      <p class="text-xs text-muted-foreground" title={p.message}>
                         {p.message}
                       </p>
                     </>
@@ -344,7 +346,7 @@ export const UpdatesSection: Component = () => {
                     return (
                       <button
                         type="button"
-                        class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-[10px] text-warning transition-colors hover:bg-warning/20 disabled:pointer-events-none disabled:opacity-45"
+                        class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20 disabled:pointer-events-none disabled:opacity-45"
                         onClick={() => void runInstall()}
                         disabled={isBusy()}
                       >
@@ -355,7 +357,7 @@ export const UpdatesSection: Component = () => {
                   return (
                     <button
                       type="button"
-                      class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-[10px] text-warning transition-colors hover:bg-warning/20"
+                      class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20"
                       onClick={() => void openReleasePage(p.update.version)}
                     >
                       View release
@@ -366,7 +368,7 @@ export const UpdatesSection: Component = () => {
               <Show when={phase().kind === "installed"}>
                 <button
                   type="button"
-                  class="rounded-md border border-success/40 bg-success/10 px-2 py-0.5 text-[10px] text-success transition-colors hover:bg-success/20 disabled:pointer-events-none disabled:opacity-45"
+                  class="rounded-md border border-success/40 bg-success/10 px-2 py-0.5 text-xs text-success transition-colors hover:bg-success/20 disabled:pointer-events-none disabled:opacity-45"
                   onClick={() => void runRelaunch()}
                   disabled={relaunching()}
                 >
@@ -382,7 +384,7 @@ export const UpdatesSection: Component = () => {
                 <Show when={installFlavor() === "homebrew"}>
                   <button
                     type="button"
-                    class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-[10px] text-warning transition-colors hover:bg-warning/20"
+                    class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20"
                     onClick={() => void copyBrewCommand()}
                     title={BREW_UPGRADE_COMMAND}
                   >
@@ -391,7 +393,7 @@ export const UpdatesSection: Component = () => {
                 </Show>
                 <button
                   type="button"
-                  class="rounded-md border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent"
+                  class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
                   onClick={() => void openLatestRelease()}
                 >
                   View latest release
@@ -399,7 +401,7 @@ export const UpdatesSection: Component = () => {
               </Show>
               <button
                 type="button"
-                class="rounded border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+                class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
                 onClick={() => void runCheck()}
                 disabled={isBusy() || relaunching()}
               >
@@ -411,8 +413,8 @@ export const UpdatesSection: Component = () => {
       </div>
 
       {/* Preference */}
-      <div class="flex flex-col gap-1.5">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Behaviour</h4>
+      <div class="flex flex-col gap-3">
+        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Behaviour</h4>
         <div class="flex flex-col gap-1">
           <ToggleRow
             label="Check for updates on launch"

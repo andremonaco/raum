@@ -48,6 +48,44 @@ pub async fn reply_permission(
     deliver_permission_decision(&app, args.session_id.as_deref(), &args.request_id, decision).await
 }
 
+/// Tell the webview a permission request is gone without it having
+/// answered: collected by the socket server, or dropped because the user
+/// aborted the turn in the pane. The frontend drops its pending entry and
+/// dismisses the session's armed "needs input" banner.
+pub(crate) fn emit_permission_expired<R: Runtime>(
+    app: &AppHandle<R>,
+    session_id: Option<&str>,
+    permission_key: &str,
+) {
+    let payload = serde_json::json!({
+        "session_id": session_id,
+        "permission_key": permission_key,
+    });
+    if let Err(e) = app.emit("permission-expired", &payload) {
+        warn!(error = %e, "permission-expired emit failed");
+    }
+}
+
+/// Tell the webview a permission request was answered (or is no longer
+/// parked at all), whoever answered it: the rail, a toast, the OS
+/// notification's Allow/Deny action, or the harness's own UI. The webview
+/// only clears the entries it answered itself, so without this a request
+/// answered anywhere else keeps its Allow/Deny row and resurfaces — ahead
+/// of the live one — the next time the session blocks.
+pub(crate) fn emit_permission_resolved<R: Runtime>(
+    app: &AppHandle<R>,
+    session_id: Option<&str>,
+    permission_key: &str,
+) {
+    let payload = serde_json::json!({
+        "session_id": session_id,
+        "permission_key": permission_key,
+    });
+    if let Err(e) = app.emit("permission-resolved", &payload) {
+        warn!(error = %e, "permission-resolved emit failed");
+    }
+}
+
 /// Demote the state machine Waiting → Working so the NEXT
 /// `PermissionRequest` produces a visible state transition. Without this,
 /// the machine gets stuck at Waiting and every follow-up request is a
@@ -99,6 +137,7 @@ pub async fn deliver_permission_decision<R: Runtime>(
     if let Some(session_id) = session_id {
         match deliver_decision(&state.harness_runtimes, session_id, request_id, decision).await {
             Ok(true) => {
+                emit_permission_resolved(app, Some(session_id), request_id);
                 demote_after_reply(app, session_id);
                 info!(
                     request_id,
@@ -140,6 +179,7 @@ pub async fn deliver_permission_decision<R: Runtime>(
     let key = PendingKey::new(session_id.map(str::to_string), request_id.to_string());
     match pending.reply(&key, decision.wire_tag()).await {
         Ok(()) => {
+            emit_permission_resolved(app, session_id, request_id);
             // Only the LAST parked request unblocks the session: Claude
             // Code prompts for parallel tool calls concurrently, and
             // demoting on the first answer would hide the sibling prompt
@@ -161,7 +201,9 @@ pub async fn deliver_permission_decision<R: Runtime>(
             // Benign — the request was either already answered, or
             // raum was restarted between fire and reply. The webview
             // can dismiss the notification; we return `false` so it
-            // knows nothing was delivered.
+            // knows nothing was delivered. Whatever surface still shows
+            // the request is stale by definition, so clear it everywhere.
+            emit_permission_resolved(app, session_id, request_id);
             Ok(false)
         }
         Err(e) => {
