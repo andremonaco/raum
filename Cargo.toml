@@ -14,7 +14,7 @@ license = "MIT"
 authors = ["raum contributors"]
 repository = "https://github.com/andremonaco/raum"
 homepage = "https://github.com/andremonaco/raum"
-rust-version = "1.85"
+rust-version = "1.90"
 
 [workspace.lints.rust]
 # `deny` (not `forbid`) so narrowly scoped `#[allow(unsafe_code)]` escape hatches
@@ -38,6 +38,11 @@ doc_markdown = "allow"
 similar_names = "allow"
 too_many_lines = "allow"
 unnecessary_wraps = "allow"
+# Rust 1.88 stabilised let-chains, so with `rust-version = "1.90"` clippy asks
+# for every nested `if let` to be collapsed into one. That is ~35 purely
+# stylistic rewrites across files several feature branches are editing; allowed
+# until they have landed, then drop this line and run `cargo clippy --fix`.
+collapsible_if = "allow"
 needless_pass_by_value = "allow"
 return_self_not_must_use = "allow"
 redundant_closure_for_method_calls = "allow"

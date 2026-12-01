@@ -102,7 +102,7 @@ Remappable in Settings → Keybindings, or directly in `~/.config/raum/keybindin
 ## Build from source
 
 ```sh
-# prerequisites: Rust stable (1.85+), bun, tmux 3.2+, git 2.30+, Task (https://taskfile.dev)
+# prerequisites: Rust stable (1.90+), bun, tmux 3.2+, git 2.30+, Task (https://taskfile.dev)
 git clone https://github.com/andremonaco/raum.git
 cd raum
 

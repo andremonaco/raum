@@ -9,7 +9,7 @@
 | Layer | Technology |
 |---|---|
 | Desktop shell | Tauri v2 |
-| Backend language | Rust (edition 2024, MSRV 1.85, stable) |
+| Backend language | Rust (edition 2024, MSRV 1.90, stable) |
 | Frontend framework | Solid.js + TypeScript (ES2022) |
 | Frontend build | Vite + bun |
 | Styling | Tailwind CSS + Kobalte UI primitives + CVA |
