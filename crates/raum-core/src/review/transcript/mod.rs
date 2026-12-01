@@ -33,6 +33,8 @@ use std::time::Duration;
 
 use crate::agent::AgentKind;
 
+mod activity;
+mod assistant;
 mod claude;
 mod codex;
 mod conversation;
@@ -46,6 +48,7 @@ mod tests;
 // `crate::review::transcript::clean_claude_user_text` must keep
 // resolving after the split.
 pub(crate) use claude::clean_claude_user_text;
+pub(crate) use claude::encode_cwd_for_claude;
 pub use conversation::{
     ConversationMessage, ConversationRole, read_conversation_from_disk, read_opencode_conversation,
 };
@@ -263,6 +266,65 @@ pub fn read_session_user_prompts_for_id(
     };
     cap_in_place(&mut prompts);
     prompts
+}
+
+/// The closing assistant message of the harness session `harness_session_id`,
+/// or — when raum never learned that id — of the newest session in `cwd`.
+///
+/// Best-effort and file-backed only: OpenCode (HTTP store) and Shell return
+/// `None`. Blocking; call from `spawn_blocking`.
+pub fn read_last_assistant_message(
+    kind: AgentKind,
+    cwd: &Path,
+    home_dir: &Path,
+    harness_session_id: Option<&str>,
+) -> Option<String> {
+    match kind {
+        AgentKind::ClaudeCode => {
+            let path = harness_session_id
+                .and_then(|id| claude_transcript_path_for_id(cwd, home_dir, id))
+                .or_else(|| claude::discover_claude_code_transcript(cwd, home_dir))?;
+            assistant::last_claude_assistant_message(&path)
+        }
+        AgentKind::Codex => {
+            let path = harness_session_id
+                .and_then(|id| codex_transcript_path_for_id(cwd, home_dir, id))
+                .or_else(|| codex::discover_codex_transcript(cwd, home_dir))?;
+            assistant::last_codex_assistant_message(&path)
+        }
+        AgentKind::OpenCode | AgentKind::Shell => None,
+    }
+}
+
+/// Shell commands run by Claude Code sessions in any of `cwds` (a project
+/// root and its worktrees), newest transcripts first, from at most
+/// `max_files` transcripts. Blocking.
+///
+/// Claude Code only: its transcripts are grouped by directory, so "this
+/// project's chats" is a directory listing. Codex rollouts are grouped by
+/// date and would need every file opened to find a project's.
+pub fn project_shell_commands(cwds: &[PathBuf], home_dir: &Path, max_files: usize) -> Vec<String> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = cwds
+        .iter()
+        .filter_map(|cwd| claude::encode_cwd_for_claude(cwd))
+        .map(|encoded| home_dir.join(".claude").join("projects").join(encoded))
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files
+        .iter()
+        .take(max_files)
+        .flat_map(|(_, path)| activity::claude_shell_commands(path))
+        .collect()
+}
+
+/// Shell commands of one Codex rollout. Exposed for callers that already
+/// know the rollout path.
+pub fn codex_rollout_shell_commands(path: &Path) -> Vec<String> {
+    activity::codex_shell_commands(path)
 }
 
 /// Direct path lookup for a Claude Code session by its UUID. Returns

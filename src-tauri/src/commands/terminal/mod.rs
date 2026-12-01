@@ -17,6 +17,7 @@
 
 use raum_core::config::XTERM_SCROLLBACK_LINES;
 
+mod background;
 mod bridge;
 mod entry;
 mod helpers;
@@ -51,6 +52,7 @@ pub(super) const SNAPSHOT_REPLAY_CHUNK_BYTES: usize = 32 * 1024;
 // Public surface — the same names that used to live at the root of
 // `commands::terminal` so `lib.rs`, `agent_hydrate.rs`, `worktree.rs`,
 // `project.rs`, and `state.rs` keep resolving without edits.
+pub use background::terminal_spawn_background;
 pub(crate) use entry::emit_terminal_session_upserted;
 pub(crate) use helpers::now_unix_millis;
 pub use io::{terminal_paste_paths, terminal_paste_text, terminal_send_keys};
@@ -77,6 +79,9 @@ pub use spawn::terminal_spawn;
 // `commands::terminal::<name>`, which makes Tauri's `generate_handler!` macro
 // look up `commands::terminal::__cmd__<name>` — so the dispatcher modules
 // must be re-exported from this `mod.rs` alongside their public function.
+#[doc(hidden)]
+pub use background::__cmd__terminal_spawn_background;
+pub use background::__tauri_command_name_terminal_spawn_background;
 #[doc(hidden)]
 pub use io::{__cmd__terminal_paste_paths, __cmd__terminal_paste_text, __cmd__terminal_send_keys};
 pub use io::{

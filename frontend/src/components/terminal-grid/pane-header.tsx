@@ -32,7 +32,9 @@ import {
   PlusGlyph,
   RestoreGlyph,
 } from "./glyphs";
+import { DoppelMark, doppelItemForSessions } from "../doppel-mark";
 import { startReviewFromDrop } from "./review-spawn";
+import { PaneUsage } from "./pane-usage";
 import { TabItem } from "./tab-item";
 import { type PaneHeaderProps } from "./types";
 import { getScopedProjection, requestTerminalKill, zoneToDirection } from "./utils";
@@ -248,6 +250,14 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
             class="mr-0.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-success"
           />
         </Show>
+        <DoppelMark
+          item={doppelItemForSessions([
+            props.tabs.find((t) => t.id === props.activeTabId)?.sessionId,
+          ])}
+          titled
+          class="mr-0.5"
+        />
+        <PaneUsage sessionId={props.tabs.find((t) => t.id === props.activeTabId)?.sessionId} />
         <ChromeButton
           label="Minimize to dock"
           onClick={(e) => {

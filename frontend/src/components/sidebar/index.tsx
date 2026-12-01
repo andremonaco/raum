@@ -40,7 +40,9 @@ import { useKeymapAction } from "../../lib/keymapContext";
 import { sidebarHidden } from "../../lib/sidebarVisibility";
 import { Scrollable } from "../ui/scrollable";
 import { SIDEBAR_COLLAPSED_PX } from "./constants";
+import { Doppel } from "./doppel";
 import { ResizeHandle } from "./resize-handle";
+import { UsageStrip } from "./usage-strip";
 import { WorktreeAccordion } from "./worktree-accordion";
 
 // Re-exported so consumers that imported from `./components/sidebar` (e.g.
@@ -144,6 +146,7 @@ export const Sidebar: Component = () => {
         {/* dimmed to foreground-dim when 0 — identical semantics to the global widget */}
         {/* so users build one visual vocabulary across the whole UI.             */}
         <Show when={collapsed()}>
+          <Doppel project={activeProject()} compact />
           <Scrollable class="flex flex-col py-1 animate-in fade-in-0 duration-200">
             <Show when={activeProject()}>
               {(project) => {
@@ -264,6 +267,8 @@ export const Sidebar: Component = () => {
             class="flex min-h-0 flex-1 flex-col animate-in fade-in-0 duration-200"
             style={{ width: `${width()}px` }}
           >
+            {/* Doppel sits above it: one dot + a few words; its thread opens beside. */}
+            <Doppel project={activeProject()} />
             <WorktreeAccordion
               project={activeProject()}
               createOpen={createModalSlug() !== null && createModalSlug() === activeProject()?.slug}
@@ -277,6 +282,9 @@ export const Sidebar: Component = () => {
             onCommit={commitWidth}
             onDragChange={setDragging}
           />
+        </Show>
+        <Show when={!collapsed()}>
+          <UsageStrip />
         </Show>
       </aside>
     </Show>

@@ -73,6 +73,7 @@ const CATEGORY_BY_ACTION: Record<string, Category> = {
   "reset-harness": "Panes",
   "new-tab-same-harness": "Panes",
   "toggle-sidebar": "Chrome",
+  "open-doppel": "Chrome",
   "toggle-quick-fire": "Chrome",
   "focus-quick-fire": "Chrome",
   "global-search": "Chrome",

@@ -225,6 +225,7 @@ pub fn run() {
             commands::tmux_health::tmux_version_status,
             commands::tmux_health::tmux_version_dismiss,
             commands::terminal::terminal_spawn,
+            commands::terminal::terminal_spawn_background,
             commands::terminal::terminal_reattach,
             commands::terminal::terminal_provider_replace,
             commands::terminal::terminal_provider_replay,
@@ -318,6 +319,32 @@ pub fn run() {
             commands::github::review_gate_rerun,
             commands::github::review_gate_skip,
             commands::github::review_gate_log,
+            // Doppel — background observer + per-project gap ledger.
+            commands::doppel::doppel_get,
+            commands::doppel::doppel_set_enabled,
+            commands::doppel::doppel_set_harness,
+            commands::doppel::doppel_set_model,
+            commands::doppel::doppel_set_paused,
+            commands::doppel::doppel_item_dismiss,
+            commands::doppel::doppel_item_snooze,
+            commands::doppel::doppel_item_restore,
+            commands::doppel::doppel_item_started,
+            commands::doppel::doppel_run_now,
+            commands::doppel::doppel_send,
+            commands::doppel::doppel_mark_seen,
+            commands::doppel::doppel_rule_add,
+            commands::doppel::doppel_rule_remove,
+            commands::doppel::doppel_research,
+            commands::doppel::doppel_fix_plan,
+            commands::doppel::doppel_configure,
+            commands::doppel::doppel_global_rule_add,
+            commands::doppel::doppel_global_rule_remove,
+            commands::doppel::doppel_probe_set,
+            commands::doppel::doppel_knowledge_forget,
+            commands::doppel::doppel_lesson_forget,
+            commands::doppel::doppel_knowledge_add,
+            commands::doppel::doppel_study,
+            commands::doppel::doppel_dispatch_failed,
             commands::git_log,
             commands::git_commit_files,
             commands::git_diff_commit,
@@ -366,6 +393,11 @@ pub fn run() {
             // in-app install on distro-managed Linux `.deb` and fall back
             // to a "download from GitHub" link.
             commands::updater::updater_install_flavor,
+            // Harness usage readout + budgets (local transcript files only).
+            commands::usage::usage_report,
+            commands::usage::usage_refresh,
+            commands::usage::usage_session,
+            commands::usage::config_set_usage,
             // Devtools — opened via keyboard shortcut since the native
             // right-click "Inspect" entry is globally suppressed.
             commands::devtools::open_devtools,
@@ -463,6 +495,10 @@ pub fn run() {
             // service but focus-gated the same way; no `gh` runs until the
             // frontend subscribes.
             bootstrap_github_services(app);
+
+            // Harness usage readout. Lazy (no scan until the UI asks) and
+            // focus-gated like the GitHub services.
+            commands::usage::bootstrap(app);
 
             // §7.6 — bring up the hook-event UDS socket and bridge it into
             // the agent state machines. Failures here downgrade to the
@@ -614,6 +650,14 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
         // socket events — otherwise early transitions emitted before the
         // first `agent_spawn` call would be lost on the broadcast bus.
         commands::agent::ensure_bridge_running(app.handle(), &state.agent_events);
+        // Doppel listens on the same buses to journal prompts / finished turns.
+        let doppel = commands::doppel::DoppelService::new();
+        doppel.start(
+            app.handle(),
+            state.agent_events.tx.subscribe(),
+            state.agent_events.prompt_tx.subscribe(),
+        );
+        app.manage(doppel);
         (
             state.agent_events.tx.clone(),
             state.agent_events.prompt_tx.clone(),

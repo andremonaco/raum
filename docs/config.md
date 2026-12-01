@@ -47,6 +47,22 @@ auto_dock_inactive      = false     # dock tabs idle for auto_dock_inactive_days
 auto_dock_inactive_days = 1
 disclaim_tcc_responsibility = false # macOS TCC; see "macOS App Data prompts"
 
+[usage]                              # see docs/usage.md
+enabled                   = true
+warn_percent              = 80
+claude_probe              = true
+claude_probe_minutes      = 10
+codex_rate_limits         = true
+codex_rate_limits_minutes = 3
+claude_statusline         = false
+# [usage.claude-code]
+# five_hour_usd = 20.0
+# weekly_tokens = 500000000
+# [usage.prices."gpt-6.2-sol"]
+# input = 2.0
+# output = 10.0
+# cache_read = 0.1
+
 [keybindings]
 # overrides is an action-name -> accelerator map; see "keybindings.toml" below.
 [keybindings.overrides]
@@ -94,6 +110,33 @@ disclaim_tcc_responsibility = false # macOS TCC; see "macOS App Data prompts"
 | `keybindings.overrides`                   | `{}`                                                             | Accelerator overrides; see below. |
 | `commit.harness`                          | _unset_                                                          | Harness the sidebar "Commit & push" button spawns (`claude-code` / `codex` / `opencode`). Unset = first installed. |
 | `commit.<harness>.model` / `.effort`      | _unset_                                                          | Model and effort the commit agent runs for that harness (`commit.claude-code`, `commit.codex`, `commit.opencode`). Unset = raum's cheap tier: Claude `haiku` effort `low`, Codex `gpt-5.6-luna` reasoning `low`, OpenCode its default. A `--model` in that harness's `extra_flags` wins. |
+| `doppel.enabled`                          | `true`                                                           | Doppel (preview), the background agent that watches every project. Its keys may still change. On by default; set `false` to turn it off. See [Doppel](doppel.md). |
+| `doppel.harness`                          | _unset_                                                          | Harness triage runs on. Unset = the project's `agent_defaults.default`, else the first installed. |
+| `doppel.<harness>.model` / `.effort`      | _unset_                                                          | Triage model per harness. Unset = Claude `claude-haiku-5-5`, Codex `gpt-6-luna` reasoning `low`, OpenCode its default. |
+| `doppel.strong.harness` / `.model` / `.effort` | _unset_                                                     | The stronger agent Doppel dispatches. Unset = the triage harness on its own default model. |
+| `doppel.max_open`                         | `5`                                                              | Maximum live items per project. |
+| `doppel.quiet_secs`                       | `45`                                                             | Quiet time after a finished turn before Doppel looks. |
+| `doppel.plan_ceiling_percent`             | `85`                                                             | Doppel stops its routine work when this much of your plan is in use, as the harness reports it. `0` = never back off. |
+| `doppel.heartbeat_minutes`                | `30`                                                             | Minutes between watch polls per project. `0` disables the heartbeat. |
+| `doppel.ideas_days`                       | `0`                                                              | Days between timed improvement-idea looks by the stronger agent. `0` = never. |
+| `doppel.daily_run_cap`                    | `96`                                                             | Triage looks per rolling 24 h, shared by all projects and split by tempo. |
+| `doppel.daily_scout_cap`                  | `12`                                                             | Cheap online research scouts per rolling 24 h across all projects. `0` switches dependency research off. |
+| `doppel.daily_strong_cap`                 | `6`                                                              | Stronger-agent investigations per project per rolling 24 h. |
+| `doppel.research`                         | `"ask"`                                                          | May Doppel dispatch a read-only investigation: `auto` / `ask` / `off`. |
+| `doppel.fix`                              | `"ask"`                                                          | May Doppel dispatch a fix into a worktree: `auto` / `ask` / `off`. |
+| `doppel.observe`                          | `"ask"`                                                          | May Doppel run the read-only probes it proposes against the project's infrastructure: `auto` / `ask` (each probe is allowed once) / `off`. |
+| `doppel.auto_merge_dependabot`            | `"off"`                                                          | Merge green Dependabot PRs: `off` / `patch` / `minor`. |
+| `doppel.instructions`                     | `[]`                                                             | Standing instructions for every project. |
+| `doppel.muted`                            | `[]`                                                             | Watches switched off in every project (`ideas`, `sessions`, `pull_requests`, `ci`, `dependabot_prs`, `security_alerts`, `audit`, `deployments`, `issues`). |
+| `usage.enabled`                           | `true`                                                           | Read harness usage from local transcript files and show it in the sidebar. See [usage.md](usage.md). |
+| `usage.warn_percent`                      | `80`                                                             | Percent of a budget or plan window at which the readout turns to a warning (1–100). |
+| `usage.claude_probe`                      | `true`                                                           | Read Claude Code's exact plan windows with a tiny headless run (`rate_limit_event`; ~700 tokens, counted in the readout). Skipped for API-key logins. See [usage.md](usage.md). |
+| `usage.claude_probe_minutes`              | `10`                                                             | Minimum minutes between probes (min 5); probes run only while focused, after a Claude turn or without a fresh reading, or on refresh. |
+| `usage.codex_rate_limits`                 | `true`                                                           | Read Codex plan windows / spend limit / credits via `codex app-server` (no model call). |
+| `usage.codex_rate_limits_minutes`         | `3`                                                              | Minimum minutes between Codex reads (min 1). |
+| `usage.claude_statusline`                 | `false`                                                          | Opt-in: launch Claude Code panes with a status-line tap (exact per-chat context fill, free plan readings); your user-level status line is chained. |
+| `usage.<harness>.{five_hour,daily,weekly}_{tokens,usd}` | _unset_                            | Soft budget per harness (`usage.claude-code`, `usage.codex`, `usage.opencode`) for the rolling 5 h, the local calendar day, or the rolling 7 days. Tokens = input + output + cache writes (cache reads excluded); USD includes everything at list price. raum warns; it never stops a session. |
+| `usage.prices."<model>"`                  | _unset_                                                          | Price override in USD per million tokens: `input`, `output`, optional `cache_read`, `cache_write`, `cache_write_1h`. Wins over the built-in estimate table. |
 
 ### `[pull_requests.review_gate]`
 

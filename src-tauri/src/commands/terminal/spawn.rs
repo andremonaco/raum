@@ -121,12 +121,16 @@ pub async fn terminal_spawn<R: Runtime>(
     } else {
         None
     };
-    let harness_cmd = harness_launch_command_with_prompt_and_override(
+    let harness_cmd = crate::commands::usage::claude_overlay(
+        &state,
         args.kind,
-        extra_flags.as_deref(),
-        opencode_port,
-        args.initial_prompt.as_deref(),
-        args.model_override.as_ref(),
+        harness_launch_command_with_prompt_and_override(
+            args.kind,
+            extra_flags.as_deref(),
+            opencode_port,
+            args.initial_prompt.as_deref(),
+            args.model_override.as_ref(),
+        ),
     );
 
     let mgr_for_new = tmux.clone();

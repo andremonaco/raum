@@ -1,0 +1,2358 @@
+//! Pure ledger transitions. No IO, no clock — callers pass `now_ms`.
+//!
+//! Three sources mutate a ledger:
+//!
+//! 1. **The observer** — [`Ledger::apply_ops`], heavily guarded: capped,
+//!    de-duplicated against everything the user has already seen, and unable
+//!    to touch items the user closed.
+//! 2. **Session facts** — [`Ledger::note_prompt`] / [`Ledger::note_session_completed`].
+//!    Deterministic self-checkmarking that needs no model.
+//! 3. **The user** — dismiss / snooze / done / reopen.
+
+use sha2::{Digest, Sha256};
+
+use super::knowledge::ProbeStatus;
+use super::model::{
+    DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, Reported, Response, Rule, RunRecord,
+};
+use crate::agent::AgentKind;
+
+/// Open items older than this are retired: a gap nobody acted on for two
+/// weeks is noise, not a reminder.
+pub const ITEM_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+/// Closed items (done / dismissed / retired) kept as observer memory.
+pub const MAX_CLOSED_ITEMS: usize = 40;
+/// Run records are kept for this long — the daily caps count them, so
+/// they must outlive the 24 h window they are counted over.
+pub const RUN_HISTORY_MS: u64 = 48 * 60 * 60 * 1000;
+/// Backstop on the number of run records, far above any daily cap.
+pub const MAX_RUN_HISTORY: usize = 2000;
+/// The observer may add at most this many items per run, whatever the cap.
+pub const MAX_ADDS_PER_RUN: usize = 2;
+
+const MAX_TITLE_CHARS: usize = 90;
+const MAX_WHY_CHARS: usize = 320;
+const MAX_PROMPT_CHARS: usize = 1500;
+const MAX_NOTE_CHARS: usize = 240;
+const MAX_EVIDENCE: usize = 4;
+const MAX_EVIDENCE_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerLimits {
+    /// Maximum live (open / claimed / landed / snoozed) items.
+    pub max_open: usize,
+    /// Whether this run may add or remove standing instructions. Only a
+    /// turn the user started by writing to Doppel may — a background look
+    /// must never invent rules for the user.
+    pub allow_rules: bool,
+    /// Whether a probe Doppel proposes starts out allowed (the user set
+    /// "observe" to "on its own") instead of waiting for a click.
+    pub observe_auto: bool,
+    /// Whether this run may write or drop lessons: only the reflection
+    /// run, which is shown the outcomes a lesson has to rest on.
+    pub allow_lessons: bool,
+    /// The run read text written outside the project; what it adds is
+    /// marked [`DoppelItem::outside_input`].
+    pub outside_input: bool,
+}
+
+impl Default for LedgerLimits {
+    fn default() -> Self {
+        Self {
+            max_open: 5,
+            allow_rules: false,
+            observe_auto: false,
+            allow_lessons: false,
+            outside_input: false,
+        }
+    }
+}
+
+/// An open item the user has seen and left untouched this long is closed as
+/// ignored — silence is an answer.
+pub const IGNORE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// …and only after the inbox was opened on this many different days while
+/// the item was open.
+pub const SEEN_DAYS_TO_IGNORE: u32 = 3;
+/// A claimed or landed item nothing has happened to for this long goes back
+/// to open.
+pub const STUCK_AFTER_MS: u64 = 48 * 60 * 60 * 1000;
+/// Lines of permanent memory kept per project.
+pub const MAX_MEMORY: usize = 1000;
+/// Unanswered or rejected reports in one category, with none acted on,
+/// before Doppel stops raising that category on its own.
+pub const LEARN_REJECTED: usize = 3;
+/// With some acted on: this many rejected, outnumbering acted 4 to 1.
+pub const LEARN_REJECTED_MIXED: usize = 6;
+/// Only responses this recent count towards what Doppel concludes.
+pub const LEARN_WINDOW_MS: u64 = 60 * 24 * 60 * 60 * 1000;
+/// A watch Doppel switched off by itself is tried again after this long:
+/// interests change, and a mute nobody chose must not be forever.
+pub const LEARNED_MUTE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// Risks a full ledger of risks may still take on top of its cap.
+pub const MAX_RISK_OVERFLOW: usize = 5;
+pub const MAX_RULES: usize = 30;
+/// Lessons kept per project: few enough to read, and to stay true.
+pub const MAX_LESSONS: usize = 10;
+const MAX_LESSON_CHARS: usize = 200;
+/// New verdicts and quiet time before Doppel thinks its reports over again.
+pub const REFLECT_MIN_VERDICTS: usize = 3;
+pub const REFLECT_GAP_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+pub const REFLECT_MAX_GAP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const MAX_RULE_CHARS: usize = 240;
+/// Research report kept on an item.
+pub const MAX_RESEARCH_CHARS: usize = 8000;
+
+/// What one observer run did to the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApplyReport {
+    pub added: u32,
+    pub claimed: u32,
+    pub resolved: u32,
+    pub reopened: u32,
+    pub retired: u32,
+    /// Standing instructions added or removed.
+    pub rules: u32,
+    /// Facts learned or forgotten, probes proposed.
+    pub knowledge: u32,
+    /// Lessons written, reworded or dropped.
+    pub lessons: u32,
+    /// The lessons written or reworded by this run, to tell the user.
+    pub learned: Vec<String>,
+    /// Ops dropped by a guard (cap, duplicate, unknown id, …).
+    pub rejected: u32,
+    /// Ids of the items added by this run, in order.
+    pub added_ids: Vec<String>,
+    /// Items the triage model wants a stronger agent on.
+    pub escalations: Vec<Escalation>,
+}
+
+impl ApplyReport {
+    pub fn changed(&self) -> bool {
+        self.added
+            + self.claimed
+            + self.resolved
+            + self.reopened
+            + self.retired
+            + self.rules
+            + self.knowledge
+            + self.lessons
+            > 0
+    }
+}
+
+impl Ledger {
+    pub fn live_count(&self) -> usize {
+        self.items.iter().filter(|i| i.status.is_live()).count()
+    }
+
+    pub fn item_mut(&mut self, id: &str) -> Option<&mut DoppelItem> {
+        self.items.iter_mut().find(|i| i.id == id)
+    }
+
+    /// Apply the observer's ops. Unknown or disallowed ops are counted as
+    /// rejected and otherwise ignored — a cheap model's mistakes must never
+    /// corrupt the ledger or resurrect something the user closed.
+    pub fn apply_ops(&mut self, ops: &DoppelOps, limits: LedgerLimits, now_ms: u64) -> ApplyReport {
+        let mut report = ApplyReport::default();
+        for op in &ops.ops {
+            let applied = match op.op.trim().to_ascii_lowercase().as_str() {
+                "add" => {
+                    let id = ((report.added as usize) < MAX_ADDS_PER_RUN)
+                        .then(|| self.apply_add(op, limits, now_ms))
+                        .flatten();
+                    if let Some(id) = &id {
+                        report.added += 1;
+                        report.added_ids.push(id.clone());
+                        if let Some(mode) = op.mode.as_deref().and_then(EscalationMode::parse) {
+                            report.escalations.push(Escalation {
+                                item_id: id.clone(),
+                                mode,
+                            });
+                        }
+                    }
+                    id.is_some()
+                }
+                "escalate" => {
+                    let target = op
+                        .id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| {
+                            self.items
+                                .iter()
+                                .any(|i| i.id == *id && i.status == ItemStatus::Open)
+                        })
+                        .zip(op.mode.as_deref().and_then(EscalationMode::parse));
+                    if let Some((id, mode)) = target {
+                        report.escalations.push(Escalation {
+                            item_id: id.to_string(),
+                            mode,
+                        });
+                    }
+                    target.is_some()
+                }
+                "know" => {
+                    let id = self.fresh_id(op.note.as_deref().unwrap_or_default(), now_ms);
+                    let ok = self
+                        .knowledge
+                        .learn(
+                            id,
+                            op.kind.as_deref().unwrap_or_default(),
+                            op.note.as_deref().unwrap_or_default(),
+                            now_ms,
+                        )
+                        .is_some();
+                    report.knowledge += u32::from(ok);
+                    ok
+                }
+                "lesson" if limits.allow_lessons => {
+                    let text = clip(op.note.as_deref().unwrap_or_default(), MAX_LESSON_CHARS);
+                    let ok = self.write_lesson(
+                        op.id.as_deref(),
+                        op.kind.as_deref().unwrap_or_default(),
+                        &text,
+                        now_ms,
+                    );
+                    if ok {
+                        report.lessons += 1;
+                        report.learned.push(text);
+                    }
+                    ok
+                }
+                "unlesson" if limits.allow_lessons => {
+                    let ok = op
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| self.forget_lesson(id.trim()));
+                    report.lessons += u32::from(ok);
+                    ok
+                }
+                "forget" => {
+                    let ok = op
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| self.knowledge.forget(id.trim()));
+                    report.knowledge += u32::from(ok);
+                    ok
+                }
+                "probe" => {
+                    let command = op.prompt.as_deref().unwrap_or_default();
+                    let id = self.fresh_id(command, now_ms);
+                    let status = if limits.observe_auto {
+                        ProbeStatus::Allowed
+                    } else {
+                        ProbeStatus::Proposed
+                    };
+                    let ok = self
+                        .knowledge
+                        .propose_probe(
+                            id,
+                            command,
+                            op.note.as_deref().unwrap_or_default(),
+                            status,
+                            now_ms,
+                        )
+                        .is_some();
+                    report.knowledge += u32::from(ok);
+                    ok
+                }
+                "rule" if limits.allow_rules => {
+                    let ok = self
+                        .add_rule(
+                            op.note.as_deref().unwrap_or_default(),
+                            op.watch.as_deref(),
+                            now_ms,
+                        )
+                        .is_some();
+                    report.rules += u32::from(ok);
+                    ok
+                }
+                "unrule" if limits.allow_rules => {
+                    let ok = op
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| self.remove_rule(id.trim(), now_ms));
+                    report.rules += u32::from(ok);
+                    ok
+                }
+                "claim" => {
+                    let ok = self.apply_claim(op, now_ms);
+                    report.claimed += u32::from(ok);
+                    ok
+                }
+                "resolve" => {
+                    let ok = self.apply_close(op, ItemStatus::Done, now_ms);
+                    report.resolved += u32::from(ok);
+                    ok
+                }
+                "retire" => {
+                    let ok = self.apply_close(op, ItemStatus::Retired, now_ms);
+                    report.retired += u32::from(ok);
+                    ok
+                }
+                "reopen" => {
+                    let ok = self.apply_reopen(op, now_ms);
+                    report.reopened += u32::from(ok);
+                    ok
+                }
+                _ => false,
+            };
+            if !applied {
+                report.rejected += 1;
+            }
+        }
+        self.prune();
+        report
+    }
+
+    /// Returns the new item's id.
+    fn apply_add(&mut self, op: &DoppelOp, limits: LedgerLimits, now_ms: u64) -> Option<String> {
+        let title = clip(op.title.as_deref().unwrap_or_default(), MAX_TITLE_CHARS);
+        let why = clip(op.why.as_deref().unwrap_or_default(), MAX_WHY_CHARS);
+        let evidence: Vec<String> = op
+            .evidence
+            .iter()
+            .flatten()
+            .map(|e| clip(e, MAX_EVIDENCE_CHARS))
+            .filter(|e| !e.is_empty())
+            .take(MAX_EVIDENCE)
+            .collect();
+        // An item without a pointer is an opinion; the whole point of the
+        // ledger is that every row can be checked.
+        if title.is_empty() || why.is_empty() || evidence.is_empty() {
+            return None;
+        }
+        let sources: Vec<String> = op
+            .sources
+            .iter()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            // An ideas report is one text holding several ideas: they are
+            // told apart by their wording, never by the report they share.
+            .filter(|s| s.split(':').next() != Some(super::WATCH_IDEAS))
+            .take(8)
+            .collect();
+        let key = title_key(&title);
+        // The same title is already on the ledger.
+        if self
+            .items
+            .iter()
+            .any(|i| i.status.is_live() && title_key(&i.title) == key)
+        {
+            return None;
+        }
+        if sources.is_empty() {
+            // Nothing identifies what this is about but its wording, so a
+            // title the user turned down stays turned down.
+            let turned_down = self
+                .memory
+                .iter()
+                .any(|m| m.response.blocks_repeat() && title_key(&m.title) == key)
+                || self
+                    .items
+                    .iter()
+                    .any(|i| i.response().blocks_repeat() && title_key(&i.title) == key);
+            if turned_down {
+                return None;
+            }
+        } else {
+            // A watch report is identified by its source, not its wording:
+            // it is a duplicate while that occurrence is on the ledger, and
+            // unwanted while the occurrence the user turned down is still
+            // going on. Once the occurrence ends ([`Self::end_occurrence`])
+            // the same source may be raised again — a deploy that fails
+            // again next month is news.
+            let known = |source: &String| {
+                self.items
+                    .iter()
+                    .any(|i| i.status.is_live() && i.sources.contains(source))
+                    || self
+                        .memory
+                        .iter()
+                        .any(|m| m.response.blocks_repeat() && m.sources.contains(source))
+                    || self
+                        .items
+                        .iter()
+                        .any(|i| i.response().blocks_repeat() && i.sources.contains(source))
+            };
+            if sources.iter().any(known) {
+                return None;
+            }
+        }
+        let watch = non_empty(op.watch.as_deref());
+        let kind = ItemKind::parse(op.kind.as_deref().unwrap_or_default());
+        // Muted by what the item *is*, not only by the label it came with:
+        // a next step read off a session is an idea, and "no more ideas"
+        // has to cover it.
+        let category = match watch.as_deref() {
+            Some(w) => w,
+            None if kind == ItemKind::Next => super::WATCH_IDEAS,
+            None => super::WATCH_SESSIONS,
+        };
+        if self.is_muted(category) {
+            return None;
+        }
+        // Capacity last, so nothing is evicted for an add that is then
+        // refused. A full ledger must never swallow a risk: it takes the
+        // place of the oldest open item that is not one (a next step
+        // before a gap before a loose end), and when every slot is a risk
+        // it goes on top — bounded, so a runaway look cannot flood it.
+        if self.live_count() >= limits.max_open {
+            if kind != ItemKind::Risk {
+                return None;
+            }
+            let rank = |k: ItemKind| match k {
+                ItemKind::Next => 0,
+                ItemKind::Gap => 1,
+                _ => 2,
+            };
+            let evict = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.status == ItemStatus::Open && i.kind != ItemKind::Risk)
+                .min_by_key(|(_, i)| (rank(i.kind), i.created_at_ms))
+                .map(|(at, _)| at);
+            match evict {
+                Some(at) => {
+                    self.items[at].status = ItemStatus::Retired;
+                    self.items[at].note = Some("Made room for something more urgent.".to_string());
+                    self.items[at].updated_at_ms = now_ms;
+                }
+                None if self.live_count() >= limits.max_open + MAX_RISK_OVERFLOW => return None,
+                None => {}
+            }
+        }
+        let prompt = clip(op.prompt.as_deref().unwrap_or_default(), MAX_PROMPT_CHARS);
+        let item = DoppelItem {
+            id: self.fresh_id(&title, now_ms),
+            prompt: if prompt.is_empty() {
+                title.clone()
+            } else {
+                prompt
+            },
+            title,
+            why,
+            kind,
+            evidence,
+            worktree: non_empty(op.worktree.as_deref()),
+            watch,
+            sources,
+            status: ItemStatus::Open,
+            outside_input: limits.outside_input,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            ..DoppelItem::default()
+        };
+        let id = item.id.clone();
+        self.items.push(item);
+        Some(id)
+    }
+
+    /// Add a standing instruction. `watch`, when it names a known watch,
+    /// switches that watch off. Returns the rule id; `None` for empty text,
+    /// a duplicate, or a full rule list.
+    pub fn add_rule(&mut self, text: &str, watch: Option<&str>, now_ms: u64) -> Option<String> {
+        let text = clip(text, MAX_RULE_CHARS);
+        let key = title_key(&text);
+        if text.is_empty()
+            || self.rules.len() >= MAX_RULES
+            || self.rules.iter().any(|r| title_key(&r.text) == key)
+        {
+            return None;
+        }
+        let id = self.fresh_id(&text, now_ms);
+        self.rules.push(Rule {
+            id: id.clone(),
+            text,
+            watch: non_empty(watch).filter(|w| super::WATCHES.contains(&w.as_str())),
+            created_at_ms: now_ms,
+            learned: false,
+        });
+        Some(id)
+    }
+
+    /// Write a lesson, or reword the one with `id`. Refused when empty, a
+    /// duplicate, or the list is full — the reflection run is told to
+    /// reword or drop one first, so the list stays a short, current picture
+    /// instead of an ever-growing log.
+    fn write_lesson(&mut self, id: Option<&str>, kind: &str, text: &str, now_ms: u64) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let kind = match kind.trim() {
+            k @ ("values" | "avoids" | "habit") => k,
+            _ => "habit",
+        };
+        let id = id.map(str::trim).filter(|id| !id.is_empty());
+        if self
+            .lessons
+            .iter()
+            .any(|l| Some(l.id.as_str()) != id && title_key(&l.text) == title_key(text))
+        {
+            return false;
+        }
+        if let Some(lesson) = id.and_then(|id| self.lessons.iter_mut().find(|l| l.id == id)) {
+            if lesson.text == text && lesson.kind == kind {
+                return false;
+            }
+            lesson.text = text.to_string();
+            lesson.kind = kind.to_string();
+            lesson.updated_at_ms = now_ms;
+            return true;
+        }
+        if self.lessons.len() >= MAX_LESSONS {
+            return false;
+        }
+        let id = self.fresh_id(text, now_ms);
+        self.lessons.push(Lesson {
+            id,
+            text: text.to_string(),
+            kind: kind.to_string(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+        true
+    }
+
+    /// Items whose fix may have a pull request worth looking up: started
+    /// from Doppel, and not yet seen merged or closed.
+    pub fn awaits_fix_pr(&self) -> bool {
+        self.items.iter().any(|i| {
+            i.dispatched
+                && i.pr.as_ref().is_none_or(|pr| pr.state == "open")
+                && (i.status.is_live() || i.status == ItemStatus::Done)
+        })
+    }
+
+    /// Take note of the pull requests on Doppel's fix branches
+    /// (`doppel/<slug>-<item id>`). A merged one closes its item — that,
+    /// not a look's opinion, is what "done" means for a fix. Returns what
+    /// changed, per item, so the user can be told.
+    pub fn note_fix_prs(
+        &mut self,
+        prs: &[(String, FixPr)],
+        now_ms: u64,
+    ) -> Vec<(String, FixPrEvent)> {
+        let mut events = Vec::new();
+        for (branch, pr) in prs {
+            let Some(item) = self.items.iter_mut().find(|i| {
+                i.dispatched
+                    && branch
+                        .strip_prefix("doppel/")
+                        .is_some_and(|rest| rest == i.id || rest.ends_with(&format!("-{}", i.id)))
+            }) else {
+                continue;
+            };
+            let before = item.pr.clone();
+            if before.as_ref() == Some(pr) {
+                continue;
+            }
+            let event = match (before.as_ref(), pr.state.as_str()) {
+                (Some(old), "merged") if old.state != "merged" => Some(FixPrEvent::Merged),
+                (None, "merged") => Some(FixPrEvent::Merged),
+                (Some(old), "closed") if old.state != "closed" => Some(FixPrEvent::Closed),
+                (None, "closed") => Some(FixPrEvent::Closed),
+                (None, _) => Some(FixPrEvent::Opened),
+                (Some(old), _) if old.checks != "red" && pr.checks == "red" => {
+                    Some(FixPrEvent::ChecksFailed)
+                }
+                (Some(old), _) if old.checks != "green" && pr.checks == "green" => {
+                    Some(FixPrEvent::ChecksPassed)
+                }
+                _ => None,
+            };
+            item.pr = Some(pr.clone());
+            item.updated_at_ms = now_ms;
+            match event {
+                Some(FixPrEvent::Merged) => {
+                    item.status = ItemStatus::Done;
+                    item.note = Some(format!("Pull request #{} was merged.", pr.number));
+                }
+                Some(FixPrEvent::Closed) if item.status.is_live() => {
+                    // Not merged: the work is not done, and nobody is on it.
+                    item.status = ItemStatus::Open;
+                    item.claimed_by = None;
+                    item.claimed_by_look = false;
+                    item.note = Some(format!(
+                        "Pull request #{} was closed without merging.",
+                        pr.number
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(event) = event {
+                events.push((item.id.clone(), event));
+            }
+        }
+        events
+    }
+
+    /// Drop a lesson — the reflection run's, or the user's from the inbox.
+    pub fn forget_lesson(&mut self, id: &str) -> bool {
+        let before = self.lessons.len();
+        self.lessons.retain(|l| l.id != id);
+        self.lessons.len() != before
+    }
+
+    /// Enough has happened since Doppel last thought its reports over:
+    /// several new verdicts and a few days, or anything at all in a month.
+    pub fn reflection_due(&self, now_ms: u64) -> bool {
+        let verdicts = self
+            .memory
+            .iter()
+            .filter(|m| m.at_ms > self.last_reflect_ms && m.response != Response::None)
+            .count();
+        let since = now_ms.saturating_sub(self.last_reflect_ms);
+        (verdicts >= REFLECT_MIN_VERDICTS && since > REFLECT_GAP_MS)
+            || (verdicts > 0 && since > REFLECT_MAX_GAP_MS)
+    }
+
+    /// Remove a standing instruction. Removing one Doppel learned by itself
+    /// also wipes the slate for that category: only what happens from now on
+    /// counts, so it does not immediately re-learn the same thing.
+    pub fn remove_rule(&mut self, id: &str, now_ms: u64) -> bool {
+        let Some(at) = self.rules.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        let rule = self.rules.remove(at);
+        if let (true, Some(watch)) = (rule.learned, rule.watch) {
+            self.learn_since.insert(watch, now_ms);
+        }
+        true
+    }
+
+    /// Bring the permanent memory up to date with the items, then stop
+    /// raising any category whose reports keep going unanswered. Returns the
+    /// instructions Doppel just wrote for itself, so the caller can tell the
+    /// user — learning is never silent.
+    pub fn learn(&mut self, now_ms: u64) -> Vec<Rule> {
+        for item in &self.items {
+            let response = item.response();
+            match self.memory.iter_mut().find(|m| m.id == item.id) {
+                Some(entry) => {
+                    if entry.response != response {
+                        entry.response = response;
+                        entry.at_ms = item.updated_at_ms;
+                    }
+                    entry.title.clone_from(&item.title);
+                }
+                None => self.memory.push(Reported {
+                    id: item.id.clone(),
+                    title: item.title.clone(),
+                    category: item.category().to_string(),
+                    sources: item.sources.clone(),
+                    response,
+                    at_ms: item.updated_at_ms,
+                }),
+            }
+        }
+        if self.memory.len() > MAX_MEMORY {
+            let drop = self.memory.len() - MAX_MEMORY;
+            self.memory.drain(..drop);
+        }
+
+        let mut learned = Vec::new();
+        for &category in super::WATCHES {
+            if self.is_muted(category)
+                || self.rules.len() >= MAX_RULES
+                || super::NEVER_AUTO_MUTED.contains(&category)
+            {
+                continue;
+            }
+            let (acted, rejected) = self.responses(category, now_ms);
+            let lost_interest = (acted == 0 && rejected >= LEARN_REJECTED)
+                || (rejected >= LEARN_REJECTED_MIXED && rejected >= acted * 4);
+            if !lost_interest {
+                continue;
+            }
+            let rule = Rule {
+                id: self.fresh_id(category, now_ms),
+                text: format!(
+                    "Stopped raising {}: the last {rejected} went unanswered or were dismissed.",
+                    super::watch_label(category)
+                ),
+                watch: Some(category.to_string()),
+                created_at_ms: now_ms,
+                learned: true,
+            };
+            self.rules.push(rule.clone());
+            learned.push(rule);
+        }
+        learned
+    }
+
+    /// `(acted on, rejected)` for one category, counting only what happened
+    /// since the user last reset it.
+    pub fn responses(&self, category: &str, now_ms: u64) -> (usize, usize) {
+        // What the user thought of this two months ago says little about
+        // today, and "the last N" has to mean recent ones.
+        let since = self
+            .learn_since
+            .get(category)
+            .copied()
+            .unwrap_or(0)
+            .max(now_ms.saturating_sub(LEARN_WINDOW_MS));
+        let count = |response| {
+            self.memory
+                .iter()
+                .filter(|m| m.category == category && m.at_ms >= since && m.response == response)
+                .count()
+        };
+        (count(Response::Acted), count(Response::Rejected))
+    }
+
+    /// A standing instruction switched this watch off.
+    pub fn is_muted(&self, watch: &str) -> bool {
+        self.rules.iter().any(|r| r.watch.as_deref() == Some(watch))
+    }
+
+    /// Fold one heartbeat's facts into the ledger. `collected` names the
+    /// watches that actually ran (a watch that could not run must not make
+    /// its facts look "cleared"). Returns the facts that are new or changed,
+    /// and the keys that disappeared.
+    pub fn reconcile_facts(
+        &mut self,
+        collected: &[&str],
+        facts: &[Fact],
+        now_ms: u64,
+    ) -> (Vec<Fact>, Vec<String>) {
+        let mut fresh = Vec::new();
+        for fact in facts {
+            let digest = digest_of(&[&fact.summary, &fact.detail]);
+            match self.facts.get_mut(&fact.key) {
+                Some(state) if state.digest == digest => {}
+                Some(state) => {
+                    state.digest = digest;
+                    state.summary.clone_from(&fact.summary);
+                    fresh.push(fact.clone());
+                }
+                None => {
+                    self.facts.insert(
+                        fact.key.clone(),
+                        FactState {
+                            digest,
+                            first_seen_ms: now_ms,
+                            summary: fact.summary.clone(),
+                        },
+                    );
+                    fresh.push(fact.clone());
+                }
+            }
+        }
+        let cleared: Vec<String> = self
+            .facts
+            .keys()
+            .filter(|key| {
+                let watch = key.split(':').next().unwrap_or_default();
+                collected.contains(&watch) && !facts.iter().any(|f| &f.key == *key)
+            })
+            .cloned()
+            .collect();
+        for key in &cleared {
+            self.facts.remove(key);
+            self.end_occurrence(key);
+        }
+        // An aggregate (`issues:open`, `dependabot_prs:open`) never clears;
+        // a change in it is the new occurrence.
+        for fact in fresh.iter().filter(|f| f.key.ends_with(":open")) {
+            self.end_occurrence(&fact.key);
+        }
+        (fresh, cleared)
+    }
+
+    /// What `source` reported is over (the alert was fixed, the deployment
+    /// went green, the health check passes again). Memory keeps that it was
+    /// reported, but no longer blocks the source: if it happens again, that
+    /// is a new occurrence and worth raising.
+    pub fn end_occurrence(&mut self, source: &str) {
+        // Written off as "left alone", and now it is over: the user dealt
+        // with it where Doppel could not see. Not a sign of disinterest.
+        let mut handled = Vec::new();
+        for item in self
+            .items
+            .iter_mut()
+            .filter(|i| i.status == ItemStatus::Ignored && i.sources.iter().any(|s| s == source))
+        {
+            item.handled_outside = true;
+            handled.push(item.id.clone());
+        }
+        for entry in &mut self.memory {
+            if handled.contains(&entry.id) && entry.response == Response::Rejected {
+                entry.response = Response::None;
+            }
+            entry.sources.retain(|s| s != source);
+        }
+        for item in self.items.iter_mut().filter(|i| !i.status.is_live()) {
+            item.sources.retain(|s| s != source);
+        }
+    }
+
+    /// The user opened the inbox. The open cards in `shown` — every open
+    /// card when `shown` is `None` — have been in front of them once more
+    /// (counted once per day). A card below the fold was not: "left alone"
+    /// is only learned from what was actually on screen.
+    pub fn mark_seen(&mut self, now_ms: u64, shown: Option<&[String]>) {
+        self.seen_at_ms = now_ms;
+        let day = now_ms / (24 * 60 * 60 * 1000);
+        for item in &mut self.items {
+            if shown.is_some_and(|ids| !ids.contains(&item.id)) {
+                continue;
+            }
+            if item.status == ItemStatus::Open && item.last_seen_day != day {
+                item.last_seen_day = day;
+                item.seen_days += 1;
+            }
+        }
+    }
+
+    /// Attach a stronger agent's report to an item.
+    pub fn set_research(&mut self, id: &str, report: &str, now_ms: u64) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        item.research = Some(clip(report, MAX_RESEARCH_CHARS));
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    /// Open items the user has not seen yet — what lights the dot.
+    pub fn unseen_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.status == ItemStatus::Open && i.created_at_ms > self.seen_at_ms)
+            .count()
+    }
+
+    fn apply_claim(&mut self, op: &DoppelOp, now_ms: u64) -> bool {
+        let Some(session) = non_empty(op.session.as_deref()) else {
+            return false;
+        };
+        let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
+            return false;
+        };
+        if item.status != ItemStatus::Open {
+            return false;
+        }
+        item.status = ItemStatus::Claimed;
+        item.claimed_by = Some(session);
+        item.claimed_by_look = true;
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    fn apply_close(&mut self, op: &DoppelOp, to: ItemStatus, now_ms: u64) -> bool {
+        let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
+            return false;
+        };
+        if !matches!(
+            item.status,
+            ItemStatus::Open | ItemStatus::Claimed | ItemStatus::Landed
+        ) {
+            return false;
+        }
+        item.status = to;
+        item.note = non_empty(op.note.as_deref()).map(|n| clip(&n, MAX_NOTE_CHARS));
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    fn apply_reopen(&mut self, op: &DoppelOp, now_ms: u64) -> bool {
+        let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
+            return false;
+        };
+        // Only work the observer was asked to verify can be reopened by it.
+        // Done / dismissed are the user's (or a previous verdict's) to keep.
+        if item.status != ItemStatus::Landed {
+            return false;
+        }
+        item.status = ItemStatus::Open;
+        item.claimed_by = None;
+        item.claimed_harness = None;
+        item.claimed_by_look = false;
+        item.note = non_empty(op.note.as_deref()).map(|n| clip(&n, MAX_NOTE_CHARS));
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    /// A prompt was submitted to `session`. A `doppel:<id>` marker — which
+    /// raum appends when the user starts an item from the UI — is an exact
+    /// claim, no inference involved. Returns `true` when an item changed.
+    pub fn note_prompt(
+        &mut self,
+        session: &str,
+        harness: Option<AgentKind>,
+        text: &str,
+        now_ms: u64,
+    ) -> bool {
+        let mut changed = false;
+        for id in marker_ids(text) {
+            let Some(item) = self.item_mut(&id) else {
+                continue;
+            };
+            if matches!(
+                item.status,
+                ItemStatus::Open | ItemStatus::Landed | ItemStatus::Snoozed
+            ) || (item.status == ItemStatus::Claimed
+                && item.claimed_by.as_deref() != Some(session))
+            {
+                item.status = ItemStatus::Claimed;
+                item.claimed_by = Some(session.to_string());
+                item.claimed_harness = harness;
+                // The marker is only in prompts launched from the card.
+                item.claimed_by_look = false;
+                item.snoozed_until_ms = None;
+                item.updated_at_ms = now_ms;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// `session` finished a turn: everything it had claimed has *landed* and
+    /// waits for the observer to verify. Returns `true` when an item changed.
+    pub fn note_session_completed(&mut self, session: &str, now_ms: u64) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            if item.status == ItemStatus::Claimed && item.claimed_by.as_deref() == Some(session) {
+                item.status = ItemStatus::Landed;
+                item.updated_at_ms = now_ms;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Time-driven housekeeping: wake snoozed items, retire stale open ones.
+    /// Returns `true` when an item changed.
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        // A mute Doppel taught itself is on probation, not for good: after
+        // a month the watch is raised again and judged afresh.
+        let expired: Vec<String> = self
+            .rules
+            .iter()
+            .filter(|r| r.learned && now_ms.saturating_sub(r.created_at_ms) > LEARNED_MUTE_MS)
+            .map(|r| r.id.clone())
+            .collect();
+        for id in expired {
+            changed |= self.remove_rule(&id, now_ms);
+        }
+        for item in &mut self.items {
+            match item.status {
+                ItemStatus::Snoozed if item.snoozed_until_ms.is_none_or(|t| t <= now_ms) => {
+                    item.status = ItemStatus::Open;
+                    item.snoozed_until_ms = None;
+                    item.updated_at_ms = now_ms;
+                    changed = true;
+                }
+                // Left alone: it was in front of the user on several days
+                // over at least a week and they did nothing with it. One
+                // glance, or being away, teaches nothing. A risk is never
+                // written off as "not interested".
+                ItemStatus::Open
+                    if item.kind != ItemKind::Risk
+                        && item.seen_days >= SEEN_DAYS_TO_IGNORE
+                        && now_ms.saturating_sub(item.created_at_ms) > IGNORE_AFTER_MS =>
+                {
+                    item.status = ItemStatus::Ignored;
+                    item.note = Some("Seen several times and left alone.".to_string());
+                    item.updated_at_ms = now_ms;
+                    changed = true;
+                }
+                // A claim that went nowhere — the session never reported
+                // in, or died — must not hold a slot forever.
+                ItemStatus::Claimed | ItemStatus::Landed
+                    if now_ms.saturating_sub(item.updated_at_ms) > STUCK_AFTER_MS =>
+                {
+                    item.status = ItemStatus::Open;
+                    item.claimed_by = None;
+                    item.claimed_by_look = false;
+                    item.note = Some("The session working on this went quiet.".to_string());
+                    item.updated_at_ms = now_ms;
+                    changed = true;
+                }
+                // A risk does not go away because nobody looked: it stays
+                // until it is handled, dismissed, or its cause ends.
+                ItemStatus::Open
+                    if item.kind != ItemKind::Risk
+                        && now_ms.saturating_sub(item.updated_at_ms) > ITEM_TTL_MS =>
+                {
+                    item.status = ItemStatus::Retired;
+                    item.note = Some("Aged out without action.".to_string());
+                    item.updated_at_ms = now_ms;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    pub fn dismiss(&mut self, id: &str, reason: DismissReason, now_ms: u64) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        item.status = if reason == DismissReason::AlreadyDone {
+            ItemStatus::Done
+        } else {
+            ItemStatus::Dismissed
+        };
+        item.dismiss_reason = Some(reason);
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    pub fn snooze(&mut self, id: &str, until_ms: u64, now_ms: u64) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        if !item.status.is_live() {
+            return false;
+        }
+        item.status = ItemStatus::Snoozed;
+        item.snoozed_until_ms = Some(until_ms);
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    /// User puts a closed or snoozed item back on the doppel.
+    pub fn restore(&mut self, id: &str, now_ms: u64) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        item.status = ItemStatus::Open;
+        item.claimed_by = None;
+        item.claimed_harness = None;
+        item.snoozed_until_ms = None;
+        item.dismiss_reason = None;
+        item.note = None;
+        item.updated_at_ms = now_ms;
+        true
+    }
+
+    pub fn record_run(&mut self, run: RunRecord) {
+        let cutoff = run.at_ms.saturating_sub(RUN_HISTORY_MS);
+        self.runs.push(run);
+        self.runs.retain(|r| r.at_ms >= cutoff);
+        if self.runs.len() > MAX_RUN_HISTORY {
+            let drop = self.runs.len() - MAX_RUN_HISTORY;
+            self.runs.drain(..drop);
+        }
+    }
+
+    /// Observer runs since `since_ms` (failed ones included — they cost too).
+    pub fn runs_since(&self, since_ms: u64) -> usize {
+        self.runs.iter().filter(|r| r.at_ms >= since_ms).count()
+    }
+
+    /// Drop the oldest closed items beyond [`MAX_CLOSED_ITEMS`].
+    fn prune(&mut self) {
+        let closed = self.items.iter().filter(|i| !i.status.is_live()).count();
+        if closed <= MAX_CLOSED_ITEMS {
+            return;
+        }
+        let mut closed_ages: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|i| !i.status.is_live())
+            .map(|i| i.updated_at_ms)
+            .collect();
+        closed_ages.sort_unstable();
+        let cutoff = closed_ages[closed - MAX_CLOSED_ITEMS];
+        self.items
+            .retain(|i| i.status.is_live() || i.updated_at_ms >= cutoff);
+    }
+
+    fn fresh_id(&self, title: &str, now_ms: u64) -> String {
+        let mut salt = 0u32;
+        loop {
+            let mut h = Sha256::new();
+            h.update(title.as_bytes());
+            h.update(now_ms.to_le_bytes());
+            h.update(salt.to_le_bytes());
+            let digest = h.finalize();
+            let id = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+            if !self.items.iter().any(|i| i.id == id)
+                && !self.rules.iter().any(|r| r.id == id)
+                && !self.knowledge.facts.iter().any(|f| f.id == id)
+                && !self.knowledge.probes.iter().any(|p| p.id == id)
+            {
+                return id;
+            }
+            salt += 1;
+        }
+    }
+}
+
+fn digest_of(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update(part.as_bytes());
+        h.update([0]);
+    }
+    h.finalize().iter().take(8).fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The line raum appends to a launch prompt so the claim is exact.
+/// The file an evidence pointer names, and the line if it gives one:
+/// `src/app.rs:42` → `("src/app.rs", Some(42))`. `None` for anything that is
+/// not a path — a quote, a URL, a commit, an advisory id.
+pub fn evidence_path(evidence: &str) -> Option<(String, Option<usize>)> {
+    let token = evidence
+        .trim()
+        .trim_matches('`')
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c| matches!(c, '`' | ',' | ';' | '(' | ')'));
+    if token.contains("://") || token.len() > 200 {
+        return None;
+    }
+    let (path, line) = match token.split_once(':') {
+        Some((path, rest)) => {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (path, digits.parse::<usize>().ok())
+        }
+        None => (token, None),
+    };
+    let plain = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '@' | '+' | '-'));
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let has_extension = name
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && (1..=6).contains(&ext.len()));
+    // `a/b` alone could be `owner/repo` or a branch; a file needs a name
+    // with an extension, or a line number.
+    (plain && !path.is_empty() && (has_extension || (path.contains('/') && line.is_some())))
+        .then(|| (path.trim_start_matches("./").to_string(), line))
+}
+
+/// Check the file pointers a look gave as evidence against the working
+/// tree. `lines(path)` is the file's line count, `None` when it does not
+/// exist. A pointer to a missing file, or past the end of one, is dropped;
+/// an `add` whose every file pointer was made up is dropped whole — a cheap
+/// model that invents its evidence has not found anything. Returns how many
+/// ops were dropped.
+pub fn verify_evidence(ops: &mut DoppelOps, lines: impl Fn(&str) -> Option<usize>) -> u32 {
+    let mut dropped = 0;
+    ops.ops.retain_mut(|op| {
+        if op.op.trim() != "add" {
+            return true;
+        }
+        let Some(evidence) = op.evidence.as_mut() else {
+            return true;
+        };
+        let mut pointers = 0;
+        let mut held = 0;
+        evidence.retain(|e| {
+            let Some((path, line)) = evidence_path(e) else {
+                return true;
+            };
+            pointers += 1;
+            let ok = lines(&path).is_some_and(|n| line.is_none_or(|l| l <= n.max(1)));
+            held += usize::from(ok);
+            ok
+        });
+        if pointers > 0 && held == 0 {
+            dropped += 1;
+            return false;
+        }
+        true
+    });
+    dropped
+}
+
+pub fn claim_marker(id: &str) -> String {
+    format!("doppel:{id}")
+}
+
+/// Every `doppel:<6 hex>` marker in `text`.
+fn marker_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("doppel:") {
+        let tail = &rest[at + "doppel:".len()..];
+        let id: String = tail.chars().take_while(char::is_ascii_hexdigit).collect();
+        if id.len() == 6 {
+            out.push(id.to_ascii_lowercase());
+        }
+        rest = tail;
+    }
+    out
+}
+
+/// Case/punctuation-insensitive title identity, so the observer cannot
+/// re-propose a dismissed item by rewording its capitalisation.
+fn title_key(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Trim, collapse to at most `max` chars (never splitting a char).
+fn clip(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(title: &str) -> DoppelOp {
+        DoppelOp {
+            op: "add".into(),
+            title: Some(title.into()),
+            why: Some("because".into()),
+            evidence: Some(vec!["src/a.rs:1".into()]),
+            ..DoppelOp::default()
+        }
+    }
+
+    fn op(kind: &str, id: &str) -> DoppelOp {
+        DoppelOp {
+            op: kind.into(),
+            id: Some(id.into()),
+            note: Some("note".into()),
+            ..DoppelOp::default()
+        }
+    }
+
+    fn ledger_with(titles: &[&str]) -> Ledger {
+        let mut l = Ledger::default();
+        for (i, t) in titles.iter().enumerate() {
+            let ops = DoppelOps {
+                ops: vec![add(t)],
+                ..DoppelOps::default()
+            };
+            let r = l.apply_ops(
+                &ops,
+                LedgerLimits {
+                    max_open: 50,
+                    ..LedgerLimits::default()
+                },
+                1000 + i as u64,
+            );
+            assert_eq!(r.added, 1, "{t}");
+        }
+        l
+    }
+
+    #[test]
+    fn add_requires_title_why_and_evidence() {
+        let mut l = Ledger::default();
+        let mut no_evidence = add("Write tests");
+        no_evidence.evidence = Some(vec!["  ".into()]);
+        let mut no_why = add("Write docs");
+        no_why.why = None;
+        let ops = DoppelOps {
+            ops: vec![no_evidence, no_why],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(&ops, LedgerLimits::default(), 1);
+        assert_eq!((r.added, r.rejected), (0, 2));
+        assert!(l.items.is_empty());
+    }
+
+    #[test]
+    fn add_respects_cap_and_per_run_limit() {
+        let mut l = Ledger::default();
+        let ops = DoppelOps {
+            ops: vec![add("one"), add("two"), add("three")],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(
+            &ops,
+            LedgerLimits {
+                max_open: 5,
+                ..LedgerLimits::default()
+            },
+            1,
+        );
+        assert_eq!((r.added, r.rejected), (2, 1));
+
+        let ops = DoppelOps {
+            ops: vec![add("three"), add("four")],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(
+            &ops,
+            LedgerLimits {
+                max_open: 3,
+                ..LedgerLimits::default()
+            },
+            2,
+        );
+        assert_eq!((r.added, r.rejected), (1, 1));
+        assert_eq!(l.live_count(), 3);
+    }
+
+    #[test]
+    fn dismissed_item_is_not_proposed_again() {
+        let mut l = ledger_with(&["Add retry tests"]);
+        let id = l.items[0].id.clone();
+        assert!(l.dismiss(&id, DismissReason::NotWanted, 5));
+        let ops = DoppelOps {
+            ops: vec![add("add RETRY tests.")],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(&ops, LedgerLimits::default(), 6);
+        assert_eq!((r.added, r.rejected), (0, 1));
+    }
+
+    #[test]
+    fn marker_claims_then_completion_lands_then_observer_resolves() {
+        let mut l = ledger_with(&["Fix flaky test"]);
+        let id = l.items[0].id.clone();
+        let prompt = format!("Fix the flaky test.\n\n({})", claim_marker(&id));
+        assert!(l.note_prompt("s1", Some(AgentKind::Codex), &prompt, 10));
+        assert_eq!(l.items[0].status, ItemStatus::Claimed);
+        assert_eq!(l.items[0].claimed_by.as_deref(), Some("s1"));
+
+        // Another session finishing does not land it.
+        assert!(!l.note_session_completed("s2", 11));
+        assert!(l.note_session_completed("s1", 12));
+        assert_eq!(l.items[0].status, ItemStatus::Landed);
+
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![op("resolve", &id)],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            13,
+        );
+        assert_eq!(r.resolved, 1);
+        assert_eq!(l.items[0].status, ItemStatus::Done);
+        assert_eq!(l.items[0].note.as_deref(), Some("note"));
+    }
+
+    #[test]
+    fn observer_can_reopen_only_landed_items() {
+        let mut l = ledger_with(&["a", "b"]);
+        let (a, b) = (l.items[0].id.clone(), l.items[1].id.clone());
+        l.note_prompt("s", None, &claim_marker(&a), 2);
+        l.note_session_completed("s", 3);
+        l.dismiss(&b, DismissReason::Wrong, 3);
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![op("reopen", &a), op("reopen", &b), op("resolve", &b)],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            4,
+        );
+        assert_eq!((r.reopened, r.rejected), (1, 2));
+        assert_eq!(l.items[0].status, ItemStatus::Open);
+        assert_eq!(l.items[1].status, ItemStatus::Dismissed);
+    }
+
+    #[test]
+    fn model_claim_needs_open_item_and_session() {
+        let mut l = ledger_with(&["a"]);
+        let id = l.items[0].id.clone();
+        let mut claim = op("claim", &id);
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![claim.clone()],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            2,
+        );
+        assert_eq!(r.rejected, 1);
+        claim.session = Some("raum-claude-1".into());
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![claim],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            3,
+        );
+        assert_eq!(r.claimed, 1);
+        assert_eq!(l.items[0].status, ItemStatus::Claimed);
+    }
+
+    #[test]
+    fn tick_wakes_snoozed_and_retires_stale() {
+        let mut l = ledger_with(&["a", "b"]);
+        let (a, b) = (l.items[0].id.clone(), l.items[1].id.clone());
+        assert!(l.snooze(&a, 5000, 2000));
+        assert!(!l.tick(4000));
+        assert!(l.tick(5000));
+        assert_eq!(l.items[0].status, ItemStatus::Open);
+        assert!(l.tick(5000 + ITEM_TTL_MS + 10_000));
+        assert_eq!(l.item_mut(&b).unwrap().status, ItemStatus::Retired);
+    }
+
+    #[test]
+    fn unknown_ops_and_ids_are_rejected_without_effect() {
+        let mut l = ledger_with(&["a"]);
+        let before = l.clone();
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![op("delete", "zzzzzz"), op("resolve", "nope00")],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            9,
+        );
+        assert_eq!(r.rejected, 2);
+        assert!(!r.changed());
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn closed_items_are_pruned_oldest_first() {
+        let titles: Vec<String> = (0..MAX_CLOSED_ITEMS + 5)
+            .map(|i| format!("item {i}"))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let mut l = ledger_with(&refs);
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            l.dismiss(id, DismissReason::NotWanted, 10_000 + i as u64);
+        }
+        l.apply_ops(&DoppelOps::default(), LedgerLimits::default(), 99_999);
+        assert_eq!(l.items.len(), MAX_CLOSED_ITEMS);
+        assert_eq!(l.items[0].title, "item 5");
+    }
+
+    #[test]
+    fn rules_only_change_when_the_user_started_the_turn() {
+        let mut l = Ledger::default();
+        let rule = DoppelOp {
+            op: "rule".into(),
+            note: Some("Do not flag Dependabot PRs".into()),
+            watch: Some("dependabot_prs".into()),
+            ..DoppelOp::default()
+        };
+        let ops = DoppelOps {
+            ops: vec![rule],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(&ops, LedgerLimits::default(), 1);
+        assert_eq!((r.rules, r.rejected), (0, 1));
+
+        let chat = LedgerLimits {
+            allow_rules: true,
+            ..LedgerLimits::default()
+        };
+        let r = l.apply_ops(&ops, chat, 2);
+        assert_eq!(r.rules, 1);
+        assert!(r.changed());
+        assert!(l.is_muted("dependabot_prs"));
+        // Same instruction again is a duplicate.
+        assert_eq!(l.apply_ops(&ops, chat, 3).rules, 0);
+
+        let id = l.rules[0].id.clone();
+        let unrule = DoppelOps {
+            ops: vec![op("unrule", &id)],
+            ..DoppelOps::default()
+        };
+        assert_eq!(l.apply_ops(&unrule, chat, 4).rules, 1);
+        assert!(!l.is_muted("dependabot_prs"));
+    }
+
+    #[test]
+    fn unknown_watch_in_a_rule_is_kept_as_text_only() {
+        let mut l = Ledger::default();
+        assert!(l.add_rule("Be brief", Some("not_a_watch"), 1).is_some());
+        assert_eq!(l.rules[0].watch, None);
+        assert!(l.add_rule("   ", None, 2).is_none());
+    }
+
+    #[test]
+    fn muted_watch_cannot_add_items() {
+        let mut l = Ledger::default();
+        l.add_rule("no alerts", Some("security_alerts"), 1);
+        let mut from_watch = add("Upgrade lodash for CVE-2020-8203");
+        from_watch.watch = Some("security_alerts".into());
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![from_watch],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            2,
+        );
+        assert_eq!((r.added, r.rejected), (0, 1));
+    }
+
+    #[test]
+    fn add_with_mode_and_escalate_request_a_stronger_agent() {
+        let mut l = ledger_with(&["Existing gap"]);
+        let existing = l.items[0].id.clone();
+        let mut new = add("Investigate failing deploy");
+        new.mode = Some("research".into());
+        let mut esc = op("escalate", &existing);
+        esc.mode = Some("fix".into());
+        let mut bad = op("escalate", "nope00");
+        bad.mode = Some("fix".into());
+        let mut no_mode = op("escalate", &existing);
+        no_mode.mode = Some("think harder".into());
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![new, esc, bad, no_mode],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            9,
+        );
+        assert_eq!(r.rejected, 2);
+        assert_eq!(r.added_ids.len(), 1);
+        assert_eq!(
+            r.escalations,
+            vec![
+                Escalation {
+                    item_id: r.added_ids[0].clone(),
+                    mode: EscalationMode::Research
+                },
+                Escalation {
+                    item_id: existing,
+                    mode: EscalationMode::Fix
+                },
+            ]
+        );
+    }
+
+    fn fact(key: &str, summary: &str) -> Fact {
+        Fact {
+            key: key.into(),
+            watch: key.split(':').next().unwrap().into(),
+            summary: summary.into(),
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn facts_are_reported_once_until_they_change_or_clear() {
+        let mut l = Ledger::default();
+        let a = fact("security_alerts:1", "high: lodash");
+        let b = fact("ci:build", "build is red on main");
+        let (fresh, cleared) = l.reconcile_facts(&["security_alerts", "ci"], &[a.clone(), b], 1);
+        assert_eq!((fresh.len(), cleared.len()), (2, 0));
+
+        // Unchanged → silent.
+        let b2 = fact("ci:build", "build is red on main");
+        let (fresh, cleared) = l.reconcile_facts(&["security_alerts", "ci"], &[a.clone(), b2], 2);
+        assert!(fresh.is_empty() && cleared.is_empty());
+
+        // Changed summary → reported again; missing key → cleared.
+        let a2 = fact("security_alerts:1", "critical: lodash");
+        let (fresh, cleared) = l.reconcile_facts(&["security_alerts", "ci"], &[a2], 3);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(cleared, vec!["ci:build".to_string()]);
+        assert!(!l.facts.contains_key("ci:build"));
+    }
+
+    #[test]
+    fn a_watch_that_did_not_run_does_not_clear_its_facts() {
+        let mut l = Ledger::default();
+        l.reconcile_facts(&["ci"], &[fact("ci:build", "red")], 1);
+        let (fresh, cleared) = l.reconcile_facts(&["security_alerts"], &[], 2);
+        assert!(fresh.is_empty() && cleared.is_empty());
+        assert!(l.facts.contains_key("ci:build"));
+    }
+
+    fn sourced(title: &str, watch: &str, source: &str) -> DoppelOp {
+        let mut op = add(title);
+        op.watch = Some(watch.into());
+        op.sources = Some(vec![source.into()]);
+        op
+    }
+
+    fn one(op: DoppelOp) -> DoppelOps {
+        DoppelOps {
+            ops: vec![op],
+            ..DoppelOps::default()
+        }
+    }
+
+    #[test]
+    fn a_rejected_report_cannot_come_back_reworded() {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        l.apply_ops(
+            &one(sourced(
+                "Fix lodash CVE",
+                "security_alerts",
+                "security_alerts:9",
+            )),
+            big,
+            1,
+        );
+        let id = l.items[0].id.clone();
+        // Still live → the same source is a duplicate whatever the title.
+        let r = l.apply_ops(
+            &one(sourced(
+                "Patch prototype pollution",
+                "security_alerts",
+                "security_alerts:9",
+            )),
+            big,
+            2,
+        );
+        assert_eq!(r.added, 0);
+        l.dismiss(&id, DismissReason::NotWanted, 3);
+        l.learn(4);
+        let r = l.apply_ops(
+            &one(sourced(
+                "Upgrade lodash now",
+                "security_alerts",
+                "security_alerts:9",
+            )),
+            big,
+            5,
+        );
+        assert_eq!((r.added, r.rejected), (0, 1));
+        // A different alert is still welcome.
+        let r = l.apply_ops(
+            &one(sourced(
+                "Upgrade semver",
+                "security_alerts",
+                "security_alerts:10",
+            )),
+            big,
+            6,
+        );
+        assert_eq!(r.added, 1);
+    }
+
+    #[test]
+    fn memory_outlives_the_item_and_blocks_the_same_title() {
+        let mut l = ledger_with(&["Add a changelog"]);
+        let id = l.items[0].id.clone();
+        l.dismiss(&id, DismissReason::NotWanted, 5);
+        l.learn(6);
+        l.items.clear(); // as if pruned long ago
+        let r = l.apply_ops(&one(add("add a CHANGELOG!")), LedgerLimits::default(), 7);
+        assert_eq!((r.added, r.rejected), (0, 1));
+        assert_eq!(l.memory.len(), 1);
+        assert_eq!(l.memory[0].response, Response::Rejected);
+    }
+
+    #[test]
+    fn left_alone_needs_several_days_in_front_of_the_user_not_one_glance() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let mut l = ledger_with(&["shown often", "glanced once", "never shown"]);
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        // One glance, then ten days away: nothing is learned.
+        l.mark_seen(DAY, None);
+        assert!(!l.tick(11 * DAY));
+        assert!(l.items.iter().all(|i| i.status == ItemStatus::Open));
+
+        // Two more visits on other days — but the second item was snoozed
+        // meanwhile, so only the first was really in front of the user.
+        l.item_mut(&ids[1]).unwrap().status = ItemStatus::Snoozed;
+        l.item_mut(&ids[1]).unwrap().snoozed_until_ms = Some(100 * DAY);
+        l.mark_seen(11 * DAY, None);
+        l.mark_seen(11 * DAY + 5, None); // same day: counted once
+        l.mark_seen(12 * DAY, None);
+        l.item_mut(&ids[2]).unwrap().seen_days = 0;
+        assert_eq!(l.items[0].seen_days, 3);
+        assert!(l.tick(12 * DAY + 1));
+        assert_eq!(l.items[0].status, ItemStatus::Ignored);
+        assert_eq!(l.items[0].response(), Response::Rejected);
+        assert_eq!(l.items[1].status, ItemStatus::Snoozed);
+        assert_eq!(l.items[2].status, ItemStatus::Open);
+    }
+
+    #[test]
+    fn a_report_can_be_raised_again_once_its_occurrence_is_over() {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        let deploy = || {
+            let mut op = sourced(
+                "Production deploy is failing",
+                "deployments",
+                "deployments:production",
+            );
+            op.kind = Some("risk".into());
+            op
+        };
+        assert_eq!(l.apply_ops(&one(deploy()), big, 1).added, 1);
+        let id = l.items[0].id.clone();
+        l.dismiss(&id, DismissReason::NotWanted, 2);
+        l.learn(3);
+        // Still failing: the user said no, it stays quiet.
+        assert_eq!(l.apply_ops(&one(deploy()), big, 4).added, 0);
+        // It went green (the fact cleared) and fails again two months later.
+        l.reconcile_facts(
+            &["deployments"],
+            &[fact("deployments:production", "failed")],
+            5,
+        );
+        l.reconcile_facts(&["deployments"], &[], 6);
+        assert_eq!(
+            l.apply_ops(&one(deploy()), big, 7).added,
+            1,
+            "a new occurrence is news"
+        );
+
+        // A resolved item does not block the same wording later either.
+        let ci = || sourced("CI is failing on main", "ci", "ci:build");
+        l.apply_ops(&one(ci()), big, 8);
+        let ci_id = l.items.last().unwrap().id.clone();
+        l.apply_ops(&one(op("resolve", &ci_id)), big, 9);
+        l.learn(10);
+        assert_eq!(l.apply_ops(&one(ci()), big, 11).added, 1);
+    }
+
+    #[test]
+    fn a_stuck_claim_goes_back_to_open_and_a_risk_gets_into_a_full_ledger() {
+        let mut l = ledger_with(&["a"]);
+        let id = l.items[0].id.clone();
+        l.item_mut(&id).unwrap().status = ItemStatus::Claimed; // started, never bound
+        assert!(!l.tick(1000 + STUCK_AFTER_MS - 1));
+        assert!(l.tick(1001 + STUCK_AFTER_MS));
+        assert_eq!(l.items[0].status, ItemStatus::Open);
+
+        // Full of next steps: a loose end has to wait, a risk gets in.
+        let mut full = Ledger::default();
+        let two = LedgerLimits {
+            max_open: 2,
+            ..LedgerLimits::default()
+        };
+        for (n, title) in ["Idea one", "Idea two"].iter().enumerate() {
+            let mut next = add(title);
+            next.kind = Some("next".into());
+            full.apply_ops(&one(next), two, n as u64);
+        }
+        assert_eq!(full.apply_ops(&one(add("A loose end")), two, 5).added, 0);
+        let mut risk = add("Critical CVE in lodash");
+        risk.kind = Some("risk".into());
+        assert_eq!(full.apply_ops(&one(risk), two, 6).added, 1);
+        assert_eq!(full.live_count(), 2);
+        assert_eq!(
+            full.items[0].status,
+            ItemStatus::Retired,
+            "the oldest idea made room"
+        );
+    }
+
+    #[test]
+    fn a_reopened_item_the_user_started_still_counts_as_acted_on() {
+        let mut l = ledger_with(&["a"]);
+        let id = l.items[0].id.clone();
+        {
+            let item = l.item_mut(&id).unwrap();
+            item.status = ItemStatus::Landed;
+            item.dispatched = true;
+            item.claimed_by = Some("s1".into());
+        }
+        l.apply_ops(&one(op("reopen", &id)), LedgerLimits::default(), 2000);
+        assert_eq!(l.items[0].claimed_by, None);
+        assert_eq!(l.items[0].response(), Response::Acted);
+        // And "it's wrong" is not a vote against the whole category.
+        l.dismiss(&id, DismissReason::Wrong, 2001);
+        l.item_mut(&id).unwrap().dispatched = false;
+        l.item_mut(&id).unwrap().claimed_harness = None;
+        assert_eq!(l.items[0].response(), Response::Wrong);
+        assert!(Response::Wrong.blocks_repeat(), "but this card stays away");
+    }
+
+    #[test]
+    fn a_claim_the_look_made_is_not_the_developer_acting() {
+        let mut l = ledger_with(&["a", "b"]);
+        let (a, b) = (l.items[0].id.clone(), l.items[1].id.clone());
+        // The look decides a running session already covers "a".
+        let claim = DoppelOp {
+            session: Some("s9".into()),
+            ..op("claim", &a)
+        };
+        l.apply_ops(&one(claim), LedgerLimits::default(), 10);
+        assert_eq!(l.items[0].response(), Response::Redundant);
+        // The developer starts "b" from its card: the marker is theirs.
+        l.note_prompt("s2", None, &format!("do it {}", claim_marker(&b)), 11);
+        assert_eq!(l.items[1].response(), Response::Acted);
+        // …and takes over "a" the same way.
+        l.note_prompt("s3", None, &format!("mine {}", claim_marker(&a)), 12);
+        assert_eq!(l.items[0].response(), Response::Acted);
+    }
+
+    #[test]
+    fn something_left_alone_that_then_ended_was_handled_elsewhere() {
+        let mut l = ledger_with(&["review PR 12"]);
+        let id = l.items[0].id.clone();
+        {
+            let item = l.item_mut(&id).unwrap();
+            item.status = ItemStatus::Ignored;
+            item.sources = vec!["pull_requests:12".into()];
+            item.watch = Some("pull_requests".into());
+        }
+        l.learn(20);
+        assert_eq!(l.responses("pull_requests", 20), (0, 1));
+        // The pull request was reviewed on GitHub; the fact clears.
+        l.end_occurrence("pull_requests:12");
+        assert_eq!(l.items[0].response(), Response::None);
+        l.learn(21);
+        assert_eq!(l.responses("pull_requests", 21), (0, 0));
+    }
+
+    #[test]
+    fn lessons_are_written_only_by_a_run_allowed_to_and_stay_few() {
+        let lesson = |id: Option<&str>, text: &str| DoppelOp {
+            op: "lesson".into(),
+            id: id.map(str::to_string),
+            kind: Some("values".into()),
+            note: Some(text.into()),
+            ..DoppelOp::default()
+        };
+        let reflecting = LedgerLimits {
+            allow_lessons: true,
+            ..LedgerLimits::default()
+        };
+        let mut l = Ledger::default();
+        // A triage look cannot write lessons, whatever it emits.
+        let r = l.apply_ops(&one(lesson(None, "Acts on CI")), LedgerLimits::default(), 1);
+        assert!(l.lessons.is_empty() && r.rejected == 1);
+
+        let r = l.apply_ops(&one(lesson(None, "Acts on CI failures")), reflecting, 2);
+        assert_eq!(r.learned, vec!["Acts on CI failures"]);
+        let id = l.lessons[0].id.clone();
+        // The same thing again is not a second lesson.
+        let r = l.apply_ops(&one(lesson(None, "acts on ci failures!")), reflecting, 3);
+        assert_eq!((l.lessons.len(), r.lessons), (1, 0));
+        // Rewording by id replaces it.
+        l.apply_ops(
+            &one(lesson(Some(&id), "Acts on backend CI failures")),
+            reflecting,
+            4,
+        );
+        assert_eq!(l.lessons[0].text, "Acts on backend CI failures");
+        assert_eq!(l.lessons[0].updated_at_ms, 4);
+        // The list is capped; a full list refuses instead of growing.
+        for n in 0..MAX_LESSONS + 3 {
+            l.apply_ops(
+                &one(lesson(None, &format!("lesson number {n}"))),
+                reflecting,
+                10,
+            );
+        }
+        assert_eq!(l.lessons.len(), MAX_LESSONS);
+        let drop = DoppelOp {
+            op: "unlesson".into(),
+            id: Some(id.clone()),
+            ..DoppelOp::default()
+        };
+        l.apply_ops(&one(drop), reflecting, 11);
+        assert!(l.lessons.iter().all(|x| x.id != id));
+    }
+
+    #[test]
+    fn reflection_waits_for_verdicts_and_a_few_days() {
+        let mut l = Ledger::default();
+        let verdict = |n: u64, response| Reported {
+            id: format!("m{n}"),
+            at_ms: 1000 + n,
+            response,
+            ..Reported::default()
+        };
+        assert!(
+            !l.reflection_due(REFLECT_MAX_GAP_MS * 2),
+            "nothing to think over"
+        );
+        l.memory = vec![verdict(1, Response::Acted), verdict(2, Response::None)];
+        assert!(
+            !l.reflection_due(2000 + REFLECT_GAP_MS),
+            "one verdict is no pattern"
+        );
+        assert!(
+            l.reflection_due(2000 + REFLECT_MAX_GAP_MS),
+            "but not left forever"
+        );
+        l.memory.push(verdict(3, Response::Rejected));
+        l.memory.push(verdict(4, Response::Wrong));
+        assert!(!l.reflection_due(2000), "too soon");
+        assert!(l.reflection_due(2000 + REFLECT_GAP_MS));
+        l.last_reflect_ms = 5000;
+        assert!(
+            !l.reflection_due(5000 + REFLECT_MAX_GAP_MS * 2),
+            "all thought over"
+        );
+    }
+
+    #[test]
+    fn a_merged_fix_pull_request_is_what_closes_a_dispatched_item() {
+        let mut l = ledger_with(&["fix the lockfile", "other"]);
+        let id = l.items[0].id.clone();
+        l.items[0].dispatched = true;
+        l.items[0].status = ItemStatus::Claimed;
+        assert!(l.awaits_fix_pr());
+        let pr = |state: &str, checks: &str| FixPr {
+            number: 412,
+            url: "https://example.test/pr/412".into(),
+            state: state.into(),
+            checks: checks.into(),
+        };
+        let seen = |l: &mut Ledger, pr: FixPr, at| {
+            l.note_fix_prs(&[(format!("doppel/fix-the-lockfile-{id}"), pr)], at)
+        };
+        assert_eq!(
+            seen(&mut l, pr("open", "pending"), 10),
+            vec![(id.clone(), FixPrEvent::Opened)]
+        );
+        assert!(
+            seen(&mut l, pr("open", "pending"), 11).is_empty(),
+            "nothing new"
+        );
+        assert_eq!(
+            seen(&mut l, pr("open", "red"), 12),
+            vec![(id.clone(), FixPrEvent::ChecksFailed)]
+        );
+        assert_eq!(
+            seen(&mut l, pr("open", "green"), 13),
+            vec![(id.clone(), FixPrEvent::ChecksPassed)]
+        );
+        assert_eq!(
+            l.items[0].status,
+            ItemStatus::Claimed,
+            "green is not merged"
+        );
+        assert_eq!(
+            seen(&mut l, pr("merged", "green"), 14),
+            vec![(id.clone(), FixPrEvent::Merged)]
+        );
+        assert_eq!(l.items[0].status, ItemStatus::Done);
+        assert_eq!(l.items[0].response(), Response::Acted);
+        assert!(!l.awaits_fix_pr(), "nothing left to look up");
+        // A branch of an item Doppel did not start is nobody's business.
+        let other = l.items[1].id.clone();
+        assert!(
+            l.note_fix_prs(&[(format!("doppel/x-{other}"), pr("open", "none"))], 15)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_fix_pull_request_closed_unmerged_reopens_the_item() {
+        let mut l = ledger_with(&["fix it"]);
+        let id = l.items[0].id.clone();
+        l.items[0].dispatched = true;
+        l.items[0].status = ItemStatus::Landed;
+        let pr = FixPr {
+            number: 7,
+            state: "closed".into(),
+            ..FixPr::default()
+        };
+        let events = l.note_fix_prs(&[(format!("doppel/{id}"), pr)], 5);
+        assert_eq!(events, vec![(id, FixPrEvent::Closed)]);
+        assert_eq!(l.items[0].status, ItemStatus::Open);
+    }
+
+    #[test]
+    fn evidence_pointers_are_told_from_quotes_urls_and_ids() {
+        let path = |e: &str| evidence_path(e);
+        assert_eq!(path("src/app.rs:42"), Some(("src/app.rs".into(), Some(42))));
+        assert_eq!(
+            path("`./docs/doppel.md`"),
+            Some(("docs/doppel.md".into(), None))
+        );
+        assert_eq!(
+            path("Cargo.toml:7-12 pins tokio"),
+            Some(("Cargo.toml".into(), Some(7)))
+        );
+        assert_eq!(path("crates/core:3"), Some(("crates/core".into(), Some(3))));
+        for not_a_path in [
+            "https://github.com/o/r/pull/3",
+            "GHSA-xxxx-yyyy-zzzz",
+            "\"did not run the migration tests\"",
+            "a1b2c3d",
+            "owner/repo",
+            "security_alerts:42",
+        ] {
+            assert_eq!(path(not_a_path), None, "{not_a_path}");
+        }
+    }
+
+    #[test]
+    fn made_up_file_evidence_drops_the_add() {
+        let add = |title: &str, evidence: &[&str]| DoppelOp {
+            op: "add".into(),
+            title: Some(title.into()),
+            evidence: Some(evidence.iter().map(ToString::to_string).collect()),
+            ..DoppelOp::default()
+        };
+        let mut ops = DoppelOps {
+            reply: None,
+            ops: vec![
+                add("real", &["src/real.rs:10", "src/gone.rs:3"]),
+                add("invented", &["src/gone.rs:3", "lib/also_gone.ts"]),
+                add("past the end", &["src/real.rs:500"]),
+                add("quoted", &["\"skipped the tests\""]),
+                op("resolve", "x"),
+            ],
+        };
+        let lines = |p: &str| (p == "src/real.rs").then_some(40);
+        assert_eq!(verify_evidence(&mut ops, lines), 2);
+        let titles: Vec<_> = ops.ops.iter().filter_map(|o| o.title.as_deref()).collect();
+        assert_eq!(titles, vec!["real", "quoted"]);
+        assert_eq!(
+            ops.ops[0].evidence.as_deref(),
+            Some(&["src/real.rs:10".to_string()][..])
+        );
+        assert_eq!(ops.ops.len(), 3, "other ops are untouched");
+    }
+
+    #[test]
+    fn a_full_ledger_never_swallows_a_risk_and_a_risk_never_ages_out() {
+        let add = |title: &str, kind: &str| DoppelOp {
+            op: "add".into(),
+            title: Some(title.into()),
+            why: Some("because".into()),
+            kind: Some(kind.into()),
+            evidence: Some(vec!["\"quote\"".into()]),
+            ..DoppelOp::default()
+        };
+        let two = LedgerLimits {
+            max_open: 2,
+            ..LedgerLimits::default()
+        };
+        let mut l = Ledger::default();
+        l.apply_ops(&one(add("loose end", "loose_end")), two, 1);
+        l.apply_ops(&one(add("a gap", "gap")), two, 2);
+        // Full, no next step to evict: the risk takes the gap's place.
+        let r = l.apply_ops(&one(add("CVE in tokio", "risk")), two, 3);
+        assert_eq!(r.added, 1);
+        let status = |l: &Ledger, t: &str| l.items.iter().find(|i| i.title == t).unwrap().status;
+        assert_eq!(status(&l, "a gap"), ItemStatus::Retired);
+        assert_eq!(status(&l, "loose end"), ItemStatus::Open);
+        // A duplicate risk evicts nothing.
+        let r = l.apply_ops(&one(add("CVE in tokio", "risk")), two, 4);
+        assert_eq!(r.added, 0);
+        assert_eq!(status(&l, "loose end"), ItemStatus::Open);
+        // All risks: the next one goes on top of the cap.
+        l.apply_ops(&one(add("failing deploy", "risk")), two, 5);
+        assert_eq!(status(&l, "loose end"), ItemStatus::Retired);
+        let r = l.apply_ops(&one(add("leaked key", "risk")), two, 6);
+        assert_eq!((r.added, l.live_count()), (1, 3));
+        // …and none of them is written off by time.
+        assert!(!l.tick(6 + ITEM_TTL_MS * 3));
+        assert_eq!(l.live_count(), 3);
+    }
+
+    #[test]
+    fn muting_ideas_also_covers_next_steps_read_off_sessions() {
+        let mut l = Ledger::default();
+        l.add_rule("no more ideas", Some("ideas"), 1);
+        let next = DoppelOp {
+            op: "add".into(),
+            title: Some("Refactor the store".into()),
+            why: Some("it is large".into()),
+            kind: Some("next".into()),
+            evidence: Some(vec!["\"later\"".into()]),
+            ..DoppelOp::default()
+        };
+        assert_eq!(
+            l.apply_ops(&one(next.clone()), LedgerLimits::default(), 2)
+                .added,
+            0
+        );
+        let risk = DoppelOp {
+            kind: Some("risk".into()),
+            ..next
+        };
+        assert_eq!(l.apply_ops(&one(risk), LedgerLimits::default(), 3).added, 1);
+    }
+
+    #[test]
+    fn only_cards_that_were_on_screen_count_as_seen() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let mut l = ledger_with(&["above the fold", "below the fold"]);
+        let top = l.items[0].id.clone();
+        l.mark_seen(DAY, Some(std::slice::from_ref(&top)));
+        assert_eq!((l.items[0].seen_days, l.items[1].seen_days), (1, 0));
+        assert_eq!(l.seen_at_ms, DAY);
+    }
+
+    #[test]
+    fn a_mute_doppel_taught_itself_is_tried_again_after_a_month() {
+        let mut l = Ledger::default();
+        let learned = Rule {
+            id: "r1".into(),
+            text: "Stopped raising ideas".into(),
+            watch: Some("ideas".into()),
+            created_at_ms: 1000,
+            learned: true,
+        };
+        let chosen = Rule {
+            id: "r2".into(),
+            watch: Some("issues".into()),
+            learned: false,
+            ..learned.clone()
+        };
+        l.rules = vec![learned, chosen];
+        assert!(!l.tick(1000 + LEARNED_MUTE_MS));
+        assert!(l.tick(1001 + LEARNED_MUTE_MS));
+        assert!(!l.is_muted("ideas"), "on probation again");
+        assert!(l.is_muted("issues"), "the developer's own mute stays");
+        assert_eq!(l.learn_since.get("ideas"), Some(&(1001 + LEARNED_MUTE_MS)));
+    }
+
+    #[test]
+    fn three_unanswered_reports_teach_it_to_stop_and_it_says_so() {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        for (n, title) in ["Idea one", "Idea two", "Idea three"].iter().enumerate() {
+            l.apply_ops(
+                &one(sourced(title, "ideas", &format!("ideas:{n}"))),
+                big,
+                n as u64,
+            );
+        }
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        l.dismiss(&ids[0], DismissReason::NotWanted, 10);
+        l.dismiss(&ids[1], DismissReason::NotWanted, 11);
+        assert!(l.learn(12).is_empty(), "two is not a pattern yet");
+        l.dismiss(&ids[2], DismissReason::NotWanted, 13);
+        let learned = l.learn(14);
+        assert_eq!(learned.len(), 1);
+        assert!(learned[0].learned);
+        assert_eq!(learned[0].watch.as_deref(), Some("ideas"));
+        assert!(
+            learned[0]
+                .text
+                .starts_with("Stopped raising improvement ideas: the last 3")
+        );
+        assert!(l.is_muted("ideas"));
+        // Learning once is enough.
+        assert!(l.learn(15).is_empty());
+        // And other categories are untouched.
+        assert!(!l.is_muted("sessions"));
+    }
+
+    #[test]
+    fn security_and_operations_are_never_muted_by_learning_or_written_off() {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        for watch in [
+            "security_alerts",
+            "ci",
+            "deployments",
+            "operations",
+            "audit",
+        ] {
+            for n in 0..4 {
+                let mut op = sourced(&format!("{watch} {n}"), watch, &format!("{watch}:{n}"));
+                op.kind = Some("risk".into());
+                l.apply_ops(&one(op), big, n);
+            }
+        }
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        for id in &ids[..18] {
+            l.dismiss(id, DismissReason::NotWanted, 10);
+        }
+        assert!(l.learn(11).is_empty(), "nothing risk-related is auto-muted");
+        assert!(!l.is_muted("security_alerts") && !l.is_muted("ci"));
+        // The two risks still open are not written off as ignored either.
+        l.seen_at_ms = 12;
+        assert!(!l.tick(13 + IGNORE_AFTER_MS));
+        assert_eq!(l.live_count(), 2);
+    }
+
+    #[test]
+    fn acting_on_a_category_keeps_it_alive() {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        for n in 0..4 {
+            l.apply_ops(
+                &one(sourced(
+                    &format!("Alert {n}"),
+                    "security_alerts",
+                    &format!("security_alerts:{n}"),
+                )),
+                big,
+                n,
+            );
+        }
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        // One was picked up by a session; three dismissed.
+        l.note_prompt("s1", None, &claim_marker(&ids[0]), 10);
+        for id in &ids[1..] {
+            l.dismiss(id, DismissReason::NotWanted, 11);
+        }
+        assert!(l.learn(12).is_empty());
+        assert_eq!(l.responses("security_alerts", 12), (1, 3));
+        assert!(!l.is_muted("security_alerts"));
+    }
+
+    #[test]
+    fn removing_a_learned_instruction_resets_what_was_learned() {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        for n in 0..3 {
+            l.apply_ops(
+                &one(sourced(
+                    &format!("Idea {n}"),
+                    "ideas",
+                    &format!("ideas:{n}"),
+                )),
+                big,
+                n,
+            );
+        }
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        for id in &ids {
+            l.dismiss(id, DismissReason::NotWanted, 10);
+        }
+        let rule = l.learn(11).remove(0);
+        assert!(l.remove_rule(&rule.id, 20));
+        assert!(!l.is_muted("ideas"));
+        assert!(l.learn(21).is_empty(), "the old rejections no longer count");
+        assert_eq!(l.responses("ideas", 21), (0, 0));
+    }
+
+    #[test]
+    fn already_done_and_investigated_items_count_as_acted_on() {
+        let mut l = ledger_with(&["a", "b", "c"]);
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        l.dismiss(&ids[0], DismissReason::AlreadyDone, 2000);
+        l.set_research(&ids[1], "report", 2000);
+        l.item_mut(&ids[1]).unwrap().research_requested = true;
+        l.learn(2001);
+        assert_eq!(l.responses("sessions", 2001), (2, 0));
+    }
+
+    #[test]
+    fn doppel_learns_facts_and_proposes_only_safe_probes() {
+        let mut l = Ledger::default();
+        let know = DoppelOp {
+            op: "know".into(),
+            kind: Some("deploy".into()),
+            note: Some("Deployed to Fly.io as app raum-web".into()),
+            ..DoppelOp::default()
+        };
+        let probe = |command: &str| DoppelOp {
+            op: "probe".into(),
+            prompt: Some(command.into()),
+            note: Some("is the app healthy".into()),
+            ..DoppelOp::default()
+        };
+        let ops = DoppelOps {
+            ops: vec![
+                know.clone(),
+                know,
+                probe("fly status -a raum-web"),
+                probe("fly deploy"),
+            ],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(&ops, LedgerLimits::default(), 1);
+        assert_eq!((r.knowledge, r.rejected), (2, 2));
+        assert!(r.changed());
+        assert_eq!(l.knowledge.facts.len(), 1);
+        assert_eq!(l.knowledge.probes[0].status, ProbeStatus::Proposed);
+
+        // With "observe on its own" a new probe starts out allowed.
+        let auto = LedgerLimits {
+            observe_auto: true,
+            ..LedgerLimits::default()
+        };
+        l.apply_ops(&one(probe("kubectl get pods -n prod")), auto, 2);
+        assert_eq!(l.knowledge.allowed_probes().count(), 1);
+
+        let fact = l.knowledge.facts[0].id.clone();
+        let r = l.apply_ops(&one(op("forget", &fact)), LedgerLimits::default(), 3);
+        assert_eq!(r.knowledge, 1);
+        assert!(l.knowledge.facts.is_empty());
+    }
+
+    #[test]
+    fn run_history_outlives_the_window_the_daily_cap_counts() {
+        let mut l = Ledger::default();
+        let hour = 60 * 60 * 1000;
+        // 100 looks in one day: every one must still be countable.
+        for n in 0..100u64 {
+            l.record_run(RunRecord {
+                at_ms: 100 * hour + n * 60_000,
+                ..RunRecord::default()
+            });
+        }
+        assert_eq!(l.runs_since(100 * hour), 100);
+        // Three days later the old ones are gone.
+        l.record_run(RunRecord {
+            at_ms: 172 * hour,
+            ..RunRecord::default()
+        });
+        assert_eq!(l.runs.len(), 1);
+    }
+
+    #[test]
+    fn only_research_the_user_asked_for_counts_as_acting() {
+        let mut l = ledger_with(&["a", "b"]);
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        // Doppel investigated "a" on its own; the user asked for "b".
+        l.set_research(&ids[0], "report", 2000);
+        l.set_research(&ids[1], "report", 2000);
+        l.item_mut(&ids[1]).unwrap().research_requested = true;
+        l.learn(2001);
+        assert_eq!(l.responses("sessions", 2001), (1, 0));
+    }
+
+    #[test]
+    fn unseen_counts_open_items_newer_than_the_last_visit() {
+        let mut l = ledger_with(&["a", "b"]);
+        assert_eq!(l.unseen_count(), 2);
+        l.seen_at_ms = 1000;
+        assert_eq!(l.unseen_count(), 1);
+        l.seen_at_ms = 5000;
+        assert_eq!(l.unseen_count(), 0);
+    }
+
+    #[test]
+    fn marker_ids_ignores_malformed_markers() {
+        assert_eq!(
+            marker_ids("x doppel:ab12cd y doppel:AB12CF"),
+            vec!["ab12cd", "ab12cf"]
+        );
+        assert!(marker_ids("doppel:abc doppel:zzzzzz doppel:").is_empty());
+    }
+
+    #[test]
+    fn clip_never_splits_chars() {
+        assert_eq!(clip("äöüß", 3), "äö…");
+        assert_eq!(clip("  ok  ", 10), "ok");
+    }
+}

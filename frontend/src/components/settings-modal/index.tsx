@@ -14,6 +14,7 @@
  *   - Harnesses     — per-harness extra CLI flags appended at spawn time
  *   - Worktrees     — worktree path-pattern preset + custom editor
  *   - Pull requests — the review gate and who reviews
+ *   - Usage         — per-harness usage budgets + warn threshold
  *   - Updates       — in-app updater + release-channel hooks
  */
 
@@ -33,6 +34,7 @@ import { SECTIONS } from "./nav";
 import { TerminalsSection } from "./terminals";
 import type { SectionId } from "./types";
 import { UpdatesSection } from "./updates";
+import { UsageSection } from "./usage";
 import { WorktreesSection } from "./worktrees";
 
 // ---------------------------------------------------------------------------
@@ -70,6 +72,9 @@ const SectionContent: Component<{ section: SectionId; open: boolean }> = (props)
       </div>
       <div class={cx(props.section === "pull-requests" ? "" : "hidden")}>
         <PullRequestsSection />
+      </div>
+      <div class={cx(props.section === "usage" ? "" : "hidden")}>
+        <UsageSection />
       </div>
       <div class={cx(props.section === "updates" ? "" : "hidden")}>
         <UpdatesSection />

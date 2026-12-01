@@ -292,6 +292,12 @@ const DEFAULTS: &[(&str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "open-doppel",
+        "CmdOrCtrl+Shift+L",
+        "Open Doppel's inbox and focus the message box",
+        false,
+    ),
+    (
         "toggle-quick-fire",
         "CmdOrCtrl+Shift+K",
         "Toggle quick-fire input",
@@ -579,6 +585,7 @@ mod tests {
             "cycle-focus-forward",
             "cycle-focus-back",
             "toggle-sidebar",
+            "open-doppel",
             "toggle-quick-fire",
             "focus-quick-fire",
             "new-worktree",

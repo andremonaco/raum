@@ -43,7 +43,7 @@ const STATUS_TTL: Duration = Duration::from_secs(60);
 
 /// gh's stdout/stderr plus whether it exited zero.
 #[derive(Debug, Clone)]
-pub(super) struct GhOut {
+pub(crate) struct GhOut {
     pub stdout: String,
     pub stderr: String,
     pub ok: bool,
@@ -65,7 +65,7 @@ fn gh_binary() -> Option<PathBuf> {
 /// Run `gh <args>` in `cwd`. `Err` means the call never produced an exit
 /// status (missing binary, spawn failure, timeout); a non-zero exit comes back
 /// as `Ok` with `ok == false` so callers can inspect stderr.
-pub(super) async fn run(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
+pub(crate) async fn run(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
     let bin = gh_binary().ok_or_else(|| "gh not found on PATH".to_string())?;
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)

@@ -98,6 +98,12 @@ pub fn terminal_snapshots_dir() -> PathBuf {
     state_dir().join("terminal-snapshots")
 }
 
+/// Doppel (background observer) state: one sub-directory per project holding
+/// its gap ledger and activity journal. See `crate::doppel::store`.
+pub fn doppel_dir() -> PathBuf {
+    state_dir().join("doppel")
+}
+
 fn home_dir() -> PathBuf {
     if let Ok(home) = env::var("HOME") {
         if !home.is_empty() {

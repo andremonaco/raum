@@ -8,6 +8,7 @@ use toml::Value;
 
 use crate::agent::{AgentKind, AgentState};
 use crate::harness::launch::ModelOverride;
+use crate::usage::UsageConfig;
 
 pub const DEFAULT_PATH_PATTERN: &str = "{parent-dir}/{base-folder}-worktrees/{branch-slug}";
 /// Pattern for the `Nested` strategy — worktrees live inside the project at
@@ -54,6 +55,11 @@ pub struct Config {
     pub commit: CommitConfig,
     #[serde(skip_serializing_if = "PullRequestsConfig::is_default")]
     pub pull_requests: PullRequestsConfig,
+    #[serde(skip_serializing_if = "DoppelConfig::is_default")]
+    pub doppel: DoppelConfig,
+    /// `[usage]` — harness usage budgets and price overrides.
+    #[serde(skip_serializing_if = "UsageConfig::is_default")]
+    pub usage: UsageConfig,
     /// Catch-all for forward-compatible keys so unknown user-added settings
     /// survive a round-trip. Logged at INFO by the store when populated.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -77,6 +83,8 @@ impl Default for Config {
             terminals: TerminalsConfig::default(),
             commit: CommitConfig::default(),
             pull_requests: PullRequestsConfig::default(),
+            doppel: DoppelConfig::default(),
+            usage: UsageConfig::default(),
             unknown: BTreeMap::new(),
         }
     }
@@ -240,6 +248,169 @@ impl Default for GateReviewer {
     }
 }
 
+pub const DEFAULT_DOPPEL_MAX_OPEN: u32 = 5;
+pub const DEFAULT_DOPPEL_QUIET_SECS: u32 = 45;
+/// Background looks per day across all projects. A look costs about a
+/// cent; an active project gets most of them.
+pub const DEFAULT_DOPPEL_DAILY_RUN_CAP: u32 = 96;
+pub const DEFAULT_DOPPEL_DAILY_STRONG_CAP: u32 = 6;
+pub const DEFAULT_DOPPEL_HEARTBEAT_MINUTES: u32 = 30;
+/// The timed "ideas" look is off by default: proactive research is the
+/// scouts' job and follows a project's tempo, not a calendar.
+pub const DEFAULT_DOPPEL_IDEAS_DAYS: u32 = 0;
+pub const DEFAULT_DOPPEL_DAILY_SCOUT_CAP: u32 = 12;
+
+/// How much Doppel may do on its own for one capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Autonomy {
+    /// Never.
+    Off,
+    /// Offer it; the user clicks.
+    #[default]
+    Ask,
+    /// Do it without asking (within the daily budget).
+    Auto,
+}
+
+/// Which Dependabot pull requests Doppel may merge by itself once every
+/// check is green.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DependabotMerge {
+    #[default]
+    Off,
+    /// Patch bumps only (`1.2.3 → 1.2.4`).
+    Patch,
+    /// Patch and minor bumps (`1.2.3 → 1.3.0`).
+    Minor,
+}
+
+/// The stronger agent Doppel dispatches for research and fixes. Unset
+/// `harness` = the triage harness; unset `model` = that harness's own
+/// default model (whatever the user normally works with).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoppelStrongConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl DoppelStrongConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn model_override(&self) -> Option<ModelOverride> {
+        let model = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        Some(ModelOverride {
+            model: model.to_string(),
+            effort: self.effort.clone(),
+        })
+    }
+}
+
+/// Doppel — the developer's second self: a background agent per project
+/// that watches sessions and connected services, keeps a ledger of what
+/// nobody is handling, answers in its own thread and may dispatch stronger
+/// agents (see `crate::doppel`). On by default (opt-out); it spends harness
+/// quota, so the UI says so and offers the switch.
+///
+/// `harness = None` means "the project's `[agent_defaults] default`, else the
+/// first installed harness". Per-harness `ModelOverride`s replace the built-in
+/// cheap triage tier (`doppel::default_observer_model`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoppelConfig {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    #[serde(rename = "claude-code", skip_serializing_if = "Option::is_none")]
+    pub claude_code: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<ModelOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<ModelOverride>,
+    /// Maximum live items per project. A new item must fit under this.
+    pub max_open: u32,
+    /// Seconds of quiet after a session finishes before Doppel looks.
+    pub quiet_secs: u32,
+    /// Triage looks per rolling 24 h across all projects; each project gets
+    /// a share by its tempo (`doppel::tempo::budget_share`).
+    pub daily_run_cap: u32,
+    /// Stronger-agent (research) runs per project per rolling 24 h.
+    pub daily_strong_cap: u32,
+    /// Cheap online research scouts per rolling 24 h, across all projects.
+    /// `0` switches dependency scouting off.
+    pub daily_scout_cap: u32,
+    /// Doppel backs off when this much of the user's plan is used (percent
+    /// of the fullest window, as the harness itself reports it): above it,
+    /// only urgent things and what the user asks for run. `0` = never back
+    /// off.
+    pub plan_ceiling_percent: u32,
+    /// Minutes between heartbeats (watches) per project. `0` = no heartbeat;
+    /// Doppel then only looks after finished turns.
+    pub heartbeat_minutes: u32,
+    /// Days between "how could this project be better" looks. `0` = never.
+    pub ideas_days: u32,
+    /// May Doppel dispatch a read-only investigation by the stronger agent?
+    pub research: Autonomy,
+    /// May Doppel dispatch the stronger agent to change code in a worktree
+    /// and open a pull request?
+    pub fix: Autonomy,
+    /// May Doppel run the read-only probes it proposes against the
+    /// project's infrastructure? `ask` = each probe waits for one click.
+    pub observe: Autonomy,
+    /// May Doppel merge green Dependabot pull requests?
+    pub auto_merge_dependabot: DependabotMerge,
+    /// Standing instructions that apply to every project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Watches switched off in every project (names from `doppel::WATCHES`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub muted: Vec<String>,
+    #[serde(skip_serializing_if = "DoppelStrongConfig::is_default")]
+    pub strong: DoppelStrongConfig,
+}
+
+impl Default for DoppelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            harness: None,
+            claude_code: None,
+            codex: None,
+            opencode: None,
+            max_open: DEFAULT_DOPPEL_MAX_OPEN,
+            quiet_secs: DEFAULT_DOPPEL_QUIET_SECS,
+            daily_run_cap: DEFAULT_DOPPEL_DAILY_RUN_CAP,
+            daily_strong_cap: DEFAULT_DOPPEL_DAILY_STRONG_CAP,
+            daily_scout_cap: DEFAULT_DOPPEL_DAILY_SCOUT_CAP,
+            heartbeat_minutes: DEFAULT_DOPPEL_HEARTBEAT_MINUTES,
+            plan_ceiling_percent: 85,
+            ideas_days: DEFAULT_DOPPEL_IDEAS_DAYS,
+            // Everything that spends the stronger model waits for a click
+            // unless the user opts in: Doppel is on by default, so its
+            // defaults must stay cheap.
+            research: Autonomy::Ask,
+            fix: Autonomy::Ask,
+            observe: Autonomy::Ask,
+            auto_merge_dependabot: DependabotMerge::Off,
+            instructions: Vec::new(),
+            muted: Vec::new(),
+            strong: DoppelStrongConfig::default(),
+        }
+    }
+}
+
 impl GateReviewer {
     pub fn is_runnable(&self) -> bool {
         self.enabled && self.harness != Some(AgentKind::Shell) && !self.id.trim().is_empty()
@@ -264,6 +435,60 @@ pub fn default_gate_reviewers() -> Vec<GateReviewer> {
             ..GateReviewer::default()
         },
     ]
+}
+
+impl DoppelConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// User-pinned triage model for `kind`, if any.
+    pub fn model_for(&self, kind: AgentKind) -> Option<&ModelOverride> {
+        match kind {
+            AgentKind::ClaudeCode => self.claude_code.as_ref(),
+            AgentKind::Codex => self.codex.as_ref(),
+            AgentKind::OpenCode => self.opencode.as_ref(),
+            AgentKind::Shell => None,
+        }
+    }
+
+    pub fn set_model(&mut self, kind: AgentKind, model: Option<ModelOverride>) {
+        match kind {
+            AgentKind::ClaudeCode => self.claude_code = model,
+            AgentKind::Codex => self.codex = model,
+            AgentKind::OpenCode => self.opencode = model,
+            AgentKind::Shell => {}
+        }
+    }
+
+    /// `watch` is switched off for every project.
+    pub fn is_muted(&self, watch: &str) -> bool {
+        self.muted.iter().any(|m| m == watch)
+    }
+
+    /// Record an instruction for every project. `watch`, when it names a
+    /// known watch, is switched off everywhere. Returns whether anything
+    /// changed.
+    pub fn add_global_rule(&mut self, text: &str, watch: Option<&str>) -> bool {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut changed = false;
+        if let Some(watch) = watch.filter(|w| crate::doppel::WATCHES.contains(w)) {
+            if !self.is_muted(watch) {
+                self.muted.push(watch.to_string());
+                changed = true;
+            }
+        } else if !text.is_empty()
+            && self.instructions.len() < 30
+            && !self
+                .instructions
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(&text))
+        {
+            self.instructions.push(text.chars().take(240).collect());
+            changed = true;
+        }
+        changed
+    }
 }
 
 /// Per-harness launch configuration (extra CLI flags appended at spawn time).

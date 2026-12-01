@@ -5,6 +5,7 @@ pub mod agent;
 pub mod agent_state;
 pub mod config;
 pub mod config_io;
+pub mod doppel;
 pub mod harness;
 pub mod logging;
 pub mod paths;
@@ -15,6 +16,7 @@ pub mod session_ref;
 pub mod sigil;
 pub mod snapshot_store;
 pub mod store;
+pub mod usage;
 
 pub use harness::{ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter};
 // Note: `EventStreamParser` (the Codex stdout parser that lived here) was
