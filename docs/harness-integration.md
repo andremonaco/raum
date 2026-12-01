@@ -188,6 +188,79 @@ State transitions emit `agent-state-changed` on the Tauri event bus, where
 the notifications subsystem (§11), the top-row filters (§8), and the
 sidebar agent list (§9) subscribe.
 
+## Session references
+
+A session reference lets one agent look at, or talk to, another agent's
+conversation — across harnesses.
+
+**Copy.** Right-click a harness pane (or its tab) → **Copy Session
+Reference**. The clipboard gets one line:
+
+```
+raum://codex/01a230b6-… (Codex session in raum — read it with `raum session show raum://codex/01a230b6-…`, message it with `raum session send raum://codex/01a230b6-… "<text>"`)
+```
+
+The reference is built on the harness's own session id (`<harness>` is
+`claude-code`, `codex` or `opencode`), not on raum's pane id, so it stays valid
+when the pane is re-created and after it is closed. The id is recorded on the
+session's first prompt; before that there is nothing to copy.
+
+**Paste.** Paste the line into any other harness pane. The agent resolves it
+with the headless `raum session` CLI (the `raum` skill installed into each
+harness teaches it; the line itself spells the commands out as a fallback):
+
+| Command | What it does |
+| --- | --- |
+| `raum session show <ref> [--last N \| --all] [--json]` | Print the conversation: user and assistant messages, tool calls as one line each. Last 40 messages by default. Read-only. |
+| `raum session send <ref> <text>` | Deliver `<text>` as a prompt to the pane running that session, labelled as coming from another agent with the command to reply. `-` reads the text from stdin. |
+| `raum session ref` | Print the calling pane's own reference. |
+| `raum session list [--json]` | List the sessions raum is tracking. |
+
+**Where the messages come from.**
+
+- Claude Code — `~/.claude/projects/<project>/<id>.jsonl`.
+- Codex — `~/.codex/sessions/<Y>/<M>/<D>/rollout-…-<id>.jsonl`.
+- OpenCode — `GET /session/<id>/message` on the pane's pinned port while the
+  pane is up, otherwise `opencode export <id>` (`opencode session export <id>`
+  on newer releases).
+
+Thinking blocks, tool results, sub-agent sidechains and harness-injected
+context are left out.
+
+**How `send` delivers.** `state/sessions.toml` maps the harness session id to
+its pane. Claude Code and Codex get a bracketed paste through tmux followed by
+Enter; OpenCode gets `POST /tui/append-prompt` + `/tui/submit-prompt`. The
+running raum app is not involved, so delivery works from any pane as long as
+the target pane is alive.
+
+Submitting is the risky half: in a dialog Enter confirms the highlighted
+choice, and in a prompt box it also sends whatever the user had typed. So
+`send` reads the target's visible screen and refuses, with nothing submitted:
+
+- when the target's last recorded state is `waiting` (a permission prompt or a
+  question is on screen);
+- when the screen itself looks like a dialog — a numbered menu with a selection
+  glyph, or a confirm/cancel key hint. This covers what the recorded state
+  cannot: it lags the pane by the store's write debounce, and it knows nothing
+  of update offers, trust dialogs or pickers;
+- when the message does not show up in the prompt box within 2.5 s (a modal
+  ignores inserted text, so seeing it is the positive signal that a prompt box
+  has focus);
+- when the message shares the prompt box with other text — a draft the user
+  has not sent. The message is backspaced out again so the draft is left as it
+  was.
+
+Each message is bracketed by `[raum-msg-<id> …` and `[/raum-msg-<id>]`; those
+two markers are what `send` looks for on screen.
+
+`raum session` reads `state/sessions.toml` strictly read-only. Unlike the app
+it never quarantines a file it cannot parse — the `raum` on `PATH` may be a
+different build from the running app — and reports the parse error instead.
+
+On macOS the `raum` command on `PATH` is a launcher script. It runs
+`raum worktree …` and `raum session …` in the foreground so their output and
+exit code reach the caller; everything else still opens the app detached.
+
 ## Missing-binary + minimum-version handling
 
 On spawn raum probes the harness binary (`<harness> --version`). If the

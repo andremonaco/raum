@@ -9,6 +9,11 @@
 # the binary detached — the shell prompt returns immediately while the app keeps
 # running. The directory argument and CWD are inherited by the app.
 #
+# The agent-facing subcommands (`raum worktree …`, `raum session …`) are the
+# exception: they are short-lived, never open a window, and exist to be read by
+# the caller, so they run in the foreground with their output and exit code
+# intact. Keep the list in sync with HEADLESS_SUBCOMMANDS in src-tauri/src/cli.rs.
+#
 # Linux .deb users already get the GUI binary on PATH as `raum`; this wrapper is
 # macOS-only.
 
@@ -23,5 +28,9 @@ while [ -h "$src" ]; do
   esac
 done
 dir=$(cd -P "$(dirname "$src")" && pwd)
+
+case "$1" in
+  worktree|session) exec "$dir/../MacOS/raum" "$@" ;;
+esac
 
 nohup "$dir/../MacOS/raum" "$@" >/dev/null 2>&1 &

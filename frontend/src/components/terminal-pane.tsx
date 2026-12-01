@@ -42,6 +42,7 @@ import "@xterm/xterm/css/xterm.css";
 
 import type { AgentKind } from "../lib/agentKind";
 import { applyAgentStateToTerminal, isHarnessKind, markOutput } from "../stores/terminalStore";
+import { copySessionReference } from "../lib/sessionReference";
 import { type AgentState, seedAcknowledged, updateSessionState } from "../stores/agentStore";
 import { isTabAlive, isTabPendingReset } from "../stores/runtimeLayoutStore";
 import { type AttachPriority, acquireAttachSlot } from "../lib/attachScheduler";
@@ -463,6 +464,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
   let contextActionsRef: {
     copySelection: () => Promise<void> | void;
     copyAll: () => Promise<void> | void;
+    copySessionReference: () => Promise<void> | void;
     paste: () => Promise<void> | void;
     selectAll: () => void;
     clear: () => void;
@@ -2320,6 +2322,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     contextActionsRef = {
       copySelection,
       copyAll: copyAllBuffer,
+      copySessionReference: async () => {
+        await copySessionReference(sessionId());
+      },
       paste: pasteFromClipboard,
       selectAll: () => term?.selectAll(),
       clear: clearBuffer,
@@ -2801,6 +2806,16 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
                 >
                   Copy All
                 </button>
+                <Show when={isHarnessKind(props.kind)}>
+                  <button
+                    type="button"
+                    class="focus-ring flex w-full items-center rounded-md px-2 py-1.5 text-left font-mono text-[12px] text-foreground hover:bg-hover"
+                    title="Copy a reference you can paste into another agent so it can read or message this session"
+                    onClick={() => run(() => contextActionsRef?.copySessionReference())}
+                  >
+                    Copy Session Reference
+                  </button>
+                </Show>
                 <button
                   type="button"
                   class="focus-ring flex w-full items-center rounded-md px-2 py-1.5 text-left font-mono text-[12px] text-foreground hover:bg-hover"

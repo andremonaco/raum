@@ -246,6 +246,30 @@ impl ConfigStore {
             .map(|(state, _parsed)| state)
     }
 
+    /// Read `state/sessions.toml` strictly read-only.
+    ///
+    /// [`Self::read_sessions`] quarantines a file it cannot parse (renames it
+    /// to `.bad-<ms>`) and returns a default — right for the app, which owns
+    /// the file. It is wrong for a short-lived helper such as `raum session`:
+    /// the `raum` on `PATH` can be a different build from the running app, and
+    /// a row it does not understand must not make it move the app's recovery
+    /// authority aside. This variant never touches the file and reports a
+    /// parse failure as an error instead.
+    pub fn read_sessions_readonly(&self) -> Result<SessionState, StoreError> {
+        let path = self.sessions_path();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SessionState::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if raw.trim().is_empty() {
+            return Ok(SessionState::default());
+        }
+        Ok(toml::from_str(&raw)?)
+    }
+
     /// Immediate, crash-consistent write. Use for every mutation that changes
     /// the *set* of tracked rows (insert / remove / adopt) — that set is the
     /// recovery authority and must never lag memory on disk.
@@ -1704,6 +1728,50 @@ created_at_unix_ms = 1
             })
             .collect();
         assert_eq!(salvaged.len(), 1, "expected exactly one quarantined layout");
+    }
+
+    #[test]
+    fn read_sessions_readonly_reports_an_unparsable_file_and_leaves_it_in_place() {
+        // What a `raum session` helper from an older build sees when the
+        // running app has written a state it does not know.
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        let path = dir.path().join("state").join("sessions.toml");
+        let body = "[[session]]\nsession_id = \"p\"\nkind = \"codex\"\ncreated_at_unix_ms = 1\n\
+                    last_state = \"state-from-the-future\"\n";
+        std::fs::write(&path, body).unwrap();
+
+        assert!(store.read_sessions_readonly().is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        let names: Vec<String> = std::fs::read_dir(dir.path().join("state"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.contains(".bad-")),
+            "read-only read quarantined the file: {names:?}"
+        );
+    }
+
+    #[test]
+    fn read_sessions_readonly_reads_rows_and_tolerates_a_missing_file() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        assert!(store.read_sessions_readonly().unwrap().sessions.is_empty());
+
+        store.ensure_layout().unwrap();
+        std::fs::write(
+            dir.path().join("state").join("sessions.toml"),
+            "[[session]]\nsession_id = \"p\"\nkind = \"codex\"\ncreated_at_unix_ms = 1\n\
+             harness_session_id = \"abc\"\n",
+        )
+        .unwrap();
+        let rows = store.read_sessions_readonly().unwrap().sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].harness_session_id.as_deref(), Some("abc"));
     }
 
     #[test]

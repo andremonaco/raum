@@ -35,6 +35,7 @@ use crate::agent::AgentKind;
 
 mod claude;
 mod codex;
+mod conversation;
 mod opencode;
 
 #[cfg(test)]
@@ -45,6 +46,9 @@ mod tests;
 // `crate::review::transcript::clean_claude_user_text` must keep
 // resolving after the split.
 pub(crate) use claude::clean_claude_user_text;
+pub use conversation::{
+    ConversationMessage, ConversationRole, read_conversation_from_disk, read_opencode_conversation,
+};
 pub use opencode::discover_opencode_session_id_via_cli;
 
 /// Hard cap on how long any per-harness lookup may take. The snap overlay
