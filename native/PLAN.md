@@ -660,6 +660,71 @@ and its test, `frontend/src/lib/paneDnD.ts` and its test,
 `frontend/src/components/terminal-grid.surface.test.tsx`, `frontend/src/styles.css`.
 Done when the frontend checks from assignment C pass.
 
+## Wave 4 (in progress): the new design, and drag polish
+
+Waves 1–3 are built, integrated, confirmed in the app, and committed. `dev`
+has since been merged into this branch (merge commit `c719c81`); it changed
+the pane design and added layout motion. Two things follow.
+
+### 1. Carry `dev`'s design into the native grid
+
+The native chrome was ported from the CSS as it was at `0dd6eba`. `dev`
+rewrote much of it ("overlay pane design", layout motion, `paneMotion.ts`).
+The native grid must now look and move like the web chrome on this branch's
+current `HEAD`, not like the old one. The exact changes are in:
+
+```
+git diff 0dd6eba dev -- frontend/src/styles.css \
+  frontend/src/components/terminal-grid frontend/src/lib/paneMotion.ts \
+  frontend/src/components/divider-layer.tsx
+```
+
+Rule from the user: a change `dev` made to code this branch replaced is not
+dropped; it is carried over to the native way of doing the same thing.
+Known cases:
+
+- Pane frame, header, tab and divider look and metrics (the overlay pane
+  design).
+- Layout motion: the durations and easing of `.surface-motion` / `.leaf-frame`
+  and the pane-enter motion driven by `enteringPaneIds` (`paneMotion.ts`).
+- Links: `dev` made OSC 8 hyperlinks and URLs in the web terminal open in the
+  system browser. Native Ghostty terminals must do the same on Cmd+click.
+
+### 2. Drag polish (from using wave 3)
+
+- The harness logo on the drag card is clipped (seen with Codex). It must be
+  fully visible at every card size.
+- No grip pills (the "…" pills) while dragging. The dragged card simply floats.
+- Pane movement feels hectic at times. It must feel calm and deliberate:
+  one continuous motion per pane that retargets smoothly when the destination
+  changes instead of restarting, no pop in scale at the moment of snapping,
+  and previews that do not flap when the pointer sits near a zone boundary.
+  Use `dev`'s layout-motion curve and durations as the reference for what
+  "right" feels like, since that motion was designed for this app.
+- Blue (accent) marks show at panes' rounded corners. Nothing accent-coloured
+  may appear at a pane's corners at rest; find the ring or stroke whose radius
+  or inset does not match the pane's clip and fix it.
+
+### Contract 6: additions for wave 4
+
+Decided by the two agents as they go and recorded here (snapshot fields for
+the new design's tokens and metrics, a per-pane `entering` flag if the
+pane-enter motion needs one, and anything else). Additive and optional, as
+before.
+
+### Wave 4 assignments
+
+**H — Native redesign and drag polish (`native-redesign`).** Owns
+`native/RaumTerm/**`. Done when the package builds in release and `swift test`
+passes.
+
+**I — Web side of wave 4 (`grid-bridge-4`).** Owns `frontend/src/lib/nativeGrid.ts`
+and its test, and `frontend/src/styles.css` (only rules under
+`[data-native-grid]`). Sends whatever the new design needs in the snapshot,
+reads motion timing from the merged CSS, and makes sure `dev`'s web layout
+motion on the surfaces under see-through shell panes stays in step with the
+native animation. Done when the frontend checks from assignment C pass.
+
 ## Deferred, with the reason
 
 - **Backend owns layout state.** The Rust layout model exists and matches the
