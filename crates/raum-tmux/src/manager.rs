@@ -1063,6 +1063,42 @@ impl TmuxManager {
         Ok(parse_screens(&decode_lossy(out.stdout), &marker, ids))
     }
 
+    /// Plain text of exactly what the pane shows right now — the visible
+    /// screen of whichever buffer is active (the alternate screen for a
+    /// full-screen TUI), no scrollback, no escapes.
+    ///
+    /// Used where the question is "what is on screen at this moment", e.g.
+    /// deciding whether a harness is showing a dialog. Scrollback would let
+    /// text that scrolled away long ago answer that question.
+    pub fn capture_visible_text(&self, id: &str) -> Result<String, TmuxError> {
+        let out = self.cmd().args(["capture-pane", "-p", "-t", id]).output()?;
+        if !out.status.success() {
+            return Err(TmuxError::NonZero {
+                status: out.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        Ok(decode_lossy(out.stdout))
+    }
+
+    /// Press Backspace `count` times in the pane.
+    pub fn send_backspaces(&self, id: &str, count: usize) -> Result<(), TmuxError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let out = self
+            .cmd()
+            .args(["send-keys", "-t", id, "-N", &count.to_string(), "BSpace"])
+            .output()?;
+        if !out.status.success() {
+            return Err(TmuxError::NonZero {
+                status: out.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Return pane metadata used by the frontend tab strip in one
     /// `display-message` call.
     ///

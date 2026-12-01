@@ -2,6 +2,7 @@ import { Component, For, Show, createEffect, createMemo, createSignal } from "so
 
 import { type AgentKind } from "../../lib/agentKind";
 import { formatPromptPreview } from "../../lib/promptPreview";
+import { copySessionReference } from "../../lib/sessionReference";
 import { resolveDisplayedTabLabel } from "../../lib/terminalTabLabel";
 import { agentStore, isAcknowledgedReactive } from "../../stores/agentStore";
 import type { AgentState } from "../../stores/agentStore";
@@ -124,6 +125,11 @@ export const TabItem: Component<{
   function pickReviewTarget(targetCellId: string) {
     closeMenu();
     void startReviewFromDrop(props.cellId, targetCellId);
+  }
+
+  function copyReference() {
+    closeMenu();
+    void copySessionReference(props.tab.sessionId);
   }
 
   function startRename() {
@@ -252,6 +258,14 @@ export const TabItem: Component<{
                 Rename…
               </button>
               <Show when={props.kind !== "shell" && props.kind !== "empty"}>
+                <button
+                  type="button"
+                  class="block w-full rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground"
+                  onClick={copyReference}
+                  title="Copy a reference you can paste into another agent so it can read or message this session"
+                >
+                  Copy session reference
+                </button>
                 <button
                   type="button"
                   class="flex w-full items-center justify-between rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground disabled:opacity-50"

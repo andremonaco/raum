@@ -2,6 +2,7 @@
 
 mod cli;
 mod cli_gate;
+mod cli_session;
 mod cli_worktree;
 mod commands;
 mod git;
@@ -249,6 +250,8 @@ pub fn run() {
             commands::review::record_review_link,
             commands::review::clear_review_link,
             commands::review::session_first_prompt,
+            // Session references (clipboard half; `raum session` resolves them).
+            commands::session_ref::session_reference,
             commands::agent::agent_list,
             commands::agent::agent_spawn,
             commands::agent::agent_state,
