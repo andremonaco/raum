@@ -21,7 +21,11 @@ const h = vi.hoisted(() => {
   const invokes: Array<{ cmd: string; args: Record<string, unknown> }> = [];
   const terminals: Array<Record<string, unknown>> = [];
   const held: Array<() => void> = [];
-  const state = { holdResizes: false };
+  const state = {
+    holdResizes: false,
+    /** Stand-in for `terminal_respawn_dead`; null answers with a resume. */
+    respawnDead: null as null | (() => Promise<unknown>),
+  };
   // Cell metrics of the fake renderer: cols/rows change with the host box AND
   // with the font size, so a zoom is a real geometry change like in the app.
   const CELL_W = 0.6;
@@ -133,6 +137,11 @@ vi.mock("@tauri-apps/api/core", () => ({
         const inner = args.args as { session_id: string };
         return Promise.resolve({ sessionId: inner.session_id, historyStatus: "live-bridge" });
       }
+      case "terminal_respawn_dead": {
+        if (h.state.respawnDead) return h.state.respawnDead();
+        const inner = args.args as { session_id: string };
+        return Promise.resolve({ sessionId: inner.session_id, historyStatus: "provider-replay" });
+      }
       case "terminal_resize":
         if (!h.state.holdResizes) return Promise.resolve(null);
         return new Promise<null>((resolve) => h.held.push(() => resolve(null)));
@@ -232,6 +241,7 @@ describe("TerminalPane focus/visibility work", () => {
     h.terminals.length = 0;
     h.held.length = 0;
     h.state.holdResizes = false;
+    h.state.respawnDead = null;
     clearCounters();
     setHostBox(800, 480);
     setTerminalFontSize(13);
@@ -436,5 +446,47 @@ describe("TerminalPane focus/visibility work", () => {
 
     expect(resizeCalls().length).toBe(2);
     for (const t of h.terminals) expect(t.scrollToBottom).toHaveBeenCalled();
+  });
+  // A session parked since the last reboot (tmux pane gone, tracked row kept)
+  // is brought back when its project is first opened.
+  function renderParked() {
+    return render(() => (
+      <TerminalPane
+        surfaceKey="p"
+        sessionId="sess-parked"
+        kind="claude-code"
+        recoverableAfterReboot
+        visible
+        active
+      />
+    ));
+  }
+
+  it("covers a parked pane while its session is brought back", async () => {
+    let finish: (value: unknown) => void = () => undefined;
+    h.state.respawnDead = () => new Promise((resolve) => (finish = resolve));
+    const { queryByRole } = renderParked();
+    await settle();
+    expect(h.invokes.filter((c) => c.cmd === "terminal_respawn_dead").length).toBe(1);
+    expect(queryByRole("status")?.textContent).toContain("Waking this session");
+
+    finish({ sessionId: "sess-parked", historyStatus: "provider-replay" });
+    await settle();
+    expect(queryByRole("status")).toBeNull();
+  });
+
+  it("keeps a parked pane recoverable when bringing it back fails", async () => {
+    h.state.respawnDead = () => Promise.reject("not-found");
+    const { queryByRole, getByText } = renderParked();
+    await settle();
+    // Later geometry ticks used to slip through the released spawn gate and
+    // replace the conversation with a fresh, empty harness.
+    fireResizeObservers();
+    await settle();
+
+    expect(h.invokes.some((c) => c.cmd === "terminal_spawn")).toBe(false);
+    expect(queryByRole("status")).toBeNull();
+    expect(getByText("Recover")).toBeTruthy();
+    expect(getByText(/Could not bring this session back: not-found/)).toBeTruthy();
   });
 });

@@ -823,12 +823,10 @@ impl TmuxManager {
         }
         let s = String::from_utf8_lossy(&out.stdout);
         let s = s.trim();
-        if let Some(rest) = s.strip_prefix("1:") {
-            let code = rest.trim().parse::<i32>().unwrap_or(-1);
-            Ok(Some(code))
-        } else {
-            Ok(None)
-        }
+        parse_pane_dead_probe(s).map_err(|()| TmuxError::NonZero {
+            status: 1,
+            stderr: format!("can't find session: {id}"),
+        })
     }
 
     /// [`Self::check_pane_dead`] for every session on the socket in one
@@ -1415,6 +1413,24 @@ fn decode_lossy(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+/// Parse one `#{pane_dead}:#{pane_dead_status}` answer: `Ok(Some(code))`
+/// dead, `Ok(None)` running, `Err` when tmux resolved no pane at all.
+///
+/// `display-message -t` is CANFAIL in tmux: for a target that does not exist
+/// it still exits 0 and expands the format against nothing, printing a bare
+/// `:`. Reading that as "running" made a session that was gone from a WARM
+/// server look alive, so recovering it skipped the provider resume, fell
+/// through to a plain reattach and died on `not-found`. Only an explicit
+/// `0`/`1` in `pane_dead` is an answer.
+fn parse_pane_dead_probe(stdout: &str) -> Result<Option<i32>, ()> {
+    let (dead, status) = stdout.trim().split_once(':').ok_or(())?;
+    match dead.trim() {
+        "1" => Ok(Some(status.trim().parse().unwrap_or(-1))),
+        "0" => Ok(None),
+        _ => Err(()),
+    }
+}
+
 /// Parse [`DEAD_POLL_FORMAT`] rows into `session name -> exit code`, where
 /// `None` means the pane is still running. Mirrors the per-session
 /// [`TmuxManager::check_pane_dead`] parse: only `pane_dead == 1` counts as
@@ -1688,6 +1704,17 @@ sess-windows-crlf\t1700000002\t100\t30\r
     /// The batched dead-poll replaces a per-session `display-message`, so it
     /// has to classify the same rows the same way — a false "dead" tears the
     /// user's pane down and deletes its snapshot.
+    #[test]
+    fn pane_dead_probe_only_trusts_an_explicit_answer() {
+        assert_eq!(parse_pane_dead_probe("0:\n"), Ok(None));
+        assert_eq!(parse_pane_dead_probe("1:0\n"), Ok(Some(0)));
+        assert_eq!(parse_pane_dead_probe("1:130"), Ok(Some(130)));
+        assert_eq!(parse_pane_dead_probe("1:"), Ok(Some(-1)));
+        // What tmux prints (exit 0) for a target that does not exist.
+        assert_eq!(parse_pane_dead_probe(":\n"), Err(()));
+        assert_eq!(parse_pane_dead_probe(""), Err(()));
+    }
+
     #[test]
     fn parse_panes_dead_matches_per_session_semantics() {
         let stdout = "\

@@ -2054,6 +2054,28 @@ body,
   }
 }
 
+/* Cover shown over a pane while a session parked since the last reboot is
+   brought back on first visit (terminal-pane.tsx, `waking`). Opaque, so the
+   empty xterm underneath never shows; the cobweb in the corner breathes
+   slowly to say "working" without a spinner. */
+.pane-waking {
+  animation: pane-waking-in 180ms ease-out backwards;
+}
+.pane-waking__web {
+  animation: grid-skeleton-breathe 2.4s ease-in-out infinite;
+}
+@keyframes pane-waking-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pane-waking,
+  .pane-waking__web {
+    animation: none;
+  }
+}
+
 @keyframes wiggle {
   0%,
   100% {

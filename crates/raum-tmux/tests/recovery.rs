@@ -203,6 +203,19 @@ async fn recovers_session_after_server_killed_simulating_reboot() {
             .any(|s| s.id == session_id),
         "recreated session should be live again under the same id"
     );
+    // The server is warm again, and that is the case that used to lie: tmux
+    // answers a probe for a session that does not exist with exit 0 and an
+    // empty expansion. A pane recovered LATER than its neighbours (a project
+    // opened hours after boot) must still read as gone, never as running.
+    let gone = mgr.check_pane_dead(&format!("{session_id}-never-recreated"));
+    assert!(
+        gone.is_err(),
+        "probe of a missing session on a warm server must Err, got {gone:?}"
+    );
+    assert!(
+        matches!(mgr.check_pane_dead(&session_id), Ok(None)),
+        "the recreated session itself must read as running"
+    );
     let _ = mgr.apply_server_options();
 
     let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));

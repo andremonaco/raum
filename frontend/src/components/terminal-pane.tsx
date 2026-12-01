@@ -41,7 +41,13 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import "@xterm/xterm/css/xterm.css";
 
 import type { AgentKind } from "../lib/agentKind";
-import { applyAgentStateToTerminal, isHarnessKind, markOutput } from "../stores/terminalStore";
+import {
+  applyAgentStateToTerminal,
+  isHarnessKind,
+  markOutput,
+  terminalStore,
+} from "../stores/terminalStore";
+import { RaumCobweb } from "./icons/raum-cobweb";
 import { copySessionReference } from "../lib/sessionReference";
 import { type AgentState, seedAcknowledged, updateSessionState } from "../stores/agentStore";
 import { isTabAlive, isTabPendingReset } from "../stores/runtimeLayoutStore";
@@ -353,6 +359,11 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
   // Whether a `terminal_respawn_dead` is in flight from the Recover
   // button. Disables the button + dims the overlay for visual feedback.
   const [respawningDead, setRespawningDead] = createSignal<boolean>(false);
+  // Set while a session whose tmux pane is gone (parked since the last
+  // reboot) is brought back on first visit. Drives the "been a while" cover so
+  // the pane never sits blank while the harness resumes. `longAway` picks the
+  // copy: a session untouched for a day or more gets the cobweb line.
+  const [waking, setWaking] = createSignal<{ longAway: boolean } | null>(null);
   let unlistenProcessExited: UnlistenFn | null = null;
   let unlistenBridgeLost: UnlistenFn | null = null;
 
@@ -1566,6 +1577,13 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     // resumes its own conversation via `--resume <id>`. The Rust path
     // already creates the missing tmux session lazily when it sees
     // `resume_after_attach: true` and no live session.
+    const LONG_AWAY_MS = 24 * 60 * 60 * 1000;
+    const isLongAway = (targetSessionId: string): boolean => {
+      const record = terminalStore.byId[targetSessionId];
+      if (!record) return false;
+      const lastTouched = record.lastPrompt?.submittedAtMs ?? record.created_unix * 1000;
+      return Date.now() - lastTouched >= LONG_AWAY_MS;
+    };
     const tryRecoverAfterReboot = (targetSessionId: string): void => {
       if (hasSpawned) return;
       if (!isHarnessKind(props.kind)) return;
@@ -1583,6 +1601,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       lastRows = rows;
       setSessionId(targetSessionId);
       setRespawningDead(true);
+      setWaking({ longAway: isLongAway(targetSessionId) });
       const respawnChannel = rotateOutputChannel(true);
       logLifecycle("recover", paneId, targetSessionId);
       void invoke<ReconnectResult>("terminal_respawn_dead", {
@@ -1598,6 +1617,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       })
         .then(async (result) => {
           setRespawningDead(false);
+          setWaking(null);
           markInteractive();
           if (result.historyStatus === "unavailable") {
             setErrorMsg(result.message ?? "Provider recovery is unavailable for this pane");
@@ -1654,9 +1674,16 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         .catch((e) => {
           console.warn("[TerminalPane] reboot-recover terminal_respawn_dead failed", e);
           setRespawningDead(false);
-          setErrorMsg(String(e));
-          hasSpawned = false;
-          persistedSessionMissing = true;
+          setWaking(null);
+          // A hard failure here says nothing about the conversation: the
+          // tracked row (and its `harness_session_id`) is still on disk. Keep
+          // the pane on its session behind the Recover overlay instead of
+          // releasing the spawn gate — that silently replaced the pane with a
+          // fresh, empty harness and orphaned the old conversation.
+          writeLocalSnapshotFallback(targetSessionId);
+          setSessionId(targetSessionId);
+          setExitState({ code: 0 });
+          setErrorMsg(`Could not bring this session back: ${String(e)}`);
         })
         .finally(settleInitialAttach);
     };
@@ -1762,6 +1789,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
             }
           }
           setSessionId(id);
+          // A fresh session is live — whatever the failed reattach/recover
+          // before it reported no longer describes this pane.
+          setErrorMsg(null);
           props.onSpawned?.(id);
           markInteractive();
         })
@@ -2679,6 +2709,27 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
                   )}
                 </For>
               </div>
+            </div>
+          </div>
+        )}
+      </Show>
+      <Show when={waking()}>
+        {(wake) => (
+          <div
+            class="pane-waking absolute inset-0 z-10 flex select-none items-center justify-center bg-background"
+            role="status"
+            aria-live="polite"
+          >
+            <RaumCobweb class="pane-waking__web pointer-events-none absolute top-0 left-0 h-28 w-28 max-h-[70%] text-foreground-subtle" />
+            <div class="flex flex-col items-center gap-1 px-4 text-center">
+              <span class="font-mono text-sm font-medium text-foreground">
+                {wake().longAway ? "Been a while since you were here." : "Waking this session…"}
+              </span>
+              <span class="font-mono text-[11px] text-muted-foreground">
+                {wake().longAway
+                  ? "Dusting off the conversation where you left it…"
+                  : "Picking the conversation back up…"}
+              </span>
             </div>
           </div>
         )}
