@@ -6,8 +6,14 @@
 //! failing assertion rather than as an empty section in the UI.
 
 use super::gh::{self, GhOut};
-use super::pr_service::{TICK_HOT, TICK_IDLE, TICK_SETTLED, tick_for, transitions};
+use super::pr_service::{
+    PUSH_FOLLOW_TICKS, TICK_HOT, TICK_IDLE, TICK_SETTLED, follow_push, tick_for, transitions,
+};
 use super::repo_service::{cap_environments, newest_per_environment, settled_environments};
+use super::review_gate::{
+    Decision, GateStatus, ReviewGate, ReviewerRun, ReviewerStatus, decide, describe, load_records,
+    outcome, rollup,
+};
 use super::search::pr_number;
 use super::types::{
     CheckBucket, DeploymentsResponse, PrTransitionKind, PullRequest, RawPr, RawRelease, RawRepo,
@@ -579,4 +585,223 @@ fn version_is_read_from_the_first_line() {
     let raw = "gh version 2.62.0 (2024-11-14)\nhttps://github.com/cli/cli/releases/tag/v2.62.0\n";
     assert_eq!(gh::parse_version(raw).as_deref(), Some("2.62.0"));
     assert!(gh::parse_version("").is_none());
+}
+
+/* ---------- review gate ---------- */
+
+fn gate_config(enabled: bool) -> raum_core::ReviewGateConfig {
+    raum_core::ReviewGateConfig {
+        enabled,
+        ..raum_core::ReviewGateConfig::default()
+    }
+}
+
+fn reviewer_run(id: &str, status: ReviewerStatus) -> ReviewerRun {
+    ReviewerRun {
+        id: id.to_string(),
+        label: id.to_string(),
+        harness: Some(raum_core::AgentKind::Codex),
+        status,
+        started_at: Some(1),
+        finished_at: Some(2),
+        detail: None,
+        log_path: format!("/logs/{id}.log"),
+    }
+}
+
+/// A finished run that started at the passing fixture's head.
+fn gate_record(status: GateStatus) -> ReviewGate {
+    ReviewGate {
+        key: "github.com/acme/raum#42".to_string(),
+        number: 42,
+        path: "/wt/coalesce".to_string(),
+        status,
+        head_sha: "1111111111111111111111111111111111111111".to_string(),
+        reviewed_sha: None,
+        started_at: 1,
+        finished_at: Some(2),
+        reviewers: vec![reviewer_run("codex-review", ReviewerStatus::Passed)],
+    }
+}
+
+#[test]
+fn a_new_pull_request_is_reviewed_only_while_the_gate_is_on() {
+    let pr = parse_pr(PR_VIEW_PASSING);
+    assert_eq!(decide(&gate_config(true), None, &pr), Decision::FirstSight);
+    assert_eq!(decide(&gate_config(false), None, &pr), Decision::Nothing);
+
+    // On, but nothing to run: gating would block every merge forever.
+    let mut no_reviewers = gate_config(true);
+    no_reviewers.reviewers.clear();
+    assert_eq!(decide(&no_reviewers, None, &pr), Decision::Nothing);
+}
+
+#[test]
+fn drafts_wait_and_closed_pull_requests_are_forgotten() {
+    let mut draft = parse_pr(PR_VIEW_PASSING);
+    draft.is_draft = true;
+    assert_eq!(decide(&gate_config(true), None, &draft), Decision::Nothing);
+
+    let mut merged = parse_pr(PR_VIEW_PASSING);
+    merged.state = "MERGED".to_string();
+    let record = gate_record(GateStatus::Passed);
+    assert_eq!(
+        decide(&gate_config(true), Some(&record), &merged),
+        Decision::Forget
+    );
+    assert_eq!(decide(&gate_config(true), None, &merged), Decision::Nothing);
+}
+
+#[test]
+fn a_reviewed_head_is_not_reviewed_twice() {
+    let pr = parse_pr(PR_VIEW_PASSING);
+    for status in [
+        GateStatus::Running,
+        GateStatus::Passed,
+        GateStatus::Failed,
+        GateStatus::Error,
+        GateStatus::Overridden,
+        GateStatus::Exempt,
+    ] {
+        assert_eq!(
+            decide(&gate_config(true), Some(&gate_record(status)), &pr),
+            Decision::Nothing,
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn new_commits_restart_the_gate_but_the_reviewers_own_fix_does_not() {
+    let mut pr = parse_pr(PR_VIEW_PASSING);
+    pr.head_ref_oid = "2222222222222222222222222222222222222222".to_string();
+
+    // Someone pushed: the verdict is about a different commit.
+    let passed = gate_record(GateStatus::Passed);
+    assert_eq!(
+        decide(&gate_config(true), Some(&passed), &pr),
+        Decision::Start
+    );
+    // …also when the user had skipped the old head.
+    let skipped = gate_record(GateStatus::Overridden);
+    assert_eq!(
+        decide(&gate_config(true), Some(&skipped), &pr),
+        Decision::Start
+    );
+
+    // The new head is the fix the reviewer pushed itself — reviewing it again
+    // would loop forever.
+    let mut fixed = gate_record(GateStatus::Passed);
+    fixed.reviewed_sha = Some(pr.head_ref_oid.clone());
+    assert_eq!(
+        decide(&gate_config(true), Some(&fixed), &pr),
+        Decision::Nothing
+    );
+
+    // Re-running switched off, a run in flight, or an exempt PR: left alone.
+    let mut no_rerun = gate_config(true);
+    no_rerun.rerun_on_push = false;
+    assert_eq!(decide(&no_rerun, Some(&passed), &pr), Decision::Nothing);
+    for status in [GateStatus::Running, GateStatus::Exempt] {
+        assert_eq!(
+            decide(&gate_config(true), Some(&gate_record(status)), &pr),
+            Decision::Nothing
+        );
+    }
+}
+
+#[test]
+fn a_reviewer_passes_only_with_an_explicit_verdict_and_a_clean_exit() {
+    assert_eq!(
+        outcome(true, "fine\nRAUM_GATE: PASS").0,
+        ReviewerStatus::Passed
+    );
+    assert_eq!(
+        outcome(true, "bug\nRAUM_GATE: FAIL").0,
+        ReviewerStatus::Failed
+    );
+    // A FAIL verdict stands even when the process then exited non-zero.
+    assert_eq!(outcome(false, "RAUM_GATE: FAIL").0, ReviewerStatus::Failed);
+    // No verdict is never a pass, and neither is PASS from a crashed run.
+    let (status, detail) = outcome(true, "looks good to me");
+    assert_eq!(status, ReviewerStatus::Error);
+    assert!(detail.unwrap().contains("RAUM_GATE"));
+    assert_eq!(outcome(false, "RAUM_GATE: PASS").0, ReviewerStatus::Error);
+    assert_eq!(outcome(false, "").0, ReviewerStatus::Error);
+}
+
+#[test]
+fn the_gate_passes_only_when_every_reviewer_does() {
+    use ReviewerStatus::{Error, Failed, Passed, Queued};
+    let runs = |statuses: &[ReviewerStatus]| -> Vec<ReviewerRun> {
+        statuses.iter().map(|s| reviewer_run("r", *s)).collect()
+    };
+    assert_eq!(rollup(&runs(&[Passed, Passed])), GateStatus::Passed);
+    assert_eq!(rollup(&runs(&[Passed, Failed])), GateStatus::Failed);
+    // An unfinished reviewer outranks a failing one: the run is incomplete.
+    assert_eq!(rollup(&runs(&[Failed, Error])), GateStatus::Error);
+    assert_eq!(rollup(&runs(&[Passed, Queued])), GateStatus::Error);
+}
+
+#[test]
+fn only_unfinished_and_failed_gates_block_the_merge() {
+    for (status, blocks) in [
+        (GateStatus::Running, true),
+        (GateStatus::Failed, true),
+        (GateStatus::Error, true),
+        (GateStatus::Passed, false),
+        (GateStatus::Overridden, false),
+        (GateStatus::Exempt, false),
+    ] {
+        assert_eq!(status.blocks_merge(), blocks, "{status:?}");
+    }
+}
+
+#[test]
+fn the_status_description_names_the_reviewers_and_fits_github() {
+    let mut gate = gate_record(GateStatus::Failed);
+    gate.reviewers = vec![
+        reviewer_run("claude-ship", ReviewerStatus::Passed),
+        reviewer_run("codex-review", ReviewerStatus::Failed),
+    ];
+    assert_eq!(describe(&gate), "Changes needed: codex-review");
+
+    gate.reviewers[1].label = "x".repeat(400);
+    assert_eq!(describe(&gate).chars().count(), 140);
+}
+
+#[test]
+fn a_run_cut_short_by_a_restart_is_reviewed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("review-gates.json");
+    let mut running = gate_record(GateStatus::Running);
+    running.key = "github.com/acme/raum#43".to_string();
+    let records = vec![gate_record(GateStatus::Passed), running];
+    std::fs::write(&file, serde_json::to_vec(&records).unwrap()).unwrap();
+
+    let loaded = load_records(&file);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded["github.com/acme/raum#42"].status, GateStatus::Passed);
+
+    // Corrupt or missing state is an empty gate, not a crash.
+    std::fs::write(&file, "{ not json").unwrap();
+    assert!(load_records(&file).is_empty());
+    assert!(load_records(&dir.path().join("absent.json")).is_empty());
+}
+
+/// A push is followed at the hot tick until the PR state moves or the budget
+/// runs out — that is what lets the gate see a PR opened right after a push.
+#[test]
+fn a_push_is_followed_until_the_pull_request_changes() {
+    // Nothing owed: the computed tick stands.
+    assert_eq!(follow_push(0, false, TICK_IDLE), (0, TICK_IDLE));
+    // Owed and unchanged: keep reading fast, one fewer left.
+    assert_eq!(
+        follow_push(PUSH_FOLLOW_TICKS, false, TICK_IDLE),
+        (PUSH_FOLLOW_TICKS - 1, TICK_HOT)
+    );
+    // The PR showed up (or its head moved): done following.
+    assert_eq!(follow_push(3, true, TICK_SETTLED), (0, TICK_SETTLED));
+    // The budget ends on its own.
+    assert_eq!(follow_push(1, false, TICK_IDLE), (0, TICK_HOT));
 }

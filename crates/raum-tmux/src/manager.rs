@@ -118,6 +118,62 @@ pub struct PaneTextSnapshot {
     pub alternate: Option<String>,
 }
 
+/// One pane as a person sees it: see [`TmuxManager::capture_screens`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneScreen {
+    /// Window title the inner program set. tmux reports the host name for a
+    /// pane whose program never set one.
+    pub title: String,
+    /// Visible rows as plain text, LF-separated.
+    pub text: String,
+}
+
+static SCREEN_CAPTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Split [`TmuxManager::capture_screens`] output into per-pane records. Each
+/// record is a `<marker>\t<index>\t<session>\t<title>` line followed by that pane's
+/// rows.
+fn parse_screens(output: &str, marker: &str, ids: &[&str]) -> HashMap<String, PaneScreen> {
+    let mut screens = HashMap::new();
+    let mut current: Option<(usize, PaneScreen)> = None;
+    let mut flush = |entry: Option<(usize, PaneScreen)>| {
+        if let Some((index, screen)) = entry
+            && let Some(id) = ids.get(index)
+        {
+            screens.insert((*id).to_string(), screen);
+        }
+    };
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix(marker).and_then(|r| r.strip_prefix('\t')) {
+            flush(current.take());
+            let mut fields = rest.splitn(3, '\t');
+            let index = fields.next().and_then(|i| i.parse::<usize>().ok());
+            let session = fields.next().unwrap_or("");
+            let title = fields.next().unwrap_or("");
+            // tmux resolves a target that matches nothing to whatever
+            // session it considers current instead of failing, so a pane
+            // that died would come back wearing another pane's screen.
+            // Keep a record only when tmux answered for the session asked.
+            current = index
+                .filter(|i| ids.get(*i).is_some_and(|id| *id == session))
+                .map(|i| {
+                    (
+                        i,
+                        PaneScreen {
+                            title: title.to_string(),
+                            text: String::new(),
+                        },
+                    )
+                });
+        } else if let Some((_, screen)) = current.as_mut() {
+            screen.text.push_str(line);
+            screen.text.push('\n');
+        }
+    }
+    flush(current.take());
+    screens
+}
+
 /// Live per-pane context used to synthesize a tab label for shell panes.
 /// Harness panes also read this so they can surface tmux pane/window titles
 /// that the inner CLI publishes via terminal title escapes.
@@ -967,6 +1023,46 @@ impl TmuxManager {
         })
     }
 
+    /// The window title and visible text of every pane in `ids`, in ONE
+    /// tmux invocation — the input to screen-state reading
+    /// (`raum_core::harness::screen`). Plain text, no escapes, visible rows
+    /// only: what a person looking at the pane sees right now, alternate
+    /// screen or not.
+    ///
+    /// A pane that no longer exists is absent from the result, and so are
+    /// the panes listed after it (tmux stops the sequence at the failed
+    /// capture). The caller treats a missing id as "no reading this round".
+    pub fn capture_screens(&self, ids: &[&str]) -> Result<HashMap<String, PaneScreen>, TmuxError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // A per-call marker no pane can be showing, so a pane that happens
+        // to display an older marker (a log, this source file) cannot be
+        // mistaken for a record boundary.
+        let marker = format!(
+            "@@raum-screen-{}-{}@@",
+            std::process::id(),
+            SCREEN_CAPTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut cmd = self.cmd();
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                cmd.arg(";");
+            }
+            cmd.args(["display-message", "-p", "-t", id])
+                .arg(format!("{marker}\t{i}\t#{{session_name}}\t#{{pane_title}}"))
+                .args([";", "capture-pane", "-p", "-t", id]);
+        }
+        let out = cmd.output()?;
+        if out.stdout.is_empty() && !out.status.success() {
+            return Err(TmuxError::NonZero {
+                status: out.status.code().unwrap_or(-1),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        Ok(parse_screens(&decode_lossy(out.stdout), &marker, ids))
+    }
+
     /// Return pane metadata used by the frontend tab strip in one
     /// `display-message` call.
     ///
@@ -1324,6 +1420,21 @@ fn parse_pane_context(stdout: &str) -> PaneContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records are split on the per-call marker only, screen text that
+    /// looks like an older marker stays screen text, and a record tmux
+    /// answered for a different session than the one asked is dropped.
+    #[test]
+    fn parse_screens_splits_records_and_tolerates_a_missing_pane() {
+        let out = "@@m-2@@\t0\ts0\t✳ Fix tests\nline a\n@@m-1@@\t9\told marker\n\n@@m-2@@\t1\ts1\t\nonly row\n@@m-2@@\t2\ts0\tanswered for another session\nnot mine\n";
+        let screens = parse_screens(out, "@@m-2@@", &["s0", "s1", "s2"]);
+        assert_eq!(screens.len(), 2);
+        assert_eq!(screens["s0"].title, "✳ Fix tests");
+        assert_eq!(screens["s0"].text, "line a\n@@m-1@@\t9\told marker\n\n");
+        assert_eq!(screens["s1"].title, "");
+        assert_eq!(screens["s1"].text, "only row\n");
+        assert!(!screens.contains_key("s2"));
+    }
 
     /// The disclaim is opt-in, and the flag is shared across clones — the
     /// startup sync sets it on the managed `Arc<TmuxManager>` while the spawn

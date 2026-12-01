@@ -71,14 +71,14 @@ export const ProjectedSessionFrame: Component<{ sessionId: string; rect: Rect | 
               }}
             >
               <div
-                class="flex h-8 shrink-0 items-center border-b border-border-subtle"
+                class="flex h-8 shrink-0 items-center rounded-t-[calc(var(--pane-radius)-1px)] bg-terminal-bg"
                 style={headerStyle()}
               >
                 <div class="no-scrollbar flex min-w-0 flex-1 items-center overflow-x-auto pl-1.5">
                   <Tooltip>
                     <TooltipTrigger
                       as="div"
-                      class="pane-header-tab relative flex h-[22px] min-w-[120px] max-w-[300px] grow basis-[180px] items-center gap-1.5 rounded-md px-2.5 text-[10px] uppercase leading-none tracking-wide text-foreground"
+                      class="pane-header-tab relative flex h-[22px] min-w-[120px] max-w-[300px] grow basis-[180px] items-center gap-1.5 rounded-md px-2 text-[11px] font-medium leading-none text-foreground"
                     >
                       <HarnessIcon />
                       <span class="min-w-0 flex-1 truncate normal-case">{label()}</span>

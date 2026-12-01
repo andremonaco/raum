@@ -210,11 +210,11 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
 
   return (
     <div
-      class="pane-drag-handle flex h-8 shrink-0 cursor-grab items-center border-b border-border-subtle active:cursor-grabbing"
+      class="pane-drag-handle flex h-8 shrink-0 cursor-grab items-center active:cursor-grabbing"
       data-testid={`pane-header-${props.cellId}`}
       onPointerDown={onHeaderPointerDown}
     >
-      <div class="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pl-1.5">
+      <div class="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pl-1.5">
         <For each={props.tabs}>
           {(tab) => (
             <TabItem
@@ -222,6 +222,7 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
               tab={tab}
               kind={props.kind}
               isActive={tab.id === props.activeTabId}
+              solo={props.tabs.length === 1}
               showClose={props.tabs.length > 1}
               onClose={(e) => onCloseTab(e, tab)}
             />
@@ -232,14 +233,14 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
           type="button"
           title="New tab"
           aria-label="New tab"
-          class="pane-header-chrome-button flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md text-foreground-subtle transition-colors duration-150 hover:bg-hover hover:text-foreground"
+          class="pane-header-chrome-button pane-header-controls flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md text-foreground-subtle transition-colors duration-150 hover:bg-hover hover:text-foreground"
           onClick={onAddTab}
         >
           <PlusGlyph />
         </button>
       </div>
 
-      <div class="flex shrink-0 items-center gap-1 px-1.5">
+      <div class="pane-header-controls flex shrink-0 items-center gap-1 px-2">
         <Show when={hasHiddenCompletion()}>
           <span
             aria-label="Completed harness in this pane"

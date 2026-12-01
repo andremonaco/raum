@@ -459,6 +459,51 @@ async fn paste_into_pane_round_trips_payload_with_spaces_and_quotes() {
     let _ = mgr.kill_server();
 }
 
+/// Two panes, one tmux call: each comes back with its own title and rows,
+/// and an id that does not exist is absent rather than borrowing another
+/// pane's screen.
+#[tokio::test]
+async fn capture_screens_reads_title_and_rows_for_several_panes() {
+    if !tmux_available() {
+        eprintln!("capture-screens test: tmux not on PATH, skipping");
+        return;
+    }
+
+    let socket = unique_socket();
+    let a = format!("scr-a-{}", std::process::id());
+    let b = format!("scr-b-{}", std::process::id());
+
+    start_server_with_pinned_lifetime(&socket);
+    let mgr = TmuxManager::with_socket(socket.clone());
+    for (id, word) in [(&a, "alpha"), (&b, "bravo")] {
+        mgr.new_session(id, &PathBuf::from("/tmp"), None, Some((80, 24)))
+            .expect("new-session");
+        mgr.respawn_with(
+            id,
+            &format!("sh -lc \"printf '\\033]2;title-{word}\\007screen-{word}\\n'; sleep 5\""),
+        )
+        .expect("respawn_with");
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let screens = mgr.capture_screens(&[&a, &b]).expect("capture_screens");
+    assert_eq!(screens[&a].title, "title-alpha");
+    assert!(screens[&a].text.contains("screen-alpha"));
+    assert!(!screens[&a].text.contains("screen-bravo"));
+    assert_eq!(screens[&b].title, "title-bravo");
+    assert!(screens[&b].text.contains("screen-bravo"));
+
+    let partial = mgr
+        .capture_screens(&[&a, "no-such-session", &b])
+        .expect("capture_screens with a dead id");
+    assert!(partial.contains_key(&a));
+    assert!(!partial.contains_key("no-such-session"));
+
+    let _ = mgr.kill_session(&a);
+    let _ = mgr.kill_session(&b);
+    let _ = mgr.kill_server();
+}
+
 #[tokio::test]
 async fn capture_pane_snapshot_returns_normal_buffer_with_crlf() {
     if !tmux_available() {

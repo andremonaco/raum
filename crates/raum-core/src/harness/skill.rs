@@ -1,10 +1,16 @@
 //! Install the uniform `raum` Agent Skill into each harness's user-level skills
 //! directory so agents running inside raum discover the `raum` CLI (notably
-//! `raum worktree create <branch>`).
+//! `raum worktree create <branch>`) and know about the pull-request review gate
+//! (`raum gate status`).
 //!
-//! The skill is a single `SKILL.md` — YAML frontmatter (`name` + `description`)
+//! A second skill, `raum-ship`, carries raum's ship routine — the very
+//! instructions the review gate's "ship" reviewer runs with
+//! ([`crate::review::gate::SHIP_PROMPT`]) — so the user can ask any harness to
+//! ship a branch by hand and get the same behaviour the gate gets.
+//!
+//! Each skill is a single `SKILL.md` — YAML frontmatter (`name` + `description`)
 //! plus a Markdown body — in the cross-tool Agent Skills format. raum owns the
-//! `raum/` subdirectory under each skills root and rewrites the file only when
+//! `raum/` and `raum-ship/` subdirectories under each skills root and rewrites a file only when
 //! its content changes, so [`install_raum_skill`] is idempotent and cheap to run
 //! on every launch (it keeps the skill current across raum upgrades).
 //!
@@ -14,15 +20,19 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::review::gate::SHIP_PROMPT;
+
 /// The skill document, uniform across Claude Code, Codex, and OpenCode.
 const RAUM_SKILL_MD: &str = r#"---
 name: raum
 description: >-
-  Create git worktrees from inside a raum terminal using the `raum` CLI. Use
-  when the user asks to create, spin up, add, or branch off a new git worktree
-  (e.g. "make a worktree for feature X", "create a branch worktree") while
-  working in a raum-managed project. Prefer this over running `git worktree add`
-  directly.
+  Work inside a raum terminal using the `raum` CLI. Use when the user asks to
+  create, spin up, add, or branch off a new git worktree (e.g. "make a worktree
+  for feature X", "create a branch worktree") — prefer this over running
+  `git worktree add` directly. Also use whenever you open, update, or are about
+  to merge a pull request in a raum-managed project: raum may run an automatic
+  review gate on every pull request, and the pull request must not be merged
+  before that gate has passed.
 ---
 
 # raum CLI
@@ -67,7 +77,68 @@ it needs) and runs the configured pre/post-create scripts. The worktree is a
 real git worktree on disk immediately; if the raum app is open it appears the
 next time it refreshes its worktree list (e.g. when you interact with the
 sidebar) or on restart.
+
+## Pull requests: the review gate
+
+raum can review every pull request automatically before it may merge. When the
+user has switched the gate on, opening a pull request for a worktree's branch
+starts it by itself — you do not start it, and you must not work around it:
+
+1. Open the pull request as usual (`gh pr create`, or whatever the project
+   uses). Do not open it as a draft unless asked; a draft is not reviewed.
+2. The gate then runs the user's configured reviewers (by default one that
+   reviews, fixes and pushes, and a read-only second opinion — on whichever
+   agent harnesses are installed) in the background, in this worktree. A reviewer may commit and push fixes to the branch — run
+   `git pull` before you continue working on it.
+3. Check where it stands:
+
+   ```
+   raum gate status          # one-shot
+   raum gate status --wait   # block until it has finished
+   ```
+
+   Exit code `0`: nothing blocks the merge (passed, skipped by the user,
+   exempt, or the gate is off). `1`: failed or did not finish. `3`: still
+   running or not picked up yet. With `--json` the record is printed as JSON.
+4. If it failed, read the reviewer logs the command prints, fix the findings,
+   commit and push. The push starts the gate again (unless the user turned
+   re-running off — then tell the user).
+
+**Never merge a pull request (`gh pr merge`, the GitHub UI, an API call) while
+`raum gate status` exits non-zero**, and never post or change the
+`raum/review-gate` commit status yourself. Only the user can skip the gate, from
+the GitHub tab in raum. When the gate is on GitHub as well, it shows up in
+`gh pr checks` as `raum/review-gate`.
+
+A reviewer process started by the gate has `RAUM_REVIEW_GATE=1` in its
+environment. If you see that variable you *are* the gate: review, do not open
+another pull request, and do not wait on the gate.
 "#;
+
+/// The `raum-ship` skill: the gate's ship routine, phrased for a session a
+/// person started. Built from [`SHIP_PROMPT`] rather than written twice, so
+/// the interactive skill and the gate cannot drift apart.
+fn ship_skill_md() -> String {
+    // Everything after the gate's one-line header is the routine itself.
+    let steps = SHIP_PROMPT
+        .split_once("\n\n")
+        .map_or(SHIP_PROMPT, |(_, steps)| steps)
+        .replace("{branch}", "<branch>")
+        .replace("{base}", "<base>");
+    format!(
+        "---\nname: raum-ship\ndescription: >-\n  Ship the current branch: make sure it has a pull \
+         request, review the change, fix real\n  problems, and push. Use when the user asks to \
+         ship, finish, or get a branch ready to\n  merge. Never merges the pull request.\n---\n\n\
+         # raum ship\n\nThe same routine raum's pull-request review gate runs, for when you are \
+         asked to ship by\nhand. It works the same in every agent harness.\n\n\
+         First find the pull request of the current branch: `gh pr view --json \
+         number,title,url,headRefName,baseRefName`. If there is none, commit the work that \
+         belongs to this branch, `git push -u origin HEAD`, and open one with `gh pr create`. \
+         Below, `<branch>` is its head branch and `<base>` its base branch.\n\n{steps}\n\n\
+         Never merge the pull request. If raum's review gate is on, it reviews the pull request \
+         by itself afterwards — see `raum gate status`.\n"
+    )
+}
 
 /// Outcome of writing one harness's skill file.
 #[derive(Debug, Clone)]
@@ -98,13 +169,17 @@ fn opencode_config_dir() -> Option<PathBuf> {
 
 /// `(gate_dir, skill_md_path)` per harness. The skill is written only when
 /// `gate_dir` already exists.
-fn skill_targets() -> Vec<(PathBuf, PathBuf)> {
-    skill_targets_for(home().as_deref(), opencode_config_dir().as_deref())
+fn skill_targets(name: &str) -> Vec<(PathBuf, PathBuf)> {
+    skill_targets_for(home().as_deref(), opencode_config_dir().as_deref(), name)
 }
 
 /// Pure target computation (no env reads) so it can be unit-tested.
-fn skill_targets_for(home: Option<&Path>, opencode_dir: Option<&Path>) -> Vec<(PathBuf, PathBuf)> {
-    let skill_md = |base: &Path| base.join("skills").join("raum").join("SKILL.md");
+fn skill_targets_for(
+    home: Option<&Path>,
+    opencode_dir: Option<&Path>,
+    name: &str,
+) -> Vec<(PathBuf, PathBuf)> {
+    let skill_md = |base: &Path| base.join("skills").join(name).join("SKILL.md");
     let mut out = Vec::new();
     if let Some(h) = home {
         let claude = h.join(".claude");
@@ -123,14 +198,20 @@ fn skill_targets_for(home: Option<&Path>, opencode_dir: Option<&Path>) -> Vec<(P
 /// per-target errors are logged and skipped.
 pub fn install_raum_skill() -> Vec<SkillWrite> {
     let mut writes = Vec::new();
-    for (gate, path) in skill_targets() {
-        if !gate.exists() {
-            continue;
-        }
-        match write_if_changed(&path, RAUM_SKILL_MD) {
-            Ok(wrote) => writes.push(SkillWrite { path, wrote }),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "install_raum_skill: write failed");
+    let skills = [
+        ("raum", RAUM_SKILL_MD.to_string()),
+        ("raum-ship", ship_skill_md()),
+    ];
+    for (name, content) in &skills {
+        for (gate, path) in skill_targets(name) {
+            if !gate.exists() {
+                continue;
+            }
+            match write_if_changed(&path, content) {
+                Ok(wrote) => writes.push(SkillWrite { path, wrote }),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "install_raum_skill: write failed");
+                }
             }
         }
     }
@@ -162,13 +243,39 @@ mod tests {
         // Frontmatter terminator present after the opening block.
         assert!(RAUM_SKILL_MD[4..].contains("\n---\n"));
         assert!(RAUM_SKILL_MD.contains("raum worktree create"));
+        assert!(RAUM_SKILL_MD.contains("raum gate status"));
+    }
+
+    /// The interactive skill is the gate's routine, not a second copy of it.
+    #[test]
+    fn ship_skill_is_built_from_the_gates_routine() {
+        let md = ship_skill_md();
+        assert!(md.starts_with("---\nname: raum-ship\n"));
+        assert!(md[4..].contains("\n---\n"));
+        assert!(md.contains("3. Fix what is really wrong."));
+        assert!(md.contains("`git diff origin/<base>...HEAD`"));
+        assert!(!md.contains("{base}") && !md.contains("{number}"));
+        assert!(md.contains("Never merge the pull request."));
+    }
+
+    #[test]
+    fn ship_skill_goes_to_every_harness_too() {
+        let home = PathBuf::from("/home/u");
+        let oc = PathBuf::from("/home/u/.config/opencode");
+        let targets = skill_targets_for(Some(&home), Some(&oc), "raum-ship");
+        assert_eq!(targets.len(), 3);
+        assert!(
+            targets
+                .iter()
+                .all(|(_, p)| p.ends_with("skills/raum-ship/SKILL.md"))
+        );
     }
 
     #[test]
     fn targets_cover_the_three_harnesses() {
         let home = PathBuf::from("/home/u");
         let oc = PathBuf::from("/home/u/.config/opencode");
-        let targets = skill_targets_for(Some(&home), Some(&oc));
+        let targets = skill_targets_for(Some(&home), Some(&oc), "raum");
         let paths: Vec<String> = targets
             .iter()
             .map(|(_, p)| p.to_string_lossy().into_owned())

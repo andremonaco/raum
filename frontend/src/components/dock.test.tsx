@@ -1,9 +1,5 @@
 /**
- * Dock — filter mode persistence + orphan selection.
- *
- * Filter persistence: exercises the localStorage-backed `dockFilterMode`
- * signal — toggling writes to localStorage, toggling the same filter
- * clears it, and a fresh module load picks up the persisted value.
+ * Dock — orphan selection.
  *
  * Orphan selection: the pure `selectOrphanRecords` helper is exercised
  * directly so we don't have to render Solid or mock the
@@ -11,12 +7,10 @@
  * smoke test.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import type { RuntimeCell } from "../stores/runtimeLayoutStore";
 import type { TerminalRecord } from "../stores/terminalStore";
-
-const KEY = "raum:dock-filter";
 
 function makeCell(overrides: Partial<RuntimeCell> & { id: string }): RuntimeCell {
   return {
@@ -41,42 +35,6 @@ function makeRecord(overrides: Partial<TerminalRecord> & { session_id: string })
     ...overrides,
   };
 }
-
-describe("dock filter mode persistence", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    // Force a fresh module instance so `loadInitialFilter` re-reads localStorage.
-    (
-      globalThis as Record<string, unknown> & { __vitest_resetModules__?: () => void }
-    ).__vitest_resetModules__?.();
-  });
-
-  afterEach(() => {
-    localStorage.clear();
-  });
-
-  it("defaults to null when nothing is persisted", async () => {
-    const mod = await import("./dock");
-    expect(mod.dockFilterMode()).toBeNull();
-  });
-
-  it("toggleFilterMode writes the selection to localStorage", async () => {
-    const mod = await import("./dock");
-    mod.toggleFilterMode("awaiting");
-    expect(localStorage.getItem(KEY)).toBe("awaiting");
-    mod.toggleFilterMode("working");
-    expect(localStorage.getItem(KEY)).toBe("working");
-  });
-
-  it("toggling the active filter clears it", async () => {
-    const mod = await import("./dock");
-    mod.toggleFilterMode("recent");
-    expect(mod.dockFilterMode()).toBe("recent");
-    mod.toggleFilterMode("recent");
-    expect(mod.dockFilterMode()).toBeNull();
-    expect(localStorage.getItem(KEY)).toBeNull();
-  });
-});
 
 describe("selectOrphanRecords", () => {
   it("returns empty when no project is active", async () => {

@@ -8,7 +8,7 @@
 //! must never land in `settings.json`, which is the shared/team-checked-in
 //! layer. Phase 2 expanded coverage from `{Notification, Stop,
 //! UserPromptSubmit}` to the full set `{PermissionRequest, Notification,
-//! Stop, UserPromptSubmit, StopFailure, PostToolUse}`. The `PermissionRequest` hook is
+//! Stop, UserPromptSubmit, StopFailure, PostToolUse, PostToolUseFailure}`. The `PermissionRequest` hook is
 //! the only synchronous one — see [`crate::harness::reply`] for the
 //! decision wire format.
 //!
@@ -72,6 +72,10 @@ use super::hook_script_path;
 ///   The socket server matches `tool_name` + `tool_input` against the
 ///   session's parked requests and evicts the oldest match. Also a
 ///   deterministic Working edge.
+/// * `PostToolUseFailure` — fire-and-forget. `PostToolUse` only fires for
+///   a call that succeeded; a call the user allowed in the TUI and that
+///   then failed (non-zero exit, tool error) reports here instead. Same
+///   eviction, same Working edge (unless the user interrupted it).
 pub const RAUM_HOOK_EVENTS: &[&str] = &[
     "PermissionRequest",
     "Notification",
@@ -79,6 +83,7 @@ pub const RAUM_HOOK_EVENTS: &[&str] = &[
     "UserPromptSubmit",
     "StopFailure",
     "PostToolUse",
+    "PostToolUseFailure",
 ];
 
 /// Claude Code adapter. Binary is looked up as `claude` on `$PATH`.

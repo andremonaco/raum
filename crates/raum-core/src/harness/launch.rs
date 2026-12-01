@@ -355,7 +355,8 @@ pub fn harness_resume_command(
 /// POSIX-safe single-quote wrap. The output is always quoted (even for the
 /// empty string) so it can be appended after a space without further
 /// escaping at the caller.
-fn shell_single_quote(s: &str) -> String {
+#[must_use]
+pub fn shell_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {

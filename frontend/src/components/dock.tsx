@@ -1,39 +1,28 @@
 /**
  * Bottom dock.
  *
- * Always-mounted strip at the bottom of the terminal grid. Houses:
+ * A strip at the bottom of the terminal grid that only exists while it has
+ * something to show — with no chips it renders nothing and the grid takes the
+ * full height. Houses a horizontally-scrolling row of chips:
  *
- *   • Sort pills (Working / Recent / Attention) — reorders the chip list.
- *     The selection persists to localStorage so it survives a reload.
- *   • Layout actions (Equalize / Tile / Compact) — grid-wide fix-ups that
- *     dispatch to runtimeLayoutStore mutations. Equalize preserves the
- *     topology and just snaps dividers to even ratios; Tile rebuilds the
- *     tree as a near-square grid; Compact flattens redundant splits.
- *     Disabled when the tree has fewer than two panes.
- *   • A horizontally-scrolling row of chips for every minimized pane. Each
- *     chip shows the harness icon, a live state badge, the output snippet
- *     captured at minimize-time, and a relative timestamp. Click restores
- *     the pane into the grid.
- *
- * Sort pills + layout actions sit in a pinned left cluster so they stay
- * visible regardless of how many minimized chips are in the scrolling row.
+ *   • one per minimized pane — harness icon, a live state badge, the output
+ *     snippet captured at minimize-time, and a relative timestamp. Click
+ *     restores the pane into the grid.
+ *   • one per orphaned session of the active project (live tmux session with
+ *     no pane), so it stays reachable until restored or killed.
  */
 
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
-import { leafIds as treeLeafIds } from "../lib/layoutTree";
 import { kindDisplayLabel, type AgentKind } from "../lib/agentKind";
 import { listTerminals } from "../lib/terminalRegistry";
 import { activateView } from "../lib/viewActivation";
 import {
   adoptOrphanSession,
-  compactTree,
-  equalizeAllRatios,
   minimizedPaneIds,
   runtimeLayoutStore,
   setFocusedPaneId,
-  tileAll,
 } from "../stores/runtimeLayoutStore";
 import type { PaneContent, RuntimeCell } from "../stores/runtimeLayoutStore";
 import { agentStore } from "../stores/agentStore";
@@ -46,60 +35,8 @@ import {
   terminalStore,
   type TerminalRecord,
 } from "../stores/terminalStore";
-import {
-  AlertCircleIcon,
-  CheckIcon,
-  ClockIcon,
-  CompactIcon,
-  GridEqualIcon,
-  GridTileIcon,
-  HARNESS_ICONS,
-  LoaderIcon,
-} from "./icons";
-import { Button } from "./ui/button";
+import { AlertCircleIcon, CheckIcon, HARNESS_ICONS, LoaderIcon } from "./icons";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
-
-// ── Filter mode persisted across reloads ─────────────────────────────────────
-//
-// Each icon in the Filter group narrows the minimized chip list to chips
-// whose agent is in a matching state. `null` means "show everything, sorted
-// by working priority" — the default on first launch.
-
-export type DockFilterMode = "awaiting" | "recent" | "working";
-
-const DOCK_FILTER_KEY = "raum:dock-filter";
-
-function loadInitialFilter(): DockFilterMode | null {
-  try {
-    const v = localStorage.getItem(DOCK_FILTER_KEY);
-    if (v === "awaiting" || v === "recent" || v === "working") return v;
-  } catch {
-    /* non-browser / blocked storage */
-  }
-  return null;
-}
-
-const [dockFilterMode, setDockFilterMode] = createSignal<DockFilterMode | null>(
-  loadInitialFilter(),
-);
-
-export { dockFilterMode };
-
-/**
- * Toggle a filter icon. Clicking the active filter clears it (mode → null),
- * so the same icon acts as both "on" and "off". Persisted to localStorage so
- * the choice survives a reload.
- */
-export function toggleFilterMode(mode: DockFilterMode): void {
-  const next = dockFilterMode() === mode ? null : mode;
-  setDockFilterMode(next);
-  try {
-    if (next === null) localStorage.removeItem(DOCK_FILTER_KEY);
-    else localStorage.setItem(DOCK_FILTER_KEY, next);
-  } catch {
-    /* ignore — the signal still drives the UI for this session */
-  }
-}
 
 // ── Relative timestamp helpers ────────────────────────────────────────────────
 
@@ -119,14 +56,6 @@ function workingPriority(state: AgentState | null): number {
   if (state === "waiting") return 1;
   if (state === "errored") return 2;
   return 3; // idle / completed / null
-}
-
-/** Attention-first — things that need the human surface left. */
-function attentionPriority(state: AgentState | null): number {
-  if (state === "waiting") return 0;
-  if (state === "errored") return 1;
-  if (state === "working") return 2;
-  return 3;
 }
 
 // ── Cell-level state (resolved across all tabs of the cell) ──────────────────
@@ -238,41 +167,14 @@ export const Dock: Component<DockProps> = (props) => {
     // The caller hands us only the off-tree minimized panes; defensively
     // re-filter here so a stale prop snapshot never resurrects a chip after
     // its pane was restored or removed.
-    let list = props.minimizedPanes.filter((p) => ids.has(p.id)).slice();
-    const mode = dockFilterMode();
-
-    // Filter first, then apply the mode-specific ordering. When no filter is
-    // active the list keeps its original working-priority order so the most
-    // interesting chips sit left — matching the pre-filter behaviour.
-    if (mode === "awaiting") {
-      list = list.filter((c) => resolvedCellState(c) === "waiting");
-      list.sort(
-        (a, b) => attentionPriority(resolvedCellState(a)) - attentionPriority(resolvedCellState(b)),
-      );
-      return list;
-    }
-    if (mode === "working") {
-      list = list.filter((c) => resolvedCellState(c) === "working");
-      list.sort(
-        (a, b) => workingPriority(resolvedCellState(a)) - workingPriority(resolvedCellState(b)),
-      );
-      return list;
-    }
-    if (mode === "recent") {
-      // "Recent" is a sort + cap, not a state filter — show the most recent
-      // 9 chips regardless of state so the user can jump back to whatever
-      // they touched last.
-      list.sort((a, b) => (b.lastActivityMs ?? 0) - (a.lastActivityMs ?? 0));
-      return list.slice(0, 9);
-    }
-
+    const list = props.minimizedPanes.filter((p) => ids.has(p.id)).slice();
+    // "What's actively moving" floats left.
     return list.sort(
       (a, b) => workingPriority(resolvedCellState(a)) - workingPriority(resolvedCellState(b)),
     );
   });
 
-  // Orphan terminal sessions for the active project. Filter pills intentionally
-  // don't apply: a live tmux session that fell out of the layout should always
+  // Orphan terminal sessions for the active project. A live tmux session that fell out of the layout should always
   // stay reachable until the user restores or kills it.
   const orphanRecords = createMemo<TerminalRecord[]>(() => {
     const slug = activeProjectSlug();
@@ -291,12 +193,11 @@ export const Dock: Component<DockProps> = (props) => {
   });
 
   return (
-    <div class="flex h-8 shrink-0 items-center bg-background" aria-label="Dock">
-      <div class="flex shrink-0 items-center gap-2 px-2">
-        <FilterGroup />
-        <SortGroup />
-      </div>
-      <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pr-0.5">
+    <Show when={minimizedCells().length > 0 || orphanRecords().length > 0}>
+      <div
+        class="flex h-8 min-w-0 shrink-0 items-center gap-1.5 overflow-x-auto bg-canvas px-2"
+        aria-label="Dock"
+      >
         <For each={minimizedCells()}>
           {(cell) => <DockChip cell={cell} tick={tick()} onRestore={props.onRestore} />}
         </For>
@@ -318,135 +219,7 @@ export const Dock: Component<DockProps> = (props) => {
         </Show>
         <For each={orphanRecords()}>{(record) => <OrphanChip record={record} />}</For>
       </div>
-    </div>
-  );
-};
-
-// ── Filter icons ─────────────────────────────────────────────────────────────
-
-interface FilterConfig {
-  mode: DockFilterMode;
-  title: string;
-  icon: typeof AlertCircleIcon;
-}
-
-const FILTERS: FilterConfig[] = [
-  { mode: "awaiting", title: "Show only waiting (project)", icon: AlertCircleIcon },
-  { mode: "recent", title: "Show 9 most recent (project)", icon: ClockIcon },
-  { mode: "working", title: "Show only working (project)", icon: LoaderIcon },
-];
-
-const FilterGroup: Component = () => {
-  return (
-    <div class="flex shrink-0 items-center gap-1" aria-label="Filter chips">
-      <span class="text-[10px] uppercase tracking-wide text-foreground-subtle">Filter</span>
-      <div class="flex items-center gap-0.5" role="group">
-        <For each={FILTERS}>
-          {(f) => {
-            const active = () => dockFilterMode() === f.mode;
-            const Icon = f.icon;
-            return (
-              <Tooltip>
-                <TooltipTrigger
-                  as="button"
-                  type="button"
-                  aria-pressed={active()}
-                  class="focus-ring flex h-6 w-6 items-center justify-center rounded transition-colors"
-                  classList={{
-                    "bg-active text-foreground": active(),
-                    "text-foreground-subtle hover:text-foreground hover:bg-hover": !active(),
-                  }}
-                  onClick={() => toggleFilterMode(f.mode)}
-                >
-                  <Icon class="size-3" />
-                </TooltipTrigger>
-                <TooltipPortal>
-                  <TooltipContent>{f.title}</TooltipContent>
-                </TooltipPortal>
-              </Tooltip>
-            );
-          }}
-        </For>
-      </div>
-    </div>
-  );
-};
-
-// ── Sort / layout actions (grid fix-up buttons) ──────────────────────────────
-
-const SortGroup: Component = () => {
-  return (
-    <div class="flex shrink-0 items-center gap-1" aria-label="Sort layout">
-      <span class="text-[10px] uppercase tracking-wide text-foreground-subtle">Sort</span>
-      <LayoutActions />
-    </div>
-  );
-};
-
-const LayoutActions: Component = () => {
-  const leafCount = createMemo(() => treeLeafIds(runtimeLayoutStore.tree).length);
-  const disabled = () => leafCount() < 2;
-
-  return (
-    <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label="Grid layout actions">
-      <Tooltip>
-        <TooltipTrigger
-          as={Button}
-          type="button"
-          variant="ghost"
-          class="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-          onClick={() => equalizeAllRatios()}
-          aria-label="Equalize"
-          disabled={disabled()}
-        >
-          <GridEqualIcon class="size-3" />
-        </TooltipTrigger>
-        <TooltipPortal>
-          <TooltipContent>
-            Equalize
-            <span class="ml-1 opacity-70">keep layout, even out pane sizes</span>
-          </TooltipContent>
-        </TooltipPortal>
-      </Tooltip>
-      <Tooltip>
-        <TooltipTrigger
-          as={Button}
-          type="button"
-          variant="ghost"
-          class="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-          onClick={() => tileAll()}
-          aria-label="Tile grid"
-          disabled={disabled()}
-        >
-          <GridTileIcon class="size-3" />
-        </TooltipTrigger>
-        <TooltipPortal>
-          <TooltipContent>
-            Tile grid
-            <span class="ml-1 opacity-70">rebuild as a near-square grid</span>
-          </TooltipContent>
-        </TooltipPortal>
-      </Tooltip>
-      <Tooltip>
-        <TooltipTrigger
-          as={Button}
-          type="button"
-          variant="ghost"
-          class="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
-          onClick={() => compactTree()}
-          aria-label="Compact"
-          disabled={disabled()}
-        >
-          <CompactIcon class="size-3" />
-        </TooltipTrigger>
-        <TooltipPortal>
-          <TooltipContent>
-            Compact
-            <span class="ml-1 opacity-70">flatten redundant splits</span>
-          </TooltipContent>
-        </TooltipPortal>
-      </Tooltip>
-    </div>
+    </Show>
   );
 };
 

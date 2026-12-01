@@ -146,15 +146,27 @@ pub async fn drive_event_socket<R: Runtime>(
             }
             let permission_key = ev.request_id.clone().or_else(|| ev.session_id.clone());
             if let Some(permission_key) = permission_key {
-                let payload = serde_json::json!({
-                    "session_id": ev.session_id,
-                    "permission_key": permission_key,
-                });
-                if let Err(e) = app.emit("permission-expired", &payload) {
-                    warn!(error = %e, "permission-expired emit failed");
-                }
+                crate::commands::permission::emit_permission_expired(
+                    &app,
+                    ev.session_id.as_deref(),
+                    &permission_key,
+                );
             }
             continue;
+        }
+        // A request id on anything but the request itself is the harness
+        // reporting that request answered in its own UI (OpenCode's
+        // `permission.replied`). Nothing is parked on raum's side for it and
+        // no expiry will ever follow, so this is the only chance to retire
+        // the webview's entry.
+        if ev.event != "PermissionRequest"
+            && let Some(request_id) = ev.request_id.as_deref()
+        {
+            crate::commands::permission::emit_permission_resolved(
+                &app,
+                ev.session_id.as_deref(),
+                request_id,
+            );
         }
         // Diagnostic surface: record "we received a hook from X at T"
         // so the Harness Health panel can tell the user whether the
@@ -191,13 +203,22 @@ pub async fn drive_event_socket<R: Runtime>(
             /// permission notification below.
             routable: bool,
         }
-        let siblings_parked = ev.event == "PostToolUse"
+        let tool_result = raum_hooks::is_tool_result_event(&ev.event);
+        let siblings_parked = tool_result
             && ev.session_id.as_deref().is_some_and(|sid| {
                 state.event_socket.lock().is_ok_and(|slot| {
                     slot.as_ref()
                         .is_some_and(|h| h.pending.parked_for_session(sid) > 0)
                 })
             });
+        // A tool call the user interrupted (Esc / Ctrl-C) reports as a
+        // failure too. The abort already took the machine to Idle; counting
+        // this as activity would bounce it straight back to Working.
+        let interrupted = ev.event == "PostToolUseFailure"
+            && decode_payload(&ev.payload)
+                .get("is_interrupt")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
         let Drained {
             changes,
             prompt_update,
@@ -215,13 +236,13 @@ pub async fn drive_event_socket<R: Runtime>(
             // onto the wrong machine or insert phantom rows into
             // sessions.toml via `update_session_harness_id`.
             //
-            // `PostToolUse` is the Working edge for a prompt answered in
-            // the harness TUI (the socket server evicted its parked
-            // request just before forwarding this). While sibling
+            // `PostToolUse` / `PostToolUseFailure` is the Working edge for
+            // a prompt answered in the harness TUI (the socket server
+            // evicted its parked request just before forwarding this). While sibling
             // requests are still parked the session is still blocked on
             // a prompt, so leave the machine in Waiting — mirrors the
             // reply path in `commands::permission`.
-            let routed = if siblings_parked {
+            let routed = if siblings_parked || interrupted {
                 registry
                     .route_target(kind, ev.session_id.as_deref())
                     .map(|_| Vec::new())

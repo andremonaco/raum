@@ -1,0 +1,97 @@
+# Screen rules for Claude Code. See `harness::screen` for the grammar.
+#
+# Rules are tried top to bottom; the first match is the reading. Blockers
+# come first so a dialog always wins over a spinner behind it.
+
+# Claude Code shows its own dialog while raum's blocking PermissionRequest
+# hook is still parked, and never tells the hook when the dialog is answered.
+# So a parked request with no dialog on screen is stale.
+dialog_shown_while_hook_parked = true
+clears_waiting = true
+
+# Any of these in the last lines of the screen with no blocker rule matching
+# means "a dialog raum does not recognise" — the reading is then uncertain
+# and clears nothing.
+dialog_hints = [
+    "esc to cancel",
+    "do you want to",
+    "would you like to",
+    "enter to select",
+    "enter to confirm",
+    "tab to amend",
+    "requests your input",
+]
+
+# Menus the user opened themselves are not the agent asking for anything.
+[[rules]]
+id = "user_menu"
+state = "ignore"
+region = "bottom:30"
+any = ["select model", "enter to set as default", "showing detailed transcript"]
+none = ["do you want to proceed?"]
+
+# Tool permission: "Do you want to proceed?" / "Do you want to make this
+# edit to …?" over a numbered Yes/No list, the cursor (❯) on one option.
+[[rules]]
+id = "permission_dialog"
+state = "blocked"
+region = "bottom:25"
+any = ["do you want to", "would you like to"]
+line_regex = ['(?i)^\s*(?:❯\s*)?[1-4]\.\s+(?:yes|no)\b']
+
+# Question / plan / form dialogs: a navigation footer with a cancel hint.
+[[rules]]
+id = "form_dialog"
+state = "blocked"
+region = "bottom:12"
+# One footer line carrying both, so prose that merely mentions the two
+# phrases somewhere on screen does not read as a dialog.
+line_regex = [
+    '(?i)enter to (?:select|confirm)\b.*\besc to cancel',
+    '(?i)esc to cancel\b.*\benter to (?:select|confirm)',
+]
+
+# MCP elicitation: Accept / Decline with a cancel footer.
+[[rules]]
+id = "mcp_elicitation"
+state = "blocked"
+region = "bottom:25"
+all = ["esc to cancel", "requests your input"]
+
+# The live status line: "● Philosophizing… (9m 9s · ↓ 51.2k tokens)". A
+# finished turn reads "✻ Baked for 22m 29s · done 11:52 AM" — no ellipsis.
+[[rules]]
+id = "status_line"
+state = "working"
+region = "bottom:12"
+line_regex = [
+    '^\s*[\x{002A}\x{00B7}\x{25CF}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}]\s+\S[^()]*…\s*(?:\(|$)',
+]
+
+[[rules]]
+id = "interrupt_hint"
+state = "working"
+region = "bottom:12"
+all = ["esc to interrupt"]
+
+[[rules]]
+id = "background_agents"
+state = "working"
+region = "bottom:12"
+line_regex = ['Waiting for \d+ background agents? to finish']
+
+# Older builds lead the title with a spinner glyph while a turn runs
+# (Braille up to 2.1.227, half circles after). 2.1.333 keeps "✳ <name>"
+# throughout, so the title is never evidence of idle.
+[[rules]]
+id = "title_spinner"
+state = "working"
+region = "title"
+regex = ['^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}] ']
+
+# The input box at rest, with none of the above over it.
+[[rules]]
+id = "prompt_box"
+state = "idle"
+region = "bottom:8"
+line_regex = ['^\s*❯']

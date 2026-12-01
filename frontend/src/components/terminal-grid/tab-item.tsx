@@ -24,6 +24,8 @@ export const TabItem: Component<{
   tab: CellTab;
   kind: string;
   isActive: boolean;
+  /** Only tab in its pane — rendered as a plain title, not a chip. */
+  solo?: boolean;
   showClose: boolean;
   onClose: (e: MouseEvent) => void;
 }> = (props) => {
@@ -77,10 +79,10 @@ export const TabItem: Component<{
     prevTabState = s;
   });
 
-  const harnessAnimating = () => {
-    const s = tabState();
-    return s === "working" || s === "waiting";
-  };
+  // Two distinct motion cues so the states can't be confused at a glance:
+  // working = the three-dot wave after the label, waiting = the icon pulse.
+  const isWorking = () => tabState() === "working";
+  const harnessAnimating = () => tabState() === "waiting";
 
   // True while the harness has completed its turn AND the user hasn't
   // implicitly "read" the result by focusing this tab inside its pane.
@@ -145,23 +147,32 @@ export const TabItem: Component<{
       <TooltipTrigger
         as="div"
         data-tab-id={props.tab.id}
-        class="pane-header-tab group relative flex h-[22px] min-w-[120px] max-w-[300px] grow basis-[180px] cursor-pointer select-none items-center gap-1.5 rounded-md px-2.5 text-[10px] uppercase leading-none tracking-wide transition-colors duration-150"
+        class="pane-header-tab group relative flex h-[22px] max-w-[300px] cursor-pointer select-none items-center gap-1.5 rounded-md px-2 text-[11px] leading-none transition-colors duration-150"
         classList={{
-          "bg-selected text-foreground font-medium":
+          // Text tone carries the tab's state on every tab.
+          "text-foreground font-medium":
             props.isActive && tabState() !== "waiting" && !isUnreadCompleted(),
-          "bg-selected text-warning font-medium": props.isActive && tabState() === "waiting",
-          "bg-selected text-success font-medium":
+          "text-warning font-medium": props.isActive && tabState() === "waiting",
+          "text-success font-medium":
             props.isActive && tabState() !== "waiting" && isUnreadCompleted(),
-          // Idle tabs still carry a faint resting chip (`bg-hover`) so they
-          // read as tabs at rest, not bare text; hover lifts to `bg-active`
-          // and the active tab (`bg-selected`) stays the brightest. The
-          // focused-pane inverted header overrides these in styles.css.
-          "bg-hover text-foreground-subtle hover:bg-active hover:text-foreground":
+          "text-foreground-subtle hover:text-foreground":
             !props.isActive && tabState() !== "waiting" && !isUnreadCompleted(),
-          "bg-warning/15 text-warning hover:bg-warning/25":
-            !props.isActive && tabState() === "waiting",
-          "bg-success/15 text-success hover:bg-success/25":
-            !props.isActive && tabState() !== "waiting" && isUnreadCompleted(),
+          "text-warning": !props.isActive && tabState() === "waiting",
+          "text-success": !props.isActive && tabState() !== "waiting" && isUnreadCompleted(),
+          // Chips only exist to tell tabs apart. A pane with a single tab
+          // shows it as a plain title on the pane's own sheet — no chip, so
+          // the header never reads as a separate bar.
+          // A lone title hugs its text (the "+" sits right after it); chips
+          // share the strip evenly.
+          "min-w-0 shrink": props.solo === true,
+          "min-w-[120px] grow basis-[180px]": !props.solo,
+          "bg-selected": !props.solo && props.isActive,
+          "bg-hover hover:bg-active":
+            !props.solo && !props.isActive && tabState() !== "waiting" && !isUnreadCompleted(),
+          "bg-warning/15 hover:bg-warning/25":
+            !props.solo && !props.isActive && tabState() === "waiting",
+          "bg-success/15 hover:bg-success/25":
+            !props.solo && !props.isActive && tabState() !== "waiting" && isUnreadCompleted(),
           wiggle: bumping(),
         }}
         onClick={(e: MouseEvent) => {
@@ -179,7 +190,7 @@ export const TabItem: Component<{
         <Show when={editing()}>
           <input
             type="text"
-            class="h-4 w-28 rounded-sm border border-border bg-background px-1 text-[10px] uppercase tracking-wide text-foreground outline-none focus:border-ring"
+            class="h-4 w-28 rounded-sm border border-border bg-background px-1 text-[11px] text-foreground outline-none focus:border-ring"
             value={draft()}
             onInput={(e) => setDraft(e.currentTarget.value)}
             onClick={(e) => e.stopPropagation()}
@@ -202,7 +213,14 @@ export const TabItem: Component<{
           />
         </Show>
         <Show when={!editing() && tabLabel()}>
-          <span class="min-w-0 flex-1 truncate normal-case">{tabLabel()}</span>
+          <span class="min-w-0 flex-1 truncate">{tabLabel()}</span>
+        </Show>
+        <Show when={isWorking() && !editing()}>
+          <span class="tab-working-dots" role="status" aria-label="Working">
+            <i />
+            <i />
+            <i />
+          </span>
         </Show>
         <Show when={props.showClose && !editing()}>
           <button

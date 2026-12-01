@@ -166,6 +166,8 @@ Every session moves through `idle → working → waiting → completed` (or
 - Hook events delivered through `RAUM_EVENT_SOCK` (Claude Code, Codex).
 - SSE events from the OpenCode HTTP server.
 - OSC 9 payloads scraped from the live attached-pane PTY stream (Codex).
+- Screen readings of the pane itself (all harnesses) — see "Screen readings
+  override hooks" below.
 - A silence-heuristic fallback: per-harness threshold in ms (default 500;
   overridable via `agent_defaults.silence_threshold_ms`). If the pane has
   been silent longer than the threshold and the harness has no live event
@@ -183,6 +185,49 @@ The waiting-state classifier is payload-aware:
 - Codex `notify` payloads are not treated as generic waiting-state.
 - Unknown notifications are ignored rather than being collapsed into
   `waiting`.
+
+### Screen readings override hooks
+
+Hooks report what a harness chose to tell raum. No harness reports a prompt
+that was answered or dismissed in its own TUI, and Claude Code leaves the
+blocking `PermissionRequest` hook running when that happens. So raum also
+reads each harness pane directly (`tmux capture-pane` plus the window title)
+and applies one rule: **what is visible on screen overrides what a hook
+claimed.**
+
+- A dialog is visible while the machine believes a turn is running →
+  `working → waiting`, whether or not any hook fired. The prompt appears in
+  the "Needs you" rail as a focus-only row.
+- The machine is `waiting`, or a permission request is parked, but two
+  consecutive readings show no dialog → parked requests for the session are
+  retired (`permission-expired`) and the session leaves `waiting`
+  (`→ working` if a turn is visibly running, `→ idle` if the input box is at
+  rest).
+- A reading that matches no rule, or that shows dialog-like text no rule
+  recognises, is *uncertain* and changes nothing.
+
+Readings are driven by output, not by a free-running poll: a waiting pane is
+read when it draws, a working pane once its output has been quiet for 500 ms.
+Idle panes are never read, and a batch of panes costs one tmux invocation.
+
+The rules are data, one file per harness
+(`crates/raum-core/src/harness/screen_rules/*.toml`, grammar in
+`harness/screen.rs`). A file of the same name in
+`<config>/screen-rules/` (`claude-code.toml`, `codex.toml`, `opencode.toml`)
+replaces the built-in set at the next launch — a harness rewording a dialog
+is a rule edit, not a release. A file that does not compile is logged and
+ignored. Two per-harness switches matter:
+
+| Harness | `dialog_shown_while_hook_parked` | `clears_waiting` | Why |
+|---|---|---|---|
+| Claude Code | yes | yes | Draws its dialog while raum's hook is parked; a parked request with no dialog is stale. |
+| Codex | no | yes | Runs the hook *before* drawing its prompt, so an empty screen proves nothing while raum holds the hook. |
+| OpenCode | no | no | Its event stream reports both `permission.asked` and `permission.replied`; the screen only adds blockers. |
+
+`RAUM_SCREEN_STATE=off` disables the watcher (hooks-only behaviour). The
+latest reading is exposed as `screen` on `agent_list` / `agent_snapshot`
+rows. Code: `src-tauri/src/commands/agent/screen.rs` (watcher),
+`crates/raum-core/src/harness/screen.rs` (rules engine).
 
 State transitions emit `agent-state-changed` on the Tauri event bus, where
 the notifications subsystem (§11), the top-row filters (§8), and the

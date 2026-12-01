@@ -52,6 +52,8 @@ pub struct Config {
     pub terminals: TerminalsConfig,
     #[serde(skip_serializing_if = "CommitConfig::is_default")]
     pub commit: CommitConfig,
+    #[serde(skip_serializing_if = "PullRequestsConfig::is_default")]
+    pub pull_requests: PullRequestsConfig,
     /// Catch-all for forward-compatible keys so unknown user-added settings
     /// survive a round-trip. Logged at INFO by the store when populated.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -74,6 +76,7 @@ impl Default for Config {
             projects: ProjectsConfig::default(),
             terminals: TerminalsConfig::default(),
             commit: CommitConfig::default(),
+            pull_requests: PullRequestsConfig::default(),
             unknown: BTreeMap::new(),
         }
     }
@@ -111,6 +114,156 @@ impl CommitConfig {
             AgentKind::Shell => {}
         }
     }
+}
+
+/// `[pull_requests]` — what raum does around a worktree's pull request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PullRequestsConfig {
+    pub review_gate: ReviewGateConfig,
+}
+
+impl PullRequestsConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+pub const DEFAULT_GATE_TIMEOUT_MINUTES: u32 = 30;
+
+/// Commit-status context the gate publishes under. Fixed, so a branch
+/// protection rule can name it as a required check.
+pub const REVIEW_GATE_STATUS_CONTEXT: &str = "raum/review-gate";
+
+/// `[pull_requests.review_gate]` — the automatic review every pull request
+/// goes through before raum lets it merge. Off by default: it spawns agent
+/// runs, which cost money, so the user opts in once. Only ever active while
+/// the GitHub integration is (`gh` installed and logged in).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewGateConfig {
+    pub enabled: bool,
+    /// Unix seconds of the moment the gate was switched on. Pull requests
+    /// opened before it are exempt, so flipping the toggle never starts a
+    /// review for every open PR at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled_at_unix: Option<u64>,
+    /// Mirror the verdict to GitHub as a commit status
+    /// ([`REVIEW_GATE_STATUS_CONTEXT`]) so it shows in `gh pr checks` and can
+    /// be made a required check.
+    pub publish_status: bool,
+    /// Review again when new commits land on an already reviewed PR.
+    pub rerun_on_push: bool,
+    /// Per-reviewer wall-clock limit.
+    pub timeout_minutes: u32,
+    /// Run in order, one after the other, in the PR's worktree.
+    pub reviewers: Vec<GateReviewer>,
+}
+
+impl Default for ReviewGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enabled_at_unix: None,
+            publish_status: true,
+            rerun_on_push: true,
+            timeout_minutes: DEFAULT_GATE_TIMEOUT_MINUTES,
+            reviewers: default_gate_reviewers(),
+        }
+    }
+}
+
+impl ReviewGateConfig {
+    /// The reviewers a run actually executes.
+    pub fn active_reviewers(&self) -> impl Iterator<Item = &GateReviewer> {
+        self.reviewers.iter().filter(|r| r.is_runnable())
+    }
+
+    /// Enabled *and* has something to run. A gate without reviewers gates
+    /// nothing rather than blocking every merge forever.
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.active_reviewers().next().is_some()
+    }
+}
+
+/// What a reviewer is allowed to do with the pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateRole {
+    /// raum's ship routine: review, fix what is wrong, commit and push.
+    Ship,
+    /// Read-only second opinion. The safe default for anything unspecified.
+    #[default]
+    Review,
+}
+
+/// One reviewer of the gate. Deliberately harness-agnostic: a reviewer is a
+/// *role*, and raum supplies the instructions and the headless invocation for
+/// whichever harness runs it.
+///
+/// * `harness` unset means "whatever the user has": the first installed
+///   harness that an earlier reviewer of the same run is not already using,
+///   so two automatic reviewers land on two different harnesses when two are
+///   installed.
+/// * `prompt` empty means raum's built-in instructions for `role`
+///   (`review::gate::SHIP_PROMPT` / `REVIEW_PROMPT`). A custom prompt may be a
+///   slash command or prose and may use `{number}`, `{title}`, `{url}`,
+///   `{branch}` and `{base}`.
+/// * `flags` unset means raum's built-in permissions for that harness and
+///   role (`review::gate::default_flags`). A custom string replaces them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GateReviewer {
+    pub id: String,
+    pub label: String,
+    pub role: GateRole,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<String>,
+    pub enabled: bool,
+}
+
+impl Default for GateReviewer {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            role: GateRole::default(),
+            harness: None,
+            prompt: String::new(),
+            flags: None,
+            enabled: true,
+        }
+    }
+}
+
+impl GateReviewer {
+    pub fn is_runnable(&self) -> bool {
+        self.enabled && self.harness != Some(AgentKind::Shell) && !self.id.trim().is_empty()
+    }
+}
+
+/// Out of the box, for any harness: one reviewer ships (reviews, fixes,
+/// pushes), then a second one gives a read-only opinion — on a different
+/// harness when the user has two.
+pub fn default_gate_reviewers() -> Vec<GateReviewer> {
+    vec![
+        GateReviewer {
+            id: "ship".to_string(),
+            label: "Ship".to_string(),
+            role: GateRole::Ship,
+            ..GateReviewer::default()
+        },
+        GateReviewer {
+            id: "second-opinion".to_string(),
+            label: "Second opinion".to_string(),
+            role: GateRole::Review,
+            ..GateReviewer::default()
+        },
+    ]
 }
 
 /// Per-harness launch configuration (extra CLI flags appended at spawn time).
@@ -910,6 +1063,60 @@ mod tests {
     #[test]
     fn config_roundtrip_defaults() {
         roundtrip(Config::default());
+    }
+
+    /// The gate spawns paid agent runs, so it must never switch itself on —
+    /// and an untouched gate must not leak a `[pull_requests]` table into
+    /// every user's config.toml.
+    #[test]
+    fn review_gate_is_off_and_invisible_by_default() {
+        let gate = ReviewGateConfig::default();
+        assert!(!gate.enabled);
+        assert!(!gate.is_active());
+        let ids: Vec<&str> = gate.reviewers.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["ship", "second-opinion"]);
+        // Agnostic by default: no harness, prompt or flags are pinned.
+        for reviewer in &gate.reviewers {
+            assert_eq!(reviewer.harness, None);
+            assert!(reviewer.prompt.is_empty() && reviewer.flags.is_none());
+        }
+        assert_eq!(gate.reviewers[0].role, GateRole::Ship);
+        assert_eq!(gate.reviewers[1].role, GateRole::Review);
+        let raw = toml::to_string_pretty(&Config::default()).expect("serialize");
+        assert!(!raw.contains("pull_requests"), "raw was:\n{raw}");
+    }
+
+    #[test]
+    fn review_gate_roundtrips_and_keeps_an_emptied_reviewer_list() {
+        let mut cfg = Config::default();
+        cfg.pull_requests.review_gate.enabled = true;
+        cfg.pull_requests.review_gate.enabled_at_unix = Some(1_800_000_000);
+        roundtrip(cfg.clone());
+
+        // Removing every reviewer is a choice, not a missing key: the
+        // defaults must not grow back on the next load.
+        cfg.pull_requests.review_gate.reviewers.clear();
+        let raw = toml::to_string_pretty(&cfg).expect("serialize");
+        let back: Config = toml::from_str(&raw).expect("deserialize");
+        assert!(back.pull_requests.review_gate.reviewers.is_empty());
+        assert!(!back.pull_requests.review_gate.is_active());
+    }
+
+    #[test]
+    fn review_gate_needs_a_runnable_reviewer_to_be_active() {
+        let mut gate = ReviewGateConfig {
+            enabled: true,
+            ..ReviewGateConfig::default()
+        };
+        assert!(gate.is_active());
+        for reviewer in &mut gate.reviewers {
+            reviewer.enabled = false;
+        }
+        assert!(!gate.is_active());
+        gate.reviewers[0].enabled = true;
+        assert!(gate.is_active());
+        gate.reviewers[0].harness = Some(AgentKind::Shell);
+        assert!(!gate.is_active());
     }
 
     /// The macOS TCC disclaim is opt-in and must stay that way: with it off,

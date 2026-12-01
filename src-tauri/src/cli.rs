@@ -23,26 +23,36 @@ USAGE:
                     hydration + pre/post-create scripts). Intended for agents
                     running inside a raum pane. See `raum worktree --help`.
 
+    raum gate status [--wait]
+                    Where the pull-request review gate stands for the current
+                    worktree, and where the reviewers' findings are. See
+                    `raum gate --help`.
+
 OPTIONS:
     -h, --help      Show this message
     -V, --version   Show version
 ";
 
 /// Headless subcommands that run to completion and exit *before* any GUI,
-/// tracing, or window setup. Currently just `raum worktree …`, which lets an
-/// agent inside a raum pane create a worktree (`raum worktree create <branch>`)
-/// using the user's stored settings.
+/// tracing, or window setup: `raum worktree …`, which lets an agent inside a
+/// raum pane create a worktree (`raum worktree create <branch>`) using the
+/// user's stored settings, and `raum gate …`, which tells it where the
+/// pull-request review gate stands.
 ///
 /// Exits the process with the subcommand's status code when it handles one;
-/// returns normally otherwise so GUI boot continues. (This is the one
-/// intentional exception to §2.7 — `worktree` is a deliberate, documented
-/// agent-facing surface, not an internal flag.)
+/// returns normally otherwise so GUI boot continues. (These are the
+/// intentional exceptions to §2.7 — `worktree` and `gate` are deliberate,
+/// documented agent-facing surfaces, not internal flags.)
 pub fn dispatch_subcommand() {
     let mut args = std::env::args().skip(1);
     if let Some(first) = args.next() {
         if first == "worktree" {
             let rest: Vec<String> = args.collect();
             std::process::exit(crate::cli_worktree::run(&rest));
+        }
+        if first == "gate" {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(crate::cli_gate::run(&rest));
         }
     }
 }

@@ -258,7 +258,7 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
                       the view-tab bar (h-8 → top-8) so it never collides with it,
                       and visually distinct from the Changes groups: this reads as
                       a higher-level dated break, not another row. */}
-                  <h3 class="sticky top-8 z-20 flex items-center gap-2 bg-background py-2 pl-6 pr-1">
+                  <h3 class="sticky top-8 z-20 flex items-center gap-2 bg-canvas py-2 pl-6 pr-1">
                     <span class="shrink-0 font-mono text-[10px] font-semibold tracking-wide text-foreground-subtle">
                       {group.label}
                     </span>
@@ -289,7 +289,7 @@ export const HistoryView: Component<HistoryViewProps> = (props) => {
                                 class="rounded-full transition-all"
                                 classList={{
                                   "size-2 bg-foreground ring-2 ring-foreground/15": active(),
-                                  "size-2 border border-foreground-dim bg-background":
+                                  "size-2 border border-foreground-dim bg-canvas":
                                     !active() && merge,
                                   "size-[5px] bg-foreground-dim": !active() && !merge,
                                 }}

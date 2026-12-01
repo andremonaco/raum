@@ -406,9 +406,9 @@ describe("runtimeLayoutStore (BSP)", () => {
     toggleMaximize("a");
     expect(maximizeAnim()).toBe(true);
 
-    // Outlasts the 180 ms spring transition so the surface stays glued to the
-    // chrome through the overshoot tail.
-    vi.advanceTimersByTime(180);
+    // Outlasts the whole choreography: the 320 ms `--pane-zoom` travel and the
+    // siblings' delayed fade-in (100 ms + 220 ms).
+    vi.advanceTimersByTime(320);
     expect(maximizeAnim()).toBe(true);
 
     vi.advanceTimersByTime(60);
@@ -705,6 +705,30 @@ describe("runtimeLayoutStore (BSP)", () => {
     expect(ids).toEqual(["a", "b"]);
     // Tabs and pane content survive the round-trip.
     expect(runtimeLayoutStore.cells.find((c) => c.id === "a")?.tabs).toHaveLength(1);
+  });
+
+  it("restorePane drops maximize so the restored pane is on screen", () => {
+    splitPane(pane("a"), null, "right");
+    splitPane(pane("b"), "a", "right");
+    minimizePane("a");
+    setFocusedPaneId("b");
+    toggleMaximize("b");
+    restorePane("a");
+    expect(maximizedPaneId()).toBeNull();
+    expect(runtimeLayoutStore.cells.map((c) => c.id).sort()).toEqual(["a", "b"]);
+  });
+
+  it("restorePane gives the pane a roomy root slot in a crowded grid", () => {
+    // Four equal columns; splitting the focused one would leave a 12.5% sliver.
+    splitPane(pane("a"), null, "right");
+    for (const id of ["b", "c", "d", "e"]) splitPane(pane(id), null, "right");
+    minimizePane("e");
+    setFocusedPaneId("a");
+    restorePane("e");
+    const cell = runtimeLayoutStore.cells.find((c) => c.id === "e");
+    expect(cell?.w).toBe(0.4 * LAYOUT_UNIT);
+    expect(cell?.h).toBe(LAYOUT_UNIT);
+    expect(runtimeLayoutStore.cells).toHaveLength(5);
   });
 
   it("restorePane installs the pane as root when the tree is empty", () => {

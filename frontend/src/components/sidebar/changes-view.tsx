@@ -265,7 +265,7 @@ export const ChangesView: Component<ChangesViewProps> = (props) => {
             {/* Staged group — sticky, collapsible; bulk action on hover. */}
             <Show when={staged().length > 0}>
               <div class="flex flex-col">
-                <div class="group/sg sticky top-8 z-10 flex items-center bg-background pr-1">
+                <div class="group/sg sticky top-8 z-10 flex items-center bg-canvas pr-1">
                   <button
                     type="button"
                     class="flex min-w-0 flex-1 items-center gap-1 px-1 py-1 text-left"
@@ -337,7 +337,7 @@ export const ChangesView: Component<ChangesViewProps> = (props) => {
             {/* Changed (unstaged) group — sticky, collapsible; bulk actions on hover. */}
             <Show when={unstaged().length > 0}>
               <div class="flex flex-col">
-                <div class="group/cg sticky top-8 z-10 flex items-center bg-background pr-1">
+                <div class="group/cg sticky top-8 z-10 flex items-center bg-canvas pr-1">
                   <button
                     type="button"
                     class="flex min-w-0 flex-1 items-center gap-1 px-1 py-1 text-left"

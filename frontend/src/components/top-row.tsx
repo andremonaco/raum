@@ -44,30 +44,19 @@ import {
   type AgentListItem,
 } from "../stores/agentStore";
 import {
-  activeCount,
   harnessCountsForProject,
-  idleCount,
   refreshTerminals,
   seedLastPromptsFromAgents,
   setTerminals,
   subscribeTerminalEvents,
-  terminalStore,
   unreadCompletedForProject,
   type TerminalListItem,
-  type TerminalRecord,
 } from "../stores/terminalStore";
-import { placedSessionIds, subscribePaneActivity } from "../stores/runtimeLayoutStore";
+import { subscribePaneActivity } from "../stores/runtimeLayoutStore";
 import { startTerminalAutoDock } from "../stores/terminalAutoDock";
 import { subscribeReviewLinkEvents } from "../stores/reviewLinkStore";
-import { attentionQueue, waitingByBlockedLongest } from "../stores/agentStore";
-import {
-  broadcastActive,
-  broadcastMemberIds,
-  broadcastScope,
-  setBroadcastScope,
-  toggleBroadcast,
-  type BroadcastScope,
-} from "../lib/broadcastStore";
+import { waitingByBlockedLongest } from "../stores/agentStore";
+import { broadcastActive, broadcastMemberIds, toggleBroadcast } from "../lib/broadcastStore";
 import { useKeymap } from "../lib/keymapContext";
 import { PROJECT_COLOR_PALETTE } from "../lib/projectColors";
 import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/projectSigils";
@@ -89,7 +78,6 @@ import {
   DialogPortal,
   DialogTitle,
 } from "./ui/dialog";
-import { HoverCard, HoverCardContent, HoverCardPortal, HoverCardTrigger } from "./ui/hover-card";
 import { Popover, PopoverContent, PopoverPortal, PopoverTrigger } from "./ui/popover";
 import {
   DropdownMenu,
@@ -103,15 +91,9 @@ import { CloseGlyph } from "./terminal-grid/glyphs";
 import { Scrollable } from "./ui/scrollable";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
 import {
-  ActivityIcon,
-  AlertCircleIcon,
-  CheckIcon,
-  ChevronDownIcon,
   GitBranchIcon,
   HARNESS_ICONS,
-  type HarnessIconKind,
   KeyboardIcon,
-  LoaderIcon,
   PlusIcon,
   RaumLogo,
   SearchIcon,
@@ -129,7 +111,6 @@ import {
   type CrossProjectViewMode,
 } from "../lib/viewActivation";
 import { ProjectSettingsDialog } from "./project-settings-dialog";
-import { AttentionRail } from "./attention-rail";
 
 // Internal value kept as "needs-input" so the keymap wiring (§8.5) and the
 // grid-side consumer don't have to rename. UI surfaces the label "Waiting".
@@ -181,13 +162,6 @@ const SPAWN_DEFS: SpawnDef[] = [
   { kind: "codex", label: "Codex", action: "spawn-codex" },
   { kind: "opencode", label: "OpenCode", action: "spawn-opencode" },
 ];
-
-// Broadcast scope choices, in the order the scope picker lists them. "manual"
-// is intentionally omitted: there is no per-pane "add to broadcast" UI yet, so
-// the manual member set can never be populated — selecting it would arm
-// broadcast with zero members (every keystroke goes nowhere). Re-add once a
-// membership affordance exists (broadcastStore already has the setters).
-const BROADCAST_SCOPES: BroadcastScope[] = ["all-visible", "active-project"];
 
 function prettifyAccel(accel: string | undefined): string {
   if (!accel) return "";
@@ -561,79 +535,6 @@ export const TopRow: Component = () => {
   };
   const [keymapSettingsOpen, setKeymapSettingsOpen] = createSignal(false);
   const [confirmRemove, setConfirmRemove] = createSignal<ProjectListItem | undefined>(undefined);
-  const [orphanSweepResult, setOrphanSweepResult] = createSignal<
-    | { count: number; ids?: string[]; error?: undefined }
-    | { count: 0; ids?: undefined; error: string }
-    | null
-  >(null);
-
-  // Backend sessions with no on-screen home: live tmux sessions the reconcile
-  // pass adopted (or that outlived their pane) but which aren't bound to any
-  // grid tab. These are the "harnesses I can't see" — surfaced so the user can
-  // close them. Closing one calls `terminal_kill`, which kills the tmux
-  // session, prunes `sessions.toml`, and emits `terminal-session-removed`, so
-  // this list (and the counter) shrink live without a reload.
-  //
-  // A freshly-spawned session lands in `byId` (the backend emits the upsert
-  // mid-`terminal_spawn`) BEFORE the frontend resolves `terminal_spawn` and
-  // binds the new id to its tab — so for the spawn round-trip it is briefly
-  // "unplaced." Without a guard it would flash into this list and the user
-  // could close their own new session. The `ORPHAN_GRACE_SECS` floor on
-  // `created_unix` (seconds; set to spawn time) skips that window; a slow
-  // `nowSec` tick re-evaluates so a genuinely-old orphan still surfaces.
-  const ORPHAN_GRACE_SECS = 20;
-  const [nowSec, setNowSec] = createSignal(Math.floor(Date.now() / 1000));
-  onMount(() => {
-    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 5000);
-    onCleanup(() => clearInterval(t));
-  });
-  // Two memos on purpose: the scan + sort depends only on the session set and
-  // the placement index, while the grace cutoff moves every 5 s tick. Folding
-  // them together re-sorted every session on every tick for nothing.
-  const unplacedSessions = createMemo<TerminalRecord[]>(() => {
-    const placed = placedSessionIds();
-    return Object.values(terminalStore.byId)
-      .filter((t) => !placed.has(t.session_id))
-      .sort((a, b) => a.created_unix - b.created_unix);
-  });
-  const orphanedSessions = createMemo<TerminalRecord[]>(() => {
-    const cutoff = nowSec() - ORPHAN_GRACE_SECS;
-    return unplacedSessions().filter((t) => t.created_unix === 0 || t.created_unix <= cutoff);
-  });
-
-  async function closeOrphan(sessionId: string): Promise<void> {
-    try {
-      await invoke("terminal_kill", { sessionId });
-    } catch (e) {
-      console.warn("[top-row] terminal_kill (orphan) failed", e);
-    }
-  }
-
-  async function closeAllOrphans(): Promise<void> {
-    const ids = orphanedSessions().map((t) => t.session_id);
-    let killed = 0;
-    for (const id of ids) {
-      try {
-        await invoke("terminal_kill", { sessionId: id });
-        killed += 1;
-      } catch (e) {
-        console.warn("[top-row] terminal_kill (orphan) failed", e);
-      }
-    }
-    setOrphanSweepResult({ count: killed, ids });
-  }
-
-  // Attention rail pin: the rail anchors off the awaiting counter as a
-  // click-to-open Popover. It no longer auto-opens — `AttentionToasts`
-  // surfaces every new queue entry as a top-right toast, and a popover
-  // dropping onto the same corner would double-notify. Closes itself once
-  // the queue drains.
-  const [railOpen, setRailOpen] = createSignal(false);
-  const attentionCount = createMemo(() => attentionQueue().length);
-  createEffect(() => {
-    if (attentionCount() === 0) setRailOpen(false);
-  });
-
   // Round-robin cursor for "focus-next-waiting": each press advances through
   // the wait-duration-sorted queue (oldest-blocked first). Stored as the last
   // focused session id rather than an index so list churn between presses
@@ -1054,20 +955,12 @@ export const TopRow: Component = () => {
     });
   }
 
-  // Toggle a cross-project view from a clickable counter on the right side of
-  // the header. Re-clicking the active mode returns to the single-project grid.
-  function toggleCrossProjectView(mode: CrossProjectViewMode) {
-    const next = crossProjectViewMode() === mode ? null : mode;
-    if (next) markStart(`filter-click:${next}`);
-    setCrossProjectViewMode(next);
-  }
-
   return (
     <>
       <header
         data-tauri-drag-region
         ref={(el) => (headerRef = el)}
-        class="grid h-10 shrink-0 select-none grid-cols-[auto_1fr_auto] items-center gap-2 bg-background px-3 text-sm"
+        class="grid h-10 shrink-0 select-none grid-cols-[auto_1fr_auto] items-center gap-2 bg-canvas px-3 text-sm"
       >
         {/* LEFT — window controls + brand + spawn icons */}
         <div
@@ -1393,309 +1286,21 @@ export const TopRow: Component = () => {
             />
           </div>
 
-          <div
-            data-tauri-drag-region
-            class="flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[10px]"
-            data-testid="harness-counters"
-          >
-            {/* Working — toggles the cross-project working view */}
-            {(() => {
-              const active = () => crossProjectViewMode() === "working";
-              return (
-                <Tooltip>
-                  <TooltipTrigger
-                    as="button"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono transition-colors"
-                    classList={{
-                      "bg-selected text-foreground": active(),
-                      "text-success": !active() && activeCount() > 0,
-                      "text-muted-foreground hover:text-foreground":
-                        !active() && activeCount() === 0,
-                    }}
-                    onClick={() => toggleCrossProjectView("working")}
-                    aria-pressed={active()}
-                    aria-label="Show working across projects"
-                    data-testid="active-count"
-                  >
-                    <Show when={activeCount() > 0} fallback={<ActivityIcon class="size-3" />}>
-                      <LoaderIcon class="size-3 animate-spin" />
-                    </Show>
-                    {activeCount()}
-                  </TooltipTrigger>
-                  <TooltipPortal>
-                    <TooltipContent>
-                      {active() ? "Hide" : "Show"} {activeCount()} working harness
-                      {activeCount() === 1 ? "" : "es"} across projects
-                    </TooltipContent>
-                  </TooltipPortal>
-                </Tooltip>
-              );
-            })()}
-
-            {/* Awaiting — the trigger doubles as the attention-rail anchor.
-                Left-click pins the rail (mission control); the small caret
-                toggles the cross-project awaiting view so both affordances
-                stay reachable from one compact control. */}
-            {(() => {
-              const active = () => crossProjectViewMode() === "awaiting";
-              const has = () => attentionCount() > 0;
-              return (
-                <Popover open={railOpen()} onOpenChange={setRailOpen}>
-                  <div
-                    class="inline-flex items-center gap-0.5 rounded-md transition-colors"
-                    classList={{
-                      "bg-selected": active(),
-                      "bg-warning/15": !active() && has(),
-                    }}
-                  >
-                    <PopoverTrigger
-                      as="button"
-                      type="button"
-                      class="inline-flex items-center gap-1 rounded-l-md px-1.5 py-0.5 text-[10px] font-medium transition-colors"
-                      classList={{
-                        "text-foreground": active(),
-                        "text-warning animate-pulse": !active() && has(),
-                        "text-muted-foreground hover:text-foreground font-mono":
-                          !active() && !has(),
-                      }}
-                      aria-label="Open attention rail"
-                      data-testid="waiting-count"
-                    >
-                      <AlertCircleIcon class={has() ? "size-3.5 shrink-0" : "size-3 shrink-0"} />
-                      <Show when={has()} fallback={<>0</>}>
-                        {attentionCount()} need you
-                      </Show>
-                    </PopoverTrigger>
-                    {/* Caret: cross-project awaiting view toggle (the legacy
-                        behaviour). Kept distinct from the rail trigger. */}
-                    <button
-                      type="button"
-                      class="rounded-r-md px-0.5 py-0.5 text-[10px] transition-colors"
-                      classList={{
-                        "text-foreground": active(),
-                        "text-warning": !active() && has(),
-                        "text-muted-foreground hover:text-foreground": !active() && !has(),
-                      }}
-                      onClick={() => toggleCrossProjectView("awaiting")}
-                      aria-pressed={active()}
-                      aria-label="Show awaiting across projects"
-                      data-testid="awaiting-view-toggle"
-                    >
-                      <ActivityIcon class="size-2.5" />
-                    </button>
-                  </div>
-                  <PopoverPortal>
-                    <PopoverContent
-                      class="w-80 p-1"
-                      data-testid="attention-rail-popover"
-                      // The rail auto-opens when an agent needs attention; it
-                      // must never steal keyboard focus from whatever pane the
-                      // user is typing in (a stray Enter on the first row would
-                      // jump them to another project). Same on close: don't
-                      // yank focus back to the trigger. Mouse clicks still work.
-                      onOpenAutoFocus={(e) => e.preventDefault()}
-                      onCloseAutoFocus={(e) => e.preventDefault()}
-                    >
-                      <AttentionRail onClose={() => setRailOpen(false)} />
-                    </PopoverContent>
-                  </PopoverPortal>
-                </Popover>
-              );
-            })()}
-
-            {/* Synchronize input (broadcast) — mirror keystrokes from the
-                focused pane to the synced set. The toggle exposes the scope
-                picker on its caret so the user can target all-visible /
-                active-project / manual sets. The visible synced-set count
-                doubles as the obviousness affordance the contract calls for. */}
-            {(() => {
-              const on = () => broadcastActive();
-              const count = () => (on() ? broadcastMemberIds().length : 0);
-              const scopeLabel = (s: BroadcastScope): string =>
-                s === "all-visible"
-                  ? "All visible"
-                  : s === "active-project"
-                    ? "Active project"
-                    : "Manual";
-              return (
-                <Popover>
-                  <div
-                    class="inline-flex items-center gap-0.5 rounded-md transition-colors"
-                    classList={{ "bg-primary/15": on() }}
-                    data-broadcast-active={on() ? "true" : undefined}
-                  >
-                    <Tooltip>
-                      <TooltipTrigger
-                        as="button"
-                        type="button"
-                        class="inline-flex items-center gap-1 rounded-l-md px-1.5 py-0.5 font-mono text-[10px] transition-colors"
-                        classList={{
-                          "text-primary": on(),
-                          "text-muted-foreground hover:text-foreground": !on(),
-                        }}
-                        onClick={() => toggleBroadcast()}
-                        aria-pressed={on()}
-                        aria-label="Toggle synchronize input"
-                        data-testid="broadcast-toggle"
-                      >
-                        {/* Concentric-ring "broadcast" glyph. */}
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          class="size-3 shrink-0"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        >
-                          <circle cx="12" cy="12" r="2" />
-                          <path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14" />
-                        </svg>
-                        <Show when={on()}>
-                          <span class="tabular-nums">{count()}</span>
-                        </Show>
-                      </TooltipTrigger>
-                      <TooltipPortal>
-                        <TooltipContent>
-                          {on() ? `Synchronizing input → ${count()} panes` : "Synchronize input"}
-                          <Show when={keymap.accelerator("toggle-broadcast")}>
-                            <span class="ml-1 opacity-70">
-                              ({prettifyAccel(keymap.accelerator("toggle-broadcast"))})
-                            </span>
-                          </Show>
-                        </TooltipContent>
-                      </TooltipPortal>
-                    </Tooltip>
-                    <PopoverTrigger
-                      as="button"
-                      type="button"
-                      class="rounded-r-md px-0.5 py-0.5 text-[10px] transition-colors"
-                      classList={{
-                        "text-primary": on(),
-                        "text-muted-foreground hover:text-foreground": !on(),
-                      }}
-                      aria-label="Broadcast scope"
-                      data-testid="broadcast-scope"
-                    >
-                      <ChevronDownIcon class="size-2.5" />
-                    </PopoverTrigger>
-                  </div>
-                  <PopoverPortal>
-                    <PopoverContent class="w-48 p-1 text-xs">
-                      <div class="mb-1 px-2 py-1 text-[10px] uppercase tracking-wider text-muted-foreground">
-                        Synchronize scope
-                      </div>
-                      <For each={BROADCAST_SCOPES}>
-                        {(s) => (
-                          <button
-                            type="button"
-                            class="flex w-full items-center justify-between rounded px-2 py-1 text-left hover:bg-hover"
-                            onClick={() => setBroadcastScope(s)}
-                          >
-                            <span>{scopeLabel(s)}</span>
-                            <Show when={broadcastScope() === s}>
-                              <CheckIcon class="size-3 text-primary" />
-                            </Show>
-                          </button>
-                        )}
-                      </For>
-                    </PopoverContent>
-                  </PopoverPortal>
-                </Popover>
-              );
-            })()}
-
-            {/* Completed — toggles the cross-project completed view; hover-card
-                hosts the orphan-sweep tooling. */}
-            {(() => {
-              const active = () => crossProjectViewMode() === "completed";
-              return (
-                <HoverCard>
-                  <HoverCardTrigger
-                    as="button"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono transition-colors"
-                    classList={{
-                      "bg-selected text-foreground": active(),
-                      "text-muted-foreground hover:text-foreground": !active(),
-                    }}
-                    onClick={() => toggleCrossProjectView("completed")}
-                    aria-pressed={active()}
-                    aria-label="Show completed across projects"
-                    data-testid="done-count"
-                  >
-                    <CheckIcon class="size-3" />
-                    {idleCount()}
-                  </HoverCardTrigger>
-                  <HoverCardPortal>
-                    <HoverCardContent class="w-72 p-2 text-xs">
-                      <div class="text-foreground/90">
-                        {idleCount()} completed harness{idleCount() === 1 ? "" : "es"}
-                      </div>
-                      {/* Orphaned sessions: live tmux sessions raum tracks but
-                          which aren't placed in any pane — the "harnesses I
-                          can't see". Each row closes via `terminal_kill`. */}
-                      <Show when={orphanedSessions().length > 0}>
-                        <div class="mt-2 border-t border-border pt-2">
-                          <div class="mb-1 flex items-center justify-between gap-2">
-                            <span class="text-foreground/90">
-                              {orphanedSessions().length} orphaned session
-                              {orphanedSessions().length === 1 ? "" : "s"}
-                            </span>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              class="h-6 px-2 text-[11px]"
-                              onClick={() => void closeAllOrphans()}
-                            >
-                              Close all
-                            </Button>
-                          </div>
-                          <p class="mb-1.5 text-[10px] leading-snug text-muted-foreground">
-                            Live tmux sessions with no pane in your layout. Closing kills the tmux
-                            session and removes it.
-                          </p>
-                          <ul class="max-h-48 space-y-0.5 overflow-y-auto">
-                            <For each={orphanedSessions()}>
-                              {(t) => {
-                                const Icon =
-                                  HARNESS_ICONS[t.kind as HarnessIconKind] ??
-                                  HARNESS_ICONS["shell" as HarnessIconKind];
-                                return (
-                                  <li class="flex items-center gap-1.5 rounded px-1 py-0.5 hover:bg-selected/50">
-                                    <Icon class="size-3 shrink-0" />
-                                    <span class="min-w-0 flex-1 truncate font-mono text-[10px] text-muted-foreground">
-                                      {t.project_slug ?? "—"} · {t.session_id}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      class="shrink-0 rounded px-1 text-[10px] text-muted-foreground transition-colors hover:text-destructive"
-                                      onClick={() => void closeOrphan(t.session_id)}
-                                      aria-label={`Close ${t.session_id}`}
-                                    >
-                                      Close
-                                    </button>
-                                  </li>
-                                );
-                              }}
-                            </For>
-                          </ul>
-                        </div>
-                      </Show>
-                      <Show when={idleCount() === 0 && orphanedSessions().length === 0}>
-                        <p class="mt-1 text-[10px] leading-snug text-muted-foreground">
-                          No completed or orphaned sessions.
-                        </p>
-                      </Show>
-                    </HoverCardContent>
-                  </HoverCardPortal>
-                </HoverCard>
-              );
-            })()}
-          </div>
+          {/* Synchronize input (broadcast) is toggled from the keymap; the
+              chip only exists while it is ON so mirrored keystrokes are never
+              invisible. Click turns it off. */}
+          <Show when={broadcastActive()}>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] text-primary transition-colors hover:bg-primary/25"
+              onClick={() => toggleBroadcast()}
+              aria-label="Stop synchronizing input"
+              data-testid="broadcast-toggle"
+            >
+              sync
+              <span class="tabular-nums">{broadcastMemberIds().length}</span>
+            </button>
+          </Show>
         </div>
       </header>
 
@@ -1763,55 +1368,6 @@ export const TopRow: Component = () => {
         open={keymapSettingsOpen()}
         onClose={() => setKeymapSettingsOpen(false)}
       />
-
-      <Dialog
-        open={orphanSweepResult() !== null}
-        onOpenChange={(isOpen) => {
-          if (!isOpen) setOrphanSweepResult(null);
-        }}
-      >
-        <DialogPortal>
-          <DialogContent showCloseButton={false} class="sm:max-w-[420px]">
-            <Show when={orphanSweepResult()}>
-              {(res) => (
-                <>
-                  <DialogHeader>
-                    <DialogTitle>
-                      <Show when={!res().error} fallback={<>Orphan sweep failed</>}>
-                        Orphan sweep complete
-                      </Show>
-                    </DialogTitle>
-                    <DialogDescription>
-                      <Show
-                        when={!res().error}
-                        fallback={<span class="text-destructive">{res().error}</span>}
-                      >
-                        <Show
-                          when={res().count > 0}
-                          fallback={<>No orphan tmux sessions to kill.</>}
-                        >
-                          Killed {res().count} orphan tmux session
-                          {res().count === 1 ? "" : "s"}.
-                        </Show>
-                      </Show>
-                    </DialogDescription>
-                  </DialogHeader>
-                  <DialogFooter>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setOrphanSweepResult(null)}
-                    >
-                      OK
-                    </Button>
-                  </DialogFooter>
-                </>
-              )}
-            </Show>
-          </DialogContent>
-        </DialogPortal>
-      </Dialog>
     </>
   );
 };

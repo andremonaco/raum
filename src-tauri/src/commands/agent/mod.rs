@@ -32,6 +32,7 @@ mod persistence;
 mod query;
 mod registry;
 mod runtime;
+mod screen;
 mod silence;
 mod spawn;
 
@@ -48,6 +49,7 @@ pub use runtime::{
     RegisterOptions, drive_event_socket, ensure_bridge_running, prepare_harness_launch_fast_async,
     register_harness_session_runtime, register_harness_session_runtime_opts,
 };
+pub use screen::spawn_screen_watch;
 pub use silence::spawn_silence_tick;
 pub use spawn::{agent_spawn, spawn_harness_launch_refresh};
 

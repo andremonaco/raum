@@ -29,9 +29,10 @@ pub use agent::{
 };
 pub use agent_state::{AgentStateChanged, AgentStateMachine, HookEvent, resolve_silence_threshold};
 pub use config::{
-    BranchPrefixMode, Config, DEFAULT_HOOK_TIMEOUT_SECS, EffectiveProjectConfig, HydrationManifest,
-    Keybindings, ProjectConfig, QuickfireHistory, RaumToml, RenderingConfig, SessionState,
-    TrackedSession, WorktreeConfig, WorktreeHooks,
+    BranchPrefixMode, Config, DEFAULT_HOOK_TIMEOUT_SECS, EffectiveProjectConfig, GateReviewer,
+    GateRole, HydrationManifest, Keybindings, ProjectConfig, PullRequestsConfig, QuickfireHistory,
+    RaumToml, RenderingConfig, ReviewGateConfig, SessionState, TrackedSession, WorktreeConfig,
+    WorktreeHooks,
 };
 pub use harness::{
     NotificationEvent, NotificationKind, PermissionRequestId, Reliability, SourceId,

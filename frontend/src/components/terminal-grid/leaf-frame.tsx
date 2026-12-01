@@ -6,6 +6,7 @@ import { HARNESS_ICONS, type HarnessIconKind } from "../icons";
 import { agentStore, isAcknowledgedReactive, markAcknowledged } from "../../stores/agentStore";
 import { dropPreviewPaths, dropTargetPaneId } from "../../lib/fileDrop";
 import { ROOT_TARGET, dragState } from "../../lib/paneDnD";
+import { enteringPaneIds } from "../../lib/paneMotion";
 import {
   LAYOUT_UNIT,
   focusedPaneId,
@@ -180,6 +181,7 @@ export const LeafFrame: Component<{ cell: RuntimeCell; maximizedPaneId: string |
         "is-edge-snapped": isEdgeSnappedSource(),
         "pane-maximized": isMaximized(),
         "pane-max-anim-target": isMaxAnimTarget(),
+        "pane-entering": enteringPaneIds().has(props.cell.id),
         "pane-review-linked": isLinked(),
         "pane-review-snap-target": isReviewSnapTarget(),
         "pane-unread-completed": isUnreadCompleted(),

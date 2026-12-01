@@ -3,6 +3,7 @@ import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup
 import { type Rect } from "../../lib/layoutTree";
 import { dropTargetPaneId } from "../../lib/fileDrop";
 import { ROOT_TARGET, dragState } from "../../lib/paneDnD";
+import { enteringPaneIds } from "../../lib/paneMotion";
 import {
   sameSurfaceDescriptor,
   type TerminalSurfaceDescriptor,
@@ -138,6 +139,31 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
   const isMaxAnimTarget = createMemo(
     () => !!props.surface.cellId && maxAnimTargetId() === props.surface.cellId,
   );
+  // Layout motion gate. A surface glides to a new rect (in lockstep with its
+  // chrome frame — `.surface-motion` in styles.css) only once it has been on
+  // screen for a painted frame. One that is just now being shown (tab switch,
+  // project switch, spotlight) still carries the rect it was parked at, and
+  // must land on its new one directly rather than fly across the grid.
+  const [motionReady, setMotionReady] = createSignal(false);
+  createEffect(() => {
+    if (!visible()) {
+      setMotionReady(false);
+      return;
+    }
+    // Two frames: the first commits the shown rect, the second guarantees it
+    // was painted there before a transition can start from it.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setMotionReady(true));
+    });
+    onCleanup(() => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    });
+  });
+  const isEntering = createMemo(
+    () => !!props.surface.cellId && enteringPaneIds().has(props.surface.cellId),
+  );
   // Under `warm-residency` a hidden host is taken out of layout entirely:
   // `visibility: hidden` still lays out and still lets xterm paint into its
   // canvases, which is exactly the hidden work task 4.3 removes. Two
@@ -219,8 +245,11 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     <div
       class="leaf-frame terminal-surface-frame flex min-h-0 min-w-0 flex-col"
       classList={{
+        "surface-focused": focusedPaneId() === props.surface.cellId,
         "pane-maximized": props.surface.maximized,
         "pane-max-anim-target": isMaxAnimTarget(),
+        "pane-entering": isEntering(),
+        "surface-motion": motionReady(),
         "surface-dragging-source": isDragSource(),
         "is-snapped": isSnappedSource(),
         "is-edge-snapped": isEdgeSnappedSource(),

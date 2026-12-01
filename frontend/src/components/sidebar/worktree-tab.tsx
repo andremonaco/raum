@@ -45,6 +45,7 @@ import {
   releasePrStream,
   retainPrStream,
 } from "../../stores/githubStore";
+import { gateBlocker, gateForPath } from "../../stores/reviewGateStore";
 import { bucketDotClass } from "../../lib/githubAttention";
 import { createCountUp } from "../../lib/createCountUp";
 import {
@@ -125,6 +126,16 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   const pullRequest = createMemo(() => {
     const entry = prEntry();
     return entry?.available === true ? entry.pr : null;
+  });
+
+  // The review gate runs in the background, so the collapsed row is where it
+  // has to be noticed: a dim word next to the PR number while it blocks.
+  const gateChip = createMemo(() => {
+    const pr = pullRequest();
+    if (!pr) return "";
+    const gate = gateForPath(props.worktree.path);
+    if (gateBlocker(pr, gate) === null) return "";
+    return !gate || gate.status === "running" ? "reviewing" : "gate \u2717";
   });
 
   const status = createMemo(
@@ -417,6 +428,9 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
                   <span class={`size-1.5 shrink-0 rounded-full ${prDotClass(pr())}`} />
                   <span>#{pr().number}</span>
                   <Show when={prChipLabel(pr())}>
+                    {(label) => <span class="text-foreground-dim">{label()}</span>}
+                  </Show>
+                  <Show when={gateChip()}>
                     {(label) => <span class="text-foreground-dim">{label()}</span>}
                   </Show>
                 </span>

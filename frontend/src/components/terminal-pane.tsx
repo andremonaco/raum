@@ -91,9 +91,6 @@ import { getCurrentXtermTheme, subscribeThemeChange } from "../lib/theme/themeCo
 import { FALLBACK_XTERM_THEME } from "../lib/theme/toXtermTheme";
 import { ChevronDownIcon, CopyIcon } from "./icons";
 import { PaneFindOverlay } from "./terminal-grid/pane-find-overlay";
-import PromptOverlay from "./prompt-overlay";
-import { mouseIdle } from "../lib/globalMouseIdle";
-import { showPromptOverlay } from "../lib/appearancePrefs";
 // CONTRACT C — read-only broadcast membership, created by the FLEET lane. Imported
 // by exact name even though the module may not exist until that lane lands.
 import { isBroadcastActive, isBroadcastMember, broadcastMemberIds } from "../lib/broadcastStore";
@@ -434,6 +431,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
   // keeping tmux, the PTY, and xterm's fitted geometry close enough that TUI
   // redraws remain live and correctly wrapped.
   let stopGridClassObserver: (() => void) | null = null;
+  // Removes the surface frame's `transitionend` listener (layout-motion
+  // resize commit — see where it is installed).
+  let stopLayoutMotionCommit: (() => void) | null = null;
   // Whether an interactive drag saw at least one ResizeObserver tick. The
   // MutationObserver uses this as a cheap "final flush owed" flag because the
   // last pointerup style mutation and the last ResizeObserver callback do not
@@ -827,6 +827,20 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
           theme: getCurrentXtermTheme() ?? FALLBACK_XTERM_THEME,
         }),
       );
+      // OSC 8 hyperlinks (what Claude Code & co. emit for URLs). Without
+      // this xterm falls back to `confirm()` + `window.open()`, both dead
+      // in the Tauri webview — a plain click did nothing. Same routing and
+      // hover tracking as the WebLinksAddon below.
+      term.options.linkHandler = {
+        activate: (event, uri) => {
+          event.preventDefault();
+          void openUrl(uri).catch((e) => {
+            console.warn("[TerminalPane] openUrl failed", e);
+          });
+        },
+        hover: (_event, uri) => setHoveredLink(uri),
+        leave: () => setHoveredLink(null),
+      };
       fit = new FitAddon();
       search = new SearchAddon();
       serializeAddon = new SerializeAddon();
@@ -2054,6 +2068,27 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       });
     }
 
+    // Layout motion commit. The surface frame glides to a new rect on a CSS
+    // transition (split, close, swap, maximize/restore — `.surface-motion` in
+    // styles.css), so the ResizeObserver above sees a stream of intermediate
+    // sizes and a harness correctly holds its refit behind the settle window.
+    // When the transition ends nothing more is coming: commit straight away
+    // so the terminal snaps to its final cols/rows right as the pane lands,
+    // not a settle window later.
+    const surfaceFrame = (host as HTMLElement).closest<HTMLElement>(".terminal-surface-frame");
+    if (surfaceFrame) {
+      const onLayoutTransitionEnd = (e: TransitionEvent): void => {
+        if (e.target !== surfaceFrame) return;
+        const p = e.propertyName;
+        if (p !== "left" && p !== "right" && p !== "top" && p !== "bottom") return;
+        if (!hasSpawned || isDragging()) return;
+        scheduleResize("geometry-commit");
+      };
+      surfaceFrame.addEventListener("transitionend", onLayoutTransitionEnd);
+      stopLayoutMotionCommit = () =>
+        surfaceFrame.removeEventListener("transitionend", onLayoutTransitionEnd);
+    }
+
     // After fonts load (or a 500 ms safety timeout), kick the first measurement.
     // `document.fonts.ready` never rejects but can stall indefinitely on
     // offline / blocked-font networks — the race keeps us responsive.
@@ -2470,6 +2505,8 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       /* best-effort */
     }
     stopGridClassObserver = null;
+    stopLayoutMotionCommit?.();
+    stopLayoutMotionCommit = null;
     try {
       fit?.dispose();
     } catch {
@@ -2521,7 +2558,10 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         // menu can offer "Open Link" for it.
         e.preventDefault();
         setContextMenuLink(hoveredLink);
-        setContextMenu({ x: e.clientX, y: e.clientY });
+        // The menu is `absolute` inside this shell, so convert the viewport
+        // click point into shell-local coordinates.
+        const rect = e.currentTarget.getBoundingClientRect();
+        setContextMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top });
       }}
     >
       <div
@@ -2550,18 +2590,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
             term?.focus();
           }}
         />
-      </Show>
-      <Show
-        when={
-          showPromptOverlay() &&
-          isHarnessKind(props.kind) &&
-          !props.active &&
-          !exitState() &&
-          bridgeRecoveryUiState() === "idle" &&
-          !historyOverlay()
-        }
-      >
-        <PromptOverlay sessionId={sessionId()} visible={mouseIdle()} />
       </Show>
       <Show when={hasDetachedHistory()}>
         <button
@@ -2759,10 +2787,18 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
               />
               <div
                 class="floating-surface absolute z-50 min-w-[10rem] rounded-lg border border-border-subtle bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)]"
-                style={{
-                  // Clamp into the pane so the menu never overflows the edge.
-                  left: `${Math.min(pos().x, (host?.getBoundingClientRect().right ?? pos().x) - 168)}px`,
-                  top: `${pos().y}px`,
+                style={{ left: `${pos().x}px`, top: `${pos().y}px` }}
+                ref={(el) => {
+                  // Clamp into the pane once laid out so the menu never
+                  // overflows the right/bottom edge.
+                  queueMicrotask(() => {
+                    const shell = el.offsetParent;
+                    if (!(shell instanceof HTMLElement)) return;
+                    const maxX = shell.clientWidth - el.offsetWidth - 4;
+                    const maxY = shell.clientHeight - el.offsetHeight - 4;
+                    el.style.left = `${Math.max(4, Math.min(pos().x, maxX))}px`;
+                    el.style.top = `${Math.max(4, Math.min(pos().y, maxY))}px`;
+                  });
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
               >

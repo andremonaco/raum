@@ -22,6 +22,11 @@
 //!   have an `origin` remote on a host `gh` is logged into. A worktree on a
 //!   non-GitHub remote emits one `available: false` event and then sits idle.
 //!
+//! A push is followed for a short while regardless of focus (see
+//! [`PUSH_FOLLOW_TICKS`]): the pull request an agent opens right after pushing
+//! must be seen — and handed to the review gate — even when nobody is looking
+//! at the window.
+//!
 //! Immediate recomputes come from window focus, the git watcher's remote-ref
 //! pulse (`.git/refs/remotes/origin/…` moved, i.e. someone just pushed), a
 //! merge, and the manual refresh command.
@@ -32,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -63,9 +68,24 @@ const TICK_ERROR: Duration = Duration::from_secs(30);
 const PR_VIEW_FIELDS: &str = "number,title,url,state,isDraft,author,baseRefName,headRefName,\
 headRefOid,reviewDecision,mergeable,mergeStateStatus,statusCheckRollup,commits,updatedAt";
 
+/// How many [`TICK_HOT`] re-reads follow a push, focused or not. A push is
+/// what precedes `gh pr create` and what moves an open PR's head, and GitHub
+/// shows neither instantly; a minute of fast polling catches both. The follow
+/// ends early as soon as the PR state changes.
+pub(super) const PUSH_FOLLOW_TICKS: u8 = 6;
+
+/// Why a poll task was woken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// Re-read once: focus, a manual refresh, a merge.
+    Nudge,
+    /// The remote ref moved. Re-read, then keep following.
+    Push,
+}
+
 #[derive(Debug)]
 struct WatchEntry {
-    trigger_tx: mpsc::UnboundedSender<()>,
+    trigger_tx: mpsc::UnboundedSender<Trigger>,
     task: tauri::async_runtime::JoinHandle<()>,
     /// Main-repo root this worktree belongs to. Remote-ref pulses carry a
     /// project root; only the paths that belong to it recompute. `None` when
@@ -161,7 +181,7 @@ impl GithubPrService {
             return;
         };
         if let Some(entry) = entries.get(path) {
-            let _ = entry.trigger_tx.send(());
+            let _ = entry.trigger_tx.send(Trigger::Nudge);
         }
     }
 
@@ -173,13 +193,20 @@ impl GithubPrService {
         let Ok(entries) = self.inner.entries.lock() else {
             return;
         };
+        // A named repo is the git watcher reporting a push; no repo is the
+        // catch-all nudge (focus regained, settings changed).
+        let trigger = if repo_root.is_some() {
+            Trigger::Push
+        } else {
+            Trigger::Nudge
+        };
         for entry in entries.values() {
             let mine = match (repo_root, entry.repo_root.as_deref()) {
                 (Some(want), Some(have)) => want == have,
                 _ => true,
             };
             if mine {
-                let _ = entry.trigger_tx.send(());
+                let _ = entry.trigger_tx.send(trigger);
             }
         }
     }
@@ -249,9 +276,14 @@ async fn compute(
     if remote.is_none() {
         return Ok((false, None));
     }
+    Ok((true, fetch_pr(path).await?))
+}
+
+/// The pull request of the branch checked out at `path`, if it has one.
+pub(super) async fn fetch_pr(path: &str) -> Result<Option<PullRequest>, String> {
     let raw: Option<RawPr> =
         gh::json(Path::new(path), &["pr", "view", "--json", PR_VIEW_FIELDS]).await?;
-    Ok((true, raw.map(RawPr::into_pull_request)))
+    Ok(raw.map(RawPr::into_pull_request))
 }
 
 /// Per-path poll loop. Seed compute on spawn (always emitted), then recompute
@@ -259,22 +291,27 @@ async fn compute(
 fn spawn_poll_task(
     inner: Arc<ServiceInner>,
     path: String,
-    mut trigger_rx: mpsc::UnboundedReceiver<()>,
+    mut trigger_rx: mpsc::UnboundedReceiver<Trigger>,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut cached: Option<(bool, Option<PullRequest>)> = None;
         let mut remote: Option<gh::Remote> = None;
         let mut tick = recompute_and_emit(&inner, &path, &mut cached, &mut remote).await;
+        // Fast re-reads still owed to the last push.
+        let mut follow: u8 = 0;
 
         loop {
+            let mut pushed = false;
             tokio::select! {
-                maybe = trigger_rx.recv() => {
-                    if maybe.is_none() { return }
-                }
+                maybe = trigger_rx.recv() => match maybe {
+                    Some(trigger) => pushed |= trigger == Trigger::Push,
+                    None => return,
+                },
                 () = tokio::time::sleep(tick) => {
                     // Backgrounded app: spawn nothing. The focus-gain trigger
-                    // catches up the moment the chip is visible again.
-                    if !inner.focused.load(Ordering::Relaxed) {
+                    // catches up the moment the chip is visible again. A push
+                    // being followed is the exception — see PUSH_FOLLOW_TICKS.
+                    if follow == 0 && !inner.focused.load(Ordering::Relaxed) {
                         continue;
                     }
                 }
@@ -283,15 +320,32 @@ fn spawn_poll_task(
             let deadline = tokio::time::Instant::now() + DEBOUNCE;
             loop {
                 tokio::select! {
-                    maybe = trigger_rx.recv() => {
-                        if maybe.is_none() { return }
-                    }
+                    maybe = trigger_rx.recv() => match maybe {
+                        Some(trigger) => pushed |= trigger == Trigger::Push,
+                        None => return,
+                    },
                     () = tokio::time::sleep_until(deadline) => break,
                 }
             }
+            if pushed {
+                follow = PUSH_FOLLOW_TICKS;
+            }
+            let before = cached.clone();
             tick = recompute_and_emit(&inner, &path, &mut cached, &mut remote).await;
+            (follow, tick) = follow_push(follow, cached != before, tick);
         }
     })
+}
+
+/// One step of following a push: while re-reads are owed and the PR state has
+/// not moved yet, the next read comes at [`TICK_HOT`] at the latest. Once it
+/// has moved, what the push caused is on screen and the normal tick resumes.
+pub(super) fn follow_push(follow: u8, changed: bool, tick: Duration) -> (u8, Duration) {
+    if follow == 0 || changed {
+        (0, tick)
+    } else {
+        (follow - 1, tick.min(TICK_HOT))
+    }
 }
 
 /// Recompute, emit on diff, emit any transition edges, and return the tick to
@@ -334,6 +388,14 @@ async fn recompute_and_emit(
                 warn!(path = %path, error = %e, "github-pr-transition emit failed");
             }
         }
+    }
+    // Every sighting of a pull request goes past the review gate, which
+    // decides on its own whether there is anything to do.
+    if let (Some(pr), Some(remote)) = (pr.as_ref(), remote.as_ref())
+        && let Some(state) = inner.app.try_state::<AppHandleState>()
+        && let Some(gate) = super::review_gate::service_handle(&state)
+    {
+        gate.observe(path, remote, pr).await;
     }
     let tick = tick_for(available, pr.as_ref());
     *cached = Some((available, pr));

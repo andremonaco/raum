@@ -9,6 +9,13 @@
 //! so the pull-request chip jumps into its hot tick instead of waiting up to
 //! five minutes for the next poll.
 //!
+//! And it watches `<root>/.git/worktrees/` itself: an entry appearing or
+//! vanishing there is a worktree created or removed by *anything* — the
+//! `raum worktree create` CLI an agent runs in a pane (a separate process, so
+//! the in-app `worktree_create` rescan never happens), or a plain
+//! `git worktree add`. That pulse re-syncs the watch set and emits
+//! `worktree-branches-changed` so the sidebar lists the worktree right away.
+//!
 //! Watches `<root>/.git/` (main project) plus every
 //! `<root>/.git/worktrees/*/` (linked worktrees) non-recursively, filtering
 //! notify events by filename to only pulse on HEAD or `index` touches
@@ -63,12 +70,15 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// (emits `worktree-branches-changed` + status pulse); `Index` is a
 /// commit/stage/reset from any git client (status pulse only); `Remote` is a
 /// remote-tracking ref move, i.e. a push or fetch (PR-service pulse only —
-/// nothing local changed, so the working-tree status is unaffected).
+/// nothing local changed, so the working-tree status is unaffected);
+/// `Worktrees` is a linked worktree added or removed (watch-set rescan +
+/// `worktree-branches-changed`, which makes the frontend re-list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PulseKind {
     Head,
     Index,
     Remote,
+    Worktrees,
 }
 
 /// Holds the current `RecommendedWatcher` plus the dirs it's watching, so
@@ -146,11 +156,15 @@ impl GitHeadWatcher {
         // emit the branch event; both kinds forward one status pulse.
         let emit_slug = slug.clone();
         let emit_app = app.clone();
+        // Weak: the watcher's callback owns a `pulse_tx` clone, so a strong
+        // `inner` here would keep the channel — and this task — alive forever.
+        let emit_inner = Arc::downgrade(&inner);
         tauri::async_runtime::spawn(async move {
             while let Some(first) = pulse_rx.recv().await {
                 let mut saw_head = first == PulseKind::Head;
-                let mut saw_local = first != PulseKind::Remote;
+                let mut saw_local = matches!(first, PulseKind::Head | PulseKind::Index);
                 let mut saw_remote = first == PulseKind::Remote;
+                let mut saw_worktrees = first == PulseKind::Worktrees;
                 let deadline = tokio::time::Instant::now() + DEBOUNCE;
                 loop {
                     tokio::select! {
@@ -158,8 +172,9 @@ impl GitHeadWatcher {
                             match maybe {
                                 Some(kind) => {
                                     saw_head |= kind == PulseKind::Head;
-                                    saw_local |= kind != PulseKind::Remote;
+                                    saw_local |= matches!(kind, PulseKind::Head | PulseKind::Index);
                                     saw_remote |= kind == PulseKind::Remote;
+                                    saw_worktrees |= kind == PulseKind::Worktrees;
                                 }
                                 None => return,
                             }
@@ -167,7 +182,13 @@ impl GitHeadWatcher {
                         () = tokio::time::sleep_until(deadline) => break,
                     }
                 }
-                if saw_head {
+                // A worktree appeared or vanished outside the app: watch its
+                // git dir (or drop the dead one) before telling the frontend,
+                // so a HEAD written after this point is still caught.
+                if saw_worktrees && let Some(inner) = emit_inner.upgrade() {
+                    rescan_inner(&inner, None);
+                }
+                if saw_head || saw_worktrees {
                     if let Err(e) =
                         emit_app.emit("worktree-branches-changed", json!({ "slug": emit_slug }))
                     {
@@ -211,44 +232,53 @@ impl GitHeadWatcher {
     /// after `worktree_create` / `worktree_remove` so newly-added worktree
     /// HEADs are watched and stale ones are dropped.
     pub fn rescan(&self, root: &Path) {
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(error = %e, "git_watcher: rescan: inner mutex poisoned");
-                return;
-            }
-        };
-        // Update the canonical root so the supervisor's rebuild path uses
-        // the same source of truth as rescan.
-        inner.root = root.to_path_buf();
+        rescan_inner(&self.inner, Some(root));
+    }
+}
 
-        let fresh = discover_watch_dirs(root);
-        let to_add: Vec<PathBuf> = fresh
-            .iter()
-            .filter(|p| !inner.watched.contains(*p))
-            .cloned()
-            .collect();
-        for path in to_add {
-            match inner.watcher.watch(&path, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    debug!(path = %path.display(), "git_watcher: added watch");
-                    inner.watched.insert(path);
-                }
-                Err(e) => {
-                    warn!(path = %path.display(), error = %e, "git_watcher: watch failed");
-                }
+/// Re-sync `inner`'s watch set against the on-disk layout. `root`: a new
+/// canonical root to adopt (the command path), or `None` to keep the stored
+/// one (the watcher's own worktree-added/removed pulse).
+fn rescan_inner(inner: &Mutex<Inner>, root: Option<&Path>) {
+    let mut inner = match inner.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            warn!(error = %e, "git_watcher: rescan: inner mutex poisoned");
+            return;
+        }
+    };
+    // Update the canonical root so the supervisor's rebuild path uses
+    // the same source of truth as rescan.
+    if let Some(root) = root {
+        inner.root = root.to_path_buf();
+    }
+
+    let fresh = discover_watch_dirs(&inner.root);
+    let to_add: Vec<PathBuf> = fresh
+        .iter()
+        .filter(|p| !inner.watched.contains(*p))
+        .cloned()
+        .collect();
+    for path in to_add {
+        match inner.watcher.watch(&path, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                debug!(path = %path.display(), "git_watcher: added watch");
+                inner.watched.insert(path);
+            }
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "git_watcher: watch failed");
             }
         }
-        let stale: Vec<PathBuf> = inner
-            .watched
-            .iter()
-            .filter(|p| !fresh.contains(*p))
-            .cloned()
-            .collect();
-        for path in stale {
-            let _ = inner.watcher.unwatch(&path);
-            inner.watched.remove(&path);
-        }
+    }
+    let stale: Vec<PathBuf> = inner
+        .watched
+        .iter()
+        .filter(|p| !fresh.contains(*p))
+        .cloned()
+        .collect();
+    for path in stale {
+        let _ = inner.watcher.unwatch(&path);
+        inner.watched.remove(&path);
     }
 }
 
@@ -346,6 +376,8 @@ fn build_watcher(
                         let _ = cb_pulse.send(PulseKind::Index);
                     } else if event_touches_remote_ref(&ev) {
                         let _ = cb_pulse.send(PulseKind::Remote);
+                    } else if event_touches_worktree_set(&ev) {
+                        let _ = cb_pulse.send(PulseKind::Worktrees);
                     }
                 }
             }
@@ -450,11 +482,15 @@ async fn supervise_watcher(
 }
 
 /// Collect every directory the watcher cares about — the main `<root>/.git/`
-/// plus `<root>/.git/worktrees/<id>/` for each linked worktree (both keyed on
-/// having a `HEAD`, so a never-initialised worktree doesn't pollute the set),
-/// plus `<root>/.git/refs/remotes/origin/` when it exists. The remote dir is
-/// re-checked on every rescan and rebuild, so a repo that gains an `origin`
-/// while raum is running starts pulsing without a restart.
+/// (keyed on having a `HEAD`), `<root>/.git/worktrees/` itself (entries
+/// appearing/vanishing = worktrees added/removed) plus
+/// `<root>/.git/worktrees/<id>/` for each linked worktree, plus
+/// `<root>/.git/refs/remotes/origin/` when it exists. A linked worktree's dir
+/// is watched even before its `HEAD` exists: `git worktree add` creates the
+/// dir first, and a rescan landing in that gap must still catch the HEAD
+/// write. The remote dir is re-checked on every rescan and rebuild, so a repo
+/// that gains an `origin` while raum is running starts pulsing without a
+/// restart.
 fn discover_watch_dirs(root: &Path) -> HashSet<PathBuf> {
     let mut dirs = HashSet::new();
     let git_dir = resolve_git_dir(root);
@@ -465,15 +501,29 @@ fn discover_watch_dirs(root: &Path) -> HashSet<PathBuf> {
     if origin_refs.is_dir() {
         dirs.insert(origin_refs);
     }
-    if let Ok(entries) = std::fs::read_dir(git_dir.join("worktrees")) {
+    let worktrees = git_dir.join("worktrees");
+    if let Ok(entries) = std::fs::read_dir(&worktrees) {
+        dirs.insert(worktrees);
         for entry in entries.flatten() {
             let dir = entry.path();
-            if dir.join("HEAD").is_file() {
+            if dir.is_dir() {
                 dirs.insert(dir);
             }
         }
     }
     dirs
+}
+
+/// True when the event is an entry appearing in or vanishing from
+/// `.git/worktrees/` — a linked worktree added or removed — or that directory
+/// itself being created (first worktree) or deleted (last one pruned). Files
+/// *inside* a worktree's git dir don't match; HEAD and index there are
+/// classified before this is consulted.
+fn event_touches_worktree_set(ev: &notify::Event) -> bool {
+    ev.paths.iter().any(|p| {
+        let is_worktrees = |d: &Path| d.file_name().is_some_and(|n| n == "worktrees");
+        is_worktrees(p) || p.parent().is_some_and(is_worktrees)
+    })
 }
 
 /// True when any of the event's paths points at a file named `HEAD`. Dir
@@ -572,16 +622,18 @@ mod tests {
         .unwrap();
 
         let dirs = discover_watch_dirs(root);
-        assert_eq!(dirs.len(), 3);
+        assert_eq!(dirs.len(), 4);
         assert!(dirs.contains(&git));
+        assert!(dirs.contains(&git.join("worktrees")));
         assert!(dirs.contains(&git.join("worktrees/feat-a")));
         assert!(dirs.contains(&git.join("worktrees/feat-b")));
     }
 
     #[test]
-    fn discover_watch_dirs_skips_worktree_without_head() {
-        // `git worktree add` briefly creates the dir before writing HEAD; we
-        // should not return a dir that lacks a HEAD file yet.
+    fn discover_watch_dirs_watches_worktree_before_its_head_exists() {
+        // `git worktree add` briefly creates the dir before writing HEAD; a
+        // rescan landing in that gap must watch the dir so the HEAD write
+        // still pulses.
         let dir = tempdir().unwrap();
         let root = dir.path();
         let git = root.join(".git");
@@ -589,8 +641,28 @@ mod tests {
         std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let dirs = discover_watch_dirs(root);
-        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs.len(), 3);
         assert!(dirs.contains(&git));
+        assert!(dirs.contains(&git.join("worktrees")));
+        assert!(dirs.contains(&git.join("worktrees/half-done")));
+    }
+
+    #[test]
+    fn worktree_set_events_match_entries_not_their_contents() {
+        let ev = |path: &str| {
+            notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Any))
+                .add_path(PathBuf::from(path))
+        };
+        // A worktree added/removed, and the first/last one (the dir itself).
+        assert!(event_touches_worktree_set(&ev(
+            "/repo/.git/worktrees/feat-a"
+        )));
+        assert!(event_touches_worktree_set(&ev("/repo/.git/worktrees")));
+        // Churn inside a worktree's git dir is not a membership change.
+        assert!(!event_touches_worktree_set(&ev(
+            "/repo/.git/worktrees/feat-a/index.lock"
+        )));
+        assert!(!event_touches_worktree_set(&ev("/repo/.git/ORIG_HEAD")));
     }
 
     #[test]

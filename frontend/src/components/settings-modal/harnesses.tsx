@@ -71,7 +71,7 @@ const HarnessStatusBadge: Component<{
           title="Checking…"
           aria-label="Checking"
         >
-          <LoaderIcon class="size-2.5 animate-spin" />
+          <LoaderIcon class="size-3 animate-spin" />
         </span>
       }
     >
@@ -85,7 +85,7 @@ const HarnessStatusBadge: Component<{
                 title="Installed"
                 aria-label="Installed"
               >
-                <CheckIcon class="size-2.5" />
+                <CheckIcon class="size-3" />
               </span>
             }
           >
@@ -131,16 +131,16 @@ const InstallPanel: Component<{
 
   return (
     <div class="mt-1 flex flex-col gap-1.5 rounded-md border border-warning/30 bg-warning/5 px-2.5 py-2">
-      <p class="text-[10px] font-medium text-warning">Install this harness</p>
+      <p class="text-xs font-medium text-warning">Install this harness</p>
       <Show when={command()}>
         {(cmd) => (
           <div class="flex items-center gap-1.5 rounded bg-background/60 px-2 py-1">
-            <code class="flex-1 truncate font-mono text-[10px] text-foreground" title={cmd()}>
+            <code class="flex-1 truncate font-mono text-xs text-foreground" title={cmd()}>
               {cmd()}
             </code>
             <button
               type="button"
-              class="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[9px] uppercase tracking-wide text-foreground transition-colors hover:bg-accent"
+              class="shrink-0 rounded-md border border-border bg-background px-1.5 py-0.5 text-[11px] uppercase tracking-wide text-foreground transition-colors hover:bg-accent"
               onClick={() => void handleCopy()}
             >
               {copied() ? "Copied" : "Copy"}
@@ -152,7 +152,7 @@ const InstallPanel: Component<{
         {(url) => (
           <button
             type="button"
-            class="self-start rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-[10px] text-warning transition-colors hover:bg-warning/20 disabled:pointer-events-none disabled:opacity-45"
+            class="self-start rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20 disabled:pointer-events-none disabled:opacity-45"
             onClick={() => void handleOpenDocs()}
             disabled={openingDocs()}
           >
@@ -189,20 +189,20 @@ const RevealPathRow: Component<{ entry: ConfigPathEntry }> = (props) => {
     return props.entry.raumManaged ? "managed" : "needs setup";
   };
   return (
-    <div class="flex items-center gap-2 text-[10px]">
-      <span class="shrink-0 text-[9px] uppercase tracking-wider text-muted-foreground/60">
+    <div class="flex items-center gap-2 text-xs">
+      <span class="shrink-0 text-[11px] uppercase tracking-wider text-muted-foreground/60">
         {props.entry.label}
       </span>
       <button
         type="button"
-        class="focus-ring group inline-flex min-w-0 flex-1 items-center gap-1.5 rounded border border-transparent bg-background/40 px-1.5 py-0.5 text-left text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+        class="focus-ring group inline-flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-transparent bg-background/40 px-1.5 py-0.5 text-left text-muted-foreground transition-colors hover:border-border hover:text-foreground"
         onClick={() => void reveal()}
         title={`Reveal in file manager — ${tildify(props.entry.path)}`}
         aria-label={`Reveal ${props.entry.label} in file manager`}
       >
         <svg
           xmlns="http://www.w3.org/2000/svg"
-          class="size-3 shrink-0"
+          class="size-3.5 shrink-0"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -215,7 +215,7 @@ const RevealPathRow: Component<{ entry: ConfigPathEntry }> = (props) => {
         </svg>
         <span class="min-w-0 truncate font-mono">{tildify(props.entry.path)}</span>
       </button>
-      <span class={cx("shrink-0 text-[9px]", statusTone())}>{statusLabel()}</span>
+      <span class={cx("shrink-0 text-[11px]", statusTone())}>{statusLabel()}</span>
     </div>
   );
 };
@@ -283,7 +283,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
   return (
     <div class="flex flex-col gap-1.5 border-t border-border/50 px-3 py-2">
       <div class="flex items-center gap-2">
-        <span class="text-[9px] uppercase tracking-wider text-muted-foreground/60">
+        <span class="text-[11px] uppercase tracking-wider text-muted-foreground/60">
           Notifications
         </span>
         <span class="ml-auto">
@@ -304,7 +304,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
 
       {/* Reason / note line */}
       <Show when={scan()?.note}>
-        {(note) => <p class="text-[10px] text-muted-foreground">{note()}</p>}
+        {(note) => <p class="text-xs text-muted-foreground">{note()}</p>}
       </Show>
 
       {/* Managed config paths (clickable to reveal) */}
@@ -316,7 +316,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
 
       {/* Smart warning: OS permission granted but harness not wired. */}
       <Show when={scan() && !installed() && osNotificationsGranted() && canInstall()}>
-        <div class="rounded border border-warning/40 bg-warning/10 px-2 py-1 text-[10px] text-warning">
+        <div class="rounded-md border border-warning/40 bg-warning/10 px-2 py-1 text-xs text-warning">
           OS notifications are enabled but {props.kind} isn't configured to send them. Click Install
           to fix.
         </div>
@@ -324,7 +324,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
 
       {/* Binary missing row */}
       <Show when={scan() && !scan()!.binaryOnPath}>
-        <div class="rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-[10px] text-destructive">
+        <div class="rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs text-destructive">
           {scan()?.binary} isn't installed yet. Install it to enable notifications.
         </div>
       </Show>
@@ -332,7 +332,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
       {/* Setup report — surfaces per-action failures so the user knows
           which file couldn't be written. */}
       <Show when={entry()?.setup && entry()!.setup!.length > 0 && entry()?.setupOk === false}>
-        <ul class="ml-5 list-disc text-[10px] text-muted-foreground">
+        <ul class="ml-5 list-disc text-xs text-muted-foreground">
           <For each={entry()!.setup!}>
             {(a) => (
               <Show when={a.outcome === "failed"}>
@@ -352,7 +352,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
       {/* Selftest report */}
       <Show when={entry()?.selftest}>
         {(st) => (
-          <div class="flex items-center gap-2 text-[10px] text-muted-foreground">
+          <div class="flex items-center gap-2 text-xs text-muted-foreground">
             <span class={st().ok ? "text-success" : "text-destructive"}>
               Test {st().ok ? "passed" : "failed"}
             </span>
@@ -368,7 +368,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
         <Show when={(scan()?.configPaths.length ?? 0) > 0 || !installed()}>
           <button
             type="button"
-            class="focus-ring rounded-md border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+            class="focus-ring rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
             onClick={() => void onInstall()}
             disabled={installing() || !canInstall() || !scan()}
             title={disabledReason() ?? undefined}
@@ -378,7 +378,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
         </Show>
         <button
           type="button"
-          class="focus-ring rounded-md border border-border px-2 py-0.5 text-[10px] text-muted-foreground hover:bg-hover hover:text-foreground"
+          class="focus-ring rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-hover hover:text-foreground"
           onClick={() => {
             void runHarnessSelftest(props.kind, {
               projectSlug: activeSlug() ?? null,
@@ -445,9 +445,9 @@ const GithubCliRow: Component<{ active: boolean }> = (props) => {
   };
 
   return (
-    <div class="rounded border border-border bg-card/30 px-3 py-2">
+    <div class="rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
       <div class="flex items-baseline justify-between gap-3">
-        <p class="text-xs text-foreground">
+        <p class="text-[13px] text-foreground">
           GitHub CLI
           <Show when={status()?.version}>
             {(v) => <span class="text-muted-foreground"> · gh {v()}</span>}
@@ -455,7 +455,7 @@ const GithubCliRow: Component<{ active: boolean }> = (props) => {
         </p>
         <Show
           when={status()}
-          fallback={<span class="text-[10px] text-muted-foreground">Checking…</span>}
+          fallback={<span class="text-xs text-muted-foreground">Checking…</span>}
         >
           {(s) => (
             <Show
@@ -463,28 +463,28 @@ const GithubCliRow: Component<{ active: boolean }> = (props) => {
               fallback={
                 <button
                   type="button"
-                  class="shrink-0 rounded border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent"
+                  class="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
                   onClick={() => void openInstallDocs()}
                 >
                   Install ↗
                 </button>
               }
             >
-              <span class={cx("text-[10px]", signedIn() ? "text-success" : "text-warning")}>
+              <span class={cx("text-xs", signedIn() ? "text-success" : "text-warning")}>
                 {signedIn() ? "✓ active" : "○ sign in"}
               </span>
             </Show>
           )}
         </Show>
       </div>
-      <p class="mt-0.5 text-[10px] text-muted-foreground">{summary()}</p>
+      <p class="mt-0.5 text-xs text-muted-foreground">{summary()}</p>
       <Show when={status()?.error}>
-        {(err) => <p class="mt-0.5 text-[10px] text-foreground-dim">{err()}</p>}
+        {(err) => <p class="mt-0.5 text-xs text-foreground-dim">{err()}</p>}
       </Show>
       <Show when={status()?.installed && !signedIn()}>
         <button
           type="button"
-          class="mt-1.5 rounded border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          class="mt-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
           onClick={() => void refetch()}
           disabled={status.loading}
         >
@@ -628,14 +628,14 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
       type="button"
       disabled={savingCommit() || commitHarnessPreference() === undefined}
       class={cx(
-        "flex items-center gap-1.5 rounded border px-2 py-1 text-[10px] transition-colors disabled:pointer-events-none disabled:opacity-50",
+        "flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors disabled:pointer-events-none disabled:opacity-50",
         commitHarnessPreference() === kind
           ? "border-primary/60 bg-primary/10 text-foreground"
           : "border-border bg-card/30 text-muted-foreground hover:bg-accent/50",
       )}
       onClick={() => void pickCommitHarness(kind)}
     >
-      <Show when={kind}>{(k) => <Dynamic component={HARNESS_ICONS[k()]} class="size-3" />}</Show>
+      <Show when={kind}>{(k) => <Dynamic component={HARNESS_ICONS[k()]} class="size-3.5" />}</Show>
       <span>{label}</span>
     </button>
   );
@@ -673,9 +673,9 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
     const models = () => commitModels()?.[kind] ?? [];
     const efforts = () => models().find((m) => m.id === tier()?.model)?.supportedEfforts ?? [];
     return (
-      <div class="flex flex-wrap items-center gap-2 border-t border-border/50 py-1.5 text-[10px]">
+      <div class="flex flex-wrap items-center gap-2 border-t border-border/50 py-1.5 text-xs">
         <span class="flex w-20 items-center gap-1.5 text-foreground">
-          <Icon class="size-3" />
+          <Icon class="size-3.5" />
           {kindDisplayLabel(kind)}
         </span>
         <DropdownMenu>
@@ -683,7 +683,7 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
             as="button"
             type="button"
             disabled={savingCommit() || commitModels.loading}
-            class="flex min-w-36 items-center justify-between gap-2 rounded border border-border bg-background px-2 py-1 text-left text-foreground hover:bg-accent disabled:opacity-50"
+            class="flex min-w-36 items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5 text-left text-foreground hover:bg-accent disabled:opacity-50"
             aria-label={`Commit model for ${kindDisplayLabel(kind)}`}
           >
             <span class="truncate">
@@ -696,8 +696,11 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
           </DropdownMenuTrigger>
           <DropdownMenuPortal>
             <DropdownMenuContent class="max-h-72 min-w-48 overflow-y-auto">
-              <DropdownMenuItem class="text-xs" onSelect={() => void pickCommitModel(kind, null)}>
-                <CheckIcon class={cx("size-3", pinned() ? "invisible" : "")} />
+              <DropdownMenuItem
+                class="text-[13px]"
+                onSelect={() => void pickCommitModel(kind, null)}
+              >
+                <CheckIcon class={cx("size-3.5", pinned() ? "invisible" : "")} />
                 {def ? `${def.model} · ${def.effort} (raum default)` : "Harness default"}
               </DropdownMenuItem>
               <Show when={models().length > 0}>
@@ -706,7 +709,7 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
               <For each={models()}>
                 {(m) => (
                   <DropdownMenuItem
-                    class="text-xs"
+                    class="text-[13px]"
                     onSelect={() =>
                       void pickCommitModel(kind, {
                         model: m.id,
@@ -716,7 +719,9 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
                       })
                     }
                   >
-                    <CheckIcon class={cx("size-3", pinned()?.model === m.id ? "" : "invisible")} />
+                    <CheckIcon
+                      class={cx("size-3.5", pinned()?.model === m.id ? "" : "invisible")}
+                    />
                     {m.label}
                   </DropdownMenuItem>
                 )}
@@ -725,7 +730,7 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
           </DropdownMenuPortal>
         </DropdownMenu>
         <Show when={efforts().length > 0}>
-          <div class="flex overflow-hidden rounded border border-border" role="radiogroup">
+          <div class="flex overflow-hidden rounded-md border border-border" role="radiogroup">
             <For each={efforts()}>
               {(effort) => (
                 <button
@@ -756,9 +761,9 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
 
   return (
     <div class="flex flex-col gap-3">
-      <div class="rounded border border-border bg-card/30 px-3 py-2">
-        <p class="text-xs text-foreground">Commit &amp; push agent</p>
-        <p class="mb-2 text-[10px] text-muted-foreground">
+      <div class="rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
+        <p class="text-[13px] text-foreground">Commit &amp; push agent</p>
+        <p class="mb-2 text-xs text-muted-foreground">
           Harness the sidebar "Commit &amp; push" button spawns, and the model it runs per harness.
           A <code>--model</code> in that harness's extra flags takes precedence.
         </p>
@@ -769,12 +774,12 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
         <For each={[...COMMIT_HARNESSES]}>{commitModelRow}</For>
       </div>
       <div class="flex items-start justify-between gap-3">
-        <p class="text-[10px] text-muted-foreground">
+        <p class="text-xs text-muted-foreground">
           Detected harnesses and the extra flags raum passes when launching them.
         </p>
         <button
           type="button"
-          class="shrink-0 rounded border border-border bg-background px-2 py-0.5 text-[10px] text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          class="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
           onClick={handleRefresh}
           disabled={refreshing() || harnessReport.loading}
         >
@@ -787,15 +792,15 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
             const Icon = HARNESS_ICONS[entry.id];
             const status = () => statusFor(entry.id);
             return (
-              <div class="overflow-hidden rounded border border-border bg-card/30">
+              <div class="overflow-hidden rounded-xl border border-border-subtle bg-card/40">
                 {/* Header row */}
                 <div class="flex items-start gap-2.5 border-b border-border/50 px-3 py-2.5">
-                  <div class="flex size-6 shrink-0 items-center justify-center rounded border border-border/60 bg-background">
+                  <div class="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-background">
                     <Icon class="size-3.5 text-foreground" />
                   </div>
                   <div class="min-w-0 flex-1">
-                    <p class="text-xs font-medium text-foreground">{entry.label}</p>
-                    <p class="text-[10px] text-muted-foreground">
+                    <p class="text-[13px] font-medium text-foreground">{entry.label}</p>
+                    <p class="text-xs text-muted-foreground">
                       {entry.binary} · {entry.description}
                     </p>
                   </div>
@@ -808,20 +813,20 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
                 <div class="flex flex-col gap-1 border-b border-border/50 px-3 py-2">
                   {/* Version line */}
                   <div class="flex items-baseline justify-between gap-3">
-                    <span class="text-[9px] uppercase tracking-wider text-muted-foreground/60">
+                    <span class="text-[11px] uppercase tracking-wider text-muted-foreground/60">
                       Version
                     </span>
                     <Show
                       when={status()}
-                      fallback={<span class="text-[10px] text-muted-foreground">—</span>}
+                      fallback={<span class="text-xs text-muted-foreground">—</span>}
                     >
                       {(s) => (
                         <Show
                           when={s().found}
-                          fallback={<span class="text-[10px] text-muted-foreground">—</span>}
+                          fallback={<span class="text-xs text-muted-foreground">—</span>}
                         >
                           <span
-                            class="truncate font-mono text-[10px] text-foreground"
+                            class="truncate font-mono text-xs text-foreground"
                             title={s().raw ?? undefined}
                           >
                             {s().version ?? s().raw ?? "unknown"}
@@ -835,11 +840,11 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
                   <Show when={status()?.found && status()?.resolvedPath}>
                     {(path) => (
                       <div class="flex items-baseline justify-between gap-3">
-                        <span class="shrink-0 text-[9px] uppercase tracking-wider text-muted-foreground/60">
+                        <span class="shrink-0 text-[11px] uppercase tracking-wider text-muted-foreground/60">
                           Path
                         </span>
                         <span
-                          class="min-w-0 truncate text-right font-mono text-[10px] text-muted-foreground"
+                          class="min-w-0 truncate text-right font-mono text-xs text-muted-foreground"
                           title={path()}
                         >
                           {path()}
@@ -856,13 +861,13 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
 
                 {/* Flags input */}
                 <div class="px-3 py-2">
-                  <p class="mb-1 text-[9px] uppercase tracking-wider text-muted-foreground/60">
+                  <p class="mb-1 text-[11px] uppercase tracking-wider text-muted-foreground/60">
                     Extra flags
                   </p>
                   <input
                     type="text"
                     placeholder={entry.placeholder}
-                    class="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs text-foreground placeholder:text-muted-foreground/40 focus:border-ring focus:outline-none"
+                    class="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground placeholder:text-muted-foreground/40 focus:border-ring focus:outline-none"
                     value={seeded() ? (localFlags()[entry.id] ?? "") : ""}
                     onInput={(e) => handleInput(entry.id, e.currentTarget.value)}
                     onBlur={() => handleBlur(entry.id)}
@@ -880,8 +885,8 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
                   <div class="border-t border-border/50 px-3 py-2">
                     <div class="flex items-start justify-between gap-3">
                       <div class="min-w-0 flex-1">
-                        <p class="text-[10px] font-medium text-foreground">Fullscreen rendering</p>
-                        <p class="text-[10px] text-muted-foreground">
+                        <p class="text-xs font-medium text-foreground">Fullscreen rendering</p>
+                        <p class="text-xs text-muted-foreground">
                           Claude paints the alt-screen instead of inline. Recommended — eliminates
                           resize and restart corruption from Ink's hard-wrapped output.
                         </p>
@@ -920,7 +925,7 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
         </For>
       </div>
       <div class="flex flex-col gap-1.5">
-        <p class="text-[9px] uppercase tracking-wider text-muted-foreground/60">Prerequisites</p>
+        <p class="text-[11px] uppercase tracking-wider text-muted-foreground/60">Prerequisites</p>
         <GithubCliRow active={props.active} />
       </div>
     </div>

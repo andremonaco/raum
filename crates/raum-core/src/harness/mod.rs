@@ -31,6 +31,7 @@ pub mod opencode;
 pub mod opencode_reply;
 pub mod opencode_sse;
 pub mod reply;
+pub mod screen;
 pub mod setup;
 pub mod skill;
 pub mod traits;
@@ -45,7 +46,7 @@ pub use event::{
 pub use launch::{
     ModelOverride, harness_launch_command, harness_launch_command_with_prompt,
     harness_launch_command_with_prompt_and_override, harness_resume_command,
-    parse_opencode_port_arg,
+    parse_opencode_port_arg, shell_single_quote,
 };
 pub use models::{HarnessModel, list_models};
 pub use opencode::OpenCodeAdapter;

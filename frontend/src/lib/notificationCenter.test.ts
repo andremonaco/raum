@@ -43,6 +43,7 @@ import {
   __handleGithubPrTransitionForTests,
   __handleNotificationEventForTests,
   __handlePermissionExpiredForTests,
+  __handlePermissionResolvedForTests,
   __handleSessionRemovedForTests,
   __resetNotificationCenterForTests,
   __setWindowFocusedForTests,
@@ -482,6 +483,54 @@ describe("notification center", () => {
     __handlePermissionExpiredForTests({ session_id: "s-exp", permission_key: "req-exp" });
     expect(pendingPermissionCount()).toBe(0);
     expect(clearCalls()).toEqual([{ sessionId: "s-exp", kinds: ["needs_input"] }]);
+  });
+
+  it("shows only the live request after an earlier one was answered elsewhere", async () => {
+    // Request A is answered outside the webview (harness TUI, OS banner
+    // action); the backend reports it. The next request must be the one the
+    // session offers — not A's stale Allow/Deny ahead of it.
+    for (const rid of ["req-old", "req-new"]) {
+      await __handleNotificationEventForTests({
+        harness: "claude-code",
+        event: "PermissionRequest",
+        session_id: "s-seq",
+        request_id: rid,
+        permission_key: rid,
+        payload: null,
+      });
+      if (rid === "req-old") {
+        expect(pendingPermissionForSession("s-seq")?.requestId).toBe("req-old");
+        __handlePermissionResolvedForTests({ session_id: "s-seq", permission_key: "req-old" });
+        expect(pendingPermissionForSession("s-seq")).toBeUndefined();
+      }
+    }
+    expect(pendingPermissionCount()).toBe(1);
+    expect(pendingPermissionForSession("s-seq")?.requestId).toBe("req-new");
+  });
+
+  it("a screen-read prompt stands in only until the harness reports the request", async () => {
+    const screen = {
+      harness: "claude-code" as const,
+      event: "PermissionRequest",
+      session_id: "s-scr",
+      request_id: null,
+      permission_key: "screen:s-scr",
+      payload: { tool_name: "Prompt", tool_input: { description: "Do you want to proceed?" } },
+    };
+    const hook = { ...screen, request_id: "req-h", permission_key: "req-h", payload: null };
+
+    await __handleNotificationEventForTests(screen);
+    expect(pendingPermissionCount()).toBe(1);
+    // Nothing to reply to: the rail offers focus only.
+    expect(pendingPermissionForSession("s-scr")).toBeUndefined();
+
+    await __handleNotificationEventForTests(hook);
+    expect(pendingPermissionCount()).toBe(1);
+    expect(pendingPermissionForSession("s-scr")?.requestId).toBe("req-h");
+
+    // And the other way round: the screen adds nothing to a known request.
+    await __handleNotificationEventForTests(screen);
+    expect(pendingPermissionCount()).toBe(1);
   });
 
   it("clears pending permissions when the session is removed", async () => {
