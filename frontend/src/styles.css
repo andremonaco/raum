@@ -539,8 +539,8 @@ body,
   /* Collapse the layout-position springs. The grid's value is fast,
      recoverable orchestration — motion is polish, not signal — so under a
      reduced-motion preference we drop every pane glide to a near-instant
-     linear move and kill the decorative transforms (lift scale, snap shrink,
-     drop-zone glide) and attention animations entirely. Panes still *move*
+     linear move and kill the decorative transforms (lift scale, drop-zone
+     glide) and attention animations entirely. Panes still *move*
      to their new slots; they just don't ease/overshoot. */
   .leaf-frame,
   [data-dnd-root].dnd-active .leaf-frame:not(.pane-dragging):not(.surface-dragging-source),
@@ -550,9 +550,7 @@ body,
     transition-timing-function: linear !important;
   }
   .leaf-frame.pane-dragging,
-  .leaf-frame.pane-dragging.is-snapped,
-  .terminal-surface-frame.surface-dragging-source,
-  .terminal-surface-frame.surface-dragging-source.is-snapped {
+  .terminal-surface-frame.surface-dragging-source {
     transform: translate(var(--drag-dx, 0px), var(--drag-dy, 0px)) !important;
     transition: none !important;
   }
@@ -754,180 +752,6 @@ body,
   animation-play-state: paused;
 }
 
-/* Cross-harness review snap state. When the user drags an agent pane's
-   interior onto another agent pane, the magnetic snap engages
-   immediately (paneDnD's `snapped` flag) and the target enters the
-   `pane-review-snap-target` state. Three things happen on the target,
-   together composing the "feelable" snap moment:
-     1. A one-shot pulse animation (scale 1 → 1.025 → 1) draws the eye
-        to the receiving pane — the "click, snapped" beat.
-     2. A hard 3 px foreground outline lights up the target's perimeter
-        — the "hard border where the drag stops" cue.
-     3. The body's xterm canvas blurs, signaling "this content is the
-        review subject, not the live working surface."
-   Plus the `<ReviewSnapOverlay>` (icons + first-prompt preview).
-   On the source side, `.pane-dragging.is-snapped` (below) ghosts the
-   dragged card and hides its xterm pixels so the target's visuals
-   aren't occluded — no "terminal in terminal" overlay. Moving the
-   cursor past the snap's hysteresis bounds unsnaps automatically. */
-.leaf-frame.pane-review-snap-target {
-  outline: 3px solid var(--foreground);
-  outline-offset: -3px;
-  z-index: 50;
-  animation: pane-review-snap-pulse 280ms cubic-bezier(0.2, 0.9, 0.25, 1);
-}
-@keyframes pane-review-snap-pulse {
-  0% {
-    transform: scale(1);
-  }
-  40% {
-    transform: scale(1.025);
-  }
-  100% {
-    transform: scale(1);
-  }
-}
-.leaf-frame.pane-review-snap-target .terminal-chrome-body > :first-child {
-  filter: blur(4px) brightness(0.5);
-  transition: filter 140ms ease-out;
-}
-.leaf-frame .terminal-chrome-body > :first-child {
-  /* Reverse transition when unsnapping. */
-  transition: filter 100ms ease-in;
-}
-.terminal-chrome-body {
-  /* Container queries scope the overlay's icon/text sizes to the pane's
-     own width — small panes get readable mini icons, big panes get a
-     poster-sized "reviews" affordance. */
-  container-type: inline-size;
-}
-.pane-review-snap-overlay {
-  background: color-mix(in oklab, var(--background) 78%, transparent);
-  backdrop-filter: blur(2px);
-  animation: pane-review-snap-fade-in 140ms ease-out;
-  /* Spacing scales with pane width (clamped). cqi = 1% of the container's
-     inline (horizontal) size, so a 1200 px-wide pane gets ~24 px gaps
-     while a 320 px-wide pane gets the lower bound. */
-  gap: clamp(0.75rem, 2cqi, 2rem);
-  padding: clamp(1rem, 4cqi, 4rem);
-}
-@keyframes pane-review-snap-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-.pane-review-snap-icons {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  /* Inline gap scales with pane width; bigger panes get more breathing
-     room between the icons + arrow. */
-  gap: clamp(0.75rem, 3cqi, 3rem);
-  color: var(--foreground);
-}
-.pane-review-snap-icon {
-  /* The icons are the visual centerpiece — they need to be large at a
-     reasonable pane size and grow further on big screens. Square via
-     equal width + height. */
-  width: clamp(2.5rem, 14cqi, 9rem);
-  height: clamp(2.5rem, 14cqi, 9rem);
-  flex: 0 0 auto;
-}
-.pane-review-snap-arrow {
-  font-size: clamp(0.8rem, 2.4cqi, 1.6rem);
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: color-mix(in oklab, var(--foreground) 65%, transparent);
-  white-space: nowrap;
-}
-.pane-review-snap-prompt {
-  font-size: clamp(0.85rem, 1.8cqi, 1.25rem);
-  line-height: 1.45;
-  max-width: 80%;
-  /* 3 lines max so a paragraph-length original prompt doesn't dominate
-     the overlay; ellipsis carries the rest. */
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  color: color-mix(in oklab, var(--foreground) 80%, transparent);
-}
-.pane-review-snap-prompt-empty {
-  color: color-mix(in oklab, var(--foreground) 50%, transparent);
-  font-style: italic;
-}
-
-/* Hint label inside the snap overlay. The label flips between two
-   steady strings driven by `is-dwelling` / `is-armed` on the overlay
-   container — never an interpolation, so the user reads one of two
-   stable messages at any given moment. Dwelling reads quieter so the
-   armed flip is clearly visible; armed pops to full foreground. */
-.pane-review-snap-hint {
-  margin-top: clamp(0.4rem, 0.8cqi, 0.7rem);
-  font-size: clamp(0.7rem, 1.4cqi, 0.9rem);
-  font-weight: 500;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--foreground);
-  transition:
-    color 120ms ease,
-    opacity 120ms ease;
-}
-.pane-review-snap-overlay.is-dwelling .pane-review-snap-hint {
-  color: color-mix(in oklab, var(--foreground) 65%, transparent);
-}
-
-/* Dwell progress bar. Shown only for non-empty source panes, where
-   the snap requires a deliberate hold before committing (a review
-   destroys the source pane's session, so accidental commits would
-   eat work). The bar's CSS @keyframes runs once from 0% to 100% over
-   `--review-dwell-ms`, matching the JS `setTimeout(armDelayMs)` that
-   flips the `armed` flag — so the visual completion lines up with
-   the moment release becomes a commit.
-
-   `<Show keyed>` re-mounts this element whenever the dwell restarts
-   (initial engagement OR re-target onto this pane), which restarts
-   the animation from frame 0 — no manual `animation-play-state`
-   gymnastics needed. */
-.pane-review-snap-progress {
-  margin-top: clamp(0.5rem, 1cqi, 0.85rem);
-  width: clamp(8rem, 28cqi, 18rem);
-  height: 3px;
-  background: color-mix(in oklab, var(--foreground) 18%, transparent);
-  border-radius: 999px;
-  overflow: hidden;
-}
-.pane-review-snap-progress-fill {
-  display: block;
-  width: 0%;
-  height: 100%;
-  background: var(--foreground);
-  border-radius: 999px;
-  animation: pane-review-snap-dwell-fill var(--review-dwell-ms, 600ms)
-    cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
-}
-@keyframes pane-review-snap-dwell-fill {
-  from {
-    width: 0%;
-  }
-  to {
-    width: 100%;
-  }
-}
-
-/* Once armed, the progress bar reads as "full and ready" — promote
-   it to full foreground so the visual handoff from "still filling"
-   to "release now" is unmistakable. The fill is already at 100% by
-   this point (animation-fill-mode: forwards), so we only swap the
-   shell colour to remove the dimmed track behind. */
-.pane-review-snap-overlay.is-armed .pane-review-snap-progress {
-  background: var(--foreground);
-}
-
 /* While any drag is in flight, every non-dragging pane gets a subtle ring
    so the full set of valid drop targets is visible at a glance. The
    overshoot spring used for normal layout changes reads as "wobbly" on
@@ -983,42 +807,6 @@ body,
     0 30px 60px -15px rgba(0, 0, 0, 0.75),
     0 12px 30px -6px rgba(var(--accent-split), 0.22);
   will-change: transform;
-}
-
-/* SNAPPED source: the dragged pane has crossed into a sibling pane's
-   interior. Instead of continuing to track the cursor, the source
-   docks magnetically into the centre of the target via `--snap-dx`/
-   `--snap-dy` (delta from the source pane's resting position to the
-   target's centre, computed in `<TerminalGrid>`'s drag effect).
-   Pairing the same 120 ms ease with a target-anchored translate
-   produces a single, unified "click into place" beat — pane shrinks
-   AND slides to the target's centre simultaneously. Drift past the
-   hysteresis ring (or press Escape) toggles `is-snapped` off; the
-   rule stops matching, --snap-dx/dy are removed, and the pane
-   returns to 1:1 cursor tracking, animated by the same easing —
-   feels like releasing a magnet. Tilt drops to 0 so it reads as
-   locked, not floating; colored split-ring becomes a neutral 2 px
-   foreground outline — paired with the target's pulse + hard
-   outline (above), the moment of snap is unmistakable. The surface
-   mirror (.is-snapped on the surface frame, below) reads the same
-   --snap-dx/dy so chrome and live xterm dock together. */
-.leaf-frame.pane-dragging.is-snapped {
-  transform: translate(var(--snap-dx, 0px), var(--snap-dy, 0px)) scale(0.4);
-  transition:
-    transform 120ms cubic-bezier(0.2, 0.9, 0.25, 1),
-    box-shadow 120ms ease;
-  box-shadow:
-    0 0 0 2px var(--foreground),
-    0 30px 60px -15px rgba(0, 0, 0, 0.75);
-  /* When the snap engages, the source thumbnail must read as PARKED
-     UNDER the target's review affordance — the review overlay (icons,
-     prompt, "Release to review") is the foreground message; the docked
-     thumbnail is the contextual backdrop telling the user "this is the
-     pane that will become the reviewer". `.pane-review-snap-target`
-     uses z-index: 50; we drop the source chrome below it so the
-     overlay paints on top. Outside snap state, `.pane-dragging` keeps
-     z-index: 60 so the floating card stays above everything else. */
-  z-index: 40;
 }
 
 /* EDGE SNAP: once the dwell latches an edge / root zone, the dragged pane is
@@ -1129,19 +917,6 @@ body,
   transition: transform 0ms;
   will-change: transform;
   z-index: 50;
-}
-
-/* Surface mirror for the snapped chrome card. Same target-anchored
-   translate + shrink + ease so the live terminal pixels dock into
-   the target's centre alongside the chrome — the user sees the
-   actual terminal contents in the dragged thumbnail, parked over
-   the destination, not a header strip drifting alone. Without this
-   mirror the surface would stay full-size and continue cursor-
-   tracking while the chrome flew to centre, leaving an oversize
-   ghost. */
-.terminal-surface-frame.surface-dragging-source.is-snapped {
-  transform: translate(var(--snap-dx, 0px), var(--snap-dy, 0px)) scale(0.4);
-  transition: transform 120ms cubic-bezier(0.2, 0.9, 0.25, 1);
 }
 
 /* Surface mirror for the edge-snap (see `.is-edge-snapped` chrome rule) — sit
@@ -1718,6 +1493,14 @@ body,
 
 .review-picker-empty p {
   margin: 0 0 0.6rem;
+}
+
+/* `prepare_review` failed: say why, quietly, above the actions. */
+.review-picker-error {
+  color: color-mix(in oklab, var(--destructive) 85%, var(--foreground));
+  font-size: 0.78rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 /* ── Dividers ──────────────────────────────────────────────────────── */
@@ -2351,4 +2134,48 @@ body,
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+/* ── Native grid ─────────────────────────────────────────────────────
+ * `lib/nativeGrid.ts` stamps `data-native-grid` on the grid root once the
+ * native grid (a view layered above the webview) draws the pane frames,
+ * headers, tabs and dividers. The web versions stay in the DOM — removing the
+ * attribute brings them back — but must neither show nor take input, and
+ * must not paint: the overlay scan would report a painting header as a web
+ * overlay and cut it out of the native one. Pane bodies, in-pane overlays
+ * (file drop, review), the review chips and the empty states stay web. */
+/* The native grid shrinks the other panes while one is dragged
+   (`drag-active`); web surfaces under see-through shell panes follow, with
+   the web drag's own scale and timing. */
+[data-native-grid][data-native-drag] .terminal-surface-frame:not([data-native-drag-source]) {
+  transform: scale(var(--dnd-pane-shrink, 0.965));
+}
+[data-native-grid] .terminal-surface-frame {
+  transition: transform 220ms var(--motion-ease);
+}
+
+[data-native-grid] .terminal-chrome-frame,
+[data-native-grid] .terminal-surface-frame {
+  border-color: transparent;
+  box-shadow: none;
+  animation: none;
+}
+[data-native-grid] .terminal-chrome-frame .pane-drag-handle,
+[data-native-grid] .projected-chrome-layer,
+[data-native-grid] .pane-divider {
+  visibility: hidden;
+  pointer-events: none;
+}
+/* The tab menu and the rename field live in the hidden web header. The native
+   header opens the menu (its `context-menu` event); both must still show. */
+[data-native-grid] .terminal-chrome-frame .pane-drag-handle [role="menu"],
+[data-native-grid] .terminal-chrome-frame .pane-drag-handle input {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* A session the native grid draws: its web terminal receives no output, so
+   keep that terminal's stale pixels from showing through a cut-out. */
+.terminal-surface-body[data-native-term] .xterm {
+  visibility: hidden;
 }

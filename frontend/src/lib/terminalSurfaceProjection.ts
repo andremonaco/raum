@@ -24,7 +24,7 @@ export interface TerminalSurfaceDescriptor {
   visible: boolean;
   maximized: boolean;
   /** Cross-harness review: forwarded into the next `terminal_spawn`. Set on
-   *  the tab by the review-intent drop handler; cleared once consumed. */
+   *  the tab when a review is started for the pane; cleared once consumed. */
   initialPrompt?: string;
   /** Cross-harness review: forwarded into the next `terminal_spawn` as
    *  `model_override`. Set by the pre-spawn picker; cleared once consumed. */

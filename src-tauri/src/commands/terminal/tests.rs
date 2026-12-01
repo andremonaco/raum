@@ -196,6 +196,13 @@ mod misc_tests {
         assert!(!contains_abort_input("\x1bOA", Some(AgentState::Waiting)));
         // A bare ESC still aborts, even trailing other bytes.
         assert!(contains_abort_input("a\x1b", Some(AgentState::Waiting)));
+        // Meta-prefixed editing chords are not the Escape key: Option+Left,
+        // Option+Right, Option+Backspace, Option+Delete and Shift+Enter.
+        for chord in ["\x1bb", "\x1bf", "\x1b\x7f", "\x1bd", "\x1b\r"] {
+            assert!(!contains_abort_input(chord, Some(AgentState::Waiting)));
+        }
+        // Two Escape presses coalesced into one payload still abort.
+        assert!(contains_abort_input("\x1b\x1b", Some(AgentState::Waiting)));
     }
 
     #[test]

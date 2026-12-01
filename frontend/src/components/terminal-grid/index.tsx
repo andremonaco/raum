@@ -17,12 +17,12 @@
  *     drag is in flight (driven by `dragState()` in `lib/paneDnD.ts`).
  *
  * Gestures (all drag & drop):
- *   - Drag pane header → 5-zone overlay on the hovered target:
- *       • outer 20% rim on each side → split in that direction
- *       • middle 60% → swap pane contents
- *     Drop near the grid's outer edge (within 24 px) → the whole tree gets
- *     wrapped, so the dragged pane becomes a top-level column/row — this is
- *     how you build the `o/u | i` layout.
+ *   - Drag pane header → the edge band of the hovered pane under the pointer
+ *     splits it in that direction (a pane's interior is no landing). After a
+ *     short dwell the grid previews the landing (`dragPreview`). Drop near
+ *     the grid's outer edge → the whole tree gets wrapped, so the dragged pane
+ *     becomes a top-level column/row — this is how you build the `o/u | i`
+ *     layout. The native grid drives the same preview for its own drags.
  *   - Drag divider between siblings → resize adjacent panes with rAF
  *     throttling; double-click divider → reset to 50/50.
  *   - Double-click pane header → maximize/restore.
@@ -50,16 +50,17 @@ import {
   setCrossProjectProjectionCacheMaxSize,
 } from "../../lib/crossProjectProjection";
 import { useKeymap } from "../../lib/keymapContext";
+import { projectToRects, type LayoutNode, type Rect } from "../../lib/layoutTree";
 import {
-  projectToRects,
-  removeLeaf,
-  splitAtLeaf,
-  splitAtRoot,
-  type LayoutNode,
-  type Rect,
-} from "../../lib/layoutTree";
-import { ROOT_TARGET, dragPointerX, dragPointerY, dragState } from "../../lib/paneDnD";
+  dragPointerX,
+  dragPointerY,
+  dragPreview,
+  dragState,
+  externalDragPreview,
+  previewLayout,
+} from "../../lib/paneDnD";
 import { WINDOW_RESIZE_ACTIVE_CLASS, installWindowResizeClass } from "../../lib/gridResizeClass";
+import { useNativeGrid } from "../../lib/nativeGrid";
 import { timeMemoSettle } from "../../lib/perf";
 import {
   projectionPrewarmSteps,
@@ -121,12 +122,12 @@ import { ProjectedSessionFrame } from "./projected-frame";
 import { ReviewBracesLayer } from "./review-overlay";
 import { TerminalSurfaceLayer } from "./surfaces";
 import { KIND_LABELS } from "./constants";
-import { getScopedProjection, requestTerminalKill, zoneToDirection } from "./utils";
+import { getScopedProjection, requestTerminalKill } from "./utils";
 
 // Re-export the cross-harness review helpers so external imports of
 // `./components/terminal-grid` (which now resolves to `index.tsx`) continue
 // to find them. Internal call sites use the dedicated modules directly.
-export { activeSessionForCell, consumeReviewSpawn, startReviewFromDrop } from "./review-spawn";
+export { activeSessionForCell, consumeReviewSpawn, startReview } from "./review-spawn";
 export type { ReviewSpawnPayload } from "./review-spawn";
 
 export const TerminalGrid: Component = () => {
@@ -159,7 +160,7 @@ export const TerminalGrid: Component = () => {
   const PREWARM_DEADLINE_MS = 500;
   let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
   const gridGestureActive = (): boolean => {
-    if (dragState() !== null) return true;
+    if (dragState() !== null || externalDragPreview() !== null) return true;
     const root = rootEl();
     if (!root) return false;
     return (
@@ -275,46 +276,25 @@ export const TerminalGrid: Component = () => {
 
   // LIVE-PREVIEW TREE.
   //
-  // As the user hovers over a drop zone, replay the would-be mutation
-  // *locally* using the same pure tree ops that the commit path uses. Panes
-  // then render at their projected positions, so the grid reflows under
+  // While a drag rests on a drop zone, replay the would-be mutation *locally*
+  // using the same pure tree ops the commit path uses (`previewLayout`).
+  // Panes then render at their projected positions, so the grid reflows under
   // the cursor and the user sees the final layout before releasing. Nothing
-  // touches the real store until pointerup — if the user drifts away from
-  // the zone, the preview clears and the real layout is untouched.
+  // touches the real store until the drop — if the user drifts away from the
+  // zone, the preview clears and the real layout is untouched.
   //
-  // Mutation replay mirrors onDrop exactly (swap vs. split, root vs. pane).
-  // Defined here (above `terminalSurfaces`) so the surface projection memo
-  // can route preview rects to non-source surfaces without a forward TDZ.
+  // `dragPreview()` is the web drag's zone once its dwell has elapsed
+  // (hovering a zone lights up its guide immediately, see <DropZoneGuides>,
+  // but the grid only reflows once the short hold has armed it, so sweeping
+  // across zones doesn't thrash the layout), or the zone the native grid's
+  // drag settled on (`lib/nativeGrid.ts`). Defined here (above
+  // `terminalSurfaces`) so the surface projection memo can route preview
+  // rects to non-source surfaces without a forward TDZ.
   const previewTree = createMemo<LayoutNode | null>(() => {
-    const s = dragState();
+    const preview = dragPreview();
     const base = activeTree();
-    if (!s || !s.targetId || !s.zone || !base) return null;
-    if (s.sourceId === s.targetId) return null;
-
-    if (s.zone === "center") {
-      // Center zone now means "start a cross-harness review", not a swap.
-      // The actual change (kill source session + respawn with the brief)
-      // happens in `startReviewFromDrop` on pointerup; nothing about the
-      // tree changes during the drag, so the preview tree is unmodified.
-      // This also keeps the source pane anchored to its original slot
-      // instead of animating over the target — the user wants to see
-      // "this pane will become the reviewer" stay in place, not swap.
-      return null;
-    }
-
-    const direction = zoneToDirection(s.zone);
-    if (!direction) return null;
-    // Dwell gate: hovering a zone lights up its guide immediately (see
-    // <DropZoneGuides>), but the grid only reflows the gap open once the short
-    // hold has elapsed and paneDnD flips `armed`. Until then the guides are
-    // the only feedback, so sweeping across zones doesn't thrash the layout.
-    if (!s.armed) return null;
-    const removed = removeLeaf(base, s.sourceId);
-    if (!removed) return null;
-    const newLeaf: LayoutNode = { kind: "leaf", id: s.sourceId };
-    return s.targetId === ROOT_TARGET
-      ? splitAtRoot(removed, direction, newLeaf)
-      : splitAtLeaf(removed, s.targetId, direction, newLeaf);
+    if (!preview || !base) return null;
+    return previewLayout(base, preview);
   });
 
   // Projected cell geometry keyed by pane id. Both `LeafFrame` (chrome) and
@@ -404,14 +384,14 @@ export const TerminalGrid: Component = () => {
     );
   });
 
-  // True once the drag latches an edge/root zone (dwell armed, not a review
-  // snap): the dragged pane then settles into the exact slot it will occupy,
-  // so it IS its own landing preview instead of a separate placeholder.
+  // True once the web drag latches an edge/root zone (dwell armed): the
+  // dragged pane then settles into the exact slot it will occupy, so it IS its
+  // own landing preview instead of a separate placeholder. (The native grid's
+  // drag leaves `dragState` alone, so every surface routes to its preview
+  // rect, its source's included.)
   const dragFitsSlot = createMemo(() => {
     const s = dragState();
-    return (
-      !!s && s.armed && !s.snapped && s.zone !== null && s.zone !== "center" && s.targetId !== null
-    );
+    return !!s && s.armed && s.zone !== null && s.targetId !== null;
   });
 
   const terminalSurfaces = createMemo<TerminalSurfaceDescriptor[]>(() =>
@@ -746,15 +726,8 @@ export const TerminalGrid: Component = () => {
   // The source pane's transform reads these via CSS var inheritance so the
   // pane literally follows the cursor 1:1, with zero Solid re-renders on
   // the pane layer — only the root's inline style changes per pointermove.
-  //
-  // While the magnetic snap is engaged we ALSO emit `--snap-dx/--snap-dy`,
-  // the delta from the source pane's resting centre to the snapped
-  // target's centre. The `.is-snapped` rule in styles.css swaps from the
-  // cursor-tracking translate to this target-anchored translate so the
-  // dragged card visibly docks into the target's middle (the "click into
-  // place" beat). When the snap releases (Escape, drift past hysteresis,
-  // or pointerup), the vars are removed and the rule reverts to cursor
-  // tracking — same 120 ms ease animates the release.
+  // Once the drag latches a zone the source is routed to its slot rect
+  // instead (see `dragFitsSlot`) and `.is-edge-snapped` drops the transform.
   createEffect(() => {
     const s = dragState();
     const root = rootEl();
@@ -762,41 +735,10 @@ export const TerminalGrid: Component = () => {
     if (!s) {
       root.style.removeProperty("--drag-dx");
       root.style.removeProperty("--drag-dy");
-      root.style.removeProperty("--snap-dx");
-      root.style.removeProperty("--snap-dy");
       return;
     }
     root.style.setProperty("--drag-dx", `${dragPointerX() - s.startPointerX}px`);
     root.style.setProperty("--drag-dy", `${dragPointerY() - s.startPointerY}px`);
-
-    // Compute --snap-dx/dy only while snapped on a real pane (root-edge
-    // magnets keep cursor tracking). Both the source's resting pixel
-    // rect and `s.targetRect` are derived from the same projection
-    // (`cellToRect` math against `root.getBoundingClientRect()`), so the
-    // centre-to-centre delta is exact — no sub-pixel drift between the
-    // chrome and surface mirrors.
-    if (s.snapped && s.targetRect && s.targetId !== null && s.targetId !== ROOT_TARGET) {
-      const sourceCell = runtimeLayoutStore.cells.find((c) => c.id === s.sourceId);
-      if (sourceCell) {
-        const rootRect = root.getBoundingClientRect();
-        const sx = rootRect.width / LAYOUT_UNIT;
-        const sy = rootRect.height / LAYOUT_UNIT;
-        const sourceLeft = rootRect.left + sourceCell.x * sx;
-        const sourceTop = rootRect.top + sourceCell.y * sy;
-        const sourceCx = sourceLeft + (sourceCell.w * sx) / 2;
-        const sourceCy = sourceTop + (sourceCell.h * sy) / 2;
-        const targetCx = s.targetRect.left + s.targetRect.width / 2;
-        const targetCy = s.targetRect.top + s.targetRect.height / 2;
-        root.style.setProperty("--snap-dx", `${targetCx - sourceCx}px`);
-        root.style.setProperty("--snap-dy", `${targetCy - sourceCy}px`);
-        return;
-      }
-    }
-
-    // Edge / root latch is handled by routing the source to its slot rect
-    // (see `dragFitsSlot`), not a transform — so no `--snap-*` vars here.
-    root.style.removeProperty("--snap-dx");
-    root.style.removeProperty("--snap-dy");
   });
 
   // Tree passed to DividerLayer — preview while hovering a zone so dividers
@@ -805,6 +747,28 @@ export const TerminalGrid: Component = () => {
   // (`previewTree` and `previewCellMap` are defined above so the surface
   // projection memo can read them.)
   const renderTree = createMemo<LayoutNode | null>(() => previewTree() ?? activeTree());
+
+  // NATIVE GRID (`lib/nativeGrid.ts`, `native/PLAN.md`). When the native
+  // library has the grid, it draws every pane's frame, header, tabs and
+  // dividers — and agent terminals — from a snapshot of this grid, and hands
+  // the user's gestures back through the same store calls the web chrome
+  // makes. While it is active, CSS keyed on `data-native-grid` (set on the
+  // root by the hook) hides the web chrome and dividers; the surfaces, the
+  // in-pane overlays and the empty states stay web. Without the library this
+  // does nothing.
+  useNativeGrid({
+    root: rootEl,
+    surfaces: terminalSurfaces,
+    tree: renderTree,
+    // The landing the grid shows right now, if `renderTree` is a preview.
+    preview: () => (previewTree() ? dragPreview() : null),
+    maximized: effectiveMaximizedPaneId,
+    crossProjectMode,
+    viewKey: () => {
+      const scope = activeScope();
+      return `${activeProjectSlug() ?? ""}|${scope.mode === "worktree" ? scope.path : "*"}`;
+    },
+  });
 
   // Empty-state branching for the active-project view (cross-project mode has
   // its own "no matching sessions" message and is excluded here).
@@ -998,7 +962,7 @@ export const TerminalGrid: Component = () => {
           </Show>
 
           <Show when={crossProjectMode() !== null && projectedSessionIds().length > 0}>
-            <div class="terminal-chrome-layer absolute inset-0">
+            <div class="terminal-chrome-layer projected-chrome-layer absolute inset-0">
               <For each={projectedSessionIds()}>
                 {(sessionId) => {
                   const rect = createMemo(() => projectedRectMap().get(sessionId) ?? null);

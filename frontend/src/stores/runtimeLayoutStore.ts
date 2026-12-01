@@ -258,6 +258,17 @@ export function undoLayout(): boolean {
       restoredMin.add(id);
     }
   }
+  // A pane created after this snapshot (a split, a detached tab) is not in the
+  // restored tree either. Its `panes` entry survives the undo, and with it a
+  // session that still counts as placed (`placedSessionIds`) — so it would be
+  // in neither the grid nor the dock nor the orphan list: a live session
+  // nobody can see or close. Send any such pane that holds a session to the
+  // dock instead; undo restores the layout's shape, it never hides a session.
+  for (const [id, pane] of Object.entries(runtimeLayoutStore.panes)) {
+    if (restoredMin.has(id)) continue;
+    if (snap.tree && treeContains(snap.tree, id)) continue;
+    if (pane.tabs.some((tab) => tab.sessionId)) restoredMin.add(id);
+  }
   setMinimizedPaneIds(restoredMin);
   setMaximizedPaneId(
     snap.maximized && snap.tree && treeContains(snap.tree, snap.maximized) ? snap.maximized : null,

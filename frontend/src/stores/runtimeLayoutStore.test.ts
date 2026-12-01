@@ -18,6 +18,7 @@ import {
   openActiveLayoutSaveGate,
   scheduleActiveSave,
   undoLayout,
+  isPaneMinimized,
   addCellTab,
   clearMaximize,
   compactTree,
@@ -953,6 +954,30 @@ describe("layout undo (Contract B)", () => {
     // The second spawn-split is reversed: only `a` remains in the tree.
     expect(runtimeLayoutStore.cells.map((c) => c.id)).toEqual(["a"]);
     expect(runtimeLayoutStore.cells[0].w).toBe(LAYOUT_UNIT);
+  });
+
+  it("undo docks a pane that holds a session instead of hiding it", () => {
+    // `b` is created after the snapshot undo restores. Its session must stay
+    // reachable: out of the grid, but in the dock — never in neither.
+    splitFocusedOrRoot(pane("a"));
+    setFocusedPaneId("a");
+    splitFocusedOrRoot(
+      pane("b", { tabs: [{ id: "tab-b", sessionId: "session-b" }], activeTabId: "tab-b" }),
+    );
+
+    undoLayout();
+    expect(runtimeLayoutStore.cells.map((c) => c.id)).toEqual(["a"]);
+    expect(isPaneMinimized("b")).toBe(true);
+    expect(placedSessionIds().has("session-b")).toBe(true);
+  });
+
+  it("undo leaves a pane without a session out of the dock", () => {
+    splitFocusedOrRoot(pane("a"));
+    setFocusedPaneId("a");
+    splitFocusedOrRoot(pane("b"));
+
+    undoLayout();
+    expect(isPaneMinimized("b")).toBe(false);
   });
 
   it("undoLayout reverses a removePane back to the prior layout", () => {

@@ -5,7 +5,7 @@ import { type AgentKind } from "../../lib/agentKind";
 import { HARNESS_ICONS, type HarnessIconKind } from "../icons";
 import { agentStore, isAcknowledgedReactive, markAcknowledged } from "../../stores/agentStore";
 import { dropPreviewPaths, dropTargetPaneId } from "../../lib/fileDrop";
-import { ROOT_TARGET, dragState } from "../../lib/paneDnD";
+import { dragState } from "../../lib/paneDnD";
 import {
   LAYOUT_UNIT,
   focusedPaneId,
@@ -19,7 +19,6 @@ import { activateView, crossProjectViewMode } from "../../lib/viewActivation";
 import { isReviewLinked } from "../../stores/reviewLinkStore";
 import { FileDropOverlay } from "./file-drop-overlay";
 import { PaneHeader } from "./pane-header";
-import { ReviewSnapOverlay } from "./review-overlay";
 import { ReviewPickerOverlay } from "./review-picker-overlay";
 
 // ---- LeafFrame: absolute-positioned pane ----------------------------------
@@ -104,42 +103,12 @@ export const LeafFrame: Component<{ cell: RuntimeCell; maximizedPaneId: string |
   );
   const isLinked = () => isReviewLinked(activeSession());
 
-  /**
-   * Cross-harness review snap target: this cell is the destination of an
-   * engaged magnetic snap (paneDnD's `snapped` flag, gated on kind via
-   * `canSnapTo`). Drives both the body blur (`.pane-review-snap-target`)
-   * and the conditional render of `<ReviewSnapOverlay>` below. The kind
-   * checks here are belt-and-suspenders against the eligibility callback.
-   */
-  const isReviewSnapTarget = createMemo(() => {
-    const s = dragState();
-    if (!s) return false;
-    if (!s.snapped) return false;
-    if (s.targetId !== props.cell.id) return false;
-    if (props.cell.kind === "empty" || props.cell.kind === "shell") return false;
-    if (s.sourceKind === "shell" || s.sourceKind === "empty") return false;
-    return true;
-  });
-
-  /** Source pane that has snapped onto a target. Drives the
-   *  `.is-snapped` chrome modifier so the pane stops following the
-   *  cursor and visually docks onto the target's rect (the user's
-   *  "hard border where the drag stops" cue). */
-  const isSnappedSource = createMemo(() => {
-    if (!isDragSource()) return false;
-    const s = dragState();
-    return s?.snapped === true && s.targetId !== null && s.targetId !== ROOT_TARGET;
-  });
-
   /** Source pane latched onto an edge / root drop zone (dwell armed). Docks the
-   *  pane into its landing slot via `.is-edge-snapped` — the split equivalent
-   *  of the review snap's magnetic dock. */
+   *  pane into its landing slot via `.is-edge-snapped`. */
   const isEdgeSnappedSource = createMemo(() => {
     if (!isDragSource()) return false;
     const s = dragState();
-    return (
-      !!s && s.armed && !s.snapped && s.zone !== null && s.zone !== "center" && s.targetId !== null
-    );
+    return !!s && s.armed && s.zone !== null && s.targetId !== null;
   });
   const isFileDropTarget = createMemo(
     () =>
@@ -176,12 +145,10 @@ export const LeafFrame: Component<{ cell: RuntimeCell; maximizedPaneId: string |
       classList={{
         "pane-selected": isFocused(),
         "pane-dragging": isDragSource(),
-        "is-snapped": isSnappedSource(),
         "is-edge-snapped": isEdgeSnappedSource(),
         "pane-maximized": isMaximized(),
         "pane-max-anim-target": isMaxAnimTarget(),
         "pane-review-linked": isLinked(),
-        "pane-review-snap-target": isReviewSnapTarget(),
         "pane-unread-completed": isUnreadCompleted(),
         "file-drop-target": isFileDropTarget(),
       }}
@@ -220,11 +187,6 @@ export const LeafFrame: Component<{ cell: RuntimeCell; maximizedPaneId: string |
         >
           <div class="h-full w-full" />
         </Show>
-        <ReviewSnapOverlay
-          cellId={props.cell.id}
-          cellKind={props.cell.kind}
-          targetSessionId={activeSession()}
-        />
       </div>
       <Show when={props.cell.kind !== "empty" && props.cell.kind !== "shell"}>
         <FileDropOverlay

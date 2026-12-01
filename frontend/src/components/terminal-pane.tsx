@@ -5,10 +5,10 @@
  *   - §4.1 wired to the `terminal_spawn` Tauri command via a `Channel<Uint8Array>`;
  *          raw bytes written straight into `term.write(...)`. Scrollback capped
  *          at 10 000 lines.
- *   - §4.2 the renderer scheduler installs an initial canvas addon and promotes
- *          to WebGL on focus.
- *   - §4.3 WebKitGTK (Linux) defaults every pane to canvas unless
- *          `config.toml.rendering.webgl_on_linux = true`.
+ *   - §4.2 rendered by Wraith's WebGPU compositor (`wraithterm/xterm`): one
+ *          shared pipeline and glyph atlas for all panes, no per-pane WebGL
+ *          context. Where WebGPU is unavailable it falls back to xterm's DOM
+ *          renderer by itself.
  *   - §4.4 fit addon → `terminal_resize(sessionId, cols, rows)` on every resize.
  *   - §4.5 per-keystroke `terminal_send_keys(sessionId, keys)`.
  *   - §4.6 `borderColor` prop applied to the pane chrome via a Solid signal;
@@ -31,14 +31,18 @@ import {
 } from "solid-js";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Terminal, type IDisposable } from "@xterm/xterm";
+import type { IDisposable } from "@xterm/xterm";
+// Wraith's xterm.js-6-compatible `Terminal`: xterm's parser and buffer with a
+// Rust/Wasm WebGPU compositor in place of xterm's own renderers. Addons and
+// the `@xterm/xterm` types keep working against it unchanged.
+import { Terminal } from "wraithterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import "@xterm/xterm/css/xterm.css";
+import "wraithterm/css/xterm.css";
 
 import type { AgentKind } from "../lib/agentKind";
 import { applyAgentStateToTerminal, isHarnessKind, markOutput } from "../stores/terminalStore";
@@ -47,13 +51,7 @@ import { isTabAlive, isTabPendingReset } from "../stores/runtimeLayoutStore";
 import { type AttachPriority, acquireAttachSlot } from "../lib/attachScheduler";
 import { markBoot, registerPersistedPane, settlePersistedPane } from "../lib/bootTiming";
 import { awaitSessionReady } from "../lib/rehydrateGate";
-import {
-  registerPane,
-  requestWebgl,
-  requestWebglIfSlotFree,
-  setPaneVisibility,
-  unregisterPane,
-} from "../lib/rendererScheduler";
+import { isMacPlatform, naturalEditingKeys } from "../lib/naturalEditingKeys";
 import {
   registerTerminal,
   unregisterTerminal,
@@ -138,14 +136,6 @@ export interface TerminalPaneProps {
   recoverableAfterReboot?: boolean;
 }
 
-interface RenderingConfig {
-  webgl_on_linux?: boolean;
-}
-
-interface RaumConfig {
-  rendering?: RenderingConfig;
-}
-
 /** Pull the harness state the backend seeded from `sessions.toml` after
  *  `terminal_reattach` resolves. The reattach path registers the state
  *  machine synchronously, so by the time this invoke fires the machine
@@ -188,23 +178,28 @@ async function hydrateHarnessStateAfterReattach(
   }
 }
 
-function isWebKitGtk(): boolean {
-  // §4.3 — Tauri on Linux uses WebKitGTK; the exact substring match is the
-  // documented heuristic.
-  if (typeof navigator === "undefined") return false;
-  const ua = navigator.userAgent || "";
-  return ua.includes("WebKit") && /Linux/.test(ua);
-}
-
-async function shouldForbidWebgl(): Promise<boolean> {
-  if (!isWebKitGtk()) return false;
-  try {
-    const cfg = await invoke<RaumConfig>("config_get");
-    return !cfg?.rendering?.webgl_on_linux;
-  } catch {
-    // If config can't be read, stay on the safe side on Linux.
-    return true;
-  }
+/**
+ * Wraith brings WebGPU up asynchronously and, when it cannot (no WebGPU, a
+ * CSP without `'wasm-unsafe-eval'`, a device error), silently keeps xterm's
+ * DOM renderer — which works but is several times slower. Record which one
+ * this launch got, once, in the daily log so a fallback is never invisible.
+ */
+let rendererReported = false;
+function reportRendererOnce(term: Terminal): void {
+  if (rendererReported) return;
+  const ready = (term as { webgpuReady?: Promise<boolean> }).webgpuReady;
+  if (!ready) return;
+  rendererReported = true;
+  void ready
+    .then((webgpu) => {
+      const reason = term.rendererFallbackReason;
+      if (!webgpu) console.warn("[TerminalPane] WebGPU unavailable, using DOM renderer:", reason);
+      return invoke("webview_wake_report", {
+        phase: webgpu ? "renderer:webgpu" : `renderer:dom-fallback (${reason ?? "unknown"})`,
+        ms: 0,
+      });
+    })
+    .catch(() => {});
 }
 
 interface SpawnArgs {
@@ -702,6 +697,25 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       });
   };
 
+  // The inverse of `maybeLoadOlderHistory`: every top-scroll grows the window
+  // by `SCROLLBACK_LOAD_CHUNK` and nothing ever gave it back, so one deep
+  // scroll left a pane holding up to `SCROLLBACK_MAX` rows (~12 bytes a cell,
+  // 100+ MB at full size) for the rest of the session. When the pane is hidden
+  // with its viewport back at the bottom the reader is done: drop to the
+  // resident window. tmux still holds the full history, so scrolling to the
+  // top simply pulls it again. A pane left scrolled up keeps its window — the
+  // user parked it mid-read.
+  const releaseGrownScrollback = (): void => {
+    const target = term;
+    if (!target || olderHistoryInFlight) return;
+    const resident = scrollbackForKind(props.kind);
+    if ((target.options.scrollback ?? 0) <= resident) return;
+    const buf = target.buffer.active;
+    if (buf.type !== "alternate" && buf.viewportY < buf.baseY) return;
+    target.options.scrollback = resident;
+    olderHistoryExhaustedFor = null;
+  };
+
   const normalBuffer = () => term?.buffer.normal ?? null;
   const hasDetachedHistory = (): boolean => {
     if (!term) return false;
@@ -782,32 +796,15 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     on(
       () => props.visible !== false,
       (visible) => {
-        setPaneVisibility(paneId, visible);
-        if (!visible) return;
+        if (!visible) {
+          releaseGrownScrollback();
+          return;
+        }
         // Geometry re-check: identical dims short-circuit before any fit. Also
         // releases the initial spawn/reattach decision for a pane that mounted
         // hidden (`trySpawn` refuses while `visible === false`).
         requestVisibleResize?.("show");
-        // `setPaneVisibility` installs no addon on show — the scheduler leaves
-        // that to this call.
-        if (props.active) void requestWebgl(paneId);
-        else requestWebglIfSlotFree(paneId);
       },
-    ),
-  );
-
-  // Focus owns input ownership and renderer promotion ONLY — no fit, no
-  // resize, no attach. Deferred: the initial promotion belongs to the
-  // registration in `onMount` (the scheduler entry doesn't exist yet here).
-  createEffect(
-    on(
-      () => props.active === true,
-      (active) => {
-        if (props.visible === false) return;
-        if (active) void requestWebgl(paneId);
-        else requestWebglIfSlotFree(paneId);
-      },
-      { defer: true },
     ),
   );
 
@@ -816,17 +813,16 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     logLifecycle("mount", paneId, props.sessionId ?? null);
 
     try {
-      term = new Terminal(
-        getXtermOptions({
-          // App-wide font-zoom level (⌘+ / ⌘- / ⌘0). Read untracked here so the
-          // initial construction doesn't subscribe the whole onMount; a
-          // dedicated effect below pushes later changes into `term.options`.
-          fontSize: terminalFontSize(),
-          fontFamily: '"JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace',
-          scrollback: scrollbackForKind(props.kind),
-          theme: getCurrentXtermTheme() ?? FALLBACK_XTERM_THEME,
-        }),
-      );
+      const terminalOptions = getXtermOptions({
+        // App-wide font-zoom level (⌘+ / ⌘- / ⌘0). Read untracked here so the
+        // initial construction doesn't subscribe the whole onMount; a
+        // dedicated effect below pushes later changes into `term.options`.
+        fontSize: terminalFontSize(),
+        fontFamily: '"JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace',
+        scrollback: scrollbackForKind(props.kind),
+        theme: getCurrentXtermTheme() ?? FALLBACK_XTERM_THEME,
+      });
+      term = new Terminal(terminalOptions);
       fit = new FitAddon();
       search = new SearchAddon();
       serializeAddon = new SerializeAddon();
@@ -883,8 +879,22 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       // which crossterm decodes to `KeyCode::BackTab` — exactly what Codex
       // binds for plan-mode toggle. Codex does not bind Shift+Tab to
       // newline, so re-encoding it would not produce a newline either way.
+      const isMac = isMacPlatform();
       term.attachCustomKeyEventHandler((ev) => {
         if (ev.type !== "keydown") return true;
+        // Option/Command + arrows and Backspace: word- and line-wise editing
+        // as in a native macOS terminal (see `naturalEditingKeys`).
+        const editing = naturalEditingKeys(ev, isMac);
+        if (editing !== null) {
+          const id = sessionId();
+          if (id) {
+            void invoke("terminal_send_keys", { sessionId: id, keys: editing }).catch((e) => {
+              console.error("[TerminalPane] terminal_send_keys (editing chord) failed", e);
+            });
+          }
+          ev.preventDefault();
+          return false;
+        }
         if (ev.key === "Enter" && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
           const id = sessionId();
           if (id) {
@@ -900,6 +910,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       });
 
       term.open(host);
+      reportRendererOnce(term);
 
       // Route clipboard pastes through tmux (`paste-buffer -p`) instead of
       // xterm's synthesized bytes. xterm only wraps a paste in bracketed-
@@ -990,20 +1001,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       setErrorMsg(String(err));
       return;
     }
-
-    // Register the pane with the renderer scheduler first (installs canvas),
-    // then optionally promote to WebGL once we know the platform policy.
-    void (async () => {
-      const forbid = await shouldForbidWebgl();
-      if (!term) return;
-      registerPane(paneId, term, { forbidWebgl: forbid, visible: props.visible !== false });
-      // Focusing the pane promotes it to WebGL (§4.2); a visible-but-unfocused
-      // pane still streams output, so it takes any slot left over.
-      if (!forbid && props.visible !== false) {
-        if (props.active) void requestWebgl(paneId);
-        else requestWebglIfSlotFree(paneId);
-      }
-    })();
 
     // Subscribe to process-exit events from the backend monitor task. When the
     // shell/harness exits naturally (Ctrl-D / Ctrl-C) we show the blur overlay
@@ -2170,11 +2167,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       }
     });
 
-    // §4.2 — focus promotes to WebGL.
-    term.textarea?.addEventListener("focus", () => {
-      if (props.visible !== false) requestWebgl(paneId);
-    });
-
     // True when this pane's xterm textarea owns keyboard focus. Used to scope
     // the focus-local shortcuts (⌘F find, ⌘+/⌘-/⌘0 zoom) so they only fire for
     // the terminal the user is actually typing in.
@@ -2372,9 +2364,11 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     };
     host.addEventListener("mousedown", onMouseDown);
     window.addEventListener("mouseup", onWindowMouseUp);
-    term.textarea?.addEventListener("keyup", onKeyUp);
+    // On the host: keyup from the terminal's textarea bubbles here.
+    host.addEventListener("keyup", onKeyUp);
     onCleanup(() => {
       host?.removeEventListener("mousedown", onMouseDown);
+      host?.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("mouseup", onWindowMouseUp);
       window.removeEventListener("raum:terminal-self-heal", onTerminalSelfHeal);
       window.removeEventListener("raum:terminal-recover-requested", onTerminalRecoverRequested);
@@ -2434,7 +2428,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     unsubscribeTheme?.();
     unsubscribeTheme = null;
     unregisterTerminal(paneId);
-    unregisterPane(paneId);
     if (resizeTimer !== null) {
       clearTimeout(resizeTimer);
       resizeTimer = null;
@@ -2830,6 +2823,26 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
                 >
                   Clear
                 </button>
+                <Show when={sessionId()}>
+                  {(id) => (
+                    <button
+                      type="button"
+                      class="focus-ring flex w-full items-center rounded-md px-2 py-1.5 text-left font-mono text-[12px] text-foreground hover:bg-hover"
+                      title="Attach your own terminal app to this session (a second view of the same session)"
+                      onClick={() =>
+                        run(async () => {
+                          try {
+                            await invoke("terminal_open_external", { sessionId: id() });
+                          } catch (e) {
+                            console.warn("[TerminalPane] terminal_open_external failed", e);
+                          }
+                        })
+                      }
+                    >
+                      Open in Terminal App
+                    </button>
+                  )}
+                </Show>
               </div>
             </>
           );

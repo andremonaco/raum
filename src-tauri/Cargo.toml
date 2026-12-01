@@ -53,6 +53,8 @@ trash = "5"
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Spike: loads `native/RaumTerm` at runtime (see `src/native_term.rs`).
+libloading = "0.7"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [

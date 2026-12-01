@@ -44,11 +44,6 @@ import { initHomeDir } from "./lib/pathDisplay";
 import { installFileDrop } from "./lib/fileDrop";
 import { installPaneFocusAcknowledger } from "./lib/paneFocusAcknowledger";
 import { installWebviewHealth } from "./lib/webviewHealth";
-import {
-  reclaimBackgroundPresentation,
-  resumePresentation,
-  suspendHiddenPresentation,
-} from "./lib/rendererScheduler";
 import { installWindowActivation } from "./lib/windowActivation";
 import { flushPendingAcks } from "./stores/agentStore";
 import { previewOnboarding, setPreviewOnboarding } from "./lib/devOnboardingPreview";
@@ -420,9 +415,12 @@ const App: Component = () => {
       },
       subscribeNativeFocus: (callback) =>
         getCurrentWindow().onFocusChanged(({ payload: focused }) => callback(focused)),
-      onHidden: suspendHiddenPresentation,
-      onReclaim: reclaimBackgroundPresentation,
-      onReturn: () => resumePresentation(),
+      // Nothing to release or rebuild around a hide: the terminals draw
+      // through one shared WebGPU pipeline that stops presenting by itself
+      // while the page is hidden, so coming back costs no renderer work.
+      onHidden: () => {},
+      onReclaim: () => {},
+      onReturn: () => {},
       onAfterUsable: () => {
         // The status push is declarative + idempotent, so it costs nothing
         // when everything is healthy — but it lets the backend detect and

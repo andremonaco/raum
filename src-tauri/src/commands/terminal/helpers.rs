@@ -73,12 +73,19 @@ pub(super) fn contains_abort_input(
     matches!(state, Some(raum_core::agent::AgentState::Waiting)) && has_bare_escape(keys)
 }
 
-/// An ESC byte not introducing a CSI (`ESC [`) or SS3 (`ESC O`) sequence.
+/// An ESC byte that is the Escape *key*, not the prefix of a longer sequence.
+///
+/// Each keystroke arrives as its own call, so the Escape key is an ESC with
+/// nothing after it (or another ESC). An ESC followed by any other byte in the
+/// same payload is one chord: CSI (`ESC [`), SS3 (`ESC O`), or a meta-prefixed
+/// key — Option+Left is `ESC b`, Option+Backspace `ESC DEL`, Shift+Enter
+/// `ESC CR`. Treating those as an abort would cancel a parked permission
+/// request when the user merely moved the cursor by a word.
 fn has_bare_escape(keys: &str) -> bool {
     let b = keys.as_bytes();
     b.iter()
         .enumerate()
-        .any(|(i, &c)| c == 0x1b && !matches!(b.get(i + 1), Some(b'[' | b'O')))
+        .any(|(i, &c)| c == 0x1b && matches!(b.get(i + 1), None | Some(0x1b)))
 }
 
 /// tmux's `kill-session` exits non-zero when the target session doesn't exist.

@@ -111,7 +111,8 @@ const h = vi.hoisted(() => {
   };
 });
 
-vi.mock("@xterm/xterm", () => ({ Terminal: h.FakeTerminal }));
+vi.mock("wraithterm/xterm", () => ({ Terminal: h.FakeTerminal }));
+
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: h.FakeFitAddon }));
 vi.mock("@xterm/addon-search", () => ({ SearchAddon: h.NoopAddon }));
@@ -149,18 +150,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("../lib/rehydrateGate", () => ({
   awaitSessionReady: () => Promise.resolve(),
 }));
-// Owned by another lane; stubbed so this test asserts the calls the pane makes
-// rather than the scheduler's internals (and so no real addon import runs).
-vi.mock("../lib/rendererScheduler", () => ({
-  registerPane: vi.fn(),
-  unregisterPane: vi.fn(),
-  setPaneVisibility: vi.fn(),
-  requestWebgl: vi.fn().mockResolvedValue(undefined),
-  requestWebglIfSlotFree: vi.fn(),
-}));
-
 import { TerminalPane } from "./terminal-pane";
-import { requestWebgl, setPaneVisibility } from "../lib/rendererScheduler";
 import { setTerminalFontSize } from "../lib/xtermConfig";
 
 const observerCallbacks = new Map<object, () => void>();
@@ -308,22 +298,18 @@ describe("TerminalPane focus/visibility work", () => {
     expect(h.counters.fits).toBe(0);
     expect(resizeCalls()).toEqual([]);
     expect(attachCalls()).toBe(0);
-    // Focus still routes renderer promotion.
-    expect(requestWebgl).toHaveBeenCalledWith("b");
   });
 
   it("re-selecting the pane that already owns focus does nothing", async () => {
     const { setActiveKey } = renderPair();
     await settle();
     clearCounters();
-    vi.mocked(requestWebgl).mockClear();
 
     setActiveKey("a");
     await settle();
 
     expect(h.counters.fits).toBe(0);
     expect(resizeCalls()).toEqual([]);
-    expect(requestWebgl).not.toHaveBeenCalled();
   });
 
   it("hiding and showing at unchanged geometry issues no fit or resize", async () => {
@@ -339,8 +325,6 @@ describe("TerminalPane focus/visibility work", () => {
     expect(h.counters.fits).toBe(0);
     expect(resizeCalls()).toEqual([]);
     expect(attachCalls()).toBe(0);
-    expect(setPaneVisibility).toHaveBeenCalledWith("b", false);
-    expect(setPaneVisibility).toHaveBeenCalledWith("b", true);
   });
 
   it("showing after the host grew issues exactly one resize at the final dims", async () => {

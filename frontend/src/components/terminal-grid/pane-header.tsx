@@ -23,7 +23,6 @@ import {
   type CellTab,
 } from "../../stores/runtimeLayoutStore";
 import { ALL_WORKTREES_SCOPE, activeWorktreeStore } from "../../stores/worktreeStore";
-import { KIND_LABELS } from "./constants";
 import {
   ChromeButton,
   CloseGlyph,
@@ -32,10 +31,29 @@ import {
   PlusGlyph,
   RestoreGlyph,
 } from "./glyphs";
-import { startReviewFromDrop } from "./review-spawn";
+import { startReview } from "./review-spawn";
 import { TabItem } from "./tab-item";
 import { type PaneHeaderProps } from "./types";
-import { getScopedProjection, requestTerminalKill, zoneToDirection } from "./utils";
+import { getScopedProjection, requestTerminalKill } from "./utils";
+
+/** The review button's glyph: an eye, drawn like the other header glyphs
+ *  (`glyphs.tsx`). */
+function ReviewGlyph() {
+  return (
+    <svg
+      viewBox="0 0 12 12"
+      class="h-2.5 w-2.5"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    >
+      <path d="M1 6C2.4 3.6 4 2.5 6 2.5S9.6 3.6 11 6C9.6 8.4 8 9.5 6 9.5S2.4 8.4 1 6Z" />
+      <circle cx="6" cy="6" r="1.5" />
+    </svg>
+  );
+}
 
 export const PaneHeader: Component<PaneHeaderProps> = (props) => {
   // True when at least one non-active tab in this pane points at a
@@ -53,6 +71,16 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
       return !isAcknowledgedReactive(sid);
     });
   });
+
+  // An agent pane whose active tab has a session can be reviewed (the same
+  // rule as the native grid's `reviewable`; this header only exists outside
+  // the cross-project view).
+  const reviewable = createMemo(
+    () =>
+      props.kind !== "shell" &&
+      props.kind !== "empty" &&
+      !!props.tabs.find((tab) => tab.id === props.activeTabId)?.sessionId,
+  );
 
   function onCloseTab(ev: MouseEvent, tab: CellTab) {
     ev.stopPropagation();
@@ -100,53 +128,21 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
       const r = projected.rects.get(c.id);
       return r ? [{ id: c.id, x: r.x, y: r.y, w: r.w, h: r.h }] : [];
     });
-    // No dwell gate: a review now spawns a *fresh* reviewer pane next
-    // to the reviewed pane and leaves the dragged source pane intact,
-    // so there's no destructive commit to defend against. The release
-    // arms instantly regardless of whether the source has history.
-    const armDelayMs = 0;
 
     beginDrag({
       sourceId,
-      sourceKind: props.kind,
-      sourceLabel: KIND_LABELS[props.kind] ?? props.kind,
       event: ev,
       rootEl,
       cells: cellsSnapshot,
       layoutUnit: LAYOUT_UNIT,
-      armDelayMs,
-      // Magnetic snap eligibility: only engage when both source and
-      // target are review-eligible harnesses. Shell/empty panes never
-      // snap — dragging onto a Shell pane just falls through to normal
-      // edge-zone classification, which means edge-splits still work.
-      canSnapTo: (targetId) => {
-        if (props.kind === "shell" || props.kind === "empty") return false;
-        const target = runtimeLayoutStore.panes[targetId];
-        if (!target) return false;
-        return target.kind !== "shell" && target.kind !== "empty";
-      },
-      onDrop: ({ sourceId, targetId, zone, snapped, armed }) => {
+      // An edge of another pane splits it; an edge of the grid wraps the
+      // layout. A pane's interior is no landing, so there is nothing else.
+      onDrop: ({ sourceId, targetId, zone }) => {
         if (!targetId || !zone || sourceId === targetId) return;
-        if (zone === "center") {
-          // Center drop on a sibling pane = start a cross-harness review.
-          // Center drop on the root sentinel = no-op (no target to review).
-          if (targetId === ROOT_TARGET) return;
-          // The review now spawns a fresh reviewer pane next to the
-          // reviewed pane and leaves the source intact, so no dwell
-          // gate is required — `armDelayMs === 0` means `armed` is
-          // always set on release here. We still require `snapped` so
-          // the gesture only fires when the magnet was visually
-          // engaged at the moment of release.
-          if (!snapped || !armed) return;
-          void startReviewFromDrop(sourceId, targetId);
-          return;
-        }
-        const direction = zoneToDirection(zone);
-        if (!direction) return;
         if (targetId === ROOT_TARGET) {
-          movePaneToRootEdge(sourceId, direction);
+          movePaneToRootEdge(sourceId, zone);
         } else {
-          movePaneToEdge(sourceId, targetId, direction);
+          movePaneToEdge(sourceId, targetId, zone);
         }
       },
     });
@@ -246,6 +242,17 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
             title="Completed harness in this pane"
             class="mr-0.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-success"
           />
+        </Show>
+        <Show when={reviewable()}>
+          <ChromeButton
+            label="Review this session"
+            onClick={(e) => {
+              e.stopPropagation();
+              startReview(props.cellId);
+            }}
+          >
+            <ReviewGlyph />
+          </ChromeButton>
         </Show>
         <ChromeButton
           label="Minimize to dock"

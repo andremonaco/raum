@@ -342,6 +342,34 @@ describe("terminalSnapshotPersistence", () => {
       };
     }
 
+    it("spaces checkpoints out by what the last serialize cost", async () => {
+      invokeMock.mockResolvedValue(true);
+      // 300 ms per serialize → the next checkpoint waits 20x that (6 s), not
+      // the flat 2 s debounce, so a busy pane stays under 5 % of the thread.
+      const source = makeCostlySource(300);
+      await persistTerminalSnapshot("sess-cost", source);
+      invokeMock.mockClear();
+
+      scheduleTerminalSnapshotPersist("sess-cost", source);
+      await vi.advanceTimersByTimeAsync(5_900);
+      expect(invokeMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      cancelTerminalSnapshotPersist("sess-cost");
+    });
+
+    it("never defers a checkpoint past the max-staleness cap", async () => {
+      invokeMock.mockResolvedValue(true);
+      const source = makeCostlySource(5_000);
+      await persistTerminalSnapshot("sess-slow", source);
+      invokeMock.mockClear();
+
+      scheduleTerminalSnapshotPersist("sess-slow", source);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      cancelTerminalSnapshotPersist("sess-slow");
+    });
+
     it("counts every synchronous serialization, retries included", async () => {
       invokeMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
       await persistTerminalSnapshot("sess-c", makeCostlySource(7));

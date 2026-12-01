@@ -61,6 +61,17 @@ const SNAPSHOT_DEBOUNCE_MS = 2000;
  * reboot loses at most ~this much tail rather than an unbounded run.
  */
 const SNAPSHOT_MAX_STALENESS_MS = 10_000;
+/**
+ * Main-thread budget for routine checkpoints: a pane waits at least this many
+ * times its last measured serialize before checkpointing again (20 → ≤ 5 % of
+ * the main thread per busy pane). SerializeAddon's scan is synchronous and
+ * scales with the buffer, so on a full 10k-row pane the flat 2 s debounce had
+ * every streaming agent blocking input and paint for a few hundred ms every
+ * two seconds — and allocating a multi-MB string + byte copy each time. The
+ * wait is capped at `SNAPSHOT_MAX_STALENESS_MS`, so the recovery tail a crash
+ * can lose is unchanged; a clean quit still flushes everything.
+ */
+const SNAPSHOT_COST_MULTIPLIER = 20;
 const SCROLLBACK_MAX = 100_000;
 /**
  * Rows serialized by every persist — routine checkpoint AND quit flush. It is
@@ -127,6 +138,16 @@ function recordSerialize(sessionId: string | undefined, startedAt: number): void
   lastSerializeStartMs = startedAt;
   if (alignedBurstStreak > maxAlignedBurst) maxAlignedBurst = alignedBurstStreak;
   countScoped("snapshot-serialize", durationMs);
+}
+
+/** Debounce for a session's next routine checkpoint, scaled to what its last
+ *  serialize cost — see `SNAPSHOT_COST_MULTIPLIER`. */
+function checkpointDelayMs(sessionId: string): number {
+  const lastCostMs = lastSerializeMs.get(sessionId) ?? 0;
+  return Math.min(
+    SNAPSHOT_MAX_STALENESS_MS,
+    Math.max(SNAPSHOT_DEBOUNCE_MS, lastCostMs * SNAPSHOT_COST_MULTIPLIER),
+  );
 }
 
 /** Read the 7.6 counters (duty-cycle report, tests). Counts every synchronous
@@ -285,7 +306,7 @@ export function scheduleTerminalSnapshotPersist(sessionId: string, source: Snaps
     const current = sources.get(sessionId);
     if (!current) return;
     persistNow(sessionId, current);
-  }, SNAPSHOT_DEBOUNCE_MS);
+  }, checkpointDelayMs(sessionId));
   timers.set(sessionId, timer);
 }
 
@@ -304,6 +325,25 @@ export function cancelTerminalSnapshotPersist(sessionId: string): void {
   }
   armedAt.delete(sessionId);
   sources.delete(sessionId);
+}
+
+/**
+ * Checkpoint one session right now, ahead of its debounce — used when a pane is
+ * about to be parked (its xterm dropped while hidden), so whatever it showed is
+ * on disk before the buffer goes away. The serialize runs synchronously inside
+ * this call, so the caller may dispose the terminal as soon as it returns. The
+ * tracked source is left in place; the pane's own cleanup cancels it.
+ */
+export function flushTerminalSnapshotNow(sessionId: string): void {
+  const source = sources.get(sessionId);
+  if (!source) return;
+  const timer = timers.get(sessionId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    timers.delete(sessionId);
+  }
+  armedAt.delete(sessionId);
+  persistNow(sessionId, source);
 }
 
 /**

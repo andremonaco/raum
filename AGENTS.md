@@ -2,7 +2,7 @@
 
 ## What is raum?
 
-**raum** is a lightning-fast, recoverable terminal orchestrator for AI agent harnesses (Claude Code, Codex, OpenCode). Every pseudo-terminal runs inside a tmux session (`-L raum` socket) so the app can crash-restart without killing agents. Built with Tauri v2 (Rust backend), Solid.js (frontend), and xterm.js (terminal renderer). Target platforms: macOS and Linux.
+**raum** is a lightning-fast, recoverable terminal orchestrator for AI agent harnesses (Claude Code, Codex, OpenCode). Every pseudo-terminal runs inside a tmux session (`-L raum` socket) so the app can crash-restart without killing agents. Built with Tauri v2 (Rust backend), Solid.js (frontend), and xterm.js + Wraith (terminal core + WebGPU renderer). Target platforms: macOS and Linux.
 
 ## Tech Stack
 
@@ -13,7 +13,7 @@
 | Frontend framework | Solid.js + TypeScript (ES2022) |
 | Frontend build | Vite + bun |
 | Styling | Tailwind CSS + Kobalte UI primitives + CVA |
-| Terminal renderer | xterm.js (100 000-line scrollback) |
+| Terminal renderer | xterm.js 6 core (parser + buffer) drawn by Wraith's WebGPU compositor (`wraithterm/xterm`); needs macOS 26+, DOM fallback elsewhere |
 | Code editor | CodeMirror v6 |
 | Grid layout | custom BSP split-tree grid (`frontend/src/components/terminal-grid/`) |
 | Async runtime | Tokio (full features) |

@@ -12,12 +12,8 @@ import {
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
-import { type AgentKind } from "../../lib/agentKind";
-import {
-  forceMaximizedPane,
-  maximizedPaneId,
-  spawnReviewerPane,
-} from "../../stores/runtimeLayoutStore";
+import { kindDisplayLabel, type AgentKind } from "../../lib/agentKind";
+import { forceMaximizedPane, maximizedPaneId } from "../../stores/runtimeLayoutStore";
 import { CheckIcon, ChevronDownIcon, HARNESS_ICONS } from "../icons";
 import {
   DropdownMenu,
@@ -26,11 +22,13 @@ import {
   DropdownMenuPortal,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
+import { KIND_LABELS } from "./constants";
 import {
   clearReviewPicker,
   pendingReviewPicker,
   type PendingReviewPicker,
 } from "./review-picker-store";
+import { spawnReview } from "./review-spawn";
 
 /**
  * Wire shape mirroring `raum_core::harness::HarnessModel`.
@@ -42,20 +40,18 @@ interface HarnessModel {
   defaultEffort?: string;
 }
 
+/** Harnesses that can review, in the order the picker lists them. */
+const REVIEWER_KINDS: readonly AgentKind[] = ["claude-code", "codex", "opencode"];
+
 /**
- * Pre-spawn picker for cross-harness review. The dwell-armed snap fires
- * `prepare_review`; instead of spawning the reviewer immediately, we set
- * `pendingReviewPicker` with the snap's target cell and the brief payload.
- * This overlay reads that state, fetches the available models for the
- * reviewer's harness kind via the `list_harness_models` Tauri command, and
- * presents a model + effort picker. Confirm fires the spawn; cancel
- * (Esc / outside-click) drops the review entirely without leaving artefacts.
- *
- * The picker is keyed on the **source pane's** harness kind (carried as
- * `payload.reviewerKind`). Dragging a Claude pane onto a Codex pane shows
- * **Claude** models — because the reviewer that's about to spawn is Claude.
- * That mirrors the existing review-spawn semantics; the target's harness
- * never gets a say in which model the reviewer picks.
+ * Pre-spawn picker for a cross-harness review (`startReview` opens it). It
+ * shows over the reviewed pane and lets the user choose the reviewer: its
+ * harness (installed ones, defaulting to a different harness than the one
+ * under review — that is the point of a cross-harness review), then a model
+ * and effort for that harness via `list_harness_models`. Confirm hands the
+ * choice to `spawnReview`, which renders the brief and spawns the reviewer
+ * next to the reviewed pane; cancel (Esc / backdrop / Cancel) drops the review
+ * without leaving artefacts.
  *
  * Mounted from `<LeafFrame>` so it inherits the cell's container query and
  * sizes itself relative to the pane (same approach as `<FileDropOverlay>`,
@@ -64,37 +60,61 @@ interface HarnessModel {
 export const ReviewPickerOverlay: Component<{ cellId: string }> = (props) => {
   const active = createMemo<PendingReviewPicker | null>(() => {
     const p = pendingReviewPicker();
-    if (!p) return null;
-    return p.targetCellId === props.cellId ? p : null;
+    return p && p.cellId === props.cellId ? p : null;
   });
 
-  return <Show when={active()}>{(picker) => <PickerBody picker={picker()} />}</Show>;
+  // Keyed: a new review of this pane starts from a fresh picker.
+  return (
+    <Show when={active()} keyed>
+      {(picker) => <PickerBody picker={picker} />}
+    </Show>
+  );
 };
 
 const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
-  const reviewerKind = (): AgentKind => props.picker.payload.reviewerKind;
-
   // Auto-expand the host pane for the duration of the picker so the card
   // has full room to render even on short panes. Restore on unmount, but
   // only if our maximize is still in effect — bail out if the user toggled
   // max manually mid-picker so we never clobber a deliberate choice.
-  // The picker swap remounts `PickerBody` wholesale, so a one-time snapshot
-  // of `targetCellId` is the correct semantics — `untrack` matches that.
   const prevMaxId = untrack(maximizedPaneId);
-  const targetCellId = untrack(() => props.picker.targetCellId);
-  if (prevMaxId !== targetCellId) {
-    forceMaximizedPane(targetCellId);
+  const cellId = untrack(() => props.picker.cellId);
+  if (prevMaxId !== cellId) {
+    forceMaximizedPane(cellId);
   }
   onCleanup(() => {
-    if (maximizedPaneId() === targetCellId) {
+    if (maximizedPaneId() === cellId) {
       forceMaximizedPane(prevMaxId);
     }
   });
 
-  const [models] = createResource(reviewerKind, async (kind) => {
+  // Installed harnesses (`harnesses_check`); every reviewer harness when the
+  // check fails or finds none, so the picker never offers nothing.
+  const [installed] = createResource(async (): Promise<readonly AgentKind[]> => {
+    try {
+      const report = await invoke<{ harnesses?: { kind: string; found: boolean }[] }>(
+        "harnesses_check",
+      );
+      const found = new Set((report?.harnesses ?? []).filter((h) => h.found).map((h) => h.kind));
+      const kinds = REVIEWER_KINDS.filter((kind) => found.has(kind));
+      return kinds.length > 0 ? kinds : REVIEWER_KINDS;
+    } catch {
+      return REVIEWER_KINDS;
+    }
+  });
+  const kinds = (): readonly AgentKind[] => installed() ?? REVIEWER_KINDS;
+
+  const [chosenKind, setChosenKind] = createSignal<AgentKind | null>(null);
+  const reviewerKind = createMemo<AgentKind>(() => {
+    const chosen = chosenKind();
+    const offered = kinds();
+    if (chosen && offered.includes(chosen)) return chosen;
+    return offered.find((kind) => kind !== props.picker.reviewedKind) ?? offered[0];
+  });
+
+  const [models, { mutate: setModels }] = createResource(reviewerKind, async (kind) => {
     try {
       const out = await invoke<HarnessModel[]>("list_harness_models", { kind });
-      return out;
+      return Array.isArray(out) ? out : [];
     } catch (e) {
       console.warn("[review-picker] list_harness_models failed", e);
       return [] as HarnessModel[];
@@ -103,66 +123,57 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
 
   const [selectedModelId, setSelectedModelId] = createSignal<string | null>(null);
   const [selectedEffort, setSelectedEffort] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
 
-  // Default the model to the first list entry once it lands.
-  const ensureDefaultSelection = (): void => {
+  // Whenever a model list lands (first load, another harness, a refresh),
+  // select its first model unless the current choice is in it.
+  createEffect(() => {
     const list = models();
-    if (!list || list.length === 0) return;
-    if (selectedModelId() === null) {
-      setSelectedModelId(list[0].id);
-      setSelectedEffort(list[0].defaultEffort ?? list[0].supportedEfforts[0] ?? null);
-    }
-  };
-
-  const currentModel = createMemo<HarnessModel | undefined>(() => {
-    const list = models();
-    if (!list) return undefined;
-    return list.find((m) => m.id === selectedModelId());
+    if (models.loading || !list || list.length === 0) return;
+    const current = untrack(selectedModelId);
+    if (current !== null && list.some((m) => m.id === current)) return;
+    setSelectedModelId(list[0].id);
+    setSelectedEffort(list[0].defaultEffort ?? list[0].supportedEfforts[0] ?? null);
   });
+
+  const currentModel = createMemo<HarnessModel | undefined>(() =>
+    models()?.find((m) => m.id === selectedModelId()),
+  );
 
   // Keep the effort consistent with the selected model: when the user picks a
   // different model, snap to its `defaultEffort` (or first supported), so the
   // segmented control never advertises a level the model doesn't accept.
   const onChangeModel = (id: string): void => {
     setSelectedModelId(id);
-    const list = models() ?? [];
-    const m = list.find((x) => x.id === id);
+    const m = models()?.find((x) => x.id === id);
     if (!m) return;
     setSelectedEffort(m.defaultEffort ?? m.supportedEfforts[0] ?? null);
   };
 
+  const spawn = async (modelOverride?: { model: string; effort?: string }): Promise<void> => {
+    if (busy()) return;
+    setBusy(true);
+    setError(null);
+    const failure = await spawnReview(props.picker, { kind: reviewerKind(), modelOverride });
+    setBusy(false);
+    setError(failure);
+  };
+
   const startReview = (): void => {
-    const list = models();
-    const id = selectedModelId();
-    if (!id || !list) {
-      cancel();
-      return;
-    }
+    const m = currentModel();
+    if (!m) return;
     const effort = selectedEffort();
-    const m = list.find((x) => x.id === id);
-    const useEffort = m && effort && m.supportedEfforts.includes(effort) ? effort : undefined;
-    spawnReviewerPane(props.picker.targetCellId, {
-      kind: props.picker.payload.reviewerKind,
-      projectSlug: props.picker.payload.projectSlug,
-      worktreeId: props.picker.payload.worktreeId ?? undefined,
-      initialPrompt: props.picker.payload.initialPrompt,
-      reviewedSessionId: props.picker.payload.reviewedSessionId,
-      modelOverride: { model: id, effort: useEffort },
+    void spawn({
+      model: m.id,
+      effort: effort && m.supportedEfforts.includes(effort) ? effort : undefined,
     });
-    clearReviewPicker();
   };
 
   // Spawn without an override — used by the "use default" recovery path when
   // discovery fails (e.g. opencode binary missing on PATH).
   const startWithoutOverride = (): void => {
-    spawnReviewerPane(props.picker.targetCellId, {
-      kind: props.picker.payload.reviewerKind,
-      projectSlug: props.picker.payload.projectSlug,
-      worktreeId: props.picker.payload.worktreeId ?? undefined,
-      initialPrompt: props.picker.payload.initialPrompt,
-      reviewedSessionId: props.picker.payload.reviewedSessionId,
-    });
-    clearReviewPicker();
+    void spawn();
   };
 
   const cancel = (): void => {
@@ -180,27 +191,32 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
     }
   };
 
+  let card: HTMLDivElement | undefined = undefined;
+
   onMount(() => {
     window.addEventListener("keydown", onKey);
     onCleanup(() => window.removeEventListener("keydown", onKey));
-  });
-
-  // The resource resolves async; once it lands, snap to the first entry.
-  createEffect(() => {
-    if (models() !== undefined) ensureDefaultSelection();
+    // Take keyboard focus: the picker usually opens from a header button, so
+    // focus is still on the pane (with the native grid, on its terminal — the
+    // grid hands the keyboard to the webview once the snapshot names no
+    // focused pane, see `nativeGrid.ts`). The first control is the chosen
+    // harness.
+    const first =
+      card?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ??
+      card?.querySelector<HTMLElement>("button");
+    first?.focus({ preventScroll: true });
   });
 
   const Icon = createMemo(() => HARNESS_ICONS[reviewerKind() as keyof typeof HARNESS_ICONS]);
 
   const refresh = async (): Promise<void> => {
+    const kind = reviewerKind();
     try {
-      await invoke<HarnessModel[]>("list_harness_models_refresh", { kind: reviewerKind() });
+      const out = await invoke<HarnessModel[]>("list_harness_models_refresh", { kind });
+      if (reviewerKind() === kind) setModels(Array.isArray(out) ? out : []);
     } catch (e) {
       console.warn("[review-picker] refresh failed", e);
-      return;
     }
-    setSelectedModelId(null);
-    setSelectedEffort(null);
   };
 
   return (
@@ -212,7 +228,11 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
         if (ev.target === ev.currentTarget) cancel();
       }}
     >
-      <div class="review-picker-card" onClick={(ev) => ev.stopPropagation()}>
+      <div
+        ref={(el) => (card = el)}
+        class="review-picker-card"
+        onClick={(ev) => ev.stopPropagation()}
+      >
         <div class="review-picker-header">
           <div class="review-picker-icon">
             {(() => {
@@ -222,7 +242,27 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
           </div>
           <div class="review-picker-title">
             <div class="review-picker-eyebrow">Review with</div>
-            <div class="review-picker-kind">{reviewerKind()}</div>
+            <div class="review-picker-kind">{KIND_LABELS[reviewerKind()] ?? reviewerKind()}</div>
+          </div>
+        </div>
+
+        <div class="review-picker-row">
+          <span class="review-picker-label">Harness</span>
+          <div class="review-picker-segmented" role="radiogroup" aria-label="Reviewer harness">
+            <For each={kinds()}>
+              {(kind) => (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={reviewerKind() === kind}
+                  class="review-picker-segment"
+                  classList={{ "is-selected": reviewerKind() === kind }}
+                  onClick={() => setChosenKind(kind)}
+                >
+                  {kindDisplayLabel(kind)}
+                </button>
+              )}
+            </For>
           </div>
         </div>
 
@@ -234,8 +274,13 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
             when={(models()?.length ?? 0) > 0}
             fallback={
               <div class="review-picker-empty">
-                <p>No models discovered for {reviewerKind()}.</p>
-                <button class="review-picker-button" type="button" onClick={startWithoutOverride}>
+                <p>No models discovered for {KIND_LABELS[reviewerKind()] ?? reviewerKind()}.</p>
+                <button
+                  class="review-picker-button"
+                  type="button"
+                  disabled={busy()}
+                  onClick={startWithoutOverride}
+                >
                   Use default config
                 </button>
               </div>
@@ -309,6 +354,14 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
           </Show>
         </Show>
 
+        <Show when={error()}>
+          {(message) => (
+            <div class="review-picker-error" role="alert">
+              {message()}
+            </div>
+          )}
+        </Show>
+
         <div class="review-picker-actions">
           <button class="review-picker-button is-ghost" type="button" onClick={cancel}>
             Cancel
@@ -317,7 +370,7 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
             class="review-picker-button is-primary"
             type="button"
             onClick={startReview}
-            disabled={selectedModelId() === null}
+            disabled={busy() || currentModel() === undefined}
           >
             Start review
           </button>

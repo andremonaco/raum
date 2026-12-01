@@ -46,6 +46,19 @@ pub async fn terminal_capture_history(
     Ok(res.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// The frontend dropped this session's terminal (pane hidden long enough to be
+/// parked): stop sending it output. Resolves `false` when the session has no
+/// live bridge, in which case the caller must keep its terminal. Un-parking is
+/// `terminal_reattach` — see `OutputDelivery`.
+#[tauri::command]
+pub fn terminal_park(state: tauri::State<'_, AppHandleState>, session_id: String) -> bool {
+    let live = state
+        .terminals
+        .lock()
+        .is_ok_and(|registry| registry.get_bridge(&session_id).is_some());
+    live && state.output_delivery.park(&session_id)
+}
+
 #[tauri::command]
 pub async fn terminal_pane_context_batch(
     state: tauri::State<'_, AppHandleState>,

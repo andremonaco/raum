@@ -21,14 +21,12 @@ export interface PctRect {
 /**
  * Human-readable chip label for a landing. Root-edge wraps read as "New
  * column"/"New row" (you're adding a top-level track); pane-edge splits read
- * directionally ("Split left", "Split up", …). Center (review) draws no rect
- * and has no label.
+ * directionally ("Split left", "Split up", …).
  *
  * Currently unused by the live UI (the dragged pane is its own landing
  * preview), but kept + tested as the canonical directional-label mapping.
  */
 export function landingLabel(zone: DropZone, isRoot: boolean): string {
-  if (zone === "center") return "";
   if (isRoot) {
     return zone === "left" || zone === "right" ? "New column" : "New row";
   }
@@ -41,8 +39,6 @@ export function landingLabel(zone: DropZone, isRoot: boolean): string {
       return "Split up";
     case "bottom":
       return "Split down";
-    default:
-      return "";
   }
 }
 

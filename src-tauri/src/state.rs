@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,9 @@ pub struct AppHandleState {
     /// `commands::terminal::open_bridge_and_monitor`; cleared when a
     /// session is killed or reattached away from.
     pub session_activity: Arc<SessionActivity>,
+    /// Per-session "the webview is not rendering this pane" flags — see
+    /// [`OutputDelivery`].
+    pub output_delivery: Arc<OutputDelivery>,
     /// Per-session resize/attach geometry gate. `terminal_resize` and
     /// `terminal_reattach` both mutate the same tmux window + PTY viewport;
     /// serialize those operations per session so a live user drag cannot
@@ -156,6 +159,61 @@ pub struct SessionActivity {
     /// plain `u64` atomic can stand in for a non-atomic `Instant`.
     origin: Instant,
     slots: Mutex<HashMap<Arc<str>, Arc<AtomicU64>>>,
+}
+
+/// Which sessions currently have no terminal in the webview to render them.
+///
+/// A parked pane (hidden long enough that the frontend dropped its xterm) still
+/// needs its bridge: the output stream drives the silence heuristic, Codex OSC 9
+/// notifications and pane-context refreshes. What it does not need is the bytes
+/// themselves crossing IPC to be parsed by a terminal nobody is looking at — at
+/// a dozen streaming agents that was most of the webview's CPU. The bridge's
+/// data callback reads this flag once per chunk and skips the channel send.
+///
+/// There is no "resume": un-parking goes through `terminal_reattach`, which
+/// opens a fresh bridge (clearing the flag) and replays tmux's current screen,
+/// so a pane can never be left showing a stream with a hole in it.
+#[derive(Debug, Default)]
+pub struct OutputDelivery {
+    parked: Mutex<HashMap<Arc<str>, Arc<AtomicBool>>>,
+}
+
+impl OutputDelivery {
+    /// Get (or create) the flag for `session_id`. Bridges hold the result so
+    /// the map lock is taken once per bridge, not once per output chunk.
+    #[must_use]
+    pub fn flag(&self, session_id: &str) -> Arc<AtomicBool> {
+        match self.parked.lock() {
+            Ok(mut parked) => parked
+                .entry(Arc::from(session_id))
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone(),
+            // Degrade to a detached "deliver everything" flag.
+            Err(_) => Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Stop forwarding `session_id`'s output to the webview. Returns `false`
+    /// when no bridge has registered the session (nothing to park).
+    pub fn park(&self, session_id: &str) -> bool {
+        let Ok(parked) = self.parked.lock() else {
+            return false;
+        };
+        match parked.get(session_id) {
+            Some(flag) => {
+                flag.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forget a session that no longer exists.
+    pub fn remove(&self, session_id: &str) {
+        if let Ok(mut parked) = self.parked.lock() {
+            parked.remove(session_id);
+        }
+    }
 }
 
 /// One session's activity stamp. Cheap to clone and lock-free to write.
@@ -283,6 +341,7 @@ impl Default for AppHandleState {
             harness_runtimes: HarnessRuntimeRegistry::new(),
             channel_event_tx: Mutex::new(None),
             session_activity: Arc::new(SessionActivity::new()),
+            output_delivery: Arc::new(OutputDelivery::default()),
             terminal_resize_locks: Mutex::new(HashMap::new()),
             last_hook_at: Arc::new(Mutex::new(None)),
             review_links: Mutex::new(HashMap::new()),
@@ -297,6 +356,28 @@ impl Default for AppHandleState {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn output_delivery_parks_only_sessions_a_bridge_registered() {
+        let delivery = OutputDelivery::default();
+        // No bridge ever asked for this session's flag: nothing to park, so
+        // the frontend must keep its terminal.
+        assert!(!delivery.park("ghost"));
+
+        let flag = delivery.flag("live");
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(delivery.park("live"));
+        assert!(flag.load(Ordering::Relaxed));
+
+        // A reattach resolves the same flag and clears it — the only un-park.
+        let reattached = delivery.flag("live");
+        reattached.store(false, Ordering::Relaxed);
+        assert!(!flag.load(Ordering::Relaxed));
+
+        delivery.remove("live");
+        assert!(!delivery.park("live"));
+    }
+
     use super::*;
 
     /// Contract 2 backstop: `terminal_rehydrate_ready` reads

@@ -45,3 +45,7 @@ bun.lockb
 # prek
 .prek/
 .raum/
+
+# Swift build output of the native terminal library (spike)
+native/RaumTerm/.build/
+native/RaumTerm/Package.resolved

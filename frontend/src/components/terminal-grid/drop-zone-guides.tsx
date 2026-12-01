@@ -8,9 +8,8 @@
  *
  * The active feedback is the latch itself: once the dwell arms a zone, these
  * hide and the dragged pane settles into its slot (it's its own landing
- * preview) while the rest reflow. Hidden during a review snap (which owns its
- * own in-pane overlay). Rendered in the DnD chrome layer (`pointer-events:
- * none`, above the panes).
+ * preview) while the rest reflow. Rendered in the DnD chrome layer
+ * (`pointer-events: none`, above the panes).
  */
 
 import { Component, For, Show, createMemo } from "solid-js";
@@ -29,11 +28,11 @@ function anchorTransform(cx: number, cy: number): string {
 
 export const DropZoneGuides: Component<{ tree: LayoutNode | null }> = (props) => {
   // Discovery phase as a STABLE boolean — true for the whole drag until the
-  // dwell arms the preview (and not mid review-snap). Doesn't change identity
-  // on every pointermove, so the handles mount once.
+  // dwell arms the preview. Doesn't change identity on every pointermove, so
+  // the handles mount once.
   const phase = createMemo(() => {
     const s = dragState();
-    return !!s && !s.armed && !s.snapped;
+    return !!s && !s.armed;
   });
 
   // Depends ONLY on the tree (stable during a drag) → the <For> never remounts

@@ -19,6 +19,7 @@ use raum_core::config::XTERM_SCROLLBACK_LINES;
 
 mod bridge;
 mod entry;
+mod external;
 mod helpers;
 mod io;
 mod kill;
@@ -51,6 +52,7 @@ pub(super) const SNAPSHOT_REPLAY_CHUNK_BYTES: usize = 32 * 1024;
 // `commands::terminal` so `lib.rs`, `agent_hydrate.rs`, `worktree.rs`,
 // `project.rs`, and `state.rs` keep resolving without edits.
 pub(crate) use entry::emit_terminal_session_upserted;
+pub use external::terminal_open_external;
 pub(crate) use helpers::now_unix_millis;
 pub use io::{terminal_paste_paths, terminal_paste_text, terminal_send_keys};
 pub(crate) use kill::{
@@ -59,11 +61,13 @@ pub(crate) use kill::{
 pub use kill::{terminal_kill, terminal_kill_orphans, terminal_reap_stale};
 pub use query::{
     terminal_capture_history, terminal_list, terminal_pane_context, terminal_pane_context_batch,
+    terminal_park,
 };
 pub use reattach::{terminal_provider_replace, terminal_provider_replay, terminal_reattach};
 pub(crate) use reconcile::reconcile_inner;
 pub use reconcile::terminal_reconcile;
 pub use registry::{GhostEntry, TerminalListItem, TerminalRegistry};
+pub(crate) use resize::resize_session;
 pub use resize::terminal_resize;
 pub use respawn::{terminal_respawn_dead, terminal_self_heal};
 pub use snapshot::{terminal_snapshot_delete, terminal_snapshot_load, terminal_snapshot_persist};
@@ -75,13 +79,15 @@ pub use spawn::terminal_spawn;
 // look up `commands::terminal::__cmd__<name>` — so the dispatcher modules
 // must be re-exported from this `mod.rs` alongside their public function.
 #[doc(hidden)]
+pub use external::__cmd__terminal_open_external;
+#[doc(hidden)]
 pub use io::{__cmd__terminal_paste_paths, __cmd__terminal_paste_text, __cmd__terminal_send_keys};
 #[doc(hidden)]
 pub use kill::{__cmd__terminal_kill, __cmd__terminal_kill_orphans, __cmd__terminal_reap_stale};
 #[doc(hidden)]
 pub use query::{
     __cmd__terminal_capture_history, __cmd__terminal_list, __cmd__terminal_pane_context,
-    __cmd__terminal_pane_context_batch,
+    __cmd__terminal_pane_context_batch, __cmd__terminal_park,
 };
 #[doc(hidden)]
 pub use reattach::{

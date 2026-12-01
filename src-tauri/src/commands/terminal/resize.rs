@@ -65,7 +65,26 @@ pub async fn terminal_resize(
     cols: u32,
     rows: u32,
 ) -> Result<(), String> {
-    let resize_lock = resize_lock_for(&state, &session_id)?;
+    // The native grid (`native_term.rs`) owns this session's terminal size: its
+    // cell metrics are not the webview terminal's, so the webview's idea of
+    // the size must not reach tmux while it is attached.
+    #[cfg(target_os = "macos")]
+    if crate::native_term::is_attached(&session_id) {
+        return Ok(());
+    }
+    resize_session(&state, &session_id, cols, rows).await
+}
+
+/// Resize `session_id`'s tmux window (and PTY viewport, for the PTY
+/// transport) to `cols` x `rows`.
+pub(crate) async fn resize_session(
+    state: &AppHandleState,
+    session_id: &str,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    let session_id = session_id.to_string();
+    let resize_lock = resize_lock_for(state, &session_id)?;
     let _resize_guard = resize_lock.lock().await;
     let bridge_and_size = {
         let reg = state

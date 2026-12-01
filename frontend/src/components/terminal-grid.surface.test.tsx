@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { onCleanup, onMount } from "solid-js";
 
@@ -49,10 +49,13 @@ vi.mock("./terminal-pane", () => ({
 }));
 
 import { TerminalGrid } from "./terminal-grid";
+import { PARK_HIDDEN_AFTER_MS } from "./terminal-grid/surfaces";
+import { invoke } from "@tauri-apps/api/core";
 import {
   __resetRuntimeLayoutForTests,
   focusedPaneId,
   LAYOUT_UNIT,
+  maximizedPaneId,
   setActiveTabId,
   setFocusedPaneId,
   setRuntimeLayout,
@@ -65,8 +68,12 @@ import {
 } from "../stores/projectStore";
 import { __resetTerminalStoreForTests, setTerminals } from "../stores/terminalStore";
 import { setCrossProjectViewMode } from "./top-row";
-import { __setDragStateForTests } from "../lib/paneDnD";
-import { setPresentationPolicy } from "../lib/rendererScheduler";
+import {
+  __setDragStateForTests,
+  clearExternalDragPreview,
+  setExternalDragPreview,
+} from "../lib/paneDnD";
+import { clearReviewPicker, pendingReviewPicker } from "./terminal-grid/review-picker-store";
 import { __resetProjectionCacheForTests } from "../lib/scopedProjection";
 import { activeWorktreeStore, setActiveWorktree } from "../stores/worktreeStore";
 
@@ -163,7 +170,8 @@ describe("TerminalGrid persistent surfaces", () => {
 
   afterEach(() => {
     __setDragStateForTests(null);
-    setPresentationPolicy("legacy");
+    clearExternalDragPreview();
+    clearReviewPicker();
     cleanup();
   });
 
@@ -177,31 +185,15 @@ describe("TerminalGrid persistent surfaces", () => {
   function dragFrom(sourceId: string): void {
     __setDragStateForTests({
       sourceId,
-      sourceKind: "codex",
-      sourceLabel: "Codex",
       startPointerX: 0,
       startPointerY: 0,
       targetId: null,
       zone: null,
-      targetRect: null,
-      snapped: false,
-      snapHystRect: null,
       armed: false,
-      armStartedAtMs: null,
-      armDelayMs: 0,
-      escapedTargetId: null,
     });
   }
 
-  it("legacy policy leaves hidden hosts in layout", () => {
-    render(() => <TerminalGrid />);
-    const beta = frameOf("tab-beta");
-    expect(beta.style.display).toBe("");
-    expect(beta.style.visibility).toBe("hidden");
-  });
-
-  it("warm-residency takes hidden hosts out of layout, except mid-gesture", () => {
-    setPresentationPolicy("warm-residency");
+  it("takes hidden hosts out of layout, except mid-gesture", () => {
     render(() => <TerminalGrid />);
 
     const alpha = frameOf("tab-alpha");
@@ -254,6 +246,68 @@ describe("TerminalGrid persistent surfaces", () => {
       "true",
     );
     expect(screen.getByTestId("terminal-surface-tab-beta")).toHaveAttribute("data-visible", "true");
+  });
+
+  describe("parking", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.mocked(invoke).mockClear();
+    });
+    afterEach(() => {
+      vi.mocked(invoke).mockResolvedValue({ harnesses: [] });
+      vi.useRealTimers();
+    });
+
+    const parkCalls = (): unknown[][] =>
+      vi.mocked(invoke).mock.calls.filter(([command]) => command === "terminal_park");
+
+    it("drops a long-hidden agent terminal and remounts it when shown", async () => {
+      vi.mocked(invoke).mockImplementation((command: string) =>
+        Promise.resolve(command === "terminal_park" ? true : { harnesses: [] }),
+      );
+      render(() => <TerminalGrid />);
+      expect(surfaceMounts).toBe(2);
+
+      // Hidden, but not for long enough: flipping views stays free.
+      await vi.advanceTimersByTimeAsync(PARK_HIDDEN_AFTER_MS - 1);
+      expect(parkCalls()).toHaveLength(0);
+      expect(surfaceCleanups).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(parkCalls()).toEqual([["terminal_park", { sessionId: "session-beta" }]]);
+      expect(surfaceCleanups).toBe(1);
+      expect(screen.queryByTestId("terminal-surface-tab-beta")).toBeNull();
+      // The pane the user is looking at is never touched.
+      expect(screen.getByTestId("terminal-surface-tab-alpha")).toBeInTheDocument();
+
+      setActiveProjectSlug("beta");
+      expect(surfaceMounts).toBe(3);
+      expect(screen.getByTestId("terminal-surface-tab-beta")).toHaveAttribute(
+        "data-visible",
+        "true",
+      );
+    });
+
+    it("keeps the terminal when the backend has no live bridge to park", async () => {
+      vi.mocked(invoke).mockImplementation((command: string) =>
+        Promise.resolve(command === "terminal_park" ? false : { harnesses: [] }),
+      );
+      render(() => <TerminalGrid />);
+      await vi.advanceTimersByTimeAsync(PARK_HIDDEN_AFTER_MS);
+      expect(parkCalls()).toHaveLength(1);
+      expect(surfaceCleanups).toBe(0);
+      // …and it is asked again later rather than staying resident forever.
+      await vi.advanceTimersByTimeAsync(PARK_HIDDEN_AFTER_MS);
+      expect(parkCalls()).toHaveLength(2);
+    });
+
+    it("showing a pane before the deadline cancels the park", async () => {
+      render(() => <TerminalGrid />);
+      await vi.advanceTimersByTimeAsync(PARK_HIDDEN_AFTER_MS - 1);
+      setActiveProjectSlug("beta");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(parkCalls().map(([, args]) => args)).not.toContainEqual({ sessionId: "session-beta" });
+    });
   });
 
   it("does not mount dock-only orphan sessions in normal project view", () => {
@@ -388,19 +442,11 @@ describe("TerminalGrid persistent surfaces", () => {
     // dwell gate itself is covered in paneDnD.test.ts).
     __setDragStateForTests({
       sourceId: "cell-source",
-      sourceKind: "codex",
-      sourceLabel: "Codex",
       startPointerX: 0,
       startPointerY: 0,
       targetId: "cell-sibling",
       zone: "right",
-      targetRect: null,
-      snapped: false,
-      snapHystRect: null,
       armed: true,
-      armStartedAtMs: null,
-      armDelayMs: 0,
-      escapedTargetId: null,
     });
 
     // Source surface marks itself as the ghost (CSS ride-along key).
@@ -424,7 +470,8 @@ describe("TerminalGrid persistent surfaces", () => {
     expect(siblingFrame.style.getPropertyValue("--x-pct")).toBe("50%");
   });
 
-  it("toggles snap-target and is-snapped chrome classes when the magnetic snap engages", () => {
+  /** Two same-project codex panes side by side, each with a live session. */
+  function seedSiblings(): void {
     setRuntimeLayout([
       {
         id: "cell-source",
@@ -435,7 +482,10 @@ describe("TerminalGrid persistent surfaces", () => {
         kind: "codex",
         projectSlug: "alpha",
         activeTabId: "tab-source",
-        tabs: [{ id: "tab-source", sessionId: "session-source" }],
+        tabs: [
+          { id: "tab-source", sessionId: "session-source" },
+          { id: "tab-source-2", sessionId: "session-source-2" },
+        ],
       },
       {
         id: "cell-sibling",
@@ -449,92 +499,114 @@ describe("TerminalGrid persistent surfaces", () => {
         tabs: [{ id: "tab-sibling", sessionId: "session-sibling" }],
       },
     ]);
-    setTerminals([
-      {
-        session_id: "session-source",
+    setTerminals(
+      ["session-source", "session-source-2", "session-sibling"].map((session_id, i) => ({
+        session_id,
         project_slug: "alpha",
         worktree_id: null,
-        kind: "codex",
-        created_unix: 1,
+        kind: "codex" as const,
+        created_unix: i + 1,
+      })),
+    );
+  }
+
+  it("projects an externally driven preview onto every pane, the source's slot included", () => {
+    seedSiblings();
+    render(() => <TerminalGrid />);
+    const sourceFrame = frameOf("tab-source");
+    const siblingFrame = frameOf("tab-sibling");
+
+    // The native grid's drag settled on the sibling's right edge.
+    setExternalDragPreview({
+      sourceId: "cell-source",
+      targetId: "cell-sibling",
+      zone: "right",
+      detach: null,
+    });
+    expect(siblingFrame.style.getPropertyValue("--x-pct")).toBe("0%");
+    expect(sourceFrame.style.getPropertyValue("--x-pct")).toBe("50%");
+    expect(sourceFrame.style.getPropertyValue("--w-pct")).toBe("50%");
+    // Not a web drag: nothing is lifted or ghosted on the web side.
+    expect(sourceFrame.dataset.dragging).toBe("false");
+    expect(sourceFrame.classList.contains("surface-dragging-source")).toBe(false);
+
+    clearExternalDragPreview();
+    expect(siblingFrame.style.getPropertyValue("--x-pct")).toBe("50%");
+    expect(sourceFrame.style.getPropertyValue("--x-pct")).toBe("0%");
+  });
+
+  it("previews a tab detach by opening a slot for the new pane", () => {
+    seedSiblings();
+    render(() => <TerminalGrid />);
+    const sourceFrame = frameOf("tab-source");
+    const siblingFrame = frameOf("tab-sibling");
+
+    // A tab of `cell-source` dragged onto the sibling's bottom edge.
+    setExternalDragPreview({
+      sourceId: "cell-detached",
+      targetId: "cell-sibling",
+      zone: "bottom",
+      detach: { fromPaneId: "cell-source", tabId: "tab-source-2" },
+    });
+    // The sibling yields its lower half; the pane the tab leaves stays put.
+    expect(siblingFrame.style.getPropertyValue("--h-pct")).toBe("50%");
+    expect(sourceFrame.style.getPropertyValue("--x-pct")).toBe("0%");
+    expect(sourceFrame.style.getPropertyValue("--h-pct")).toBe("100%");
+  });
+
+  it("starts a review from the pane header's review button", () => {
+    seedSiblings();
+    render(() => <TerminalGrid />);
+    const header = screen.getByTestId("pane-header-cell-source");
+    fireEvent.click(within(header).getByTitle("Review this session"));
+
+    expect(pendingReviewPicker()).toEqual({
+      cellId: "cell-source",
+      reviewedSessionId: "session-source",
+      reviewedKind: "codex",
+    });
+    expect(screen.getByTestId("review-picker-overlay")).toBeInTheDocument();
+    // It takes the keyboard: its first control, the chosen harness, is focused.
+    expect(document.activeElement).toHaveAttribute("role", "radio");
+    expect(document.activeElement).toHaveAttribute("aria-checked", "true");
+    // The picker has the pane to itself while it is open.
+    expect(maximizedPaneId()).toBe("cell-source");
+
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(pendingReviewPicker()).toBeNull();
+    expect(screen.queryByTestId("review-picker-overlay")).toBeNull();
+    expect(maximizedPaneId()).toBeNull();
+  });
+
+  it("offers the review button only on agent panes whose active tab has a session", () => {
+    setRuntimeLayout([
+      {
+        id: "cell-shell",
+        x: 0,
+        y: 0,
+        w: LAYOUT_UNIT / 2,
+        h: LAYOUT_UNIT,
+        kind: "shell",
+        activeTabId: "tab-shell",
+        tabs: [{ id: "tab-shell", sessionId: "session-shell" }],
       },
       {
-        session_id: "session-sibling",
-        project_slug: "alpha",
-        worktree_id: null,
+        id: "cell-fresh",
+        x: LAYOUT_UNIT / 2,
+        y: 0,
+        w: LAYOUT_UNIT / 2,
+        h: LAYOUT_UNIT,
         kind: "codex",
-        created_unix: 2,
+        projectSlug: "alpha",
+        activeTabId: "tab-fresh",
+        tabs: [{ id: "tab-fresh" }],
       },
     ]);
-
-    const { container } = render(() => <TerminalGrid />);
-
-    // The chrome layer's frame is a `.terminal-chrome-frame` (LeafFrame).
-    // Both chrome and surface frames carry `data-cell-id`, so the selector
-    // must scope to the chrome class to disambiguate.
-    function chromeFrameFor(cellId: string): HTMLElement {
-      const el = container.querySelector(`.terminal-chrome-frame[data-cell-id="${cellId}"]`);
-      if (!el) throw new Error(`no chrome frame for ${cellId}`);
-      return el as HTMLElement;
+    render(() => <TerminalGrid />);
+    for (const cell of ["cell-shell", "cell-fresh"]) {
+      const header = screen.getByTestId(`pane-header-${cell}`);
+      expect(within(header).queryByTitle("Review this session")).toBeNull();
     }
-    const sourceChrome = chromeFrameFor("cell-source");
-    const siblingChrome = chromeFrameFor("cell-sibling");
-    const sourceSurface = screen
-      .getByTestId("terminal-surface-tab-source")
-      .closest(".terminal-surface-frame") as HTMLElement;
-
-    // Pre-snap baseline.
-    expect(sourceChrome.classList.contains("is-snapped")).toBe(false);
-    expect(sourceSurface.classList.contains("is-snapped")).toBe(false);
-    expect(siblingChrome.classList.contains("pane-review-snap-target")).toBe(false);
-    expect(screen.queryByTestId("review-snap-overlay")).toBeNull();
-
-    // Drive the snap state: the user has dragged source onto sibling and
-    // the magnetic snap is engaged. The chrome should now mark sibling as
-    // the snap target, source as snapped, and render the overlay.
-    __setDragStateForTests({
-      sourceId: "cell-source",
-      sourceKind: "codex",
-      sourceLabel: "Codex",
-      startPointerX: 0,
-      startPointerY: 0,
-      targetId: "cell-sibling",
-      zone: "center",
-      targetRect: new DOMRect(500, 0, 500, 1000),
-      snapped: true,
-      snapHystRect: new DOMRect(452, -48, 596, 1096),
-      armed: true,
-      armStartedAtMs: null,
-      armDelayMs: 0,
-      escapedTargetId: null,
-    });
-
-    expect(sourceChrome.classList.contains("is-snapped")).toBe(true);
-    expect(sourceSurface.classList.contains("is-snapped")).toBe(true);
-    expect(siblingChrome.classList.contains("pane-review-snap-target")).toBe(true);
-    expect(screen.getByTestId("review-snap-overlay")).toBeInTheDocument();
-
-    // Releasing the snap (still mid-drag, just unsnapped) clears all three.
-    __setDragStateForTests({
-      sourceId: "cell-source",
-      sourceKind: "codex",
-      sourceLabel: "Codex",
-      startPointerX: 0,
-      startPointerY: 0,
-      targetId: null,
-      zone: null,
-      targetRect: null,
-      snapped: false,
-      snapHystRect: null,
-      armed: false,
-      armStartedAtMs: null,
-      armDelayMs: 0,
-      escapedTargetId: null,
-    });
-
-    expect(sourceChrome.classList.contains("is-snapped")).toBe(false);
-    expect(sourceSurface.classList.contains("is-snapped")).toBe(false);
-    expect(siblingChrome.classList.contains("pane-review-snap-target")).toBe(false);
-    expect(screen.queryByTestId("review-snap-overlay")).toBeNull();
   });
 
   it("derives pane-active state from focus without re-running the projector", () => {

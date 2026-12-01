@@ -76,8 +76,4 @@ describe("landingLabel", () => {
     expect(landingLabel("left", true)).toBe("New column");
     expect(landingLabel("bottom", true)).toBe("New row");
   });
-
-  it("returns empty for the center (review) zone", () => {
-    expect(landingLabel("center", false)).toBe("");
-  });
 });

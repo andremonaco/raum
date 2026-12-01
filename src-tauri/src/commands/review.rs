@@ -1,7 +1,7 @@
 //! Cross-harness review feature commands.
 //!
-//! The frontend orchestrates the actual pane swap (kill the source pane,
-//! re-spawn a new harness in its grid cell). The backend's job is split in
+//! The frontend spawns the reviewer as a new pane next to the reviewed one,
+//! with the harness and model the user picked. The backend's job is split in
 //! two thin commands:
 //!
 //! 1. [`prepare_review`] — gathers the inputs (prompt log, git diff, branch,
@@ -40,8 +40,7 @@ pub struct ReviewSpawnPayload {
     /// frontend forwards this verbatim into `terminal_spawn`'s
     /// `initial_prompt` field.
     pub initial_prompt: String,
-    /// Harness kind to spawn for the reviewer pane (= the original
-    /// reviewer pane's kind).
+    /// Harness kind to spawn for the reviewer pane (echoes the request).
     pub reviewer_kind: AgentKind,
     /// Project + worktree the reviewer should run in. **Same as the
     /// reviewed pane's worktree** — the whole point of the feature is
@@ -51,26 +50,21 @@ pub struct ReviewSpawnPayload {
     /// Echoed back so the frontend can pair the response with the
     /// session it should associate as "reviewed".
     pub reviewed_session_id: String,
-    /// Reviewer's existing session id, returned for symmetry with
-    /// `reviewed_session_id`. The frontend kills this session before
-    /// spawning the new one.
-    pub reviewer_session_id: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareReviewArgs {
-    /// The pane being dragged onto another pane. Becomes the new reviewer.
-    pub reviewer_session_id: String,
-    /// The pane being dropped on. Its work will be reviewed.
+    /// The session whose work will be reviewed.
     pub reviewed_session_id: String,
+    /// Harness the reviewer will run, as picked by the user. Not a shell.
+    pub reviewer_kind: AgentKind,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordReviewLinkArgs {
-    /// Session id of the freshly spawned reviewer harness (post-spawn,
-    /// not the dragged-source's old id).
+    /// Session id of the freshly spawned reviewer harness.
     pub reviewer_session_id: String,
     /// Session id of the harness being reviewed.
     pub reviewed_session_id: String,
@@ -106,39 +100,30 @@ pub async fn prepare_review<R: Runtime>(
     state: State<'_, AppHandleState>,
     args: PrepareReviewArgs,
 ) -> Result<ReviewSpawnPayload, String> {
-    if args.reviewer_session_id == args.reviewed_session_id {
-        return Err("Cannot review a pane against itself.".to_string());
+    let reviewer_kind = args.reviewer_kind;
+    if reviewer_kind == AgentKind::Shell {
+        return Err("A plain shell can't review another harness.".to_string());
     }
 
     // Snapshot identity + per-pane metadata under the registry lock, then
     // drop it before doing I/O. We never await while holding the lock.
-    let (reviewer_kind, reviewed_kind, reviewed_project_slug, reviewed_worktree_id) = {
+    let (reviewed_kind, reviewed_project_slug, reviewed_worktree_id) = {
         let reg = state
             .terminals
             .lock()
             .map_err(|e| format!("terminals lock: {e}"))?;
-        let reviewer = reg
-            .item(&args.reviewer_session_id)
-            .ok_or_else(|| "Reviewer pane no longer exists.".to_string())?;
         let reviewed = reg
             .item(&args.reviewed_session_id)
             .ok_or_else(|| "Reviewed pane no longer exists.".to_string())?;
         (
-            reviewer.kind,
             reviewed.kind,
             reviewed.project_slug.clone(),
             reviewed.worktree_id.clone(),
         )
     };
 
-    if reviewer_kind == AgentKind::Shell {
-        return Err("A plain shell can't review another harness.".to_string());
-    }
     if reviewed_kind == AgentKind::Shell {
-        return Err(
-            "A plain shell pane has no recorded prompts to review. Drop on a harness pane instead."
-                .to_string(),
-        );
+        return Err("A plain shell pane has no recorded prompts to review.".to_string());
     }
     let Some(project_slug) = reviewed_project_slug else {
         return Err("Reviewed pane has no associated project.".to_string());
@@ -184,7 +169,7 @@ pub async fn prepare_review<R: Runtime>(
         reviewed_harness: harness_display_name(reviewed_kind),
     });
     debug!(
-        reviewer_session_id = %args.reviewer_session_id,
+        ?reviewer_kind,
         reviewed_session_id = %args.reviewed_session_id,
         files = files_changed.len(),
         brief_bytes = initial_prompt.len(),
@@ -197,7 +182,6 @@ pub async fn prepare_review<R: Runtime>(
         project_slug,
         worktree_id: reviewed_worktree_id,
         reviewed_session_id: args.reviewed_session_id,
-        reviewer_session_id: args.reviewer_session_id,
     })
 }
 
@@ -281,9 +265,8 @@ pub fn clear_review_link<R: Runtime>(
 
 /// Return the *first* user prompt of the harness session running in the
 /// given pane, or `None` if it can't be read. Used by the prompt-overlay
-/// banner (Task + Latest) and the cross-harness review snap overlay to
-/// show the original task the session was asked to perform — not whatever
-/// the user typed most recently.
+/// banner (Task + Latest) to show the original task the session was asked
+/// to perform — not whatever the user typed most recently.
 ///
 /// Resolution order:
 ///
@@ -642,6 +625,17 @@ mod tests {
         let dir = tempdir().unwrap();
         init_repo(dir.path());
         assert!(git_uncommitted_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn prepare_review_args_take_the_reviewer_kind() {
+        let args: PrepareReviewArgs = serde_json::from_value(serde_json::json!({
+            "reviewedSessionId": "raum-a",
+            "reviewerKind": "claude-code",
+        }))
+        .expect("args");
+        assert_eq!(args.reviewed_session_id, "raum-a");
+        assert_eq!(args.reviewer_kind, AgentKind::ClaudeCode);
     }
 
     #[test]

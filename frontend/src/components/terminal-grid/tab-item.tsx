@@ -1,22 +1,15 @@
-import { Component, For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { Component, Show, createEffect, createSignal } from "solid-js";
 
-import { type AgentKind } from "../../lib/agentKind";
 import { formatPromptPreview } from "../../lib/promptPreview";
 import { resolveDisplayedTabLabel } from "../../lib/terminalTabLabel";
 import { agentStore, isAcknowledgedReactive } from "../../stores/agentStore";
 import type { AgentState } from "../../stores/agentStore";
-import {
-  runtimeLayoutStore,
-  setActiveTabId,
-  setTabLabel,
-  type CellTab,
-} from "../../stores/runtimeLayoutStore";
+import { setActiveTabId, setTabLabel, type CellTab } from "../../stores/runtimeLayoutStore";
 import { terminalStore } from "../../stores/terminalStore";
 import { HARNESS_ICONS } from "../icons";
 import { Tooltip, TooltipPortal, TooltipTrigger } from "../ui/tooltip";
-import { KIND_LABELS } from "./constants";
 import { CloseGlyph } from "./glyphs";
-import { startReviewFromDrop } from "./review-spawn";
+import { startReview } from "./review-spawn";
 import { TabTooltipContent } from "./tab-tooltip";
 
 export const TabItem: Component<{
@@ -30,32 +23,9 @@ export const TabItem: Component<{
   const [menuOpen, setMenuOpen] = createSignal(false);
   const [menuX, setMenuX] = createSignal(0);
   const [menuY, setMenuY] = createSignal(0);
-  // "main" shows Rename + Review with → ; "review" shows the picker.
-  const [menuMode, setMenuMode] = createSignal<"main" | "review">("main");
-
-  /** Other open agent panes (excluding this tab's own pane and shells). The
-   *  context menu's "Review with →" submenu lists these as targets. Gated on
-   *  `menuOpen` so a closed menu (i.e. every tab, nearly always) doesn't walk
-   *  the whole cell list on every layout change. */
-  const reviewCandidates = createMemo<Array<{ cellId: string; kind: AgentKind; label: string }>>(
-    () => {
-      const out: Array<{ cellId: string; kind: AgentKind; label: string }> = [];
-      if (!menuOpen()) return out;
-      runtimeLayoutStore.cells.forEach((cell, idx) => {
-        if (cell.id === props.cellId) return;
-        if (cell.kind === "empty" || cell.kind === "shell") return;
-        const sessionId = cell.tabs.find((t) => t.id === cell.activeTabId)?.sessionId;
-        if (!sessionId) return; // can't review a pane that hasn't spawned yet
-        const harnessLabel = KIND_LABELS[cell.kind] ?? cell.kind;
-        out.push({
-          cellId: cell.id,
-          kind: cell.kind as AgentKind,
-          label: `P${idx} · ${harnessLabel}`,
-        });
-      });
-      return out;
-    },
-  );
+  /** An agent tab with a session can be reviewed (`startReview`). */
+  const reviewable = () =>
+    props.kind !== "shell" && props.kind !== "empty" && !!props.tab.sessionId;
   const [editing, setEditing] = createSignal(false);
   const [draft, setDraft] = createSignal("");
   const tabLabel = () => resolveDisplayedTabLabel(props.tab);
@@ -110,18 +80,16 @@ export const TabItem: Component<{
     e.stopPropagation();
     setMenuX(e.clientX);
     setMenuY(e.clientY);
-    setMenuMode("main");
     setMenuOpen(true);
   }
 
   function closeMenu() {
     setMenuOpen(false);
-    setMenuMode("main");
   }
 
-  function pickReviewTarget(targetCellId: string) {
+  function review() {
     closeMenu();
-    void startReviewFromDrop(props.cellId, targetCellId);
+    startReview(props.cellId, props.tab.id);
   }
 
   function startRename() {
@@ -225,59 +193,22 @@ export const TabItem: Component<{
             onMouseLeave={closeMenu}
             onClick={(e) => e.stopPropagation()}
           >
-            <Show when={menuMode() === "main"}>
+            <button
+              type="button"
+              class="block w-full rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground"
+              onClick={startRename}
+            >
+              Rename…
+            </button>
+            <Show when={reviewable()}>
               <button
                 type="button"
                 class="block w-full rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground"
-                onClick={startRename}
+                title="Review this session"
+                onClick={review}
               >
-                Rename…
+                Review…
               </button>
-              <Show when={props.kind !== "shell" && props.kind !== "empty"}>
-                <button
-                  type="button"
-                  class="flex w-full items-center justify-between rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground disabled:opacity-50"
-                  disabled={reviewCandidates().length === 0}
-                  onClick={() => setMenuMode("review")}
-                  title={
-                    reviewCandidates().length === 0
-                      ? "No other harness panes are open"
-                      : "Pick a pane whose work this harness should review"
-                  }
-                >
-                  <span>Review with</span>
-                  <span aria-hidden="true">→</span>
-                </button>
-              </Show>
-            </Show>
-            <Show when={menuMode() === "review"}>
-              <div class="mb-1 flex items-center justify-between px-2 py-1 text-foreground-subtle">
-                <button
-                  type="button"
-                  class="hover:text-foreground"
-                  onClick={() => setMenuMode("main")}
-                  aria-label="Back"
-                >
-                  ←
-                </button>
-                <span class="text-[10px] uppercase tracking-wide">Review which pane?</span>
-                <span aria-hidden="true" class="w-3" />
-              </div>
-              <For each={reviewCandidates()}>
-                {(c) => {
-                  const Icon = HARNESS_ICONS[c.kind as keyof typeof HARNESS_ICONS];
-                  return (
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground"
-                      onClick={() => pickReviewTarget(c.cellId)}
-                    >
-                      {Icon ? <Icon class="h-3 w-3 shrink-0" /> : null}
-                      <span class="truncate">{c.label}</span>
-                    </button>
-                  );
-                }}
-              </For>
             </Show>
           </div>
         </Show>

@@ -5,6 +5,8 @@ mod cli_worktree;
 mod commands;
 mod git;
 mod keymap;
+#[cfg(target_os = "macos")]
+mod native_term;
 mod notifications;
 mod path_env;
 mod state;
@@ -237,6 +239,16 @@ pub fn run() {
             commands::terminal::terminal_pane_context,
             commands::terminal::terminal_pane_context_batch,
             commands::terminal::terminal_capture_history,
+            commands::terminal::terminal_park,
+            commands::terminal::terminal_open_external,
+            #[cfg(target_os = "macos")]
+            native_term::native_grid_available,
+            #[cfg(target_os = "macos")]
+            native_term::native_grid_apply,
+            #[cfg(target_os = "macos")]
+            native_term::native_grid_set_overlays,
+            #[cfg(target_os = "macos")]
+            native_term::native_grid_destroy,
             commands::terminal::terminal_reap_stale,
             commands::terminal::terminal_kill_orphans,
             commands::terminal::terminal_reconcile,

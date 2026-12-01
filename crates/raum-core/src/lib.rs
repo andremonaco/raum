@@ -6,6 +6,7 @@ pub mod agent_state;
 pub mod config;
 pub mod config_io;
 pub mod harness;
+pub mod layout;
 pub mod logging;
 pub mod paths;
 pub mod prereqs;

@@ -190,6 +190,16 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
     // clone per output chunk.
     let activity_for_data = session_activity.slot(&session_id);
     let activity_session_id = session_id.clone();
+    // A new bridge always means a terminal is (re)attaching in the webview, so
+    // it starts delivering — this is the only way a parked session un-parks.
+    let delivery_parked = app
+        .state::<AppHandleState>()
+        .output_delivery
+        .flag(&session_id);
+    delivery_parked.store(false, Ordering::Relaxed);
+    // A session drawn by the native grid gets its bytes directly (`native_term.rs`).
+    #[cfg(target_os = "macos")]
+    let native_view = crate::native_term::slot(&session_id);
     let mut osc9_parser = (kind == AgentKind::Codex).then(Osc9Parser::new);
     let pane_context_dirty_for_data = pane_context_dirty_tx;
 
@@ -230,6 +240,23 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
             activity_for_data.touch();
             if let Some(tx) = pane_context_dirty_for_data.as_ref() {
                 let _ = tx.try_send(());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let native_id = native_view.load(Ordering::Relaxed);
+                if native_id != 0 {
+                    // The native view is the terminal for this session: the
+                    // bytes go to it and nowhere else. Sending them to the
+                    // webview too would have its covered terminal parse every
+                    // frame on the UI thread for nothing.
+                    crate::native_term::feed(native_id, &bytes);
+                    return true;
+                }
+            }
+            // Parked: everything above still ran (activity, OSC 9, pane
+            // context), but no terminal exists in the webview to draw this.
+            if delivery_parked.load(Ordering::Relaxed) {
+                return true;
             }
             // Fail-loud send: if the WebView's `Channel<Raw>` is gone
             // (component unmount, page reload, app shutdown), the
