@@ -1,17 +1,69 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <!--
     RaumLogo mark - foreground layer of the macOS 26 Liquid Glass icon.
-    Dark mini mark (#141418) on transparent: square + 3 rays, mirrored so
+    Dark extruded mini mark on transparent: square + 3 rays, mirrored so
     the rays fan out from the top-left corner, tilted +10 deg, placed
-    top-left with a 14% gap. The background layer supplies the light
-    (#f5f5f5) fill; macOS handles squircle shape and glass material.
+    top-left with a 15% gap at 48% of the canvas. Same extrusion as
+    icon-source.svg minus the long cast shadow (macOS adds the layer
+    shadow). The background layer supplies the light tile; macOS handles
+    squircle shape and glass material.
     Placement maps the 100-unit design box onto the full 1024 canvas.
   -->
-  <g transform="translate(137.2 137.2) scale(3.277) rotate(10 50 50) translate(100 0) scale(-1 1)"
-     stroke="#141418" stroke-width="13" fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="2" y="2" width="96" height="96"/>
-    <line x1="98" y1="2" x2="2" y2="50"/>
-    <line x1="98" y1="2" x2="2" y2="98"/>
-    <line x1="98" y1="2" x2="50" y2="98"/>
-  </g>
+  <defs>
+    <!-- The glyph: square + 3 rays, mirrored so the rays fan from the
+         top-left corner, tilted +10 deg. Every layer below reuses it. -->
+    <g id="glyph" transform="translate(153.6 153.6) scale(4.92) rotate(10 50 50) translate(100 0) scale(-1 1)"
+       stroke-width="12" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2" width="96" height="96"/>
+      <line x1="98" y1="2" x2="2" y2="50"/>
+      <line x1="98" y1="2" x2="2" y2="98"/>
+      <line x1="98" y1="2" x2="50" y2="98"/>
+    </g>
+    <!-- Top face: lit from the ray origin (glyph-local coordinates). -->
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="98" y1="2" x2="2" y2="98">
+      <stop offset="0" stop-color="#3d3d4a"/>
+      <stop offset="0.45" stop-color="#1b1b21"/>
+      <stop offset="1" stop-color="#0b0b0e"/>
+    </linearGradient>
+    <filter id="contact" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <feGaussianBlur stdDeviation="7.17"/>
+    </filter>
+  </defs>
+  <g filter="url(#contact)" opacity="0.4"><use href="#glyph" transform="translate(41.78 45.26)" stroke="#0c0c14"/></g>
+  <!-- Extrusion walls, base (lit) up to just under the face. -->
+  <use href="#glyph" transform="translate(34.82 34.82)" stroke="#9a9aa8"/>
+  <use href="#glyph" transform="translate(33.79 33.79)" stroke="#9797a5"/>
+  <use href="#glyph" transform="translate(32.77 32.77)" stroke="#9595a3"/>
+  <use href="#glyph" transform="translate(31.74 31.74)" stroke="#9292a0"/>
+  <use href="#glyph" transform="translate(30.72 30.72)" stroke="#90909e"/>
+  <use href="#glyph" transform="translate(29.7 29.7)" stroke="#8d8d9b"/>
+  <use href="#glyph" transform="translate(28.67 28.67)" stroke="#8b8b98"/>
+  <use href="#glyph" transform="translate(27.65 27.65)" stroke="#888896"/>
+  <use href="#glyph" transform="translate(26.62 26.62)" stroke="#868693"/>
+  <use href="#glyph" transform="translate(25.6 25.6)" stroke="#838391"/>
+  <use href="#glyph" transform="translate(24.58 24.58)" stroke="#81818e"/>
+  <use href="#glyph" transform="translate(23.55 23.55)" stroke="#7e7e8c"/>
+  <use href="#glyph" transform="translate(22.53 22.53)" stroke="#7c7c89"/>
+  <use href="#glyph" transform="translate(21.5 21.5)" stroke="#797986"/>
+  <use href="#glyph" transform="translate(20.48 20.48)" stroke="#777784"/>
+  <use href="#glyph" transform="translate(19.46 19.46)" stroke="#747481"/>
+  <use href="#glyph" transform="translate(18.43 18.43)" stroke="#72727f"/>
+  <use href="#glyph" transform="translate(17.41 17.41)" stroke="#6f6f7c"/>
+  <use href="#glyph" transform="translate(16.38 16.38)" stroke="#6c6c79"/>
+  <use href="#glyph" transform="translate(15.36 15.36)" stroke="#6a6a77"/>
+  <use href="#glyph" transform="translate(14.34 14.34)" stroke="#676774"/>
+  <use href="#glyph" transform="translate(13.31 13.31)" stroke="#656572"/>
+  <use href="#glyph" transform="translate(12.29 12.29)" stroke="#62626f"/>
+  <use href="#glyph" transform="translate(11.26 11.26)" stroke="#60606c"/>
+  <use href="#glyph" transform="translate(10.24 10.24)" stroke="#5d5d6a"/>
+  <use href="#glyph" transform="translate(9.22 9.22)" stroke="#5b5b67"/>
+  <use href="#glyph" transform="translate(8.19 8.19)" stroke="#585865"/>
+  <use href="#glyph" transform="translate(7.17 7.17)" stroke="#565662"/>
+  <use href="#glyph" transform="translate(6.14 6.14)" stroke="#535360"/>
+  <use href="#glyph" transform="translate(5.12 5.12)" stroke="#51515d"/>
+  <use href="#glyph" transform="translate(4.1 4.1)" stroke="#4e4e5a"/>
+  <use href="#glyph" transform="translate(3.07 3.07)" stroke="#4c4c58"/>
+  <use href="#glyph" transform="translate(2.05 2.05)" stroke="#494955"/>
+  <use href="#glyph" transform="translate(1.02 1.02)" stroke="#474753"/>
+  <use href="#glyph" stroke="url(#face)"/>
 </svg>

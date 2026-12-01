@@ -5,17 +5,81 @@
     continuous-curvature squircle (figma-squircle, cornerSmoothing 0.6)
     to match the Big Sur+ system mask.
     Mark: dark mini logo (square + 3 rays), mirrored so rays fan from the
-    top-left corner, tilted +10 deg, 14% gap to top/left tile edges.
+    top-left corner, tilted +10 deg, 15% gap to top/left tile edges, 48%
+    of the tile. It is extruded out of the tile: the face stays put, the
+    walls run 3.4 units down-right to the base, and a contact + cast
+    shadow land on the tile beyond that.
     The 100-unit design box maps onto the 824px squircle (factor 8.24).
   -->
-  <g transform="translate(100 100)">
-    <path fill="#f5f5f5" d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/>
-    <g transform="scale(8.24) translate(13.4 13.4) scale(0.32) rotate(10 50 50) translate(100 0) scale(-1 1)"
-       stroke="#141418" stroke-width="13" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6e6ec"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.3" cy="0.25" r="0.8">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="clip"><path d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/></clipPath>
+    <!-- The glyph: square + 3 rays, mirrored so the rays fan from the
+         top-left corner, tilted +10 deg. Every layer below reuses it. -->
+    <g id="glyph" transform="translate(123.6 123.6) scale(3.96) rotate(10 50 50) translate(100 0) scale(-1 1)"
+       stroke-width="12" fill="none" stroke-linecap="round" stroke-linejoin="round">
       <rect x="2" y="2" width="96" height="96"/>
       <line x1="98" y1="2" x2="2" y2="50"/>
       <line x1="98" y1="2" x2="2" y2="98"/>
       <line x1="98" y1="2" x2="50" y2="98"/>
     </g>
+    <!-- Top face: lit from the ray origin (glyph-local coordinates). -->
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="98" y1="2" x2="2" y2="98">
+      <stop offset="0" stop-color="#3d3d4a"/>
+      <stop offset="0.45" stop-color="#1b1b21"/>
+      <stop offset="1" stop-color="#0b0b0e"/>
+    </linearGradient>
+    <filter id="contact" filterUnits="userSpaceOnUse" x="0" y="0" width="824" height="824">
+      <feGaussianBlur stdDeviation="5.77"/>
+    </filter>
+    <filter id="cast" filterUnits="userSpaceOnUse" x="0" y="0" width="824" height="824">
+      <feGaussianBlur stdDeviation="18.13"/>
+    </filter>
+  </defs>
+  <g transform="translate(100 100)">
+    <path fill="url(#tile)" d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/>
+    <path fill="url(#glow)" d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/>
+    <g clip-path="url(#clip)">
+      <g filter="url(#cast)" opacity="0.22"><use href="#glyph" transform="translate(64.44 81.25)" stroke="#14142a"/></g>
+      <g filter="url(#contact)" opacity="0.4"><use href="#glyph" transform="translate(33.62 36.42)" stroke="#0c0c14"/></g>
+      <!-- Extrusion walls, base (lit) up to just under the face. -->
+      <use href="#glyph" transform="translate(28.02 28.02)" stroke="#9a9aa8"/>
+      <use href="#glyph" transform="translate(27.02 27.02)" stroke="#9797a5"/>
+      <use href="#glyph" transform="translate(26.01 26.01)" stroke="#9494a2"/>
+      <use href="#glyph" transform="translate(25.01 25.01)" stroke="#91919f"/>
+      <use href="#glyph" transform="translate(24.01 24.01)" stroke="#8e8e9b"/>
+      <use href="#glyph" transform="translate(23.01 23.01)" stroke="#8b8b98"/>
+      <use href="#glyph" transform="translate(22.01 22.01)" stroke="#888895"/>
+      <use href="#glyph" transform="translate(21.01 21.01)" stroke="#848492"/>
+      <use href="#glyph" transform="translate(20.01 20.01)" stroke="#81818f"/>
+      <use href="#glyph" transform="translate(19.01 19.01)" stroke="#7e7e8c"/>
+      <use href="#glyph" transform="translate(18.01 18.01)" stroke="#7b7b89"/>
+      <use href="#glyph" transform="translate(17.01 17.01)" stroke="#787885"/>
+      <use href="#glyph" transform="translate(16.01 16.01)" stroke="#757582"/>
+      <use href="#glyph" transform="translate(15.01 15.01)" stroke="#72727f"/>
+      <use href="#glyph" transform="translate(14.01 14.01)" stroke="#6f6f7c"/>
+      <use href="#glyph" transform="translate(13.01 13.01)" stroke="#6c6c79"/>
+      <use href="#glyph" transform="translate(12.01 12.01)" stroke="#696976"/>
+      <use href="#glyph" transform="translate(11.01 11.01)" stroke="#666673"/>
+      <use href="#glyph" transform="translate(10.01 10.01)" stroke="#63636f"/>
+      <use href="#glyph" transform="translate(9.01 9.01)" stroke="#60606c"/>
+      <use href="#glyph" transform="translate(8 8)" stroke="#5d5d69"/>
+      <use href="#glyph" transform="translate(7 7)" stroke="#5a5a66"/>
+      <use href="#glyph" transform="translate(6 6)" stroke="#565663"/>
+      <use href="#glyph" transform="translate(5 5)" stroke="#535360"/>
+      <use href="#glyph" transform="translate(4 4)" stroke="#50505d"/>
+      <use href="#glyph" transform="translate(3 3)" stroke="#4d4d59"/>
+      <use href="#glyph" transform="translate(2 2)" stroke="#4a4a56"/>
+      <use href="#glyph" transform="translate(1 1)" stroke="#474753"/>
+      <use href="#glyph" stroke="url(#face)"/>
+    </g>
+    <path fill="none" stroke="#000000" stroke-opacity="0.06" stroke-width="2" d="M 527.36 0 c 103.8337 0 155.7506 0 195.4098 20.2074 a 185.4 185.4 0 0 1 81.0228 81.0228 c 20.2074 39.6592 20.2074 91.5761 20.2074 195.4098 L 824 527.36 c 0 103.8337 0 155.7506 -20.2074 195.4098 a 185.4 185.4 0 0 1 -81.0228 81.0228 c -39.6592 20.2074 -91.5761 20.2074 -195.4098 20.2074 L 296.64 824 c -103.8337 0 -155.7506 0 -195.4098 -20.2074 a 185.4 185.4 0 0 1 -81.0228 -81.0228 c -20.2074 -39.6592 -20.2074 -91.5761 -20.2074 -195.4098 L 0 296.64 c 0 -103.8337 0 -155.7506 20.2074 -195.4098 a 185.4 185.4 0 0 1 81.0228 -81.0228 c 39.6592 -20.2074 91.5761 -20.2074 195.4098 -20.2074 Z"/>
   </g>
 </svg>

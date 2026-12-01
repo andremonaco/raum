@@ -65,6 +65,7 @@ import { toggleSidebarHidden } from "../lib/sidebarVisibility";
 import { setPreviewOnboarding } from "../lib/devOnboardingPreview";
 import { closeSpotlight, setTopBarQuery, spotlightOpen } from "../lib/spotlightState";
 import { AddProjectModal } from "./add-project-modal";
+import { Doppel } from "./doppel";
 import { KeymapSettingsModal } from "./keymap-settings-modal";
 import { SettingsModal } from "./settings-modal";
 import type { SectionId } from "./settings-modal/types";
@@ -1257,7 +1258,7 @@ export const TopRow: Component = () => {
           </Scrollable>
         </div>
 
-        {/* RIGHT — search input + status counters */}
+        {/* RIGHT — search, broadcast status, and companion */}
         <div
           data-tauri-drag-region
           ref={(el) => (rightSectionRef = el)}
@@ -1311,6 +1312,7 @@ export const TopRow: Component = () => {
               <span class="tabular-nums">{broadcastMemberIds().length}</span>
             </button>
           </Show>
+          <Doppel />
         </div>
       </header>
 

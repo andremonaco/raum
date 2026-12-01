@@ -1,0 +1,489 @@
+/**
+ * Doppel's rig: a pure function from time to pose.
+ *
+ * Doppel is an x² — a chunky x whose two lower strokes are legs and whose two
+ * upper strokes are arms, wearing a small 2 as a cap on its upper-right arm
+ * tip. The routine it loops through:
+ *
+ *   idle        breathes, blinks, glances around
+ *   3.0 – 3.8   a happy jump; the cap keeps going when the x comes back down
+ *   3.5 – 4.9   the cap tumbles, lands to the right, bounces twice and rocks
+ *               to rest; the x pats its bare arm tip, then spots the cap
+ *   5.5 – 6.6   winds up and hops over in two hops
+ *   6.7 – 7.8   bends onto its right foot, flicks the cap into the air with
+ *               its arm and catches it on the way back up
+ *   7.9 – 8.4   a pleased squint and a little wiggle
+ *   8.5 – 9.7   hops home, the cap lagging behind each hop, and settles
+ *
+ * Everything here is plain math so the component only has to write the result
+ * into the DOM once per frame. Coordinates are view-box units (0–112), angles
+ * are degrees, clockwise positive like SVG.
+ */
+
+export const DOPPEL_LOOP_SECONDS = 12;
+/** Where a ping drops into the loop: just before the wind-up for the jump. */
+export const DOPPEL_PING_SECONDS = 2.85;
+
+export const DOPPEL_GROUND = 100.5;
+export const DOPPEL_BODY_STROKE = 19;
+export const DOPPEL_HAT_STROKE = 7;
+/** The 2, drawn around its seat: the point of the foot that rests on the arm tip. */
+export const DOPPEL_HAT_PATH = "M-9.5 -13.7A7.5 7.5 0 1 1 2 -12.7L-7 -3.7H14";
+
+const CENTER = { x: 46, y: 70 };
+const LIMB_LENGTH = 29.7;
+/** Upper-right arm, upper-left arm, lower-right leg, lower-left leg. */
+const LIMB_REST = [-45, -135, 45, 135] as const;
+const FEET = { x: 46, y: DOPPEL_GROUND };
+const RIGHT_FOOT = { x: 67, y: DOPPEL_GROUND };
+const LEFT_FOOT = { x: 25, y: DOPPEL_GROUND };
+/** How the cap sits when worn: lifted off the tip centre and cocked. */
+const HAT_SEAT_LIFT = 9;
+const HAT_WORN_TILT = 10;
+const HAT_REST = { x: 137, rot: 354 };
+/** Where the cap first touches down, and where its first bounce ends. */
+const HAT_LANDING = [126, 133] as const;
+
+export interface DoppelPoint {
+  x: number;
+  y: number;
+}
+
+export interface DoppelPose {
+  /** SVG transform for the group holding the four limbs and the eyes. */
+  body: string;
+  /** Limb tips in body space; every limb starts at `center`. */
+  center: DoppelPoint;
+  limbs: [DoppelPoint, DoppelPoint, DoppelPoint, DoppelPoint];
+  eyes: {
+    /** Offset of both eyes from their home, in body space. */
+    dx: number;
+    dy: number;
+    /** 1 open, 0 shut. */
+    open: number;
+    /** Overall eye scale; above 1 when startled. */
+    size: number;
+  };
+  hat: { x: number; y: number; rot: number; sx: number; sy: number };
+  bodyShadow: { x: number; scale: number; opacity: number };
+  hatShadow: { x: number; scale: number; opacity: number };
+}
+
+type Ease = (u: number) => number;
+type Key = readonly [time: number, value: number, ease?: Ease];
+
+const linear: Ease = (u) => u;
+const easeIn: Ease = (u) => u * u * u;
+const easeOut: Ease = (u) => 1 - (1 - u) ** 3;
+const easeInOut: Ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);
+const easeOutBack: Ease = (u) => 1 + 2.7 * (u - 1) ** 3 + 1.7 * (u - 1) ** 2;
+
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const lerp = (a: number, b: number, u: number) => a + (b - a) * u;
+const rad = (deg: number) => (deg * Math.PI) / 180;
+
+/** Piecewise track; each key's ease shapes the segment that arrives at it. */
+function track(t: number, keys: readonly Key[]): number {
+  const first = keys[0];
+  if (t <= first[0]) return first[1];
+  for (let i = 1; i < keys.length; i++) {
+    const [time, value, ease = easeInOut] = keys[i];
+    if (t <= time) {
+      const [prevTime, prevValue] = keys[i - 1];
+      return lerp(prevValue, value, ease((t - prevTime) / (time - prevTime)));
+    }
+  }
+  return keys[keys.length - 1][1];
+}
+
+/** Raised-cosine bump: 1 at `at`, 0 from `half` seconds away. */
+function bump(t: number, at: number, half: number): number {
+  const d = Math.abs(t - at);
+  return d >= half ? 0 : 0.5 * (1 + Math.cos((Math.PI * d) / half));
+}
+
+/** A spring that has just been struck: starts at 1, rings down to 0. */
+function ring(tau: number, decay: number, frequency: number): number {
+  return tau < 0 ? 0 : Math.exp(-decay * tau) * Math.cos(frequency * tau);
+}
+
+interface Hop {
+  from: number;
+  to: number;
+  height: number;
+}
+
+const JUMP: Hop = { from: 3.25, to: 3.75, height: 15 };
+const STARTLE: Hop = { from: 4.74, to: 4.92, height: 3.5 };
+const HOPS_OUT: Hop[] = [
+  { from: 5.75, to: 6.15, height: 9 },
+  { from: 6.2, to: 6.6, height: 9 },
+];
+const HOPS_HOME: Hop[] = [
+  { from: 8.5, to: 8.9, height: 9 },
+  { from: 8.95, to: 9.35, height: 9 },
+];
+const ALL_HOPS: Hop[] = [JUMP, STARTLE, ...HOPS_OUT, ...HOPS_HOME];
+/** Hops the cap rides along on. */
+const WORN_HOPS: Hop[] = [JUMP, ...HOPS_HOME];
+
+const HAT_DETACH = 3.5;
+const HAT_LAND = 4.25;
+const HAT_BOUNCE_1 = 4.55;
+const HAT_BOUNCE_2 = 4.73;
+const HAT_TOSS = 7.22;
+const HAT_CATCH = 7.8;
+
+/** 0 on the ground, 1 at the top of a hop. */
+function arc(t: number, hop: Hop): number {
+  if (t <= hop.from || t >= hop.to) return 0;
+  const u = (t - hop.from) / (hop.to - hop.from);
+  return 4 * u * (1 - u);
+}
+
+/** Vertical squash and stretch around one hop: crouch, stretch, land, recover. */
+function hopStretch(t: number, hop: Hop): number {
+  const { from, to } = hop;
+  const amount = hop.height / 15;
+  const mid = (from + to) / 2;
+  return (
+    1 +
+    amount *
+      (track(t, [
+        [from - 0.22, 1],
+        [from - 0.05, 0.955, easeOut],
+        [from + 0.07, 1.035, easeOut],
+        [mid, 1, easeInOut],
+        [to - 0.02, 1.025, easeIn],
+        [to + 0.07, 0.945, easeOut],
+        [to + 0.2, 1.015, easeOut],
+        [to + 0.36, 1, easeInOut],
+      ]) -
+        1)
+  );
+}
+
+interface Body {
+  x: number;
+  y: number;
+  lean: number;
+  sx: number;
+  sy: number;
+  /** Per-limb angle offsets from rest. */
+  limbs: [number, number, number, number];
+}
+
+function bodyAt(t: number): Body {
+  const breath = Math.sin((t * 2 * Math.PI) / 2.4);
+  let air = 0;
+  let height = 0;
+  let stretch = 1 + 0.012 * breath;
+  for (const hop of ALL_HOPS) {
+    const a = arc(t, hop);
+    air = Math.max(air, a);
+    height += a * hop.height;
+    stretch *= hopStretch(t, hop);
+  }
+  // Bending down, the flick, and the give when the cap lands.
+  stretch *= track(t, [
+    [6.7, 1],
+    [7.15, 0.96],
+    [7.24, 0.96],
+    [7.42, 1.04, easeOut],
+    [7.7, 1],
+    [HAT_CATCH, 1],
+    [HAT_CATCH + 0.08, 0.955, easeOut],
+    [HAT_CATCH + 0.24, 1.015, easeOut],
+    [HAT_CATCH + 0.4, 1],
+  ]);
+  const sy = clamp(stretch, 0.93, 1.05);
+
+  const x = track(t, [
+    [HOPS_OUT[0].from, 0],
+    [HOPS_OUT[0].to, 16, linear],
+    [HOPS_OUT[1].from, 16],
+    [HOPS_OUT[1].to, 30, linear],
+    [HOPS_HOME[0].from, 30],
+    [HOPS_HOME[0].to, 14, linear],
+    [HOPS_HOME[1].from, 14],
+    [HOPS_HOME[1].to, 0, linear],
+  ]);
+
+  const lean =
+    track(t, [
+      [5.5, 0],
+      [5.72, -7, easeOut],
+      [5.9, 9],
+      [6.6, 9],
+      [6.72, 5],
+      [7.15, 40],
+      [7.25, 40],
+      [7.55, -5, easeOut],
+      [7.8, 0],
+      [8.3, 0],
+      [8.48, 5, easeOut],
+      [8.62, -9],
+      [9.35, -9],
+      [9.5, 4, easeOut],
+      [9.72, 0],
+    ]) +
+    // The pleased wiggle once the cap is back on.
+    4 * Math.sin((t - 7.92) * 22) * bump(t, 8.1, 0.2);
+
+  const sway = 1.6 * breath;
+  const fling = 9 * air;
+  const tuck = 7 * air;
+  // Upper-right arm: pats the bare tip, reaches for the cap, flicks, catches.
+  const reach = track(t, [
+    [4.15, 0],
+    [4.32, -30, easeOut],
+    [4.42, -22],
+    [4.52, -32],
+    [4.62, -22],
+    [4.72, -32],
+    [4.95, 0, easeOutBack],
+    [6.7, 0],
+    [7.15, 40],
+    [7.22, 45, easeIn],
+    [7.4, -18, easeOut],
+    [HAT_CATCH, -4],
+    [HAT_CATCH + 0.08, 11, easeOut],
+    [HAT_CATCH + 0.26, -3, easeOut],
+    [HAT_CATCH + 0.42, 0],
+  ]);
+  // Upper-left arm swings out as a counterweight while bending down.
+  const counter = track(t, [
+    [6.7, 0],
+    [7.15, -24],
+    [7.25, -24],
+    [7.5, 10, easeOut],
+    [7.8, 0],
+  ]);
+  // The left leg lifts off the ground with the bend.
+  const lift = track(t, [
+    [6.75, 0],
+    [7.15, 16],
+    [7.25, 16],
+    [7.6, 0],
+  ]);
+
+  return {
+    x,
+    y: -height,
+    lean,
+    sx: 1 + (1 - sy) * 0.5,
+    sy,
+    limbs: [reach - sway - fling, counter + sway + fling, tuck, lift - tuck],
+  };
+}
+
+function limbTip(index: number, offset: number): DoppelPoint {
+  const angle = rad(LIMB_REST[index] + offset);
+  return {
+    x: CENTER.x + LIMB_LENGTH * Math.cos(angle),
+    y: CENTER.y + LIMB_LENGTH * Math.sin(angle),
+  };
+}
+
+/** Body space to view-box space: squash about the feet, lean on a foot, move. */
+function toWorld(body: Body, p: DoppelPoint): DoppelPoint {
+  const sx = FEET.x + (p.x - FEET.x) * body.sx;
+  const sy = FEET.y + (p.y - FEET.y) * body.sy;
+  const pivot = body.lean >= 0 ? RIGHT_FOOT : LEFT_FOOT;
+  const a = rad(body.lean);
+  const dx = sx - pivot.x;
+  const dy = sy - pivot.y;
+  return {
+    x: pivot.x + dx * Math.cos(a) - dy * Math.sin(a) + body.x,
+    y: pivot.y + dx * Math.sin(a) + dy * Math.cos(a) + body.y,
+  };
+}
+
+function bodyTransform(body: Body): string {
+  const pivot = body.lean >= 0 ? RIGHT_FOOT : LEFT_FOOT;
+  return (
+    `translate(${body.x.toFixed(2)} ${body.y.toFixed(2)}) ` +
+    `rotate(${body.lean.toFixed(2)} ${pivot.x} ${pivot.y}) ` +
+    `translate(${FEET.x} ${FEET.y}) scale(${body.sx.toFixed(4)} ${body.sy.toFixed(4)}) ` +
+    `translate(${-FEET.x} ${-FEET.y})`
+  );
+}
+
+interface HatPose {
+  x: number;
+  y: number;
+  rot: number;
+  sx: number;
+  sy: number;
+}
+
+/** The cap seated on the arm tip, with the lag it picks up from hops. */
+function wornHat(t: number, body: Body): HatPose {
+  const tip = limbTip(0, body.limbs[0]);
+  const seat = toWorld(body, { x: tip.x, y: tip.y - HAT_SEAT_LIFT });
+  let lift = 0;
+  let squash = 0;
+  let lag = 0;
+  for (const hop of WORN_HOPS) {
+    // The cap leaves the tip a beat late and comes down a beat late.
+    lift += 2.2 * arc(t - 0.05, hop);
+    squash += 0.2 * ring(t - hop.to - 0.04, 11, 24);
+    lag += 7 * bump(t, hop.from + 0.08, 0.14) - 6 * ring(t - hop.to - 0.03, 9, 20);
+  }
+  // Direction of travel decides which way the cap trails.
+  const travel = t > HOPS_HOME[0].from - 0.1 ? 1 : -1;
+  const sy = 1 - squash;
+  return {
+    x: seat.x,
+    y: seat.y - lift,
+    rot: HAT_WORN_TILT + body.lean + 0.5 * body.limbs[0] + travel * lag,
+    sx: 1 + squash * 0.6,
+    sy,
+  };
+}
+
+/** A thrown arc between two points, peaking `peak` above the straight line. */
+function thrown(from: DoppelPoint, to: DoppelPoint, peak: number, u: number): DoppelPoint {
+  return { x: lerp(from.x, to.x, u), y: lerp(from.y, to.y, u) - peak * 4 * u * (1 - u) };
+}
+
+function hatAt(t: number, body: Body): HatPose {
+  if (t < HAT_DETACH || t >= HAT_CATCH) {
+    const worn = wornHat(t, body);
+    // Landing back on the tip: the cap squashes and rings out.
+    const landed = 0.15 * ring(t - HAT_CATCH, 9, 21);
+    return { ...worn, sx: worn.sx + landed * 0.6, sy: worn.sy - landed };
+  }
+
+  const ground = DOPPEL_GROUND;
+  if (t < HAT_LAND) {
+    const start = wornHat(HAT_DETACH, bodyAt(HAT_DETACH));
+    const u = (t - HAT_DETACH) / (HAT_LAND - HAT_DETACH);
+    const p = thrown(start, { x: HAT_LANDING[0], y: ground }, 27, u);
+    return { ...p, rot: lerp(start.rot, 300, easeIn(u) * 0.35 + u * 0.65), sx: 1, sy: 1 };
+  }
+  if (t < HAT_BOUNCE_1) {
+    const u = (t - HAT_LAND) / (HAT_BOUNCE_1 - HAT_LAND);
+    const p = thrown({ x: HAT_LANDING[0], y: ground }, { x: HAT_LANDING[1], y: ground }, 7, u);
+    const squash = 0.22 * bump(t, HAT_LAND, 0.07);
+    return { ...p, rot: lerp(300, 346, u), sx: 1 + squash * 0.6, sy: 1 - squash };
+  }
+  if (t < HAT_BOUNCE_2) {
+    const u = (t - HAT_BOUNCE_1) / (HAT_BOUNCE_2 - HAT_BOUNCE_1);
+    const p = thrown({ x: HAT_LANDING[1], y: ground }, { x: HAT_REST.x, y: ground }, 2.5, u);
+    const squash = 0.12 * bump(t, HAT_BOUNCE_1, 0.06);
+    return { ...p, rot: lerp(346, 357, u), sx: 1 + squash * 0.6, sy: 1 - squash };
+  }
+  if (t < HAT_TOSS) {
+    // Rocks on its foot until it comes to rest, then gets nudged by the arm.
+    const rock = 3 * ring(t - HAT_BOUNCE_2, 5, 15);
+    const nudge = 6 * bump(t, HAT_TOSS, 0.09);
+    return { x: HAT_REST.x, y: ground, rot: HAT_REST.rot + rock + nudge, sx: 1, sy: 1 };
+  }
+
+  const target = wornHat(HAT_CATCH, bodyAt(HAT_CATCH));
+  const u = (t - HAT_TOSS) / (HAT_CATCH - HAT_TOSS);
+  // Straight up off the arm tip first, then over to where the tip will be.
+  const p = thrown({ x: HAT_REST.x, y: ground }, target, 30, u);
+  p.x = lerp(HAT_REST.x, target.x, easeInOut(u) * 0.6 + easeIn(u) * 0.4);
+  return { ...p, rot: lerp(HAT_REST.rot + 6, target.rot, easeOut(u)), sx: 1, sy: 1 };
+}
+
+function eyesAt(t: number): DoppelPose["eyes"] {
+  const dx = track(t, [
+    [1.5, 0],
+    [1.7, -2.4],
+    [2.3, -2.4],
+    [2.5, 0],
+    [4.0, 0],
+    [4.15, 2.2],
+    [4.7, 2.2],
+    [4.78, 0, easeOut],
+    [4.95, 0],
+    [5.08, 3.1],
+    [7.25, 3.1],
+    [7.4, 2.2],
+    [7.75, 1.8],
+    [7.95, 0],
+    [8.4, 0],
+    [8.55, -2.6],
+    [9.3, -2.6],
+    [9.55, 0],
+    [10.3, 0],
+    [10.45, 2.2],
+    [10.95, 2.2],
+    [11.1, 0],
+  ]);
+  const dy = track(t, [
+    [4.0, 0],
+    [4.15, -2.4],
+    [4.7, -2.4],
+    [4.78, 0, easeOut],
+    [4.95, 0],
+    [5.08, 1.4],
+    [6.7, 1.4],
+    [7.15, 2.2],
+    [7.25, 2.2],
+    [7.45, -2.6, easeOut],
+    [7.75, -2.2],
+    [7.95, 0],
+    [10.3, 0],
+    [10.45, -2.2],
+    [10.95, -2.2],
+    [11.1, 0],
+  ]);
+  let shut = 0;
+  for (const at of [1.1, 2.9, 5.2, 5.42, 6.68, 9.75, 11.3])
+    shut = Math.max(shut, bump(t, at, 0.09));
+  // Pleased squint once the cap is back.
+  const squint = track(t, [
+    [7.84, 0],
+    [7.96, 0.62, easeOut],
+    [8.36, 0.62],
+    [8.5, 0],
+  ]);
+  // Startled when it spots the cap on the ground; bright-eyed in mid-jump.
+  const size = 1 + 0.32 * bump(t, 4.84, 0.2) + 0.1 * arc(t, JUMP) + 0.14 * bump(t, 7.5, 0.25);
+  return { dx, dy, open: clamp(1 - Math.max(shut, squint), 0.08, 1), size };
+}
+
+/** The whole pose at `seconds` into the loop (wraps). */
+export function doppelPose(seconds: number): DoppelPose {
+  const t = ((seconds % DOPPEL_LOOP_SECONDS) + DOPPEL_LOOP_SECONDS) % DOPPEL_LOOP_SECONDS;
+  const body = bodyAt(t);
+  const hat = hatAt(t, body);
+
+  const middle = toWorld(body, CENTER);
+  const bodyHeight = -body.y;
+  const hatHeight = DOPPEL_GROUND - hat.y;
+  const hatLoose =
+    track(t, [
+      [HAT_DETACH, 0],
+      [HAT_DETACH + 0.3, 1],
+      [HAT_CATCH - 0.25, 1],
+      [HAT_CATCH, 0],
+    ]) * clamp(1 - hatHeight / 70, 0, 1);
+
+  return {
+    body: bodyTransform(body),
+    center: CENTER,
+    limbs: [
+      limbTip(0, body.limbs[0]),
+      limbTip(1, body.limbs[1]),
+      limbTip(2, body.limbs[2]),
+      limbTip(3, body.limbs[3]),
+    ],
+    eyes: eyesAt(t),
+    hat,
+    bodyShadow: {
+      x: middle.x,
+      scale: clamp(1 - bodyHeight / 45, 0.5, 1) * (0.94 + 0.1 * body.sx),
+      opacity: clamp(1 - bodyHeight / 32, 0.35, 1),
+    },
+    hatShadow: {
+      x: hat.x + 2,
+      scale: clamp(1 - hatHeight / 90, 0.4, 1),
+      opacity: hatLoose,
+    },
+  };
+}

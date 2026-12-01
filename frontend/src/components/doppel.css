@@ -1,0 +1,17 @@
+.doppel-status {
+  background-color: var(--muted-foreground);
+}
+
+.doppel-card[data-mood="working"] .doppel-status {
+  background-color: var(--success);
+}
+
+.doppel-card[data-mood="waiting"] .doppel-status {
+  background-color: var(--warning);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doppel-card {
+    animation: none !important;
+  }
+}
