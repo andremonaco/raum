@@ -53,6 +53,7 @@ import {
   type TerminalListItem,
 } from "../stores/terminalStore";
 import { subscribePaneActivity } from "../stores/runtimeLayoutStore";
+import { subscribeSessionRelocation } from "../lib/sessionRelocation";
 import { startTerminalAutoDock } from "../stores/terminalAutoDock";
 import { subscribeReviewLinkEvents } from "../stores/reviewLinkStore";
 import { waitingByBlockedLongest } from "../stores/agentStore";
@@ -589,6 +590,7 @@ export const TopRow: Component = () => {
     let unlistenWorktreeStatus: UnlistenFn | undefined;
     let unlistenMenu: UnlistenFn | undefined;
     let unlistenPaneActivity: UnlistenFn | undefined;
+    let unlistenSessionRelocation: UnlistenFn | undefined;
     let unlistenReviewLinks: UnlistenFn | undefined;
     let unlistenCliOpen: UnlistenFn | undefined;
 
@@ -661,6 +663,13 @@ export const TopRow: Component = () => {
     subscribePaneActivity()
       .then((u) => {
         unlistenPaneActivity = u;
+      })
+      .catch(() => {
+        /* Tauri context unavailable (tests). */
+      });
+    subscribeSessionRelocation()
+      .then((u) => {
+        unlistenSessionRelocation = u;
       })
       .catch(() => {
         /* Tauri context unavailable (tests). */
@@ -754,6 +763,7 @@ export const TopRow: Component = () => {
       unlistenWorktreeStatus?.();
       unlistenMenu?.();
       unlistenPaneActivity?.();
+      unlistenSessionRelocation?.();
       unlistenReviewLinks?.();
       unlistenCliOpen?.();
       window.removeEventListener("raum:open-settings", onOpenSettings);

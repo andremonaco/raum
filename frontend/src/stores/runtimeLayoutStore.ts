@@ -1396,6 +1396,42 @@ export function replaceTabsSessionId(oldSessionId: string, newSessionId: string)
   scheduleActiveSave();
 }
 
+/** A harness moved itself into another worktree of its project
+ *  (`terminal-session-relocated`): rebind the pane hosting `sessionId` so the
+ *  sidebar scope files it under `worktreeId`.
+ *
+ *  Scoping is per pane (`pruneTreeByScope` reads `pane.worktreeId`), so a tab
+ *  that shares its pane is split out first and its siblings stay where they
+ *  are: into the dock when the pane is minimized, next to it otherwise. The
+ *  tab id is kept, so the xterm surface stays mounted.
+ *
+ *  Returns the id of the pane now hosting the session, or null when no tab
+ *  references it (an orphan that was never placed in the layout). */
+export function relocateSessionPane(sessionId: string, worktreeId: string): string | null {
+  if (!sessionId || !worktreeId) return null;
+  const host = Object.values(runtimeLayoutStore.panes).find((pane) =>
+    pane.tabs.some((tab) => tab.sessionId === sessionId),
+  );
+  const tabId = host?.tabs.find((tab) => tab.sessionId === sessionId)?.id;
+  if (!host || !tabId) return null;
+
+  let paneId = host.id;
+  if (host.tabs.length > 1) {
+    const split = isPaneMinimized(paneId)
+      ? minimizeTab(paneId, tabId)
+      : detachCellTab(paneId, tabId);
+    if (split) paneId = split;
+  }
+  const pane = runtimeLayoutStore.panes[paneId];
+  const tabIdx = pane?.tabs.findIndex((tab) => tab.id === tabId) ?? -1;
+  if (!pane || tabIdx === -1) return null;
+  setRuntimeLayoutStore("panes", paneId, "tabs", tabIdx, { worktreeId });
+  if (pane.tabs.length === 1) setRuntimeLayoutStore("panes", paneId, "worktreeId", worktreeId);
+  rebuildCells();
+  scheduleActiveSave();
+  return paneId;
+}
+
 /** Legacy: set sessionId on the active tab. */
 export function setSessionId(cellId: string, sessionId: string | undefined): void {
   if (!sessionId) return;

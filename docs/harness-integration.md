@@ -233,6 +233,33 @@ State transitions emit `agent-state-changed` on the Tauri event bus, where
 the notifications subsystem (§11), the top-row filters (§8), and the
 sidebar agent list (§9) subscribe.
 
+## Panes follow their agent into a worktree
+
+An agent started in the project root often creates a worktree for the
+feature and carries on there. raum moves the harness pane along, so it is
+filed under the worktree where the work happens. Two signals, neither tied
+to one harness:
+
+- **Working directory.** Every hook payload carries the session's `cwd`.
+  When it crosses from one worktree of the project into another (Claude
+  Code's `EnterWorktree`, a `cd` the harness keeps), the pane moves there —
+  and back when the agent returns. Hooks fired from inside a subagent
+  (payload has an `agent_id`) are ignored, so a subagent isolated in its own
+  worktree does not drag the pane with it. Harnesses without hook payloads
+  (OpenCode) only get the second signal.
+- **`raum worktree create`.** Run from a harness pane, the CLI reports the
+  new worktree over the event socket and the pane moves into it. The agent's
+  own working directory is not changed. `--no-follow` opts out, for an agent
+  creating a worktree for someone else.
+
+The move rewrites the session's `worktree_id` in `state/sessions.toml`, so
+the pane is restored under the new worktree after a restart. In the window,
+a tab sharing its pane is split out into its own pane; the sidebar scope
+follows only if the moved pane was the focused one and the scope was pinned
+to the worktree it left. Shell panes never move. Code:
+`src-tauri/src/commands/terminal/relocate.rs`,
+`frontend/src/lib/sessionRelocation.ts`.
+
 ## Missing-binary + minimum-version handling
 
 On spawn raum probes the harness binary (`<harness> --version`). If the

@@ -54,6 +54,22 @@ pub(super) struct PermissionNotificationEvent {
     pub payload: serde_json::Value,
 }
 
+/// The working directory a hook payload reports for the session's own
+/// (main) agent. Claude Code and Codex put `cwd` at the top level of every
+/// hook payload. Hooks fired from inside a subagent carry an `agent_id` and
+/// share the pane's `$RAUM_SESSION`; a subagent isolated in its own worktree
+/// must not drag the pane along, so those are skipped.
+fn hook_session_cwd(payload: &serde_json::Value) -> Option<String> {
+    if payload.get("agent_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    payload
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
+}
+
 fn fallback_permission_key(ev: &HookEvent) -> String {
     let mut hasher = DefaultHasher::new();
     ev.harness.hash(&mut hasher);
@@ -109,6 +125,17 @@ pub async fn drive_event_socket<R: Runtime>(
     app: AppHandle<R>,
 ) {
     while let Some(ev) = rx.recv().await {
+        // raum's own CLI, not a harness: `raum worktree create` ran inside a
+        // pane. Handled before the harness lookup (its `harness` is "raum")
+        // and never routed to a state machine.
+        if ev.event == raum_hooks::WORKTREE_CREATED_EVENT {
+            let decoded = decode_payload(&ev.payload);
+            let path = decoded.get("path").and_then(serde_json::Value::as_str);
+            if let Some((session_id, path)) = ev.session_id.as_deref().zip(path) {
+                crate::commands::terminal::on_worktree_created(&app, session_id, path).await;
+            }
+            continue;
+        }
         let Some(kind) = agent_kind_from_wire(&ev.harness) else {
             warn!(
                 harness = %ev.harness,
@@ -199,6 +226,9 @@ pub async fn drive_event_socket<R: Runtime>(
             changes: Vec<AgentStateChanged>,
             prompt_update: Option<PromptUpdated>,
             harness_session_id: Option<(String, String)>,
+            /// Working directory the hook reported for the session itself
+            /// (see `hook_session_cwd`).
+            cwd: Option<String>,
             /// Whether `route_target` resolved a machine — gates the
             /// permission notification below.
             routable: bool,
@@ -223,6 +253,7 @@ pub async fn drive_event_socket<R: Runtime>(
             changes,
             prompt_update,
             harness_session_id,
+            cwd,
             routable,
         } = {
             let Ok(mut registry) = state.agents.lock() else {
@@ -291,10 +322,16 @@ pub async fn drive_event_socket<R: Runtime>(
             } else {
                 None
             };
+            let cwd = if routable {
+                hook_session_cwd(decoded.as_ref())
+            } else {
+                None
+            };
             Drained {
                 changes,
                 prompt_update,
                 harness_session_id,
+                cwd,
                 routable,
             }
         };
@@ -326,6 +363,11 @@ pub async fn drive_event_socket<R: Runtime>(
                     "persist harness_session_id: config_store lock poisoned",
                 ),
             }
+        }
+        // The agent moved into another worktree of its project (or back):
+        // move the pane with it. A map lookup unless the cwd changed.
+        if let Some((session_id, cwd)) = ev.session_id.as_deref().zip(cwd.as_deref()) {
+            crate::commands::terminal::observe_hook_cwd(&app, session_id, cwd).await;
         }
         for change in changes {
             // Broadcast buffer fills silently when the bridge task is

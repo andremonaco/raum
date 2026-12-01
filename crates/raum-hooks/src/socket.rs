@@ -54,6 +54,13 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 /// transition of its own.
 pub const PERMISSION_EXPIRED_EVENT: &str = "PermissionExpired";
 
+/// Event sent by raum's own CLI, not by a harness: `raum worktree create`,
+/// run inside a pane, created a worktree. `session_id` is the pane's
+/// `$RAUM_SESSION`; the payload is `{"path": "<worktree path>"}`. The app
+/// moves the pane into that worktree. Like [`PERMISSION_EXPIRED_EVENT`] it
+/// must never reach a state machine.
+pub const WORKTREE_CREATED_EVENT: &str = "RaumWorktreeCreated";
+
 /// How long a parked `PermissionRequest` may sit unanswered before the
 /// sweeper drops its writer and emits [`PERMISSION_EXPIRED_EVENT`].
 ///

@@ -88,6 +88,10 @@ pub struct AppHandleState {
     /// `commands::terminal::open_bridge_and_monitor`; cleared when a
     /// session is killed or reattached away from.
     pub session_activity: Arc<SessionActivity>,
+    /// Last working directory each harness session reported through its
+    /// hooks. Lets `commands::terminal::relocate` notice a session crossing
+    /// into another worktree and move its pane along.
+    pub session_cwds: crate::commands::terminal::SessionCwdTracker,
     /// Per-session resize/attach geometry gate. `terminal_resize` and
     /// `terminal_reattach` both mutate the same tmux window + PTY viewport;
     /// serialize those operations per session so a live user drag cannot
@@ -288,6 +292,7 @@ impl Default for AppHandleState {
             harness_runtimes: HarnessRuntimeRegistry::new(),
             channel_event_tx: Mutex::new(None),
             session_activity: Arc::new(SessionActivity::new()),
+            session_cwds: crate::commands::terminal::SessionCwdTracker::default(),
             terminal_resize_locks: Mutex::new(HashMap::new()),
             last_hook_at: Arc::new(Mutex::new(None)),
             review_links: Mutex::new(HashMap::new()),

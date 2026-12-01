@@ -26,6 +26,7 @@ mod query;
 mod reattach;
 mod reconcile;
 mod registry;
+mod relocate;
 mod resize;
 mod respawn;
 mod snapshot;
@@ -64,6 +65,8 @@ pub use reattach::{terminal_provider_replace, terminal_provider_replay, terminal
 pub(crate) use reconcile::reconcile_inner;
 pub use reconcile::terminal_reconcile;
 pub use registry::{GhostEntry, TerminalListItem, TerminalRegistry};
+pub use relocate::SessionCwdTracker;
+pub(crate) use relocate::{observe_hook_cwd, on_worktree_created};
 pub use resize::terminal_resize;
 pub use respawn::{terminal_respawn_dead, terminal_self_heal};
 pub use snapshot::{terminal_snapshot_delete, terminal_snapshot_load, terminal_snapshot_persist};

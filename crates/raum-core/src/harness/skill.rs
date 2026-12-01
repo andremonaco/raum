@@ -66,6 +66,14 @@ raum worktree create <branch>
 - `--path <pattern>` — custom path pattern (implies `--strategy custom`).
 - `--project <slug>` — target a specific project explicitly.
 - `--json` — print the result as JSON.
+- `--no-follow` — leave this pane where it is (see below). Use it when the
+  worktree is for another agent rather than for your own work.
+
+### Your pane follows the worktree
+
+When you run this from a raum pane, raum moves the pane into the new worktree
+in its window. Your working directory does **not** change — `cd` into the
+printed path (or use it as the base for your file paths) to work there.
 
 Run `raum worktree create --help` for the full reference.
 

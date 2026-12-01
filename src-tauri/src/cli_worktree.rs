@@ -34,6 +34,9 @@ OPTIONS:
     --path <PATTERN>       Custom path pattern (implies --strategy custom).
     --project <SLUG>       Project slug (defaults to $RAUM_PROJECT_SLUG or the
                            current git repository).
+    --no-follow            Leave the calling pane where it is. By default a
+                           harness pane that creates a worktree is moved into
+                           it in the raum window.
     --json                 Print the result as JSON.
     -h, --help             Show this message.
 
@@ -63,6 +66,7 @@ struct CreateArgs {
     path: Option<String>,
     project: Option<String>,
     json: bool,
+    no_follow: bool,
 }
 
 fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
@@ -73,6 +77,7 @@ fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
         path: None,
         project: None,
         json: false,
+        no_follow: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -82,6 +87,7 @@ fn parse_create_args(args: &[String]) -> Result<CreateArgs, String> {
                 std::process::exit(0);
             }
             "--json" => out.json = true,
+            "--no-follow" => out.no_follow = true,
             "--base" => out.base = Some(next_value(&mut it, "--base")?),
             "--strategy" => out.strategy = Some(next_value(&mut it, "--strategy")?),
             "--path" => out.path = Some(next_value(&mut it, "--path")?),
@@ -168,6 +174,7 @@ fn create(args: &[String]) -> i32 {
         &mut cb,
     ) {
         Ok(report) => {
+            let followed = !parsed.no_follow && notify_worktree_created(&report.path);
             if parsed.json {
                 println!("{}", report_json(&report));
             } else {
@@ -180,6 +187,12 @@ fn create(args: &[String]) -> i32 {
                 if !report.hooks_ran.is_empty() {
                     println!("  hooks: {}", report.hooks_ran.join(", "));
                 }
+                if followed {
+                    println!(
+                        "  pane: raum moved this pane to the new worktree; your working \
+                         directory is unchanged — cd into the path above to work there"
+                    );
+                }
             }
             0
         }
@@ -188,6 +201,42 @@ fn create(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Tell the running raum app that the pane this command runs in created a
+/// worktree, so it can move the pane there. Best effort: outside a raum pane
+/// (no `$RAUM_SESSION` / `$RAUM_EVENT_SOCK`) or with the app gone this is a
+/// no-op. Returns whether the app was told.
+fn notify_worktree_created(path: &Path) -> bool {
+    use std::io::Write;
+
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(sock), Some(session_id)) = (
+        env(raum_hooks::RAUM_EVENT_SOCK_ENV),
+        env(raum_hooks::RAUM_SESSION_ENV),
+    ) else {
+        return false;
+    };
+    let line = worktree_created_line(&session_id, path);
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    stream.write_all(line.as_bytes()).is_ok()
+}
+
+/// The newline-terminated event-socket envelope for
+/// [`raum_hooks::WORKTREE_CREATED_EVENT`].
+fn worktree_created_line(session_id: &str, path: &Path) -> String {
+    let mut line = serde_json::json!({
+        "harness": "raum",
+        "event": raum_hooks::WORKTREE_CREATED_EVENT,
+        "session_id": session_id,
+        "payload": { "path": path.to_string_lossy() },
+    })
+    .to_string();
+    line.push('\n');
+    line
 }
 
 /// Resolve which registered project this invocation targets.
@@ -368,6 +417,26 @@ mod tests {
         assert_eq!(p.project.as_deref(), Some("proj"));
         assert!(p.json);
         assert!(p.strategy.is_none());
+    }
+
+    #[test]
+    fn no_follow_flag_is_parsed() {
+        assert!(!parse_create_args(&args(&["feat/x"])).unwrap().no_follow);
+        assert!(
+            parse_create_args(&args(&["feat/x", "--no-follow"]))
+                .unwrap()
+                .no_follow
+        );
+    }
+
+    #[test]
+    fn worktree_created_line_is_a_hook_event() {
+        let line = worktree_created_line("raum-abc", Path::new("/repo-wt/feat"));
+        assert!(line.ends_with('\n'));
+        let ev: raum_hooks::HookEvent = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ev.event, raum_hooks::WORKTREE_CREATED_EVENT);
+        assert_eq!(ev.session_id.as_deref(), Some("raum-abc"));
+        assert_eq!(ev.payload["path"], "/repo-wt/feat");
     }
 
     #[test]

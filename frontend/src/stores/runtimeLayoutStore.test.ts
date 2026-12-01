@@ -35,6 +35,7 @@ import {
   removePane,
   removeCellTab,
   removeTabsBySessionId,
+  relocateSessionPane,
   runtimeLayoutStore,
   setActiveTabId,
   placedSessionIds,
@@ -739,6 +740,50 @@ describe("runtimeLayoutStore (BSP)", () => {
     restorePane("a");
     expect(runtimeLayoutStore.cells.map((c) => c.id)).toEqual(["a"]);
     expect(minimizedPaneIds().has("a")).toBe(false);
+  });
+
+  // ── relocateSessionPane (harness moved into another worktree) ───────────
+  it("relocateSessionPane rebinds a single-tab pane to the new worktree", () => {
+    splitPane(
+      pane("a", { kind: "claude-code", projectSlug: "p", worktreeId: "/repo" }),
+      null,
+      "right",
+    );
+    setTabSessionId("a", runtimeLayoutStore.cells[0].tabs[0].id, "raum-a1");
+
+    expect(relocateSessionPane("raum-a1", "/repo-wt/feat")).toBe("a");
+    expect(runtimeLayoutStore.panes.a.worktreeId).toBe("/repo-wt/feat");
+    expect(runtimeLayoutStore.panes.a.tabs[0].worktreeId).toBe("/repo-wt/feat");
+    expect(runtimeLayoutStore.cells[0].worktreeId).toBe("/repo-wt/feat");
+  });
+
+  it("relocateSessionPane splits a shared tab out and leaves its siblings behind", () => {
+    splitPane(
+      pane("a", { kind: "claude-code", projectSlug: "p", worktreeId: "/repo" }),
+      null,
+      "right",
+    );
+    const firstTabId = runtimeLayoutStore.cells[0].tabs[0].id;
+    setTabSessionId("a", firstTabId, "raum-a1");
+    setTabSessionId("a", addCellTab("a"), "raum-a2");
+
+    const movedTo = relocateSessionPane("raum-a1", "/repo-wt/feat");
+    expect(movedTo).not.toBeNull();
+    expect(movedTo).not.toBe("a");
+    expect(runtimeLayoutStore.panes.a.worktreeId).toBe("/repo");
+    expect(runtimeLayoutStore.panes.a.tabs.map((t) => t.sessionId)).toEqual(["raum-a2"]);
+    const moved = runtimeLayoutStore.panes[movedTo!];
+    expect(moved.worktreeId).toBe("/repo-wt/feat");
+    expect(moved.projectSlug).toBe("p");
+    // Same tab id → the xterm surface keyed on it stays mounted.
+    expect(moved.tabs.map((t) => t.id)).toEqual([firstTabId]);
+    expect(runtimeLayoutStore.cells.map((c) => c.id).sort()).toEqual(["a", movedTo!].sort());
+  });
+
+  it("relocateSessionPane ignores sessions that are not in the layout", () => {
+    splitPane(pane("a", { kind: "claude-code", worktreeId: "/repo" }), null, "right");
+    expect(relocateSessionPane("raum-unknown", "/repo-wt/feat")).toBeNull();
+    expect(runtimeLayoutStore.panes.a.worktreeId).toBe("/repo");
   });
 
   // ── minimizeTab (per-tab auto-dock extraction) ──────────────────────────

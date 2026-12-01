@@ -469,6 +469,31 @@ impl ConfigStore {
         self.write_sessions(&st)
     }
 
+    /// Rebind a tracked session to another worktree of its project. The one
+    /// deliberate exception to the write-once metadata rule in
+    /// [`Self::upsert_tracked_session`]: a harness that moved itself into a
+    /// worktree mid-session (see `commands::terminal::relocate`) must come back
+    /// under that worktree after a restart. Returns `Ok(false)` when no row
+    /// exists or the value is unchanged — nothing is inserted here.
+    pub fn set_session_worktree(
+        &self,
+        session_id: &str,
+        worktree_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut st = self.read_sessions().unwrap_or_default();
+        let Some(row) = st.sessions.iter_mut().find(|s| s.session_id == session_id) else {
+            return Ok(false);
+        };
+        if row.worktree_id.as_deref() == Some(worktree_id) {
+            return Ok(false);
+        }
+        row.worktree_id = Some(worktree_id.to_string());
+        // Not debounced: the binding decides which worktree the pane is
+        // restored under, and it changes at most a handful of times a session.
+        self.write_sessions(&st)?;
+        Ok(true)
+    }
+
     /// Fetch the persisted harness session id for `session_id`. Returns
     /// `None` if no `UserPromptSubmit` has fired yet (or the session is
     /// shell-only).
@@ -1400,6 +1425,35 @@ created_at_unix_ms = 1
         assert_eq!(row.worktree_id.as_deref(), Some("wt-main"));
         assert_eq!(row.created_at_unix_ms, 42);
         assert_eq!(row.last_state, None);
+    }
+
+    #[test]
+    fn set_session_worktree_rebinds_an_existing_row_only() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+
+        // No row yet: nothing to rebind, and nothing is invented.
+        assert!(!store.set_session_worktree("raum-sess", "/wt/feat").unwrap());
+        assert!(store.read_sessions().unwrap().sessions.is_empty());
+
+        store
+            .upsert_tracked_session(
+                "raum-sess",
+                AgentKind::ClaudeCode,
+                Some("acme"),
+                Some("/repo"),
+                None,
+                42,
+            )
+            .unwrap();
+        assert!(store.set_session_worktree("raum-sess", "/wt/feat").unwrap());
+        assert!(!store.set_session_worktree("raum-sess", "/wt/feat").unwrap());
+
+        let back = store.read_sessions().unwrap();
+        let row = &back.sessions[0];
+        assert_eq!(row.worktree_id.as_deref(), Some("/wt/feat"));
+        assert_eq!(row.project_slug.as_deref(), Some("acme"));
     }
 
     #[test]
