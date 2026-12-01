@@ -36,7 +36,7 @@ import {
   type TerminalRecord,
 } from "../stores/terminalStore";
 import { AlertCircleIcon, CheckIcon, HARNESS_ICONS, LoaderIcon } from "./icons";
-import { DoppelMark, doppelAttribution, doppelItemForSessions } from "./doppel-mark";
+import { DoppelSessionMark, doppelAttribution, doppelItemForSessions } from "./doppel-session-mark";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
 
 // ── Relative timestamp helpers ────────────────────────────────────────────────
@@ -289,7 +289,7 @@ const DockChip: Component<DockChipProps> = (props) => {
         title={`Restore ${label()}`}
       >
         <Icon />
-        <DoppelMark item={doppelItem()} />
+        <DoppelSessionMark item={doppelItem()} />
         <DockStateIndicator state={state()} reliability={reliability()} />
         <Show when={snippet()}>
           <span class="min-w-0 truncate font-mono text-[10px] text-foreground-subtle">
@@ -473,7 +473,7 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
           title="Restore to grid"
         >
           <Icon />
-          <DoppelMark item={doppelItem()} />
+          <DoppelSessionMark item={doppelItem()} />
           <DockStateIndicator state={state()} reliability={reliability()} />
           <span class="min-w-0 truncate text-[10px]">{orphanLabel(props.record)}</span>
         </button>

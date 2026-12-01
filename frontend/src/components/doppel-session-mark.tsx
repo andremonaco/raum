@@ -2,32 +2,18 @@
  * Attribution for sessions Doppel started. A fix it dispatched (or a
  * session started from one of its cards) runs like any other harness
  * session — in the background, as a dock chip, until brought forward — so
- * the chrome that shows the session says where it came from: a small
- * monochrome mark and "Started by Doppel for: <card title>". No colour; the
- * mark sits next to the harness icon and is the only addition.
+ * the chrome that shows the session says where it came from: Doppel's x², flat
+ * and still, and "Started by Doppel for: <card title>". No colour; the mark
+ * sits next to the harness icon and is the only addition.
  */
 
 import { Component, Show } from "solid-js";
 
 import { type DoppelItem, doppelItemForSession } from "../lib/doppel";
+import { DoppelFigure } from "./doppel-figure";
 
 export const doppelAttribution = (item: Pick<DoppelItem, "title">): string =>
   `Started by Doppel for: ${item.title}`;
-
-/** Two overlapping rings: the double. */
-export const DoppelGlyph: Component<{ class?: string }> = (p) => (
-  <svg
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    stroke-width="1.5"
-    class={p.class ?? "size-2.5"}
-    aria-hidden="true"
-  >
-    <circle cx="6" cy="8" r="4" />
-    <circle cx="10" cy="8" r="4" />
-  </svg>
-);
 
 /** The Doppel item behind any of `sessionIds`, if Doppel started one. */
 export function doppelItemForSessions(
@@ -46,7 +32,7 @@ export function doppelItemForSessions(
  * `titled` puts the attribution in a native tooltip — leave it off where the
  * surrounding chrome already has a tooltip that carries the line.
  */
-export const DoppelMark: Component<{
+export const DoppelSessionMark: Component<{
   item: DoppelItem | undefined;
   titled?: boolean;
   class?: string;
@@ -60,7 +46,7 @@ export const DoppelMark: Component<{
         role="img"
         data-testid="doppel-mark"
       >
-        <DoppelGlyph />
+        <DoppelFigure class="size-3" />
       </span>
     )}
   </Show>

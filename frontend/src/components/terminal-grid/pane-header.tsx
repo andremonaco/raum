@@ -32,7 +32,7 @@ import {
   PlusGlyph,
   RestoreGlyph,
 } from "./glyphs";
-import { DoppelMark, doppelItemForSessions } from "../doppel-mark";
+import { DoppelSessionMark, doppelItemForSessions } from "../doppel-session-mark";
 import { startReviewFromDrop } from "./review-spawn";
 import { PaneUsage } from "./pane-usage";
 import { TabItem } from "./tab-item";
@@ -250,7 +250,7 @@ export const PaneHeader: Component<PaneHeaderProps> = (props) => {
             class="mr-0.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-success"
           />
         </Show>
-        <DoppelMark
+        <DoppelSessionMark
           item={doppelItemForSessions([
             props.tabs.find((t) => t.id === props.activeTabId)?.sessionId,
           ])}

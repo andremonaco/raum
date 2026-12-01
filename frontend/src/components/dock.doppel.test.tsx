@@ -14,7 +14,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
 import { Dock } from "./dock";
-import { DoppelMark, doppelItemForSessions } from "./doppel-mark";
+import { DoppelSessionMark, doppelItemForSessions } from "./doppel-session-mark";
 import { __resetDoppelForTests, __setDoppelViewForTests } from "../lib/doppel";
 import { doppelItem, doppelViewFixture } from "../lib/doppel.testkit";
 import { type ProjectListItem, setActiveProjectSlug, setProjects } from "../stores/projectStore";
@@ -95,8 +95,8 @@ describe("dock attribution", () => {
   it("gives the pane header the same mark, with the attribution as its tooltip", () => {
     render(() => (
       <>
-        <DoppelMark item={doppelItemForSessions(["raum-codex-fix"])} titled />
-        <DoppelMark item={doppelItemForSessions(["someone-else"])} titled />
+        <DoppelSessionMark item={doppelItemForSessions(["raum-codex-fix"])} titled />
+        <DoppelSessionMark item={doppelItemForSessions(["someone-else"])} titled />
       </>
     ));
     const marks = screen.getAllByTestId("doppel-mark");
@@ -104,5 +104,9 @@ describe("dock attribution", () => {
     expect(marks[0]!.getAttribute("title")).toBe(
       "Started by Doppel for: Bump tauri for the CSP fix",
     );
+    // The mark is Doppel's x², flat and still at this size.
+    const figure = marks[0]!.querySelector('[data-testid="doppel-figure"]')!;
+    expect(figure.getAttribute("data-mood")).toBe("mark");
+    expect(figure.querySelectorAll("use")).toHaveLength(1);
   });
 });

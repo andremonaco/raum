@@ -28,6 +28,7 @@ pub mod hook_script;
 pub mod launch;
 pub mod models;
 pub mod opencode;
+pub mod opencode_agent;
 pub mod opencode_reply;
 pub mod opencode_sse;
 pub mod reply;

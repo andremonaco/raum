@@ -15,7 +15,9 @@
 //! only one harness ships. What differs per harness is confined to two small
 //! tables here: the headless entry point ([`render_gate_command`]) and the
 //! permissions an unattended run needs ([`default_flags`]). Supporting another
-//! harness means one more arm in each.
+//! harness means one more arm in each. A harness that takes permissions from
+//! config rather than flags (OpenCode) gets a raum-owned agent per role: its
+//! default flags select it and its entry point defines it for the run.
 //!
 //! The verdict travels in-band, for the same reason: no harness-specific
 //! structured output. Every run is told to end with one marker line,
@@ -30,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::AgentKind;
 use crate::config::{GateReviewer, GateRole};
 use crate::harness::launch::shell_single_quote;
+use crate::harness::opencode_agent::InlineAgent;
 
 /// Prefix of the line a reviewer ends its reply with.
 pub const VERDICT_MARKER: &str = "RAUM_GATE:";
@@ -145,8 +148,9 @@ pub fn reviewer_prompt(reviewer: &GateReviewer) -> &str {
 ///   but not merge, and not run arbitrary commands.
 /// * **Review** only reads.
 ///
-/// OpenCode takes its permissions from the user's own `opencode.json`, not
-/// from flags, so it gets none here.
+/// OpenCode takes its permissions from config, not flags: its flags select
+/// the role's raum-owned agent ([`opencode_agent`]), which
+/// [`render_gate_command`] defines for the run.
 #[must_use]
 pub fn default_flags(harness: AgentKind, role: GateRole) -> &'static str {
     match (harness, role) {
@@ -164,7 +168,46 @@ pub fn default_flags(harness: AgentKind, role: GateRole) -> &'static str {
              -c sandbox_workspace_write.network_access=true"
         }
         (AgentKind::Codex, GateRole::Review) => "--sandbox read-only",
-        (AgentKind::OpenCode | AgentKind::Shell, _) => "",
+        (AgentKind::OpenCode, GateRole::Ship) => "--agent raum-gate-ship",
+        (AgentKind::OpenCode, GateRole::Review) => "--agent raum-gate-review",
+        (AgentKind::Shell, _) => "",
+    }
+}
+
+/// The raum-owned OpenCode agent of `role`, the same permissions the other
+/// harnesses get from [`default_flags`]: everything denied, then
+///
+/// * **Ship** — read and edit files, run `git` and `gh`, never
+///   `gh pr merge`;
+/// * **Review** — read files and run `git log/diff/show/status` and
+///   `gh pr view/diff`.
+#[must_use]
+pub fn opencode_agent(role: GateRole) -> InlineAgent {
+    const READ: [&str; 4] = ["read", "grep", "glob", "list"];
+    match role {
+        GateRole::Ship => InlineAgent::new(
+            "raum-gate-ship",
+            "raum review gate: ship the pull request, never merge it",
+            &[&READ[..], &["edit"]].concat(),
+        )
+        .allow_matching("bash", &["git *", "gh *"], &["gh pr merge*"]),
+        GateRole::Review => InlineAgent::new(
+            "raum-gate-review",
+            "raum review gate: read-only review",
+            &READ,
+        )
+        .allow_matching(
+            "bash",
+            &[
+                "git log*",
+                "git diff*",
+                "git show*",
+                "git status*",
+                "gh pr view*",
+                "gh pr diff*",
+            ],
+            &[],
+        ),
     }
 }
 
@@ -204,7 +247,8 @@ pub fn resolve_harnesses(
 ///
 /// * Claude Code — `claude -p '<prompt>' --append-system-prompt '<contract>' <flags>`
 /// * Codex — `codex exec <flags> '<prompt + contract>'`
-/// * OpenCode — `opencode run <flags> '<prompt + contract>'`
+/// * OpenCode — `env <agent config> opencode run <flags> '<prompt + contract>'`
+///   with the built-in flags; custom flags run without raum's agent.
 ///
 /// `flags` is spliced in unquoted on purpose: it is a shell string, exactly
 /// like the per-harness flags in Settings → Harnesses. Only `{git-dir}` is
@@ -219,11 +263,12 @@ pub fn render_gate_command(
         return None;
     }
     let prompt = expand_prompt(reviewer_prompt(reviewer), vars);
-    let flags = reviewer
+    let custom = reviewer
         .flags
         .as_deref()
         .map(str::trim)
-        .filter(|f| !f.is_empty())
+        .filter(|f| !f.is_empty());
+    let flags = custom
         .unwrap_or_else(|| default_flags(harness, reviewer.role))
         .replace("{git-dir}", &shell_single_quote(vars.git_dir));
     let with_contract = || shell_single_quote(&format!("{prompt}\n\n{GATE_CONTRACT}"));
@@ -241,12 +286,21 @@ pub fn render_gate_command(
                 let _ = write!(cmd, " {flags}");
             }
         }
-        AgentKind::Codex | AgentKind::OpenCode => {
-            cmd.push_str(if harness == AgentKind::Codex {
-                "codex exec"
-            } else {
-                "opencode run"
-            });
+        AgentKind::Codex => {
+            cmd.push_str("codex exec");
+            if !flags.is_empty() {
+                let _ = write!(cmd, " {flags}");
+            }
+            let _ = write!(cmd, " {}", with_contract());
+        }
+        AgentKind::OpenCode => {
+            // The built-in flags select the role's agent; define it for this
+            // run. Custom flags are the user's own posture and stand alone.
+            if custom.is_none() {
+                cmd.push_str(&opencode_agent(reviewer.role).shell_env());
+                cmd.push(' ');
+            }
+            cmd.push_str("opencode run");
             if !flags.is_empty() {
                 let _ = write!(cmd, " {flags}");
             }
@@ -360,9 +414,186 @@ mod tests {
         let codex = render_gate_command(&review, AgentKind::Codex, &VARS).unwrap();
         assert!(codex.starts_with("codex exec --sandbox read-only '"));
 
-        // OpenCode has no permission flags; nothing is invented for it.
+        // OpenCode takes permissions from config: its role's own agent,
+        // defined in the run's environment and selected by the flags.
         let opencode = render_gate_command(&ship, AgentKind::OpenCode, &VARS).unwrap();
-        assert!(opencode.starts_with("opencode run 'Ship pull request #42"));
+        assert!(opencode.starts_with("env OPENCODE_CONFIG_CONTENT='{"));
+        assert!(opencode.contains(" OPENCODE_PERMISSION='{\"*\":\"deny\"}' "));
+        assert!(opencode.contains(" opencode run --agent raum-gate-ship 'Ship pull request #42"));
+        let opencode = render_gate_command(&review, AgentKind::OpenCode, &VARS).unwrap();
+        assert!(opencode.contains(" opencode run --agent raum-gate-review 'Review pull request"));
+    }
+
+    fn rules(agent: &InlineAgent, tool: &str) -> Vec<(String, String)> {
+        match &agent.permission[tool] {
+            serde_json::Value::Object(rules) => rules
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                .collect(),
+            v => vec![("*".to_string(), v.as_str().unwrap().to_string())],
+        }
+    }
+
+    fn allowed_tools(agent: &InlineAgent) -> Vec<&str> {
+        agent
+            .permission
+            .iter()
+            .filter(|(_, v)| *v == "allow")
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
+
+    /// The least privilege per role on OpenCode, as on the other harnesses:
+    /// deny-all first (rules are last-match-wins), then only what the role
+    /// needs.
+    #[test]
+    fn opencode_roles_get_least_privilege_agents() {
+        let s = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        let review = opencode_agent(GateRole::Review);
+        assert_eq!(
+            review.permission.keys().next().map(String::as_str),
+            Some("*")
+        );
+        assert_eq!(review.permission["*"], "deny");
+        assert_eq!(allowed_tools(&review), ["read", "grep", "glob", "list"]);
+        assert_eq!(
+            rules(&review, "bash"),
+            s(&[
+                ("*", "deny"),
+                ("git log*", "allow"),
+                ("git diff*", "allow"),
+                ("git show*", "allow"),
+                ("git status*", "allow"),
+                ("gh pr view*", "allow"),
+                ("gh pr diff*", "allow"),
+            ])
+        );
+        for writer in [
+            "edit",
+            "write",
+            "patch",
+            "task",
+            "webfetch",
+            "external_directory",
+        ] {
+            assert!(!allowed_tools(&review).contains(&writer), "{writer}");
+        }
+
+        let ship = opencode_agent(GateRole::Ship);
+        assert_eq!(ship.permission["*"], "deny");
+        assert_eq!(
+            allowed_tools(&ship),
+            ["read", "grep", "glob", "list", "edit"]
+        );
+        assert_eq!(
+            rules(&ship, "bash"),
+            s(&[
+                ("*", "deny"),
+                ("git *", "allow"),
+                ("gh *", "allow"),
+                ("gh pr merge*", "deny"),
+            ]),
+            "merging is denied after the allows, so it wins"
+        );
+        assert!(
+            !allowed_tools(&ship).contains(&"task"),
+            "no full-power subagents"
+        );
+    }
+
+    #[test]
+    fn custom_opencode_flags_run_without_raums_agent() {
+        let r = reviewer(GateRole::Review, "look", Some("--agent mine"));
+        let cmd = render_gate_command(&r, AgentKind::OpenCode, &VARS).unwrap();
+        assert!(cmd.starts_with("opencode run --agent mine 'look"), "{cmd}");
+        assert!(!cmd.contains("OPENCODE_PERMISSION"));
+    }
+
+    /// What OpenCode actually receives when the gate runs the line the way it
+    /// does (`sh -c "exec …"`): the agent config and the deny-all fallback
+    /// intact through shell quoting, and the agent selected.
+    #[test]
+    fn the_rendered_opencode_line_hands_opencode_its_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("opencode");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$OPENCODE_PERMISSION\" \"$2 $3\" \
+             \"$OPENCODE_CONFIG_CONTENT\"\n",
+        )
+        .unwrap();
+        std::process::Command::new("chmod")
+            .args(["+x", &fake.to_string_lossy()])
+            .status()
+            .unwrap();
+        for role in [GateRole::Review, GateRole::Ship] {
+            let r = reviewer(role, "it's; rm -rf /", None);
+            let cmd = render_gate_command(&r, AgentKind::OpenCode, &VARS).unwrap();
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("exec {cmd}"))
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let mut lines = out.lines();
+            assert_eq!(lines.next(), Some(r#"{"*":"deny"}"#));
+            let agent = opencode_agent(role);
+            assert_eq!(
+                lines.next(),
+                Some(format!("--agent {}", agent.name).as_str())
+            );
+            let config: serde_json::Value =
+                serde_json::from_str(&lines.collect::<Vec<_>>().join("\n")).unwrap();
+            assert_eq!(config, agent.config(), "{role:?}");
+        }
+    }
+
+    /// Resolve both roles' agents with a real OpenCode and check which tools
+    /// it turns on: `RAUM_GATE_OPENCODE=/path/to/opencode cargo test -p
+    /// raum-core gate -- --ignored`.
+    #[test]
+    #[ignore = "runs a real opencode; set RAUM_GATE_OPENCODE"]
+    fn live_opencode_resolves_the_gate_agents() {
+        let Ok(bin) = std::env::var("RAUM_GATE_OPENCODE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (role, on, off) in [
+            (
+                GateRole::Review,
+                &["read", "grep", "glob", "bash"][..],
+                &["edit", "write", "task", "webfetch", "skill"][..],
+            ),
+            (
+                GateRole::Ship,
+                &["read", "grep", "glob", "bash", "edit", "write"][..],
+                &["task", "webfetch", "skill"][..],
+            ),
+        ] {
+            let agent = opencode_agent(role);
+            let out = std::process::Command::new(&bin)
+                .args(["debug", "agent", agent.name])
+                .envs(agent.env())
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let json: serde_json::Value =
+                serde_json::from_str(&text[text.find('{').expect("agent json")..]).unwrap();
+            eprintln!("{}: tools {}", agent.name, json["tools"]);
+            for tool in on {
+                assert_eq!(json["tools"][tool], true, "{role:?} {tool}");
+            }
+            for tool in off {
+                assert_eq!(json["tools"][tool], false, "{role:?} {tool}");
+            }
+        }
     }
 
     #[test]
@@ -378,7 +609,7 @@ mod tests {
     fn prompt_quotes_cannot_break_out_of_the_shell_string() {
         let r = reviewer(GateRole::Review, "it's; rm -rf /", None);
         let cmd = render_gate_command(&r, AgentKind::OpenCode, &VARS).unwrap();
-        assert!(cmd.starts_with(r"opencode run 'it'\''s; rm -rf /"));
+        assert!(cmd.contains(r" opencode run --agent raum-gate-review 'it'\''s; rm -rf /"));
     }
 
     #[test]

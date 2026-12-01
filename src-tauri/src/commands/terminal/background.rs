@@ -55,6 +55,30 @@ pub async fn terminal_spawn_background<R: Runtime>(
     initial_prompt: Option<String>,
     model_override: Option<ModelOverride>,
 ) -> Result<String, String> {
+    spawn_background(
+        app,
+        project_slug,
+        worktree_id,
+        kind,
+        initial_prompt,
+        model_override,
+        None,
+    )
+    .await
+}
+
+/// [`terminal_spawn_background`] for callers inside raum. `added_flags` go
+/// after the user's own `extra_flags` for this one session (Doppel narrows
+/// a fix session's permissions this way); `None` = the user's flags only.
+pub(crate) async fn spawn_background<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    worktree_id: Option<String>,
+    kind: AgentKind,
+    initial_prompt: Option<String>,
+    model_override: Option<ModelOverride>,
+    added_flags: Option<String>,
+) -> Result<String, String> {
     if kind == AgentKind::Shell {
         return Err("a background session needs a harness".to_string());
     }
@@ -96,6 +120,10 @@ pub async fn terminal_spawn_background<R: Runtime>(
             AgentKind::Shell => None,
         })
         .filter(|s| !s.trim().is_empty());
+    let extra_flags = match (extra_flags, added_flags.filter(|s| !s.trim().is_empty())) {
+        (Some(own), Some(added)) => Some(format!("{} {}", own.trim(), added.trim())),
+        (own, added) => own.or(added),
+    };
     let opencode_port: Option<u16> = if kind == AgentKind::OpenCode {
         Some(
             match extra_flags.as_deref().and_then(parse_opencode_port_arg) {

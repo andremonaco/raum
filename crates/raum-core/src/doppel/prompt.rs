@@ -233,7 +233,9 @@ fn track_record(ledger: &Ledger, now_ms: u64) -> String {
     let recent: Vec<_> = ledger.memory.iter().filter(|m| m.at_ms >= since).collect();
     let mut out = String::new();
     let mut lines = Vec::new();
-    for &category in crate::doppel::WATCHES {
+    let categories = crate::doppel::sources::categories(recent.iter().map(|m| m.category.as_str()));
+    for category in &categories {
+        let category = category.as_str();
         let count = |r: Response| {
             recent
                 .iter()
@@ -251,7 +253,7 @@ fn track_record(ledger: &Ledger, now_ms: u64) -> String {
         }
         let mut line = format!(
             "- {}: {acted} acted on, {rejected} turned down or left alone",
-            crate::doppel::watch_label(category)
+            crate::doppel::sources::source_label(category)
         );
         if wrong > 0 {
             let _ = write!(line, ", {wrong} wrong");
@@ -731,6 +733,10 @@ above.\n\
 NOT worth an `add`: \"a newer version exists\" on its own, routine patch bumps, changes to \
 parts of the package the project does not touch, anything you could not confirm from a \
 source.\n\n\
+Before you add anything, point at the excerpt line that proves this project is affected: the \
+exact call, option or feature the finding is about must appear in the usage above. If no \
+excerpt shows it, or you are unsure whether the project is affected, return no ops. Most \
+dependencies have nothing worth reporting; an empty answer is the normal, correct result.\n\n\
 The `add` needs: `title` (imperative, under 70 chars, naming the package), `why` (what \
 concretely gets better for THIS project — two sentences), `kind` (`risk` for security or \
 breakage, else `next`), `evidence` (1-3 items: the URL you read it on AND the `path:line` in \
@@ -837,8 +843,9 @@ pub fn build_fix_prompt(item: &DoppelItem) -> String {
     let _ = write!(
         p,
         "\nYou are in a fresh git worktree created for this. Make the change, run the project's \
-checks, commit, push the branch and open a pull request that explains what and why. If the \
-change turns out to be wrong or unnecessary, stop and say so instead of forcing it.\n\n({})",
+checks, commit, push the branch and open a pull request that explains what and why. Do not \
+merge it: the developer reviews it. If the change turns out to be wrong or unnecessary, stop and \
+say so instead of forcing it.\n\n({})",
         claim_marker(&item.id)
     );
     p

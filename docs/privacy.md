@@ -114,8 +114,8 @@ deployments and their latest status, and its open issues. If you enable
 `auto_merge_dependabot`, it also runs `gh pr merge` on green Dependabot pull
 requests.
 
-The ledger, journal and conversation are local files under
-`~/.config/raum/state/doppel/`. See [Doppel](doppel.md).
+The ledger, journal and conversation are kept in a local SQLite database,
+`~/.config/raum/state/doppel/doppel.db`. See [Doppel](doppel.md).
 
 ## GitHub integration (opt-in, via gh)
 

@@ -1,24 +1,17 @@
 /**
- * Doppel — the developer's second self.
+ * Doppel's inbox — the whole of it, opened from the face in the top row
+ * ("Open inbox"), the `open-doppel` shortcut or a toast:
  *
- * To the user it is ONE thing, however many projects it watches (underneath
- * there is one ledger, memory and budget per project). In the sidebar it is
- * one quiet line: a dot and a few words. The dot is the whole presence —
- * hollow when off, dim when idle, a ring while Doppel is working, and the
- * single coloured mark in the chrome whenever it has something new for you
- * in any project (which always wins over "working").
- *
- * Clicking it (or the `open-doppel` shortcut) opens the inbox:
- *
- *   Inbox  — pinned at the top, what needs you: requests (a health check
- *            Doppel would like to run) and cards (what nobody is handling,
- *            each with its evidence and labelled actions). Below it, in its
- *            own scroll region, the conversation, and the message box.
+ *   Inbox  — pinned at the top, what needs you: the last "while you were
+ *            away" briefing, requests (a health check Doppel would like to
+ *            run) and cards (what nobody is handling, each with its evidence
+ *            and labelled actions). Below it, in its own scroll region, the
+ *            conversation, and the message box.
  *   Setup  — what it watches, your standing instructions, what it knows
  *            about the project, and what it may do on its own.
  *
- * Chrome follows the sidebar's restraint rules: mono 9–11px, neutral
- * surfaces, at most one coloured mark per row.
+ * Chrome follows the restraint rules: mono 9–11px, neutral surfaces, at most
+ * one coloured mark per row.
  */
 
 import {
@@ -36,11 +29,9 @@ import {
 import { Dynamic } from "solid-js/web";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-import { type ProjectListItem, projectStore } from "../../stores/projectStore";
-import { kindDisplayLabel } from "../../lib/agentKind";
+import type { ProjectListItem } from "../stores/projectStore";
+import { kindDisplayLabel } from "../lib/agentKind";
 import {
-  DOPPEL_ACTION_COST,
-  DOPPEL_ACTION_LABEL,
   DOPPEL_KIND_LABEL,
   DOPPEL_LESSON_KIND_LABEL,
   DOPPEL_STAGES,
@@ -49,7 +40,6 @@ import {
   type DoppelAutonomy,
   type DoppelDependabotMerge,
   type DoppelItem,
-  type DoppelPresence,
   type DoppelProbe,
   type DoppelScope,
   type DoppelSettings,
@@ -58,37 +48,36 @@ import {
   addDoppelKnowledge,
   addDoppelRule,
   addGlobalDoppelRule,
-  closeDoppelInbox,
   configureDoppel,
   dismissDoppelItem,
+  doppelActionStarted,
   doppelActions,
   doppelAge,
+  doppelBriefing,
+  doppelBriefingSummary,
   doppelClosedLabel,
+  doppelConsentRequests,
   doppelDraft,
   doppelEvidenceUrl,
   doppelFooter,
-  doppelInbox,
   doppelInline,
-  doppelOverview,
+  doppelLaunchPrompt,
   doppelPresence,
   doppelSkipLabel,
   doppelStage,
   doppelStatusLine,
   doppelTempoLabel,
   doppelUsage,
-  doppelView,
   doppelWatchLabel,
-  fixDoppelItem,
   doppelPrStatus,
   doppelReceipt,
   doppelRecommendation,
   forgetDoppelKnowledge,
   forgetDoppelLesson,
+  loadDoppelFixPrompt,
   markDoppelSeen,
-  openDoppelInbox,
   removeDoppelRule,
   removeGlobalDoppelRule,
-  researchDoppelItem,
   restoreDoppelItem,
   runDoppelNow,
   sendToDoppel,
@@ -96,11 +85,11 @@ import {
   setDoppelEnabled,
   setDoppelPaused,
   setDoppelProbe,
+  setDoppelSourceMuted,
   showDoppelSession,
   snoozeDoppelItem,
-  startDoppelItem,
   studyWithDoppel,
-} from "../../lib/doppel";
+} from "../lib/doppel";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -108,7 +97,7 @@ import {
   HARNESS_ICONS,
   LoaderIcon,
   TriangleAlertIcon,
-} from "../icons";
+} from "./icons";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -116,48 +105,35 @@ import {
   DropdownMenuPortal,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-} from "../ui/dropdown-menu";
-import { Popover, PopoverContent, PopoverPortal, PopoverTrigger } from "../ui/popover";
-import { Scrollable } from "../ui/scrollable";
-
-const INTRO_KEY = "raum:doppel-intro-read";
-
-/** Why a fix for a card raised from an issue, someone's pull request or the
- *  web is left to the user. */
-const OUTSIDE_INPUT_NOTE =
-  "Never started automatically: this came from text written outside the project.";
+} from "./ui/dropdown-menu";
+import { Scrollable } from "./ui/scrollable";
+import {
+  DOPPEL_QUIET_BUTTON as QUIET_BUTTON,
+  DOPPEL_SECTION_LABEL as SECTION_LABEL,
+  DOPPEL_TEXT_BUTTON as TEXT_BUTTON,
+  DoppelActionButton,
+  DoppelBriefingView,
+  DoppelFace,
+  DoppelIntro,
+  DoppelPreviewTag,
+  DoppelToggle as Toggle,
+} from "./doppel-parts";
+import {
+  DoppelProjectSettings,
+  DoppelSourceRequest,
+  DoppelSourceRow,
+  doppelSettingNote,
+} from "./doppel-sources";
 
 /** How long "Dismissed · Undo" stays in a card's place. */
 const UNDO_MS = 8_000;
 
 const ICON_BUTTON =
   "flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-ring";
-const TEXT_BUTTON =
-  "rounded bg-selected px-1.5 py-0.5 text-[10px] text-foreground hover:bg-hover focus-ring disabled:cursor-not-allowed disabled:opacity-50";
-const QUIET_BUTTON =
-  "shrink-0 rounded px-1 text-[10px] text-muted-foreground hover:bg-hover hover:text-foreground focus-ring";
-/** A card's other actions, next to the one it recommends. */
-const SECONDARY_BUTTON =
-  "shrink-0 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-hover hover:text-foreground focus-ring disabled:cursor-not-allowed disabled:opacity-50";
-const SECTION_LABEL = "font-mono text-[9px] uppercase tracking-wide text-muted-foreground";
 const INPUT =
   "h-6 min-w-0 flex-1 rounded bg-selected px-1.5 text-[10px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring";
-
-function readFlag(key: string): boolean {
-  try {
-    return localStorage.getItem(key) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function writeFlag(key: string): void {
-  try {
-    localStorage.setItem(key, "1");
-  } catch {
-    /* private mode — in-memory only */
-  }
-}
+const PROMPT_BLOCK =
+  "mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-sunken px-1 py-0.5 font-mono text-[9px] text-muted-foreground";
 
 const MoreGlyph: Component = () => (
   <svg viewBox="0 0 24 24" class="size-3" fill="currentColor" aria-hidden="true">
@@ -165,27 +141,6 @@ const MoreGlyph: Component = () => (
     <circle cx="12" cy="12" r="1.8" />
     <circle cx="19" cy="12" r="1.8" />
   </svg>
-);
-
-/**
- * The dot. States differ by SHAPE as well as tone, so they survive reduced
- * motion and do not rely on colour: hollow = off, filled dim = idle, ring =
- * working, filled colour = something new.
- */
-export const DoppelDot: Component<{ presence: DoppelPresence; class?: string }> = (p) => (
-  <span
-    class={`inline-block size-2 shrink-0 rounded-full ${p.class ?? ""}`}
-    classList={{
-      "border border-foreground-dim": p.presence === "off",
-      "bg-foreground-dim": p.presence === "idle" || p.presence === "paused",
-      "opacity-50": p.presence === "paused",
-      "border-2 border-muted-foreground motion-safe:animate-pulse": p.presence === "thinking",
-      "bg-info": p.presence === "attention",
-    }}
-    data-testid="doppel-dot"
-    data-presence={p.presence}
-    aria-hidden="true"
-  />
 );
 
 /** Plain text with `code` runs. */
@@ -201,6 +156,28 @@ const Inline: Component<{ text: string }> = (p) => (
 
 /** A small segmented choice — the panel's replacement for a native select. */
 function Choice<T extends string | number>(p: {
+  label: string;
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (value: T) => void;
+  /** Where a project file decided otherwise for this project. */
+  note?: string | null;
+}): JSX.Element {
+  return (
+    <div>
+      <ChoiceRow {...p} />
+      <Show when={p.note}>
+        {(note) => (
+          <p class="text-right text-[9px] text-foreground" data-testid="doppel-setting-note">
+            {note()}
+          </p>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+function ChoiceRow<T extends string | number>(p: {
   label: string;
   value: T;
   options: { value: T; label: string }[];
@@ -231,23 +208,6 @@ function Choice<T extends string | number>(p: {
     </div>
   );
 }
-
-const Toggle: Component<{ label: string; on: boolean; onChange: (on: boolean) => void }> = (p) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={p.on}
-    aria-label={p.label}
-    class="flex h-3.5 w-6 shrink-0 items-center rounded-full px-0.5 transition-colors focus-ring"
-    classList={{ "bg-muted-foreground": p.on, "bg-surface-sunken": !p.on }}
-    onClick={() => p.onChange(!p.on)}
-  >
-    <span
-      class="size-2.5 rounded-full bg-background transition-transform"
-      classList={{ "translate-x-2.5": p.on }}
-    />
-  </button>
-);
 
 /** Leading status mark of a card — its only coloured element. */
 const StatusMark: Component<{ item: DoppelItem; investigating: boolean }> = (p) => (
@@ -298,6 +258,8 @@ const ItemCard: Component<{
   const [pending, setPending] = createSignal<"start" | "fix" | null>(null);
   const slug = () => p.project.slug;
   const investigating = () => p.view.researching.includes(p.item.id);
+  const actions = createMemo(() => doppelActions(p.item, p.view));
+  const recommendation = () => doppelRecommendation(p.item, p.view);
   const stateLabel = () => {
     if (p.item.status === "claimed") {
       const who = p.item.claimedHarness ? kindDisplayLabel(p.item.claimedHarness) : "a session";
@@ -308,59 +270,43 @@ const ItemCard: Component<{
     const what = `${doppelStage(p.item)} · ${DOPPEL_KIND_LABEL[p.item.kind]}`;
     return p.item.research ? `${what} · investigated` : what;
   };
-  const start = async () => {
-    const harness = p.view.harness;
-    if (!harness || pending()) return;
-    setPending("start");
-    await startDoppelItem({ slug: slug(), rootPath: p.project.rootPath, harness, item: p.item });
-    setPending(null);
-  };
-  const investigate = async () => {
-    const skip = await researchDoppelItem(slug(), p.item.id);
-    p.onHint(skip ? doppelSkipLabel(skip) : null);
-  };
-  const fix = async () => {
-    if (pending()) return;
-    setPending("fix");
-    p.onHint("Creating a worktree for the fix…");
-    const error = await fixDoppelItem(slug(), p.item.id, { reportFailure: true });
-    p.onHint(error ?? "Started in the background. Use “Show the session” to watch it.");
-    setPending(null);
-  };
-  const actions = createMemo(() => doppelActions(p.item, p.view));
-  const recommendation = () => doppelRecommendation(p.item, p.view);
+  // Start and fix hold each other back while one of them is under way; an
+  // investigation has its own state in the view.
+  const cardAction = (action: DoppelAction, primary: boolean) => (
+    <DoppelActionButton
+      action={action}
+      item={p.item}
+      view={p.view}
+      rootPath={p.project.rootPath}
+      primary={primary}
+      disabled={action === "investigate" ? investigating() : pending() !== null}
+      label={action === "investigate" && investigating() ? "Investigating…" : null}
+      onStart={() => {
+        if (action === "investigate") return;
+        setPending(action);
+        if (action === "fix") p.onHint("Creating a worktree for the fix…");
+      }}
+      onDone={(error) => {
+        setPending(null);
+        if (error || action !== "start") p.onHint(error ?? doppelActionStarted(action));
+      }}
+    />
+  );
+
+  // The exact prompt a fix is started with, from the backend, fetched when
+  // the fold opens. Without a fix on offer, what a session started here is
+  // told instead.
   const [promptOpen, setPromptOpen] = createSignal(false);
-  // Only worth a disclosure when the agent is told more than the title.
-  const prompt = () => {
-    const text = p.item.prompt.trim();
-    return text && text !== p.item.title.trim() ? text : null;
-  };
-  const run = (action: DoppelAction) =>
-    action === "start" ? start() : action === "investigate" ? investigate() : fix();
-  const actionText = (action: DoppelAction) => {
-    if (action === "investigate" && investigating()) return "Investigating…";
-    if (action === "fix" && pending() === "fix") return "Starting…";
-    return DOPPEL_ACTION_LABEL[action];
-  };
-  const actionDisabled = (action: DoppelAction) =>
-    action === "investigate" ? investigating() : pending() !== null;
-  const actionTitle = (action: DoppelAction) => {
-    switch (action) {
-      case "start":
-        return `Opens a ${kindDisplayLabel(p.view.harness!)} session here, in this project, with this task. You stay in control of it.`;
-      case "investigate":
-        return `A stronger model looks into it without changing anything and reports back on this card. ${p.view.strongRunsToday} of ${p.view.dailyStrongCap} used today.`;
-      case "fix": {
-        const what = `Creates a new worktree and branch and starts ${kindDisplayLabel(p.view.strongHarness!)} on this task in the background, asking it to open a pull request. It appears in the dock; nothing on screen changes.`;
-        return p.item.outsideInput ? `${what} ${OUTSIDE_INPUT_NOTE}` : what;
-      }
+  const fixOffered = () => actions().primary === "fix" || actions().others.includes("fix");
+  const [fixPrompt, setFixPrompt] = createSignal<{ text: string } | { error: string } | null>(null);
+  const togglePrompt = () => {
+    const next = !promptOpen();
+    setPromptOpen(next);
+    if (next && fixOffered()) {
+      setFixPrompt(null);
+      void loadDoppelFixPrompt(slug(), p.item.id).then(setFixPrompt);
     }
   };
-  /** Said on the fix button of a card raised from outside text. */
-  const actionNote = (action: DoppelAction) =>
-    action === "fix" && p.item.outsideInput ? "never started automatically" : null;
-  const actionAria = (action: DoppelAction) =>
-    action === "start" ? `Start a session on: ${p.item.title}` : undefined;
   const close = (verb: string, call: () => Promise<unknown>) => {
     p.onClosed?.(verb);
     void call();
@@ -515,7 +461,7 @@ const ItemCard: Component<{
 
       {/* Work Doppel started runs in the background; this brings it forward. */}
       <Show when={p.item.status !== "open" && p.item.claimedBy}>
-        <div class="ml-5 mt-1 flex gap-1">
+        <div class="ml-5 mt-1 flex items-center gap-1">
           <button
             type="button"
             class={TEXT_BUTTON}
@@ -528,33 +474,76 @@ const ItemCard: Component<{
           >
             Show the session
           </button>
+          <Show when={p.item.fixBranch}>
+            {(branch) => (
+              <span
+                class="min-w-0 truncate font-mono text-[9px] text-muted-foreground"
+                data-testid="doppel-fix-branch"
+              >
+                on {branch()}
+                {p.item.dispatchAuto ? " · Doppel started it on its own" : ""}
+              </span>
+            )}
+          </Show>
         </div>
       </Show>
 
-      {/* What a session started from here is told — often more than the
-          title. Folded until asked for. */}
-      <Show when={p.item.status === "open" && prompt()}>
-        {(text) => (
-          <div class="ml-5 mt-1" data-testid="doppel-prompt">
-            <button
-              type="button"
-              class="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground focus-ring"
-              aria-expanded={promptOpen()}
-              onClick={() => setPromptOpen((o) => !o)}
-            >
-              <Dynamic
-                component={promptOpen() ? ChevronDownIcon : ChevronRightIcon}
-                class="size-2.5 shrink-0"
-              />
-              What the agent will be told
-            </button>
-            <Show when={promptOpen()}>
-              <pre class="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-sunken px-1 py-0.5 font-mono text-[9px] text-muted-foreground">
-                {text()}
-              </pre>
-            </Show>
-          </div>
+      {/* A fix that could not start is said in the thread; the card keeps a
+          short reminder until the next attempt. */}
+      <Show when={p.item.status === "open" && p.item.fixFailedAtMs}>
+        {(at) => (
+          <p class="ml-5 mt-1 text-[10px] text-muted-foreground" data-testid="doppel-fix-failed">
+            The last fix could not start (
+            {doppelAge(at(), p.now) === "now" ? "just now" : `${doppelAge(at(), p.now)} ago`}); the
+            thread says why.
+          </p>
         )}
+      </Show>
+
+      {/* The exact text an agent is started with, so the user approves the
+          instruction and not just a title. Folded until asked for. */}
+      <Show when={p.item.status === "open" && (actions().primary || actions().others.length > 0)}>
+        <div class="ml-5 mt-1" data-testid="doppel-prompt">
+          <button
+            type="button"
+            class="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground focus-ring"
+            aria-expanded={promptOpen()}
+            onClick={togglePrompt}
+          >
+            <Dynamic
+              component={promptOpen() ? ChevronDownIcon : ChevronRightIcon}
+              class="size-2.5 shrink-0"
+            />
+            What the agent will be told
+          </button>
+          <Show when={promptOpen()}>
+            <p class="mt-0.5 text-[9px] text-muted-foreground">
+              {fixOffered()
+                ? "When you choose Fix in a worktree:"
+                : "When you start a session here:"}
+            </p>
+            <Show
+              when={fixOffered()}
+              fallback={<pre class={PROMPT_BLOCK}>{doppelLaunchPrompt(p.item)}</pre>}
+            >
+              <Show
+                when={fixPrompt()}
+                keyed
+                fallback={<p class="text-[9px] text-muted-foreground">Loading…</p>}
+              >
+                {(got) =>
+                  "text" in got ? (
+                    <pre class={PROMPT_BLOCK}>{got.text}</pre>
+                  ) : (
+                    <p class="text-[9px] text-muted-foreground" data-testid="doppel-prompt-error">
+                      Could not load it: {got.error}
+                    </p>
+                  )
+                }
+              </Show>
+            </Show>
+          </Show>
+        </div>
       </Show>
 
       <Show when={p.item.status === "open" && recommendation()}>
@@ -570,42 +559,8 @@ const ItemCard: Component<{
           button; the others stay available, quieter. */}
       <Show when={p.item.status === "open" && (actions().primary || actions().others.length > 0)}>
         <div class="ml-5 mt-1 flex flex-wrap items-center gap-1" data-testid="doppel-actions">
-          <Show when={actions().primary}>
-            {(action) => (
-              <button
-                type="button"
-                class={TEXT_BUTTON}
-                disabled={actionDisabled(action())}
-                title={actionTitle(action())}
-                aria-label={actionAria(action())}
-                data-primary="true"
-                onClick={() => void run(action())}
-              >
-                {actionText(action())}
-                <span class="text-muted-foreground">
-                  {" · "}
-                  {[DOPPEL_ACTION_COST[action()], actionNote(action())].filter(Boolean).join(" · ")}
-                </span>
-              </button>
-            )}
-          </Show>
-          <For each={actions().others}>
-            {(action) => (
-              <button
-                type="button"
-                class={SECONDARY_BUTTON}
-                disabled={actionDisabled(action)}
-                title={actionTitle(action)}
-                aria-label={actionAria(action)}
-                onClick={() => void run(action)}
-              >
-                {actionText(action)}
-                <Show when={actionNote(action)}>
-                  {(note) => <span class="text-foreground-dim"> · {note()}</span>}
-                </Show>
-              </button>
-            )}
-          </For>
+          <Show when={actions().primary}>{(action) => cardAction(action(), true)}</Show>
+          <For each={actions().others}>{(action) => cardAction(action, false)}</For>
         </div>
       </Show>
     </li>
@@ -683,6 +638,11 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
 
   const mutedHere = (watch: string) => v().rules.find((r) => r.watch === watch);
   const mutedEverywhere = (watch: string) => v().globalMuted.includes(watch);
+  /** What the backend says about a built-in watch, when it says anything. */
+  const sourceOf = (watch: string) => v().sources?.find((s) => s.id === watch);
+  // A project file can switch a watch off too: then only the backend knows.
+  const mutedByFile = (watch: string) =>
+    sourceOf(watch)?.status === "muted" && !mutedHere(watch) && !mutedEverywhere(watch);
   const setWatching = (watch: { id: string; label: string }, on: boolean) => {
     if (!on) {
       void addDoppelRule(slug(), `Do not flag: ${watch.label}`, watch.id);
@@ -691,7 +651,27 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
     const here = mutedHere(watch.id);
     if (here) void removeDoppelRule(slug(), here.id);
     if (mutedEverywhere(watch.id)) void removeGlobalDoppelRule({ watch: watch.id });
+    if (mutedByFile(watch.id)) {
+      void setDoppelSourceMuted(slug(), watch.id, false).then(p.onHint);
+    }
   };
+  // The built-in watches, in the backend's order when it lists them.
+  const builtins = () => {
+    const listed = v().sources?.filter((s) => s.kind === "builtin") ?? [];
+    if (listed.length === 0) return [...DOPPEL_WATCHES];
+    return listed.map(
+      (s) => DOPPEL_WATCHES.find((w) => w.id === s.id) ?? { id: s.id, label: s.label },
+    );
+  };
+  const custom = () => v().sources?.filter((s) => s.kind !== "builtin") ?? [];
+  const [now, setNow] = createSignal(Date.now());
+  onMount(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    onCleanup(() => clearInterval(timer));
+  });
+  const effective = () => v().projectConfig?.settings;
+  const autonomyWord = (a: DoppelAutonomy | undefined) =>
+    AUTONOMY.find((o) => o.value === a)?.label;
   const addRule = () => {
     const text = rule().trim();
     if (!text) return;
@@ -712,9 +692,10 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
       <section data-testid="doppel-watches">
         <h3 class={SECTION_LABEL}>What it watches in this project</h3>
         <ul class="mt-1 space-y-1">
-          <For each={DOPPEL_WATCHES}>
+          <For each={builtins()}>
             {(w) => {
-              const off = () => Boolean(mutedHere(w.id)) || mutedEverywhere(w.id);
+              const off = () =>
+                Boolean(mutedHere(w.id)) || mutedEverywhere(w.id) || mutedByFile(w.id);
               return (
                 <li class="flex items-center gap-2 text-[10px]" data-watch={w.id}>
                   <Toggle
@@ -729,6 +710,15 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                     </Show>
                     <Show when={mutedHere(w.id)?.learned}>
                       <span> · it stopped by itself — you kept ignoring these</span>
+                    </Show>
+                    <Show when={mutedByFile(w.id)}>
+                      <span> · switched off in a project file</span>
+                    </Show>
+                    <Show when={sourceOf(w.id)?.status === "off"}>
+                      <span>
+                        {" "}
+                        · off{sourceOf(w.id)?.reason ? `: ${sourceOf(w.id)!.reason}` : ""}
+                      </span>
                     </Show>
                     <Show when={!off() && v().blind[w.id]}>
                       {(reason) => <span class="text-foreground"> · can't read: {reason()}</span>}
@@ -771,6 +761,28 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
           )}
         </For>
       </section>
+
+      <section data-testid="doppel-custom-sources">
+        <h3 class={SECTION_LABEL}>Your watches and routines</h3>
+        <Show
+          when={custom().length > 0}
+          fallback={<p class="mt-1 text-[10px] text-muted-foreground">None yet.</p>}
+        >
+          <ul class="mt-1 space-y-1.5">
+            <For each={custom()}>
+              {(source) => (
+                <DoppelSourceRow source={source} view={v()} now={now()} onHint={p.onHint} />
+              )}
+            </For>
+          </ul>
+        </Show>
+        <p class="mt-1 text-[10px] text-muted-foreground" data-testid="doppel-sources-pointer">
+          Add them under <code>[doppel]</code> in config.toml (all projects), this project's
+          project.toml or the repository's .raum.toml; docs/doppel.md lists the keys.
+        </p>
+      </section>
+
+      <DoppelProjectSettings view={v()} />
 
       <section data-testid="doppel-rules">
         <h3 class={SECTION_LABEL}>Your instructions</h3>
@@ -1005,12 +1017,14 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
           value={v().settings.research}
           options={AUTONOMY}
           onChange={(research) => set({ research })}
+          note={doppelSettingNote(v(), "research", autonomyWord(effective()?.research))}
         />
         <Choice
           label="Fix something in a new worktree and open a pull request"
           value={v().settings.fix}
           options={AUTONOMY}
           onChange={(fix) => set({ fix })}
+          note={doppelSettingNote(v(), "fix", autonomyWord(effective()?.fix))}
         />
         <Choice
           label="Run the health checks it proposes"
@@ -1021,6 +1035,13 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
             { value: "off", label: "never" },
           ]}
           onChange={(observe) => set({ observe })}
+          note={doppelSettingNote(
+            v(),
+            "observe",
+            effective()?.observe === "ask"
+              ? "after I allow each"
+              : autonomyWord(effective()?.observe),
+          )}
         />
         <Choice<DoppelDependabotMerge>
           label="Merge Dependabot pull requests once every check is green"
@@ -1031,6 +1052,13 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
             { value: "minor", label: "patch + minor" },
           ]}
           onChange={(autoMergeDependabot) => set({ autoMergeDependabot })}
+          note={doppelSettingNote(
+            v(),
+            "auto_merge_dependabot",
+            { off: "never", patch: "patch", minor: "patch + minor" }[
+              effective()?.autoMergeDependabot ?? "off"
+            ],
+          )}
         />
         <Choice<number>
           label="Check connected services (GitHub, health checks)"
@@ -1042,6 +1070,13 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
             { value: 60, label: "hourly" },
           ]}
           onChange={(heartbeatMinutes) => set({ heartbeatMinutes })}
+          note={doppelSettingNote(
+            v(),
+            "heartbeat_minutes",
+            effective()?.heartbeatMinutes === 0
+              ? "off"
+              : `every ${effective()?.heartbeatMinutes} min`,
+          )}
         />
         <p class="text-[10px] text-muted-foreground">
           Stronger model: {v().strongHarness ? kindDisplayLabel(v().strongHarness!) : "none"}
@@ -1086,7 +1121,7 @@ export const DoppelPanel: Component<{
   // oxlint-disable-next-line solid/reactivity
   const [draft, setDraftSignal] = createSignal(doppelDraft(props.view.projectSlug));
   const [sending, setSending] = createSignal(false);
-  const [introRead, setIntroRead] = createSignal(readFlag(INTRO_KEY));
+  const [briefingOpen, setBriefingOpen] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
   let threadBox: HTMLDivElement | undefined;
   let composer: HTMLTextAreaElement | undefined;
@@ -1142,6 +1177,11 @@ export const DoppelPanel: Component<{
         .map((probe) => ({ probe, ...s })),
     ),
   );
+  // Watches and routines from the repository wait for an OK before they
+  // ever run: they block, so they come first.
+  const consents = createMemo(() =>
+    sources().flatMap((s) => doppelConsentRequests(s.view).map((source) => ({ source, ...s }))),
+  );
   const stageCount = (s: DoppelStage) => cards().filter((c) => doppelStage(c.item) === s).length;
   const thread = createMemo(() =>
     sources()
@@ -1183,7 +1223,8 @@ export const DoppelPanel: Component<{
       const view = viewOf(s);
       const hasCards =
         cards().some((c) => c.view.projectSlug === s) ||
-        requests().some((r) => r.view.projectSlug === s);
+        requests().some((r) => r.view.projectSlug === s) ||
+        consents().some((r) => r.view.projectSlug === s);
       if (!view || (hasCards && !sawCard.has(s))) continue;
       // Once per opening, and again for whatever arrives while it is open.
       if (marked.has(s) && view.unseen === 0) continue;
@@ -1307,10 +1348,6 @@ export const DoppelPanel: Component<{
     const skip = await runDoppelNow(slug());
     setHint(skip ? doppelSkipLabel(skip) : null);
   };
-  const dismissIntro = () => {
-    writeFlag(INTRO_KEY);
-    setIntroRead(true);
-  };
 
   return (
     <div
@@ -1318,15 +1355,9 @@ export const DoppelPanel: Component<{
       data-testid="doppel-panel"
     >
       <header class="flex shrink-0 items-center gap-1.5 border-b border-border-subtle px-2 py-1.5">
-        <DoppelDot presence={doppelPresence(v())} />
+        <DoppelFace presence={doppelPresence(v())} />
         <span class="text-[11px] text-foreground">Doppel</span>
-        <span
-          class="shrink-0 rounded border border-border-subtle px-1 font-mono text-[9px] uppercase tracking-wide text-muted-foreground"
-          title="Doppel is a preview feature. It works, but its behaviour, settings and stored state may still change between releases."
-          data-testid="doppel-preview"
-        >
-          Preview
-        </span>
+        <DoppelPreviewTag />
         <span class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">
           {doppelStatusLine(v())}
         </span>
@@ -1436,6 +1467,33 @@ export const DoppelPanel: Component<{
         {/* What needs you — pinned, its own scroll, never pushed away by the
             conversation. */}
         <Scrollable class="max-h-[46%] shrink-0 px-1 py-1" data-testid="doppel-pinned">
+          {/* The last "while you were away", one line until unfolded. */}
+          <Show when={doppelBriefing()}>
+            {(b) => (
+              <div
+                class="mb-1 rounded bg-surface-sunken px-1.5 py-1"
+                data-testid="doppel-inbox-briefing"
+              >
+                <button
+                  type="button"
+                  class="flex w-full items-center gap-1 text-left text-[10px] text-muted-foreground hover:text-foreground focus-ring"
+                  aria-expanded={briefingOpen()}
+                  onClick={() => setBriefingOpen((o) => !o)}
+                >
+                  <Dynamic
+                    component={briefingOpen() ? ChevronDownIcon : ChevronRightIcon}
+                    class="size-2.5 shrink-0"
+                  />
+                  <span class="min-w-0 flex-1 truncate">{doppelBriefingSummary(b())}</span>
+                </button>
+                <Show when={briefingOpen()}>
+                  <div class="mt-1 pl-3.5">
+                    <DoppelBriefingView briefing={b()} onAction={(error) => setHint(error)} />
+                  </div>
+                </Show>
+              </div>
+            )}
+          </Show>
           <For each={sources()}>
             {(src) => (
               <Show when={briefOf(src.view)}>
@@ -1452,42 +1510,9 @@ export const DoppelPanel: Component<{
               </Show>
             )}
           </For>
-          <Show when={!introRead()}>
-            <div
-              class="mb-1 space-y-1 rounded bg-surface-sunken px-1.5 py-1.5 text-[10px] leading-snug text-muted-foreground"
-              data-testid="doppel-intro"
-            >
-              <p class="text-foreground">Doppel is on. It is a preview: expect it to change.</p>
-              <p>
-                In the background it reads what your sessions finish with and which commands they
-                ran, checks GitHub through your <code>gh</code> login, and looks up your
-                dependencies online. It runs your own harness on a small model, so it uses some of
-                that plan; today's use is shown at the bottom. Anything that changes code, runs a
-                command against your infrastructure or uses a stronger model waits for your click.
-              </p>
-              <div class="flex gap-1">
-                <button type="button" class={TEXT_BUTTON} onClick={dismissIntro}>
-                  Got it
-                </button>
-                <button
-                  type="button"
-                  class={QUIET_BUTTON}
-                  onClick={() => void setDoppelPaused(slug(), true)}
-                >
-                  Pause for this project
-                </button>
-                <button
-                  type="button"
-                  class={QUIET_BUTTON}
-                  onClick={() => void setDoppelEnabled(false)}
-                >
-                  Turn it off
-                </button>
-              </div>
-            </div>
-          </Show>
+          <DoppelIntro slug={slug()} />
           <Show
-            when={shown().length + requests().length > 0}
+            when={shown().length + requests().length + consents().length > 0}
             fallback={
               <p
                 // Nothing pinned for this project: there is nothing below a
@@ -1516,6 +1541,17 @@ export const DoppelPanel: Component<{
           >
             <ul>
               <Show when={!stage()}>
+                <For each={consents()}>
+                  {(r) => (
+                    <DoppelSourceRequest
+                      source={r.source}
+                      view={r.view}
+                      tag={scope() === "all" ? r.project.name : undefined}
+                      track={track(r.view.projectSlug, { card: true })}
+                      onHint={setHint}
+                    />
+                  )}
+                </For>
                 <For each={requests()}>
                   {(r) => (
                     <ProbeRequest
@@ -1756,104 +1792,4 @@ export const DoppelPanel: Component<{
   );
 };
 
-/** The sidebar line: one dot and a few words for every project Doppel
- *  watches, and the inbox behind it. The always-on parts (listener, the
- *  shortcut, the arrival toast) live in `DoppelRoot` at the app root, so
- *  they keep working while the sidebar is hidden; whether the inbox is open
- *  is shared through `doppelInbox`. */
-export const Doppel: Component<{ project: ProjectListItem | undefined; compact?: boolean }> = (
-  props,
-) => {
-  const open = () => doppelInbox().open;
-  const slug = () => props.project?.slug;
-  const view = createMemo(() => doppelView(slug()));
-  const others = createMemo(() =>
-    projectStore.items
-      .filter((p) => p.slug !== slug() && !p.hidden)
-      .flatMap((project) => {
-        const v = doppelView(project.slug);
-        return v ? [{ view: v, project }] : [];
-      }),
-  );
-  const overview = createMemo(() => {
-    const here = view();
-    return doppelOverview([...(here ? [here] : []), ...others().map((o) => o.view)], slug());
-  });
-
-  createEffect(on(slug, () => closeDoppelInbox(), { defer: true }));
-  // The anchor is going away (sidebar hidden or collapsed): an inbox left
-  // open would pop up again, unasked, the next time it is shown.
-  onCleanup(closeDoppelInbox);
-
-  return (
-    <Show when={props.project && view()}>
-      {(v) => (
-        <Popover
-          open={open()}
-          onOpenChange={(next) => (next ? openDoppelInbox() : closeDoppelInbox())}
-          placement="right-start"
-          gutter={6}
-        >
-          <PopoverTrigger
-            as="button"
-            type="button"
-            class="flex w-full shrink-0 items-center gap-1.5 hover:bg-hover focus-ring"
-            classList={{
-              "justify-center py-1.5": props.compact,
-              "border-b border-border-subtle px-2 py-1.5 text-left": !props.compact,
-            }}
-            title={`Doppel — ${overview().line}`}
-            aria-label={`Doppel — ${overview().line}`}
-            data-testid="doppel-trigger"
-          >
-            <DoppelDot presence={overview().presence} />
-            <Show when={!props.compact}>
-              <span class={SECTION_LABEL}>Doppel</span>
-              <span class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">
-                {overview().line}
-              </span>
-            </Show>
-          </PopoverTrigger>
-          <PopoverPortal>
-            {/* `w-auto` matters: the popover primitive defaults to 18rem and
-                would clip the panel. */}
-            <PopoverContent class="w-auto max-w-none p-0" data-testid="doppel-popover">
-              <Show
-                when={v().enabled}
-                fallback={
-                  <div class="w-[320px] max-w-[92vw] space-y-2 p-3 text-[11px] leading-snug text-muted-foreground">
-                    <p class="text-foreground">Doppel is off.</p>
-                    <p>
-                      Doppel is a second you for the things you do not get to: it reads what your
-                      sessions finish with, checks GitHub for reviews waiting on you, failing CI,
-                      security alerts, deployments and new issues, researches your dependencies
-                      online, and tells you only what nobody is handling. It runs your own harness
-                      on a small model and uses some of that plan.
-                    </p>
-                    <button
-                      type="button"
-                      class={TEXT_BUTTON}
-                      onClick={() => void setDoppelEnabled(true)}
-                    >
-                      Turn on
-                    </button>
-                  </div>
-                }
-              >
-                <DoppelPanel
-                  view={v()}
-                  project={props.project!}
-                  others={others()}
-                  focusComposer={doppelInbox().focusComposer}
-                  initialScope={doppelInbox().scope}
-                />
-              </Show>
-            </PopoverContent>
-          </PopoverPortal>
-        </Popover>
-      )}
-    </Show>
-  );
-};
-
-export default Doppel;
+export default DoppelPanel;

@@ -100,7 +100,14 @@ GitHub tab shows which harness each reviewer landed on (`Ship · Claude Code`).
 | ----------- | -------------------- | ---------------- | ------------------ |
 | Claude Code | `claude -p`          | edits, `git`, `gh` (not `gh pr merge`) | read-only `git` / `gh pr view` |
 | Codex       | `codex exec`         | workspace-write sandbox plus the repo's `.git` dir and network | read-only sandbox |
-| OpenCode    | `opencode run`       | whatever your `opencode.json` allows | same — OpenCode has no permission flags |
+| OpenCode    | `opencode run`       | raum's `raum-gate-ship` agent: read and edit files, `git`, `gh` (not `gh pr merge`) | raum's `raum-gate-review` agent: read files, `git log/diff/show/status`, `gh pr view/diff` |
+
+OpenCode takes permissions from config, not flags, so raum defines a
+reviewer's agent for the run itself (`OPENCODE_CONFIG_CONTENT`) and selects it
+with `--agent`. Its rules deny everything first and come after your own
+`opencode.json`, so nothing there widens them; should the agent not load, the
+run starts from deny-all (`OPENCODE_PERMISSION`) and can use no tools.
+Custom flags on an OpenCode reviewer replace this, as on the other harnesses.
 
 The same ship routine is installed into every harness as the `raum-ship`
 skill, so you can ask any agent to ship a branch by hand and get what the gate

@@ -7,15 +7,23 @@
 //! The frontend reads one [`DoppelView`] per project (`doppel_get`) and
 //! re-reads it on every `doppel-changed` event.
 
+pub mod briefing;
+pub mod dispatch;
+pub mod reach;
 pub mod service;
 pub mod watch;
 
+use raum_core::ConfigStore;
 use raum_core::agent::AgentKind;
-use raum_core::config::{Autonomy, DependabotMerge, DoppelConfig};
+use raum_core::config::{
+    Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
+};
 use raum_core::doppel::Tempo;
+use raum_core::doppel::harness::harness_for;
+use raum_core::doppel::sources::{SourceState, SourceView};
 use raum_core::doppel::{
     DismissReason, DoppelItem, ItemStatus, Knowledge, ProbeStatus, Rule, RunRecord, ThreadMessage,
-    ThreadRole, build_fix_prompt, default_observer_model,
+    ThreadRole, default_observer_model,
 };
 use raum_core::harness::ModelOverride;
 use serde::{Deserialize, Serialize};
@@ -118,6 +126,28 @@ pub struct DoppelView {
     /// Watches the user switched off in several projects but not everywhere
     /// — Doppel offers to make that global.
     pub suggest_global_mute: Vec<String>,
+    /// Every source of this project — built-in watches, custom watches and
+    /// routines — with whether it runs and, if not, why. Health per source
+    /// is in `checked_at_ms` / `blind`, keyed by the same id.
+    pub sources: Vec<SourceView>,
+    /// The Doppel settings in force for this project and which file set
+    /// them (`settings` above are the global ones the settings fold edits).
+    pub project_config: ProjectDoppel,
+}
+
+/// The settings in force for one project after its overlays.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDoppel {
+    /// On globally and not switched off by `[doppel] enabled = false` here.
+    pub enabled: bool,
+    /// Paused by `[doppel] paused` in `project.toml` or `.raum.toml`.
+    pub paused: bool,
+    pub settings: DoppelSettings,
+    /// `local`, `repo`, `overridden` (key + file) and `ignored` (what
+    /// `.raum.toml` asked for and may not do).
+    #[serde(flatten)]
+    pub overlay: OverlayReport,
 }
 
 /// What the frontend needs to open a worktree + harness pane for an item.
@@ -140,6 +170,48 @@ fn doppel_config(state: &AppHandleState) -> DoppelConfig {
         .unwrap_or_default()
 }
 
+/// The Doppel settings in force for `slug`.
+pub(crate) fn config_for_project(store: &ConfigStore, slug: &str) -> DoppelConfig {
+    resolve_for_project(store, slug).0
+}
+
+/// Global `[doppel]`, then the project's own `[doppel]` in `project.toml`,
+/// then the committed one in `.raum.toml` (which may only make Doppel do
+/// less) — and what each overlay decided.
+pub(crate) fn resolve_for_project(
+    store: &ConfigStore,
+    slug: &str,
+) -> (DoppelConfig, OverlayReport) {
+    let global = store.read_config().map(|c| c.doppel).unwrap_or_default();
+    let project = store.read_project(slug).ok().flatten();
+    let repo = project
+        .as_ref()
+        .and_then(|p| store.read_raum_toml(&p.root_path).ok().flatten())
+        .and_then(|r| r.doppel);
+    let local = project.and_then(|p| p.doppel);
+    resolve_doppel_config(&global, local.as_ref(), repo.as_ref())
+}
+
+fn project_doppel_config(state: &AppHandleState, slug: &str) -> (DoppelConfig, OverlayReport) {
+    state
+        .config_store
+        .lock()
+        .ok()
+        .map(|store| resolve_for_project(&store, slug))
+        .unwrap_or_default()
+}
+
+fn settings_of(cfg: &DoppelConfig) -> DoppelSettings {
+    DoppelSettings {
+        research: cfg.research,
+        fix: cfg.fix,
+        observe: cfg.observe,
+        auto_merge_dependabot: cfg.auto_merge_dependabot,
+        heartbeat_minutes: cfg.heartbeat_minutes,
+        ideas_days: cfg.ideas_days,
+    }
+}
+
 fn project_default(state: &AppHandleState, slug: &str) -> Option<AgentKind> {
     state
         .config_store
@@ -157,7 +229,9 @@ fn update_config(state: &AppHandleState, f: impl FnOnce(&mut DoppelConfig)) -> R
 }
 
 fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> DoppelView {
-    let cfg = doppel_config(state);
+    // What the settings fold edits, and what is in force for this project.
+    let global = doppel_config(state);
+    let (cfg, overlay) = project_doppel_config(state, slug);
     let default = project_default(state, slug);
     let harness = service::resolve_observer_harness(&cfg, default);
     let model = harness
@@ -196,9 +270,15 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
                 .map(|i| i.dispatch_cost_micros as f64 / 1e6),
         )
         .collect();
+    let sources = raum_core::doppel::sources::source_views(
+        &cfg,
+        &SourceState::load(&svc.sources_path(slug)),
+        |watch| ledger.is_muted(watch),
+        watch::local_utc_offset(),
+    );
     DoppelView {
         project_slug: slug.to_string(),
-        enabled: cfg.enabled,
+        enabled: global.enabled,
         paused: ledger.paused,
         running: svc.is_running(slug),
         tempo: ledger.tempo(now),
@@ -247,16 +327,16 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         blind: ledger.blind.clone(),
         tokens_today: tokens(&todays, false),
         strong_tokens_today: tokens(&todays, true),
-        suggest_global_mute: suggest_global_mute(state, svc, &cfg),
-        global_instructions: cfg.instructions.clone(),
-        global_muted: cfg.muted.clone(),
-        settings: DoppelSettings {
-            research: cfg.research,
-            fix: cfg.fix,
-            observe: cfg.observe,
-            auto_merge_dependabot: cfg.auto_merge_dependabot,
-            heartbeat_minutes: cfg.heartbeat_minutes,
-            ideas_days: cfg.ideas_days,
+        suggest_global_mute: suggest_global_mute(state, svc, &global),
+        global_instructions: global.instructions.clone(),
+        global_muted: global.muted.clone(),
+        settings: settings_of(&global),
+        sources,
+        project_config: ProjectDoppel {
+            enabled: cfg.enabled,
+            paused: cfg.paused,
+            settings: settings_of(&cfg),
+            overlay,
         },
     }
 }
@@ -365,11 +445,15 @@ fn suggest_global_mute(
         .and_then(|s| s.list_project_slugs().ok())
         .unwrap_or_default();
     let ledgers: Vec<_> = slugs.iter().map(|slug| svc.ledger(slug)).collect();
-    raum_core::doppel::WATCHES
+    // Built-ins, and custom watches or routines projects share (declared in
+    // `config.toml`, so they have the same id everywhere).
+    let muted = ledgers
         .iter()
+        .flat_map(|l| l.rules.iter().filter_map(|r| r.watch.as_deref()));
+    raum_core::doppel::sources::categories(muted)
+        .into_iter()
         .filter(|w| !cfg.is_muted(w))
         .filter(|w| ledgers.iter().filter(|l| l.is_muted(w)).count() >= 2)
-        .map(ToString::to_string)
         .collect()
 }
 
@@ -439,7 +523,7 @@ pub fn doppel_set_harness<R: Runtime>(
     {
         let store = state.config_store.lock().map_err(|e| e.to_string())?;
         let mut cfg = store.read_config().map_err(|e| e.to_string())?;
-        cfg.doppel.harness = harness.filter(|k| *k != AgentKind::Shell);
+        cfg.doppel.harness = harness.filter(|k| harness_for(*k).is_some());
         store.write_config(&cfg).map_err(|e| e.to_string())?;
     }
     notify(&app, "");
@@ -545,6 +629,7 @@ pub fn doppel_item_started<R: Runtime>(
         }
         item.status = ItemStatus::Claimed;
         item.dispatched = true;
+        item.dispatched_at_ms = now;
         // A session raum started itself is known at once; one started
         // through a pane is bound later by the marker in its first prompt.
         if session_id.is_some() {
@@ -568,7 +653,7 @@ pub async fn doppel_run_now<R: Runtime>(
     let svc = app.state::<DoppelService>().inner().clone();
     let (cfg, root) = {
         let state = app.state::<AppHandleState>();
-        let cfg = doppel_config(&state);
+        let (cfg, _) = project_doppel_config(&state, &project_slug);
         let root = state
             .config_store
             .lock()
@@ -697,8 +782,8 @@ pub async fn doppel_research<R: Runtime>(
 }
 
 /// Branch, prompt, harness and model for fixing an item in its own worktree.
-/// The frontend creates the worktree and the pane (so the session is a
-/// normal, visible one) and then reports `doppel_item_started`.
+/// Superseded by `dispatch::doppel_fix`, which does the whole start in the
+/// backend; kept for callers that still start the session themselves.
 #[tauri::command(async)]
 pub fn doppel_fix_plan(
     state: State<'_, AppHandleState>,
@@ -706,23 +791,20 @@ pub fn doppel_fix_plan(
     project_slug: String,
     id: String,
 ) -> Result<FixPlan, String> {
-    let cfg = doppel_config(&state);
-    let ledger = svc.ledger(&project_slug);
-    let item = ledger
-        .items
-        .iter()
-        .find(|i| i.id == id && i.status == ItemStatus::Open)
-        .ok_or("item is not open")?;
-    let harness = service::resolve_strong_harness(&cfg, project_default(&state, &project_slug))
-        .ok_or("no harness installed")?;
-    // A second attempt at the same item (reopened, or restored) needs its
-    // own branch: the first one still exists.
-    let attempt = service::now_ms() / 1000 % 0x1_0000;
-    Ok(FixPlan {
-        branch: format!("{}-{attempt:04x}", fix_branch(item)),
-        prompt: build_fix_prompt(item),
+    let (cfg, _) = project_doppel_config(&state, &project_slug);
+    let harness = service::resolve_strong_harness(&cfg, project_default(&state, &project_slug));
+    let job = dispatch::plan_fix(
+        &svc.ledger(&project_slug),
+        &id,
         harness,
-        model: cfg.strong.model_override(),
+        &cfg,
+        service::now_ms(),
+    )?;
+    Ok(FixPlan {
+        branch: job.branch,
+        prompt: job.prompt,
+        harness: job.harness,
+        model: job.model,
     })
 }
 
@@ -885,12 +967,71 @@ pub fn doppel_configure<R: Runtime>(
         cfg.auto_merge_dependabot = settings.auto_merge_dependabot;
         cfg.heartbeat_minutes = settings.heartbeat_minutes.min(24 * 60);
         cfg.ideas_days = settings.ideas_days.min(90);
-        cfg.strong.harness = strong_harness.filter(|k| *k != AgentKind::Shell);
+        cfg.strong.harness = strong_harness.filter(|k| harness_for(*k).is_some());
         cfg.strong.model = strong_model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
     })?;
     notify(&app, "");
+    Ok(())
+}
+
+/// Allow or refuse, once, a watch or routine a committed `.raum.toml`
+/// declared. The answer is stored locally under a hash of its command (or
+/// of its schedule and instruction), so a changed one is asked again.
+#[tauri::command(async)]
+pub fn doppel_source_consent<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    allow: bool,
+) -> Result<(), String> {
+    let (cfg, _) = project_doppel_config(&state, &project_slug);
+    let found = SourceState::update(&svc.sources_path(&project_slug), |sources| {
+        sources.set_consent(&cfg, &id, allow)
+    });
+    if !found {
+        return Err(format!(
+            "no watch or routine from .raum.toml is called `{id}`"
+        ));
+    }
+    notify(&app, &project_slug);
+    Ok(())
+}
+
+/// Switch a custom watch or routine off (or back on) for one project, in
+/// the project's own `project.toml`. Only `[doppel] muted` is touched; the
+/// rest of the file, comments included, stays as it is. A source muted in
+/// `config.toml` or `.raum.toml` stays muted.
+#[tauri::command(async)]
+pub fn doppel_source_set_muted<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    project_slug: String,
+    id: String,
+    muted: bool,
+) -> Result<(), String> {
+    {
+        let store = state.config_store.lock().map_err(|e| e.to_string())?;
+        // Also refuses a slug that is not a plain directory name.
+        store
+            .read_project(&project_slug)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown project")?;
+        let path = store
+            .root
+            .join("projects")
+            .join(&project_slug)
+            .join("project.toml");
+        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let updated = raum_core::config::set_overlay_muted(&raw, &id, muted)?;
+        if updated != raw {
+            raum_core::atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+        }
+    }
+    notify(&app, &project_slug);
     Ok(())
 }
 

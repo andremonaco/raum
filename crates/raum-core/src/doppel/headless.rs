@@ -1,69 +1,60 @@
-//! Non-interactive ("headless") harness invocations for the observer.
+//! Non-interactive ("headless") harness runs for Doppel.
 //!
-//! raum itself makes no outbound network calls; the observer is the user's
-//! own harness binary, run once, read-only, outside tmux, with whatever auth
-//! that harness already has. Each harness gets:
+//! raum itself makes no outbound network calls; Doppel is the user's own
+//! harness binary, run once, read-only, outside tmux, with whatever auth that
+//! harness already has. How each harness is run, kept read-only and read
+//! back is its [`HeadlessHarness`](super::harness::HeadlessHarness) impl;
+//! this module holds the shared types and kind-keyed entry points that
+//! delegate to it.
 //!
-//! | Harness     | Command                         | Read-only posture        | No session litter        |
-//! |-------------|---------------------------------|--------------------------|--------------------------|
-//! | Claude Code | `claude -p` (prompt on stdin)   | plan mode + read tools   | `--no-session-persistence` |
-//! | Codex       | `codex exec -` (prompt on stdin)| `--sandbox read-only`    | `--ephemeral`            |
-//! | OpenCode    | `opencode run <prompt>`         | built-in `plan` agent    | runs in a scratch dir    |
+//! | Harness     | Command                         | Read-only                              | No session litter          |
+//! |-------------|---------------------------------|----------------------------------------|----------------------------|
+//! | Claude Code | `claude -p` (prompt on stdin)   | plan mode, reading tools only, no MCP  | `--no-session-persistence` |
+//! | Codex       | `codex exec -` (prompt on stdin)| `--sandbox read-only`; no apps, plugins or MCP | `--ephemeral`      |
+//! | OpenCode    | `opencode run` (prompt on stdin)| raum's deny-all agent, reading tools only | `OPENCODE_DB=:memory:` |
 //!
 //! "No session litter" matters: raum discovers a pane's transcript as "the
-//! newest session in this directory", so an observer run that persisted a
+//! newest session in this directory", so a Doppel run that persisted a
 //! session in the project root would be mistaken for the user's own.
-//!
-//! OpenCode has no ephemeral switch, so it runs in a scratch directory and
-//! judges from the prompt alone (`reads_repo == false`).
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::harness::{ModelTier, RunRequest, harness_for};
 use super::model::DoppelOps;
 use crate::agent::AgentKind;
 use crate::harness::ModelOverride;
 
-/// Env vars that must not leak into an observer run: they would make the
+/// Env vars that must not leak into a Doppel run: they would make the
 /// harness's raum hooks report the run as activity of a real pane.
 pub const SCRUBBED_ENV: &[&str] = &["RAUM_SESSION", "RAUM_EVENT_SOCK", "RAUM_WORKTREE_ID"];
 
 /// A fully-specified child process. The caller writes `files`, spawns
-/// `program` with `args` in `cwd`, feeds `stdin`, and afterwards reads
-/// `last_message_file` if set.
+/// `program` with `args` and `env` in `cwd`, feeds `stdin`, and afterwards
+/// reads `last_message_file` if set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadlessSpec {
     pub program: &'static str,
     pub args: Vec<String>,
     pub stdin: Option<String>,
     pub cwd: PathBuf,
+    /// Extra environment for the child, on top of raum's own.
+    pub env: Vec<(String, String)>,
     /// Files to create before spawning (path, contents).
     pub files: Vec<(PathBuf, String)>,
     /// Where the harness writes its final message, when not on stdout.
     pub last_message_file: Option<PathBuf>,
-    /// Whether the observer can read the repository with its own tools.
+    /// Whether the run can read the repository with its own tools.
     pub reads_repo: bool,
     /// Model id passed to the harness, for the run record. Empty = harness default.
     pub model: String,
 }
 
-/// The cheap tier used when the user has not pinned a model.
-///
-/// Full model ids rather than aliases: an alias such as `haiku` is resolved
-/// by the installed CLI and has been observed to land on a larger model.
-/// OpenCode model ids are provider-qualified and user-specific, so it runs
-/// its configured default unless the user pins one.
+/// The cheap tier used when the user has not pinned a model; `None` when
+/// the harness has no safe default (OpenCode) or is not one (Shell).
 pub fn default_observer_model(kind: AgentKind) -> Option<ModelOverride> {
-    let (model, effort) = match kind {
-        AgentKind::ClaudeCode => ("claude-haiku-5-5", None),
-        AgentKind::Codex => ("gpt-6-luna", Some("low")),
-        AgentKind::OpenCode | AgentKind::Shell => return None,
-    };
-    Some(ModelOverride {
-        model: model.to_string(),
-        effort: effort.map(str::to_string),
-    })
+    harness_for(kind)?.default_model(ModelTier::Cheap)
 }
 
 /// What a headless run is for.
@@ -74,18 +65,20 @@ pub enum HeadlessMode<'a> {
     /// limited to reading files.
     Triage { schema: &'a Value },
     /// A cheap research scout: like triage (JSON answer, our system prompt)
-    /// but with web search and fetch, because its job is to look things up.
+    /// but with the web instead of the project's files, because its job is
+    /// to look things up.
     Scout { schema: &'a Value },
     /// A stronger agent investigating one question: answer is prose, the
-    /// harness keeps its own system prompt (ours is appended) and may also
+    /// harness keeps its own system prompt (ours is added) and may also
     /// search the web. Still read-only.
     Research,
 }
 
 /// Build the headless command for `kind`. `None` for [`AgentKind::Shell`].
 ///
-/// `scratch` is a raum-owned directory (the project's doppel state dir) used
-/// for the schema / last-message files and as OpenCode's triage directory.
+/// `scratch` is a raum-owned directory (a per-run dir under the project's
+/// doppel state) used for the schema / last-message files and as a scout's
+/// working directory.
 pub fn headless_spec(
     kind: AgentKind,
     mode: HeadlessMode<'_>,
@@ -95,185 +88,19 @@ pub fn headless_spec(
     project_root: &Path,
     scratch: &Path,
 ) -> Option<HeadlessSpec> {
-    let model_id = model
-        .map(|m| m.model.trim())
-        .filter(|m| !m.is_empty())
-        .map(str::to_string);
-    let effort = model
-        .and_then(|m| m.effort.as_deref())
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(str::to_string);
-    let schema_text = match mode {
-        HeadlessMode::Triage { schema } | HeadlessMode::Scout { schema } => {
-            Some(schema.to_string())
-        }
-        HeadlessMode::Research => None,
-    };
-    let research = schema_text.is_none();
-    let online = !matches!(mode, HeadlessMode::Triage { .. });
-    // A scout reads pages anyone can write. It gets no way to read the
-    // project while it does: no file tools, and an empty working directory.
-    // What it needs to know about the code is in its brief.
-    let scout = matches!(mode, HeadlessMode::Scout { .. });
-    let project_root = if scout { scratch } else { project_root };
-
-    match kind {
-        AgentKind::ClaudeCode => {
-            let mut args: Vec<String> = [
-                "-p",
-                // Streamed events rather than one envelope: the stream also
-                // carries `rate_limit_event`, the real utilization of the
-                // user's plan windows, which Doppel paces itself by.
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--no-session-persistence",
-                "--permission-mode",
-                "plan",
-                "--tools",
-                if scout {
-                    "WebSearch,WebFetch"
-                } else if online {
-                    "Read,Grep,Glob,WebSearch,WebFetch"
-                } else {
-                    "Read,Grep,Glob"
-                },
-                if research {
-                    "--append-system-prompt"
-                } else {
-                    "--system-prompt"
-                },
-                system_prompt,
-            ]
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-            if let Some(schema) = &schema_text {
-                args.extend(["--json-schema".to_string(), schema.clone()]);
-            }
-            if online {
-                // Plan mode asks before going online; a headless run has
-                // nobody to ask, so the two read-only web tools are allowed
-                // up front.
-                args.extend([
-                    "--allowedTools".to_string(),
-                    "WebSearch,WebFetch".to_string(),
-                ]);
-            }
-            if let Some(m) = &model_id {
-                args.extend(["--model".to_string(), m.clone()]);
-            }
-            if let Some(e) = &effort {
-                args.extend(["--effort".to_string(), e.clone()]);
-            }
-            Some(HeadlessSpec {
-                program: "claude",
-                args,
-                stdin: Some(prompt.to_string()),
-                cwd: project_root.to_path_buf(),
-                files: Vec::new(),
-                last_message_file: None,
-                reads_repo: !scout,
-                model: model_id.unwrap_or_default(),
-            })
-        }
-        AgentKind::Codex => {
-            let schema_file = scratch.join("observer-schema.json");
-            let out_file = scratch.join(if research {
-                "research-last-message.txt"
-            } else {
-                "observer-last-message.json"
-            });
-            let mut args: Vec<String> = Vec::new();
-            if online {
-                // A top-level flag: it has to come before the subcommand.
-                args.push("--search".into());
-            }
-            args.extend([
-                "exec".into(),
-                "--sandbox".into(),
-                "read-only".into(),
-                "--ephemeral".into(),
-                "--skip-git-repo-check".into(),
-                "--color".into(),
-                "never".into(),
-                // JSONL on stdout: the only place Codex reports token usage.
-                "--json".into(),
-                "--output-last-message".into(),
-                out_file.to_string_lossy().into_owned(),
-            ]);
-            if schema_text.is_some() {
-                args.extend([
-                    "--output-schema".to_string(),
-                    schema_file.to_string_lossy().into_owned(),
-                ]);
-            }
-            if let Some(m) = &model_id {
-                args.extend(["--model".to_string(), m.clone()]);
-            }
-            if let Some(e) = &effort {
-                args.extend(["-c".to_string(), format!("model_reasoning_effort=\"{e}\"")]);
-            }
-            // `-` = read the prompt from stdin.
-            args.push("-".into());
-            Some(HeadlessSpec {
-                program: "codex",
-                args,
-                stdin: Some(format!("{system_prompt}\n\n{prompt}")),
-                cwd: project_root.to_path_buf(),
-                files: schema_text
-                    .map(|text| vec![(schema_file, text)])
-                    .unwrap_or_default(),
-                last_message_file: Some(out_file),
-                reads_repo: !scout,
-                model: model_id.unwrap_or_default(),
-            })
-        }
-        AgentKind::OpenCode => {
-            let mut args: Vec<String> = vec![
-                "run".into(),
-                "--agent".into(),
-                "plan".into(),
-                "--format".into(),
-                "json".into(),
-            ];
-            if let Some(m) = &model_id {
-                args.extend(["--model".to_string(), m.clone()]);
-            }
-            // No schema flag: the contract rides in the prompt.
-            args.push(match &schema_text {
-                Some(schema) => format!(
-                    "{system_prompt}\n\n{prompt}\n\nAnswer with ONE JSON object and nothing \
-else. It must validate against this JSON Schema:\n{schema}"
-                ),
-                None => format!("{system_prompt}\n\n{prompt}"),
-            });
-            Some(HeadlessSpec {
-                program: "opencode",
-                args,
-                stdin: None,
-                // Triage judges from the prompt alone, in a scratch dir, so it
-                // leaves no session behind in the project. Research has to
-                // read the repository and therefore runs in it.
-                cwd: if online {
-                    project_root.to_path_buf()
-                } else {
-                    scratch.to_path_buf()
-                },
-                files: Vec::new(),
-                last_message_file: None,
-                reads_repo: online && !scout,
-                model: model_id.unwrap_or_default(),
-            })
-        }
-        AgentKind::Shell => None,
-    }
+    Some(harness_for(kind)?.spec(&RunRequest {
+        mode,
+        model,
+        system_prompt,
+        prompt,
+        project_root,
+        scratch,
+    }))
 }
 
 /// What one headless run consumed, as the harness itself reported it.
-/// Tokens are always known for Claude Code, Codex and OpenCode; cost only
-/// when the harness prices its own run (Claude Code, OpenCode).
+/// Tokens are always known; cost only when the harness prices its own run
+/// ([`Capabilities::reports_cost`](super::harness::Capabilities::reports_cost)).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RunUsage {
     /// Uncached prompt tokens.
@@ -287,51 +114,9 @@ pub struct RunUsage {
 impl RunUsage {
     /// Read usage out of a finished run's stdout.
     pub fn parse(kind: AgentKind, stdout: &str) -> Self {
-        let n = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
-        match kind {
-            // One JSON envelope with a cumulative `usage` block.
-            AgentKind::ClaudeCode => {
-                let Some(envelope) = claude_envelope(stdout) else {
-                    return Self::default();
-                };
-                let usage = envelope.get("usage").cloned().unwrap_or(Value::Null);
-                Self {
-                    input_tokens: n(&usage, "input_tokens"),
-                    cached_tokens: n(&usage, "cache_read_input_tokens")
-                        + n(&usage, "cache_creation_input_tokens"),
-                    output_tokens: n(&usage, "output_tokens"),
-                    cost_usd: envelope.get("total_cost_usd").and_then(Value::as_f64),
-                }
-            }
-            // JSONL; every `turn.completed` carries that turn's usage.
-            AgentKind::Codex => json_lines(stdout)
-                .filter(|e| e.get("type").and_then(Value::as_str) == Some("turn.completed"))
-                .filter_map(|e| e.get("usage").cloned())
-                .fold(Self::default(), |mut acc, usage| {
-                    let cached = n(&usage, "cached_input_tokens");
-                    acc.input_tokens += n(&usage, "input_tokens").saturating_sub(cached);
-                    acc.cached_tokens += cached + n(&usage, "cache_write_input_tokens");
-                    acc.output_tokens += n(&usage, "output_tokens");
-                    acc
-                }),
-            // JSONL; `step_finish` parts carry tokens and cost per step.
-            AgentKind::OpenCode => json_lines(stdout)
-                .filter_map(|e| e.get("part").cloned())
-                .filter(|part| part.get("tokens").is_some())
-                .fold(Self::default(), |mut acc, part| {
-                    let tokens = &part["tokens"];
-                    acc.input_tokens += n(tokens, "input");
-                    acc.output_tokens += n(tokens, "output") + n(tokens, "reasoning");
-                    if let Some(cache) = tokens.get("cache") {
-                        acc.cached_tokens += n(cache, "read") + n(cache, "write");
-                    }
-                    if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
-                        acc.cost_usd = Some(acc.cost_usd.unwrap_or(0.0) + cost);
-                    }
-                    acc
-                }),
-            AgentKind::Shell => Self::default(),
-        }
+        harness_for(kind)
+            .map(|h| h.usage(stdout))
+            .unwrap_or_default()
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -339,44 +124,14 @@ impl RunUsage {
     }
 }
 
-/// Claude Code's final result envelope: the `type: "result"` event of a
-/// stream-json run, or the whole output of a plain `--output-format json`
-/// run.
-fn claude_envelope(stdout: &str) -> Option<Value> {
-    json_lines(stdout)
-        .filter(|e| e.get("type").and_then(Value::as_str) == Some("result"))
-        .last()
-        .or_else(|| serde_json::from_str::<Value>(stdout.trim()).ok())
-}
-
-/// How much of the user's plan is used, as a fraction (0.29 = 29 %), read
-/// from the `rate_limit_event` a headless Claude Code run emits. The highest
-/// of the reported windows (5-hour, weekly); `None` when the run reported
-/// none — an API-key login, or another harness.
+/// How much of the user's plan is used, as a fraction (0.29 = 29 %), as the
+/// run reported it. `None` when it reported none — an API-key login, or a
+/// harness that does not report plan use.
 pub fn plan_utilization(kind: AgentKind, stdout: &str) -> Option<f64> {
-    if kind != AgentKind::ClaudeCode {
-        return None;
-    }
-    json_lines(stdout)
-        .filter(|e| e.get("type").and_then(Value::as_str) == Some("rate_limit_event"))
-        .filter_map(|e| {
-            e.get("rate_limit_info")?
-                .get("unifiedWindows")?
-                .as_object()?
-                .values()
-                .filter_map(|w| w.get("utilization")?.as_f64())
-                .reduce(f64::max)
-        })
-        .reduce(f64::max)
+    harness_for(kind)?.plan_utilization(stdout)
 }
 
-fn json_lines(stdout: &str) -> impl Iterator<Item = Value> + '_ {
-    stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-}
-
-/// What an observer run produced.
+/// What a triage or scout run produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadlessOutput {
     pub ops: DoppelOps,
@@ -391,130 +146,27 @@ impl HeadlessOutput {
         stdout: &str,
         last_message: Option<&str>,
     ) -> Result<Self, String> {
-        let usage = RunUsage::parse(kind, stdout);
-        match kind {
-            AgentKind::ClaudeCode => parse_claude(stdout, usage),
-            AgentKind::Codex => last_message
-                .and_then(extract_ops)
-                .or_else(|| extract_ops(&codex_text(stdout)))
-                .map(|ops| Self { ops, usage })
-                .ok_or_else(|| "codex returned no ops object".to_string()),
-            AgentKind::OpenCode => extract_ops(&opencode_text(stdout))
-                .or_else(|| extract_ops(stdout))
-                .map(|ops| Self { ops, usage })
-                .ok_or_else(|| "opencode returned no ops object".to_string()),
-            AgentKind::Shell => Err("shell is not a harness".to_string()),
-        }
+        let harness = harness_for(kind).ok_or_else(|| "shell is not a harness".to_string())?;
+        Ok(Self {
+            ops: harness.ops(stdout, last_message)?,
+            usage: harness.usage(stdout),
+        })
     }
 }
 
-/// Prose answer of a [`HeadlessMode::Research`] run, plus its cost when the
-/// harness reports one.
+/// Prose answer of a [`HeadlessMode::Research`] run, plus its usage.
 pub fn parse_research(
     kind: AgentKind,
     stdout: &str,
     last_message: Option<&str>,
 ) -> Result<(String, RunUsage), String> {
-    let text = match kind {
-        AgentKind::ClaudeCode => {
-            let envelope =
-                claude_envelope(stdout).ok_or_else(|| "claude output has no result".to_string())?;
-            let text = envelope
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if envelope.get("is_error").and_then(Value::as_bool) == Some(true) {
-                return Err(format!("claude reported an error: {}", first_line(&text)));
-            }
-            text
-        }
-        AgentKind::Codex => match last_message.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(message) => message.to_string(),
-            None => codex_text(stdout),
-        },
-        AgentKind::OpenCode => opencode_text(stdout),
-        AgentKind::Shell => return Err("shell is not a harness".to_string()),
-    };
+    let harness = harness_for(kind).ok_or_else(|| "shell is not a harness".to_string())?;
+    let text = harness.prose(stdout, last_message)?;
     let text = text.trim();
     if text.is_empty() {
         return Err("the research agent returned nothing".to_string());
     }
-    Ok((text.to_string(), RunUsage::parse(kind, stdout)))
-}
-
-/// The agent messages of `codex exec --json` output, newest last.
-fn codex_text(stdout: &str) -> String {
-    json_lines(stdout)
-        .filter_map(|e| {
-            let item = e.get("item")?;
-            (item.get("type")?.as_str()? == "agent_message")
-                .then(|| item.get("text")?.as_str().map(str::to_string))?
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn parse_claude(stdout: &str, usage: RunUsage) -> Result<HeadlessOutput, String> {
-    let envelope =
-        claude_envelope(stdout).ok_or_else(|| "claude output has no result".to_string())?;
-    let result_text = envelope.get("result").and_then(Value::as_str).unwrap_or("");
-    if envelope.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return Err(format!(
-            "claude reported an error: {}",
-            first_line(result_text)
-        ));
-    }
-    let ops = envelope
-        .get("structured_output")
-        .and_then(|v| serde_json::from_value::<DoppelOps>(v.clone()).ok())
-        .or_else(|| extract_ops(result_text))
-        .ok_or_else(|| "claude returned no ops object".to_string())?;
-    Ok(HeadlessOutput { ops, usage })
-}
-
-/// Concatenate the assistant text parts of `opencode run --format json`
-/// output (one JSON event per line).
-fn opencode_text(stdout: &str) -> String {
-    let mut text = String::new();
-    for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let part = event.get("part").unwrap_or(&event);
-        let is_text = [&event, part]
-            .iter()
-            .any(|v| v.get("type").and_then(Value::as_str) == Some("text"));
-        if let (true, Some(t)) = (is_text, part.get("text").and_then(Value::as_str)) {
-            text.push_str(t);
-        }
-    }
-    text
-}
-
-/// Find the last JSON object carrying an `ops` array anywhere in `text`.
-/// Tolerates prose and code fences around it — cheap models add both.
-fn extract_ops(text: &str) -> Option<DoppelOps> {
-    let mut found = None;
-    let mut from = 0;
-    while let Some(rel) = text[from..].find('{') {
-        let start = from + rel;
-        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
-        match stream.next() {
-            Some(Ok(value)) if value.get("ops").is_some_and(Value::is_array) => {
-                if let Ok(ops) = serde_json::from_value::<DoppelOps>(value) {
-                    found = Some(ops);
-                }
-                from = start + stream.byte_offset().max(1);
-            }
-            _ => from = start + 1,
-        }
-    }
-    found
-}
-
-fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").chars().take(200).collect()
+    Ok((text.to_string(), harness.usage(stdout)))
 }
 
 #[cfg(test)]
@@ -553,6 +205,9 @@ mod tests {
         assert!(s.args.contains(&"--verbose".to_string()));
         assert!(has_pair(&s.args, "--permission-mode", "plan"));
         assert!(has_pair(&s.args, "--tools", "Read,Grep,Glob"));
+        // `--tools` covers built-in tools only; MCP servers stay out.
+        assert!(s.args.contains(&"--strict-mcp-config".to_string()));
+        assert!(!s.args.contains(&"--mcp-config".to_string()));
         assert!(has_pair(&s.args, "--system-prompt", "SYS"));
         assert!(has_pair(&s.args, "--model", "claude-haiku-5-5"));
         assert!(!s.args.contains(&"--effort".to_string()));
@@ -568,8 +223,15 @@ mod tests {
         assert_eq!(s.args.last().map(String::as_str), Some("-"));
         assert!(has_pair(&s.args, "--sandbox", "read-only"));
         assert!(s.args.contains(&"--ephemeral".to_string()));
+        // What the sandbox does not cover is off.
+        assert!(has_pair(&s.args, "-c", "features.apps=false"));
+        assert!(has_pair(&s.args, "-c", "features.plugins=false"));
+        assert!(!s.args.iter().any(|a| a.contains("dangerously")));
+        assert!(!s.args.iter().any(|a| a.contains("workspace-write")));
+        // A look still has its (sandboxed) shell to read the repository.
+        assert!(!has_pair(&s.args, "-c", "features.shell_tool=false"));
         assert!(has_pair(&s.args, "--model", "gpt-6-luna"));
-        assert!(has_pair(&s.args, "-c", "model_reasoning_effort=\"low\""));
+        assert!(has_pair(&s.args, "-c", "model_reasoning_effort=\"medium\""));
         assert!(has_pair(
             &s.args,
             "--output-schema",
@@ -581,27 +243,29 @@ mod tests {
             s.last_message_file,
             Some(PathBuf::from("/state/doppel/p/observer-last-message.json"))
         );
+        assert!(s.reads_repo);
     }
 
     #[test]
-    fn opencode_runs_in_scratch_with_plan_agent_and_default_model() {
+    fn opencode_reads_the_repo_on_its_own_agent_with_the_harness_default_model() {
         let s = spec(
             AgentKind::OpenCode,
             default_observer_model(AgentKind::OpenCode).as_ref(),
         );
-        assert_eq!(s.cwd, PathBuf::from("/state/doppel/p"));
-        assert!(has_pair(&s.args, "--agent", "plan"));
+        assert_eq!(s.cwd, PathBuf::from("/repo"));
+        assert!(s.reads_repo);
+        assert!(has_pair(&s.args, "--agent", "raum-doppel"));
         assert!(!s.args.contains(&"--model".to_string()));
-        assert!(s.args.last().unwrap().contains("JSON Schema"));
-        assert!(!s.reads_repo);
-        assert!(s.stdin.is_none());
+        let stdin = s.stdin.as_deref().unwrap();
+        assert!(stdin.starts_with("PROMPT") && stdin.contains("JSON Schema"));
 
         let pinned = ModelOverride {
             model: "anthropic/claude-haiku-5-5".into(),
-            effort: None,
+            effort: Some("low".into()),
         };
         let s = spec(AgentKind::OpenCode, Some(&pinned));
         assert!(has_pair(&s.args, "--model", "anthropic/claude-haiku-5-5"));
+        assert!(has_pair(&s.args, "--variant", "low"));
     }
 
     #[test]
@@ -618,6 +282,8 @@ mod tests {
             )
             .is_none()
         );
+        assert!(default_observer_model(AgentKind::Shell).is_none());
+        assert!(HeadlessOutput::parse(AgentKind::Shell, "", None).is_err());
     }
 
     fn research(kind: AgentKind, model: Option<&ModelOverride>) -> HeadlessSpec {
@@ -659,7 +325,7 @@ mod tests {
         let o = research(AgentKind::OpenCode, None);
         assert_eq!(o.cwd, PathBuf::from("/repo"));
         assert!(o.reads_repo);
-        assert_eq!(o.args.last().map(String::as_str), Some("SYS\n\nQUESTION"));
+        assert_eq!(o.stdin.as_deref(), Some("SYS\n\nQUESTION"));
     }
 
     #[test]
@@ -695,10 +361,13 @@ mod tests {
         assert!(has_pair(&x.args, "--sandbox", "read-only"));
         assert!(x.args.contains(&"--output-schema".to_string()));
         assert_eq!(x.cwd, PathBuf::from("/state/doppel/p"));
-        assert_eq!(
-            scout(AgentKind::OpenCode).cwd,
-            PathBuf::from("/state/doppel/p")
-        );
+        // Even a read-only shell could read the disk: a Codex scout has none.
+        assert!(has_pair(&x.args, "-c", "features.shell_tool=false"));
+        assert!(!x.reads_repo);
+
+        let o = scout(AgentKind::OpenCode);
+        assert_eq!(o.cwd, PathBuf::from("/state/doppel/p"));
+        assert!(!o.reads_repo);
 
         // Triage stays offline.
         let t = spec(AgentKind::Codex, None);
@@ -829,6 +498,10 @@ mod tests {
             RunUsage::parse(AgentKind::ClaudeCode, "not json"),
             RunUsage::default()
         );
+        assert_eq!(
+            RunUsage::parse(AgentKind::Shell, claude),
+            RunUsage::default()
+        );
     }
 
     #[test]
@@ -856,13 +529,5 @@ mod tests {
             plan_utilization(AgentKind::ClaudeCode, r#"{"type":"result","result":"x"}"#),
             None
         );
-    }
-
-    #[test]
-    fn extract_ops_takes_the_last_object_and_skips_unrelated_json() {
-        let text = r#"{"x":1} first {"ops":[{"op":"add"}]} then {"ops":[]} end {"#;
-        assert_eq!(extract_ops(text), Some(DoppelOps::default()));
-        assert_eq!(extract_ops("no json here"), None);
-        assert_eq!(extract_ops(r#"{"ops":"nope"}"#), None);
     }
 }

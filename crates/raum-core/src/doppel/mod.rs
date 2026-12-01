@@ -11,20 +11,25 @@
 //! * [`model`] — the persisted types (ledger, items, journal entries, ops).
 //! * [`ledger`] — pure state transitions: applying observer ops, the
 //!   deterministic self-checkmarking (claim → landed), and user actions.
-//! * [`store`] — on-disk layout under `state/doppel/<project>/`.
+//! * [`store`] — the SQLite database `state/doppel/doppel.db`.
 //! * [`prompt`] — the observer prompt and its JSON schema.
-//! * [`headless`] — per-harness non-interactive command lines and output
-//!   parsing.
+//! * [`harness`] — the harness contract: one [`HeadlessHarness`] impl per
+//!   agent harness (command lines, read-only enforcement, output parsing,
+//!   usage) and the [`Capabilities`] callers consult instead of the kind.
+//! * [`headless`] — the shared run types and kind-keyed entry points.
 //!
 //! Everything here is synchronous and free of Tauri types; the scheduling
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
 pub mod deps;
+pub mod harness;
 pub mod headless;
 pub mod knowledge;
 pub mod ledger;
 pub mod model;
 pub mod prompt;
+pub mod routines;
+pub mod sources;
 pub mod store;
 pub mod tempo;
 
@@ -116,6 +121,9 @@ pub fn watch_label(watch: &str) -> &'static str {
     }
 }
 
+pub use harness::{
+    Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
+};
 pub use headless::plan_utilization;
 pub use headless::{
     HeadlessMode, HeadlessOutput, HeadlessSpec, RunUsage, default_observer_model, headless_spec,
@@ -125,8 +133,8 @@ pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{ApplyReport, LEARN_WINDOW_MS, LedgerLimits, evidence_path, verify_evidence};
 pub use model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry, JournalKind, Ledger, Lesson, Reported,
-    Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage, ThreadRole,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry, JournalKind, Ledger, Lesson, MergedPr,
+    Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage, ThreadRole,
 };
 pub use prompt::{
     ActiveSession, MAX_JOURNAL_ENTRIES, ObserverContext, RESEARCH_SYSTEM_PROMPT, SYSTEM_PROMPT,

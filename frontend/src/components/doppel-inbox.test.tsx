@@ -1,8 +1,8 @@
 /**
- * Doppel's contract with its ledger and thread: what the dot shows, that the
- * inbox is laid out so nothing is hidden or pushed away, what a card and a
- * request look like and what their actions do, that writing to it reaches
- * the backend, and that Setup changes exactly what it says.
+ * Doppel's inbox and its contract with the ledger and thread: that it is laid
+ * out so nothing is hidden or pushed away, what a card and a request look
+ * like and what their actions do, that writing to it reaches the backend,
+ * and that Setup changes exactly what it says.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,18 +16,16 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 const openUrl = vi.fn(async (..._args: unknown[]) => undefined);
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: (...a: unknown[]) => openUrl(...a) }));
 
-import { Doppel, DoppelPanel } from "./doppel";
+import { DoppelPanel } from "./doppel-inbox";
 import {
   __resetDoppelForTests,
   __setDoppelViewForTests,
-  closeDoppelInbox,
-  doppelInbox,
-  openDoppelInbox,
+  setDoppelBriefing,
   setDoppelDraft,
-} from "../../lib/doppel";
-import { setSidebarHidden, sidebarHidden } from "../../lib/sidebarVisibility";
-import { doppelItem as item, doppelViewFixture as view } from "../../lib/doppel.testkit";
-import type { ProjectListItem } from "../../stores/projectStore";
+} from "../lib/doppel";
+import { doppelItem as item, doppelViewFixture as view } from "../lib/doppel.testkit";
+import type { DoppelProjectConfig, DoppelSource } from "../lib/doppel";
+import type { ProjectListItem } from "../stores/projectStore";
 
 const PROJECT: ProjectListItem = {
   slug: "p",
@@ -57,13 +55,12 @@ const probe = (over: object = {}) => ({
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   __resetDoppelForTests();
   invoke.mockReset();
   invoke.mockImplementation(async () => null);
   openUrl.mockClear();
-  localStorage.clear();
   setDoppelDraft("p", "");
-  setSidebarHidden(false);
   vi.unstubAllGlobals();
 });
 
@@ -98,101 +95,6 @@ function fakeIntersection(): { reveal: (el: Element, ratio?: number) => void } {
       ),
   };
 }
-
-describe("<Doppel> sidebar line", () => {
-  it("renders nothing until the project's view has loaded", () => {
-    render(() => <Doppel project={PROJECT} />);
-    expect(screen.queryByTestId("doppel-trigger")).toBeNull();
-  });
-
-  it("shows presence on the dot and a few words next to it", () => {
-    __setDoppelViewForTests(view({ unseen: 2, running: true }));
-    render(() => <Doppel project={PROJECT} />);
-    // Something new keeps its colour even while Doppel is busy.
-    expect(screen.getByTestId("doppel-dot").dataset.presence).toBe("attention");
-    expect(screen.getByTestId("doppel-trigger").textContent).toContain("2 new · checking…");
-  });
-
-  it("is only the dot when the sidebar is collapsed", () => {
-    __setDoppelViewForTests(view({ running: true }));
-    render(() => <Doppel project={PROJECT} compact />);
-    const trigger = screen.getByTestId("doppel-trigger");
-    expect(screen.getByTestId("doppel-dot").dataset.presence).toBe("thinking");
-    expect(trigger.textContent).toBe("");
-    expect(trigger.getAttribute("aria-label")).toBe("Doppel — checking…");
-  });
-
-  it("opens a popover that is as wide as the panel, not the primitive's default", async () => {
-    __setDoppelViewForTests(view());
-    render(() => <Doppel project={PROJECT} />);
-    await fireEvent.click(screen.getByTestId("doppel-trigger"));
-    const popover = await screen.findByTestId("doppel-popover");
-    // The popover primitive defaults to `w-72` (288px) with overflow hidden,
-    // which would cut the 400px panel — and its menu — off.
-    expect(popover.className).toContain("w-auto");
-    expect(popover.className).not.toContain("w-72");
-    expect(within(popover).getByLabelText("Doppel options")).toBeTruthy();
-  });
-
-  it("offers only 'Turn on' while Doppel is off", async () => {
-    __setDoppelViewForTests(view({ enabled: false }));
-    render(() => <Doppel project={PROJECT} />);
-    expect(screen.getByTestId("doppel-dot").dataset.presence).toBe("off");
-    await fireEvent.click(screen.getByTestId("doppel-trigger"));
-    await fireEvent.click(await screen.findByText("Turn on"));
-    expect(called("doppel_set_enabled")).toEqual([{ enabled: true }]);
-    expect(screen.queryByTestId("doppel-panel")).toBeNull();
-  });
-
-  it("opens from the shared inbox state, with the cursor in the message box", async () => {
-    __setDoppelViewForTests(view());
-    render(() => <Doppel project={PROJECT} />);
-    expect(screen.queryByTestId("doppel-panel")).toBeNull();
-    // What the shortcut does, from the app root.
-    openDoppelInbox({ focusComposer: true });
-    await screen.findByTestId("doppel-panel");
-    expect(document.activeElement).toBe(screen.getByLabelText("Message Doppel"));
-    closeDoppelInbox();
-    await waitFor(() => expect(screen.queryByTestId("doppel-panel")).toBeNull());
-  });
-
-  it("reveals a hidden sidebar to open the inbox", () => {
-    setSidebarHidden(true);
-    openDoppelInbox();
-    expect(sidebarHidden()).toBe(false);
-    expect(doppelInbox().open).toBe(true);
-  });
-
-  it("closes the inbox when its anchor goes away, so it does not pop up later unasked", () => {
-    __setDoppelViewForTests(view());
-    const r = render(() => <Doppel project={PROJECT} />);
-    openDoppelInbox();
-    r.unmount();
-    expect(doppelInbox().open).toBe(false);
-  });
-
-  it("names the one card that needs you instead of counting it", () => {
-    __setDoppelViewForTests(view({ unseen: 1, items: [item({ title: "Fix the red CI" })] }));
-    render(() => <Doppel project={PROJECT} />);
-    expect(screen.getByTestId("doppel-trigger").textContent).toContain("Fix the red CI");
-  });
-
-  it("says in the sidebar when it cannot see some checks", () => {
-    __setDoppelViewForTests(view({ blind: { ci: "gh is not signed in", issues: "rate-limited" } }));
-    render(() => <Doppel project={PROJECT} />);
-    expect(screen.getByTestId("doppel-trigger").textContent).toContain(
-      "all quiet · can't see 2 checks",
-    );
-  });
-
-  it("says in the sidebar when it is holding back for the plan", () => {
-    __setDoppelViewForTests(view({ backingOff: true, planUsedPercent: 91 }));
-    render(() => <Doppel project={PROJECT} />);
-    expect(screen.getByTestId("doppel-trigger").textContent).toContain(
-      "all quiet · holding back (plan 91% used)",
-    );
-  });
-});
 
 describe("<DoppelPanel> inbox", () => {
   it("marks the project seen when it opens (everything rendered counts without an observer)", async () => {
@@ -360,27 +262,58 @@ describe("<DoppelPanel> inbox", () => {
     ).toBe("Start a session here · opens a pane");
   });
 
-  it("shows what the agent will be told, folded until asked", async () => {
-    panel(
-      view({
-        items: [
-          item({ id: "aaaaaa", prompt: "Add a test for retry backoff.\nRun cargo test." }),
-          item({ id: "bbbbbb", title: "Same as the prompt", prompt: " Same as the prompt " }),
-          item({ id: "cccccc", title: "No prompt", prompt: "" }),
-        ],
-      }),
+  it("shows the exact prompt the fix agent will be told, fetched when the fold opens", async () => {
+    invoke.mockImplementation(async (cmd: unknown) =>
+      cmd === "doppel_fix_prompt"
+        ? "Fix the retry backoff.\nRun the checks, then open a pull request.\n(doppel:ab12cd)"
+        : null,
     );
-    const disclosures = screen.getAllByTestId("doppel-prompt");
-    expect(disclosures).toHaveLength(1);
-    const toggle = within(disclosures[0]!).getByText("What the agent will be told");
+    panel(view({ items: [item()] }));
+    const fold = screen.getByTestId("doppel-prompt");
+    const toggle = within(fold).getByText("What the agent will be told");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(disclosures[0]!.querySelector("pre")).toBeNull();
+    expect(fold.querySelector("pre")).toBeNull();
+    // Nothing is fetched until it is asked for.
+    expect(called("doppel_fix_prompt")).toHaveLength(0);
     await fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    const block = disclosures[0]!.querySelector("pre")!;
-    expect(block.textContent).toBe("Add a test for retry backoff.\nRun cargo test.");
+    expect(called("doppel_fix_prompt")).toEqual([{ projectSlug: "p", id: "ab12cd" }]);
+    await waitFor(() =>
+      expect(fold.querySelector("pre")!.textContent).toBe(
+        "Fix the retry backoff.\nRun the checks, then open a pull request.\n(doppel:ab12cd)",
+      ),
+    );
+    expect(fold.textContent).toContain("When you choose Fix in a worktree:");
+    const block = fold.querySelector("pre")!;
     expect(block.className).toContain("max-h-32");
     expect(block.className).toContain("overflow-auto");
+    // Folding and unfolding fetches it again: the prompt may have changed.
+    await fireEvent.click(toggle);
+    await fireEvent.click(toggle);
+    expect(called("doppel_fix_prompt")).toHaveLength(2);
+  });
+
+  it("says when the prompt could not be loaded", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_fix_prompt") throw "item is not open";
+      return null;
+    });
+    panel(view({ items: [item()] }));
+    await fireEvent.click(screen.getByText("What the agent will be told"));
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-prompt-error").textContent).toBe(
+        "Could not load it: item is not open",
+      ),
+    );
+  });
+
+  it("shows what a started session is told when no fix is on offer", async () => {
+    panel(view({ items: [item()], settings: { ...view().settings, fix: "off" } }));
+    await fireEvent.click(screen.getByText("What the agent will be told"));
+    const fold = screen.getByTestId("doppel-prompt");
+    expect(fold.textContent).toContain("When you start a session here:");
+    expect(fold.querySelector("pre")!.textContent).toContain("(doppel:ab12cd)");
+    expect(called("doppel_fix_prompt")).toHaveLength(0);
   });
 
   it("says a fix raised from outside text is never started on its own", () => {
@@ -483,41 +416,39 @@ describe("<DoppelPanel> inbox", () => {
     await waitFor(() => expect(called("doppel_item_started")).toHaveLength(1));
   });
 
-  it("cannot start the same fix twice, and reports a failure where it will be seen", async () => {
-    let finish: (v: unknown) => void = () => {};
+  it("cannot start the same fix twice, and says why one failed", async () => {
+    let fail: (e: unknown) => void = () => {};
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") return new Promise((resolve) => (finish = resolve));
+      if (cmd === "doppel_fix") return new Promise((_, reject) => (fail = reject));
       return null;
     });
     panel(view({ items: [item()] }));
     const fix = screen.getByText("Fix in a worktree") as HTMLButtonElement;
+    const start = screen.getByText("Start a session here").closest("button")!;
     await fireEvent.click(fix);
     expect(fix.disabled).toBe(true);
     expect(fix.textContent).toBe("Starting…");
+    // The card's other way to start work waits too.
+    expect(start.disabled).toBe(true);
+    expect(screen.getByTestId("doppel-hint").textContent).toContain("Creating a worktree");
     await fireEvent.click(fix);
-    expect(called("doppel_fix_plan")).toHaveLength(1);
+    expect(called("doppel_fix")).toHaveLength(1);
 
-    invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "worktree_create") throw new Error("branch already exists");
-      return null;
-    });
-    finish({ branch: "doppel/x", prompt: "p", harness: "codex", model: null });
+    fail("branch already exists");
     await waitFor(() =>
       expect(screen.getByTestId("doppel-hint").textContent).toContain("branch already exists"),
     );
-    expect(called("doppel_dispatch_failed")).toEqual([
-      { projectSlug: "p", id: "ab12cd", error: "branch already exists" },
-    ]);
+    // The backend reports a failed dispatch in the thread itself.
+    expect(called("doppel_dispatch_failed")).toHaveLength(0);
     expect(fix.disabled).toBe(false);
+    expect(start.disabled).toBe(false);
   });
 
-  it("starts a fix in the background and says where to find it", async () => {
+  it("starts a fix in the background through the backend and says where to find it", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") {
-        return { branch: "doppel/x", prompt: "p", harness: "codex", model: null };
+      if (cmd === "doppel_fix") {
+        return { sessionId: "raum-codex-9-9", worktreePath: "/wt", branch: "doppel/x" };
       }
-      if (cmd === "worktree_create") return { path: "/wt" };
-      if (cmd === "terminal_spawn_background") return "raum-codex-9-9";
       return null;
     });
     const spawned: unknown[] = [];
@@ -530,9 +461,8 @@ describe("<DoppelPanel> inbox", () => {
     );
     window.removeEventListener("raum:spawn-requested", onSpawn);
     expect(spawned).toHaveLength(0);
-    expect(called("doppel_item_started")).toEqual([
-      { projectSlug: "p", id: "ab12cd", harness: "codex", sessionId: "raum-codex-9-9" },
-    ]);
+    expect(called("doppel_fix")).toEqual([{ projectSlug: "p", id: "ab12cd" }]);
+    expect(called("doppel_item_started")).toHaveLength(0);
   });
 
   it("offers to bring a background session forward, and says when it is gone", async () => {
@@ -631,6 +561,39 @@ describe("<DoppelPanel> inbox", () => {
     cleanup();
     panel();
     expect(screen.queryByTestId("doppel-brief")).toBeNull();
+  });
+
+  it("keeps the last briefing reachable, folded to one line", async () => {
+    panel();
+    expect(screen.queryByTestId("doppel-inbox-briefing")).toBeNull();
+    cleanup();
+    setDoppelBriefing({
+      sinceMs: 0,
+      untilMs: 3 * 3600_000,
+      looks: 9,
+      costMicros: 0,
+      raised: [],
+      handled: [{ projectSlug: "p", id: "h1", title: "Bump tauri", kind: "risk", status: "done" }],
+      merged: [],
+      checked: ["ci"],
+      blind: [],
+    });
+    panel();
+    const box = screen.getByTestId("doppel-inbox-briefing");
+    expect(box.textContent).toContain("While you were away (3h): handled 1");
+    expect(within(box).queryByTestId("doppel-briefing")).toBeNull();
+    await fireEvent.click(within(box).getByRole("button"));
+    expect(within(box).getByTestId("doppel-briefing-handled").textContent).toContain("Bump tauri");
+    expect(within(box).getByTestId("doppel-briefing-cost").textContent).toBe("9 looks");
+  });
+
+  it("wears the face in its header, asleep while paused", () => {
+    panel(view({ paused: true }));
+    const face = screen.getByTestId("doppel-face");
+    expect(face.dataset.presence).toBe("paused");
+    expect(face.querySelector('[data-testid="doppel-figure"]')!.getAttribute("data-mood")).toBe(
+      "asleep",
+    );
   });
 
   it("counts each lifecycle stage and filters by it", async () => {
@@ -1133,5 +1096,269 @@ describe("<DoppelPanel> setup", () => {
     // Clicking the choice that is already selected changes nothing.
     await fireEvent.click(within(group(/Merge Dependabot/)).getByText("never"));
     expect(called("doppel_configure")).toHaveLength(1);
+  });
+});
+
+const source = (over: Partial<DoppelSource> = {}): DoppelSource => ({
+  id: "custom.migrations",
+  kind: "watch",
+  label: "migrations",
+  stage: "ship",
+  origin: "project",
+  outsideWritten: false,
+  status: "active",
+  command: "ls migrations",
+  everyMinutes: 30,
+  report: "change",
+  ...over,
+});
+const builtin = (id: string, over: Partial<DoppelSource> = {}): DoppelSource => ({
+  id,
+  kind: "builtin",
+  label: id,
+  stage: "ship",
+  feed: "github",
+  outsideWritten: false,
+  status: "active",
+  ...over,
+});
+const projectConfig = (over: Partial<DoppelProjectConfig> = {}): DoppelProjectConfig => ({
+  enabled: true,
+  paused: false,
+  settings: view().settings,
+  local: true,
+  repo: true,
+  overridden: [],
+  ignored: [],
+  ...over,
+});
+
+describe("<DoppelPanel> what the repository asks to run", () => {
+  it("pins a watch or routine waiting for consent above the cards, with the exact text", async () => {
+    panel(
+      view({
+        items: [item()],
+        sources: [
+          source({ origin: "repo", status: "needs_consent", outsideWritten: true }),
+          source({
+            id: "routine.weekly",
+            kind: "routine",
+            label: "weekly review",
+            origin: "repo",
+            status: "needs_consent",
+            command: undefined,
+            instruction: "Summarise what changed in the API this week.",
+            schedule: "every Monday at 09:00",
+          }),
+          source({ id: "custom.mine", label: "mine", status: "active" }),
+        ],
+      }),
+    );
+    const asks = screen.getAllByTestId("doppel-consent");
+    expect(asks.map((a) => a.dataset.source)).toEqual(["custom.migrations", "routine.weekly"]);
+    expect(asks[0]!.textContent).toContain("The repository asks Doppel to run this check:");
+    expect(asks[0]!.textContent).toContain("ls migrations");
+    expect(asks[0]!.textContent).toContain("never runs until you allow it");
+    expect(asks[1]!.textContent).toContain("Summarise what changed in the API this week.");
+    expect(asks[1]!.textContent).toContain("every Monday at 09:00");
+    // It blocks, so it comes before the cards.
+    const card = screen.getByTestId("doppel-item");
+    expect(asks[1]!.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await fireEvent.click(within(asks[0]!).getByText("Allow"));
+    await fireEvent.click(within(asks[1]!).getByText("Not this one"));
+    expect(called("doppel_source_consent")).toEqual([
+      { projectSlug: "p", id: "custom.migrations", allow: true },
+      { projectSlug: "p", id: "routine.weekly", allow: false },
+    ]);
+  });
+
+  it("is not an empty inbox while something waits for consent", () => {
+    panel(view({ sources: [source({ origin: "repo", status: "needs_consent" })] }));
+    expect(screen.queryByTestId("doppel-empty")).toBeNull();
+  });
+});
+
+describe("<DoppelPanel> setup: sources and project settings", () => {
+  const setup = async (v = view()) => {
+    panel(v);
+    await fireEvent.click(screen.getByRole("tab", { name: "Setup" }));
+    return screen.getByTestId("doppel-setup");
+  };
+
+  it("lists custom watches and routines with what they run, when, and whether they do", async () => {
+    const now = Date.now();
+    const el = await setup(
+      view({
+        sources: [
+          builtin("ci"),
+          source({ lastRunMs: now - 4 * 60_000, lastExit: 0, lastOutput: "0001_init.sql" }),
+          source({
+            id: "custom.deploys",
+            label: "deploys",
+            origin: "global",
+            command: "fly status -a app",
+            report: "failure",
+            status: "refused",
+            reason: "fly is not allowed to `deploy`",
+          }),
+          source({
+            id: "routine.weekly",
+            kind: "routine",
+            label: "weekly review",
+            command: undefined,
+            instruction: "Summarise the week.",
+            schedule: "every Monday at 09:00",
+            lastFiredMs: now - 2 * 86_400_000,
+            nextDueMs: now + 3.5 * 3_600_000,
+          }),
+        ],
+        blind: { "custom.migrations": "exit 127" },
+      }),
+    );
+    const rows = within(el).getAllByTestId("doppel-source");
+    expect(rows.map((r) => r.dataset.source)).toEqual([
+      "custom.migrations",
+      "custom.deploys",
+      "routine.weekly",
+    ]);
+    expect(rows[0]!.textContent).toContain("migrations · watch · from this project's settings");
+    expect(rows[0]!.textContent).toContain("ls migrations");
+    expect(rows[0]!.textContent).toContain(
+      "every 30 min · speaks up when its output changes · last run 4m ago, exit 0",
+    );
+    expect(rows[0]!.textContent).toContain("can't read: exit 127");
+    expect(rows[1]!.textContent).toContain("refused: fly is not allowed to `deploy`");
+    // A refused one has nothing to switch.
+    expect(within(rows[1]!).queryByRole("switch")).toBeNull();
+    expect(rows[2]!.textContent).toContain("“Summarise the week.”");
+    expect(rows[2]!.textContent).toContain("every Monday at 09:00 · last ran 2d ago · next in 3h");
+    // Its last output on demand.
+    expect(rows[0]!.querySelector("pre")).toBeNull();
+    await fireEvent.click(within(rows[0]!).getByText("migrations"));
+    expect(rows[0]!.querySelector("pre")!.textContent).toBe("0001_init.sql");
+    // The built-ins stay in their own list.
+    expect(el.querySelector('[data-watch="ci"]')).toBeTruthy();
+    expect(screen.getByTestId("doppel-sources-pointer").textContent).toContain(".raum.toml");
+  });
+
+  it("switches a custom source off for this project, and back on from wherever it was off", async () => {
+    const el = await setup(
+      view({
+        sources: [source(), source({ id: "custom.off", label: "off one", status: "muted" })],
+        rules: [
+          { id: "r9r9r9", text: "stop flagging off one", watch: "custom.off", createdAtMs: 1 },
+        ],
+        globalMuted: ["custom.off"],
+      }),
+    );
+    const [on, off] = within(el).getAllByTestId("doppel-source");
+    expect(within(on!).getByRole("switch").getAttribute("aria-checked")).toBe("true");
+    expect(within(off!).getByRole("switch").getAttribute("aria-checked")).toBe("false");
+    await fireEvent.click(within(on!).getByRole("switch"));
+    await fireEvent.click(within(off!).getByRole("switch"));
+    await waitFor(() =>
+      expect(called("doppel_source_set_muted")).toEqual([
+        { projectSlug: "p", id: "custom.migrations", muted: true },
+        { projectSlug: "p", id: "custom.off", muted: false },
+      ]),
+    );
+    expect(called("doppel_rule_remove")).toEqual([{ projectSlug: "p", id: "r9r9r9" }]);
+    expect(called("doppel_global_rule_remove")).toEqual([{ text: null, watch: "custom.off" }]);
+  });
+
+  it("shows a built-in watch a project file switched off as off, and can switch it back on", async () => {
+    const el = await setup(
+      view({ sources: [builtin("ci", { status: "muted" }), builtin("issues")] }),
+    );
+    const row = el.querySelector('[data-watch="ci"]') as HTMLElement;
+    expect(row.textContent).toContain("switched off in a project file");
+    const toggle = within(row).getByRole("switch");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    await fireEvent.click(toggle);
+    expect(called("doppel_source_set_muted")).toEqual([
+      { projectSlug: "p", id: "ci", muted: false },
+    ]);
+    // Only the watches the backend lists.
+    expect(el.querySelector('[data-watch="pull_requests"]')).toBeNull();
+  });
+
+  it("says next to a setting when this project's files decided it", async () => {
+    const el = await setup(
+      view({
+        projectConfig: projectConfig({
+          settings: { ...view().settings, fix: "off", heartbeatMinutes: 60 },
+          overridden: [
+            { key: "fix", from: "repo" },
+            { key: "heartbeat_minutes", from: "project" },
+          ],
+        }),
+      }),
+    );
+    const notes = within(el)
+      .getAllByTestId("doppel-setting-note")
+      .map((n) => n.textContent);
+    expect(notes).toEqual([
+      "In this project: never · set by the repository",
+      "In this project: every 60 min · set by this project",
+    ]);
+  });
+
+  it("lists other project settings and what the repository asked for and was refused", async () => {
+    const el = await setup(
+      view({
+        projectConfig: projectConfig({
+          overridden: [
+            { key: "max_open", from: "project" },
+            { key: "instructions", from: "repo" },
+            { key: "fix", from: "repo" },
+          ],
+          ignored: ["research", "harness", "watches.lint"],
+        }),
+      }),
+    );
+    const section = within(el).getByTestId("doppel-project-settings");
+    expect(section.textContent).toContain("Cards open at most · set by this project");
+    expect(section.textContent).toContain("Extra instructions · set by the repository");
+    // Shown at its control instead.
+    expect(section.textContent).not.toContain("Fixing in a worktree");
+    expect(within(section).getByTestId("doppel-ignored").textContent).toContain(
+      "investigate more freely",
+    );
+    expect(section.textContent).toContain("choose which harness runs");
+    expect(section.textContent).toContain("add the watch “lint”");
+  });
+
+  it("has no project section when no project file says anything", async () => {
+    const el = await setup(view({ projectConfig: projectConfig({ local: false, repo: false }) }));
+    expect(within(el).queryByTestId("doppel-project-settings")).toBeNull();
+    expect(within(el).queryByTestId("doppel-setting-note")).toBeNull();
+  });
+});
+
+describe("<DoppelPanel> a fix's trail", () => {
+  it("names the branch a fix runs on and whether Doppel started it by itself", () => {
+    panel(
+      view({
+        items: [
+          item({
+            status: "claimed",
+            claimedBy: "raum-codex-1",
+            dispatched: true,
+            fixBranch: "doppel/retry-test-1a2b",
+            dispatchAuto: true,
+          }),
+        ],
+      }),
+    );
+    expect(screen.getByTestId("doppel-fix-branch").textContent).toBe(
+      "on doppel/retry-test-1a2b · Doppel started it on its own",
+    );
+  });
+
+  it("reminds on the card that the last fix could not start", () => {
+    panel(view({ items: [item({ fixFailedAtMs: Date.now() - 5 * 60_000 })] }));
+    expect(screen.getByTestId("doppel-fix-failed").textContent).toBe(
+      "The last fix could not start (5m ago); the thread says why.",
+    );
   });
 });

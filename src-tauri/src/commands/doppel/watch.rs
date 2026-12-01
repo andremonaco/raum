@@ -14,6 +14,12 @@
 //! | operate | `deployments`     | `gh api repos/{owner}/{repo}/deployments`       |
 //! | operate | `issues`          | `gh issue list`                                 |
 //!
+//! Each is a registered source ([`POLLED`]): its id, label, stage and
+//! whether it is outside-written live in `raum_core::doppel::sources`, its
+//! poll function here. Next to them run the **custom watches** a user
+//! declared ([`collect_custom`]): one read-only command each, checked by
+//! `validate_probe`, run as an argv with a timeout and an output cap.
+//!
 //! Everything goes through CLIs the user already installed and
 //! authenticated; raum opens no connection of its own. A watch that cannot
 //! run (no `gh`, alerts disabled, tool missing) is simply left out of
@@ -23,11 +29,20 @@
 //! Parsing is split from collection so it can be tested on recorded JSON.
 
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use raum_core::config::DependabotMerge;
+use raum_core::config::{DependabotMerge, DoppelConfig};
+use raum_core::doppel::headless::SCRUBBED_ENV;
+use raum_core::doppel::knowledge::redact_output;
+use raum_core::doppel::routines::parse_utc_offset;
+use raum_core::doppel::sources::{
+    Feed, SourceState, SourceStatus, WATCH_OUTPUT_CHARS, WatchOutcome, builtin_source, watch_status,
+};
 use raum_core::doppel::{
     Fact, FixPr, WATCH_AUDIT, WATCH_CI, WATCH_DEPENDABOT_PRS, WATCH_DEPLOYMENTS, WATCH_ISSUES,
     WATCH_PULL_REQUESTS, WATCH_SECURITY_ALERTS,
@@ -38,8 +53,12 @@ use tracing::debug;
 use crate::commands::github::gh;
 
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
+/// Ceiling on one run of a probe or a custom watch.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// Individual facts per watch; the rest is folded into one summary line.
 const MAX_FACTS_PER_WATCH: usize = 8;
+/// Open issues asked for per beat.
+const ISSUES_LISTED: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
@@ -63,18 +82,88 @@ pub struct DependabotPr {
 #[derive(Debug, Clone, Default)]
 pub struct WatchReport {
     /// Watches that actually ran this beat.
-    pub collected: Vec<&'static str>,
+    pub collected: Vec<String>,
     /// Watches that were meant to run and could not, with the reason in
     /// words for the user. "Nothing to report" must never be said about
     /// something Doppel could not see.
-    pub blind: Vec<(&'static str, &'static str)>,
+    pub blind: Vec<(String, String)>,
+    /// Standing facts: reconciled against the ledger, cleared when gone.
     pub facts: Vec<Fact>,
+    /// One-off reports (a `change` watch's result changed): journalled as
+    /// they are, never reconciled.
+    pub events: Vec<Fact>,
     pub dependabot: Vec<DependabotPr>,
 }
 
-/// Pull requests on Doppel's fix branches (`doppel/…`), open or not, as
-/// `(branch, pull request)`. `None` when GitHub could not be asked.
-pub async fn fix_prs(root: &Path) -> Option<Vec<(String, FixPr)>> {
+/// What one built-in source's poll produced.
+#[derive(Debug, Default)]
+struct Polled {
+    facts: Vec<Fact>,
+    dependabot: Vec<DependabotPr>,
+}
+
+impl Polled {
+    fn facts(facts: impl IntoIterator<Item = Fact>) -> Self {
+        Self {
+            facts: facts.into_iter().collect(),
+            dependabot: Vec::new(),
+        }
+    }
+}
+
+/// `Ok(Some)`: it ran. `Ok(None)`: nothing to run here (no audit tool or
+/// lockfile). `Err`: it could not be read, and why, for the user.
+type PollFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Polled>, String>> + Send + 'a>>;
+
+/// A built-in source Doppel polls on the heartbeat.
+pub struct PolledSource {
+    pub id: &'static str,
+    poll: for<'a> fn(&'a Path) -> PollFuture<'a>,
+}
+
+/// The polled built-in sources, in the order they run. Their metadata
+/// (label, stage, outside-written) is `sources::builtin_source(id)`.
+pub const POLLED: &[PolledSource] = &[
+    PolledSource {
+        id: WATCH_DEPENDABOT_PRS,
+        poll: |root| Box::pin(poll_dependabot_prs(root)),
+    },
+    PolledSource {
+        id: WATCH_SECURITY_ALERTS,
+        poll: |root| Box::pin(poll_security_alerts(root)),
+    },
+    PolledSource {
+        id: WATCH_CI,
+        poll: |root| Box::pin(poll_ci(root)),
+    },
+    PolledSource {
+        id: WATCH_PULL_REQUESTS,
+        poll: |root| Box::pin(poll_pull_requests(root)),
+    },
+    PolledSource {
+        id: WATCH_DEPLOYMENTS,
+        poll: |root| Box::pin(poll_deployments(root)),
+    },
+    PolledSource {
+        id: WATCH_ISSUES,
+        poll: |root| Box::pin(poll_issues(root)),
+    },
+    PolledSource {
+        id: WATCH_AUDIT,
+        poll: |root| Box::pin(poll_audit(root)),
+    },
+];
+
+fn needs_github(id: &str) -> bool {
+    builtin_source(id).is_some_and(|s| s.feed == Feed::Github)
+}
+
+/// Pull requests on the branches Doppel's fixes were started on, open or
+/// not, as `(branch, pull request)`. `branches` are the ones the ledger
+/// recorded, whatever their prefix (`ada/doppel/…`); a branch under
+/// `doppel/` still counts, for fixes started before branches were recorded.
+/// `None` when GitHub could not be asked.
+pub async fn fix_prs(root: &Path, branches: &[String]) -> Option<Vec<(String, FixPr)>> {
     let out = gh::run(
         root,
         &[
@@ -89,16 +178,17 @@ pub async fn fix_prs(root: &Path) -> Option<Vec<(String, FixPr)>> {
         ],
     )
     .await;
-    Some(parse_fix_prs(&ok_json(out)?))
+    Some(parse_fix_prs(&ok_json(out)?, branches))
 }
 
-pub fn parse_fix_prs(json: &Value) -> Vec<(String, FixPr)> {
+pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> {
     json.as_array()
         .into_iter()
         .flatten()
         .filter_map(|pr| {
             let branch = str_at(pr, &["headRefName"]);
-            if !branch.starts_with("doppel/") {
+            let recorded = branches.iter().any(|b| b == branch);
+            if !recorded && !branch.starts_with("doppel/") {
                 return None;
             }
             Some((
@@ -120,220 +210,38 @@ pub fn parse_fix_prs(json: &Value) -> Vec<(String, FixPr)> {
         .collect()
 }
 
-/// The watches read from GitHub through `gh`.
-const GITHUB_WATCHES: &[&str] = &[
-    WATCH_PULL_REQUESTS,
-    WATCH_CI,
-    WATCH_DEPENDABOT_PRS,
-    WATCH_SECURITY_ALERTS,
-    WATCH_DEPLOYMENTS,
-    WATCH_ISSUES,
-];
-
-/// Run every watch that is not muted. Never fails; a watch that cannot run
-/// contributes nothing.
+/// Run every built-in watch that is not muted. Never fails; a watch that
+/// cannot run contributes nothing.
 pub async fn collect(root: &Path, muted: impl Fn(&str) -> bool) -> WatchReport {
     let mut report = WatchReport::default();
     let gh_status = gh::status().await;
     let github = gh_status.installed && !gh_status.hosts.is_empty();
 
-    if github && !muted(WATCH_DEPENDABOT_PRS) {
-        let out = gh::run(
-            root,
-            &[
-                "pr",
-                "list",
-                "--author",
-                "app/dependabot",
-                "--state",
-                "open",
-                "--limit",
-                "30",
-                "--json",
-                "number,title,url,mergeable,isDraft,statusCheckRollup",
-            ],
-        )
-        .await;
-        if let Some(prs) = ok_json(out).as_ref().map(parse_dependabot_prs) {
-            report.collected.push(WATCH_DEPENDABOT_PRS);
-            report.facts.extend(dependabot_fact(&prs));
-            report.dependabot = prs;
+    for source in POLLED {
+        if muted(source.id) || (needs_github(source.id) && !github) {
+            continue;
         }
-    }
-
-    if github && !muted(WATCH_SECURITY_ALERTS) {
-        let out = gh::run(
-            root,
-            &[
-                "api",
-                "repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=50",
-            ],
-        )
-        .await;
-        // 403/404 (alerts disabled, no permission) → watch did not run.
-        if let Some(json) = ok_json(out) {
-            report.collected.push(WATCH_SECURITY_ALERTS);
-            report.facts.extend(parse_security_alerts(&json));
-        }
-    }
-
-    if github && !muted(WATCH_CI) {
-        let branch = gh::run(
-            root,
-            &[
-                "repo",
-                "view",
-                "--json",
-                "defaultBranchRef",
-                "-q",
-                ".defaultBranchRef.name",
-            ],
-        )
-        .await
-        .ok()
-        .filter(|o| o.ok)
-        .map(|o| o.stdout.trim().to_string())
-        .filter(|b| !b.is_empty());
-        if let Some(branch) = branch {
-            let out = gh::run(
-                root,
-                &[
-                    "run",
-                    "list",
-                    "--branch",
-                    &branch,
-                    "--limit",
-                    "30",
-                    "--json",
-                    "workflowName,status,conclusion,url,headSha",
-                ],
-            )
-            .await;
-            if let Some(json) = ok_json(out) {
-                report.collected.push(WATCH_CI);
-                report.facts.extend(parse_ci_runs(&json, &branch));
+        match (source.poll)(root).await {
+            Ok(Some(polled)) => {
+                report.collected.push(source.id.to_string());
+                report.facts.extend(polled.facts);
+                report.dependabot.extend(polled.dependabot);
             }
+            Ok(None) => {}
+            Err(why) => report.blind.push((source.id.to_string(), why)),
         }
     }
 
-    if github && !muted(WATCH_PULL_REQUESTS) {
-        let waiting = gh::run(
-            root,
-            &[
-                "pr",
-                "list",
-                "--state",
-                "open",
-                "--search",
-                "review-requested:@me",
-                "--limit",
-                "20",
-                "--json",
-                "number,title,url,author",
-            ],
-        )
-        .await;
-        let mine = gh::run(
-            root,
-            &[
-                "pr",
-                "list",
-                "--state",
-                "open",
-                "--author",
-                "@me",
-                "--limit",
-                "20",
-                "--json",
-                "number,title,url,reviewDecision,isDraft",
-            ],
-        )
-        .await;
-        if let (Some(waiting), Some(mine)) = (ok_json(waiting), ok_json(mine)) {
-            report.collected.push(WATCH_PULL_REQUESTS);
-            report.facts.extend(parse_pull_requests(&waiting, &mine));
-        }
-    }
-
-    if github && !muted(WATCH_DEPLOYMENTS) {
-        let list = gh::run(
-            root,
-            &["api", "repos/{owner}/{repo}/deployments?per_page=15"],
-        )
-        .await;
-        if let Some(list) = ok_json(list) {
-            // Newest deployment per environment; one status call each. The
-            // watch only counts as having run when every one of them
-            // answered — otherwise a rate-limited call would make a known
-            // failure look cleared.
-            let mut facts = Vec::new();
-            let mut complete = true;
-            for (environment, id) in newest_per_environment(&list) {
-                let path = format!("repos/{{owner}}/{{repo}}/deployments/{id}/statuses?per_page=1");
-                match ok_json(gh::run(root, &["api", &path]).await) {
-                    Some(statuses) => {
-                        facts.extend(parse_deployment_status(&environment, &statuses));
-                    }
-                    None => complete = false,
-                }
+    if !github {
+        let why = if gh_status.installed {
+            "gh is not signed in"
+        } else {
+            "the gh CLI is not installed"
+        };
+        for source in POLLED.iter().filter(|s| needs_github(s.id)) {
+            if !muted(source.id) {
+                report.blind.push((source.id.to_string(), why.to_string()));
             }
-            if complete {
-                report.collected.push(WATCH_DEPLOYMENTS);
-                report.facts.extend(facts);
-            }
-        }
-    }
-
-    if github && !muted(WATCH_ISSUES) {
-        let out = gh::run(
-            root,
-            &[
-                "issue",
-                "list",
-                "--state",
-                "open",
-                "--limit",
-                "20",
-                "--json",
-                "number,title,url,author,labels",
-            ],
-        )
-        .await;
-        if let Some(json) = ok_json(out) {
-            report.collected.push(WATCH_ISSUES);
-            report.facts.extend(parse_issues(&json));
-        }
-    }
-
-    if !muted(WATCH_AUDIT) {
-        let mut ran = false;
-        if root.join("Cargo.lock").is_file() && which::which("cargo-audit").is_ok() {
-            if let Some(json) = run_json(root, "cargo", &["audit", "--json"]).await {
-                ran = true;
-                report.facts.extend(parse_cargo_audit(&json));
-            }
-        }
-        if root.join("package-lock.json").is_file() && which::which("npm").is_ok() {
-            if let Some(json) = run_json(root, "npm", &["audit", "--json"]).await {
-                ran = true;
-                report.facts.extend(parse_npm_audit(&json));
-            }
-        }
-        if ran {
-            report.collected.push(WATCH_AUDIT);
-        }
-    }
-
-    let why = if !gh_status.installed {
-        "the gh CLI is not installed"
-    } else if gh_status.hosts.is_empty() {
-        "gh is not signed in"
-    } else {
-        "GitHub did not answer (missing permission, or rate-limited)"
-    };
-    for watch in GITHUB_WATCHES {
-        if !muted(watch) && !report.collected.contains(watch) {
-            report.blind.push((watch, why));
         }
     }
 
@@ -347,9 +255,336 @@ pub async fn collect(root: &Path, muted: impl Fn(&str) -> bool) -> WatchReport {
     report
 }
 
+async fn poll_dependabot_prs(root: &Path) -> Result<Option<Polled>, String> {
+    let out = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--author",
+            "app/dependabot",
+            "--state",
+            "open",
+            "--limit",
+            "30",
+            "--json",
+            "number,title,url,mergeable,isDraft,statusCheckRollup",
+        ],
+    )
+    .await;
+    let prs = parse_dependabot_prs(&gh_json(out)?);
+    Ok(Some(Polled {
+        facts: dependabot_fact(&prs).into_iter().collect(),
+        dependabot: prs,
+    }))
+}
+
+async fn poll_security_alerts(root: &Path) -> Result<Option<Polled>, String> {
+    let out = gh::run(
+        root,
+        &[
+            "api",
+            "repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=50",
+        ],
+    )
+    .await;
+    // 403/404 (alerts disabled, no permission) → watch did not run, and
+    // GitHub's own words say why ("Dependabot alerts are disabled for this
+    // repository").
+    Ok(Some(Polled::facts(parse_security_alerts(&gh_json(out)?))))
+}
+
+async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
+    let branch = gh::run(
+        root,
+        &[
+            "repo",
+            "view",
+            "--json",
+            "defaultBranchRef",
+            "-q",
+            ".defaultBranchRef.name",
+        ],
+    )
+    .await;
+    let branch = gh_ok(branch)?.stdout.trim().to_string();
+    if branch.is_empty() {
+        return Err("the repository has no default branch on GitHub".to_string());
+    }
+    let out = gh::run(
+        root,
+        &[
+            "run",
+            "list",
+            "--branch",
+            &branch,
+            "--limit",
+            "30",
+            "--json",
+            "workflowName,status,conclusion,url,headSha",
+        ],
+    )
+    .await;
+    Ok(Some(Polled::facts(parse_ci_runs(&gh_json(out)?, &branch))))
+}
+
+async fn poll_pull_requests(root: &Path) -> Result<Option<Polled>, String> {
+    let waiting = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--search",
+            "review-requested:@me",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,url,author",
+        ],
+    )
+    .await;
+    let mine = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--author",
+            "@me",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,url,reviewDecision,isDraft",
+        ],
+    )
+    .await;
+    let (waiting, mine) = (gh_json(waiting)?, gh_json(mine)?);
+    Ok(Some(Polled::facts(parse_pull_requests(&waiting, &mine))))
+}
+
+async fn poll_deployments(root: &Path) -> Result<Option<Polled>, String> {
+    let list = gh::run(
+        root,
+        &["api", "repos/{owner}/{repo}/deployments?per_page=15"],
+    )
+    .await;
+    let list = gh_json(list)?;
+    // Newest deployment per environment; one status call each. The watch
+    // only counts as having run when every one of them answered —
+    // otherwise a rate-limited call would make a known failure look
+    // cleared.
+    let mut facts = Vec::new();
+    for (environment, id) in newest_per_environment(&list) {
+        let path = format!("repos/{{owner}}/{{repo}}/deployments/{id}/statuses?per_page=1");
+        let statuses = gh_json(gh::run(root, &["api", &path]).await)?;
+        facts.extend(parse_deployment_status(&environment, &statuses));
+    }
+    Ok(Some(Polled::facts(facts)))
+}
+
+async fn poll_issues(root: &Path) -> Result<Option<Polled>, String> {
+    let out = gh::run(
+        root,
+        &[
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            &ISSUES_LISTED.to_string(),
+            "--json",
+            "number,title,url,author,labels",
+        ],
+    )
+    .await;
+    Ok(Some(Polled::facts(parse_issues(&gh_json(out)?))))
+}
+
+/// `cargo audit` and `npm audit`, when installed and a lockfile exists. It
+/// counts as having run when at least one of them answered.
+async fn poll_audit(root: &Path) -> Result<Option<Polled>, String> {
+    let mut ran = false;
+    let mut facts = Vec::new();
+    if root.join("Cargo.lock").is_file() && which::which("cargo-audit").is_ok() {
+        if let Some(json) = run_json(root, "cargo", &["audit", "--json"]).await {
+            ran = true;
+            facts.extend(parse_cargo_audit(&json));
+        }
+    }
+    if root.join("package-lock.json").is_file() && which::which("npm").is_ok() {
+        if let Some(json) = run_json(root, "npm", &["audit", "--json"]).await {
+            ran = true;
+            facts.extend(parse_npm_audit(&json));
+        }
+    }
+    Ok(ran.then(|| Polled::facts(facts)))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The local offset from UTC in seconds, from `date +%z` (no time-zone
+/// crate, no `unsafe`). Cached for an hour, so a daylight-saving change is
+/// picked up. `0` when it cannot be read. Blocking: call off the runtime.
+pub fn local_utc_offset() -> i32 {
+    static CACHE: Mutex<Option<(Instant, i32)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, offset)) = *cache
+        && at.elapsed() < Duration::from_secs(60 * 60)
+    {
+        return offset;
+    }
+    let offset = std::process::Command::new("date")
+        .arg("+%z")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_utc_offset(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(0);
+    *cache = Some((Instant::now(), offset));
+    offset
+}
+
+/// Run the custom watches that are due and fold what they report into
+/// `report`. Their state (last run, baseline, the user's consent to
+/// committed ones) lives in `state_path`. A watch waiting for consent, one
+/// whose command is refused and one whose program is missing are reported
+/// as blind, with the reason. Custom watches run whatever the project's
+/// tempo: the user asked for them.
+pub async fn collect_custom(
+    root: &Path,
+    cfg: &DoppelConfig,
+    state_path: &Path,
+    report: &mut WatchReport,
+) {
+    if cfg.watches.is_empty() {
+        return;
+    }
+    let state = SourceState::load(state_path);
+    for watch in &cfg.watches {
+        let (status, reason) = watch_status(cfg, watch, &state);
+        if matches!(status, SourceStatus::NeedsConsent | SourceStatus::Refused) {
+            report.blind.push((watch.id(), reason.unwrap_or_default()));
+        }
+    }
+    let due: Vec<_> = state
+        .due_watches(cfg, now_ms())
+        .into_iter()
+        .map(|(watch, argv)| (watch.clone(), argv))
+        .collect();
+    let mut results = Vec::new();
+    for (watch, argv) in due {
+        match run_readonly(root, &argv).await {
+            Ok((exit, output)) => results.push((watch, exit, output)),
+            Err(why) => report.blind.push((watch.id(), why)),
+        }
+    }
+    if results.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    SourceState::update(state_path, |state| {
+        for (watch, exit, output) in &results {
+            report.collected.push(watch.id());
+            match state.record_run(watch, *exit, output, now) {
+                WatchOutcome::Failing(fact) => report.facts.push(fact),
+                WatchOutcome::Changed(fact) => report.events.push(fact),
+                WatchOutcome::Quiet => {}
+            }
+        }
+    });
+    debug!(
+        root = %root.display(),
+        ran = results.len(),
+        "doppel: custom watches collected"
+    );
+}
+
+/// Run one already-validated read-only command as an argv (never a
+/// shell), without raum's session variables, bounded in time and output.
+/// Its output is redacted before anything stores it or shows it to a
+/// model. `Err` only when the program is not installed; a command that
+/// could not start or did not finish is a result (`exit = None`).
+pub async fn run_readonly(root: &Path, argv: &[String]) -> Result<(Option<i32>, String), String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err("empty command".to_string());
+    };
+    let resolved = which::which(program).map_err(|_| format!("`{program}` is not installed"))?;
+    let mut cmd = tokio::process::Command::new(resolved);
+    cmd.args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for var in SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+    let (exit, text) = match tokio::time::timeout(COMMAND_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.status.success() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            (out.status.code(), text)
+        }
+        Ok(Err(e)) => (None, format!("could not run: {e}")),
+        Err(_) => (
+            None,
+            format!("timed out after {}s", COMMAND_TIMEOUT.as_secs()),
+        ),
+    };
+    let output: String = redact_output(&text)
+        .chars()
+        .take(WATCH_OUTPUT_CHARS)
+        .collect();
+    Ok((exit, output))
+}
+
 fn ok_json(out: Result<gh::GhOut, String>) -> Option<Value> {
-    let out = out.ok().filter(|o| o.ok)?;
-    serde_json::from_str(out.stdout.trim()).ok()
+    gh_json(out).ok()
+}
+
+/// A successful `gh` call, or why it failed in GitHub's own words
+/// ("Dependabot alerts are disabled for this repository. (HTTP 403)"),
+/// clipped. Shown to the user as what Doppel could not see; never to a
+/// model.
+fn gh_ok(out: Result<gh::GhOut, String>) -> Result<gh::GhOut, String> {
+    let out = out.map_err(|e| clip_reason(&e))?;
+    if out.ok {
+        return Ok(out);
+    }
+    let said = [out.stderr.as_str(), out.stdout.as_str()]
+        .into_iter()
+        .flat_map(str::lines)
+        .map(|l| l.trim().trim_start_matches("gh: ").trim())
+        .find(|l| !l.is_empty() && !l.starts_with('{'))
+        .unwrap_or("GitHub did not answer (missing permission, or rate-limited)");
+    Err(clip_reason(said))
+}
+
+fn gh_json(out: Result<gh::GhOut, String>) -> Result<Value, String> {
+    let out = gh_ok(out)?;
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|_| "gh answered with something that is not JSON".to_string())
+}
+
+fn clip_reason(text: &str) -> String {
+    const MAX: usize = 160;
+    let text = text.trim();
+    if text.chars().count() <= MAX {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(MAX).collect();
+    clipped.push('…');
+    clipped
 }
 
 /// Run an audit tool and parse its stdout as JSON. Audit tools exit non-zero
@@ -716,7 +951,12 @@ pub fn parse_issues(json: &Value) -> Option<Fact> {
         watch: WATCH_ISSUES.to_string(),
         summary: format!(
             "{} open issue{}; newest: #{} {}",
-            issues.len(),
+            // A full page is a lower bound, not the count.
+            if issues.len() >= ISSUES_LISTED {
+                format!("{ISSUES_LISTED} or more")
+            } else {
+                issues.len().to_string()
+            },
             if issues.len() == 1 { "" } else { "s" },
             issues[0].get("number").and_then(Value::as_u64).unwrap_or(0),
             str_at(&issues[0], &["title"])
@@ -800,7 +1040,8 @@ mod tests {
     }
 
     #[test]
-    fn fix_pull_requests_are_the_ones_on_doppel_branches() {
+    fn fix_pull_requests_are_the_ones_on_recorded_or_doppel_branches() {
+        use raum_core::doppel::{DoppelItem, ItemStatus, Ledger};
         let json = serde_json::json!([
             {"number": 412, "url": "u1", "state": "MERGED", "headRefName": "doppel/fix-lock-ab12cd",
              "statusCheckRollup": [{"conclusion": "SUCCESS"}]},
@@ -808,8 +1049,42 @@ mod tests {
              "statusCheckRollup": [{"conclusion": "FAILURE"}]},
             {"number": 9, "url": "u3", "state": "OPEN", "headRefName": "feat/other",
              "statusCheckRollup": []},
+            // A fix started under a username prefix: only its recorded
+            // branch makes it Doppel's.
+            {"number": 414, "url": "u4", "state": "MERGED",
+             "headRefName": "ada/doppel/fix-it-cd34ef-00ff",
+             "statusCheckRollup": [{"conclusion": "SUCCESS"}]},
+            {"number": 10, "url": "u5", "state": "OPEN", "headRefName": "ada/doppel/not-ours",
+             "statusCheckRollup": []},
         ]);
-        let prs = parse_fix_prs(&json);
+        let recorded = vec!["ada/doppel/fix-it-cd34ef-00ff".to_string()];
+        let prs = parse_fix_prs(&json, &recorded);
+        assert_eq!(
+            prs.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(),
+            vec![
+                "doppel/fix-lock-ab12cd",
+                "doppel/retry-ef34ab",
+                "ada/doppel/fix-it-cd34ef-00ff"
+            ]
+        );
+        // Without the recorded branch the prefixed one is not followed.
+        assert_eq!(parse_fix_prs(&json, &[]).len(), 2);
+        // And the ledger closes the item behind it when it is merged.
+        let mut ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "cd34ef".into(),
+                status: ItemStatus::Claimed,
+                dispatched: true,
+                fix_branch: Some(recorded[0].clone()),
+                ..DoppelItem::default()
+            }],
+            ..Ledger::default()
+        };
+        let events = ledger.note_fix_prs(&prs, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(ledger.items[0].status, ItemStatus::Done);
+        assert_eq!(ledger.items[0].pr.as_ref().unwrap().number, 414);
+        let prs = parse_fix_prs(&json, &[]);
         assert_eq!(prs.len(), 2);
         assert_eq!(prs[0].0, "doppel/fix-lock-ab12cd");
         assert_eq!(
@@ -1034,6 +1309,334 @@ mod tests {
                 .starts_with("#12 Crash on resize [bug, p1] — u12\n#11 Typo — u11")
         );
         assert!(parse_issues(&json!([])).is_none());
+        // A full page (tauri-apps/tauri had 1304 open) is not "20 issues".
+        let page: Vec<Value> = (0..ISSUES_LISTED)
+            .map(|n| json!({ "number": 100 - n, "title": "t", "url": "u" }))
+            .collect();
+        assert!(
+            parse_issues(&Value::Array(page))
+                .unwrap()
+                .summary
+                .starts_with("20 or more open issues; newest: #100")
+        );
+    }
+
+    #[test]
+    fn every_polled_source_is_registered_and_github_ones_are_marked() {
+        use raum_core::doppel::sources::BUILTIN_SOURCES;
+        for source in POLLED {
+            let meta = builtin_source(source.id).expect("registered");
+            assert_ne!(meta.feed, Feed::Internal, "{} is polled", source.id);
+        }
+        // Every built-in that is polled has a poller, and only those.
+        let polled: Vec<&str> = POLLED.iter().map(|s| s.id).collect();
+        for meta in BUILTIN_SOURCES {
+            assert_eq!(
+                polled.contains(&meta.id),
+                meta.feed != Feed::Internal,
+                "{}",
+                meta.id
+            );
+        }
+        assert!(needs_github(WATCH_CI) && !needs_github(WATCH_AUDIT));
+    }
+
+    #[test]
+    fn a_failed_gh_call_says_why_in_githubs_words() {
+        let failed = |stderr: &str, stdout: &str| {
+            Ok(gh::GhOut {
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                ok: false,
+            })
+        };
+        // What `gh api …/dependabot/alerts` really answered on this repo.
+        assert_eq!(
+            gh_json(failed(
+                "gh: Dependabot alerts are disabled for this repository. (HTTP 403)",
+                r#"{"message":"Dependabot alerts are disabled for this repository.","status":"403"}"#,
+            ))
+            .unwrap_err(),
+            "Dependabot alerts are disabled for this repository. (HTTP 403)"
+        );
+        assert_eq!(
+            gh_json(failed("", "")).unwrap_err(),
+            "GitHub did not answer (missing permission, or rate-limited)"
+        );
+        assert!(
+            gh_json(Err("gh api x timed out after 20s".into()))
+                .unwrap_err()
+                .contains("timed out")
+        );
+        let long = "x".repeat(400);
+        assert_eq!(gh_json(failed(&long, "")).unwrap_err().chars().count(), 161);
+        let ok = Ok(gh::GhOut {
+            stdout: "[1]".into(),
+            stderr: String::new(),
+            ok: true,
+        });
+        assert_eq!(gh_json(ok).unwrap(), serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn custom_watches_that_may_not_run_say_why_and_never_run() {
+        use raum_core::config::{CustomWatch, SourceOrigin};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("sources.json");
+        let cfg = DoppelConfig {
+            watches: vec![
+                CustomWatch {
+                    name: "shell".into(),
+                    command: "sh -c ls".into(),
+                    origin: SourceOrigin::Project,
+                    ..CustomWatch::default()
+                },
+                CustomWatch {
+                    name: "committed".into(),
+                    command: "fly status -a web".into(),
+                    origin: SourceOrigin::Repo,
+                    ..CustomWatch::default()
+                },
+            ],
+            ..DoppelConfig::default()
+        };
+        let mut report = WatchReport::default();
+        collect_custom(dir.path(), &cfg, &state, &mut report).await;
+        assert!(report.collected.is_empty(), "nothing ran");
+        let blind: std::collections::BTreeMap<_, _> = report.blind.into_iter().collect();
+        assert!(blind["custom.shell"].contains("not an operations CLI"));
+        assert!(blind["custom.committed"].contains("waits for you"));
+        assert!(!state.exists(), "nothing to remember");
+    }
+
+    #[tokio::test]
+    async fn the_shared_runner_runs_an_argv_and_caps_its_output() {
+        // `git` is not a probe program, but the runner itself only runs
+        // what it is given: validation is the caller's job.
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, output) = run_readonly(dir.path(), &["git".into(), "--version".into()])
+            .await
+            .unwrap();
+        assert_eq!(exit, Some(0));
+        assert!(output.starts_with("git version"));
+        assert!(
+            run_readonly(dir.path(), &["no-such-program-raum".into()])
+                .await
+                .unwrap_err()
+                .contains("not installed")
+        );
+    }
+
+    /// Polls the built-in watches read-only against a real repository with
+    /// the user's own `gh` (and audit tools), runs two custom watches once,
+    /// and prints everything that came back.
+    /// `RAUM_DOPPEL_WATCHES=/path/to/repo cargo test -p raum live_watches -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "polls GitHub with the user's gh; set RAUM_DOPPEL_WATCHES"]
+    async fn live_watches_against_a_real_repository() {
+        use raum_core::config::{CustomWatch, SourceOrigin};
+        let Ok(root) = std::env::var("RAUM_DOPPEL_WATCHES") else {
+            eprintln!("set RAUM_DOPPEL_WATCHES=/path/to/a/github/checkout");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let started = Instant::now();
+        let report = collect(&root, |_| false).await;
+        println!(
+            "built-in watches in {:.1?}\ncollected: {:?}\nblind: {:?}\ndependabot PRs: {}",
+            started.elapsed(),
+            report.collected,
+            report.blind,
+            report.dependabot.len()
+        );
+        for fact in &report.facts {
+            println!(
+                "- [{}] {}\n    {}",
+                fact.key,
+                fact.summary,
+                fact.detail.trim().replace('\n', "\n    ")
+            );
+        }
+        println!("doppel fix PRs: {:?}", fix_prs(&root, &[]).await);
+        let status = gh::status().await;
+        assert!(status.installed, "gh is not installed");
+        for source in POLLED.iter().filter(|s| needs_github(s.id)) {
+            assert!(
+                report.collected.iter().any(|c| c == source.id)
+                    || report.blind.iter().any(|(b, _)| b == source.id),
+                "{} neither ran nor said why",
+                source.id
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("sources.json");
+        let cfg = DoppelConfig {
+            watches: vec![
+                CustomWatch {
+                    name: "recent runs".into(),
+                    command: "gh run list --limit 3".into(),
+                    report: "change".into(),
+                    origin: SourceOrigin::Project,
+                    ..CustomWatch::default()
+                },
+                CustomWatch {
+                    name: "unreachable health".into(),
+                    command: "curl -fsS -m 3 https://raum-doppel-live-test.invalid/healthz".into(),
+                    origin: SourceOrigin::Project,
+                    ..CustomWatch::default()
+                },
+            ],
+            ..DoppelConfig::default()
+        };
+        let mut custom = WatchReport::default();
+        collect_custom(&root, &cfg, &state, &mut custom).await;
+        println!(
+            "\ncustom collected: {:?}\ncustom blind: {:?}",
+            custom.collected, custom.blind
+        );
+        for fact in custom.facts.iter().chain(&custom.events) {
+            println!("- [{}] {}\n    {}", fact.key, fact.summary, fact.detail);
+        }
+        let saved = SourceState::load(&state);
+        for (id, run) in &saved.watches {
+            println!(
+                "state {id}: exit {:?}, {} chars of output",
+                run.last_exit,
+                run.output.len()
+            );
+        }
+        assert_eq!(custom.collected.len(), 2, "both custom watches ran");
+        assert!(
+            custom
+                .facts
+                .iter()
+                .any(|f| f.key == "custom.unreachable-health:failing"),
+            "a failing health check is a standing fact"
+        );
+
+        // Optionally the parsers on a busier public repository's real
+        // payloads (read-only `-R` queries): `RAUM_DOPPEL_WATCHES_SAMPLE=owner/repo`.
+        let Ok(sample) = std::env::var("RAUM_DOPPEL_WATCHES_SAMPLE") else {
+            return;
+        };
+        let fetch = |args: Vec<String>| {
+            let root = root.clone();
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                gh_json(gh::run(&root, &args).await)
+            }
+        };
+        let r = |extra: &[&str]| {
+            let mut args: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            args.extend(["-R".to_string(), sample.clone()]);
+            args
+        };
+        let issues = fetch(r(&[
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,url,author,labels",
+        ]))
+        .await
+        .expect("issues");
+        println!(
+            "\n{sample} issues → {:?}",
+            parse_issues(&issues).map(|f| f.summary)
+        );
+        let branch = fetch(r(&[
+            "repo",
+            "view",
+            "--json",
+            "defaultBranchRef",
+            "-q",
+            ".defaultBranchRef.name",
+        ]))
+        .await;
+        // `-q` prints a bare name, which is not JSON: read it raw instead.
+        let branch = match branch {
+            Ok(v) => v.as_str().unwrap_or("main").to_string(),
+            Err(_) => gh::run(
+                &root,
+                &[
+                    "repo",
+                    "view",
+                    &sample,
+                    "--json",
+                    "defaultBranchRef",
+                    "-q",
+                    ".defaultBranchRef.name",
+                ],
+            )
+            .await
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_default(),
+        };
+        let runs = fetch(r(&[
+            "run",
+            "list",
+            "--branch",
+            &branch,
+            "--limit",
+            "30",
+            "--json",
+            "workflowName,status,conclusion,url,headSha",
+        ]))
+        .await
+        .expect("runs");
+        println!(
+            "{sample} CI on `{branch}` ({} runs) → {:?}",
+            runs.as_array().map_or(0, Vec::len),
+            parse_ci_runs(&runs, &branch)
+                .iter()
+                .map(|f| &f.summary)
+                .collect::<Vec<_>>()
+        );
+        let bots = fetch(r(&[
+            "pr",
+            "list",
+            "--author",
+            "app/dependabot",
+            "--state",
+            "open",
+            "--limit",
+            "30",
+            "--json",
+            "number,title,url,mergeable,isDraft,statusCheckRollup",
+        ]))
+        .await
+        .expect("dependabot prs");
+        let prs = parse_dependabot_prs(&bots);
+        println!(
+            "{sample} dependabot → {:?}\n  patch-mergeable: {:?}",
+            dependabot_fact(&prs).map(|f| f.summary),
+            merge_candidates(&prs, DependabotMerge::Patch)
+                .iter()
+                .map(|p| p.number)
+                .collect::<Vec<_>>()
+        );
+        let deployments = fetch(vec![
+            "api".into(),
+            format!("repos/{sample}/deployments?per_page=15"),
+        ])
+        .await
+        .expect("deployments");
+        for (environment, id) in newest_per_environment(&deployments) {
+            let statuses = fetch(vec![
+                "api".into(),
+                format!("repos/{sample}/deployments/{id}/statuses?per_page=1"),
+            ])
+            .await
+            .expect("statuses");
+            println!(
+                "{sample} deployment `{environment}` → {:?}",
+                parse_deployment_status(&environment, &statuses).map(|f| f.summary)
+            );
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ import {
   doppelActions,
   doppelArrivals,
   doppelItemForSession,
-  doppelMark,
+  doppelSnapshot,
   doppelToastPick,
   doppelToastworthy,
   markDoppelSeen,
@@ -38,10 +38,42 @@ import {
   doppelTempoLabel,
   doppelUsage,
   fixDoppelItem,
+  loadDoppelFixPrompt,
   runDoppelNow,
   sendToDoppel,
   startDoppelItem,
+  DOPPEL_AWAY_MS,
+  type DoppelBriefing,
+  closeDoppelInbox,
+  doppelActionNote,
+  doppelActionTitle,
+  doppelBriefingDue,
+  doppelBriefingLines,
+  doppelBriefingReaction,
+  doppelBriefingSince,
+  doppelBriefingSummary,
+  doppelBriefingWins,
+  doppelInbox,
+  doppelIntroRead,
+  doppelMood,
+  doppelNeedsFirstLook,
+  doppelTopCard,
+  fetchDoppelBriefing,
+  markDoppelFirstLookStarted,
+  markDoppelIntroRead,
+  openDoppelGlance,
+  openDoppelInbox,
+  setDoppelPresence,
+  type DoppelSource,
+  doppelBannerProject,
+  doppelConsentRequests,
+  doppelIgnoredLabel,
+  doppelOverride,
+  openDoppelForProject,
+  setDoppelSourceConsent,
+  setDoppelSourceMuted,
 } from "./doppel";
+import { setActiveProjectSlug } from "../stores/projectStore";
 import { NOW, doppelItem as item, doppelViewFixture as view } from "./doppel.testkit";
 
 const spawns = (): { detail: Record<string, unknown>[]; stop: () => void } => {
@@ -105,90 +137,74 @@ describe("startDoppelItem", () => {
 });
 
 describe("fixDoppelItem", () => {
-  const plan = {
-    branch: "doppel/upgrade-lodash-ab12cd",
-    prompt: "Bump lodash.\n\n(doppel:ab12cd)",
-    harness: "codex",
-    model: { model: "gpt-6.2-sol" },
-  };
-
-  it("creates a worktree and starts the stronger agent in it in the background", async () => {
+  it("asks the backend to dispatch the fix, and nothing else", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") return plan;
-      if (cmd === "worktree_create") return { path: "/repo-wt/doppel-upgrade" };
+      if (cmd === "doppel_fix") {
+        return { sessionId: "raum-codex-1-2", worktreePath: "/wt", branch: "doppel/x-1a2b" };
+      }
       if (cmd === "worktree_list") return [];
-      if (cmd === "terminal_spawn_background") return "raum-codex-1-2";
       return null;
     });
     const s = spawns();
     expect(await fixDoppelItem("p", "ab12cd")).toBeNull();
     s.stop();
-
-    const create = invoke.mock.calls.find((c) => c[0] === "worktree_create");
-    expect(create?.[1]).toMatchObject({ projectSlug: "p", branch: plan.branch });
-    // No pane is asked for: nothing on screen changes and focus stays put.
+    expect(invoke).toHaveBeenCalledWith("doppel_fix", { projectSlug: "p", id: "ab12cd" });
+    // The backend creates the worktree, starts the session and claims the
+    // card; the frontend no longer does any of it, and no pane is asked for.
+    const cmds = invoke.mock.calls.map((c) => c[0]);
+    for (const gone of [
+      "doppel_fix_plan",
+      "worktree_create",
+      "terminal_spawn_background",
+      "doppel_item_started",
+      "doppel_dispatch_failed",
+    ]) {
+      expect(cmds, gone).not.toContain(gone);
+    }
     expect(s.detail).toHaveLength(0);
-    expect(invoke).toHaveBeenCalledWith("terminal_spawn_background", {
-      projectSlug: "p",
-      worktreeId: "/repo-wt/doppel-upgrade",
-      kind: "codex",
-      initialPrompt: plan.prompt,
-      modelOverride: { model: "gpt-6.2-sol" },
-    });
-    // The session is known at once, so the card is bound to it exactly.
-    expect(invoke).toHaveBeenCalledWith("doppel_item_started", {
-      projectSlug: "p",
-      id: "ab12cd",
-      harness: "codex",
-      sessionId: "raum-codex-1-2",
-    });
+    // The claim is fetched right away, so the dock shows the session with
+    // Doppel's mark; the worktree lists follow the backend's own event.
+    expect(invoke).toHaveBeenCalledWith("doppel_get", { projectSlug: "p" });
   });
 
-  it("reports a session that could not be started, and claims nothing", async () => {
+  it("says what went wrong, whatever shape the error has", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") return plan;
-      if (cmd === "worktree_create") return { path: "/wt" };
-      if (cmd === "terminal_spawn_background") throw "binary `codex` not found on PATH";
+      if (cmd === "doppel_fix") throw "binary `codex` not found on PATH";
       return null;
     });
     expect(await fixDoppelItem("p", "ab12cd")).toBe("binary `codex` not found on PATH");
-    expect(invoke.mock.calls.some((c) => c[0] === "doppel_item_started")).toBe(false);
-  });
-
-  it("launches nothing and reports why when the worktree cannot be created", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") return plan;
-      if (cmd === "worktree_create") throw new Error("branch already exists");
-      if (cmd === "worktree_list") return [];
+      if (cmd === "doppel_fix") throw new Error("branch already exists");
       return null;
     });
-    const s = spawns();
     expect(await fixDoppelItem("p", "ab12cd")).toBe("branch already exists");
-    s.stop();
-    expect(s.detail).toHaveLength(0);
-    expect(invoke.mock.calls.some((c) => c[0] === "doppel_item_started")).toBe(false);
-  });
-
-  it("writes a failure into the thread when asked to", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") return plan;
-      if (cmd === "worktree_create") throw new Error("disk full");
+      if (cmd === "doppel_fix") throw { code: 1 };
       return null;
     });
-    expect(await fixDoppelItem("p", "ab12cd", { reportFailure: true })).toBe("disk full");
-    expect(invoke).toHaveBeenCalledWith("doppel_dispatch_failed", {
-      projectSlug: "p",
-      id: "ab12cd",
-      error: "disk full",
-    });
+    expect(await fixDoppelItem("p", "ab12cd")).toBe("could not start the fix");
   });
 
-  it("reports a plan the backend refused", async () => {
-    invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_fix_plan") throw "item is not open";
-      return null;
+  it("is what a card's fix action runs, from any surface", async () => {
+    const args = { slug: "p", rootPath: "/repo", view: view(), item: item() };
+    expect(await performDoppelAction("fix", args)).toBeNull();
+    expect(invoke).toHaveBeenCalledWith("doppel_fix", { projectSlug: "p", id: "ab12cd" });
+  });
+});
+
+describe("loadDoppelFixPrompt", () => {
+  it("loads the exact prompt from the backend, or says why it could not", async () => {
+    invoke.mockImplementation(async (cmd: unknown) =>
+      cmd === "doppel_fix_prompt" ? "Fix it.\n\nOpen a pull request.\n(doppel:ab12cd)" : null,
+    );
+    expect(await loadDoppelFixPrompt("p", "ab12cd")).toEqual({
+      text: "Fix it.\n\nOpen a pull request.\n(doppel:ab12cd)",
     });
-    expect(await fixDoppelItem("p", "ab12cd")).toBe("item is not open");
+    expect(invoke).toHaveBeenCalledWith("doppel_fix_prompt", { projectSlug: "p", id: "ab12cd" });
+    invoke.mockImplementation(async () => {
+      throw "item is not open";
+    });
+    expect(await loadDoppelFixPrompt("p", "ab12cd")).toEqual({ error: "item is not open" });
   });
 });
 
@@ -229,7 +245,7 @@ describe("configureDoppel", () => {
 });
 
 describe("presence and status", () => {
-  it("maps the view onto the dot, and something new always wins", () => {
+  it("maps the view onto the face, and something new always wins", () => {
     expect(doppelPresence(undefined)).toBe("off");
     expect(doppelPresence(view({ enabled: false }))).toBe("off");
     expect(doppelPresence(view())).toBe("idle");
@@ -252,7 +268,7 @@ describe("presence and status", () => {
 });
 
 describe("one Doppel for every project", () => {
-  it("lets the dot speak for projects that are not on screen", () => {
+  it("lets the face speak for projects that are not on screen", () => {
     const here = view({ projectSlug: "a" });
     const busy = view({ projectSlug: "b", running: true });
     const news = view({ projectSlug: "c", unseen: 2 });
@@ -583,7 +599,7 @@ describe("one recommended action per card", () => {
 });
 
 describe("what arrives", () => {
-  it("toasts risks and what sits in review, ship and operate; the rest only lights the dot", () => {
+  it("toasts risks and what sits in review, ship and operate; the rest only counts as new", () => {
     expect(doppelToastworthy(item({ kind: "risk" }))).toBe(true);
     expect(doppelToastworthy(item({ watch: "pull_requests" }))).toBe(true);
     expect(doppelToastworthy(item({ watch: "ci" }))).toBe(true);
@@ -595,7 +611,7 @@ describe("what arrives", () => {
   });
 
   it("finds new cards and Doppel's answers since the last look, not restored ones", () => {
-    const before = doppelMark(
+    const before = doppelSnapshot(
       view({
         closed: [item({ id: "old111", status: "dismissed", kind: "risk" })],
         thread: [{ seq: 1, atMs: 1, role: "user", text: "why?" }],
@@ -605,7 +621,7 @@ describe("what arrives", () => {
       items: [
         item({ id: "old111", kind: "risk" }), // restored: not news
         item({ id: "new111", kind: "risk", title: "CVE" }),
-        item({ id: "new222", kind: "next", title: "A plan" }), // dot only
+        item({ id: "new222", kind: "next", title: "A plan" }), // counts as new only
       ],
       thread: [
         { seq: 1, atMs: 1, role: "user", text: "why?" },
@@ -618,6 +634,19 @@ describe("what arrives", () => {
     const found = doppelArrivals(before, after);
     expect(found.items.map((i) => i.id)).toEqual(["new111"]);
     expect(found.messages.map((m) => m.seq)).toEqual([3, 5]);
+    expect(found.handled).toEqual([]);
+  });
+
+  it("notices a card that was handled since, once", () => {
+    const working = item({ id: "fix111", status: "claimed" });
+    const before = doppelSnapshot(view({ items: [working] }));
+    const done = view({ closed: [{ ...working, status: "done" }] });
+    expect(doppelArrivals(before, done).handled.map((i) => i.id)).toEqual(["fix111"]);
+    // Already done at the last look: not news again.
+    expect(doppelArrivals(doppelSnapshot(done), done).handled).toEqual([]);
+    // Dismissed is not handled.
+    const dismissed = view({ closed: [{ ...working, status: "dismissed" }] });
+    expect(doppelArrivals(before, dismissed).handled).toEqual([]);
   });
 
   it("puts the most pressing card on the toast, else Doppel's latest answer", () => {
@@ -713,5 +742,328 @@ describe("doppelReceipt", () => {
       line: "All clear · checked pull requests, CI and issues 10m ago",
       blind: "Could not see: audits (cargo audit is not installed)",
     });
+  });
+});
+
+describe("the face", () => {
+  it("wears its presence as a mood", () => {
+    expect(doppelMood("off")).toBe("asleep");
+    expect(doppelMood("paused")).toBe("asleep");
+    expect(doppelMood("thinking")).toBe("thinking");
+    expect(doppelMood("attention")).toBe("attention");
+    expect(doppelMood("idle")).toBe("idle");
+  });
+
+  it("opens on the glance from the face, on the inbox from everywhere else", () => {
+    openDoppelGlance();
+    expect(doppelInbox()).toEqual({
+      open: true,
+      mode: "glance",
+      focusComposer: false,
+      scope: "project",
+    });
+    openDoppelInbox({ focusComposer: true });
+    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", focusComposer: true });
+    closeDoppelInbox();
+    expect(doppelInbox().open).toBe(false);
+  });
+
+  it("picks the single most important open card across projects", () => {
+    const a = view({
+      projectSlug: "a",
+      items: [
+        item({ id: "idea", watch: "ideas", kind: "next" }),
+        item({ id: "taken", kind: "risk", status: "claimed" }),
+      ],
+    });
+    const b = view({ projectSlug: "b", items: [item({ id: "ci", watch: "ci", kind: "risk" })] });
+    const off = view({
+      projectSlug: "c",
+      enabled: false,
+      items: [item({ id: "x", kind: "risk" })],
+    });
+    const top = doppelTopCard([a, b, off], "a");
+    expect(top?.item.id).toBe("ci");
+    expect(top?.view.projectSlug).toBe("b");
+    expect(top?.others).toBe(1);
+    expect(doppelTopCard([view()], "p")).toBeNull();
+  });
+
+  it("says what each action does, and when a fix is never started on its own", () => {
+    const v = view({ harness: "codex", strongHarness: "claude-code", strongRunsToday: 2 });
+    expect(doppelActionTitle("start", item(), v)).toContain("Opens a Codex session here");
+    expect(doppelActionTitle("investigate", item(), v)).toContain("2 of 6 used today");
+    expect(doppelActionTitle("fix", item({ outsideInput: true }), v)).toContain(
+      "Never started automatically",
+    );
+    expect(doppelActionNote("fix", item({ outsideInput: true }))).toBe(
+      "never started automatically",
+    );
+    expect(doppelActionNote("start", item({ outsideInput: true }))).toBeNull();
+  });
+
+  it("introduces itself once, whichever surface it was read on", () => {
+    expect(doppelIntroRead()).toBe(false);
+    markDoppelIntroRead();
+    expect(doppelIntroRead()).toBe(true);
+    expect(localStorage.getItem("raum:doppel-intro-read")).toBe("1");
+    localStorage.removeItem("raum:doppel-intro-read");
+  });
+});
+
+describe("the first look", () => {
+  it("is due once for a project it has never looked at and could look at now", () => {
+    expect(doppelNeedsFirstLook(view({ projectSlug: "fresh1" }))).toBe(true);
+    expect(doppelNeedsFirstLook(view({ projectSlug: "fresh1", enabled: false }))).toBe(false);
+    expect(doppelNeedsFirstLook(view({ projectSlug: "fresh1", paused: true }))).toBe(false);
+    expect(doppelNeedsFirstLook(view({ projectSlug: "fresh1", harness: null }))).toBe(false);
+    expect(doppelNeedsFirstLook(view({ projectSlug: "fresh1", running: true }))).toBe(false);
+    const looked = view({
+      projectSlug: "fresh1",
+      lastRun: {
+        atMs: 1,
+        strong: false,
+        model: "m",
+        durationMs: 1,
+        outcome: "nothing",
+        added: 0,
+        resolved: 0,
+      },
+    });
+    expect(doppelNeedsFirstLook(looked)).toBe(false);
+    markDoppelFirstLookStarted("fresh1");
+    expect(doppelNeedsFirstLook(view({ projectSlug: "fresh1" }))).toBe(false);
+    localStorage.removeItem("raum:doppel-first-look:fresh1");
+  });
+});
+
+const brief = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
+  sinceMs: NOW - 3 * 3600_000,
+  untilMs: NOW,
+  looks: 14,
+  costMicros: 31_000,
+  raised: [],
+  handled: [],
+  merged: [],
+  checked: ["pull_requests", "ci", "issues"],
+  blind: [],
+  ...over,
+});
+const briefItem = (over: Partial<DoppelBriefing["raised"][number]> = {}) => ({
+  projectSlug: "p",
+  id: "ab12cd",
+  title: "CI is red on main",
+  kind: "risk" as const,
+  status: "open" as const,
+  ...over,
+});
+
+describe("while you were away", () => {
+  it("is due after half an hour away, once per absence", () => {
+    const left = NOW - DOPPEL_AWAY_MS;
+    expect(doppelBriefingDue(left, NOW, null)).toBe(true);
+    expect(doppelBriefingDue(left, NOW, left)).toBe(false);
+    expect(doppelBriefingDue(NOW - DOPPEL_AWAY_MS + 1, NOW, null)).toBe(false);
+    expect(doppelBriefingDue(null, NOW, null)).toBe(false);
+  });
+
+  it("counts as handled only what got done, each merged fix once", () => {
+    const b = brief({
+      handled: [
+        briefItem({
+          id: "h1",
+          title: "Bump tauri",
+          status: "done",
+          why: "pull request #412 merged",
+        }),
+        briefItem({ id: "h2", title: "Retry test", status: "done", why: "verified gone" }),
+        briefItem({ id: "h3", title: "Noise", status: "dismissed", why: "dismissed by you" }),
+        briefItem({ id: "h4", title: "Old", status: "retired", why: "no longer relevant" }),
+      ],
+      merged: [
+        // The fix behind h1: already counted as its card.
+        { projectSlug: "p", number: 412, url: "https://x/412", title: "Bump tauri" },
+        // A Dependabot bump Doppel merged itself.
+        { projectSlug: "p", number: 77, url: "https://x/77", title: "Bump serde to 1.0.220" },
+      ],
+    });
+    const wins = doppelBriefingWins(b);
+    expect(wins.done.map((i) => i.id)).toEqual(["h1", "h2"]);
+    expect(wins.merged.map((pr) => pr.number)).toEqual([77]);
+    expect(wins.count).toBe(3);
+    // What the user dismissed is not a reward, and alone it is not news either.
+    const dismissedOnly = brief({ handled: [briefItem({ status: "dismissed" })] });
+    expect(doppelBriefingReaction(dismissedOnly)).toBeNull();
+    expect(doppelBriefingLines(dismissedOnly).quiet).toBe("Nothing needed you.");
+  });
+
+  it("leads with what it handled, then what needs you, what it checked and what it cost", () => {
+    const b = brief({
+      handled: [briefItem({ id: "h1", title: "Bump tauri", status: "done" })],
+      merged: [{ projectSlug: "p", number: 413, url: "https://x/413", title: "Bump serde" }],
+      raised: [briefItem(), briefItem({ id: "r2", status: "claimed" })],
+      blind: ["audit", "ci"],
+      checked: ["pull_requests", "ci", "issues"],
+    });
+    expect(doppelBriefingLines(b)).toEqual({
+      away: "3h",
+      handled: "Handled 2",
+      needs: "1 new needs you",
+      // A watch it could not read is not counted as checked.
+      checked: "Checked pull requests and issues",
+      blind: "Could not see CI and audits",
+      cost: "14 looks · $0.03",
+      quiet: null,
+    });
+    expect(doppelBriefingSummary(b)).toBe("While you were away (3h): handled 2 · 1 new needs you");
+    expect(doppelBriefingReaction(b)).toBe("cheer");
+  });
+
+  it("says in one quiet line when nothing needed you", () => {
+    const b = brief({ costMicros: 0, looks: 1 });
+    const lines = doppelBriefingLines(b);
+    expect(lines.quiet).toBe("Nothing needed you.");
+    expect(lines.cost).toBe("1 look");
+    expect(doppelBriefingSummary(b)).toBe("While you were away (3h): nothing needed you");
+    expect(doppelBriefingReaction(b)).toBeNull();
+    expect(doppelBriefingReaction(brief({ raised: [briefItem()] }))).toBe("perk");
+    expect(doppelBriefingLines(brief({ costMicros: 2_000 })).cost).toBe("14 looks · $<0.01");
+  });
+
+  it("asks the backend with the exact command names, and survives it being absent", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_briefing_since") return NOW - 3600_000;
+      if (cmd === "doppel_briefing") return brief();
+      return null;
+    });
+    expect(await doppelBriefingSince()).toBe(NOW - 3600_000);
+    expect(await fetchDoppelBriefing(null, 5)).toEqual(brief());
+    expect(invoke).toHaveBeenCalledWith("doppel_briefing", { projectSlug: null, sinceMs: 5 });
+    await setDoppelPresence(false);
+    expect(invoke).toHaveBeenCalledWith("doppel_presence", { focused: false });
+    invoke.mockImplementation(async () => {
+      throw "unknown command";
+    });
+    expect(await doppelBriefingSince()).toBeNull();
+    expect(await fetchDoppelBriefing("p", 5)).toBeNull();
+    await expect(setDoppelPresence(true)).resolves.toBeUndefined();
+  });
+});
+
+const source = (over: Partial<DoppelSource> = {}): DoppelSource => ({
+  id: "custom.migrations",
+  kind: "watch",
+  label: "migrations",
+  stage: "ship",
+  origin: "repo",
+  outsideWritten: true,
+  status: "needs_consent",
+  command: "ls migrations",
+  everyMinutes: 30,
+  report: "change",
+  ...over,
+});
+
+describe("custom watches, routines and project settings", () => {
+  it("files a card under the stage its watch or routine declared", () => {
+    expect(doppelStage(item({ watch: "custom.migrations", kind: "next" }))).toBe("plan");
+    expect(
+      doppelStage(item({ watch: "custom.migrations", kind: "next", sourceStage: "operate" })),
+    ).toBe("operate");
+    // And interrupts accordingly: an operate card from a routine toasts.
+    expect(doppelToastworthy(item({ kind: "next", sourceStage: "operate" }))).toBe(true);
+    expect(doppelToastworthy(item({ watch: "ci", sourceStage: "ideate" }))).toBe(false);
+  });
+
+  it("treats a repository watch waiting for an OK as something that needs you", () => {
+    const waiting = view({ sources: [source()] });
+    expect(doppelConsentRequests(waiting).map((s) => s.id)).toEqual(["custom.migrations"]);
+    expect(doppelPresence(waiting)).toBe("attention");
+    expect(doppelOverview([waiting], "p").line).toBe("all quiet · 1 waiting for your OK");
+    // A single card is no longer the only thing that needs you.
+    expect(doppelOverview([view({ sources: [source()], items: [item()] })], "p").line).toBe(
+      "1 open · 1 waiting for your OK",
+    );
+    expect(doppelConsentRequests(view({ sources: [source({ status: "active" })] }))).toEqual([]);
+    expect(doppelConsentRequests(view())).toEqual([]);
+  });
+
+  it("is off or paused where a project file says so", () => {
+    const base = view().settings;
+    const cfg = (over: object) => ({
+      enabled: true,
+      paused: false,
+      settings: base,
+      local: true,
+      repo: false,
+      overridden: [],
+      ignored: [],
+      ...over,
+    });
+    expect(doppelPresence(view({ projectConfig: cfg({ enabled: false }) }))).toBe("off");
+    expect(doppelPresence(view({ projectConfig: cfg({ paused: true }) }))).toBe("paused");
+    expect(doppelPresence(view({ projectConfig: cfg({}) }))).toBe("idle");
+  });
+
+  it("says which project file decided a setting, and what the repository was refused", () => {
+    const v = view({
+      projectConfig: {
+        enabled: true,
+        paused: false,
+        settings: view().settings,
+        local: true,
+        repo: true,
+        overridden: [
+          { key: "fix", from: "repo" },
+          { key: "research", from: "project" },
+          { key: "observe", from: "global" },
+        ],
+        ignored: ["harness"],
+      },
+    });
+    expect(doppelOverride(v, "fix")).toBe("repo");
+    expect(doppelOverride(v, "research")).toBe("project");
+    expect(doppelOverride(v, "observe")).toBeNull();
+    expect(doppelOverride(view(), "fix")).toBeNull();
+    expect(doppelIgnoredLabel("research")).toBe("investigate more freely");
+    expect(doppelIgnoredLabel("claude-code")).toBe("choose the Claude Code model");
+    expect(doppelIgnoredLabel("watches.lint")).toContain("add the watch “lint”");
+    expect(doppelIgnoredLabel("routines.weekly")).toContain("add the routine “weekly”");
+    expect(doppelIgnoredLabel("something_new")).toBe("something new");
+  });
+
+  it("answers consent and mutes through the backend, and says why when it cannot", async () => {
+    expect(await setDoppelSourceConsent("p", "custom.migrations", true)).toBeNull();
+    expect(invoke).toHaveBeenCalledWith("doppel_source_consent", {
+      projectSlug: "p",
+      id: "custom.migrations",
+      allow: true,
+    });
+    expect(await setDoppelSourceMuted("p", "routine.weekly", true)).toBeNull();
+    expect(invoke).toHaveBeenCalledWith("doppel_source_set_muted", {
+      projectSlug: "p",
+      id: "routine.weekly",
+      muted: true,
+    });
+    invoke.mockImplementation(async () => {
+      throw "project.toml does not parse, so it was left alone";
+    });
+    expect(await setDoppelSourceMuted("p", "x", false)).toBe(
+      "project.toml does not parse, so it was left alone",
+    );
+  });
+});
+
+describe("Doppel's OS banners", () => {
+  it("name a project, and a click opens that project's inbox", () => {
+    expect(doppelBannerProject("doppel:alpha")).toBe("alpha");
+    expect(doppelBannerProject("doppel:")).toBeNull();
+    expect(doppelBannerProject("raum-codex-1")).toBeNull();
+    setActiveProjectSlug("alpha");
+    openDoppelForProject("alpha");
+    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", scope: "project" });
+    // Another project's banner shows every project rather than switching.
+    openDoppelForProject("beta");
+    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", scope: "all" });
   });
 });

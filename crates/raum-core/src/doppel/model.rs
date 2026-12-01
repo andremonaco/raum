@@ -172,6 +172,25 @@ pub struct DoppelItem {
     pub dispatch_cost_micros: u64,
     /// When those numbers were last read off the session's transcript.
     pub dispatch_at_ms: u64,
+    /// When a session was started from Doppel on this item. 0 = never.
+    pub dispatched_at_ms: u64,
+    /// That session was a fix Doppel started on its own, not a click.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_auto: bool,
+    /// The branch the fix was started on, as git created it (any branch
+    /// prefix included) — what its pull request is recognised by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_branch: Option<String>,
+    /// The stage the custom watch or routine this came from declared (set
+    /// by raum when the card is added). Built-in watches have theirs in
+    /// [`DoppelItem::stage`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_stage: Option<Stage>,
+    /// The last attempt to start a fix failed at this time. 0 = never.
+    pub fix_failed_at_ms: u64,
+    /// When the item last went from live to closed. 0 = live, or closed
+    /// before this was recorded (then `updated_at_ms` stands in).
+    pub closed_at_ms: u64,
 }
 
 /// Where in the software lifecycle something sits. Doppel is meant to keep
@@ -253,6 +272,9 @@ impl DoppelItem {
 
     pub fn stage(&self) -> Stage {
         use crate::doppel as d;
+        if let Some(stage) = self.source_stage {
+            return stage;
+        }
         match self.watch.as_deref().unwrap_or_default() {
             d::WATCH_IDEAS => Stage::Ideate,
             d::WATCH_PULL_REQUESTS => Stage::Review,
@@ -263,6 +285,25 @@ impl DoppelItem {
             d::WATCH_DEPENDENCIES => Stage::Plan,
             _ if self.kind == ItemKind::Next => Stage::Plan,
             _ => Stage::Build,
+        }
+    }
+
+    /// Worth interrupting the user for: a risk, or anything in the review,
+    /// ship or operate stage. Ideas, plans and loose ends only light the
+    /// dot. Mirrors `doppelToastworthy` in `frontend/src/lib/doppel.ts`.
+    pub fn toastworthy(&self) -> bool {
+        self.kind == ItemKind::Risk
+            || matches!(self.stage(), Stage::Review | Stage::Ship | Stage::Operate)
+    }
+
+    /// When the item was closed; `None` while it is live.
+    pub fn closed_at(&self) -> Option<u64> {
+        if self.status.is_live() {
+            None
+        } else if self.closed_at_ms > 0 {
+            Some(self.closed_at_ms)
+        } else {
+            Some(self.updated_at_ms)
         }
     }
 
@@ -515,6 +556,20 @@ pub struct Ledger {
     pub lessons: Vec<Lesson>,
     /// When Doppel last thought over how its reports were taken.
     pub last_reflect_ms: u64,
+    /// Pull requests Doppel merged on its own (green Dependabot bumps),
+    /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<MergedPr>,
+}
+
+/// A pull request Doppel merged by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergedPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub at_ms: u64,
 }
 
 /// Something Doppel learned about what this developer wants from it: a
@@ -606,4 +661,30 @@ pub struct DoppelOps {
     /// What Doppel says in the thread. Only used when the user wrote to it.
     pub reply: Option<String>,
     pub ops: Vec<DoppelOp>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toastworthy_mirrors_the_frontend_rule() {
+        let item = |kind: ItemKind, watch: Option<&str>| DoppelItem {
+            kind,
+            watch: watch.map(str::to_string),
+            ..DoppelItem::default()
+        };
+        // Same cases as `doppelToastworthy` in frontend/src/lib/doppel.test.ts.
+        assert!(item(ItemKind::Risk, None).toastworthy());
+        assert!(item(ItemKind::LooseEnd, Some("pull_requests")).toastworthy());
+        assert!(item(ItemKind::LooseEnd, Some("ci")).toastworthy());
+        assert!(item(ItemKind::LooseEnd, Some("issues")).toastworthy());
+        assert!(!item(ItemKind::LooseEnd, Some("ideas")).toastworthy());
+        assert!(!item(ItemKind::Next, None).toastworthy());
+        assert!(!item(ItemKind::Next, Some("dependencies")).toastworthy());
+        assert!(!item(ItemKind::LooseEnd, None).toastworthy());
+        // A risk raised by a planning watch is still worth interrupting for.
+        assert!(item(ItemKind::Risk, Some("dependencies")).toastworthy());
+        assert!(!item(ItemKind::Gap, Some("sessions")).toastworthy());
+    }
 }

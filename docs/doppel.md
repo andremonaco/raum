@@ -21,15 +21,17 @@ busy, from the first idea to the running system. It
 It is not a task list of what your agents are doing; the pane grid already
 shows that. Work a session is on is handed to Doppel as an exclusion list.
 
-**One Doppel, one brain per project.** To you it is a single thing: one dot,
+**One Doppel, one brain per project.** To you it is a single thing: one face,
 one inbox, one conversation. Underneath, every project has its own ledger,
 memory, journal and budget, and every look is about one project only — a cheap
 model stays sharp on a small prompt, and one repository's prompts and alerts
 never ride along in a request about another.
 
 Doppel is **on by default**. It runs your own harnesses, so it spends their
-quota; the inbox says so the first time you open it. Turn it off from the
-inbox menu ("Turn Doppel off") or with `[doppel] enabled = false` in
+quota; onboarding says so in its own step (what it does, what it costs, what
+waits for a click, and a switch to turn it off), and if you never went
+through that step the popover says it once. Turn it off from the
+inbox menu ("Turn Doppel off everywhere") or with `[doppel] enabled = false` in
 `config.toml`, or pause it for a single project. It only runs while raum is
 open. What costs real money or changes anything stays behind a click by
 default: fixes, probes of your infrastructure and merging.
@@ -100,33 +102,64 @@ stages with how much sits in each; click one to filter.
 | ship    | Failing CI on the default branch, security alerts, Dependabot PRs, dependency audits. |
 | operate | Deployments whose latest status failed, newly opened issues, and the probes Doppel learned to run against the project's own infrastructure. |
 
-## The dot
+## The face
 
-The sidebar shows one line: a dot and a few words. It speaks for every project
-— "all quiet · 2 new in other projects".
+Doppel's face is the x² at the right end of the top row: a chunky x with eyes
+at its crossing and a small 2 worn as a cap. It speaks for every project, and
+its posture is Doppel's state:
 
-| Dot                 | Meaning |
+| Face                | Meaning |
 | ------------------- | ------- |
-| hollow              | Doppel is off. |
-| dim                 | Idle — nothing new. Half-dim when paused for this project. |
-| pulsing             | Thinking, in any project: a look is running, or a stronger agent is investigating. |
-| coloured            | Something new for you, in any project, since you last opened the inbox. |
+| asleep, eyes shut   | Doppel is off (also dimmer), or paused for this project. |
+| calm, blinking      | Idle — nothing new. |
+| looking around      | Thinking, in any project: a look is running, or a stronger agent is investigating. |
+| perked up, eyes wide | Something new for you, in any project, since you last opened the inbox. The number next to it says how many; it is the one coloured mark Doppel puts in the chrome. |
 
-Click it, or press ⌘⇧L (`open-doppel`, rebindable), to open the inbox; the
-shortcut puts the cursor in the message box. Something new always keeps the
-dot coloured, even while Doppel is busy. Replies, investigation reports and
-health-check requests count as new, not only cards. The shortcut and the
-toast work with the sidebar hidden; opening the inbox brings the sidebar back.
+It also reacts: it perks up with a small jump when something urgent arrives,
+and jumps for joy when something it raised was handled. With reduced motion
+it holds one still pose per state and does not react. Its tooltip carries
+the status words, such as "all quiet · 2 new in other projects".
+
+Click it for the **glance**: one status line, the single most important open
+card across your projects with its one recommended action, the last "while
+you were away" briefing, and **Open inbox**. The inbox opens in the same
+place; ⌘⇧L (`open-doppel`, rebindable) opens it directly with the cursor in
+the message box. Something new always keeps the face perked up, even while
+Doppel is busy. Replies, investigation reports and health-check requests
+count as new, not only cards.
+
+**While you were away.** raum tells Doppel when its window loses and regains
+focus. Coming back after half an hour or more, a short briefing appears under
+the face, once per return: what Doppel handled while you were gone (first,
+with the face cheering), what is new and needs you (the most pressing with
+its one action), what it checked and could not see, and how many looks it
+took and what they cost. When nothing needed you it says so in one line and
+goes away by itself. The last briefing stays one click away in the glance
+and at the top of the inbox.
+
+**The first look.** When a project Doppel has never looked at becomes the
+active one, Doppel takes a first look at once instead of waiting for a
+heartbeat, and its result arrives under the face: what it found that nobody
+is handling, with the most pressing card and its action, or what "nothing"
+covers.
 
 A **toast** appears while the inbox is closed only for what deserves it: a
 risk, a card in the review, ship or operate stage, a reply to something you
 wrote, or an investigation report. It carries the card itself — project,
 title and the one recommended action with its cost — not a notice that
 something exists. Ideas, research findings, learned notices and health-check
-requests only colour the dot.
+requests only count as new on the face.
 
-The line next to the dot shows the card's title when exactly one thing needs
-you, counts otherwise, and says when Doppel is holding back for your plan or
+While raum is in the **background**, a new risk or a new card in the review,
+ship or operate stage also gets one **OS banner** (the same rule as the
+toast). Never while raum is focused, at most once per card, and cards that
+arrive together — one heartbeat's, or several projects' — share one banner.
+Clicking it brings raum forward. `[doppel] banners = false` turns them off,
+as does switching OS banners off for raum altogether
+(`[notifications] notify_banner_enabled`).
+
+The status line shows the card's title when exactly one thing needs you,
+counts otherwise, and says when Doppel is holding back for your plan or
 cannot read some of its checks.
 
 The inbox shows the active project; **All projects** merges every project's
@@ -166,13 +199,17 @@ session for everything else.
 - **Fix in a worktree** (new worktree, opens a pull request) — a stronger
   agent gets a fresh worktree on a `doppel/…` branch as a background session
   with instructions to make the change, run the checks and open a pull
-  request. The card then shows the pull request and its checks,
+  request, and not to merge it. raum starts it itself, so a fix Doppel
+  decides on starts even when no window is open on the inbox. The card then
+  shows the pull request and its checks,
 - mark it *already done*, snooze it for a day, or dismiss it as *not wanted* /
   *wrong*, each with an **Undo** for a few seconds. Dismissed items are kept
   as memory and never proposed again.
 
-**What the agent will be told** unfolds the instruction behind the card, so
-you approve the instruction and not just a title.
+**What the agent will be told** unfolds the exact prompt a fix would be
+started with, as raum would send it, so you approve the instruction and not
+just a title. Where fixes are switched off it shows what a session started
+from the card is told instead.
 
 Closed items stay in the **Closed** fold for two days and can be restored.
 
@@ -337,6 +374,8 @@ everyone who opens the project in raum.
 Every look, investigation and ideas run is shown the file (the first 6 000
 characters) after its standing instructions and lessons. It cannot grant
 Doppel anything: what Doppel may do on its own stays in your settings.
+Settings, watches and routines a project wants to share go in `[doppel]` of
+its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 ## Watches
 
@@ -355,10 +394,118 @@ Doppel anything: what Doppel may do on its own stays in your settings.
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
-condition as raum's GitHub integration. A watch that cannot run is skipped.
+condition as raum's GitHub integration. A watch that cannot run is skipped,
+and the inbox says why in GitHub's own words ("Dependabot alerts are
+disabled for this repository. (HTTP 403)"). An issue list that fills its
+page of 20 is reported as "20 or more open issues", not as a count.
 
 Each fact is reported once: Doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.
+
+### Sources
+
+Everything above is a registered **source**: an id, a label, a stage,
+whether its text can be written by people outside the project (issues,
+pull requests, web pages — see "What it may do on its own"), and how it is
+read. A project can add two kinds of its own, in its `[doppel]` settings
+(see [Per-project settings](#per-project-settings)): custom watches and
+routines. All of them are listed in the Setup fold with whether they run,
+when they last did, and why not.
+
+### Custom watches
+
+A custom watch is one read-only command Doppel runs on the heartbeat:
+
+```toml
+[[doppel.watches]]
+name          = "staging health"   # its id is custom.staging-health
+command       = "curl -fsS -m 5 https://staging.example.com/healthz"
+every_minutes = 15                 # at most this often; default 60, minimum 5
+report        = "failure"          # "failure" (default) or "change"
+stage         = "operate"          # plan / build / review / ship / operate
+# outside_written = false          # only in your own files; see below
+```
+
+- **The command must pass the same check as a probe** — one operations CLI
+  with a read-only verb, known flags only, no shell, nothing that names a
+  secret (see [Observing the running system](#observing-the-running-system)).
+  A command that does not pass is listed as refused, with the reason, and
+  never runs. It runs as an argument list in the project root, without
+  raum's session variables, for at most 20 seconds; its output is capped at
+  1 500 characters and has credential-looking lines removed before anything
+  stores it or shows it to a model.
+- **`report = "failure"`**: while the command exits non-zero (or times out)
+  Doppel has a standing report about it; when it passes again, the report
+  clears and the occurrence is over. The same failure with a new timestamp
+  is not news.
+- **`report = "change"`**: Doppel is told when the result changes. Clock
+  times, dates and ages (`3m`, `2 hours ago`) do not count as a change;
+  other numbers — a release going from `v12` to `v13` — do. The first run
+  only sets the baseline, unless it fails.
+- It runs on heartbeats, so never more often than they come, but in every
+  tempo — you asked for it. `observe = "off"` switches every custom watch
+  off. Mute one with `muted = ["custom.staging-health"]`, or from the Setup
+  fold.
+- **What it prints counts as outside-written** unless you set
+  `outside_written = false` in `config.toml` or `project.toml`: a look that
+  was shown it will not start a fix on its own.
+
+### Routines
+
+A routine is an instruction on a schedule:
+
+```toml
+[[doppel.routines]]
+name        = "morning deploy check"   # its id is routine.morning-deploy-check
+schedule    = "weekdays at 9"
+instruction = "Check that last night's staging deploy is green and say what failed if not."
+stage       = "operate"                # where a card it leads to sits; default "plan"
+```
+
+`schedule` understands `every 6 hours` (or `every 6h`), `hourly`,
+`every 2 days`, `daily`, `daily at 9`, `every day at 9:30`, `weekdays at 8am`,
+`mondays at 17`, `every friday at 4pm` and `weekly on monday at 9`, in local
+time. When a routine is due it becomes a report for the next look — so it
+costs a look, and the daily look budget and the plan back-off apply to it.
+It is looked at without waiting out a quiet project's long gap between
+looks. A new routine waits for its first slot instead of firing at once; one
+missed while raum was closed fires once when raum opens, not once per missed
+slot.
+
+A routine's look behaves like every other background look: when it raises
+something, the card appears and the thread gets the usual "New: …" line;
+when there is nothing to raise, it says nothing. The Setup fold shows when
+each routine last fired and when it is next due, so a quiet routine is
+visibly a routine that ran.
+
+Custom watches and routines are sources like the built-in ones: a card one
+of them raises sits in the stage it declared, a standing instruction that
+names its id (`custom.staging-health`, `routine.morning-deploy-check`)
+switches it off, and learning counts what you do with its cards and stops
+raising it the same way — announced in the thread, undone by removing the
+instruction.
+
+### Consent: what a committed file declares
+
+Watches and routines in a committed `.raum.toml` are written by whoever can
+get a change into the repository, so they are treated like outside input:
+
+- **Nothing a committed file declares runs or fires until you allowed it
+  once** — not even with `observe = "auto"`. Until you answer, it is pinned
+  above the cards in the inbox with the exact command or instruction,
+  *Allow* and *Not this one*, the face counts it as something for you, and
+  the glance and the status line say it is waiting for your OK. Setup lists
+  it as waiting too. Your answer is stored locally (in
+  `state/doppel/<project>/sources.json`) under a hash of the command, or of
+  the schedule and instruction: when the repository changes it, you are
+  asked again.
+- What a committed watch prints, and what a committed routine says, always
+  count as outside-written, so nothing a look builds on them is acted on
+  without you.
+- A committed watch or routine cannot replace one of yours with the same
+  name.
+
+What you put in `config.toml` or `project.toml` yourself runs without asking.
 
 ## When Doppel looks
 
@@ -386,7 +533,13 @@ It may add at most two items and escalate at most one; the ledger holds at
 most `max_open` live items (default 5). "Nothing" is the expected answer.
 
 When you open the inbox after six hours or more away, it starts with one
-sentence on what happened in between.
+sentence on what happened in between. raum also remembers when you left —
+the window lost focus, or raum quit while you were in it — so coming back
+can be met with a briefing of what Doppel raised, what got handled and how
+(a merged pull request, a session, handled elsewhere, dismissed), which pull
+requests merged, what it checked and what it could not see, and what that
+cost. Looks and cost cover at most the last two days (the run history it
+keeps).
 
 ## Two tiers
 
@@ -394,13 +547,15 @@ sentence on what happened in between.
 
 | Harness     | Command                          | Read-only posture                | Default model |
 | ----------- | -------------------------------- | -------------------------------- | ------------- |
-| Claude Code | `claude -p` (prompt on stdin)    | plan mode, `Read,Grep,Glob` only | `claude-haiku-5-5` |
-| Codex       | `codex exec -` (prompt on stdin) | `--sandbox read-only`            | `gpt-6-luna`, reasoning `low` |
-| OpenCode    | `opencode run`                   | built-in `plan` agent            | your OpenCode default |
+| Claude Code | `claude -p` (prompt on stdin)    | plan mode, `Read,Grep,Glob` only, no MCP servers | `claude-haiku-5-5` |
+| Codex       | `codex exec -` (prompt on stdin) | `--sandbox read-only`; apps, plugins and MCP servers off | `gpt-6-luna`, reasoning `medium` |
+| OpenCode    | `opencode run` (prompt on stdin) | raum's own `raum-doppel` agent: everything denied, then reading tools allowed | none — pin one |
 
-Claude Code runs with `--no-session-persistence` and Codex with `--ephemeral`,
-so a look never appears among your sessions. OpenCode has no such switch; its
-triage runs in Doppel's own state directory and judges from the prompt alone.
+Claude Code runs with `--no-session-persistence`, Codex with `--ephemeral` and
+OpenCode with an in-memory database (`OPENCODE_DB=:memory:`), so a look never
+appears among your sessions. OpenCode model ids depend on the providers you
+connected, so Doppel cannot pick a cheap one for you: until you pin one, looks
+run on your OpenCode default and research scouts do not run at all.
 
 Which harness: `[doppel] harness`, else the project's
 `[agent_defaults] default`, else the first installed of Claude Code, Codex,
@@ -410,11 +565,64 @@ OpenCode.
 you normally work with — unless `[doppel.strong]` says otherwise. It is used
 for:
 
-- *Investigate*: headless, read-only (file reading plus web search for Claude
-  Code), 15-minute limit, at most `daily_strong_cap` per project per day
-  (default 6).
-- *Fix in a worktree*: an ordinary interactive pane you can watch and steer.
+- *Investigate*: headless, read-only (file reading plus the web), 15-minute
+  limit, at most `daily_strong_cap` per project per day (default 6).
+- *Fix in a worktree*: an ordinary interactive session you can watch and
+  steer, with the least permissions that let it ship: with Claude Code it
+  may edit the worktree, run `git` add/commit/push/status/diff/log and
+  `gh pr create`/`gh pr view` without asking, and may never `gh pr merge`;
+  with Codex it runs in the `workspace-write` sandbox (plus the repository's
+  git directory and the network, to push) and asks before anything else.
+  Anything beyond that asks you — the session shows as waiting. raum never
+  adds a flag that skips permissions; a permission setting in your own
+  harness flags (Settings → Harnesses) is left as it is. OpenCode takes its
+  permissions from your `opencode.json`.
 - *Improvement ideas*.
+
+## Harness contract
+
+Doppel is its own harness on top of whichever agent harness it is given. All
+it needs from one is the `HeadlessHarness` trait
+(`crates/raum-core/src/doppel/harness/`), one impl per harness, looked up
+with `harness_for(kind)`; nothing else in Doppel matches on the harness. An
+impl provides:
+
+- **the command** for each run shape: *triage* (looks, chat, study; reflect
+  runs the same shape in an empty directory), *scout* (web only, no file
+  tools, empty directory) and *research* (investigations and ideas: prose,
+  the harness's own system prompt kept),
+- **read-only enforcement** by the harness itself — an OS sandbox or a tool
+  allow-list raum sets for the run, never only a sentence in the prompt —
+  and no session left behind,
+- **default models** for the cheap and the strong tier (`None` = the
+  harness's own default),
+- **fix-session flags**: the least privilege a fix in a worktree needs to
+  edit, commit, push and open a pull request, never merging and never wider
+  than the user's own flags (none for OpenCode: a fix session is an ordinary
+  pane under your own `opencode.json`),
+- **parsing**: the ops object, the prose answer, token usage and cost, and
+  plan utilization where the harness reports it,
+- **`Capabilities`**, which callers consult instead of the kind:
+
+| Capability          | Claude Code | Codex | OpenCode |
+| ------------------- | ----------- | ----- | -------- |
+| structured output (schema enforced by the harness) | yes | yes | no — schema in the prompt |
+| web search / fetch  | yes / yes   | yes / yes | no¹ / yes |
+| read-only by        | tool allow-list | OS sandbox | tool allow-list |
+| reads the repository in a look | yes | yes | yes |
+| leaves no session   | yes | yes | yes |
+| reports plan use    | yes | no² | no |
+| reports cost        | yes | no² | yes |
+
+¹ Only on OpenCode's own provider, or when you enabled Exa search for
+OpenCode yourself; a scout then fetches registry and release pages directly.
+² Plan windows and prices come from the [usage](usage.md) readout instead.
+
+Where a capability is missing Doppel says so instead of guessing: no web
+tools or no known cheap model means no research scouts, and a harness that
+cannot read the repository is told so in its prompt. A new harness is one
+new impl and one line in `HARNESSES`; a test fails while any agent harness
+lacks one.
 
 ## Usage
 
@@ -525,16 +733,78 @@ auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
 Pause a single project from the thread's menu; that is stored in the
 project's ledger, not in `config.toml`.
 
+`[[doppel.watches]]` and `[[doppel.routines]]` in `config.toml` apply to
+every project (a routine there fires once per project).
+
+### Per-project settings
+
+`config.toml` is the default. A project can change it in two places, read in
+this order:
+
+1. **`[doppel]` in its own `projects/<slug>/project.toml`** — yours, local,
+   not committed. Any key it sets wins over `config.toml`, except that
+   `enabled = true` cannot switch on what is off everywhere.
+2. **`[doppel]` in the repository's `.raum.toml`** — committed, shared with
+   everyone who opens the project. It may only make Doppel do **less**.
+
+```toml
+[doppel]
+enabled               = false           # off for this project
+paused                = true            # like the thread's pause
+max_open              = 3
+quiet_secs            = 90
+heartbeat_minutes     = 60              # 0 = no heartbeat here
+ideas_days            = 0
+daily_strong_cap      = 2
+research              = "off"
+fix                   = "ask"
+observe               = "ask"
+auto_merge_dependabot = "patch"
+instructions          = ["Every migration needs a rollback."]   # added to the global ones
+muted                 = ["issues", "custom.staging-health"]     # added to the global ones
+# harness = "codex"; [doppel.codex] model = "…"; [doppel.strong] …   (project.toml only)
+# [[doppel.watches]] / [[doppel.routines]]                          (see Sources)
+```
+
+What a committed `.raum.toml` may do: switch Doppel off or pause it, lower
+`research`, `fix`, `observe` and `auto_merge_dependabot`, lower `max_open`
+and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
+`ideas_days` longer (or `0`), add instructions and mutes, and declare
+watches and routines (which wait for your consent). It cannot raise any of
+them above what your own files say, and it cannot pick harnesses or models
+(`harness`, `[doppel.<harness>]`, `[doppel.strong]`) — those spend your
+money. In Setup, a setting a project file decided says so next to its
+control ("In this project: never · set by the repository"), and what the
+repository asked for and was not allowed is listed plainly. A value
+of the wrong type is ignored with a warning in the log; the rest of the file
+still applies.
+
+`daily_run_cap`, `daily_scout_cap` and `plan_ceiling_percent` are shared by
+all projects and only set in `config.toml`.
+
 ## Where it lives
 
-`~/.config/raum/state/doppel/<project-slug>/`
+`~/.config/raum/state/doppel/doppel.db` — one local SQLite database for
+every project, keyed by project slug:
 
-- `ledger.json` — items, standing instructions, permanent memory, what it
-  knows and its probes, watch facts, run history.
-- `journal.jsonl` — what happened since the journal was last compacted.
-- `thread.jsonl` — the conversation.
+- `ledger` — standing instructions, permanent memory, what it knows and its
+  probes, watch facts; its items and run history are rows of their own
+  (`ledger_items`, `ledger_runs`).
+- `journal` — what happened, newest 400 to 600 entries.
+- `thread` — the conversation, newest 300 to 500 messages.
 
-All plain local files. Deleting the directory resets Doppel for that project.
+Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
+is enough to read it. Deleting the file while raum is closed resets Doppel for
+every project.
+
+`~/.config/raum/state/doppel/<project-slug>/` holds scratch directories of
+runs in progress and `sources.json`: your answers to watches and routines a
+committed `.raum.toml` declared, and when each custom watch last ran and
+each routine last fired. A project's older `ledger.json`, `journal.jsonl` and
+`thread.jsonl` there are imported into the database the first time raum uses
+the project and then renamed to `*.imported`. A database SQLite reports as
+corrupt is renamed to `doppel.db.bad-<unix-ms>` and a fresh one started; a
+ledger that no longer parses is moved to the `quarantine` table.
 
 ## Not yet
 
@@ -548,11 +818,31 @@ All plain local files. Deleting the directory resets Doppel for that project.
 
 ## Code
 
-- `crates/raum-core/src/doppel/` — model, ledger rules, prompts, per-harness
-  headless command lines and output parsing.
+- `crates/raum-core/src/doppel/` — model, ledger rules, prompts; `harness/`
+  holds the harness contract and one impl per harness; `sources.rs` the
+  source registry, custom watches, consent and their state; `routines.rs`
+  the schedules. The per-project overlay is `DoppelOverlay` /
+  `resolve_doppel_config` in `crates/raum-core/src/config.rs`.
 - `src-tauri/src/commands/doppel/` — `service.rs` (triggers, heartbeat,
-  headless runs, chat), `watch.rs` (collectors), `mod.rs` (IPC).
-- `frontend/src/lib/doppel.ts`, `frontend/src/components/sidebar/doppel.tsx`.
+  headless runs, chat), `watch.rs` (collectors), `dispatch.rs` (starting a
+  fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
+  happened while away), `mod.rs` (IPC).
+- `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
+  new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
+  face's poses, moods and reactions as plain math).
+- `frontend/src/components/doppel.tsx` (the face and its glance),
+  `doppel-inbox.tsx` (the inbox), `doppel-root.tsx` (listener, shortcut,
+  toasts, briefing, first look), `doppel-parts.tsx` (what they share),
+  `doppel-sources.tsx` (custom watches, routines, consent, project settings),
+  `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.
 
-`RAUM_DOPPEL_LIVE=claude-code cargo test -p raum doppel -- --ignored` runs one
-real triage look and one chat turn against a throwaway repository.
+`RAUM_DOPPEL_LIVE=claude-code|codex|opencode cargo test -p raum doppel -- --ignored`
+runs one real triage look and one chat turn against a throwaway repository;
+with `RAUM_DOPPEL_SCOUT=/path/to/project:package` it also scouts that
+dependency. `RAUM_DOPPEL_MODEL` pins the model (OpenCode needs one).
+
+`RAUM_DOPPEL_WATCHES=/path/to/a/github/checkout cargo test -p raum live_watches -- --ignored --nocapture`
+polls every built-in watch read-only against that repository with your own
+`gh`, runs two custom watches once, and prints what came back;
+`RAUM_DOPPEL_WATCHES_SAMPLE=owner/repo` also runs the parsers on a busier
+public repository's real payloads.

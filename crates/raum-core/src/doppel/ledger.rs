@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use super::knowledge::ProbeStatus;
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, Reported, Response, Rule, RunRecord,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Reported, Response, Rule,
+    RunRecord,
 };
 use crate::agent::AgentKind;
 
@@ -103,6 +104,8 @@ pub const REFLECT_MAX_GAP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_RULE_CHARS: usize = 240;
 /// Research report kept on an item.
 pub const MAX_RESEARCH_CHARS: usize = 8000;
+/// Pull requests Doppel merged on its own that the ledger remembers.
+pub const MAX_MERGED_KEPT: usize = 50;
 
 /// What one observer run did to the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -452,8 +455,8 @@ impl Ledger {
         Some(id)
     }
 
-    /// Add a standing instruction. `watch`, when it names a known watch,
-    /// switches that watch off. Returns the rule id; `None` for empty text,
+    /// Add a standing instruction. `watch`, when it names a source (a
+    /// built-in watch, a custom watch or a routine), switches it off. Returns the rule id; `None` for empty text,
     /// a duplicate, or a full rule list.
     pub fn add_rule(&mut self, text: &str, watch: Option<&str>, now_ms: u64) -> Option<String> {
         let text = clip(text, MAX_RULE_CHARS);
@@ -468,7 +471,7 @@ impl Ledger {
         self.rules.push(Rule {
             id: id.clone(),
             text,
-            watch: non_empty(watch).filter(|w| super::WATCHES.contains(&w.as_str())),
+            watch: non_empty(watch).filter(|w| super::sources::is_source_id(w)),
             created_at_ms: now_ms,
             learned: false,
         });
@@ -540,11 +543,14 @@ impl Ledger {
     ) -> Vec<(String, FixPrEvent)> {
         let mut events = Vec::new();
         for (branch, pr) in prs {
+            // The branch the fix was started on, exactly; else (fixes
+            // started before that was recorded) `doppel/…-<id>`.
             let Some(item) = self.items.iter_mut().find(|i| {
                 i.dispatched
-                    && branch
-                        .strip_prefix("doppel/")
-                        .is_some_and(|rest| rest == i.id || rest.ends_with(&format!("-{}", i.id)))
+                    && (i.fix_branch.as_deref() == Some(branch.as_str())
+                        || branch.strip_prefix("doppel/").is_some_and(|rest| {
+                            rest == i.id || rest.ends_with(&format!("-{}", i.id))
+                        }))
             }) else {
                 continue;
             };
@@ -590,6 +596,46 @@ impl Ledger {
             }
         }
         events
+    }
+
+    /// Record when items closed: a live item has no closing time, a closed
+    /// one keeps the first it was given. Every closing path stamps
+    /// `updated_at_ms`, so that is the time — also for items closed before
+    /// this was recorded. Returns whether anything changed.
+    pub fn stamp_closures(&mut self) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            let stamp = if item.status.is_live() {
+                0
+            } else if item.closed_at_ms == 0 {
+                item.updated_at_ms
+            } else {
+                continue;
+            };
+            changed |= item.closed_at_ms != stamp;
+            item.closed_at_ms = stamp;
+        }
+        changed
+    }
+
+    /// Doppel merged a pull request on its own.
+    pub fn note_merged(&mut self, number: u64, url: &str, title: &str, now_ms: u64) -> bool {
+        if self
+            .merged
+            .iter()
+            .any(|m| m.number == number && m.url == url)
+        {
+            return false;
+        }
+        self.merged.push(MergedPr {
+            number,
+            url: url.to_string(),
+            title: title.to_string(),
+            at_ms: now_ms,
+        });
+        let excess = self.merged.len().saturating_sub(MAX_MERGED_KEPT);
+        self.merged.drain(..excess);
+        true
     }
 
     /// Drop a lesson — the reflection run's, or the user's from the inbox.
@@ -657,7 +703,11 @@ impl Ledger {
         }
 
         let mut learned = Vec::new();
-        for &category in super::WATCHES {
+        // Built-ins and the custom watches and routines it has reported from.
+        let categories =
+            super::sources::categories(self.memory.iter().map(|m| m.category.as_str()));
+        for category in &categories {
+            let category = category.as_str();
             if self.is_muted(category)
                 || self.rules.len() >= MAX_RULES
                 || super::NEVER_AUTO_MUTED.contains(&category)
@@ -674,7 +724,7 @@ impl Ledger {
                 id: self.fresh_id(category, now_ms),
                 text: format!(
                     "Stopped raising {}: the last {rejected} went unanswered or were dismissed.",
-                    super::watch_label(category)
+                    super::sources::source_label(category)
                 ),
                 watch: Some(category.to_string()),
                 created_at_ms: now_ms,
@@ -1968,6 +2018,74 @@ mod tests {
         let events = l.note_fix_prs(&[(format!("doppel/{id}"), pr)], 5);
         assert_eq!(events, vec![(id, FixPrEvent::Closed)]);
         assert_eq!(l.items[0].status, ItemStatus::Open);
+    }
+
+    #[test]
+    fn a_fix_pull_request_is_found_by_the_branch_it_was_started_on() {
+        let mut l = ledger_with(&["fix it", "other"]);
+        let id = l.items[0].id.clone();
+        l.items[0].dispatched = true;
+        l.items[0].status = ItemStatus::Claimed;
+        // A branch prefix and an attempt suffix: only the recorded branch
+        // can tell which item it belongs to.
+        l.items[0].fix_branch = Some(format!("ada/doppel/fix-it-{id}-00ff"));
+        let pr = FixPr {
+            number: 9,
+            state: "open".into(),
+            ..FixPr::default()
+        };
+        let events = l.note_fix_prs(&[(format!("ada/doppel/fix-it-{id}-00ff"), pr.clone())], 5);
+        assert_eq!(events, vec![(id.clone(), FixPrEvent::Opened)]);
+        // Another branch with the same id elsewhere in it is not this one.
+        l.items[1].dispatched = true;
+        let other = l.items[1].id.clone();
+        assert!(
+            l.note_fix_prs(&[(format!("ada/doppel/{other}-x"), pr)], 6)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn closing_times_are_stamped_once_and_cleared_on_reopen() {
+        let mut l = ledger_with(&["a", "b"]);
+        let (a, b) = (l.items[0].id.clone(), l.items[1].id.clone());
+        assert!(!l.stamp_closures(), "nothing closed yet");
+        assert_eq!(l.items[0].closed_at(), None);
+        l.dismiss(&a, DismissReason::NotWanted, 50);
+        assert!(l.stamp_closures());
+        assert_eq!(l.items[0].closed_at_ms, 50);
+        // A later touch of a closed item does not move its closing time.
+        l.items[0].updated_at_ms = 70;
+        assert!(!l.stamp_closures());
+        assert_eq!(l.items[0].closed_at(), Some(50));
+        // Reopened: live again, no closing time; closed again: new time.
+        l.restore(&a, 80);
+        assert!(l.stamp_closures());
+        assert_eq!(l.items[0].closed_at_ms, 0);
+        l.dismiss(&a, DismissReason::Wrong, 90);
+        l.stamp_closures();
+        assert_eq!(l.items[0].closed_at(), Some(90));
+        // Closed before closing times were recorded: its last update.
+        l.items[1].status = ItemStatus::Retired;
+        l.items[1].updated_at_ms = 33;
+        assert_eq!(l.items[1].closed_at(), Some(33));
+        l.stamp_closures();
+        assert_eq!(l.item_mut(&b).map(|i| i.closed_at_ms), Some(33));
+    }
+
+    #[test]
+    fn merged_pull_requests_are_remembered_once_and_capped() {
+        let mut l = Ledger::default();
+        assert!(l.note_merged(1, "u/1", "bump a", 10));
+        assert!(!l.note_merged(1, "u/1", "bump a", 11), "same PR twice");
+        for n in 2..=(MAX_MERGED_KEPT as u64 + 5) {
+            l.note_merged(n, &format!("u/{n}"), "bump", 10 + n);
+        }
+        assert_eq!(l.merged.len(), MAX_MERGED_KEPT);
+        assert_eq!(
+            l.merged.last().map(|m| m.number),
+            Some(MAX_MERGED_KEPT as u64 + 5)
+        );
     }
 
     #[test]

@@ -337,6 +337,8 @@ pub fn run() {
             commands::doppel::doppel_research,
             commands::doppel::doppel_fix_plan,
             commands::doppel::doppel_configure,
+            commands::doppel::doppel_source_consent,
+            commands::doppel::doppel_source_set_muted,
             commands::doppel::doppel_global_rule_add,
             commands::doppel::doppel_global_rule_remove,
             commands::doppel::doppel_probe_set,
@@ -345,6 +347,11 @@ pub fn run() {
             commands::doppel::doppel_knowledge_add,
             commands::doppel::doppel_study,
             commands::doppel::doppel_dispatch_failed,
+            commands::doppel::dispatch::doppel_fix,
+            commands::doppel::dispatch::doppel_fix_prompt,
+            commands::doppel::briefing::doppel_briefing,
+            commands::doppel::reach::doppel_presence,
+            commands::doppel::reach::doppel_briefing_since,
             commands::git_log,
             commands::git_commit_files,
             commands::git_diff_commit,
@@ -658,6 +665,9 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
             state.agent_events.prompt_tx.subscribe(),
         );
         app.manage(doppel);
+        // OS banners for urgent cards while raum is in the background, and
+        // when the user left (for the "while you were away" briefing).
+        commands::doppel::reach::install(app.handle());
         (
             state.agent_events.tx.clone(),
             state.agent_events.prompt_tx.clone(),

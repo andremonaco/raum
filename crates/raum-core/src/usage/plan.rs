@@ -183,7 +183,7 @@ pub fn calibrate(
     }
     ratios.sort_by(f64::total_cmp);
     let mid = ratios.len() / 2;
-    let median = if ratios.len() % 2 == 0 {
+    let median = if ratios.len().is_multiple_of(2) {
         f64::midpoint(ratios[mid - 1], ratios[mid])
     } else {
         ratios[mid]

@@ -1,5 +1,5 @@
 /**
- * §13.1–13.2 — 4-step onboarding wizard (intro + 3 workflow steps).
+ * §13.1–13.2 — 5-step onboarding wizard (intro + 4 workflow steps).
  *
  * Step 0: Welcome — introduces raum with an animated app-shell mock and a
  *         short bulleted pitch. No backend calls; Next advances to step 1,
@@ -11,10 +11,14 @@
  *         enabled; harnesses are informational (users can still advance
  *         without any installed). A single "Re-check" button re-runs both
  *         probes.
- * Step 2: First project — directory picker via `tauri-plugin-dialog::open`
+ * Step 2: Doppel — what the background agent does, that it is a preview,
+ *         what it costs, what waits for a click, and the switch to turn it
+ *         off. Before the first project, so the choice holds before Doppel
+ *         ever looks at anything. Body in `./onboarding-doppel-step.tsx`.
+ * Step 3: First project — directory picker via `tauri-plugin-dialog::open`
  *         plus a name input; on "Next" invokes `project_register` and
  *         upserts the returned `ProjectListItem` into `projectStore`.
- * Step 3: First pane — "Spawn" dispatches a `raum:spawn-requested` window
+ * Step 4: First pane — "Spawn" dispatches a `raum:spawn-requested` window
  *         event (the same one the top bar uses), which `TerminalGrid`
  *         turns into a pane; the pane's own `TerminalPane` then calls
  *         `terminal_spawn`. The wizard closes itself right after so the
@@ -39,11 +43,14 @@ import { Dialog, DialogContent, DialogPortal } from "./ui/dialog";
 import { TextField, TextFieldInput, TextFieldLabel } from "./ui/text-field";
 import { FolderIcon, HARNESS_ICONS } from "./icons";
 import { RaumLogo } from "./icons/raum-logo";
+import { OnboardingDoppelStep } from "./onboarding-doppel-step";
 import { OnboardingIntroStep } from "./onboarding-intro-step";
 
 export interface OnboardingWizardProps {
   onDone: () => void;
 }
+
+type Step = 0 | 1 | 2 | 3 | 4;
 
 type Harness = "claude-code" | "codex" | "opencode";
 
@@ -419,7 +426,7 @@ function InstallCommand(props: { hint: InstallHint }) {
 }
 
 export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
-  const [step, setStep] = createSignal<0 | 1 | 2 | 3>(0);
+  const [step, setStep] = createSignal<Step>(0);
   const [finishing, setFinishing] = createSignal(false);
 
   const [prereq, { refetch: refetchPrereqs }] = createResource<PrereqReport>(() =>
@@ -577,16 +584,16 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
 
   async function next() {
     const s = step();
-    if (s === 2 && registered() === undefined) {
+    if (s === 3 && registered() === undefined) {
       await registerProject();
       if (registered() === undefined) return;
     }
-    if (s < 3) setStep((s + 1) as 0 | 1 | 2 | 3);
+    if (s < 4) setStep((s + 1) as Step);
     else await markOnboarded();
   }
   function back() {
     const s = step();
-    if (s > 0) setStep((s - 1) as 0 | 1 | 2 | 3);
+    if (s > 0) setStep((s - 1) as Step);
   }
 
   const canAdvance = (): boolean => {
@@ -596,8 +603,10 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
       case 1:
         return prereqsOk();
       case 2:
-        return !projectBusy() && projectPath().length > 0;
+        return true;
       case 3:
+        return !projectBusy() && projectPath().length > 0;
+      case 4:
         return true;
       default:
         return false;
@@ -624,7 +633,7 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                 class="flex items-center gap-1 text-[10px] text-muted-foreground"
                 aria-label="Progress"
               >
-                <For each={[1, 2, 3] as const}>
+                <For each={[1, 2, 3, 4] as const}>
                   {(n) => (
                     <span
                       class="h-1.5 w-8 rounded"
@@ -725,8 +734,12 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
               </Match>
 
               <Match when={step() === 2}>
+                <OnboardingDoppelStep heading="2. Doppel" />
+              </Match>
+
+              <Match when={step() === 3}>
                 <div>
-                  <h3 class="mb-1 text-xs font-medium">2. First project</h3>
+                  <h3 class="mb-1 text-xs font-medium">3. First project</h3>
                   <p class="mb-3 text-xs text-muted-foreground">
                     Link your first project to raum to get started.
                   </p>
@@ -781,9 +794,9 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                 </div>
               </Match>
 
-              <Match when={step() === 3}>
+              <Match when={step() === 4}>
                 <div>
-                  <h3 class="mb-1 text-xs font-medium">3. Try a harness</h3>
+                  <h3 class="mb-1 text-xs font-medium">4. Try a harness</h3>
                   <p class="mb-3 text-xs text-muted-foreground">
                     Launch one in your project to see it work. You can spawn more from the top bar
                     later.
@@ -849,7 +862,7 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                 disabled={!canAdvance() || finishing()}
                 data-testid="onboarding-next"
               >
-                {step() === 2 && projectBusy() ? "Registering…" : step() === 3 ? "Finish" : "Next"}
+                {step() === 3 && projectBusy() ? "Registering…" : step() === 4 ? "Finish" : "Next"}
               </Button>
             </div>
           </footer>

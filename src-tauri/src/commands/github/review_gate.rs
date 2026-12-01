@@ -888,7 +888,7 @@ async fn remote_head(cwd: &Path, number: u64) -> Option<String> {
 
 /// Absolute path of the repository's shared `.git` directory — where a linked
 /// worktree's index and refs live, outside the checkout itself.
-fn git_common_dir(path: &str) -> Option<String> {
+pub(crate) fn git_common_dir(path: &str) -> Option<String> {
     let out = git_cmd(path)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()
