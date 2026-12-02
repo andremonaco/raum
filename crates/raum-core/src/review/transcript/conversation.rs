@@ -85,8 +85,8 @@ pub fn read_conversation_from_disk(
             Ok(parse_claude_conversation(&path))
         }
         AgentKind::Codex => {
-            let path = codex_transcript_path_for_id(home_dir, home_dir, id).ok_or_else(|| {
-                format!("no Codex rollout found for session {id} under ~/.codex/sessions")
+            let path = codex_transcript_path_for_id(home_dir, id).ok_or_else(|| {
+                format!("no Codex rollout found for session {id} in the Codex sessions directory")
             })?;
             Ok(parse_codex_conversation(&path))
         }

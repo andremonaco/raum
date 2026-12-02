@@ -175,6 +175,11 @@ impl AgentRegistry {
         self.machines.get_mut(session_id)?.on_screen_blocked()
     }
 
+    /// See [`AgentStateMachine::on_screen_working`].
+    pub fn on_screen_working(&mut self, session_id: &str) -> Option<AgentStateChanged> {
+        self.machines.get_mut(session_id)?.on_screen_working()
+    }
+
     /// See [`AgentStateMachine::on_screen_unblocked`].
     pub fn on_screen_unblocked(
         &mut self,

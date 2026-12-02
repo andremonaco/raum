@@ -192,8 +192,9 @@ pub fn extract_last_assistant_message(
 ///
 /// * Claude Code's hook payload includes a top-level `session_id`
 ///   (UUID) whose value matches its on-disk jsonl basename.
-/// * Codex's hook payload exposes the rollout's own `session_id`,
-///   which matches the `session_meta.id` field of the rollout file.
+/// * Codex hooks expose the rollout's `session_id`, which matches
+///   `session_meta.id`. Legacy notifications use `thread-id` and also
+///   report background threads, so callers must verify those separately.
 /// * OpenCode's SSE payloads expose its own resumable `sessionID`.
 #[must_use]
 pub fn extract_harness_session_id(
@@ -428,6 +429,14 @@ impl AgentStateMachine {
         }
         self.activity_armed = false;
         self.transition(AgentState::Waiting, Reliability::EventDriven)
+    }
+
+    /// A visible turn can recover from a missed start or premature completion.
+    pub fn on_screen_working(&mut self) -> Option<AgentStateChanged> {
+        if !matches!(self.state, AgentState::Idle | AgentState::Completed) {
+            return None;
+        }
+        self.transition(AgentState::Working, Reliability::EventDriven)
     }
 
     /// The pane visibly shows no dialog any more: the prompt was answered

@@ -71,6 +71,55 @@ fn hook_session_cwd(payload: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Identify the pane's own thread before applying a legacy completion.
+/// Auxiliary threads can send the same notification with the same raum
+/// session id. When no hook has bound the pane, verify the rollout source.
+async fn codex_notify_session_id(
+    ev: &HookEvent,
+    state: &AppHandleState,
+) -> Option<(String, String)> {
+    let pane = ev.session_id.as_deref()?;
+    let bound = state
+        .config_store
+        .lock()
+        .ok()?
+        .read_sessions()
+        .ok()?
+        .sessions
+        .into_iter()
+        .find(|row| row.session_id == pane)
+        .and_then(|row| row.harness_session_id);
+    let id = codex_notify_thread_id(&ev.payload, bound.as_deref())?;
+    if bound.is_some() {
+        return Some((pane.to_string(), id));
+    }
+    // Skip the rollout search for completions inherited by a closed pane.
+    state
+        .agents
+        .lock()
+        .ok()?
+        .route_target(AgentKind::Codex, Some(pane))?;
+    let home = dirs::home_dir()?;
+    let id = tokio::task::spawn_blocking(move || {
+        raum_core::review::transcript::is_interactive_codex_session(&home, &id).then_some(id)
+    })
+    .await
+    .ok()??;
+    // The drain checks the route after the lookup, which can outlast the pane.
+    Some((pane.to_string(), id))
+}
+
+pub(super) fn codex_notify_thread_id(
+    payload: &serde_json::Value,
+    bound: Option<&str>,
+) -> Option<String> {
+    let payload = decode_payload(payload);
+    let id = uuid::Uuid::parse_str(payload.get("thread-id")?.as_str()?)
+        .ok()?
+        .to_string();
+    bound.is_none_or(|bound| bound == id).then_some(id)
+}
+
 fn fallback_permission_key(ev: &HookEvent) -> String {
     let mut hasher = DefaultHasher::new();
     ev.harness.hash(&mut hasher);
@@ -170,6 +219,18 @@ pub async fn drive_event_socket<R: Runtime>(
             payload: ev.payload.clone(),
         };
         let state: tauri::State<'_, crate::state::AppHandleState> = app.state();
+        let notify_session_id = if kind == AgentKind::Codex
+            && ev.source.as_deref() == Some("notify")
+            && classify_notification_event(kind, &ev.event, ev.source.as_deref(), &ev.payload)
+                == Some(NotificationKind::TurnEnd)
+        {
+            let Some(binding) = codex_notify_session_id(&ev, &state).await else {
+                continue;
+            };
+            Some(binding)
+        } else {
+            None
+        };
         // Synthetic socket-server GC signal: a parked PermissionRequest
         // expired unanswered (hook script timed out to "ask" or died).
         // Short-circuit BEFORE the registry block — this is load-bearing:
@@ -344,7 +405,8 @@ pub async fn drive_event_socket<R: Runtime>(
         // fetch can land before the id is persisted, fall through to
         // the directory-newest fallback, and surface the wrong Task.
         // Strict ordering here makes the fetch deterministic.
-        if let Some((session_id, harness_id)) = harness_session_id {
+        if routable && let Some((session_id, harness_id)) = harness_session_id.or(notify_session_id)
+        {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);

@@ -6,7 +6,29 @@ use raum_hooks::HookEvent;
 
 use super::persistence::seed_session_activity_for_persisted_state;
 use super::registry::AgentRegistry;
-use super::runtime::{agent_kind_from_wire, build_permission_notification_event};
+use super::runtime::{
+    agent_kind_from_wire, build_permission_notification_event, codex_notify_thread_id,
+};
+
+#[test]
+fn legacy_codex_completion_must_match_the_bound_thread() {
+    let main = "00000000-0000-4000-8000-000000000001";
+    let auxiliary = "00000000-0000-4000-8000-000000000002";
+    let payload = serde_json::json!({"type": "agent-turn-complete", "thread-id": main});
+    assert_eq!(
+        codex_notify_thread_id(&payload, Some(main)).as_deref(),
+        Some(main)
+    );
+    assert_eq!(codex_notify_thread_id(&payload, Some(auxiliary)), None);
+    assert_eq!(
+        codex_notify_thread_id(&payload, None).as_deref(),
+        Some(main)
+    );
+    assert_eq!(
+        codex_notify_thread_id(&serde_json::json!({}), Some(main)),
+        None
+    );
+}
 
 #[test]
 fn registry_lists_three_adapters_by_default() {

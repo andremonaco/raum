@@ -39,14 +39,14 @@ any = [
 id = "title_spinner"
 state = "working"
 region = "title"
-regex = ['(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)']
+regex = ['^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)']
 
 # "Working (12s • esc to interrupt)"
 [[rules]]
 id = "status_timer"
 state = "working"
 region = "bottom:12"
-line_regex = ['\((?:\d+[hm] )*\d+s • [^)]*to interrupt\)']
+line_regex = ['^\s*•\s+[^()]+ \((?:\d+[hm] )*\d+s • [^)]*to interrupt\)']
 
 # No idle rule on purpose: tmux reports the host name as the title of a pane
 # whose program never set one, so "some title, no spinner" is not evidence.

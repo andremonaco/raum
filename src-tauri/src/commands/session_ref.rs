@@ -18,7 +18,7 @@ use crate::state::AppHandleState;
 /// # Errors
 /// Returns a user-facing sentence when the pane cannot be referenced: it is a
 /// shell, raum is not tracking it, or its harness has not reported a session
-/// id yet (that happens on the first prompt).
+/// id yet.
 #[tauri::command]
 pub fn session_reference(
     state: State<'_, AppHandleState>,
@@ -47,7 +47,8 @@ fn reference_for_pane(rows: &[TrackedSession], session_id: &str) -> Result<Strin
         .as_deref()
         .and_then(|id| SessionRef::new(row.kind, id))
         .ok_or_else(|| {
-            "This session has no id yet. Send it a first prompt, then copy again.".to_string()
+            "This session has no id yet. Send a prompt and wait for the turn to finish, then copy again."
+                .to_string()
         })?;
     Ok(reference_text(&reference))
 }
@@ -98,7 +99,7 @@ mod tests {
         assert!(
             reference_for_pane(&rows, "fresh")
                 .unwrap_err()
-                .contains("first prompt")
+                .contains("turn to finish")
         );
         assert!(
             reference_for_pane(&rows, "gone")

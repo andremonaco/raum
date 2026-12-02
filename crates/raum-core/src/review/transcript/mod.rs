@@ -142,11 +142,12 @@ pub fn harness_session_id_matches_cwd(
         AgentKind::ClaudeCode => {
             claude_transcript_path_for_id(cwd, home_dir, harness_session_id).is_some()
         }
-        AgentKind::Codex => codex_transcript_path_for_id(cwd, home_dir, harness_session_id)
-            .is_some_and(|path| {
+        AgentKind::Codex => {
+            codex_transcript_path_for_id(home_dir, harness_session_id).is_some_and(|path| {
                 cwd.to_str()
                     .is_some_and(|cwd| codex::codex_rollout_matches_cwd(&path, cwd))
-            }),
+            })
+        }
         AgentKind::OpenCode | AgentKind::Shell => true,
     }
 }
@@ -172,7 +173,7 @@ pub fn read_last_assistant_message(
         }
         AgentKind::Codex => {
             let path = match harness_session_id {
-                Some(id) => codex_transcript_path_for_id(cwd, home_dir, id),
+                Some(id) => codex_transcript_path_for_id(home_dir, id),
                 None => codex::discover_codex_transcript(cwd, home_dir),
             }?;
             assistant::last_codex_assistant_message(&path)
@@ -214,7 +215,31 @@ fn claude_transcript_path_for_id(cwd: &Path, home_dir: &Path, id: &str) -> Optio
     path.is_file().then_some(path)
 }
 
-/// Walk Codex's `~/.codex/sessions/<YYYY>/<MM>/<DD>/` tree looking for
+fn codex_transcript_path_for_id(home_dir: &Path, id: &str) -> Option<PathBuf> {
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home_dir.join(".codex"), PathBuf::from);
+    codex_rollout_path_for_id(&codex_home, id)
+}
+
+/// Whether the thread reported by Codex's legacy `notify` program is an
+/// interactive CLI session. The same program can be invoked for background
+/// threads that inherit the pane's raum id, so verify the exact rollout's
+/// source before using its id to identify a pane. Reads only session metadata.
+#[must_use]
+pub fn is_interactive_codex_session(home_dir: &Path, id: &str) -> bool {
+    codex_transcript_path_for_id(home_dir, id).is_some_and(|path| rollout_is_interactive(&path, id))
+}
+
+fn rollout_is_interactive(path: &Path, id: &str) -> bool {
+    let Some(meta) = codex::codex_rollout_meta(path) else {
+        return false;
+    };
+    let payload = &meta["payload"];
+    meta["type"] == "session_meta" && payload["id"] == id && payload["source"] == "cli"
+}
+
+/// Walk Codex's `sessions/<YYYY>/<MM>/<DD>/` tree looking for
 /// a rollout whose filename ends with `-<id>.jsonl` (Codex's stable
 /// embed of the session id).
 ///
@@ -223,8 +248,8 @@ fn claude_transcript_path_for_id(cwd: &Path, home_dir: &Path, id: &str) -> Optio
 /// belongs to a session from today or yesterday) returns after reading a
 /// couple of directories. A miss still costs a full traversal of the tree,
 /// which is unavoidable: the id carries no date.
-fn codex_transcript_path_for_id(_cwd: &Path, home_dir: &Path, id: &str) -> Option<PathBuf> {
-    let sessions = home_dir.join(".codex").join("sessions");
+fn codex_rollout_path_for_id(codex_home: &Path, id: &str) -> Option<PathBuf> {
+    let sessions = codex_home.join("sessions");
     if !sessions.is_dir() {
         return None;
     }

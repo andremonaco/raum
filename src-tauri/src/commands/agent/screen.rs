@@ -11,6 +11,8 @@
 //!   visibly shows no dialog → the prompt was answered or dismissed in the
 //!   harness's own TUI. No harness reports that; the parked request is
 //!   retired and the session leaves Waiting.
+//! * Codex visibly shows a running turn while raum has it as Idle or
+//!   Completed → recover Working even when the start hook was missed.
 //!
 //! Sampling is driven by output, never by a free-running poll: a pane is
 //! read only after it drew something, and a working pane only once it went
@@ -51,11 +53,20 @@ fn screen_state_enabled() -> bool {
 /// What the rest of raum currently believes about one session.
 #[derive(Debug, Clone, Copy)]
 struct Observed {
+    kind: AgentKind,
     state: AgentState,
     /// Permission requests parked on the hook socket for this session.
     parked: usize,
     /// When the pane last produced output, if it ever did.
     activity: Option<Instant>,
+}
+
+impl Observed {
+    fn can_recover_working(self) -> bool {
+        self.kind == AgentKind::Codex
+            && self.parked == 0
+            && matches!(self.state, AgentState::Idle | AgentState::Completed)
+    }
 }
 
 /// Per-session sampling memory.
@@ -79,6 +90,8 @@ enum Action {
     EvictParked,
     /// No dialog visible on a Waiting pane: leave Waiting.
     Unblock { working: bool },
+    /// A visible Codex turn is missing its Working state.
+    RecoverWorking,
 }
 
 impl Track {
@@ -106,11 +119,12 @@ impl Track {
             // check once even if the pane has drawn nothing since.
             return dirty || self.recheck || self.sampled_at.is_none();
         }
-        obs.state == AgentState::Working
-            && dirty
-            && obs
-                .activity
-                .is_some_and(|a| now.saturating_duration_since(a) >= WORKING_QUIET)
+        dirty
+            && (obs.can_recover_working()
+                || (obs.state == AgentState::Working
+                    && obs
+                        .activity
+                        .is_some_and(|a| now.saturating_duration_since(a) >= WORKING_QUIET)))
     }
 
     fn mark_sampled(&mut self, obs: Observed, now: Instant) {
@@ -148,6 +162,9 @@ impl Track {
         if !something_to_clear || !rules.clears_waiting {
             self.clear_streak = 0;
             self.recheck = false;
+            if obs.can_recover_working() && state == ScreenState::Working {
+                return vec![Action::RecoverWorking];
+            }
             return Vec::new();
         }
         self.clear_streak = self.clear_streak.saturating_add(1);
@@ -258,12 +275,13 @@ async fn watch_round<R: Runtime>(
     let activity = state.session_activity.snapshot();
     let now = Instant::now();
 
-    let mut due: Vec<(String, AgentKind, Observed)> = Vec::new();
+    let mut due = Vec::new();
     for (sid, kind, agent_state) in targets {
         if rules.for_kind(kind).is_none() {
             continue;
         }
         let obs = Observed {
+            kind,
             state: agent_state,
             parked: pending.as_ref().map_or(0, |p| p.parked_for_session(&sid)),
             activity: activity.get(sid.as_str()).copied(),
@@ -273,7 +291,7 @@ async fn watch_round<R: Runtime>(
             .or_default()
             .wants_sample(obs, now)
         {
-            due.push((sid, kind, obs));
+            due.push((sid, obs));
         }
     }
     if due.is_empty() {
@@ -281,7 +299,7 @@ async fn watch_round<R: Runtime>(
     }
 
     let tmux = state.tmux.clone();
-    let ids: Vec<String> = due.iter().map(|(sid, _, _)| sid.clone()).collect();
+    let ids: Vec<String> = due.iter().map(|(sid, _)| sid.clone()).collect();
     let screens = tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         tmux.capture_screens(&refs)
@@ -296,7 +314,8 @@ async fn watch_round<R: Runtime>(
         Err(_) => return,
     };
 
-    for (sid, kind, obs) in due {
+    for (sid, obs) in due {
+        let kind = obs.kind;
         let (Some(screen), Some(rules), Some(track)) = (
             screens.get(&sid),
             rules.for_kind(kind),
@@ -371,6 +390,9 @@ fn apply<R: Runtime>(
         Action::Unblock { working } => {
             transition(&|r| r.on_screen_unblocked(session_id, working));
         }
+        Action::RecoverWorking => {
+            transition(&|r| r.on_screen_working(session_id));
+        }
     }
 }
 
@@ -392,6 +414,7 @@ mod tests {
 
     fn obs(state: AgentState, parked: usize, activity: Option<Instant>) -> Observed {
         Observed {
+            kind: AgentKind::ClaudeCode,
             state,
             parked,
             activity,
@@ -399,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_and_streaming_panes_are_never_sampled() {
+    fn idle_claude_and_streaming_working_panes_are_not_sampled() {
         let t0 = Instant::now();
         let mut track = Track::default();
         assert!(!track.wants_sample(obs(AgentState::Idle, 0, Some(t0)), t0));
@@ -415,6 +438,45 @@ mod tests {
             obs(AgentState::Working, 0, Some(t0)),
             quiet + Duration::from_secs(5)
         ));
+    }
+
+    #[test]
+    fn visible_codex_timer_recovers_a_missed_start_or_premature_completion() {
+        let rules = ScreenRules::builtin(AgentKind::Codex).unwrap();
+        let working = rules.read("host.local", "• Working (1m 53s • esc to interrupt)\n\n› ");
+        let idle = rules.read("host.local", "› Ask Codex to do anything");
+        let now = Instant::now();
+        for state in [AgentState::Idle, AgentState::Completed] {
+            let mut registry = super::super::AgentRegistry::with_defaults();
+            registry.register_machine(
+                raum_core::agent_state::AgentStateMachine::new(
+                    raum_core::agent::SessionId::new("codex"),
+                    AgentKind::Codex,
+                )
+                .with_initial_state(state),
+            );
+            let mut track = Track::default();
+            let observed = Observed {
+                kind: AgentKind::Codex,
+                ..obs(state, 0, Some(now))
+            };
+            assert!(track.wants_sample(observed, now));
+            track.mark_sampled(observed, now);
+            assert!(!track.wants_sample(observed, now + MIN_SAMPLE_GAP));
+            assert!(track.decide(&rules, observed, &idle, now).is_empty());
+            assert_eq!(
+                track.decide(&rules, observed, &working, now),
+                vec![Action::RecoverWorking]
+            );
+            let change = registry.on_screen_working("codex").unwrap();
+            assert_eq!(change.from, state);
+            assert_eq!(change.to, AgentState::Working);
+            let parked = Observed {
+                parked: 1,
+                ..observed
+            };
+            assert!(track.decide(&rules, parked, &working, now).is_empty());
+        }
     }
 
     #[test]
@@ -517,7 +579,10 @@ mod tests {
         let codex = ScreenRules::builtin(AgentKind::Codex).unwrap();
         let t0 = Instant::now();
         let mut track = Track::default();
-        let waiting = obs(AgentState::Waiting, 1, Some(t0));
+        let waiting = Observed {
+            kind: AgentKind::Codex,
+            ..obs(AgentState::Waiting, 1, Some(t0))
+        };
         track.wants_sample(waiting, t0);
         let late = t0 + Duration::from_secs(30);
         for _ in 0..4 {
@@ -528,7 +593,10 @@ mod tests {
             );
         }
         // Once nothing is parked, the same reading ends Waiting.
-        let free = obs(AgentState::Waiting, 0, Some(t0));
+        let free = Observed {
+            parked: 0,
+            ..waiting
+        };
         track.wants_sample(free, late);
         let mut out = Vec::new();
         for _ in 0..2 {

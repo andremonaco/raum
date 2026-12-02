@@ -622,6 +622,14 @@ mod tests {
             state(AgentKind::Codex, "⠹ raum", "› \n"),
             Some(ScreenState::Working)
         );
+        assert_eq!(
+            state(
+                AgentKind::Codex,
+                "Braille ⠹ example",
+                "`Working (12s • esc to interrupt)`\n› "
+            ),
+            None
+        );
         // A bare title is not evidence of idle (tmux defaults it to the
         // host name), so a resting Codex pane yields no reading.
         assert_eq!(state(AgentKind::Codex, "host.local", "› \n"), None);

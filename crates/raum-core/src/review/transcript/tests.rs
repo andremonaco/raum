@@ -746,7 +746,6 @@ fn codex_id_lookup_picks_rollout_by_filename_suffix() {
     // Codex rollout filenames embed the session id as the trailing
     // segment before `.jsonl`. The id-targeted lookup walks the
     // YYYY/MM/DD tree until it hits the matching file.
-    let cwd = "/Users/foo/repo";
     let home = tempdir().unwrap();
     let dir = home
         .path()
@@ -775,7 +774,28 @@ fn codex_id_lookup_picks_rollout_by_filename_suffix() {
     .unwrap();
 
     assert_eq!(
-        codex_transcript_path_for_id(Path::new(cwd), home.path(), "target-id"),
+        codex_rollout_path_for_id(&home.path().join(".codex"), "target-id"),
         Some(ours)
     );
+}
+
+#[test]
+fn codex_notify_may_only_bind_the_exact_interactive_rollout() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rollout.jsonl");
+    for (source, interactive) in [
+        (serde_json::json!("cli"), true),
+        (serde_json::json!("exec"), false),
+        (serde_json::json!("subagent"), false),
+        (serde_json::json!({"subagent": "review"}), false),
+        (serde_json::Value::Null, false),
+    ] {
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": "session-id", "source": source }
+        });
+        fs::write(&path, format!("{meta}\n")).unwrap();
+        assert_eq!(rollout_is_interactive(&path, "session-id"), interactive);
+        assert!(!rollout_is_interactive(&path, "different-id"));
+    }
 }
