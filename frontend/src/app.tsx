@@ -21,6 +21,7 @@ import { NativeLibraryError } from "./components/native-library-error";
 import { SpotlightDock } from "./components/spotlight-dock";
 import { Toaster } from "./components/ui/sonner";
 import { AttentionToasts } from "./components/attention-toasts";
+import { DoppelRoot } from "./components/doppel-root";
 import { KeymapProvider, useKeymapAction } from "./lib/keymapContext";
 import {
   flushActiveLayoutNow,
@@ -565,6 +566,7 @@ const App: Component = () => {
             <SpotlightDock />
             <Toaster />
             <AttentionToasts />
+            <DoppelRoot />
           </div>
         </Match>
       </Switch>

@@ -52,8 +52,8 @@ fn map_status(s: raum_hydration::StepStatus) -> StepStatus {
 }
 
 #[tauri::command]
-pub async fn worktree_create(
-    app: tauri::AppHandle,
+pub async fn worktree_create<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: tauri::State<'_, AppHandleState>,
     project_slug: String,
     branch: String,

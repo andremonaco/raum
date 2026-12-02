@@ -56,6 +56,7 @@ import {
   syncDockBadge,
 } from "./notificationCenter";
 import { githubAttention } from "./githubAttention";
+import { closeDoppelInbox, doppelInbox } from "./doppel";
 import type { DeploymentEnv, PrTransitionKind, PullRequest } from "./githubTypes";
 import { __resetProjectStoreForTests, upsertProject } from "../stores/projectStore";
 import { __resetTerminalStoreForTests, upsertTerminal } from "../stores/terminalStore";
@@ -719,6 +720,13 @@ describe("notification center", () => {
 
     handler!({ payload: { sessionId: "click-target" } });
     expect(seen).toEqual(["click-target"]);
+
+    // A Doppel banner names a project: it opens that project's inbox and
+    // focuses no session.
+    handler!({ payload: { sessionId: "doppel:alpha" } });
+    expect(seen).toEqual(["click-target"]);
+    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox" });
+    closeDoppelInbox();
 
     window.removeEventListener("terminal-focus-requested", dom);
     dispose();

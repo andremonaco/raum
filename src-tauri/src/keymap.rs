@@ -219,6 +219,11 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
     ),
     // ---- chrome -----------------------------------------------------------
     ("toggle-sidebar", "CmdOrCtrl+B", "Collapse/expand sidebar"),
+    (
+        "open-doppel",
+        "CmdOrCtrl+Shift+L",
+        "Open Doppel's inbox and focus the message box",
+    ),
     ("global-search", "CmdOrCtrl+F", "Global search"),
     ("spotlight", "CmdOrCtrl+.", "Open spotlight dock"),
     ("reload", "CmdOrCtrl+R", "Reload the app UI"),
@@ -464,6 +469,7 @@ mod tests {
             "cycle-focus-forward",
             "cycle-focus-back",
             "toggle-sidebar",
+            "open-doppel",
             "new-worktree",
             "maximize-pane",
             "global-search",

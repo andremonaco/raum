@@ -1,0 +1,1840 @@
+//! Doppel's watches: cheap, model-free collectors that turn connected
+//! services into [`Fact`]s on every heartbeat.
+//!
+//! Together with the session journal and the ideas look they cover the
+//! lifecycle from review to the running system:
+//!
+//! | Stage   | Watch             | Source                                          |
+//! |---------|-------------------|-------------------------------------------------|
+//! | review  | `pull_requests`   | `gh pr list` — review requested / changes asked |
+//! | ship    | `ci`              | `gh run list` on the default branch             |
+//! | ship    | `dependabot_prs`  | `gh pr list --author app/dependabot`            |
+//! | ship    | `security_alerts` | `gh api repos/{owner}/{repo}/dependabot/alerts` |
+//! | ship    | `audit`           | `cargo audit` / `npm audit`, when installed     |
+//! | operate | `deployments`     | `gh api repos/{owner}/{repo}/deployments`       |
+//! | operate | `issues`          | `gh issue list`                                 |
+//!
+//! Each is a registered source ([`POLLED`]): its id, label, stage and
+//! whether it is outside-written live in `raum_core::doppel::sources`, its
+//! poll function here. Next to them run the **custom watches** a user
+//! declared ([`collect_custom`]): one read-only command each, checked by
+//! `validate_probe`, run as an argv with a timeout and an output cap.
+//!
+//! Everything goes through CLIs the user already installed and
+//! authenticated; raum opens no connection of its own. A watch that cannot
+//! run (no `gh`, alerts disabled, tool missing) is simply left out of
+//! [`WatchReport::collected`], so its earlier facts are not mistaken for
+//! "cleared".
+//!
+//! Parsing is split from collection so it can be tested on recorded JSON.
+
+use std::fmt::Write as _;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use raum_core::config::{DependabotMerge, DoppelConfig, REVIEW_GATE_STATUS_CONTEXT};
+use raum_core::doppel::headless::SCRUBBED_ENV;
+use raum_core::doppel::knowledge::redact_output;
+use raum_core::doppel::routines::parse_utc_offset;
+use raum_core::doppel::sources::{
+    Feed, SourceState, SourceStatus, WATCH_OUTPUT_CHARS, WatchOutcome, builtin_source, watch_status,
+};
+use raum_core::doppel::{
+    Fact, FixPr, WATCH_AUDIT, WATCH_CI, WATCH_DEPENDABOT_PRS, WATCH_DEPLOYMENTS, WATCH_ISSUES,
+    WATCH_PULL_REQUESTS, WATCH_SECURITY_ALERTS, redact_text,
+};
+use serde_json::Value;
+use tracing::debug;
+
+use crate::commands::github::gh;
+
+const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
+/// Ceiling on one run of a probe or a custom watch.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// Individual facts per watch; the rest is folded into one summary line.
+const MAX_FACTS_PER_WATCH: usize = 8;
+/// Open issues asked for per beat.
+const ISSUES_LISTED: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checks {
+    Green,
+    Pending,
+    Red,
+    /// The PR has no checks at all — never treated as green.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependabotPr {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub head_sha: String,
+    pub mergeable: bool,
+    pub draft: bool,
+    pub checks: Checks,
+    checks_before_gate: Checks,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WatchReport {
+    /// Watches that actually ran this beat.
+    pub collected: Vec<String>,
+    /// Watches that were meant to run and could not, with the reason in
+    /// words for the user. "Nothing to report" must never be said about
+    /// something Doppel could not see.
+    pub blind: Vec<(String, String)>,
+    /// Standing facts: reconciled against the ledger, cleared when gone.
+    pub facts: Vec<Fact>,
+    /// One-off reports (a `change` watch's result changed): journalled as
+    /// they are, never reconciled.
+    pub events: Vec<Fact>,
+    pub dependabot: Vec<DependabotPr>,
+}
+
+impl WatchReport {
+    pub fn redact(&mut self) {
+        for fact in self.facts.iter_mut().chain(&mut self.events) {
+            fact.redact();
+        }
+        for (_, reason) in &mut self.blind {
+            *reason = redact_text(reason);
+        }
+    }
+
+    fn record_poll(&mut self, id: &str, polled: Polled) {
+        if let Some(why) = polled.incomplete {
+            self.blind.push((id.to_string(), why));
+        } else {
+            self.collected.push(id.to_string());
+        }
+        self.facts.extend(polled.facts);
+        self.dependabot.extend(polled.dependabot);
+    }
+}
+
+/// What one built-in source's poll produced.
+#[derive(Debug, Default)]
+struct Polled {
+    facts: Vec<Fact>,
+    dependabot: Vec<DependabotPr>,
+    /// Keep facts already reported, but don't clear absent ones.
+    incomplete: Option<String>,
+}
+
+impl Polled {
+    fn facts(facts: impl IntoIterator<Item = Fact>) -> Self {
+        Self {
+            facts: facts.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// `Ok(Some)`: it ran. `Ok(None)`: nothing to run here (no audit tool or
+/// lockfile). `Err`: it could not be read, and why, for the user.
+type PollFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Polled>, String>> + Send + 'a>>;
+
+/// A built-in source Doppel polls on the heartbeat.
+pub struct PolledSource {
+    pub id: &'static str,
+    poll: for<'a> fn(&'a Path) -> PollFuture<'a>,
+}
+
+/// The polled built-in sources, in the order they run. Their metadata
+/// (label, stage, outside-written) is `sources::builtin_source(id)`.
+pub const POLLED: &[PolledSource] = &[
+    PolledSource {
+        id: WATCH_DEPENDABOT_PRS,
+        poll: |root| Box::pin(poll_dependabot_prs(root)),
+    },
+    PolledSource {
+        id: WATCH_SECURITY_ALERTS,
+        poll: |root| Box::pin(poll_security_alerts(root)),
+    },
+    PolledSource {
+        id: WATCH_CI,
+        poll: |root| Box::pin(poll_ci(root)),
+    },
+    PolledSource {
+        id: WATCH_PULL_REQUESTS,
+        poll: |root| Box::pin(poll_pull_requests(root)),
+    },
+    PolledSource {
+        id: WATCH_DEPLOYMENTS,
+        poll: |root| Box::pin(poll_deployments(root)),
+    },
+    PolledSource {
+        id: WATCH_ISSUES,
+        poll: |root| Box::pin(poll_issues(root)),
+    },
+    PolledSource {
+        id: WATCH_AUDIT,
+        poll: |root| Box::pin(poll_audit(root)),
+    },
+];
+
+fn needs_github(id: &str) -> bool {
+    builtin_source(id).is_some_and(|s| s.feed == Feed::Github)
+}
+
+/// Pull requests on the branches Doppel's fixes were started on, open or
+/// not, as `(branch, pull request)`. `branches` are the ones the ledger
+/// recorded, whatever their prefix (`ada/doppel/…`); a branch under
+/// `doppel/` still counts, for fixes started before branches were recorded.
+/// `None` when GitHub could not be asked.
+pub async fn fix_prs(root: &Path, branches: &[String]) -> Option<Vec<(String, FixPr)>> {
+    let out = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "60",
+            "--json",
+            "number,url,state,headRefName,statusCheckRollup",
+        ],
+    )
+    .await;
+    Some(parse_fix_prs(&ok_json(out)?, branches))
+}
+
+pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> {
+    json.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pr| {
+            let branch = str_at(pr, &["headRefName"]);
+            let recorded = branches.iter().any(|b| b == branch);
+            if !recorded && !branch.starts_with("doppel/") {
+                return None;
+            }
+            Some((
+                branch.to_string(),
+                FixPr {
+                    number: pr.get("number")?.as_u64()?,
+                    url: str_at(pr, &["url"]).to_string(),
+                    state: str_at(pr, &["state"]).to_ascii_lowercase(),
+                    checks: match rollup(pr.get("statusCheckRollup")) {
+                        Checks::Green => "green",
+                        Checks::Red => "red",
+                        Checks::Pending => "pending",
+                        Checks::None => "none",
+                    }
+                    .to_string(),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Run every built-in watch that is not muted. Never fails; a watch that
+/// cannot run contributes nothing.
+pub async fn collect(root: &Path, muted: impl Fn(&str) -> bool) -> WatchReport {
+    let mut report = WatchReport::default();
+    let gh_status = gh::status().await;
+    let github = gh_status.installed && !gh_status.hosts.is_empty();
+
+    for source in POLLED {
+        if muted(source.id) || (needs_github(source.id) && !github) {
+            continue;
+        }
+        match (source.poll)(root).await {
+            Ok(Some(polled)) => report.record_poll(source.id, polled),
+            Ok(None) => {}
+            Err(why) => report.blind.push((source.id.to_string(), why)),
+        }
+    }
+
+    if !github {
+        let why = if gh_status.installed {
+            "gh is not signed in"
+        } else {
+            "the gh CLI is not installed"
+        };
+        for source in POLLED.iter().filter(|s| needs_github(s.id)) {
+            if !muted(source.id) {
+                report.blind.push((source.id.to_string(), why.to_string()));
+            }
+        }
+    }
+
+    debug!(
+        root = %root.display(),
+        collected = ?report.collected,
+        blind = ?report.blind,
+        facts = report.facts.len(),
+        "doppel: watches collected"
+    );
+    report
+}
+
+async fn poll_dependabot_prs(root: &Path) -> Result<Option<Polled>, String> {
+    let out = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--author",
+            "app/dependabot",
+            "--state",
+            "open",
+            "--limit",
+            "30",
+            "--json",
+            "number,title,url,headRefOid,mergeable,isDraft,statusCheckRollup",
+        ],
+    )
+    .await;
+    let prs = parse_dependabot_prs(&gh_json(out)?);
+    Ok(Some(Polled {
+        facts: dependabot_fact(&prs).into_iter().collect(),
+        dependabot: prs,
+        ..Polled::default()
+    }))
+}
+
+async fn poll_security_alerts(root: &Path) -> Result<Option<Polled>, String> {
+    let out = gh::run(
+        root,
+        &[
+            "api",
+            "repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=50",
+        ],
+    )
+    .await;
+    // 403/404 (alerts disabled, no permission) → watch did not run, and
+    // GitHub's own words say why ("Dependabot alerts are disabled for this
+    // repository").
+    Ok(Some(Polled::facts(parse_security_alerts(&gh_json(out)?))))
+}
+
+async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
+    let branch = gh::run(
+        root,
+        &[
+            "repo",
+            "view",
+            "--json",
+            "defaultBranchRef",
+            "-q",
+            ".defaultBranchRef.name",
+        ],
+    )
+    .await;
+    let branch = gh_ok(branch)?.stdout.trim().to_string();
+    if branch.is_empty() {
+        return Err("the repository has no default branch on GitHub".to_string());
+    }
+    let out = gh::run(
+        root,
+        &[
+            "run",
+            "list",
+            "--branch",
+            &branch,
+            "--limit",
+            "30",
+            "--json",
+            "workflowName,status,conclusion,url,headSha",
+        ],
+    )
+    .await;
+    Ok(Some(Polled::facts(parse_ci_runs(&gh_json(out)?, &branch))))
+}
+
+async fn poll_pull_requests(root: &Path) -> Result<Option<Polled>, String> {
+    let waiting = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--search",
+            "review-requested:@me",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,url,author",
+        ],
+    )
+    .await;
+    let mine = gh::run(
+        root,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--author",
+            "@me",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,url,reviewDecision,isDraft",
+        ],
+    )
+    .await;
+    let (waiting, mine) = (gh_json(waiting)?, gh_json(mine)?);
+    Ok(Some(Polled::facts(parse_pull_requests(&waiting, &mine))))
+}
+
+async fn poll_deployments(root: &Path) -> Result<Option<Polled>, String> {
+    let list = gh::run(
+        root,
+        &["api", "repos/{owner}/{repo}/deployments?per_page=15"],
+    )
+    .await;
+    let list = gh_json(list)?;
+    // Newest deployment per environment; one status call each. The watch
+    // only counts as having run when every one of them answered —
+    // otherwise a rate-limited call would make a known failure look
+    // cleared.
+    let mut facts = Vec::new();
+    for (environment, id) in newest_per_environment(&list) {
+        let path = format!("repos/{{owner}}/{{repo}}/deployments/{id}/statuses?per_page=1");
+        let statuses = gh_json(gh::run(root, &["api", &path]).await)?;
+        facts.extend(parse_deployment_status(&environment, &statuses));
+    }
+    Ok(Some(Polled::facts(facts)))
+}
+
+async fn poll_issues(root: &Path) -> Result<Option<Polled>, String> {
+    let out = gh::run(
+        root,
+        &[
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            &ISSUES_LISTED.to_string(),
+            "--json",
+            "number,title,url,author,labels",
+        ],
+    )
+    .await;
+    Ok(Some(Polled::facts(parse_issues(&gh_json(out)?))))
+}
+
+/// Run each audit with a lockfile. A partial result can raise findings,
+/// but the watch needs all applicable reports before it can clear them.
+async fn poll_audit(root: &Path) -> Result<Option<Polled>, String> {
+    let mut reports = Vec::new();
+    if root.join("Cargo.lock").is_file() {
+        let json = if which::which("cargo-audit").is_ok() {
+            run_json(root, "cargo", &["audit", "--json"]).await
+        } else {
+            None
+        };
+        reports.push(("cargo audit", json.as_ref().and_then(parse_cargo_audit)));
+    }
+    if root.join("package-lock.json").is_file() {
+        let json = run_json(root, "npm", &["audit", "--json"]).await;
+        reports.push(("npm audit", json.as_ref().and_then(parse_npm_audit)));
+    }
+    Ok(audit_reports(reports))
+}
+
+fn audit_reports(reports: Vec<(&str, Option<Vec<Fact>>)>) -> Option<Polled> {
+    if reports.is_empty() {
+        return None;
+    }
+    let mut polled = Polled::default();
+    let mut missing = Vec::new();
+    for (scanner, facts) in reports {
+        if let Some(facts) = facts {
+            polled.facts.extend(facts);
+        } else {
+            missing.push(scanner);
+        }
+    }
+    if !missing.is_empty() {
+        polled.incomplete = Some(format!("No valid report from {}", missing.join(" or ")));
+    }
+    Some(polled)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The local offset from UTC in seconds, from `date +%z` (no time-zone
+/// crate, no `unsafe`). Cached for an hour, so a daylight-saving change is
+/// picked up. `0` when it cannot be read. Blocking: call off the runtime.
+pub fn local_utc_offset() -> i32 {
+    static CACHE: Mutex<Option<(Instant, i32)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, offset)) = *cache
+        && at.elapsed() < Duration::from_secs(60 * 60)
+    {
+        return offset;
+    }
+    let offset = std::process::Command::new("date")
+        .arg("+%z")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_utc_offset(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or(0);
+    *cache = Some((Instant::now(), offset));
+    offset
+}
+
+/// Run the custom watches that are due and fold what they report into
+/// `report`. Their state (last run, baseline, the user's consent to
+/// committed ones) lives in `state_path`. A watch waiting for consent, one
+/// whose command is refused and one whose program is missing are reported
+/// as blind, with the reason. Custom watches run whatever the project's
+/// tempo: the user asked for them.
+pub async fn collect_custom(
+    root: &Path,
+    cfg: &DoppelConfig,
+    state_path: &Path,
+    report: &mut WatchReport,
+) {
+    if cfg.watches.is_empty() {
+        return;
+    }
+    let state = SourceState::load(state_path);
+    for watch in &cfg.watches {
+        let (status, reason) = watch_status(cfg, watch, &state);
+        if matches!(status, SourceStatus::NeedsConsent | SourceStatus::Refused) {
+            report.blind.push((watch.id(), reason.unwrap_or_default()));
+        }
+    }
+    let due: Vec<_> = state
+        .due_watches(cfg, now_ms())
+        .into_iter()
+        .map(|(watch, argv)| (watch.clone(), argv))
+        .collect();
+    let mut results = Vec::new();
+    for (watch, argv) in due {
+        match run_readonly(root, &argv).await {
+            Ok((exit, output)) => results.push((watch, exit, output)),
+            Err(why) => report.blind.push((watch.id(), why)),
+        }
+    }
+    if results.is_empty() {
+        return;
+    }
+    let now = now_ms();
+    SourceState::update(state_path, |state| {
+        for (watch, exit, output) in &results {
+            report.collected.push(watch.id());
+            match state.record_run(watch, *exit, output, now) {
+                WatchOutcome::Failing(fact) => report.facts.push(fact),
+                WatchOutcome::Changed(fact) => report.events.push(fact),
+                WatchOutcome::Quiet => {}
+            }
+        }
+    });
+    debug!(
+        root = %root.display(),
+        ran = results.len(),
+        "doppel: custom watches collected"
+    );
+}
+
+/// Run one already-validated read-only command as an argv (never a
+/// shell), without raum's session variables, bounded in time and output.
+/// Its output is redacted before anything stores it or shows it to a
+/// model. `Err` only when the program is not installed; a command that
+/// could not start or did not finish is a result (`exit = None`).
+pub async fn run_readonly(root: &Path, argv: &[String]) -> Result<(Option<i32>, String), String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err("empty command".to_string());
+    };
+    let resolved = which::which(program).map_err(|_| format!("`{program}` is not installed"))?;
+    let mut cmd = tokio::process::Command::new(resolved);
+    cmd.args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for var in SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+    let (exit, text) = match tokio::time::timeout(COMMAND_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.status.success() {
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            (out.status.code(), text)
+        }
+        Ok(Err(e)) => (None, format!("could not run: {e}")),
+        Err(_) => (
+            None,
+            format!("timed out after {}s", COMMAND_TIMEOUT.as_secs()),
+        ),
+    };
+    let output: String = redact_output(&text)
+        .chars()
+        .take(WATCH_OUTPUT_CHARS)
+        .collect();
+    Ok((exit, output))
+}
+
+fn ok_json(out: Result<gh::GhOut, String>) -> Option<Value> {
+    gh_json(out).ok()
+}
+
+/// A successful `gh` call, or why it failed in GitHub's own words
+/// ("Dependabot alerts are disabled for this repository. (HTTP 403)"),
+/// clipped. Shown to the user as what Doppel could not see; never to a
+/// model.
+fn gh_ok(out: Result<gh::GhOut, String>) -> Result<gh::GhOut, String> {
+    let out = out.map_err(|e| clip_reason(&e))?;
+    if out.ok {
+        return Ok(out);
+    }
+    let said = [out.stderr.as_str(), out.stdout.as_str()]
+        .into_iter()
+        .flat_map(str::lines)
+        .map(|l| l.trim().trim_start_matches("gh: ").trim())
+        .find(|l| !l.is_empty() && !l.starts_with('{'))
+        .unwrap_or("GitHub did not answer (missing permission, or rate-limited)");
+    Err(clip_reason(said))
+}
+
+fn gh_json(out: Result<gh::GhOut, String>) -> Result<Value, String> {
+    let out = gh_ok(out)?;
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|_| "gh answered with something that is not JSON".to_string())
+}
+
+fn clip_reason(text: &str) -> String {
+    const MAX: usize = 160;
+    let redacted = redact_text(text);
+    let text = redacted.trim();
+    if text.chars().count() <= MAX {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(MAX).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// Run an audit tool and parse its stdout as JSON. Audit tools exit non-zero
+/// when they *find* something, so the exit status is deliberately ignored.
+async fn run_json(cwd: &Path, program: &str, args: &[&str]) -> Option<Value> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(AUDIT_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
+    path.iter()
+        .try_fold(v, |v, key| v.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {
+    json.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pr| {
+            let checks = pr.get("statusCheckRollup");
+            Some(DependabotPr {
+                number: pr.get("number")?.as_u64()?,
+                title: str_at(pr, &["title"]).to_string(),
+                url: str_at(pr, &["url"]).to_string(),
+                head_sha: str_at(pr, &["headRefOid"]).to_string(),
+                mergeable: str_at(pr, &["mergeable"]) == "MERGEABLE",
+                draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+                checks: rollup(checks),
+                checks_before_gate: rollup_checks(
+                    check_items(checks)
+                        .filter(|item| str_at(item, &["context"]) != REVIEW_GATE_STATUS_CONTEXT),
+                ),
+            })
+        })
+        .collect()
+}
+
+fn rollup(rollup: Option<&Value>) -> Checks {
+    rollup_checks(check_items(rollup))
+}
+
+fn check_items(rollup: Option<&Value>) -> impl Iterator<Item = &Value> {
+    rollup.and_then(Value::as_array).into_iter().flatten()
+}
+
+fn rollup_checks<'a>(items: impl Iterator<Item = &'a Value>) -> Checks {
+    let mut any = false;
+    let mut pending = false;
+    for item in items {
+        any = true;
+        // CheckRun: status + conclusion. StatusContext: state.
+        let verdict = match str_at(item, &["conclusion"]) {
+            "" => str_at(item, &["state"]),
+            c => c,
+        };
+        match verdict {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" => return Checks::Red,
+            _ => pending = true,
+        }
+    }
+    if pending {
+        Checks::Pending
+    } else if any {
+        Checks::Green
+    } else {
+        Checks::None
+    }
+}
+
+/// One aggregated fact for all open Dependabot PRs: a new PR or a changed
+/// check state changes the digest and is reported once.
+fn dependabot_fact(prs: &[DependabotPr]) -> Option<Fact> {
+    if prs.is_empty() {
+        return None;
+    }
+    let green = prs.iter().filter(|p| p.checks == Checks::Green).count();
+    let mut detail = String::new();
+    for pr in prs.iter().take(12) {
+        let checks = match pr.checks {
+            Checks::Green => "checks green",
+            Checks::Pending => "checks pending",
+            Checks::Red => "checks FAILING",
+            Checks::None => "no checks",
+        };
+        let _ = writeln!(
+            detail,
+            "#{} {} — {checks} — {}",
+            pr.number, pr.title, pr.url
+        );
+    }
+    Some(Fact {
+        key: format!("{WATCH_DEPENDABOT_PRS}:open"),
+        watch: WATCH_DEPENDABOT_PRS.to_string(),
+        summary: format!(
+            "{} open Dependabot pull request{} ({green} with green checks)",
+            prs.len(),
+            if prs.len() == 1 { "" } else { "s" }
+        ),
+        detail,
+    })
+}
+
+fn severity_rank(severity: &str) -> u8 {
+    match severity.to_ascii_lowercase().as_str() {
+        "critical" => 0,
+        "high" => 1,
+        "medium" | "moderate" => 2,
+        _ => 3,
+    }
+}
+
+/// Critical and high alerts become one fact each; the rest one summary line.
+pub fn parse_security_alerts(json: &Value) -> Vec<Fact> {
+    let mut alerts: Vec<&Value> = json.as_array().into_iter().flatten().collect();
+    alerts.sort_by_key(|a| severity_rank(str_at(a, &["security_advisory", "severity"])));
+    let mut facts = Vec::new();
+    let mut lower = 0usize;
+    for alert in alerts {
+        let severity = str_at(alert, &["security_advisory", "severity"]);
+        if severity_rank(severity) > 1 || facts.len() >= MAX_FACTS_PER_WATCH {
+            lower += 1;
+            continue;
+        }
+        let Some(number) = alert.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        let id = match str_at(alert, &["security_advisory", "cve_id"]) {
+            "" => str_at(alert, &["security_advisory", "ghsa_id"]),
+            cve => cve,
+        };
+        let package = str_at(alert, &["dependency", "package", "name"]);
+        let patched = str_at(
+            alert,
+            &[
+                "security_vulnerability",
+                "first_patched_version",
+                "identifier",
+            ],
+        );
+        facts.push(Fact {
+            key: format!("{WATCH_SECURITY_ALERTS}:{number}"),
+            watch: WATCH_SECURITY_ALERTS.to_string(),
+            summary: format!(
+                "{severity} severity vulnerability in `{package}`: {} ({id})",
+                str_at(alert, &["security_advisory", "summary"])
+            ),
+            detail: format!(
+                "{}\n{}",
+                if patched.is_empty() {
+                    "no patched version yet".to_string()
+                } else {
+                    format!("fixed in {package} {patched}")
+                },
+                str_at(alert, &["html_url"])
+            ),
+        });
+    }
+    if lower > 0 {
+        facts.push(Fact {
+            key: format!("{WATCH_SECURITY_ALERTS}:lower"),
+            watch: WATCH_SECURITY_ALERTS.to_string(),
+            summary: format!("{lower} further open dependency alert(s) of lower severity"),
+            detail: String::new(),
+        });
+    }
+    facts
+}
+
+/// The newest run of each workflow on the default branch; failing ones
+/// become facts. `gh run list` is newest-first.
+pub fn parse_ci_runs(json: &Value, branch: &str) -> Vec<Fact> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut facts = Vec::new();
+    for run in json.as_array().into_iter().flatten() {
+        let workflow = str_at(run, &["workflowName"]);
+        // A run still in progress says nothing yet; look at the one before.
+        if workflow.is_empty()
+            || seen.contains(&workflow)
+            || str_at(run, &["status"]) != "completed"
+        {
+            continue;
+        }
+        seen.push(workflow);
+        if matches!(
+            str_at(run, &["conclusion"]),
+            "failure" | "timed_out" | "startup_failure"
+        ) && facts.len() < MAX_FACTS_PER_WATCH
+        {
+            let sha: String = str_at(run, &["headSha"]).chars().take(7).collect();
+            facts.push(Fact {
+                key: format!("{WATCH_CI}:{workflow}"),
+                watch: WATCH_CI.to_string(),
+                summary: format!("workflow `{workflow}` is failing on `{branch}`"),
+                detail: format!("at {sha}\n{}", str_at(run, &["url"])),
+            });
+        }
+    }
+    facts
+}
+
+fn parse_cargo_audit(json: &Value) -> Option<Vec<Fact>> {
+    json.get("vulnerabilities")?
+        .get("list")?
+        .as_array()?
+        .iter()
+        .take(MAX_FACTS_PER_WATCH)
+        .map(|vuln| {
+            let id = vuln.get("advisory")?.get("id")?.as_str()?;
+            let package = vuln.get("package")?.get("name")?.as_str()?;
+            Some(Fact {
+                key: format!("{WATCH_AUDIT}:cargo:{id}:{package}"),
+                watch: WATCH_AUDIT.to_string(),
+                summary: format!(
+                    "cargo audit: {id} in `{package}` {} — {}",
+                    str_at(vuln, &["package", "version"]),
+                    str_at(vuln, &["advisory", "title"])
+                ),
+                detail: str_at(vuln, &["advisory", "url"]).to_string(),
+            })
+        })
+        .collect()
+}
+
+/// One fact when npm reports critical or high vulnerabilities.
+fn parse_npm_audit(json: &Value) -> Option<Vec<Fact>> {
+    let counts = json.get("metadata")?.get("vulnerabilities")?;
+    let (critical, high) = (
+        counts.get("critical")?.as_u64()?,
+        counts.get("high")?.as_u64()?,
+    );
+    if critical == 0 && high == 0 {
+        return Some(Vec::new());
+    }
+    let mut packages: Vec<&str> = json
+        .get("vulnerabilities")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| severity_rank(str_at(v, &["severity"])) <= 1)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    packages.sort_unstable();
+    packages.truncate(10);
+    Some(vec![Fact {
+        key: format!("{WATCH_AUDIT}:npm"),
+        watch: WATCH_AUDIT.to_string(),
+        summary: format!("npm audit: {critical} critical and {high} high severity vulnerabilities"),
+        detail: format!("affected: {}", packages.join(", ")),
+    }])
+}
+
+/// One fact per pull request that waits on the user: a review they were
+/// asked for, or changes requested on one of their own.
+pub fn parse_pull_requests(review_requested: &Value, mine: &Value) -> Vec<Fact> {
+    let mut facts = Vec::new();
+    for pr in review_requested.as_array().into_iter().flatten() {
+        let Some(number) = pr.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        facts.push(Fact {
+            key: format!("{WATCH_PULL_REQUESTS}:review:{number}"),
+            watch: WATCH_PULL_REQUESTS.to_string(),
+            summary: format!(
+                "pull request #{number} by {} waits for your review: {}",
+                str_at(pr, &["author", "login"]),
+                str_at(pr, &["title"])
+            ),
+            detail: str_at(pr, &["url"]).to_string(),
+        });
+    }
+    for pr in mine.as_array().into_iter().flatten() {
+        let Some(number) = pr.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        if str_at(pr, &["reviewDecision"]) != "CHANGES_REQUESTED" {
+            continue;
+        }
+        facts.push(Fact {
+            key: format!("{WATCH_PULL_REQUESTS}:changes:{number}"),
+            watch: WATCH_PULL_REQUESTS.to_string(),
+            summary: format!(
+                "changes were requested on your pull request #{number}: {}",
+                str_at(pr, &["title"])
+            ),
+            detail: str_at(pr, &["url"]).to_string(),
+        });
+    }
+    facts.truncate(MAX_FACTS_PER_WATCH);
+    facts
+}
+
+/// `(environment, deployment id)` of the newest deployment per environment.
+/// The API lists newest first.
+pub fn newest_per_environment(deployments: &Value) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for d in deployments.as_array().into_iter().flatten() {
+        let environment = str_at(d, &["environment"]);
+        let Some(id) = d.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        if !environment.is_empty() && !out.iter().any(|(e, _)| e == environment) {
+            out.push((environment.to_string(), id));
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// A fact when the newest status of an environment's newest deployment is a
+/// failure.
+pub fn parse_deployment_status(environment: &str, statuses: &Value) -> Option<Fact> {
+    let latest = statuses.as_array()?.first()?;
+    let state = str_at(latest, &["state"]);
+    matches!(state, "failure" | "error").then(|| Fact {
+        key: format!("{WATCH_DEPLOYMENTS}:{environment}"),
+        watch: WATCH_DEPLOYMENTS.to_string(),
+        summary: format!("the latest deployment to `{environment}` ended in {state}"),
+        detail: format!(
+            "{}\n{}",
+            str_at(latest, &["description"]),
+            match str_at(latest, &["log_url"]) {
+                "" => str_at(latest, &["target_url"]),
+                url => url,
+            }
+        )
+        .trim()
+        .to_string(),
+    })
+}
+
+/// One aggregated fact for the open issues; a newly opened one changes the
+/// digest and is reported once.
+pub fn parse_issues(json: &Value) -> Option<Fact> {
+    let issues = json.as_array().filter(|a| !a.is_empty())?;
+    let mut detail = String::new();
+    for issue in issues.iter().take(8) {
+        let labels: Vec<&str> = issue
+            .get("labels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|l| str_at(l, &["name"]))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let _ = writeln!(
+            detail,
+            "#{} {}{} — {}",
+            issue.get("number").and_then(Value::as_u64).unwrap_or(0),
+            str_at(issue, &["title"]),
+            if labels.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", labels.join(", "))
+            },
+            str_at(issue, &["url"])
+        );
+    }
+    Some(Fact {
+        key: format!("{WATCH_ISSUES}:open"),
+        watch: WATCH_ISSUES.to_string(),
+        summary: format!(
+            "{} open issue{}; newest: #{} {}",
+            // A full page is a lower bound, not the count.
+            if issues.len() >= ISSUES_LISTED {
+                format!("{ISSUES_LISTED} or more")
+            } else {
+                issues.len().to_string()
+            },
+            if issues.len() == 1 { "" } else { "s" },
+            issues[0].get("number").and_then(Value::as_u64).unwrap_or(0),
+            str_at(&issues[0], &["title"])
+        ),
+        detail,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bump {
+    Patch,
+    Minor,
+    Major,
+}
+
+/// Classify a Dependabot title ("Bump serde from 1.0.1 to 1.0.2"). Grouped
+/// updates and anything unparsable return `None` and are never auto-merged.
+fn bump_of(title: &str) -> Option<Bump> {
+    let lower = title.to_ascii_lowercase();
+    let from = lower.split(" from ").nth(1)?;
+    let (old, rest) = from.split_once(" to ")?;
+    let new = rest.split_whitespace().next()?;
+    // A prerelease or build-tagged version (`2.0.0-rc.1`) is not a plain
+    // bump: its three numbers say nothing about what changed.
+    let parse = |v: &str| -> Option<[u64; 3]> {
+        let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
+        let mut next = || {
+            let part = parts.next()?;
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse().ok()
+        };
+        let version = [next()?, next()?, next()?];
+        parts.next().is_none().then_some(version)
+    };
+    let (old, new) = (parse(old.trim())?, parse(new)?);
+    if new <= old {
+        return None;
+    }
+    Some(if old[0] != new[0] {
+        Bump::Major
+    } else if old[1] != new[1] {
+        // In 0.x a minor bump may break, by semver's own rules.
+        if old[0] == 0 {
+            Bump::Major
+        } else {
+            Bump::Minor
+        }
+    } else {
+        Bump::Patch
+    })
+}
+
+/// A Dependabot PR Doppel may merge under `policy`: not a draft, mergeable,
+/// every check green, and a version bump within the allowed range.
+pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
+    pr.checks == Checks::Green && mergeable_dependabot_bump(pr, policy)
+}
+
+/// A pending status left by an interrupted review must not prevent the
+/// gate from seeing the candidate again. Actual merges still require green.
+pub fn can_enter_merge_gate(pr: &DependabotPr, policy: DependabotMerge) -> bool {
+    pr.checks_before_gate == Checks::Green && mergeable_dependabot_bump(pr, policy)
+}
+
+fn mergeable_dependabot_bump(pr: &DependabotPr, policy: DependabotMerge) -> bool {
+    !pr.draft
+        && pr.mergeable
+        && !pr.head_sha.is_empty()
+        && matches!(
+            (policy, bump_of(&pr.title)),
+            (DependabotMerge::Patch, Some(Bump::Patch))
+                | (DependabotMerge::Minor, Some(Bump::Patch | Bump::Minor))
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pr(number: u64, title: &str, checks: Checks) -> DependabotPr {
+        DependabotPr {
+            number,
+            title: title.into(),
+            url: format!("https://github.com/o/r/pull/{number}"),
+            head_sha: "1111111111111111111111111111111111111111".into(),
+            mergeable: true,
+            draft: false,
+            checks,
+            checks_before_gate: checks,
+        }
+    }
+
+    #[test]
+    fn watch_reports_redact_standing_facts_and_transient_events() {
+        let issues = parse_issues(&json!([{
+            "number": 7,
+            "title": "Login with API_KEY=synthetic-key",
+            "url": "https://alice:synthetic-password@example.test/issues/7"
+        }]))
+        .unwrap();
+        let mut report = WatchReport {
+            facts: vec![issues],
+            events: vec![Fact {
+                key: "custom.health:1".into(),
+                watch: "custom.health".into(),
+                summary: "Health changed".into(),
+                detail: "DB_PASSWORD=synthetic-db-password".into(),
+            }],
+            ..WatchReport::default()
+        };
+        let mut ledger = raum_core::doppel::Ledger::default();
+        report.redact();
+        let (fresh, _) = ledger.reconcile_facts(&[WATCH_ISSUES], &report.facts, 1);
+        assert_eq!(
+            ledger.facts["issues:open"].summary,
+            "1 open issue; newest: #7 Login with API_KEY=[redacted]"
+        );
+        assert!(
+            fresh[0]
+                .detail
+                .contains("https://[redacted]@example.test/issues/7")
+        );
+        assert!(!fresh[0].detail.contains("synthetic-key"));
+        assert_eq!(report.events[0].detail, "DB_PASSWORD=[redacted]");
+        assert_eq!(report.events[0].key, "custom.health:1");
+    }
+
+    #[test]
+    fn fix_pull_requests_are_the_ones_on_recorded_or_doppel_branches() {
+        use raum_core::doppel::{DoppelItem, ItemStatus, Ledger};
+        let json = serde_json::json!([
+            {"number": 412, "url": "u1", "state": "MERGED", "headRefName": "doppel/fix-lock-ab12cd",
+             "statusCheckRollup": [{"conclusion": "SUCCESS"}]},
+            {"number": 413, "url": "u2", "state": "OPEN", "headRefName": "doppel/retry-ef34ab",
+             "statusCheckRollup": [{"conclusion": "FAILURE"}]},
+            {"number": 9, "url": "u3", "state": "OPEN", "headRefName": "feat/other",
+             "statusCheckRollup": []},
+            // A fix started under a username prefix: only its recorded
+            // branch makes it Doppel's.
+            {"number": 414, "url": "u4", "state": "MERGED",
+             "headRefName": "ada/doppel/fix-it-cd34ef-00ff",
+             "statusCheckRollup": [{"conclusion": "SUCCESS"}]},
+            {"number": 10, "url": "u5", "state": "OPEN", "headRefName": "ada/doppel/not-ours",
+             "statusCheckRollup": []},
+        ]);
+        let recorded = vec!["ada/doppel/fix-it-cd34ef-00ff".to_string()];
+        let prs = parse_fix_prs(&json, &recorded);
+        assert_eq!(
+            prs.iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(),
+            vec![
+                "doppel/fix-lock-ab12cd",
+                "doppel/retry-ef34ab",
+                "ada/doppel/fix-it-cd34ef-00ff"
+            ]
+        );
+        // Without the recorded branch the prefixed one is not followed.
+        assert_eq!(parse_fix_prs(&json, &[]).len(), 2);
+        // And the ledger closes the item behind it when it is merged.
+        let mut ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "cd34ef".into(),
+                status: ItemStatus::Claimed,
+                dispatched: true,
+                fix_branch: Some(recorded[0].clone()),
+                ..DoppelItem::default()
+            }],
+            ..Ledger::default()
+        };
+        let events = ledger.note_fix_prs(&prs, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(ledger.items[0].status, ItemStatus::Done);
+        assert_eq!(ledger.items[0].pr.as_ref().unwrap().number, 414);
+        let prs = parse_fix_prs(&json, &[]);
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].0, "doppel/fix-lock-ab12cd");
+        assert_eq!(
+            (prs[0].1.state.as_str(), prs[0].1.checks.as_str()),
+            ("merged", "green")
+        );
+        assert_eq!(
+            (prs[1].1.state.as_str(), prs[1].1.checks.as_str()),
+            ("open", "red")
+        );
+    }
+
+    #[test]
+    fn dependabot_prs_parse_checks_from_both_rollup_shapes() {
+        let json = json!([
+            { "number": 1, "title": "Bump a from 1.0.0 to 1.0.1", "url": "u1",
+              "headRefOid": "1111111111111111111111111111111111111111",
+              "mergeable": "MERGEABLE", "isDraft": false,
+              "statusCheckRollup": [
+                { "__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS" },
+                { "__typename": "StatusContext", "state": "SUCCESS" } ] },
+            { "number": 2, "title": "t", "url": "u2", "mergeable": "CONFLICTING",
+              "statusCheckRollup": [
+                { "status": "COMPLETED", "conclusion": "SUCCESS" },
+                { "status": "IN_PROGRESS", "conclusion": "" } ] },
+            { "number": 3, "title": "t", "url": "u3", "mergeable": "MERGEABLE",
+              "statusCheckRollup": [
+                { "status": "IN_PROGRESS", "conclusion": "" },
+                { "status": "COMPLETED", "conclusion": "FAILURE" } ] },
+            { "number": 4, "title": "t", "url": "u4", "mergeable": "MERGEABLE",
+              "statusCheckRollup": [] },
+            { "title": "no number" }
+        ]);
+        let prs = parse_dependabot_prs(&json);
+        assert_eq!(prs[0].head_sha, "1111111111111111111111111111111111111111");
+        assert_eq!(
+            prs.iter()
+                .map(|p| (p.number, p.checks, p.mergeable))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, Checks::Green, true),
+                (2, Checks::Pending, false),
+                (3, Checks::Red, true),
+                (4, Checks::None, true),
+            ]
+        );
+        let fact = dependabot_fact(&prs).unwrap();
+        assert_eq!(fact.key, "dependabot_prs:open");
+        assert_eq!(
+            fact.summary,
+            "4 open Dependabot pull requests (1 with green checks)"
+        );
+        assert!(fact.detail.contains("#3 t — checks FAILING — u3"));
+        assert!(dependabot_fact(&[]).is_none());
+    }
+
+    #[test]
+    fn auto_merge_needs_green_mergeable_and_an_allowed_bump() {
+        let mut no_head = pr(10, "Bump x from 1.0.0 to 1.0.1", Checks::Green);
+        no_head.head_sha.clear();
+        assert!(!can_auto_merge(&no_head, DependabotMerge::Patch));
+
+        let mut conflicting = pr(5, "Bump e from 1.0.0 to 1.0.1", Checks::Green);
+        conflicting.mergeable = false;
+        let mut draft = pr(6, "Bump f from 1.0.0 to 1.0.1", Checks::Green);
+        draft.draft = true;
+        let prs = vec![
+            pr(1, "Bump serde from 1.0.1 to 1.0.2", Checks::Green),
+            pr(
+                2,
+                "chore(deps): bump tokio from 1.40.0 to 1.41.0",
+                Checks::Green,
+            ),
+            pr(3, "Bump react from 18.3.1 to 19.0.0", Checks::Green),
+            pr(4, "Bump d from 1.0.0 to 1.0.1", Checks::Pending),
+            conflicting,
+            draft,
+            pr(7, "Bump the cargo group with 4 updates", Checks::Green),
+            pr(8, "Bump g from 0.4.1 to 0.5.0", Checks::Green),
+            pr(9, "Bump h from 1.0.0 to 1.0.1", Checks::None),
+        ];
+        let numbers = |policy| -> Vec<u64> {
+            prs.iter()
+                .filter(|pr| can_auto_merge(pr, policy))
+                .map(|p| p.number)
+                .collect()
+        };
+        assert!(numbers(DependabotMerge::Off).is_empty());
+        assert_eq!(numbers(DependabotMerge::Patch), vec![1]);
+        assert_eq!(numbers(DependabotMerge::Minor), vec![1, 2]);
+    }
+
+    #[test]
+    fn interrupted_review_does_not_prevent_a_candidate_from_reentering_the_gate() {
+        let prs = parse_dependabot_prs(&json!([{
+            "number": 7,
+            "title": "Bump a from 1.0.0 to 1.0.1",
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                { "status": "COMPLETED", "conclusion": "SUCCESS" },
+                { "context": REVIEW_GATE_STATUS_CONTEXT, "state": "PENDING" }
+            ]
+        }]));
+        assert!(can_enter_merge_gate(&prs[0], DependabotMerge::Patch));
+        assert!(!can_auto_merge(&prs[0], DependabotMerge::Patch));
+    }
+
+    #[test]
+    fn bump_classification_handles_prefixes_and_zero_major() {
+        assert_eq!(bump_of("Bump x from v2.1.0 to v2.1.5"), Some(Bump::Patch));
+        assert_eq!(bump_of("Bump x from 2.0.0-beta.1 to 2.0.0-rc.1"), None);
+        assert_eq!(bump_of("Bump x from 2.0.0 to 2.0.1-rc.1"), None);
+        assert_eq!(bump_of("Bump x from 1.2.3.Final to 1.2.4.CR1"), None);
+        assert_eq!(bump_of("Bump x from 1.2.3 to 1.2.4.0"), None);
+        assert_eq!(bump_of("Bump x from 1.2.4 to 1.2.3"), None);
+        assert_eq!(
+            bump_of("build(deps): bump x from 2.1.0 to 2.2.0 in /web"),
+            Some(Bump::Minor)
+        );
+        assert_eq!(bump_of("Bump x from 0.3.9 to 0.4.0"), Some(Bump::Major));
+        assert_eq!(bump_of("Bump x from 1.2 to 1.3"), None);
+        assert_eq!(bump_of("Update lockfile"), None);
+    }
+
+    #[test]
+    fn security_alerts_split_severe_from_the_rest() {
+        let json = json!([
+            { "number": 7, "html_url": "https://gh/a/7",
+              "security_advisory": { "severity": "medium", "summary": "m", "ghsa_id": "GHSA-m" },
+              "dependency": { "package": { "name": "left-pad" } } },
+            { "number": 9, "html_url": "https://gh/a/9",
+              "security_advisory": { "severity": "critical", "summary": "Prototype pollution",
+                                     "cve_id": "CVE-2020-8203", "ghsa_id": "GHSA-p6mc" },
+              "dependency": { "package": { "name": "lodash" } },
+              "security_vulnerability": { "first_patched_version": { "identifier": "4.17.19" } } },
+            { "number": 8, "html_url": "https://gh/a/8",
+              "security_advisory": { "severity": "high", "summary": "ReDoS", "cve_id": null,
+                                     "ghsa_id": "GHSA-xxxx" },
+              "dependency": { "package": { "name": "semver" } } }
+        ]);
+        let facts = parse_security_alerts(&json);
+        assert_eq!(
+            facts.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+            vec![
+                "security_alerts:9",
+                "security_alerts:8",
+                "security_alerts:lower"
+            ]
+        );
+        assert_eq!(
+            facts[0].summary,
+            "critical severity vulnerability in `lodash`: Prototype pollution (CVE-2020-8203)"
+        );
+        assert_eq!(facts[0].detail, "fixed in lodash 4.17.19\nhttps://gh/a/9");
+        assert!(facts[1].summary.ends_with("(GHSA-xxxx)"));
+        assert!(facts[1].detail.starts_with("no patched version yet"));
+        assert!(facts[2].summary.starts_with("1 further"));
+        assert!(parse_security_alerts(&json!([])).is_empty());
+        // An error object instead of a list (alerts disabled) yields nothing.
+        assert!(parse_security_alerts(&json!({ "message": "Not Found" })).is_empty());
+    }
+
+    #[test]
+    fn ci_reports_the_newest_completed_run_per_workflow() {
+        let json = json!([
+            { "workflowName": "ci", "status": "in_progress", "conclusion": "", "url": "u0" },
+            { "workflowName": "ci", "status": "completed", "conclusion": "failure",
+              "url": "u1", "headSha": "abcdef1234" },
+            { "workflowName": "ci", "status": "completed", "conclusion": "success", "url": "u2" },
+            { "workflowName": "release", "status": "completed", "conclusion": "success" },
+            { "workflowName": "release", "status": "completed", "conclusion": "failure" },
+            { "workflowName": "docs", "status": "completed", "conclusion": "cancelled" }
+        ]);
+        let facts = parse_ci_runs(&json, "main");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].key, "ci:ci");
+        assert_eq!(facts[0].summary, "workflow `ci` is failing on `main`");
+        assert_eq!(facts[0].detail, "at abcdef1\nu1");
+    }
+
+    #[test]
+    fn pull_requests_report_reviews_wanted_and_changes_requested() {
+        let waiting = json!([
+            { "number": 31, "title": "Add cache", "url": "u31", "author": { "login": "kim" } }
+        ]);
+        let mine = json!([
+            { "number": 40, "title": "Fix retry", "url": "u40", "reviewDecision": "CHANGES_REQUESTED" },
+            { "number": 41, "title": "Docs", "url": "u41", "reviewDecision": "APPROVED" },
+            { "number": 42, "title": "WIP", "url": "u42", "reviewDecision": "" }
+        ]);
+        let facts = parse_pull_requests(&waiting, &mine);
+        assert_eq!(
+            facts.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(),
+            vec!["pull_requests:review:31", "pull_requests:changes:40"]
+        );
+        assert_eq!(
+            facts[0].summary,
+            "pull request #31 by kim waits for your review: Add cache"
+        );
+        assert_eq!(
+            facts[1].summary,
+            "changes were requested on your pull request #40: Fix retry"
+        );
+        assert!(parse_pull_requests(&json!([]), &json!([])).is_empty());
+    }
+
+    #[test]
+    fn deployments_report_only_a_failing_newest_status_per_environment() {
+        let list = json!([
+            { "id": 9, "environment": "production" },
+            { "id": 8, "environment": "preview" },
+            { "id": 7, "environment": "production" },
+            { "environment": "broken" }
+        ]);
+        assert_eq!(
+            newest_per_environment(&list),
+            vec![("production".to_string(), 9), ("preview".to_string(), 8)]
+        );
+        let failed = json!([
+            { "state": "failure", "description": "Health check timed out", "log_url": "https://logs/9" },
+            { "state": "in_progress" }
+        ]);
+        let fact = parse_deployment_status("production", &failed).unwrap();
+        assert_eq!(fact.key, "deployments:production");
+        assert_eq!(
+            fact.summary,
+            "the latest deployment to `production` ended in failure"
+        );
+        assert_eq!(fact.detail, "Health check timed out\nhttps://logs/9");
+        assert!(parse_deployment_status("preview", &json!([{ "state": "success" }])).is_none());
+        assert!(parse_deployment_status("preview", &json!([])).is_none());
+    }
+
+    #[test]
+    fn issues_are_one_aggregated_fact_led_by_the_newest() {
+        let json = json!([
+            { "number": 12, "title": "Crash on resize", "url": "u12",
+              "labels": [{ "name": "bug" }, { "name": "p1" }] },
+            { "number": 11, "title": "Typo", "url": "u11", "labels": [] }
+        ]);
+        let fact = parse_issues(&json).unwrap();
+        assert_eq!(fact.key, "issues:open");
+        assert_eq!(fact.summary, "2 open issues; newest: #12 Crash on resize");
+        assert!(
+            fact.detail
+                .starts_with("#12 Crash on resize [bug, p1] — u12\n#11 Typo — u11")
+        );
+        assert!(parse_issues(&json!([])).is_none());
+        // A full page (tauri-apps/tauri had 1304 open) is not "20 issues".
+        let page: Vec<Value> = (0..ISSUES_LISTED)
+            .map(|n| json!({ "number": 100 - n, "title": "t", "url": "u" }))
+            .collect();
+        assert!(
+            parse_issues(&Value::Array(page))
+                .unwrap()
+                .summary
+                .starts_with("20 or more open issues; newest: #100")
+        );
+    }
+
+    #[test]
+    fn every_polled_source_is_registered_and_github_ones_are_marked() {
+        use raum_core::doppel::sources::BUILTIN_SOURCES;
+        for source in POLLED {
+            let meta = builtin_source(source.id).expect("registered");
+            assert_ne!(meta.feed, Feed::Internal, "{} is polled", source.id);
+        }
+        // Every built-in that is polled has a poller, and only those.
+        let polled: Vec<&str> = POLLED.iter().map(|s| s.id).collect();
+        for meta in BUILTIN_SOURCES {
+            assert_eq!(
+                polled.contains(&meta.id),
+                meta.feed != Feed::Internal,
+                "{}",
+                meta.id
+            );
+        }
+        assert!(needs_github(WATCH_CI) && !needs_github(WATCH_AUDIT));
+    }
+
+    #[test]
+    fn a_failed_gh_call_says_why_in_githubs_words() {
+        let failed = |stderr: &str, stdout: &str| {
+            Ok(gh::GhOut {
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                ok: false,
+            })
+        };
+        // What `gh api …/dependabot/alerts` really answered on this repo.
+        assert_eq!(
+            gh_json(failed(
+                "gh: Dependabot alerts are disabled for this repository. (HTTP 403)",
+                r#"{"message":"Dependabot alerts are disabled for this repository.","status":"403"}"#,
+            ))
+            .unwrap_err(),
+            "Dependabot alerts are disabled for this repository. (HTTP 403)"
+        );
+        assert_eq!(
+            gh_json(failed("", "")).unwrap_err(),
+            "GitHub did not answer (missing permission, or rate-limited)"
+        );
+        assert!(
+            gh_json(Err("gh api x timed out after 20s".into()))
+                .unwrap_err()
+                .contains("timed out")
+        );
+        let long = "x".repeat(400);
+        assert_eq!(gh_json(failed(&long, "")).unwrap_err().chars().count(), 161);
+        let ok = Ok(gh::GhOut {
+            stdout: "[1]".into(),
+            stderr: String::new(),
+            ok: true,
+        });
+        assert_eq!(gh_json(ok).unwrap(), serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn custom_watches_that_may_not_run_say_why_and_never_run() {
+        use raum_core::config::{CustomWatch, SourceOrigin};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("sources.json");
+        let cfg = DoppelConfig {
+            watches: vec![
+                CustomWatch {
+                    name: "shell".into(),
+                    command: "sh -c ls".into(),
+                    origin: SourceOrigin::Project,
+                    ..CustomWatch::default()
+                },
+                CustomWatch {
+                    name: "committed".into(),
+                    command: "fly status -a web".into(),
+                    origin: SourceOrigin::Repo,
+                    ..CustomWatch::default()
+                },
+            ],
+            ..DoppelConfig::default()
+        };
+        let mut report = WatchReport::default();
+        collect_custom(dir.path(), &cfg, &state, &mut report).await;
+        assert!(report.collected.is_empty(), "nothing ran");
+        let blind: std::collections::BTreeMap<_, _> = report.blind.into_iter().collect();
+        assert!(blind["custom.shell"].contains("not an operations CLI"));
+        assert!(blind["custom.committed"].contains("waits for you"));
+        assert!(!state.exists(), "nothing to remember");
+    }
+
+    #[tokio::test]
+    async fn the_shared_runner_runs_an_argv_and_caps_its_output() {
+        // `git` is not a probe program, but the runner itself only runs
+        // what it is given: validation is the caller's job.
+        let dir = tempfile::tempdir().unwrap();
+        let (exit, output) = run_readonly(dir.path(), &["git".into(), "--version".into()])
+            .await
+            .unwrap();
+        assert_eq!(exit, Some(0));
+        assert!(output.starts_with("git version"));
+        assert!(
+            run_readonly(dir.path(), &["no-such-program-raum".into()])
+                .await
+                .unwrap_err()
+                .contains("not installed")
+        );
+    }
+
+    /// Polls the built-in watches read-only against a real repository with
+    /// the user's own `gh` (and audit tools), runs two custom watches once,
+    /// and prints everything that came back.
+    /// `RAUM_DOPPEL_WATCHES=/path/to/repo cargo test -p raum live_watches -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "polls GitHub with the user's gh; set RAUM_DOPPEL_WATCHES"]
+    async fn live_watches_against_a_real_repository() {
+        use raum_core::config::{CustomWatch, SourceOrigin};
+        let Ok(root) = std::env::var("RAUM_DOPPEL_WATCHES") else {
+            eprintln!("set RAUM_DOPPEL_WATCHES=/path/to/a/github/checkout");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let started = Instant::now();
+        let report = collect(&root, |_| false).await;
+        println!(
+            "built-in watches in {:.1?}\ncollected: {:?}\nblind: {:?}\ndependabot PRs: {}",
+            started.elapsed(),
+            report.collected,
+            report.blind,
+            report.dependabot.len()
+        );
+        for fact in &report.facts {
+            println!(
+                "- [{}] {}\n    {}",
+                fact.key,
+                fact.summary,
+                fact.detail.trim().replace('\n', "\n    ")
+            );
+        }
+        println!("doppel fix PRs: {:?}", fix_prs(&root, &[]).await);
+        let status = gh::status().await;
+        assert!(status.installed, "gh is not installed");
+        for source in POLLED.iter().filter(|s| needs_github(s.id)) {
+            assert!(
+                report.collected.iter().any(|c| c == source.id)
+                    || report.blind.iter().any(|(b, _)| b == source.id),
+                "{} neither ran nor said why",
+                source.id
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("sources.json");
+        let cfg = DoppelConfig {
+            watches: vec![
+                CustomWatch {
+                    name: "recent runs".into(),
+                    command: "gh run list --limit 3".into(),
+                    report: "change".into(),
+                    origin: SourceOrigin::Project,
+                    ..CustomWatch::default()
+                },
+                CustomWatch {
+                    name: "unreachable health".into(),
+                    command: "curl -fsS -m 3 https://raum-doppel-live-test.invalid/healthz".into(),
+                    origin: SourceOrigin::Project,
+                    ..CustomWatch::default()
+                },
+            ],
+            ..DoppelConfig::default()
+        };
+        let mut custom = WatchReport::default();
+        collect_custom(&root, &cfg, &state, &mut custom).await;
+        println!(
+            "\ncustom collected: {:?}\ncustom blind: {:?}",
+            custom.collected, custom.blind
+        );
+        for fact in custom.facts.iter().chain(&custom.events) {
+            println!("- [{}] {}\n    {}", fact.key, fact.summary, fact.detail);
+        }
+        let saved = SourceState::load(&state);
+        for (id, run) in &saved.watches {
+            println!(
+                "state {id}: exit {:?}, {} chars of output",
+                run.last_exit,
+                run.output.len()
+            );
+        }
+        assert_eq!(custom.collected.len(), 2, "both custom watches ran");
+        assert!(
+            custom
+                .facts
+                .iter()
+                .any(|f| f.key == "custom.unreachable-health:failing"),
+            "a failing health check is a standing fact"
+        );
+
+        // Optionally the parsers on a busier public repository's real
+        // payloads (read-only `-R` queries): `RAUM_DOPPEL_WATCHES_SAMPLE=owner/repo`.
+        let Ok(sample) = std::env::var("RAUM_DOPPEL_WATCHES_SAMPLE") else {
+            return;
+        };
+        let fetch = |args: Vec<String>| {
+            let root = root.clone();
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                gh_json(gh::run(&root, &args).await)
+            }
+        };
+        let r = |extra: &[&str]| {
+            let mut args: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            args.extend(["-R".to_string(), sample.clone()]);
+            args
+        };
+        let issues = fetch(r(&[
+            "issue",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,url,author,labels",
+        ]))
+        .await
+        .expect("issues");
+        println!(
+            "\n{sample} issues → {:?}",
+            parse_issues(&issues).map(|f| f.summary)
+        );
+        let branch = fetch(r(&[
+            "repo",
+            "view",
+            "--json",
+            "defaultBranchRef",
+            "-q",
+            ".defaultBranchRef.name",
+        ]))
+        .await;
+        // `-q` prints a bare name, which is not JSON: read it raw instead.
+        let branch = match branch {
+            Ok(v) => v.as_str().unwrap_or("main").to_string(),
+            Err(_) => gh::run(
+                &root,
+                &[
+                    "repo",
+                    "view",
+                    &sample,
+                    "--json",
+                    "defaultBranchRef",
+                    "-q",
+                    ".defaultBranchRef.name",
+                ],
+            )
+            .await
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_default(),
+        };
+        let runs = fetch(r(&[
+            "run",
+            "list",
+            "--branch",
+            &branch,
+            "--limit",
+            "30",
+            "--json",
+            "workflowName,status,conclusion,url,headSha",
+        ]))
+        .await
+        .expect("runs");
+        println!(
+            "{sample} CI on `{branch}` ({} runs) → {:?}",
+            runs.as_array().map_or(0, Vec::len),
+            parse_ci_runs(&runs, &branch)
+                .iter()
+                .map(|f| &f.summary)
+                .collect::<Vec<_>>()
+        );
+        let bots = fetch(r(&[
+            "pr",
+            "list",
+            "--author",
+            "app/dependabot",
+            "--state",
+            "open",
+            "--limit",
+            "30",
+            "--json",
+            "number,title,url,mergeable,isDraft,statusCheckRollup",
+        ]))
+        .await
+        .expect("dependabot prs");
+        let prs = parse_dependabot_prs(&bots);
+        println!(
+            "{sample} dependabot → {:?}\n  patch-mergeable: {:?}",
+            dependabot_fact(&prs).map(|f| f.summary),
+            prs.iter()
+                .filter(|pr| can_auto_merge(pr, DependabotMerge::Patch))
+                .map(|p| p.number)
+                .collect::<Vec<_>>()
+        );
+        let deployments = fetch(vec![
+            "api".into(),
+            format!("repos/{sample}/deployments?per_page=15"),
+        ])
+        .await
+        .expect("deployments");
+        for (environment, id) in newest_per_environment(&deployments) {
+            let statuses = fetch(vec![
+                "api".into(),
+                format!("repos/{sample}/deployments/{id}/statuses?per_page=1"),
+            ])
+            .await
+            .expect("statuses");
+            println!(
+                "{sample} deployment `{environment}` → {:?}",
+                parse_deployment_status(&environment, &statuses).map(|f| f.summary)
+            );
+        }
+    }
+
+    #[test]
+    fn audits_parse_cargo_and_npm_reports() {
+        let cargo = json!({ "vulnerabilities": { "count": 1, "list": [
+            { "advisory": { "id": "RUSTSEC-2024-0001", "title": "Use after free",
+                            "url": "https://rustsec.org/x" },
+              "package": { "name": "foo", "version": "0.1.2" } } ] } });
+        let facts = parse_cargo_audit(&cargo).unwrap();
+        assert_eq!(facts[0].key, "audit:cargo:RUSTSEC-2024-0001:foo");
+        assert_eq!(
+            facts[0].summary,
+            "cargo audit: RUSTSEC-2024-0001 in `foo` 0.1.2 — Use after free"
+        );
+        assert_eq!(
+            parse_cargo_audit(&json!({ "vulnerabilities": { "list": [] } })),
+            Some(Vec::new())
+        );
+
+        let npm = json!({
+            "metadata": { "vulnerabilities": { "critical": 1, "high": 2, "moderate": 5 } },
+            "vulnerabilities": {
+                "zlib": { "severity": "high" }, "axios": { "severity": "critical" },
+                "minor-thing": { "severity": "moderate" } } });
+        let facts = parse_npm_audit(&npm).unwrap();
+        assert_eq!(
+            facts[0].summary,
+            "npm audit: 1 critical and 2 high severity vulnerabilities"
+        );
+        assert_eq!(facts[0].detail, "affected: axios, zlib");
+        let clean = json!({ "metadata": { "vulnerabilities": { "moderate": 3, "high": 0, "critical": 0 } } });
+        assert_eq!(parse_npm_audit(&clean), Some(Vec::new()));
+        assert!(parse_cargo_audit(&json!({ "error": "db unavailable" })).is_none());
+        assert!(parse_npm_audit(&json!({ "error": { "code": "EAUDIT" } })).is_none());
+    }
+
+    #[test]
+    fn partial_audits_add_reports_and_preserve_findings_until_both_scanners_complete() {
+        let mut ledger = raum_core::doppel::Ledger::default();
+        let cargo = parse_cargo_audit(&json!({ "vulnerabilities": { "list": [
+            { "advisory": { "id": "RUSTSEC-test" }, "package": { "name": "cargo-dep" } }
+        ] } }))
+        .unwrap();
+        let cargo_key = cargo[0].key.clone();
+        ledger.reconcile_facts(&[WATCH_AUDIT], &cargo, 1);
+        let npm = parse_npm_audit(&json!({
+            "metadata": { "vulnerabilities": { "critical": 0, "high": 1 } }
+        }));
+        let mut report = WatchReport::default();
+        report.record_poll(
+            WATCH_AUDIT,
+            audit_reports(vec![("cargo audit", None), ("npm audit", npm)]).unwrap(),
+        );
+        assert!(report.collected.is_empty());
+        assert_eq!(report.blind[0].0, WATCH_AUDIT);
+        let (fresh, cleared) = ledger.reconcile_facts(&[], &report.facts, 2);
+        assert_eq!(fresh[0].key, "audit:npm");
+        assert!(cleared.is_empty());
+        assert!(ledger.facts.contains_key(&cargo_key));
+
+        let mut report = WatchReport::default();
+        report.record_poll(
+            WATCH_AUDIT,
+            audit_reports(vec![
+                ("cargo audit", Some(Vec::new())),
+                ("npm audit", Some(Vec::new())),
+            ])
+            .unwrap(),
+        );
+        assert!(report.blind.is_empty());
+        let collected: Vec<&str> = report.collected.iter().map(String::as_str).collect();
+        let (_, cleared) = ledger.reconcile_facts(&collected, &report.facts, 3);
+        assert_eq!(cleared.len(), 2);
+        assert!(ledger.facts.is_empty());
+    }
+}

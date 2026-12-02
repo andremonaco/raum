@@ -23,7 +23,7 @@
 //!   of files/directories that are covered by `.gitignore` rules, so the UI
 //!   can offer a per-path copy/symlink/skip picker for worktree hydration.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use raum_core::config::{
     AgentDefaults, BranchPrefixMode, EffectiveProjectConfig, HydrationManifest, ProjectConfig,
@@ -31,10 +31,12 @@ use raum_core::config::{
 };
 use raum_core::project::project_with_defaults;
 use raum_core::sigil::{is_valid_sigil, resolve_sigil};
+use raum_core::store::ConfigStore;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
+use crate::commands::doppel::DoppelService;
 use crate::commands::git_watcher;
 use crate::commands::terminal::{kill_session_inner, sessions_for_project};
 use crate::commands::worktree_progress::{
@@ -176,17 +178,46 @@ impl From<EffectiveProjectConfig> for EffectiveProjectDto {
 
 // ---- commands --------------------------------------------------------------
 
+fn new_project(name: &str, root: PathBuf) -> ProjectConfig {
+    let mut project = project_with_defaults(name, root);
+    // The slug keys persisted state and in-flight work. Each registration
+    // needs a fresh identity, including when a checkout reuses an old name.
+    let prefix: String = project.slug.chars().take(60).collect();
+    let prefix = prefix.trim_end_matches('-');
+    let prefix = if prefix.is_empty() { "project" } else { prefix };
+    project.slug = format!("{prefix}-{}", uuid::Uuid::new_v4().simple());
+    project
+}
+
+fn registered_project(store: &ConfigStore, root: &Path) -> Option<ProjectConfig> {
+    let canonical = root.canonicalize().ok();
+    store
+        .list_project_slugs()
+        .ok()?
+        .into_iter()
+        .filter_map(|slug| store.read_project(&slug).ok().flatten())
+        .find(|project| {
+            project.root_path == root
+                || canonical
+                    .as_ref()
+                    .is_some_and(|path| project.root_path.canonicalize().is_ok_and(|p| p == *path))
+        })
+}
+
 /// §5.1 — register a new project. Writes
 /// `projects/<slug>/project.toml` with defaults from
-/// `project_with_defaults` and flips `in_repo_settings` on when the project
+/// `new_project` and flips `in_repo_settings` on when the project
 /// root already carries a `.raum.toml`.
 ///
 /// No `.git` watcher is started here — watchers are scoped to the active
 /// project (see `project_set_active`), which the frontend calls right after
 /// registration if the new project becomes the selected tab.
+///
+/// Doppel starts getting to know the new project in the background (a
+/// hydration, queued behind any other); it says why if it cannot yet.
 #[tauri::command]
-pub fn project_register(
-    app: tauri::AppHandle,
+pub fn project_register<R: Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, AppHandleState>,
     root_path: String,
     name: String,
@@ -209,12 +240,16 @@ pub fn project_register(
         name
     };
 
-    let mut project = project_with_defaults(&display_name, root.clone());
     // §5.1 — detect committed `.raum.toml` and default the toggle accordingly.
     let has_raum_toml = store
         .read_raum_toml(&root)
         .map_err(|e| format!("read_raum_toml: {e}"))?
         .is_some();
+    if let Some(project) = registered_project(&store, &root) {
+        return Ok(ProjectListItem::from_project(&project, has_raum_toml));
+    }
+
+    let mut project = new_project(&display_name, root);
     project.in_repo_settings = has_raum_toml;
 
     store
@@ -226,6 +261,9 @@ pub fn project_register(
     // If hydration cannot make this project's worktrees runnable by itself,
     // have an agent propose a setup script now, before the first worktree.
     crate::commands::worktree_setup::maybe_start(&app, &project.slug, None);
+    if let Some(doppel) = app.try_state::<DoppelService>() {
+        doppel.hydrate_soon(&app, &project.slug);
+    }
 
     Ok(ProjectListItem::from_project(&project, has_raum_toml))
 }
@@ -255,6 +293,10 @@ pub async fn project_set_active<R: Runtime>(
         // one run, so later switches cost a few file lookups.
         if let Some(slug) = slug.as_deref() {
             crate::commands::worktree_setup::maybe_start(&app, slug, None);
+        }
+        // Doppel gets to know the project in front of the user first.
+        if let Some(doppel) = app.try_state::<DoppelService>() {
+            doppel.set_active_project(slug.as_deref());
         }
     })
     .await
@@ -784,7 +826,6 @@ pub fn project_list_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raum_core::store::ConfigStore;
     use tempfile::tempdir;
 
     fn build_store(root: &std::path::Path) -> ConfigStore {
@@ -818,7 +859,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let store = build_store(&dir.path().join("cfg"));
 
-        let mut project = project_with_defaults("Acme", repo.clone());
+        let mut project = new_project("Acme", repo.clone());
         assert!(store.read_raum_toml(&repo).unwrap().is_none());
         project.in_repo_settings = false;
 
@@ -827,6 +868,35 @@ mod tests {
         assert_eq!(back.name, "Acme");
         assert!(back.color.starts_with('#'));
         assert_eq!(back.root_path, repo);
+    }
+
+    #[test]
+    fn registrations_never_reuse_the_slug_of_a_checkout_with_the_same_name() {
+        let dir = tempdir().unwrap();
+        let store = build_store(&dir.path().join("cfg"));
+        let doppel = raum_core::doppel::DoppelStore::new(dir.path().join("doppel"));
+        let old = new_project("Acme", dir.path().join("old/acme"));
+        store.write_project(&old).unwrap();
+        assert_eq!(
+            registered_project(&store, &old.root_path).unwrap().slug,
+            old.slug
+        );
+        assert!(registered_project(&store, &dir.path().join("new/acme")).is_none());
+        store.delete_project(&old.slug).unwrap();
+
+        let new = new_project("Acme", dir.path().join("new/acme"));
+        store.write_project(&new).unwrap();
+        // A job that finishes after removal still writes under the old identity.
+        let old_ledger = raum_core::doppel::Ledger {
+            paused: true,
+            ..Default::default()
+        };
+        doppel.save_ledger(&old.slug, &old_ledger).unwrap();
+        assert!(doppel.load_ledger(&old.slug).paused);
+        assert!(!doppel.load_ledger(&new.slug).paused);
+        assert!(new.slug.starts_with("acme-"));
+        assert_ne!(new.slug, old.slug);
+        assert_ne!(new_project("Acme", old.root_path).slug, old.slug);
     }
 
     #[test]

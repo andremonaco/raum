@@ -26,13 +26,13 @@
 //! `raum/review-gate` commit status on GitHub, which agents see in
 //! `gh pr checks` and which a branch protection rule can require.
 //!
-//! The gate exists only where the GitHub integration does: it is fed by the
-//! PR service, which never runs for a worktree `gh` cannot talk to.
+//! The GitHub integration feeds the gate from worktree PR sightings and
+//! eligible Dependabot candidates.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use raum_core::AgentKind;
@@ -192,6 +192,24 @@ fn head_moved(rec: &ReviewGate, head: &str) -> bool {
     !head.is_empty() && head != rec.head_sha && rec.reviewed_sha.as_deref() != Some(head)
 }
 
+fn gate_blocker(gate: Option<&ReviewGate>) -> Option<String> {
+    match gate {
+        None => Some("The review gate has not run for this pull request yet.".to_string()),
+        Some(gate) if gate.status.blocks_merge() => Some(format!(
+            "The review gate has not passed. {}.",
+            describe(gate)
+        )),
+        Some(_) => None,
+    }
+}
+
+pub(super) fn candidate_merge_blocker(gate: Option<&ReviewGate>, head: &str) -> Option<String> {
+    gate_blocker(gate).or_else(|| {
+        gate.filter(|g| g.status != GateStatus::Exempt && head_moved(g, head))
+            .map(|_| "The review gate has not passed for this commit.".to_string())
+    })
+}
+
 /// Fold the reviewers' results into the run's status. Anything unanswered
 /// counts as an error, never as a pass.
 pub(super) fn rollup(reviewers: &[ReviewerRun]) -> GateStatus {
@@ -244,7 +262,7 @@ pub(super) fn describe(gate: &ReviewGate) -> String {
 }
 
 fn gate_key(remote: &gh::Remote, number: u64) -> String {
-    format!("{}/{}/{}#{number}", remote.host, remote.owner, remote.repo)
+    format!("{}/{}/{}#{number}", remote.host, remote.owner, remote.repo).to_ascii_lowercase()
 }
 
 /// File-name-safe form of a gate key / reviewer id.
@@ -281,7 +299,10 @@ pub(crate) fn load_records(path: &Path) -> HashMap<String, ReviewGate> {
         Ok(list) => list
             .into_iter()
             .filter(|g| g.status != GateStatus::Running)
-            .map(|g| (g.key.clone(), g))
+            .map(|mut g| {
+                g.key.make_ascii_lowercase();
+                (g.key.clone(), g)
+            })
             .collect(),
         Err(e) => {
             warn!(path = %path.display(), error = %e, "review_gate: unreadable state, starting empty");
@@ -314,6 +335,8 @@ struct Inner {
     /// Live runs by gate key. Aborting the task drops the reviewer's child
     /// process, which is spawned `kill_on_drop`.
     tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
+    /// Two pollers can discover the same PR while a checkout is being prepared.
+    observations: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 /// Cheap-to-clone handle stored on [`AppHandleState`].
@@ -329,6 +352,8 @@ struct RunPlan {
     path: String,
     pr: PullRequest,
     cfg: ReviewGateConfig,
+    /// Own the isolated checkout through all reviewers and status publication.
+    checkout: Option<tempfile::TempDir>,
     /// One per active reviewer, in order; decided once, when the run starts.
     harnesses: Vec<Option<AgentKind>>,
 }
@@ -356,11 +381,12 @@ impl ReviewGateService {
                 app,
                 records: Mutex::new(load_records(&records_file())),
                 tasks: Mutex::new(HashMap::new()),
+                observations: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    fn config(&self) -> ReviewGateConfig {
+    pub(super) fn config(&self) -> ReviewGateConfig {
         self.inner
             .app
             .try_state::<AppHandleState>()
@@ -438,13 +464,82 @@ impl ReviewGateService {
         }
     }
 
+    fn observation_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .inner
+            .observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(key.to_string()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
     /// The PR service's sighting of `pr` on the worktree at `path`.
     pub(super) async fn observe(&self, path: &str, remote: &gh::Remote, pr: &PullRequest) {
-        let cfg = self.config();
         let key = gate_key(remote, pr.number);
+        let lock = self.observation_lock(&key);
+        let _guard = lock.lock().await;
+        if let Err(error) = self.observe_pr(key, path, pr, None).await {
+            warn!(path, pr = pr.number, %error, "review_gate: observation failed");
+        }
+    }
+
+    /// Doppel has a green candidate but may have no worktree for its branch.
+    /// Give that head the same gate decision and reviewers as a worktree PR.
+    pub(super) async fn observe_dependabot(
+        &self,
+        root: &Path,
+        remote: &gh::Remote,
+        number: u64,
+        url: &str,
+        head: &str,
+    ) -> Result<bool, String> {
+        let key = gate_key(remote, number);
+        let lock = self.observation_lock(&key);
+        let _guard = lock.lock().await;
+        let cfg = self.config();
+        if !cfg.is_active()
+            || self.record(&key).is_some_and(|record| {
+                !cfg.rerun_on_push
+                    || matches!(record.status, GateStatus::Running | GateStatus::Exempt)
+                    || !head_moved(&record, head)
+            })
+        {
+            return Ok(false);
+        }
+        let Some(pr) = super::pr_service::read_pr(root, Some(url)).await? else {
+            return Ok(false);
+        };
+        if pr.number != number || pr.head_ref_oid != head {
+            return Ok(false);
+        }
+        self.observe_pr(key, url, &pr, Some((root, remote))).await
+    }
+
+    pub(super) fn dependabot_merged(&self, remote: &gh::Remote, number: u64) {
+        let key = gate_key(remote, number);
+        if self.record(&key).is_some() {
+            self.forget(&key);
+        }
+    }
+
+    async fn observe_pr(
+        &self,
+        key: String,
+        path: &str,
+        pr: &PullRequest,
+        disposable: Option<(&Path, &gh::Remote)>,
+    ) -> Result<bool, String> {
+        let cfg = self.config();
         let mut record = self.record(&key);
         // The branch moved to another worktree: runs and lookups follow it.
-        if let Some(rec) = record.as_mut()
+        if disposable.is_none()
+            && let Some(rec) = record.as_mut()
             && rec.path != path
             && rec.status != GateStatus::Running
         {
@@ -456,13 +551,17 @@ impl ReviewGateService {
             self.put(rec.clone());
         }
         match decide(&cfg, record.as_ref(), pr) {
-            Decision::Nothing => {}
-            Decision::Forget => self.forget(&key),
-            Decision::Start => self.start(key, path, pr, cfg),
+            Decision::Nothing => return Ok(false),
+            Decision::Forget => {
+                self.forget(&key);
+                return Ok(false);
+            }
+            Decision::Start => {}
             Decision::FirstSight => {
-                let Some(created) = created_at_unix(path, pr.number).await else {
+                let cwd = disposable.map_or_else(|| Path::new(path), |(root, _)| root);
+                let Some(created) = created_at_unix(cwd, &pr.url).await else {
                     // Could not tell how old the PR is; the next tick asks again.
-                    return;
+                    return Ok(false);
                 };
                 if cfg.enabled_at_unix.is_some_and(|since| created < since) {
                     self.put(ReviewGate {
@@ -476,15 +575,33 @@ impl ReviewGateService {
                         finished_at: None,
                         reviewers: Vec::new(),
                     });
-                } else {
-                    self.start(key, path, pr, cfg);
+                    return Ok(false);
                 }
             }
         }
+        let checkout = if let Some((root, remote)) = disposable {
+            let checkout = checkout_dependabot(root, remote, pr).await?;
+            Some(checkout)
+        } else {
+            None
+        };
+        let cfg = self.config();
+        if cfg.is_active() {
+            self.start(key, path, pr, cfg, checkout);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Begin a run, replacing any run already in flight for the same PR.
-    fn start(&self, key: String, path: &str, pr: &PullRequest, cfg: ReviewGateConfig) {
+    fn start(
+        &self,
+        key: String,
+        path: &str,
+        pr: &PullRequest,
+        cfg: ReviewGateConfig,
+        checkout: Option<tempfile::TempDir>,
+    ) {
         self.abort(&key);
         let active: Vec<&GateReviewer> = cfg.active_reviewers().collect();
         let harnesses = resolve_harnesses(&active, &installed_harnesses());
@@ -536,6 +653,7 @@ impl ReviewGateService {
             pr: pr.clone(),
             cfg,
             harnesses,
+            checkout,
         };
         let svc = self.clone();
         let task = tauri::async_runtime::spawn(async move { svc.run(plan).await });
@@ -552,12 +670,16 @@ impl ReviewGateService {
             pr,
             cfg,
             harnesses,
+            checkout,
         } = plan;
-        let cwd = Path::new(&path);
+        let cwd = checkout
+            .as_ref()
+            .map_or_else(|| Path::new(&path), tempfile::TempDir::path);
+        let checkout_path = cwd.to_string_lossy();
         if cfg.publish_status {
             publish_status(cwd, &pr.head_ref_oid, "pending", "Review gate is running").await;
         }
-        let git_dir = git_common_dir(&path).unwrap_or_default();
+        let git_dir = git_common_dir(&checkout_path).unwrap_or_default();
         let vars = GatePromptVars {
             number: pr.number,
             title: &pr.title,
@@ -593,7 +715,7 @@ impl ReviewGateService {
             return;
         };
         gate.status = rollup(&gate.reviewers);
-        gate.reviewed_sha = worktree_head(&path);
+        gate.reviewed_sha = worktree_head(&checkout_path);
         gate.finished_at = Some(now_ms());
         self.put(gate.clone());
         info!(key = %key, status = ?gate.status, "review_gate: run finished");
@@ -663,14 +785,19 @@ impl ReviewGateService {
         if !self.config().is_active() {
             return None;
         }
-        match self.record_for_path(path) {
-            None => Some("The review gate has not run for this pull request yet.".to_string()),
-            Some(gate) if gate.status.blocks_merge() => Some(format!(
-                "The review gate has not passed. {}.",
-                describe(&gate)
-            )),
-            Some(_) => None,
-        }
+        gate_blocker(self.record_for_path(path).as_ref())
+    }
+
+    /// The heartbeat runs at the project root, which may have a different
+    /// PR (or none). Look up the gate by repository and pull request.
+    pub(super) fn merge_blocker_for_pr(
+        &self,
+        remote: &gh::Remote,
+        number: u64,
+        head: &str,
+    ) -> Option<String> {
+        let key = gate_key(remote, number);
+        candidate_merge_blocker(self.record(&key).as_ref(), head)
     }
 
     pub(super) fn snapshot(&self) -> GateSnapshot {
@@ -729,13 +856,17 @@ impl ReviewGateService {
         if pr.state != "OPEN" {
             return Err("The pull request is not open.".to_string());
         }
-        self.start(key, path, &pr, cfg);
+        let lock = self.observation_lock(&key);
+        let _guard = lock.lock().await;
+        self.start(key, path, &pr, cfg, None);
         Ok(())
     }
 
     async fn skip(&self, path: &str) -> Result<(), String> {
         let cfg = self.config();
         let (key, pr) = self.current_pr(path).await?;
+        let lock = self.observation_lock(&key);
+        let _guard = lock.lock().await;
         self.abort(&key);
         let mut gate = self.record(&key).unwrap_or(ReviewGate {
             key,
@@ -771,6 +902,94 @@ impl ReviewGateService {
 }
 
 /* ---------- processes ---------- */
+
+/// Prepare the exact PR head in a disposable clone that borrows local git
+/// objects. The project's worktrees, index and branch refs stay untouched.
+async fn checkout_dependabot(
+    root: &Path,
+    remote: &gh::Remote,
+    pr: &PullRequest,
+) -> Result<tempfile::TempDir, String> {
+    let remote_url = checkout_git(root, &["remote", "get-url", "origin"]).await?;
+    let matches_origin = gh::parse_remote_url(&remote_url)
+        .is_some_and(|origin| gate_key(&origin, pr.number) == gate_key(remote, pr.number));
+    if !matches_origin {
+        return Err("Dependabot PR does not match the project's origin".to_string());
+    }
+    checkout_pr_head(root, &remote_url, pr).await
+}
+
+async fn checkout_pr_head(
+    root: &Path,
+    remote_url: &str,
+    pr: &PullRequest,
+) -> Result<tempfile::TempDir, String> {
+    let checkout = tempfile::Builder::new()
+        .prefix("raum-dependabot-review-")
+        .tempdir()
+        .map_err(|e| format!("could not create review checkout: {e}"))?;
+    let path = checkout.path();
+    checkout_git(
+        root,
+        &[
+            "clone",
+            "--shared",
+            "--no-checkout",
+            "--",
+            ".",
+            &path.to_string_lossy(),
+        ],
+    )
+    .await?;
+    checkout_git(path, &["remote", "set-url", "origin", remote_url]).await?;
+    let head_ref = format!("refs/pull/{}/head:refs/raum/review-head", pr.number);
+    let base_ref = format!("refs/heads/{0}:refs/remotes/origin/{0}", pr.base_ref_name);
+    checkout_git(
+        path,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            &head_ref,
+            &base_ref,
+        ],
+    )
+    .await?;
+    let head = checkout_git(path, &["rev-parse", "refs/raum/review-head"]).await?;
+    if head != pr.head_ref_oid {
+        return Err("Dependabot head changed before the gate could review it".to_string());
+    }
+    checkout_git(
+        path,
+        &[
+            "switch",
+            "--no-track",
+            "-C",
+            &pr.head_ref_name,
+            "refs/raum/review-head",
+        ],
+    )
+    .await?;
+    Ok(checkout)
+}
+
+async fn checkout_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let step = args[0];
+    let mut cmd = tokio::process::Command::from(crate::git::git_bare());
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| format!("review checkout: git {step} timed out"))?
+        .map_err(|e| format!("review checkout: could not run git {step}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("review checkout: git {step} failed"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
 /// Run one reviewer to completion and classify how it ended.
 async fn run_reviewer(
@@ -858,14 +1077,13 @@ async fn publish_status(cwd: &Path, sha: &str, state: &str, description: &str) {
 
 /// When the PR was opened, as unix seconds. `jq` does the date arithmetic so
 /// raum needs no date parser for one timestamp.
-async fn created_at_unix(path: &str, number: u64) -> Option<u64> {
-    let number = number.to_string();
+async fn created_at_unix(cwd: &Path, url: &str) -> Option<u64> {
     let out = gh::run(
-        Path::new(path),
+        cwd,
         &[
             "pr",
             "view",
-            &number,
+            url,
             "--json",
             "createdAt",
             "--jq",
@@ -887,7 +1105,7 @@ async fn remote_head(cwd: &Path, number: u64) -> Option<String> {
 
 /// Absolute path of the repository's shared `.git` directory — where a linked
 /// worktree's index and refs live, outside the checkout itself.
-fn git_common_dir(path: &str) -> Option<String> {
+pub(crate) fn git_common_dir(path: &str) -> Option<String> {
     let out = git_cmd(path)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()
@@ -900,6 +1118,70 @@ fn worktree_head(path: &str) -> Option<String> {
     let out = git_cmd(path).args(["rev-parse", "HEAD"]).output().ok()?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !sha.is_empty()).then_some(sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dependabot_checkout_uses_the_polled_head_and_leaves_the_root_alone() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        checkout_git(root, &["init", "-b", "main"]).await.unwrap();
+        for message in ["base", "dependency bump"] {
+            checkout_git(
+                root,
+                &[
+                    "-c",
+                    "user.name=Review Test",
+                    "-c",
+                    "user.email=review@example.test",
+                    "commit",
+                    "--allow-empty",
+                    "--no-gpg-sign",
+                    "-m",
+                    message,
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        let head = checkout_git(root, &["rev-parse", "HEAD"]).await.unwrap();
+        checkout_git(root, &["update-ref", "refs/pull/42/head", &head])
+            .await
+            .unwrap();
+        checkout_git(root, &["reset", "--hard", "HEAD^"])
+            .await
+            .unwrap();
+        let base = checkout_git(root, &["rev-parse", "HEAD"]).await.unwrap();
+        let mut pr = RawPr {
+            number: 42,
+            base_ref_name: "main".into(),
+            head_ref_name: "dependabot/test".into(),
+            head_ref_oid: head.clone(),
+            ..RawPr::default()
+        }
+        .into_pull_request();
+        let url = root.to_str().unwrap();
+        let checkout = checkout_pr_head(root, url, &pr).await.unwrap();
+        assert_eq!(worktree_head(checkout.path().to_str().unwrap()), Some(head));
+        assert_eq!(
+            checkout_git(checkout.path(), &["rev-parse", "origin/main"])
+                .await
+                .unwrap(),
+            base
+        );
+        assert_eq!(worktree_head(url).as_deref(), Some(base.as_str()));
+        assert_eq!(
+            checkout_git(root, &["branch", "--list", "dependabot/test"])
+                .await
+                .unwrap(),
+            ""
+        );
+        pr.head_ref_oid = base;
+        assert!(checkout_pr_head(root, url, &pr).await.is_err());
+    }
 }
 
 /* ---------- commands ---------- */

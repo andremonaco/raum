@@ -80,7 +80,7 @@ const RATE_LIMIT_SLACK: Duration = Duration::from_secs(5);
 
 /// gh's stdout/stderr plus whether it exited zero.
 #[derive(Debug, Clone)]
-pub(super) struct GhOut {
+pub(crate) struct GhOut {
     pub stdout: String,
     pub stderr: String,
     pub ok: bool,
@@ -108,8 +108,22 @@ fn slots() -> &'static Semaphore {
 /// Spawn `gh <args>` in `cwd` once a process slot is free. No side effects on
 /// the shared status or pause state — see [`run`] for that.
 async fn exec(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
+    let (mut cmd, _slot) = prepare(cwd, args).await?;
+    output(&mut cmd, args).await
+}
+
+async fn prepare(
+    cwd: &Path,
+    args: &[&str],
+) -> Result<
+    (
+        tokio::process::Command,
+        tokio::sync::SemaphorePermit<'static>,
+    ),
+    String,
+> {
     let bin = gh_binary().ok_or_else(|| "gh not found on PATH".to_string())?;
-    let _slot = slots()
+    let slot = slots()
         .acquire()
         .await
         .map_err(|e| format!("gh process gate: {e}"))?;
@@ -120,7 +134,10 @@ async fn exec(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1")
         .kill_on_drop(true);
+    Ok((cmd, slot))
+}
 
+async fn output(cmd: &mut tokio::process::Command, args: &[&str]) -> Result<GhOut, String> {
     let out = match tokio::time::timeout(GH_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err(format!("gh {}: {e}", args.join(" "))),
@@ -144,12 +161,29 @@ async fn exec(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
 /// as `Ok` with `ok == false` so callers can inspect stderr. A failure that
 /// says the token is bad or the rate limit is hit updates the shared state
 /// every poller reads.
-pub(super) async fn run(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
-    let out = exec(cwd, args).await?;
+pub(crate) async fn run(cwd: &Path, args: &[&str]) -> Result<GhOut, String> {
+    Ok(record_failure(cwd, exec(cwd, args).await?))
+}
+
+/// Run a side effect only if it is still authorized once a process slot is
+/// available. A revoked request never spawns a child.
+pub(super) async fn run_if(
+    cwd: &Path,
+    args: &[&str],
+    allowed: impl FnOnce() -> Result<bool, String>,
+) -> Result<Option<GhOut>, String> {
+    let (mut cmd, _slot) = prepare(cwd, args).await?;
+    if !allowed()? {
+        return Ok(None);
+    }
+    Ok(Some(record_failure(cwd, output(&mut cmd, args).await?)))
+}
+
+fn record_failure(cwd: &Path, out: GhOut) -> GhOut {
     if !out.ok {
         note_failure(cwd, classify_failure(&out.stderr));
     }
-    Ok(out)
+    out
 }
 
 /// True for the one non-zero exit that is not an error: `gh pr view` on a

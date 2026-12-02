@@ -38,6 +38,7 @@ pub(super) const PANE_CONTEXT_IDLE_REFRESH_MS: u64 = 5_000;
 // Public surface — the same names that used to live at the root of
 // `commands::terminal` so `lib.rs`, `agent_hydrate.rs`, `worktree.rs`,
 // `project.rs`, and `state.rs` keep resolving without edits.
+pub(crate) use background::spawn_background;
 pub use background::terminal_spawn_background;
 pub(crate) use entry::emit_terminal_session_upserted;
 pub use external::terminal_open_external;

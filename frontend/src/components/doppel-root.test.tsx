@@ -1,0 +1,585 @@
+/**
+ * Doppel's always-on parts: they live at the app root, so the shortcut and
+ * the toasts work whatever the sidebar is doing; the arrival toast carries
+ * the card and only interrupts for what is worth it, a return after a long
+ * absence gets one briefing, and a project's first look arrives with the
+ * face reacting.
+ */
+import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onMount } from "solid-js";
+
+const invoke = vi.fn(async (..._args: unknown[]): Promise<unknown> => null);
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...a: unknown[]) => invoke(...a),
+  Channel: class {},
+}));
+/** The last handler registered per event, so a test can emit one. */
+const listeners = new Map<string, (ev: { payload: unknown }) => void>();
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, cb: (ev: { payload: unknown }) => void) => {
+    listeners.set(name, cb);
+    return () => {
+      if (listeners.get(name) === cb) listeners.delete(name);
+    };
+  },
+}));
+const toast = vi.fn();
+const dismiss = vi.fn();
+vi.mock("solid-sonner", () => ({
+  toast: Object.assign((...a: unknown[]) => toast(...a), {
+    dismiss: (...a: unknown[]) => dismiss(...a),
+  }),
+}));
+
+import {
+  DoppelBriefingToast,
+  DoppelFirstLookToast,
+  DoppelFixToast,
+  DoppelRoot,
+  DoppelToast,
+} from "./doppel-root";
+import {
+  DOPPEL_AWAY_MS,
+  type DoppelBriefing,
+  __resetDoppelForTests,
+  __setDoppelViewForTests,
+  doppelBriefing,
+  doppelInbox,
+  doppelReaction,
+  markDoppelFirstLookStarted,
+  openDoppelInbox,
+} from "../lib/doppel";
+import { doppelItem as item, doppelViewFixture as view } from "../lib/doppel.testkit";
+import { KeymapProvider, useKeymap } from "../lib/keymapContext";
+import { sidebarHidden, toggleSidebarHidden } from "../lib/sidebarVisibility";
+import { type ProjectListItem, setActiveProjectSlug, setProjects } from "../stores/projectStore";
+
+const PROJECT: ProjectListItem = {
+  slug: "p",
+  name: "Project",
+  color: "#888",
+  sigil: "α",
+  rootPath: "/repo",
+  inRepoSettings: false,
+  hasRaumToml: false,
+  hidden: false,
+};
+const OTHER: ProjectListItem = { ...PROJECT, slug: "q", name: "Other", sigil: "β" };
+
+const called = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
+/** The component the last toast was asked to render. */
+const lastToast = () => toast.mock.calls.at(-1)?.[0] as (() => unknown) | undefined;
+
+beforeEach(() => {
+  setProjects([PROJECT, OTHER]);
+  setActiveProjectSlug("p");
+  // The fixtures have never been looked at; only the first-look tests want
+  // that to start one.
+  markDoppelFirstLookStarted("p");
+  markDoppelFirstLookStarted("q");
+});
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  __resetDoppelForTests();
+  invoke.mockReset();
+  invoke.mockImplementation(async () => null);
+  toast.mockClear();
+  dismiss.mockClear();
+  if (sidebarHidden()) toggleSidebarHidden();
+});
+
+describe("<DoppelRoot> arrival toast", () => {
+  it("toasts a new risk once, never what was there when it loaded", async () => {
+    __setDoppelViewForTests(view({ items: [item({ id: "old111", kind: "risk" })] }));
+    render(() => <DoppelRoot />);
+    expect(toast).not.toHaveBeenCalled();
+    __setDoppelViewForTests(
+      view({
+        unseen: 1,
+        items: [item({ id: "old111", kind: "risk" }), item({ id: "new111", kind: "risk" })],
+      }),
+    );
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    expect(toast.mock.calls[0]![1]).toMatchObject({ id: "doppel-new" });
+    // The same view again says nothing.
+    __setDoppelViewForTests(
+      view({
+        unseen: 1,
+        running: true,
+        items: [item({ id: "old111", kind: "risk" }), item({ id: "new111", kind: "risk" })],
+      }),
+    );
+    await Promise.resolve();
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not interrupt for ideas, plans and loose ends", async () => {
+    __setDoppelViewForTests(view());
+    render(() => <DoppelRoot />);
+    __setDoppelViewForTests(
+      view({
+        unseen: 3,
+        items: [
+          item({ id: "aaaaaa", watch: "ideas", kind: "next" }),
+          item({ id: "bbbbbb", watch: "dependencies", kind: "next" }),
+          item({ id: "cccccc" }),
+        ],
+      }),
+    );
+    await Promise.resolve();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("toasts Doppel answering you, not its own notes", async () => {
+    __setDoppelViewForTests(view({ thread: [{ seq: 1, atMs: 1, role: "user", text: "why?" }] }));
+    render(() => <DoppelRoot />);
+    __setDoppelViewForTests(
+      view({
+        thread: [
+          { seq: 1, atMs: 1, role: "user", text: "why?" },
+          { seq: 2, atMs: 2, role: "doppel", text: "Because the deploy failed." },
+        ],
+      }),
+    );
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    __setDoppelViewForTests(
+      view({
+        thread: [
+          { seq: 1, atMs: 1, role: "user", text: "why?" },
+          { seq: 2, atMs: 2, role: "doppel", text: "Because the deploy failed." },
+          { seq: 3, atMs: 3, role: "doppel", text: "I studied the project." },
+        ],
+      }),
+    );
+    await Promise.resolve();
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays quiet while the inbox is open", async () => {
+    __setDoppelViewForTests(view());
+    render(() => <DoppelRoot />);
+    openDoppelInbox();
+    __setDoppelViewForTests(view({ items: [item({ kind: "risk" })] }));
+    await Promise.resolve();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("carries the card: project, title, the recommended action with its cost, and Open", async () => {
+    __setDoppelViewForTests(view());
+    render(() => <DoppelRoot />);
+    const risk = item({ kind: "risk", watch: "ci", title: "CI is red on main" });
+    __setDoppelViewForTests(view({ items: [risk] }));
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    cleanup();
+    render(() => <>{lastToast()?.()}</>);
+    expect(screen.getByTestId("doppel-toast").textContent).toContain("Project");
+    expect(screen.getByTestId("doppel-toast-label").textContent).toBe("Doppel · ship · risk");
+    expect(screen.getByTestId("doppel-toast-text").textContent).toBe("CI is red on main");
+    expect(screen.getByTestId("doppel-toast-primary").textContent).toBe("Investigate · read-only");
+    await fireEvent.click(screen.getByTestId("doppel-toast-primary"));
+    await waitFor(() =>
+      expect(called("doppel_research")).toEqual([{ projectSlug: "p", id: "ab12cd" }]),
+    );
+    await waitFor(() => expect(dismiss).toHaveBeenCalledWith("doppel-new"));
+  });
+});
+
+describe("<DoppelToast>", () => {
+  it("opens the inbox on every project for a card from another project", async () => {
+    if (!sidebarHidden()) toggleSidebarHidden();
+    const there = item({ id: "ffffff", kind: "risk", watch: "deployments" });
+    __setDoppelViewForTests(view({ projectSlug: "q", items: [there] }));
+    render(() => (
+      <DoppelToast pick={{ kind: "item", slug: "q", item: there, more: 1 }} toastId="t" />
+    ));
+    expect(screen.getByTestId("doppel-toast").textContent).toContain("Other");
+    expect(screen.getByTestId("doppel-toast-label").textContent).toBe(
+      "Doppel · operate · risk · +1 more",
+    );
+    await fireEvent.click(screen.getByTestId("doppel-toast-open"));
+    expect(doppelInbox()).toEqual({
+      open: true,
+      mode: "inbox",
+      focusComposer: false,
+      scope: "all",
+    });
+    // The inbox hangs from the face in the top row: the sidebar stays as it was.
+    expect(sidebarHidden()).toBe(true);
+    expect(dismiss).toHaveBeenCalledWith("t");
+  });
+
+  it("recommends nothing once the card was taken up meanwhile", () => {
+    const taken = item({ kind: "risk", status: "claimed" });
+    __setDoppelViewForTests(view({ items: [taken] }));
+    render(() => (
+      <DoppelToast
+        pick={{ kind: "item", slug: "p", item: { ...taken, status: "open" }, more: 0 }}
+        toastId="t"
+      />
+    ));
+    expect(screen.queryByTestId("doppel-toast-primary")).toBeNull();
+    expect(screen.getByTestId("doppel-toast-open")).toBeTruthy();
+  });
+
+  it("shows the gist of an answer and what it is about", async () => {
+    __setDoppelViewForTests(view({ items: [item()] }));
+    render(() => (
+      <DoppelToast
+        pick={{
+          kind: "message",
+          slug: "p",
+          message: { seq: 2, atMs: 2, role: "doppel", text: "Investigation finished.\nLong…" },
+          about: "Cover the retry path with a test",
+        }}
+        toastId="t"
+      />
+    ));
+    expect(screen.getByTestId("doppel-toast-label").textContent).toBe(
+      "Doppel · re: Cover the retry path with a test",
+    );
+    expect(screen.getByTestId("doppel-toast-text").textContent).toBe("Investigation finished.");
+    await fireEvent.click(screen.getByTestId("doppel-toast-open"));
+    expect(doppelInbox()).toMatchObject({ open: true, scope: "project" });
+  });
+});
+
+describe("<DoppelRoot> shortcut", () => {
+  const Press: (p: { action: string }) => null = (p) => {
+    const keymap = useKeymap();
+    onMount(() => keymap.dispatch(p.action));
+    return null;
+  };
+
+  it("opens the inbox with the cursor in the message box, even with the sidebar hidden", () => {
+    if (!sidebarHidden()) toggleSidebarHidden();
+    __setDoppelViewForTests(view());
+    render(() => (
+      <KeymapProvider initial={[]} initialDefaults={[]}>
+        <DoppelRoot />
+        <Press action="open-doppel" />
+      </KeymapProvider>
+    ));
+    expect(doppelInbox()).toEqual({
+      open: true,
+      mode: "inbox",
+      focusComposer: true,
+      scope: "project",
+    });
+    expect(sidebarHidden()).toBe(true);
+  });
+
+  it("does nothing before the active project's Doppel has loaded", () => {
+    render(() => (
+      <KeymapProvider initial={[]} initialDefaults={[]}>
+        <DoppelRoot />
+        <Press action="open-doppel" />
+      </KeymapProvider>
+    ));
+    expect(doppelInbox().open).toBe(false);
+  });
+});
+
+describe("<DoppelRoot> the face reacts", () => {
+  it("perks up when something urgent arrives, and cheers when a card was handled", async () => {
+    const working = item({ id: "fix111", status: "claimed" });
+    __setDoppelViewForTests(view({ items: [working] }));
+    render(() => <DoppelRoot />);
+    expect(doppelReaction()).toBeNull();
+    __setDoppelViewForTests(view({ items: [working, item({ id: "risk11", kind: "risk" })] }));
+    await waitFor(() => expect(doppelReaction()?.kind).toBe("perk"));
+    __setDoppelViewForTests(
+      view({
+        items: [item({ id: "risk11", kind: "risk" })],
+        closed: [{ ...working, status: "done" }],
+      }),
+    );
+    await waitFor(() => expect(doppelReaction()?.kind).toBe("cheer"));
+  });
+});
+
+const NOW_MS = Date.now();
+const briefing = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
+  sinceMs: NOW_MS - 2 * DOPPEL_AWAY_MS,
+  untilMs: NOW_MS,
+  looks: 12,
+  costMicros: 40_000,
+  raised: [],
+  handled: [],
+  merged: [],
+  checked: ["pull_requests", "ci", "issues"],
+  blind: [],
+  ...over,
+});
+
+/** The backend side of presence: when the user left, and what happened since. */
+function backend(opts: { since: number | null; briefing?: DoppelBriefing | null }) {
+  invoke.mockImplementation(async (cmd: unknown) => {
+    if (cmd === "doppel_briefing_since") return opts.since;
+    if (cmd === "doppel_briefing") return opts.briefing ?? null;
+    return null;
+  });
+}
+
+describe("<DoppelRoot> while you were away", () => {
+  it("tells the backend when the window loses and regains focus", async () => {
+    backend({ since: null });
+    render(() => <DoppelRoot />);
+    invoke.mockClear();
+    window.dispatchEvent(new Event("blur"));
+    await waitFor(() => expect(called("doppel_presence")).toEqual([{ focused: false }]));
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() =>
+      expect(called("doppel_presence")).toEqual([{ focused: false }, { focused: true }]),
+    );
+    // When the user left is asked before the return is reported.
+    const order = invoke.mock.calls.map((c) => c[0]);
+    expect(order.indexOf("doppel_briefing_since")).toBeLessThan(
+      order.lastIndexOf("doppel_presence"),
+    );
+  });
+
+  it("shows one briefing on coming back after a long absence, reward first", async () => {
+    __setDoppelViewForTests(view({ items: [item({ kind: "risk", title: "CI is red on main" })] }));
+    const b = briefing({
+      handled: [
+        {
+          projectSlug: "p",
+          id: "h1",
+          title: "Bump tauri for the CSP fix",
+          kind: "risk",
+          status: "done",
+        },
+      ],
+      raised: [
+        {
+          projectSlug: "p",
+          id: "ab12cd",
+          title: "CI is red on main",
+          kind: "risk",
+          status: "open",
+        },
+      ],
+    });
+    backend({ since: b.sinceMs, briefing: b });
+    render(() => <DoppelRoot />);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() =>
+      expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(1),
+    );
+    expect(called("doppel_briefing")).toEqual([{ projectSlug: null, sinceMs: b.sinceMs }]);
+    expect(doppelBriefing()).toEqual(b);
+    expect(doppelReaction()?.kind).toBe("cheer");
+    // Focus flickering again does not repeat it for the same absence.
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(1);
+
+    cleanup();
+    render(() => <DoppelBriefingToast briefing={b} toastId="b" />);
+    const shown = screen.getByTestId("doppel-briefing-toast");
+    expect(shown.textContent).toContain("While you were away · 1h");
+    const handled = screen.getByTestId("doppel-briefing-handled");
+    const needs = screen.getByTestId("doppel-briefing-needs");
+    // What it handled comes before what needs you.
+    expect(handled.compareDocumentPosition(needs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(handled.textContent).toContain("Handled 1");
+    expect(needs.textContent).toContain("1 new needs you");
+    expect(screen.getByTestId("doppel-briefing-checked").textContent).toBe(
+      "Checked pull requests, CI and issues.",
+    );
+    expect(screen.getByTestId("doppel-briefing-cost").textContent).toBe("12 looks · $0.04");
+    // The card that needs you carries its one action.
+    expect(screen.getByTestId("doppel-briefing-action").textContent).toBe(
+      "Investigate · read-only",
+    );
+    await fireEvent.click(screen.getByTestId("doppel-briefing-open"));
+    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", scope: "project" });
+  });
+
+  it("says in one quiet line when nothing needed you, and nothing at all for a short absence", async () => {
+    backend({ since: NOW_MS - 60_000, briefing: briefing() });
+    render(() => <DoppelRoot />);
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(called("doppel_briefing")).toHaveLength(0);
+    cleanup();
+
+    const quiet = briefing();
+    backend({ since: quiet.sinceMs, briefing: quiet });
+    render(() => <DoppelRoot />);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() =>
+      expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(1),
+    );
+    const options = toast.mock.calls.find((c) => c[1]?.id === "doppel-briefing")![1];
+    expect(options.duration).toBeLessThan(10_000);
+    cleanup();
+    render(() => <DoppelBriefingToast briefing={quiet} toastId="b" />);
+    expect(screen.getByTestId("doppel-briefing-quiet").textContent).toBe("Nothing needed you.");
+    expect(screen.queryByTestId("doppel-briefing-open")).toBeNull();
+  });
+
+  it("stays silent when Doppel did nothing at all while you were away", async () => {
+    const idle = briefing({ looks: 0, checked: [], costMicros: 0 });
+    backend({ since: idle.sinceMs, briefing: idle });
+    render(() => <DoppelRoot />);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(called("doppel_briefing")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(0);
+    expect(doppelBriefing()).toBeNull();
+  });
+});
+
+describe("<DoppelRoot> first look", () => {
+  it("looks at a project it has never looked at, once, and presents what it found", async () => {
+    localStorage.clear();
+    __resetDoppelForTests();
+    const found = item({ kind: "risk", watch: "ci", title: "CI is red on main" });
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_run_now") {
+        // The look ran: the next fetch has its result.
+        __setDoppelViewForTests(
+          view({
+            items: [found],
+            lastRun: {
+              atMs: 1,
+              strong: false,
+              model: "m",
+              durationMs: 1,
+              outcome: "changed",
+              added: 1,
+              resolved: 0,
+            },
+          }),
+        );
+        return null;
+      }
+      if (cmd === "doppel_get") return null;
+      return null;
+    });
+    __setDoppelViewForTests(view());
+    render(() => <DoppelRoot />);
+    await waitFor(() =>
+      expect(called("doppel_run_now")).toEqual([{ projectSlug: "p", firstLook: true }]),
+    );
+    await waitFor(() => expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-new")).toBe(true));
+    expect(doppelReaction()?.kind).toBe("perk");
+    // Never twice, even when the view comes back without a look.
+    __setDoppelViewForTests(view({ items: [found] }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(called("doppel_run_now")).toHaveLength(1);
+    expect(localStorage.getItem("raum:doppel-first-look:p")).toBe("1");
+
+    cleanup();
+    const last = toast.mock.calls
+      .filter((c) => c[1]?.id === "doppel-new")
+      .at(-1)![0] as () => unknown;
+    render(() => <>{last()}</>);
+    expect(screen.getByTestId("doppel-first-look").textContent).toContain(
+      "Doppel had a first look at Project",
+    );
+    expect(screen.getByTestId("doppel-first-look-text").textContent).toContain(
+      "Found 1 thing nobody is handling.",
+    );
+    expect(screen.getByTestId("doppel-first-look-primary").textContent).toBe(
+      "Investigate · read-only",
+    );
+  });
+
+  it("waits for a look that was already running before presenting it", async () => {
+    localStorage.clear();
+    __resetDoppelForTests();
+    invoke.mockImplementation(async (cmd: unknown) => {
+      // A heartbeat got there first: "look now" returns while it still runs.
+      if (cmd === "doppel_run_now") __setDoppelViewForTests(view({ running: true }));
+      return null;
+    });
+    __setDoppelViewForTests(view());
+    render(() => <DoppelRoot />);
+    await waitFor(() => expect(called("doppel_run_now")).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-new")).toBe(false);
+    __setDoppelViewForTests(view({ running: false, checkedAtMs: { ci: Date.now() } }));
+    await waitFor(
+      () => expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-new")).toBe(true),
+      { timeout: 3000 },
+    );
+    expect(doppelReaction()?.kind).toBe("cheer");
+  });
+
+  it("only looks at the active project, and not while Doppel is off or paused", async () => {
+    localStorage.clear();
+    __resetDoppelForTests();
+    __setDoppelViewForTests(view({ projectSlug: "q" }));
+    __setDoppelViewForTests(view({ projectSlug: "p", paused: true }));
+    render(() => <DoppelRoot />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(called("doppel_run_now")).toHaveLength(0);
+  });
+
+  it("says what nothing covers when the first look found nothing", () => {
+    __setDoppelViewForTests(view({ checkedAtMs: { ci: Date.now() } }));
+    render(() => <DoppelFirstLookToast slug="p" toastId="t" />);
+    expect(screen.getByTestId("doppel-first-look-text").textContent).toContain(
+      "Nothing needs you right now. All clear · checked CI just now.",
+    );
+    expect(screen.queryByTestId("doppel-first-look-primary")).toBeNull();
+  });
+});
+
+describe("<DoppelRoot> fixes Doppel starts on its own", () => {
+  const started = (auto: boolean) => ({
+    projectSlug: "p",
+    itemId: "ab12cd",
+    sessionId: "raum-codex-7",
+    worktreePath: "/wt",
+    branch: "doppel/retry-test-1a2b",
+    auto,
+  });
+
+  it("points the agent on its way, clicked or on its own", async () => {
+    __setDoppelViewForTests(view({ items: [item()] }));
+    render(() => <DoppelRoot />);
+    await waitFor(() => expect(listeners.has("doppel-fix-started")).toBe(true));
+    expect(doppelReaction()).toBeNull();
+    listeners.get("doppel-fix-started")!({ payload: started(false) });
+    expect(doppelReaction()?.kind).toBe("send");
+    const first = doppelReaction();
+    listeners.get("doppel-fix-started")!({ payload: started(true) });
+    // A fresh reaction each time, so the second plays too.
+    expect(doppelReaction()).not.toBe(first);
+    expect(doppelReaction()?.kind).toBe("send");
+  });
+
+  it("says so once, with the way to watch it; a clicked fix needs no toast", async () => {
+    __setDoppelViewForTests(
+      view({ items: [item({ status: "claimed", claimedBy: "raum-codex-7" })] }),
+    );
+    render(() => <DoppelRoot />);
+    await waitFor(() => expect(listeners.has("doppel-fix-started")).toBe(true));
+    listeners.get("doppel-fix-started")!({ payload: started(false) });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-fix")).toBe(false);
+    listeners.get("doppel-fix-started")!({ payload: started(true) });
+    await waitFor(() => expect(toast.mock.calls.some((c) => c[1]?.id === "doppel-fix")).toBe(true));
+    expect(called("doppel_get")).toContainEqual({ projectSlug: "p" });
+  });
+
+  it("names the card and the branch, and says when the session is gone", async () => {
+    __setDoppelViewForTests(
+      view({ items: [item({ status: "claimed", claimedBy: "raum-codex-7", dispatched: true })] }),
+    );
+    render(() => <DoppelFixToast started={started(true)} toastId="f" />);
+    const shown = screen.getByTestId("doppel-fix-toast");
+    expect(shown.textContent).toContain("Doppel started a fix on its own");
+    expect(shown.textContent).toContain("Project · Cover the retry path with a test");
+    expect(shown.textContent).toContain("doppel/retry-test-1a2b");
+    await fireEvent.click(screen.getByTestId("doppel-fix-show"));
+    expect(shown.textContent).toContain("That session is no longer running.");
+  });
+});

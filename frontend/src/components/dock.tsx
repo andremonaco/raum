@@ -38,6 +38,7 @@ import {
   type TerminalRecord,
 } from "../stores/terminalStore";
 import { AlertCircleIcon, CheckIcon, HARNESS_ICONS, LoaderIcon } from "./icons";
+import { DoppelSessionMark, doppelAttribution, doppelItemForSessions } from "./doppel-session-mark";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
 
 // ── Relative timestamp helpers ────────────────────────────────────────────────
@@ -215,6 +216,16 @@ export const Dock: Component<DockProps> = (props) => {
     );
   });
 
+  // Sessions Doppel started run in the background with no pane, so they
+  // are orphans too — but not survivors of a restart. They sit with the
+  // other chips, attributed; only the rest are grouped as "Recovered".
+  const doppelOrphans = createMemo(() =>
+    orphanRecords().filter((r) => doppelItemForSessions([r.session_id])),
+  );
+  const recoveredOrphans = createMemo(() =>
+    orphanRecords().filter((r) => !doppelItemForSessions([r.session_id])),
+  );
+
   return (
     <Show when={minimizedCells().length > 0 || orphanRecords().length > 0}>
       <div
@@ -224,13 +235,14 @@ export const Dock: Component<DockProps> = (props) => {
         <For each={minimizedCells()}>
           {(cell) => <DockChip cell={cell} tick={tick()} onRestore={props.onRestore} />}
         </For>
-        <Show when={orphanRecords().length > 0}>
+        <For each={doppelOrphans()}>{(record) => <OrphanChip record={record} />}</For>
+        <Show when={recoveredOrphans().length > 0}>
           {/* Set the recovered survivors visually apart from deliberately
-              minimized chips: a thin divider (only when minimized chips
+              minimized chips: a thin divider (only when other chips
               precede them) plus a small "Recovered" group label so the run of
               dashed-warning chips reads as "these came back after a restart",
               not "you stashed these here". */}
-          <Show when={minimizedCells().length > 0}>
+          <Show when={minimizedCells().length + doppelOrphans().length > 0}>
             <span class="h-4 w-px shrink-0 bg-border" aria-hidden />
           </Show>
           <span
@@ -240,7 +252,7 @@ export const Dock: Component<DockProps> = (props) => {
             Recovered
           </span>
         </Show>
-        <For each={orphanRecords()}>{(record) => <OrphanChip record={record} />}</For>
+        <For each={recoveredOrphans()}>{(record) => <OrphanChip record={record} />}</For>
       </div>
     </Show>
   );
@@ -274,6 +286,9 @@ const DockChip: Component<DockChipProps> = (props) => {
   };
 
   const label = () => props.cell.title ?? props.cell.kind;
+  const doppelItem = createMemo(() =>
+    doppelItemForSessions(props.cell.tabs.map((t) => t.sessionId)),
+  );
 
   const tabCount = () => props.cell.tabs.length;
 
@@ -297,6 +312,7 @@ const DockChip: Component<DockChipProps> = (props) => {
         title={`Restore ${label()}`}
       >
         <Icon />
+        <DoppelSessionMark item={doppelItem()} />
         <DockStateIndicator state={state()} reliability={reliability()} />
         <Show when={snippet()}>
           <span class="min-w-0 truncate font-mono text-[10px] text-foreground-subtle">
@@ -326,6 +342,9 @@ const DockChip: Component<DockChipProps> = (props) => {
             <div class="mt-1 min-w-0 space-y-0.5 overflow-hidden border-t border-border pt-1">
               {tooltipSnippet()}
             </div>
+          </Show>
+          <Show when={doppelItem()}>
+            {(item) => <p class="text-[9px] text-foreground-subtle">{doppelAttribution(item())}</p>}
           </Show>
           <Show when={timestamp()}>
             <p class="text-[9px] text-foreground-dim">{timestamp()}</p>
@@ -384,6 +403,7 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
   const exited = (): boolean => props.record.dead === true;
   const deadLabel = (): string =>
     props.record.recoverable_after_reboot === true ? "resumable" : "exited";
+  const doppelItem = createMemo(() => doppelItemForSessions([props.record.session_id]));
 
   const onAdopt = (): void => {
     const {
@@ -468,7 +488,11 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
         // Dashed, warning-tinted ring marks these as recovered survivors, not
         // chips the user deliberately minimized (those carry a solid surface
         // and no border). Keep the same height/radius so the strip stays tidy.
-        class="group flex h-6 max-w-56 shrink-0 items-center rounded-md border border-dashed border-warning/50 bg-surface-raised text-[10px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+        // A session Doppel started is no survivor: it gets the plain chip and
+        // its attribution instead.
+        class="group flex h-6 max-w-56 shrink-0 items-center rounded-md bg-surface-raised text-[10px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+        classList={{ "border border-dashed border-warning/50": !doppelItem() }}
+        data-testid="dock-orphan-chip"
       >
         <button
           type="button"
@@ -477,6 +501,7 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
           title="Restore to grid"
         >
           <Icon />
+          <DoppelSessionMark item={doppelItem()} />
           <Show
             when={exited()}
             fallback={<DockStateIndicator state={state()} reliability={reliability()} />}
@@ -516,7 +541,8 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
           <div class="flex min-w-0 items-center gap-1.5">
             <Icon />
             <span class="min-w-0 flex-1 truncate font-medium">
-              {orphanLabel(props.record)} — recovered, not in grid
+              {orphanLabel(props.record)} — {doppelItem() ? "in the background" : "recovered"}, not
+              in grid
             </span>
             <Show when={exited()} fallback={<DockStateLabel state={state()} />}>
               <span class="ml-auto text-[9px] uppercase tracking-wide text-foreground-subtle">
@@ -524,6 +550,9 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
               </span>
             </Show>
           </div>
+          <Show when={doppelItem()}>
+            {(item) => <p class="text-[9px] text-foreground-subtle">{doppelAttribution(item())}</p>}
+          </Show>
           <p class="text-[9px] text-foreground-dim">
             Click to restore into the grid; × then confirm to kill
           </p>

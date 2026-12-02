@@ -1,0 +1,1157 @@
+//! Doppel — the per-project gap ledger kept by a cheap background observer.
+//!
+//! This module is the IPC surface; [`service`] owns triggers and observer
+//! runs, and `raum_core::doppel` owns the model, the ledger rules, the prompt
+//! and the per-harness headless command lines.
+//!
+//! The frontend reads one [`DoppelView`] per project (`doppel_get`) and
+//! re-reads it on every `doppel-changed` event.
+
+pub mod briefing;
+pub mod dispatch;
+pub mod reach;
+pub mod service;
+pub mod watch;
+
+use raum_core::ConfigStore;
+use raum_core::agent::AgentKind;
+use raum_core::config::{
+    Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
+};
+use raum_core::doppel::Tempo;
+use raum_core::doppel::harness::harness_for;
+use raum_core::doppel::sources::{SourceState, SourceView};
+use raum_core::doppel::{
+    DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, ProbeStatus, Rule, RunRecord,
+    ThreadMessage, ThreadRole, default_observer_model,
+};
+use raum_core::harness::ModelOverride;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+
+pub use service::{DOPPEL_CHANGED_EVENT, DoppelService, Research, RunSkip, Trigger};
+
+use crate::state::AppHandleState;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Closed items stay visible in the "closed" fold this long.
+const CLOSED_VISIBLE_MS: u64 = 2 * DAY_MS;
+/// Thread messages sent to the webview.
+const THREAD_VISIBLE: usize = 80;
+
+/// The knobs the thread's settings fold edits.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoppelSettings {
+    pub research: Autonomy,
+    pub fix: Autonomy,
+    pub observe: Autonomy,
+    pub auto_merge_dependabot: DependabotMerge,
+    pub heartbeat_minutes: u32,
+    pub ideas_days: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoppelView {
+    pub project_slug: String,
+    /// Global switch (`[doppel] enabled`).
+    pub enabled: bool,
+    /// Per-project pause.
+    pub paused: bool,
+    /// A look, a chat turn, a study or a reflection holds the project right
+    /// now (they take turns). What exactly is in `activity`.
+    pub running: bool,
+    /// Everything Doppel is doing for this project right now, oldest first:
+    /// the heartbeat's polling, probes and merges, looks, studies,
+    /// investigations, scouts and fixes being started. Empty when idle.
+    pub activity: Vec<DoppelActivity>,
+    /// How the project is being worked on — what Doppel's effort follows.
+    pub tempo: Tempo,
+    /// Percent of the user's plan in use as last reported by a harness run,
+    /// and whether Doppel is holding back its routine work because of it.
+    pub plan_used_percent: Option<u32>,
+    pub backing_off: bool,
+    /// What happened while the user was away, when they were away long
+    /// enough for that to be worth a sentence.
+    pub brief: Option<String>,
+    /// Cheap online research scouts run in the last 24 h (this project) and
+    /// the daily budget they share across projects.
+    pub scouts_today: usize,
+    pub daily_scout_cap: u32,
+    /// Item ids a stronger agent is investigating (`""` = the ideas look).
+    pub researching: Vec<String>,
+    /// Harness triage runs on. `None` when no harness is installed.
+    pub harness: Option<AgentKind>,
+    /// Triage model id, empty for the harness's own default.
+    pub model: String,
+    /// Harness and model of the stronger agent (also what "Fix" launches).
+    pub strong_harness: Option<AgentKind>,
+    pub strong_model: String,
+    /// Live items (open / claimed / landed), oldest first.
+    pub items: Vec<DoppelItem>,
+    /// Snoozed items, and items closed within the last two days, newest first.
+    pub closed: Vec<DoppelItem>,
+    pub rules: Vec<Rule>,
+    /// Newest messages of the conversation, oldest first.
+    pub thread: Vec<ThreadMessage>,
+    /// Open items the user has not seen — what lights the dot.
+    pub unseen: usize,
+    pub last_run: Option<RunRecord>,
+    pub last_beat_ms: u64,
+    pub runs_today: usize,
+    pub strong_runs_today: usize,
+    /// Sum of reported run costs in the last 24 h; `None` when the harness
+    /// does not report cost.
+    pub cost_today_usd: Option<f64>,
+    pub daily_run_cap: u32,
+    pub daily_strong_cap: u32,
+    /// Tokens (prompt + output) Doppel's own runs used in the last 24 h,
+    /// cheap looks and stronger-agent investigations separately.
+    pub tokens_today: u64,
+    pub strong_tokens_today: u64,
+    /// Tokens used in the last 24 h by sessions started from Doppel (a card's
+    /// ▶ or "Fix in a worktree", or Doppel on its own). Read off their
+    /// transcripts at the end of each turn.
+    pub dispatched_tokens_today: u64,
+    /// What Doppel knows about the project and the probes it observes with.
+    pub knowledge: Knowledge,
+    /// When each watch last got an answer, and the watches that could not
+    /// be read on the last heartbeat with the reason — so the inbox can
+    /// say what "all clear" covers and what it could not see.
+    pub checked_at_ms: std::collections::BTreeMap<String, u64>,
+    pub blind: std::collections::BTreeMap<String, String>,
+    /// What Doppel has concluded about this developer from how its reports
+    /// were taken. Shown, and forgettable one by one.
+    pub lessons: Vec<raum_core::doppel::Lesson>,
+    pub settings: DoppelSettings,
+    /// Instructions and switched-off watches that apply to every project.
+    pub global_instructions: Vec<String>,
+    pub global_muted: Vec<String>,
+    /// Watches the user switched off in several projects but not everywhere
+    /// — Doppel offers to make that global.
+    pub suggest_global_mute: Vec<String>,
+    /// Every source of this project — built-in watches, custom watches and
+    /// routines — with whether it runs and, if not, why. Health per source
+    /// is in `checked_at_ms` / `blind`, keyed by the same id.
+    pub sources: Vec<SourceView>,
+    /// The Doppel settings in force for this project and which file set
+    /// them (`settings` above are the global ones the settings fold edits).
+    pub project_config: ProjectDoppel,
+}
+
+/// The settings in force for one project after its overlays.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDoppel {
+    /// On globally and not switched off by `[doppel] enabled = false` here.
+    pub enabled: bool,
+    /// Paused by `[doppel] paused` in `project.toml` or `.raum.toml`.
+    pub paused: bool,
+    pub settings: DoppelSettings,
+    /// `local`, `repo`, `overridden` (key + file) and `ignored` (what
+    /// `.raum.toml` asked for and may not do).
+    #[serde(flatten)]
+    pub overlay: OverlayReport,
+}
+
+/// What the frontend needs to open a worktree + harness pane for an item.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixPlan {
+    pub branch: String,
+    pub prompt: String,
+    pub harness: AgentKind,
+    pub model: Option<ModelOverride>,
+}
+
+fn doppel_config(state: &AppHandleState) -> DoppelConfig {
+    state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|s| s.read_config().ok())
+        .map(|c| c.doppel)
+        .unwrap_or_default()
+}
+
+/// The Doppel settings in force for `slug`.
+pub(crate) fn config_for_project(store: &ConfigStore, slug: &str) -> DoppelConfig {
+    resolve_for_project(store, slug).0
+}
+
+/// Global `[doppel]`, then the project's own `[doppel]` in `project.toml`,
+/// then the committed one in `.raum.toml` (which may only make Doppel do
+/// less) — and what each overlay decided.
+pub(crate) fn resolve_for_project(
+    store: &ConfigStore,
+    slug: &str,
+) -> (DoppelConfig, OverlayReport) {
+    let global = store.read_config().map(|c| c.doppel).unwrap_or_default();
+    let project = store.read_project(slug).ok().flatten();
+    let repo = project
+        .as_ref()
+        .and_then(|p| store.read_raum_toml(&p.root_path).ok().flatten())
+        .and_then(|r| r.doppel);
+    let local = project.and_then(|p| p.doppel);
+    resolve_doppel_config(&global, local.as_ref(), repo.as_ref())
+}
+
+fn project_doppel_config(state: &AppHandleState, slug: &str) -> (DoppelConfig, OverlayReport) {
+    state
+        .config_store
+        .lock()
+        .ok()
+        .map(|store| resolve_for_project(&store, slug))
+        .unwrap_or_default()
+}
+
+fn settings_of(cfg: &DoppelConfig) -> DoppelSettings {
+    DoppelSettings {
+        research: cfg.research,
+        fix: cfg.fix,
+        observe: cfg.observe,
+        auto_merge_dependabot: cfg.auto_merge_dependabot,
+        heartbeat_minutes: cfg.heartbeat_minutes,
+        ideas_days: cfg.ideas_days,
+    }
+}
+
+fn project_default(state: &AppHandleState, slug: &str) -> Option<AgentKind> {
+    state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|s| s.effective_project(slug).ok().flatten())
+        .and_then(|p| p.agent_defaults.default)
+}
+
+fn update_config(state: &AppHandleState, f: impl FnOnce(&mut DoppelConfig)) -> Result<(), String> {
+    let store = state.config_store.lock().map_err(|e| e.to_string())?;
+    let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+    f(&mut cfg.doppel);
+    store.write_config(&cfg).map_err(|e| e.to_string())
+}
+
+fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> DoppelView {
+    // What the settings fold edits, and what is in force for this project.
+    let global = doppel_config(state);
+    let (cfg, overlay) = project_doppel_config(state, slug);
+    let default = project_default(state, slug);
+    let harness = service::resolve_observer_harness(&cfg, default);
+    let model = harness
+        .and_then(|k| {
+            cfg.model_for(k)
+                .cloned()
+                .or_else(|| default_observer_model(k))
+        })
+        .map(|m| m.model)
+        .unwrap_or_default();
+
+    let ledger = svc.ledger(slug);
+    let thread = svc.thread(slug, THREAD_VISIBLE);
+    let now = service::now_ms();
+    let day_ago = now.saturating_sub(DAY_MS);
+    let (mut items, mut closed): (Vec<DoppelItem>, Vec<DoppelItem>) = ledger
+        .items
+        .iter()
+        .filter(|i| i.status.is_live() || now.saturating_sub(i.updated_at_ms) <= CLOSED_VISIBLE_MS)
+        .cloned()
+        .partition(|i| i.status.is_live() && i.status != ItemStatus::Snoozed);
+    items.sort_by_key(|i| i.created_at_ms);
+    closed.sort_by_key(|i| std::cmp::Reverse(i.updated_at_ms));
+
+    let todays: Vec<&RunRecord> = ledger.runs.iter().filter(|r| r.at_ms >= day_ago).collect();
+    // Doppel's own runs plus the sessions it started.
+    let costs: Vec<f64> = todays
+        .iter()
+        .filter_map(|r| r.cost_usd)
+        .chain(
+            ledger
+                .items
+                .iter()
+                .filter(|i| i.dispatched && i.dispatch_at_ms >= day_ago)
+                .filter(|i| i.dispatch_cost_micros > 0)
+                .map(|i| i.dispatch_cost_micros as f64 / 1e6),
+        )
+        .collect();
+    let sources = raum_core::doppel::sources::source_views(
+        &cfg,
+        &SourceState::load(&svc.sources_path(slug)),
+        |watch| ledger.is_muted(watch),
+        watch::local_utc_offset(),
+    );
+    DoppelView {
+        project_slug: slug.to_string(),
+        enabled: global.enabled,
+        paused: ledger.paused,
+        running: svc.is_running(slug),
+        activity: svc.activity(slug),
+        tempo: ledger.tempo(now),
+        plan_used_percent: svc
+            .plan_use(harness)
+            .map(|used| (used * 100.0).round() as u32),
+        backing_off: svc.backing_off(&cfg, harness),
+        brief: return_brief(&ledger, now),
+        scouts_today: todays.iter().filter(|r| r.scout).count(),
+        daily_scout_cap: cfg.daily_scout_cap,
+        researching: svc.researching(slug),
+        harness,
+        model,
+        strong_harness: service::resolve_strong_harness(&cfg, default),
+        strong_model: cfg.strong.model.clone().unwrap_or_default(),
+        unseen: unseen(&ledger, &thread),
+        items,
+        closed,
+        rules: ledger.rules.clone(),
+        thread,
+        last_run: ledger.runs.last().cloned(),
+        last_beat_ms: ledger.last_beat_ms,
+        runs_today: todays
+            .iter()
+            .filter(|r| !r.strong && !r.scout && !r.study && !r.manual)
+            .count(),
+        strong_runs_today: todays.iter().filter(|r| r.strong).count(),
+        cost_today_usd: (!costs.is_empty()).then(|| costs.iter().sum()),
+        // This project's share of the shared budget, by tempo.
+        daily_run_cap: raum_core::doppel::budget_share(
+            cfg.daily_run_cap,
+            ledger.tempo(now),
+            &svc.tempos(state, now),
+            3,
+        ),
+        daily_strong_cap: cfg.daily_strong_cap,
+        dispatched_tokens_today: ledger
+            .items
+            .iter()
+            .filter(|i| i.dispatched && i.dispatch_at_ms >= day_ago)
+            .map(|i| i.dispatch_input_tokens + i.dispatch_output_tokens)
+            .sum(),
+        knowledge: ledger.knowledge.clone(),
+        lessons: ledger.lessons.clone(),
+        checked_at_ms: ledger.checked_at_ms.clone(),
+        blind: ledger.blind.clone(),
+        tokens_today: tokens(&todays, false),
+        strong_tokens_today: tokens(&todays, true),
+        suggest_global_mute: suggest_global_mute(state, svc, &global),
+        global_instructions: global.instructions.clone(),
+        global_muted: global.muted.clone(),
+        settings: settings_of(&global),
+        sources,
+        project_config: ProjectDoppel {
+            enabled: cfg.enabled,
+            paused: cfg.paused,
+            settings: settings_of(&cfg),
+            overlay,
+        },
+    }
+}
+
+/// Everything that arrived since the inbox was last opened and that the
+/// user would want to know about: new cards, Doppel's replies and reports,
+/// and health checks waiting for a yes or no.
+fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize {
+    let since = ledger.seen_at_ms;
+    let said = thread
+        .iter()
+        .filter(|m| m.role == ThreadRole::Doppel && m.at_ms > since)
+        .count();
+    let asked = ledger
+        .knowledge
+        .probes
+        .iter()
+        .filter(|p| p.status == ProbeStatus::Proposed && p.created_at_ms > since)
+        .count();
+    ledger.unseen_count() + said + asked
+}
+
+/// Away for at least this long before a return brief is worth showing.
+const BRIEF_AFTER_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// One sentence on what happened since the user last opened the inbox.
+/// Deterministic — counted from the ledger, no model involved.
+fn return_brief(ledger: &raum_core::doppel::Ledger, now: u64) -> Option<String> {
+    let since = ledger.seen_at_ms;
+    if since == 0 || now.saturating_sub(since) < BRIEF_AFTER_MS {
+        return None;
+    }
+    let count = |f: &dyn Fn(&DoppelItem) -> bool| ledger.items.iter().filter(|i| f(i)).count();
+    let new = count(&|i| i.status == ItemStatus::Open && i.created_at_ms > since);
+    let on_it = count(&|i| i.status == ItemStatus::Claimed && i.updated_at_ms > since);
+    let done = count(&|i| i.status == ItemStatus::Done && i.updated_at_ms > since);
+    let scouted = ledger
+        .scouted
+        .values()
+        .filter(|s| s.last_ms > since)
+        .count();
+    let probes_changed = ledger
+        .knowledge
+        .probes
+        .iter()
+        .filter(|p| p.last_run_ms > since && p.last_exit.is_some_and(|c| c != 0))
+        .count();
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut parts = Vec::new();
+    if new > 0 {
+        parts.push(plural(new, "new thing for you", "new things for you"));
+    }
+    if done > 0 {
+        parts.push(plural(done, "item got handled", "items got handled"));
+    }
+    if on_it > 0 {
+        parts.push(plural(on_it, "is being worked on", "are being worked on"));
+    }
+    if probes_changed > 0 {
+        parts.push(plural(
+            probes_changed,
+            "probe is failing",
+            "probes are failing",
+        ));
+    }
+    if scouted > 0 {
+        parts.push(format!(
+            "I researched {}",
+            plural(scouted, "dependency", "dependencies")
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let hours = now.saturating_sub(since) / (60 * 60 * 1000);
+    let away = if hours >= 48 {
+        format!("{} days", hours / 24)
+    } else {
+        format!("{hours} hours")
+    };
+    Some(format!(
+        "Since you were last here ({away} ago): {}.",
+        parts.join(", ")
+    ))
+}
+
+fn tokens(runs: &[&RunRecord], strong: bool) -> u64 {
+    runs.iter()
+        .filter(|r| r.strong == strong)
+        .map(|r| r.input_tokens + r.output_tokens)
+        .sum()
+}
+
+/// Watches muted by a project instruction in at least two projects and not
+/// yet muted everywhere.
+fn suggest_global_mute(
+    state: &AppHandleState,
+    svc: &DoppelService,
+    cfg: &DoppelConfig,
+) -> Vec<String> {
+    let slugs = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|s| s.list_project_slugs().ok())
+        .unwrap_or_default();
+    let ledgers: Vec<_> = slugs.iter().map(|slug| svc.ledger(slug)).collect();
+    // Built-ins, and custom watches or routines projects share (declared in
+    // `config.toml`, so they have the same id everywhere).
+    let muted = ledgers
+        .iter()
+        .flat_map(|l| l.rules.iter().filter_map(|r| r.watch.as_deref()));
+    raum_core::doppel::sources::categories(muted)
+        .into_iter()
+        .filter(|w| !cfg.is_muted(w))
+        .filter(|w| ledgers.iter().filter(|l| l.is_muted(w)).count() >= 2)
+        .collect()
+}
+
+/// `doppel/<title-slug>-<id>` — the branch a fix is made on.
+fn fix_branch(item: &DoppelItem) -> String {
+    let mut slug = String::new();
+    for c in item.title.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        format!("doppel/{}", item.id)
+    } else {
+        format!("doppel/{slug}-{}", item.id)
+    }
+}
+
+fn notify<R: Runtime>(app: &AppHandle<R>, slug: &str) {
+    let _ = app.emit(
+        DOPPEL_CHANGED_EVENT,
+        serde_json::json!({ "projectSlug": slug }),
+    );
+}
+
+#[tauri::command(async)]
+pub fn doppel_get(
+    state: State<'_, AppHandleState>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+) -> DoppelView {
+    build_view(&state, &svc, &project_slug)
+}
+
+/// Flip the global switch. Turning it on starts getting to know every
+/// visible project that is not hydrated yet — queued, one project at a time
+/// — but no look: the next finished turn (or "look now") brings that.
+#[tauri::command(async)]
+pub fn doppel_set_enabled<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    enabled: bool,
+) -> Result<(), String> {
+    {
+        let store = state.config_store.lock().map_err(|e| e.to_string())?;
+        let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+        cfg.doppel.enabled = enabled;
+        store.write_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    if let Some(svc) = app.try_state::<DoppelService>().filter(|_| enabled) {
+        for slug in svc.hydration_candidates(&app) {
+            svc.hydrate_soon(&app, &slug);
+        }
+    }
+    // Every open project view shows the switch; an empty slug means "all".
+    notify(&app, "");
+    Ok(())
+}
+
+/// Pin the observer harness (`None` → project default / first installed).
+#[tauri::command(async)]
+pub fn doppel_set_harness<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    harness: Option<AgentKind>,
+) -> Result<(), String> {
+    {
+        let store = state.config_store.lock().map_err(|e| e.to_string())?;
+        let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+        cfg.doppel.harness = harness.filter(|k| harness_for(*k).is_some());
+        store.write_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    notify(&app, "");
+    Ok(())
+}
+
+/// Pin (or clear with `None`) the observer model for `harness`.
+#[tauri::command(async)]
+pub fn doppel_set_model<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    harness: AgentKind,
+    model: Option<ModelOverride>,
+) -> Result<(), String> {
+    {
+        let store = state.config_store.lock().map_err(|e| e.to_string())?;
+        let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+        cfg.doppel
+            .set_model(harness, model.filter(|m| !m.model.trim().is_empty()));
+        store.write_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    notify(&app, "");
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn doppel_set_paused<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    paused: bool,
+) {
+    svc.mutate(&project_slug, |ledger, _| {
+        let changed = ledger.paused != paused;
+        ledger.paused = paused;
+        changed
+    });
+    notify(&app, &project_slug);
+}
+
+#[tauri::command(async)]
+pub fn doppel_item_dismiss<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    reason: DismissReason,
+) {
+    svc.mutate(&project_slug, |ledger, now| {
+        ledger.dismiss(&id, reason, now)
+    });
+    notify(&app, &project_slug);
+}
+
+#[tauri::command(async)]
+pub fn doppel_item_snooze<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    hours: u32,
+) {
+    svc.mutate(&project_slug, |ledger, now| {
+        ledger.snooze(
+            &id,
+            now + u64::from(hours.clamp(1, 24 * 30)) * 60 * 60 * 1000,
+            now,
+        )
+    });
+    notify(&app, &project_slug);
+}
+
+/// Put a closed or snoozed item back on the doppel.
+#[tauri::command(async)]
+pub fn doppel_item_restore<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) {
+    svc.mutate(&project_slug, |ledger, now| ledger.restore(&id, now));
+    notify(&app, &project_slug);
+}
+
+/// The user started a harness on this item. Marks it claimed immediately;
+/// the `doppel:<id>` marker in the launch prompt then binds the exact session
+/// once the harness reports its first prompt.
+#[tauri::command(async)]
+pub fn doppel_item_started<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    harness: Option<AgentKind>,
+    session_id: Option<String>,
+) {
+    svc.mutate(&project_slug, |ledger, now| {
+        let Some(item) = ledger.item_mut(&id) else {
+            return false;
+        };
+        if !item.status.is_live() {
+            return false;
+        }
+        item.status = ItemStatus::Claimed;
+        item.dispatched = true;
+        item.dispatched_at_ms = now;
+        // A session raum started itself is known at once; one started
+        // through a pane is bound later by the marker in its first prompt.
+        if session_id.is_some() {
+            item.claimed_by.clone_from(&session_id);
+        }
+        item.claimed_harness = harness;
+        item.snoozed_until_ms = None;
+        item.updated_at_ms = now;
+        true
+    });
+    notify(&app, &project_slug);
+}
+
+/// "Look now": poll the watches, then let triage look. Resolves once the
+/// look has finished; `Err` carries why it did not start.
+#[tauri::command]
+pub async fn doppel_run_now<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    first_look: Option<bool>,
+) -> Result<(), RunSkip> {
+    let svc = app.state::<DoppelService>().inner().clone();
+    let (cfg, root) = {
+        let state = app.state::<AppHandleState>();
+        let (cfg, _) = project_doppel_config(&state, &project_slug);
+        let root = state
+            .config_store
+            .lock()
+            .ok()
+            .and_then(|s| s.read_project(&project_slug).ok().flatten())
+            .map(|p| p.root_path);
+        (cfg, root.ok_or(RunSkip::UnknownProject)?)
+    };
+    if !cfg.enabled {
+        return Err(RunSkip::Disabled);
+    }
+    let trigger = if first_look == Some(true) {
+        Trigger::FirstLook
+    } else {
+        Trigger::Manual
+    };
+    match svc
+        .beat_now(&app, &project_slug, &root, &cfg, trigger)
+        .await
+    {
+        Err(RunSkip::AlreadyRunning) => Ok(()),
+        other => other,
+    }
+}
+
+/// The user wrote to Doppel. Resolves once Doppel has answered.
+#[tauri::command]
+pub async fn doppel_send<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    text: String,
+) -> Result<(), RunSkip> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let svc = app.state::<DoppelService>().inner().clone();
+    svc.chat(&app, &project_slug, &text).await
+}
+
+/// The user had the inbox open. `item_ids` are the cards that were on
+/// screen; only those count as seen. Without it (an older caller) every
+/// open card does.
+#[tauri::command(async)]
+pub fn doppel_mark_seen<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    item_ids: Option<Vec<String>>,
+) {
+    svc.mutate(&project_slug, |ledger, now| {
+        // Replies and requests count as unseen too, so "nothing unseen" is
+        // not knowable from the ledger alone; a second of slack keeps a
+        // re-render from rewriting the file in a loop.
+        let stale = now.saturating_sub(ledger.seen_at_ms) > 1000;
+        // Cards that scrolled into view since the last call still count,
+        // even inside that second.
+        let newly_shown = item_ids.as_ref().is_some_and(|ids| {
+            let day = now / (24 * 60 * 60 * 1000);
+            ledger
+                .items
+                .iter()
+                .any(|i| ids.contains(&i.id) && i.last_seen_day != day)
+        });
+        if stale || newly_shown {
+            ledger.mark_seen(now, item_ids.as_deref());
+        }
+        stale || newly_shown
+    });
+    notify(&app, &project_slug);
+}
+
+/// Add a standing instruction by hand. `watch` switches a whole watch off.
+#[tauri::command(async)]
+pub fn doppel_rule_add<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    text: String,
+    watch: Option<String>,
+) {
+    svc.mutate(&project_slug, |ledger, now| {
+        ledger.add_rule(&text, watch.as_deref(), now).is_some()
+    });
+    notify(&app, &project_slug);
+}
+
+#[tauri::command(async)]
+pub fn doppel_rule_remove<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) {
+    svc.mutate(&project_slug, |ledger, now| ledger.remove_rule(&id, now));
+    notify(&app, &project_slug);
+}
+
+/// Dispatch the stronger agent on an item, read-only. Returns as soon as it
+/// has started; the report arrives in the thread.
+#[tauri::command]
+pub async fn doppel_research<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    id: String,
+) -> Result<(), RunSkip> {
+    let svc = app.state::<DoppelService>().inner().clone();
+    if svc.researching(&project_slug).contains(&id) {
+        return Err(RunSkip::AlreadyRunning);
+    }
+    // The user asking for an investigation is a sign of interest in the
+    // item — unlike one Doppel starts on its own.
+    svc.mutate(&project_slug, |ledger, _| {
+        ledger
+            .item_mut(&id)
+            .is_some_and(|item| !std::mem::replace(&mut item.research_requested, true))
+    });
+    svc.post(
+        &project_slug,
+        ThreadRole::Event,
+        "Asked a stronger agent to look into this.",
+        Some(&id),
+    );
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let what = Research::Item(id);
+        if let Err(skip) = svc.research(&handle, &project_slug, what, true).await {
+            tracing::debug!(?skip, "doppel: manual research did not start");
+        }
+    });
+    Ok(())
+}
+
+/// Branch, prompt, harness and model for fixing an item in its own worktree.
+/// Superseded by `dispatch::doppel_fix`, which does the whole start in the
+/// backend; kept for callers that still start the session themselves.
+#[tauri::command(async)]
+pub fn doppel_fix_plan(
+    state: State<'_, AppHandleState>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) -> Result<FixPlan, String> {
+    let (cfg, _) = project_doppel_config(&state, &project_slug);
+    let harness = service::resolve_strong_harness(&cfg, project_default(&state, &project_slug));
+    let job = dispatch::plan_fix(
+        &svc.ledger(&project_slug),
+        &id,
+        harness,
+        &cfg,
+        service::now_ms(),
+    )?;
+    Ok(FixPlan {
+        branch: job.branch,
+        prompt: job.prompt,
+        harness: job.harness,
+        model: job.model,
+    })
+}
+
+/// Allow, deny or re-propose one probe.
+#[tauri::command(async)]
+pub fn doppel_probe_set<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    status: ProbeStatus,
+) {
+    svc.mutate(&project_slug, |ledger, _| {
+        ledger.knowledge.set_probe_status(&id, status)
+    });
+    notify(&app, &project_slug);
+}
+
+/// Forget a fact or drop a probe.
+#[tauri::command(async)]
+pub fn doppel_knowledge_forget<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) {
+    svc.mutate(&project_slug, |ledger, _| ledger.knowledge.forget(&id));
+    notify(&app, &project_slug);
+}
+
+/// Drop something Doppel concluded about the developer.
+#[tauri::command(async)]
+pub fn doppel_lesson_forget<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) {
+    svc.mutate(&project_slug, |ledger, _| ledger.forget_lesson(&id));
+    notify(&app, &project_slug);
+}
+
+/// Tell Doppel a fact about the project by hand, or — when `text` passes
+/// probe validation and `as_probe` is set — give it a probe to run. A probe
+/// the user typed is allowed straight away. `Err` says why a probe was
+/// refused.
+#[tauri::command(async)]
+pub fn doppel_knowledge_add<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    text: String,
+    as_probe: bool,
+) -> Result<(), String> {
+    if as_probe {
+        raum_core::doppel::validate_probe(&text)?;
+    }
+    let mut stored = false;
+    svc.mutate(&project_slug, |ledger, now| {
+        let id = format!("{:06x}", now & 0xff_ffff);
+        stored = if as_probe {
+            ledger
+                .knowledge
+                .propose_probe(id, &text, "added by you", ProbeStatus::Allowed, now)
+                .is_some()
+        } else {
+            ledger.knowledge.learn(id, "note", &text, now).is_some()
+        };
+        stored
+    });
+    notify(&app, &project_slug);
+    if stored {
+        Ok(())
+    } else if as_probe {
+        Err("Doppel already has that probe, or its list of probes is full".to_string())
+    } else {
+        Err("Doppel already knows that, or its list of facts is full".to_string())
+    }
+}
+
+/// Get to know the project again, in full: its docs, its agents' chats and
+/// its infrastructure (a hydration). Returns once it is queued — progress
+/// shows in the activity and in `knowledge.hydration`. Rejects with a
+/// `RunSkip` only when it cannot run (Doppel off, no harness, unknown
+/// project) or is under way already.
+#[tauri::command(async)]
+pub fn doppel_study<R: Runtime>(app: AppHandle<R>, project_slug: String) -> Result<(), RunSkip> {
+    let svc = app.state::<DoppelService>();
+    svc.study(&app, &project_slug)
+}
+
+/// Add an instruction for every project. `watch` switches a watch off
+/// everywhere (and makes the per-project mutes of it redundant).
+#[tauri::command(async)]
+pub fn doppel_global_rule_add<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    text: String,
+    watch: Option<String>,
+) -> Result<(), String> {
+    update_config(&state, |cfg| {
+        cfg.add_global_rule(&text, watch.as_deref());
+    })?;
+    notify(&app, "");
+    Ok(())
+}
+
+/// Remove a global instruction (by its text) or un-mute a watch everywhere.
+#[tauri::command(async)]
+pub fn doppel_global_rule_remove<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    text: Option<String>,
+    watch: Option<String>,
+) -> Result<(), String> {
+    update_config(&state, |cfg| {
+        if let Some(text) = &text {
+            cfg.instructions.retain(|i| i != text);
+        }
+        if let Some(watch) = &watch {
+            cfg.muted.retain(|m| m != watch);
+        }
+    })?;
+    notify(&app, "");
+    Ok(())
+}
+
+/// A fix Doppel dispatched on its own could not be started: say so in the
+/// thread instead of leaving the item silently open.
+#[tauri::command(async)]
+pub fn doppel_dispatch_failed<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    error: String,
+) {
+    let error: String = error.chars().take(200).collect();
+    svc.post(
+        &project_slug,
+        ThreadRole::Event,
+        &format!("Could not start the fix: {error}"),
+        Some(&id),
+    );
+    notify(&app, &project_slug);
+}
+
+/// Change autonomy, heartbeat and the stronger agent in one call.
+#[tauri::command(async)]
+pub fn doppel_configure<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    settings: DoppelSettings,
+    strong_harness: Option<AgentKind>,
+    strong_model: Option<String>,
+) -> Result<(), String> {
+    update_config(&state, |cfg| {
+        cfg.research = settings.research;
+        cfg.fix = settings.fix;
+        cfg.observe = settings.observe;
+        cfg.auto_merge_dependabot = settings.auto_merge_dependabot;
+        cfg.heartbeat_minutes = settings.heartbeat_minutes.min(24 * 60);
+        cfg.ideas_days = settings.ideas_days.min(90);
+        cfg.strong.harness = strong_harness.filter(|k| harness_for(*k).is_some());
+        cfg.strong.model = strong_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+    })?;
+    notify(&app, "");
+    Ok(())
+}
+
+/// Allow or refuse, once, a watch or routine a committed `.raum.toml`
+/// declared. The answer applies only to the exact definition shown in the inbox.
+#[tauri::command(async)]
+pub fn doppel_source_consent<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    consent_hash: String,
+    allow: bool,
+) -> Result<(), String> {
+    let (cfg, _) = project_doppel_config(&state, &project_slug);
+    let found = SourceState::update(&svc.sources_path(&project_slug), |sources| {
+        sources.set_consent(&cfg, &id, &consent_hash, allow)
+    });
+    notify(&app, &project_slug);
+    if !found {
+        return Err(format!(
+            "The definition for `{id}` changed. Review it again before answering."
+        ));
+    }
+    Ok(())
+}
+
+/// Switch a custom watch or routine off (or back on) for one project, in
+/// the project's own `project.toml`. Only `[doppel] muted` is touched; the
+/// rest of the file, comments included, stays as it is. A source muted in
+/// `config.toml` or `.raum.toml` stays muted.
+#[tauri::command(async)]
+pub fn doppel_source_set_muted<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    project_slug: String,
+    id: String,
+    muted: bool,
+) -> Result<(), String> {
+    {
+        let store = state.config_store.lock().map_err(|e| e.to_string())?;
+        // Also refuses a slug that is not a plain directory name.
+        store
+            .read_project(&project_slug)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown project")?;
+        let path = store
+            .root
+            .join("projects")
+            .join(&project_slug)
+            .join("project.toml");
+        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let updated = raum_core::config::set_overlay_muted(&raw, &id, muted)?;
+        if updated != raw {
+            raum_core::atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+        }
+    }
+    notify(&app, &project_slug);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_brief_counts_what_happened_while_away() {
+        use raum_core::doppel::Ledger;
+        use raum_core::doppel::deps::ScoutState;
+        let hour = 60 * 60 * 1000;
+        let now = 1000 * hour;
+        let item = |status, created: u64, updated: u64| DoppelItem {
+            status,
+            created_at_ms: created,
+            updated_at_ms: updated,
+            ..DoppelItem::default()
+        };
+        let mut ledger = Ledger {
+            seen_at_ms: now - 50 * hour,
+            items: vec![
+                item(ItemStatus::Open, now - 10 * hour, now - 10 * hour),
+                item(ItemStatus::Open, now - 20 * hour, now - 20 * hour),
+                item(ItemStatus::Open, now - 90 * hour, now - 90 * hour),
+                item(ItemStatus::Done, now - 90 * hour, now - 5 * hour),
+            ],
+            ..Ledger::default()
+        };
+        ledger.scouted.insert(
+            "npm:x".into(),
+            ScoutState {
+                last_ms: now - hour,
+                ..ScoutState::default()
+            },
+        );
+        assert_eq!(
+            return_brief(&ledger, now).as_deref(),
+            Some(
+                "Since you were last here (2 days ago): 2 new things for you, 1 item got \
+                 handled, I researched 1 dependency."
+            )
+        );
+        // Back after a coffee: nothing to say.
+        ledger.seen_at_ms = now - hour;
+        assert_eq!(return_brief(&ledger, now), None);
+        // Away long, but nothing happened: nothing to say either.
+        let quiet = Ledger {
+            seen_at_ms: now - 30 * hour,
+            ..Ledger::default()
+        };
+        assert_eq!(return_brief(&quiet, now), None);
+        assert_eq!(return_brief(&Ledger::default(), now), None, "never opened");
+    }
+
+    #[test]
+    fn replies_and_health_check_requests_count_as_unseen() {
+        use raum_core::doppel::{Ledger, Probe};
+        let mut ledger = Ledger {
+            seen_at_ms: 100,
+            ..Ledger::default()
+        };
+        let message = |role, at_ms| ThreadMessage {
+            role,
+            at_ms,
+            ..ThreadMessage::default()
+        };
+        let thread = [
+            message(ThreadRole::Doppel, 50),  // before the last visit
+            message(ThreadRole::User, 150),   // the user's own
+            message(ThreadRole::Event, 160),  // events ride on their card
+            message(ThreadRole::Doppel, 170), // an answer they have not read
+        ];
+        assert_eq!(unseen(&ledger, &thread), 1);
+        ledger.knowledge.probes.push(Probe {
+            status: ProbeStatus::Proposed,
+            created_at_ms: 180,
+            ..Probe::default()
+        });
+        ledger.knowledge.probes.push(Probe {
+            status: ProbeStatus::Allowed,
+            created_at_ms: 190,
+            ..Probe::default()
+        });
+        assert_eq!(unseen(&ledger, &thread), 2);
+    }
+
+    #[test]
+    fn fix_branch_is_a_safe_slug_ending_in_the_item_id() {
+        let item = |title: &str| DoppelItem {
+            id: "ab12cd".into(),
+            title: title.into(),
+            ..DoppelItem::default()
+        };
+        assert_eq!(
+            fix_branch(&item("Upgrade lodash (CVE-2020-8203)!")),
+            "doppel/upgrade-lodash-cve-2020-8203-ab12cd"
+        );
+        assert_eq!(fix_branch(&item("???")), "doppel/ab12cd");
+        let long = fix_branch(&item(&"word ".repeat(40)));
+        assert!(long.len() <= "doppel/".len() + 40 + 1 + 6, "{long}");
+        assert!(!long.contains("--"));
+    }
+}

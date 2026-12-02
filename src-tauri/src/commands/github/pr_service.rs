@@ -326,8 +326,17 @@ pub(super) fn follow_push(follow: u8, changed: bool, tick: Duration) -> (u8, Dur
 /// with `gh pr view` — the one-off path (the gate's manual actions) and the
 /// fallback for worktrees the batch does not model.
 pub(super) async fn fetch_pr(path: &str) -> Result<Option<PullRequest>, String> {
-    let raw: Option<RawPr> =
-        gh::json(Path::new(path), &["pr", "view", "--json", PR_VIEW_FIELDS]).await?;
+    read_pr(Path::new(path), None).await
+}
+
+pub(super) async fn read_pr(
+    cwd: &Path,
+    selector: Option<&str>,
+) -> Result<Option<PullRequest>, String> {
+    let mut args = vec!["pr", "view"];
+    args.extend(selector);
+    args.extend(["--json", PR_VIEW_FIELDS]);
+    let raw: Option<RawPr> = gh::json(cwd, &args).await?;
     Ok(raw.map(RawPr::into_pull_request))
 }
 

@@ -305,6 +305,39 @@ pub fn run() {
             commands::github::review_gate_rerun,
             commands::github::review_gate_skip,
             commands::github::review_gate_log,
+            // Doppel — background observer + per-project gap ledger.
+            commands::doppel::doppel_get,
+            commands::doppel::doppel_set_enabled,
+            commands::doppel::doppel_set_harness,
+            commands::doppel::doppel_set_model,
+            commands::doppel::doppel_set_paused,
+            commands::doppel::doppel_item_dismiss,
+            commands::doppel::doppel_item_snooze,
+            commands::doppel::doppel_item_restore,
+            commands::doppel::doppel_item_started,
+            commands::doppel::doppel_run_now,
+            commands::doppel::doppel_send,
+            commands::doppel::doppel_mark_seen,
+            commands::doppel::doppel_rule_add,
+            commands::doppel::doppel_rule_remove,
+            commands::doppel::doppel_research,
+            commands::doppel::doppel_fix_plan,
+            commands::doppel::doppel_configure,
+            commands::doppel::doppel_source_consent,
+            commands::doppel::doppel_source_set_muted,
+            commands::doppel::doppel_global_rule_add,
+            commands::doppel::doppel_global_rule_remove,
+            commands::doppel::doppel_probe_set,
+            commands::doppel::doppel_knowledge_forget,
+            commands::doppel::doppel_lesson_forget,
+            commands::doppel::doppel_knowledge_add,
+            commands::doppel::doppel_study,
+            commands::doppel::doppel_dispatch_failed,
+            commands::doppel::dispatch::doppel_fix,
+            commands::doppel::dispatch::doppel_fix_prompt,
+            commands::doppel::briefing::doppel_briefing,
+            commands::doppel::reach::doppel_presence,
+            commands::doppel::reach::doppel_briefing_since,
             commands::git_log,
             commands::git_commit_files,
             commands::git_diff_commit,
@@ -584,6 +617,17 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
         // socket events — otherwise early transitions emitted before the
         // first `agent_spawn` call would be lost on the broadcast bus.
         commands::agent::ensure_bridge_running(app.handle(), &state.agent_events);
+        // Doppel listens on the same buses to journal prompts / finished turns.
+        let doppel = commands::doppel::DoppelService::new();
+        doppel.start(
+            app.handle(),
+            state.agent_events.tx.subscribe(),
+            state.agent_events.prompt_tx.subscribe(),
+        );
+        app.manage(doppel);
+        // OS banners for urgent cards while raum is in the background, and
+        // when the user left (for the "while you were away" briefing).
+        commands::doppel::reach::install(app.handle());
         (
             state.agent_events.tx.clone(),
             state.agent_events.prompt_tx.clone(),

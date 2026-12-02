@@ -106,6 +106,27 @@ claude_statusline         = false
 | `keybindings.overrides`                   | `{}`                                                             | Accelerator overrides; see below. |
 | `commit.harness`                          | _unset_                                                          | Harness the sidebar "Commit & push" button spawns (`claude-code` / `codex` / `opencode`). Unset = first installed. |
 | `commit.<harness>.model` / `.effort`      | _unset_                                                          | Model and effort the commit agent runs for that harness (`commit.claude-code`, `commit.codex`, `commit.opencode`). Unset = raum's cheap tier: Claude `haiku` effort `low`, Codex `gpt-5.6-luna` reasoning `low`, OpenCode its default. A `--model` in that harness's `extra_flags` wins. |
+| `doppel.enabled`                          | `true`                                                           | Doppel (preview), the background agent that watches every project. Its keys may still change. On by default; set `false` to turn it off. See [Doppel](doppel.md). |
+| `doppel.harness`                          | _unset_                                                          | Harness triage runs on. Unset = the project's `agent_defaults.default`, else the first installed. |
+| `doppel.<harness>.model` / `.effort`      | _unset_                                                          | Triage model per harness. Unset = Claude `claude-haiku-5-5`, Codex `gpt-6-luna` reasoning `medium`, OpenCode its own default (research scouts only run on a pinned one). |
+| `doppel.strong.harness` / `.model` / `.effort` | _unset_                                                     | The stronger agent Doppel dispatches. Unset = the triage harness on its own default model. |
+| `doppel.max_open`                         | `5`                                                              | Maximum live items per project. |
+| `doppel.quiet_secs`                       | `45`                                                             | Quiet time after a finished turn before Doppel looks. |
+| `doppel.plan_ceiling_percent`             | `85`                                                             | Doppel stops its routine work when this much of your plan is in use, as the harness reports it. `0` = never back off. |
+| `doppel.heartbeat_minutes`                | `30`                                                             | Minutes between watch polls per project. `0` disables the heartbeat. |
+| `doppel.ideas_days`                       | `0`                                                              | Days between timed improvement-idea looks by the stronger agent. `0` = never. |
+| `doppel.daily_run_cap`                    | `96`                                                             | Triage looks per rolling 24 h, shared by all projects and split by tempo. |
+| `doppel.daily_scout_cap`                  | `12`                                                             | Cheap online research scouts per rolling 24 h across all projects. `0` switches dependency research off. |
+| `doppel.daily_strong_cap`                 | `6`                                                              | Stronger-agent investigations per project per rolling 24 h. |
+| `doppel.research`                         | `"ask"`                                                          | May Doppel dispatch a read-only investigation: `auto` / `ask` / `off`. |
+| `doppel.fix`                              | `"ask"`                                                          | May Doppel dispatch a fix into a worktree: `auto` / `ask` / `off`. |
+| `doppel.observe`                          | `"ask"`                                                          | May Doppel run the read-only probes it proposes against the project's infrastructure: `auto` / `ask` (each probe is allowed once) / `off`. |
+| `doppel.auto_merge_dependabot`            | `"off"`                                                          | Merge green Dependabot PRs: `off` / `patch` / `minor`. |
+| `doppel.banners`                          | `true`                                                           | One OS banner when something urgent (a risk, or a card in review, ship or operate) arrives while raum is in the background. Never while raum is focused; also off when `notifications.notify_banner_enabled` is `false`. |
+| `doppel.instructions`                     | `[]`                                                             | Standing instructions for every project. |
+| `doppel.muted`                            | `[]`                                                             | Watches switched off in every project (`ideas`, `sessions`, `pull_requests`, `ci`, `dependabot_prs`, `security_alerts`, `audit`, `deployments`, `issues`, or a `custom.<name>` / `routine.<name>` id). |
+| `[[doppel.watches]]`                      | _none_                                                           | Custom watches for every project: `name`, `command` (one read-only command that passes the probe check), `every_minutes` (default `60`, min `5`), `report` (`failure` / `change`), `stage`, `outside_written` (default `true`). See [Doppel → Custom watches](doppel.md#custom-watches). |
+| `[[doppel.routines]]`                     | _none_                                                           | Routines for every project: `name`, `schedule` (`every 6 hours`, `daily at 9`, `weekdays at 9:30`, `mondays at 17`, …), `instruction`, `stage` (default `plan`). Each due routine costs one look. See [Doppel → Routines](doppel.md#routines). |
 | `usage.enabled`                           | `true`                                                           | Read harness usage from local transcript files and show it in the sidebar. See [usage.md](usage.md). |
 | `usage.warn_percent`                      | `80`                                                             | Percent of a budget or plan window at which the readout turns to a warning (1–100). |
 | `usage.claude_probe`                      | `true`                                                           | Read Claude Code's exact plan windows with a tiny headless run (`rate_limit_event`; ~700 tokens, counted in the readout). Skipped for API-key logins. See [usage.md](usage.md). |
@@ -115,7 +136,6 @@ claude_statusline         = false
 | `usage.claude_statusline`                 | `false`                                                          | Opt-in: launch Claude Code panes with a status-line tap (exact per-chat context fill, free plan readings); your user-level status line is chained. |
 | `usage.<harness>.{five_hour,daily,weekly}_{tokens,usd}` | _unset_                            | Soft budget per harness (`usage.claude-code`, `usage.codex`, `usage.opencode`) for the rolling 5 h, the local calendar day, or the rolling 7 days. Tokens = input + output + cache writes (cache reads excluded); USD includes everything at list price. raum warns; it never stops a session. |
 | `usage.prices."<model>"`                  | _unset_                                                          | Price override in USD per million tokens: `input`, `output`, optional `cache_read`, `cache_write`, `cache_write_1h`. Wins over the built-in estimate table. |
-
 
 ### `[pull_requests.review_gate]`
 
@@ -229,9 +249,42 @@ branchPrefixMode  = "none"
 # default = "claude-code"
 # [agent_defaults.silence_threshold_ms]
 # claude-code = 500
+
+# Doppel for this project only; every key optional, unset keys inherit
+# `[doppel]` from config.toml. Lists add to the global ones.
+# [doppel]
+# enabled               = false      # cannot switch on what is off globally
+# paused                = true
+# max_open              = 3
+# quiet_secs            = 90
+# heartbeat_minutes     = 60
+# ideas_days            = 0
+# daily_strong_cap      = 2
+# research              = "auto"     # "auto" | "ask" | "off"
+# fix                   = "ask"
+# observe               = "ask"
+# auto_merge_dependabot = "patch"    # "off" | "patch" | "minor"
+# harness               = "codex"
+# instructions          = ["Every migration needs a rollback."]
+# muted                 = ["issues", "custom.staging-health"]
+# [doppel.claude-code]                # also codex / opencode
+# model = "claude-haiku-5-5"
+# [doppel.strong]
+# model = "gpt-6.2-sol"
+# [[doppel.watches]]
+# name = "staging health"
+# command = "curl -fsS -m 5 https://staging.example.com/healthz"
+# [[doppel.routines]]
+# name = "morning deploy check"
+# schedule = "weekdays at 9"
+# instruction = "Check that last night's staging deploy is green."
 ```
 
-Defaults mirror `config.toml` for the `worktree` table. The `color` default
+Defaults mirror `config.toml` for the `worktree` table. `[doppel]` is
+read leniently: a value of the wrong type is ignored with a warning, the
+rest still applies. raum itself only ever writes `doppel.muted` here (from
+the Setup fold), merging into the file and keeping your comments. See
+[Doppel → Per-project settings](doppel.md#per-project-settings). The `color` default
 is a palette pick (not a fixed hex) so tabs stay visually distinct on the
 top row.
 
@@ -258,7 +311,34 @@ postCreate = "scripts/post-worktree.sh"
 
 [agent_defaults]
 default = "claude-code"
+
+# Doppel for everyone who opens the repository. A committed file is
+# outside-written input: it may only make Doppel do less.
+[doppel]
+research     = "ask"                  # may lower, never raise
+muted        = ["issues"]
+instructions = ["We deploy from main only."]
+
+[[doppel.watches]]                    # runs only after each user allowed it once
+name    = "staging health"
+command = "fly status -a acme-staging"
+
+[[doppel.routines]]                   # fires only after each user allowed it once
+name        = "weekly dependency check"
+schedule    = "mondays at 9"
+instruction = "Check whether any direct dependency has a security release out."
 ```
+
+In `[doppel]` a committed file may switch Doppel off or pause it, lower
+`research` / `fix` / `observe` / `auto_merge_dependabot`, lower `max_open`
+and `daily_strong_cap`, make `quiet_secs` / `heartbeat_minutes` /
+`ideas_days` longer, add `instructions` and `muted`, and declare
+`watches` and `routines`. Raising anything above the user's own
+`config.toml` / `project.toml`, and `harness`, `[doppel.<harness>]` and
+`[doppel.strong]`, are ignored and listed in the inbox. Each declared watch
+and routine waits until the user allowed it once; the answer is stored
+locally under a hash of its command, so a changed command asks again. See
+[Doppel → Consent](doppel.md#consent-what-a-committed-file-declares).
 
 Unknown keys at the top level are tolerated and logged at INFO (§2.6).
 raum only writes to `.raum.toml` when `in_repo_settings = true` is set on

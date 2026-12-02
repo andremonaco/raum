@@ -7,6 +7,7 @@ pub mod agent_hydrate;
 pub mod cli;
 pub mod config;
 pub mod devtools;
+pub mod doppel;
 pub mod files;
 pub mod git_watcher;
 pub mod github;

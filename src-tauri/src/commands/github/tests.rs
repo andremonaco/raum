@@ -15,8 +15,8 @@ use super::pr_service::{
 };
 use super::repo_service::{cap_environments, newest_per_environment, settled_environments};
 use super::review_gate::{
-    Decision, GateStatus, ReviewGate, ReviewerRun, ReviewerStatus, decide, describe, load_records,
-    outcome, rollup,
+    Decision, GateStatus, ReviewGate, ReviewerRun, ReviewerStatus, candidate_merge_blocker, decide,
+    describe, load_records, outcome, rollup,
 };
 use super::search::pr_number;
 use super::types::{
@@ -660,6 +660,26 @@ fn a_new_pull_request_is_reviewed_only_while_the_gate_is_on() {
     let mut no_reviewers = gate_config(true);
     no_reviewers.reviewers.clear();
     assert_eq!(decide(&no_reviewers, None, &pr), Decision::Nothing);
+}
+
+#[test]
+fn dependabot_merge_needs_a_gate_verdict_for_the_polled_head() {
+    let head = parse_pr(PR_VIEW_PASSING).head_ref_oid;
+    assert!(candidate_merge_blocker(None, &head).is_some());
+    for status in [GateStatus::Running, GateStatus::Failed, GateStatus::Error] {
+        assert!(candidate_merge_blocker(Some(&gate_record(status)), &head).is_some());
+    }
+    let new_head = parse_pr(PR_VIEW_FAILING).head_ref_oid;
+    let mut passed = gate_record(GateStatus::Passed);
+    assert!(candidate_merge_blocker(Some(&passed), &head).is_none());
+    assert!(candidate_merge_blocker(Some(&passed), &new_head).is_some());
+    passed.reviewed_sha = Some(new_head.clone());
+    assert!(candidate_merge_blocker(Some(&passed), &new_head).is_none());
+
+    let skipped = gate_record(GateStatus::Overridden);
+    assert!(candidate_merge_blocker(Some(&skipped), &head).is_none());
+    assert!(candidate_merge_blocker(Some(&skipped), &new_head).is_some());
+    assert!(candidate_merge_blocker(Some(&gate_record(GateStatus::Exempt)), &new_head).is_none());
 }
 
 #[test]

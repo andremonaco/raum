@@ -35,6 +35,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createEffect, createRoot, createSignal } from "solid-js";
 
 import { kindDisplayLabel } from "./agentKind";
+import { doppelBannerProject, openDoppelForProject } from "./doppel";
 import {
   __resetGithubAttentionForTests,
   projectSlugForPath,
@@ -944,7 +945,10 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     void invoke("notifications_focus_main").catch(() => {
       /* best-effort */
     });
-    focusSession(sessionId);
+    // Doppel's banners name a project, not a session: they open its inbox.
+    const doppelSlug = doppelBannerProject(sessionId);
+    if (doppelSlug) openDoppelForProject(doppelSlug);
+    else focusSession(sessionId);
   });
 
   // §11.3 — mode-aware dock badge driver. Reads `badgeMode` +
