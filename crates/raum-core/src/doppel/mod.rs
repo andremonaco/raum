@@ -1,0 +1,164 @@
+//! Doppel — a per-project *gap ledger* kept by a cheap background observer.
+//!
+//! The observer is one of the user's own harnesses run headless on a cheap
+//! model (see [`headless`]). It never lists what sessions are already doing;
+//! active work is handed to it as an **exclusion list** and it reports only
+//! what nobody is handling: loose ends an agent admitted to, intents the user
+//! deferred, drift after a change, and sensible next steps.
+//!
+//! Layering:
+//!
+//! * [`model`] — the persisted types (ledger, items, journal entries, ops).
+//! * [`ledger`] — pure state transitions: applying observer ops, the
+//!   deterministic self-checkmarking (claim → landed), and user actions.
+//! * [`store`] — the SQLite database `state/doppel/doppel.db`.
+//! * [`prompt`] — the observer prompt and its JSON schema.
+//! * [`harness`] — the harness contract: one [`HeadlessHarness`] impl per
+//!   agent harness (command lines, read-only enforcement, output parsing,
+//!   usage) and the [`Capabilities`] callers consult instead of the kind.
+//! * [`headless`] — the shared run types and kind-keyed entry points.
+//! * [`secrets`] — redaction of credentials from everything Doppel stores
+//!   or sends to a model, and the files it never reads.
+//! * [`activity`] — what Doppel is doing right now, per project.
+//!
+//! Everything here is synchronous and free of Tauri types; the scheduling
+//! (triggers, debounce, process spawn) lives in `src-tauri`.
+
+pub mod activity;
+pub mod deps;
+pub mod harness;
+pub mod headless;
+pub mod hydrate;
+pub mod knowledge;
+pub mod ledger;
+pub mod model;
+pub mod prompt;
+pub mod routines;
+pub mod secrets;
+pub mod sources;
+pub mod store;
+pub mod tempo;
+
+/// Names of the watches Doppel knows. A standing instruction may switch any
+/// of them off; the collectors live in `src-tauri` (they shell out to `gh`
+/// and audit tools).
+pub const WATCHES: &[&str] = &[
+    WATCH_IDEAS,
+    WATCH_SESSIONS,
+    WATCH_PULL_REQUESTS,
+    WATCH_CI,
+    WATCH_DEPENDABOT_PRS,
+    WATCH_SECURITY_ALERTS,
+    WATCH_AUDIT,
+    WATCH_DEPLOYMENTS,
+    WATCH_ISSUES,
+    WATCH_OPERATIONS,
+    WATCH_DEPENDENCIES,
+];
+/// Ideate — the slow "how could this project be better" look.
+pub const WATCH_IDEAS: &str = "ideas";
+/// Plan / build — what sessions finish with (closing messages, deferred
+/// intents).
+pub const WATCH_SESSIONS: &str = "sessions";
+/// Review — pull requests waiting on the user, or on changes from them.
+pub const WATCH_PULL_REQUESTS: &str = "pull_requests";
+/// Ship — workflow runs failing on the default branch.
+pub const WATCH_CI: &str = "ci";
+/// Ship — open Dependabot pull requests.
+pub const WATCH_DEPENDABOT_PRS: &str = "dependabot_prs";
+/// Ship — GitHub Dependabot security alerts (CVEs in dependencies).
+pub const WATCH_SECURITY_ALERTS: &str = "security_alerts";
+/// Ship — local dependency audits (`cargo audit`, `npm audit`).
+pub const WATCH_AUDIT: &str = "audit";
+/// Operate — deployments whose latest status is a failure.
+pub const WATCH_DEPLOYMENTS: &str = "deployments";
+/// Operate — newly opened issues.
+pub const WATCH_ISSUES: &str = "issues";
+/// Operate — probes Doppel learned to run against the project's own
+/// infrastructure (`fly status`, `kubectl get pods`, a health URL, …).
+pub const WATCH_OPERATIONS: &str = "operations";
+/// Plan — what cheap research scouts found about the project's
+/// dependencies: releases that matter for how it uses them, capabilities it
+/// re-implements by hand, abandoned packages and better alternatives.
+pub const WATCH_DEPENDENCIES: &str = "dependencies";
+
+/// Watches Doppel never switches off on its own, however often their
+/// reports go unanswered: a vulnerability, a red build, a failing deployment
+/// or a failing health check is not something to stop mentioning because the
+/// user was busy, and what sessions leave undone is the core of the job. The
+/// user can still mute them by hand. Facts from these watches are also
+/// urgent: they are looked at without waiting out a quiet project's gap.
+pub const NEVER_AUTO_MUTED: &[&str] = &[
+    WATCH_SESSIONS,
+    WATCH_SECURITY_ALERTS,
+    WATCH_CI,
+    WATCH_AUDIT,
+    WATCH_DEPLOYMENTS,
+    WATCH_OPERATIONS,
+];
+
+/// Watches whose text is written by people or sites outside the project:
+/// anyone may open an issue or a pull request, and dependency research and
+/// ideas read the web. A look that saw such text may have been steered by
+/// it, so nothing that look adds may be acted on without the user — see
+/// [`DoppelItem::outside_input`].
+pub const OUTSIDE_WRITTEN: &[&str] = &[
+    WATCH_ISSUES,
+    WATCH_PULL_REQUESTS,
+    WATCH_DEPENDENCIES,
+    WATCH_IDEAS,
+];
+
+/// What a watch is called in sentences shown to the user.
+pub fn watch_label(watch: &str) -> &'static str {
+    match watch {
+        WATCH_IDEAS => "improvement ideas",
+        WATCH_SESSIONS => "loose ends from sessions",
+        WATCH_PULL_REQUESTS => "pull requests waiting on you",
+        WATCH_CI => "failing CI",
+        WATCH_DEPENDABOT_PRS => "Dependabot pull requests",
+        WATCH_SECURITY_ALERTS => "security alerts",
+        WATCH_AUDIT => "dependency audits",
+        WATCH_DEPLOYMENTS => "failing deployments",
+        WATCH_ISSUES => "new issues",
+        WATCH_OPERATIONS => "health checks",
+        WATCH_DEPENDENCIES => "dependency research",
+        _ => "that",
+    }
+}
+
+pub use activity::{ActivityBoard, ActivityToken};
+pub use harness::{
+    Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
+};
+pub use headless::plan_utilization;
+pub use headless::{
+    HeadlessMode, HeadlessOutput, HeadlessSpec, RunUsage, default_observer_model, headless_spec,
+    parse_research,
+};
+pub use hydrate::{
+    HYDRATE_SYSTEM_PROMPT, Hydration, HydrationPhase, HydrationRead, HydrationScope,
+    HydrationState, PassTally, ProjectReading, ProjectState, build_chats_prompt, build_docs_prompt,
+    build_infra_prompt, collect_state, finish_hydration, hydration_due, hydration_summary,
+    read_project,
+};
+pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
+pub use ledger::{ApplyReport, LEARN_WINDOW_MS, LedgerLimits, evidence_path, verify_evidence};
+pub use model::{
+    ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
+    EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
+    JournalKind, Ledger, Lesson, MergedPr, Reported, Response, Rule, RunOutcome, RunRecord, Stage,
+    ThreadMessage, ThreadRole,
+};
+pub use prompt::{
+    ActiveSession, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
+    RESEARCH_SYSTEM_PROMPT, SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt, build_prompt,
+    build_research_prompt, ops_schema,
+};
+pub use prompt::{
+    PLAYBOOK_FILE, SCOUT_SYSTEM_PROMPT, build_reflect_prompt, build_scout_prompt, lessons_section,
+    playbook_section,
+};
+pub use secrets::{REDACTED, is_secret_path, redact_text};
+pub use store::DoppelStore;
+pub use tempo::{Activity, Tempo, budget_share};

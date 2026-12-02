@@ -1,0 +1,861 @@
+//! Persisted Doppel types. The ledger is JSON (not TOML): it is machine-owned
+//! state the user never hand-edits, and items carry free-form multi-line text.
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::AgentKind;
+
+/// What sort of gap an item describes. Drives the row glyph only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// Something an agent said it skipped, or the user said "later" about.
+    #[default]
+    LooseEnd,
+    /// Something missing next to a change: a test, a doc, a migration.
+    Gap,
+    /// Something likely to bite: a failing check nobody owns, a collision.
+    Risk,
+    /// A sensible next step nobody has started.
+    Next,
+}
+
+impl ItemKind {
+    /// Lenient parse of the observer's free-text kind.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "gap" => Self::Gap,
+            "risk" => Self::Risk,
+            "next" => Self::Next,
+            _ => Self::LooseEnd,
+        }
+    }
+}
+
+/// Item lifecycle. `Open → Claimed → Landed → Done` is the self-checkmarking
+/// path; the rest are exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    /// Nobody is handling it.
+    #[default]
+    Open,
+    /// A harness session is working on it.
+    Claimed,
+    /// The claiming session finished; the observer has not verified yet.
+    Landed,
+    /// Verified handled (by the observer, with a note) or ticked by the user.
+    Done,
+    /// The user rejected it. Kept as memory so it is not proposed again.
+    Dismissed,
+    /// Hidden until `snoozed_until_ms`.
+    Snoozed,
+    /// No longer relevant (observer retired it, or it aged out).
+    Retired,
+    /// The user saw it and did nothing for days. Counts as "not interested".
+    Ignored,
+}
+
+impl ItemStatus {
+    /// Counts against the per-project cap of visible items.
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::Open | Self::Claimed | Self::Landed | Self::Snoozed
+        )
+    }
+}
+
+/// Why the user dismissed an item. Fed back to the observer verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DismissReason {
+    #[default]
+    NotWanted,
+    AlreadyDone,
+    Wrong,
+}
+
+impl DismissReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotWanted => "not wanted",
+            Self::AlreadyDone => "already done",
+            Self::Wrong => "wrong",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DoppelItem {
+    /// Short stable id (6 hex chars). Also the `doppel:<id>` claim marker.
+    pub id: String,
+    /// Imperative, one line.
+    pub title: String,
+    /// One or two sentences: why this matters now.
+    pub why: String,
+    pub kind: ItemKind,
+    /// Concrete pointers: `path:line`, a commit, a quote.
+    pub evidence: Vec<String>,
+    /// Ready-to-run instruction for a harness that picks the item up.
+    pub prompt: String,
+    /// Worktree path the item belongs to, when it is not the project root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    pub status: ItemStatus,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    /// raum session id working on (or that worked on) the item.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_harness: Option<AgentKind>,
+    /// How it was resolved / why it was retired or reopened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dismiss_reason: Option<DismissReason>,
+    /// Report of the stronger agent Doppel dispatched to look into this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub research: Option<String>,
+    /// Watch that produced the fact behind this item (`security_alerts`, …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<String>,
+    /// Fact keys this item covers (`security_alerts:42`). Lets Doppel
+    /// recognise the same report again however it is worded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// Distinct days on which the inbox was opened while this item was
+    /// open, and the last such day. "Left alone" needs the item to have been
+    /// in front of the user several times, not one glance.
+    pub seen_days: u32,
+    pub last_seen_day: u64,
+    /// The user asked for this item to be investigated.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub research_requested: bool,
+    /// What a look wanted a stronger agent to do with this while that was
+    /// set to "when I click": shown on the card as Doppel's recommendation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<EscalationMode>,
+    /// The pull request a fix started from Doppel opened, as last seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<FixPr>,
+    /// The current claim was a look's own reading ("a session is already on
+    /// this"), not the user starting work from the card. Raising something
+    /// a session already had in hand is a miss, not a hit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub claimed_by_look: bool,
+    /// What this was about ended by itself after the user had left it
+    /// alone (the pull request was reviewed on GitHub, the alert closed):
+    /// they handled it somewhere Doppel cannot see.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handled_outside: bool,
+    /// The look that added this had read text written outside the project
+    /// (an issue, someone's pull request, the web), or another item that
+    /// had. Such an item is the user's to act on: Doppel never starts a fix
+    /// for it on its own, whatever the model labelled it. Set by raum from
+    /// what the look was shown, never by the model.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside_input: bool,
+    /// The session working on this was started from Doppel (by the user
+    /// from the card, or by Doppel itself). Its usage is Doppel's usage.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dispatched: bool,
+    /// Tokens that dispatched session has used so far.
+    pub dispatch_input_tokens: u64,
+    pub dispatch_output_tokens: u64,
+    /// What that session has cost so far at list price (an estimate on a
+    /// subscription), in millionths of a dollar. 0 = not priced.
+    pub dispatch_cost_micros: u64,
+    /// When those numbers were last read off the session's transcript.
+    pub dispatch_at_ms: u64,
+    /// When a session was started from Doppel on this item. 0 = never.
+    pub dispatched_at_ms: u64,
+    /// That session was a fix Doppel started on its own, not a click.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_auto: bool,
+    /// The branch the fix was started on, as git created it (any branch
+    /// prefix included) — what its pull request is recognised by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_branch: Option<String>,
+    /// The worktree that fix was started in, so the card can point at it
+    /// after its session is gone. Set and replaced with [`Self::fix_branch`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_worktree: Option<String>,
+    /// The stage the custom watch or routine this came from declared (set
+    /// by raum when the card is added). Built-in watches have theirs in
+    /// [`DoppelItem::stage`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_stage: Option<Stage>,
+    /// The last attempt to start a fix failed at this time. 0 = never.
+    pub fix_failed_at_ms: u64,
+    /// When the item last went from live to closed. 0 = live, or closed
+    /// before this was recorded (then `updated_at_ms` stands in).
+    pub closed_at_ms: u64,
+}
+
+/// Where in the software lifecycle something sits. Doppel is meant to keep
+/// company from the first idea to the running system, so every item and
+/// every watch belongs to one stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// What could this project become? Improvements, product gaps.
+    Ideate,
+    /// Decided-but-not-started: deferred intents, obvious next steps.
+    Plan,
+    /// Work in flight: what sessions skipped or left unverified.
+    Build,
+    /// Pull requests waiting on someone.
+    Review,
+    /// Getting it out safely: CI, dependencies, vulnerabilities.
+    Ship,
+    /// The running system: deployments, incoming issues.
+    Operate,
+}
+
+impl Stage {
+    pub const ALL: [Self; 6] = [
+        Self::Ideate,
+        Self::Plan,
+        Self::Build,
+        Self::Review,
+        Self::Ship,
+        Self::Operate,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ideate => "ideate",
+            Self::Plan => "plan",
+            Self::Build => "build",
+            Self::Review => "review",
+            Self::Ship => "ship",
+            Self::Operate => "operate",
+        }
+    }
+}
+
+/// The pull request behind an item: where a fix Doppel started ended up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FixPr {
+    pub number: u64,
+    pub url: String,
+    /// `open`, `merged` or `closed`.
+    pub state: String,
+    /// `green`, `red`, `pending` or `none`.
+    pub checks: String,
+}
+
+/// What changed about an item's pull request since it was last seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixPrEvent {
+    Opened,
+    Merged,
+    /// Closed without merging.
+    Closed,
+    ChecksFailed,
+    ChecksPassed,
+}
+
+impl DoppelItem {
+    /// Watch-shaped category used for learning and muting: the watch the
+    /// item came from, else `ideas` for a next step and `sessions` for
+    /// anything read off a session.
+    pub fn category(&self) -> &str {
+        match self.watch.as_deref() {
+            Some(watch) if !watch.is_empty() => watch,
+            _ if self.kind == ItemKind::Next => crate::doppel::WATCH_IDEAS,
+            _ => crate::doppel::WATCH_SESSIONS,
+        }
+    }
+
+    pub fn stage(&self) -> Stage {
+        use crate::doppel as d;
+        if let Some(stage) = self.source_stage {
+            return stage;
+        }
+        match self.watch.as_deref().unwrap_or_default() {
+            d::WATCH_IDEAS => Stage::Ideate,
+            d::WATCH_PULL_REQUESTS => Stage::Review,
+            d::WATCH_CI | d::WATCH_DEPENDABOT_PRS | d::WATCH_SECURITY_ALERTS | d::WATCH_AUDIT => {
+                Stage::Ship
+            }
+            d::WATCH_DEPLOYMENTS | d::WATCH_ISSUES | d::WATCH_OPERATIONS => Stage::Operate,
+            d::WATCH_DEPENDENCIES => Stage::Plan,
+            _ if self.kind == ItemKind::Next => Stage::Plan,
+            _ => Stage::Build,
+        }
+    }
+
+    /// Worth interrupting the user for: a risk, or anything in the review,
+    /// ship or operate stage. Ideas, plans and loose ends only light the
+    /// dot. Mirrors `doppelToastworthy` in `frontend/src/lib/doppel.ts`.
+    pub fn toastworthy(&self) -> bool {
+        self.kind == ItemKind::Risk
+            || matches!(self.stage(), Stage::Review | Stage::Ship | Stage::Operate)
+    }
+
+    /// When the item was closed; `None` while it is live.
+    pub fn closed_at(&self) -> Option<u64> {
+        if self.status.is_live() {
+            None
+        } else if self.closed_at_ms > 0 {
+            Some(self.closed_at_ms)
+        } else {
+            Some(self.updated_at_ms)
+        }
+    }
+
+    /// What the user's handling of this item says about its worth.
+    pub fn response(&self) -> Response {
+        let claimed = self.claimed_by.is_some() || self.claimed_harness.is_some();
+        let engaged = (claimed && !self.claimed_by_look)
+            // Survives a reopen, which clears who claimed it.
+            || self.dispatched
+            // An investigation Doppel started on its own says nothing about
+            // the user's interest; only one they asked for does.
+            || self.research_requested
+            || self.dismiss_reason == Some(DismissReason::AlreadyDone);
+        match self.status {
+            // "It's wrong" is a verdict on this card, not on its category —
+            // but this card must not come back.
+            ItemStatus::Dismissed if self.dismiss_reason == Some(DismissReason::Wrong) => {
+                Response::Wrong
+            }
+            // Left alone here, dealt with elsewhere: no verdict either way.
+            ItemStatus::Ignored if self.handled_outside => Response::None,
+            ItemStatus::Dismissed | ItemStatus::Ignored => Response::Rejected,
+            _ if engaged => Response::Acted,
+            _ if self.claimed_by_look => Response::Redundant,
+            _ => Response::None,
+        }
+    }
+}
+
+/// How the user responded to something Doppel reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Response {
+    /// No verdict yet, or it resolved by itself.
+    #[default]
+    None,
+    /// They started a session on it, had it investigated, or said it was
+    /// already done — it was worth raising.
+    Acted,
+    /// They dismissed it, or saw it and let it sit.
+    Rejected,
+    /// They said it was wrong. Never raised again, but no verdict on the
+    /// category it came from.
+    Wrong,
+    /// A session already had it in hand when Doppel raised it: not worth
+    /// raising, through no lack of interest.
+    Redundant,
+}
+
+impl Response {
+    /// The user turned this down: the same thing must not be raised again.
+    pub fn blocks_repeat(self) -> bool {
+        matches!(self, Self::Rejected | Self::Wrong)
+    }
+}
+
+/// One line of Doppel's permanent memory: something it has told the user,
+/// kept long after the item itself is pruned from the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Reported {
+    pub id: String,
+    pub title: String,
+    /// Watch-shaped category: `sessions`, `ideas`, `security_alerts`, …
+    pub category: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    pub response: Response,
+    pub at_ms: u64,
+}
+
+/// A standing instruction from the user ("stop flagging Dependabot PRs").
+/// `watch`, when set, switches that whole watch off deterministically; the
+/// text is always shown to the triage model as well.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Rule {
+    pub id: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<String>,
+    pub created_at_ms: u64,
+    /// Doppel wrote this itself after its reports in a category kept going
+    /// unanswered. Shown as such; removing it resets what it learned.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub learned: bool,
+}
+
+/// What a watch last reported under one key, so a heartbeat only journals
+/// facts that are new or changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FactState {
+    pub digest: String,
+    pub first_seen_ms: u64,
+    /// The fact's one-line summary, kept so "no longer the case" can say
+    /// what is no longer the case.
+    pub summary: String,
+}
+
+/// Something a watch observed outside the sessions: an open security alert,
+/// a red default branch, a Dependabot PR. Produced without any model.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Fact {
+    /// Stable identity, e.g. `security_alerts:42`.
+    pub key: String,
+    pub watch: String,
+    /// One line, shown to the triage model and (via an item) to the user.
+    pub summary: String,
+    /// Extra lines: URL, affected package, failing job.
+    pub detail: String,
+}
+
+impl Fact {
+    /// Keep watch output safe for the ledger and journal.
+    pub fn redact(&mut self) {
+        self.key = redact_fact_key(&self.key);
+        self.summary = super::secrets::redact_text(&self.summary);
+        self.detail = super::secrets::redact_text(&self.detail);
+    }
+}
+
+pub(super) fn redact_fact_key(key: &str) -> String {
+    // Keep the watch prefix used to reconcile missing facts. The suffix
+    // can come from an external workflow, package or environment name.
+    if let Some((watch, suffix)) = key.split_once(':') {
+        format!("{watch}:{}", super::secrets::redact_text(suffix))
+    } else {
+        super::secrets::redact_text(key)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadRole {
+    User,
+    #[default]
+    Doppel,
+    /// A system line: "merged #12", "research finished".
+    Event,
+}
+
+/// One line of `thread.jsonl` — the per-project conversation with Doppel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThreadMessage {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub role: ThreadRole,
+    pub text: String,
+    /// Ledger item this message is about, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationMode {
+    /// Read-only investigation by a stronger agent; reports into the thread.
+    Research,
+    /// A stronger agent changes code in a fresh worktree and opens a PR.
+    Fix,
+}
+
+impl EscalationMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "research" => Some(Self::Research),
+            "fix" => Some(Self::Fix),
+            _ => None,
+        }
+    }
+}
+
+/// The triage model asked for a stronger agent on `item_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Escalation {
+    pub item_id: String,
+    pub mode: EscalationMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// The observer changed the ledger.
+    Changed,
+    /// The observer looked and had nothing to say — the expected common case.
+    #[default]
+    Nothing,
+    Failed,
+}
+
+/// What Doppel is busy with. One per in-flight piece of work: the face and
+/// the inbox say it, and a run records which of them it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// The heartbeat is polling the watches and the fixes' pull requests.
+    Watching,
+    /// Running the read-only probes the user allowed.
+    Probing,
+    /// Merging green Dependabot pull requests.
+    Merging,
+    /// A triage look.
+    Looking,
+    /// A triage look answering what the user wrote in the thread.
+    Answering,
+    /// Studying how the project is built, shipped and run.
+    Studying,
+    /// Thinking over how its reports were taken.
+    Reflecting,
+    /// A stronger agent investigating one item.
+    Researching,
+    /// The slow "how could this project be better" look.
+    Ideas,
+    /// Cheap online scouts researching the project's dependencies.
+    Scouting,
+    /// A fix's worktree and session are being created.
+    StartingFix,
+}
+
+/// One thing Doppel is doing right now. Lives in memory only (see
+/// [`crate::doppel::activity::ActivityBoard`]); after a restart nothing is
+/// in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoppelActivity {
+    pub kind: ActivityKind,
+    /// The item it is about: the one being researched or fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// Progress in a few words: the dependency being scouted, the probe
+    /// being run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Doppel started this on its own; the user did not ask for it.
+    pub auto: bool,
+    pub started_at_ms: u64,
+}
+
+/// One observer run, kept for the transparency footer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RunRecord {
+    pub at_ms: u64,
+    /// What sort of run this was. `None` on runs recorded before this was;
+    /// the flags below still tell looks, studies, scouts and research apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ActivityKind>,
+    /// `true` for a stronger-tier (research) run.
+    pub strong: bool,
+    /// `true` for a study of the project (not a look: it must neither
+    /// delay the next look nor use up the look budget).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub study: bool,
+    /// `true` for a look the user asked for (chat, "check now"). Not
+    /// counted against the background budget.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+    /// `true` for a cheap online research scout (counted against its own
+    /// daily budget).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    pub model: String,
+    pub duration_ms: u64,
+    /// Reported by the harness when it knows (Claude Code does).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Prompt tokens (cached and uncached) and output tokens of the run.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub outcome: RunOutcome,
+    pub added: u32,
+    pub resolved: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ledger {
+    pub items: Vec<DoppelItem>,
+    /// Per-project pause. The global switch lives in `config.toml`.
+    pub paused: bool,
+    /// Sequence number of the last journal entry an observer run consumed.
+    pub journal_cursor: u64,
+    /// Newest last. Trimmed to [`crate::doppel::ledger::MAX_RUN_HISTORY`].
+    pub runs: Vec<RunRecord>,
+    /// Standing instructions for this project.
+    pub rules: Vec<Rule>,
+    /// Last report per fact key (see [`FactState`]).
+    pub facts: std::collections::BTreeMap<String, FactState>,
+    /// When the watches last ran for this project.
+    pub last_beat_ms: u64,
+    /// When each watch last actually got an answer.
+    pub checked_at_ms: std::collections::BTreeMap<String, u64>,
+    /// Watches that could not be read on the last heartbeat, and why.
+    pub blind: std::collections::BTreeMap<String, String>,
+    /// When the slow "how could this project be better" look last ran.
+    pub last_ideas_ms: u64,
+    /// The user last opened the thread at this time; newer open items make
+    /// the dot light up.
+    pub seen_at_ms: u64,
+    /// Everything Doppel ever reported here and how the user responded.
+    pub memory: Vec<Reported>,
+    /// Per category: only responses after this time count towards learning.
+    /// Set when the user removes a learned instruction ("try again").
+    pub learn_since: std::collections::BTreeMap<String, u64>,
+    /// What Doppel knows about how the project is built, shipped and run,
+    /// and the probes it observes it with.
+    pub knowledge: crate::doppel::knowledge::Knowledge,
+    /// When and how much the project is being worked on — what its tempo is
+    /// read from.
+    pub activity: crate::doppel::tempo::Activity,
+    /// Per dependency (`npm:solid-js`): when it was last researched.
+    pub scouted: std::collections::BTreeMap<String, crate::doppel::deps::ScoutState>,
+    /// What Doppel has concluded about this developer and project from how
+    /// its reports were taken — shown to every run, and to the user.
+    pub lessons: Vec<Lesson>,
+    /// When Doppel last thought over how its reports were taken.
+    pub last_reflect_ms: u64,
+    /// Pull requests Doppel merged on its own (green Dependabot bumps),
+    /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<MergedPr>,
+}
+
+/// A pull request Doppel merged by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergedPr {
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub at_ms: u64,
+}
+
+/// Something Doppel learned about what this developer wants from it: a
+/// generalisation over several outcomes, in a sentence. Unlike a [`Rule`]
+/// it switches nothing off — it shifts what the model looks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Lesson {
+    pub id: String,
+    pub text: String,
+    /// `values` (raise more of this), `avoids` (hold this to a higher bar),
+    /// or `habit` (how they work — conventions, corrections they repeat).
+    pub kind: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalKind {
+    /// The user submitted a prompt to a session.
+    #[default]
+    Prompt,
+    /// A session finished a turn. `text` is the tail of its final message.
+    Completed,
+    /// A session ended a turn in an error.
+    Errored,
+    /// A watch reported something new or changed. `session` holds the watch
+    /// name, `text` the fact.
+    Fact,
+    /// A previously reported fact is gone (alert fixed, branch green again).
+    FactCleared,
+    /// The user wrote to Doppel in the thread.
+    UserMessage,
+}
+
+/// One line of `journal.jsonl`: what happened in the project, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JournalEntry {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub kind: JournalKind,
+    pub session: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// For watch reports: the fact key (`security_alerts:42`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub text: String,
+}
+
+/// One ledger operation emitted by the observer. A single flat shape (every
+/// field nullable) instead of a tagged union: both Claude Code's
+/// `--json-schema` and Codex's strict `--output-schema` accept it as-is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DoppelOp {
+    /// `add` | `claim` | `resolve` | `reopen` | `retire` | `escalate` |
+    /// `rule` | `unrule` | `know` | `forget` | `probe`.
+    pub op: String,
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub why: Option<String>,
+    pub kind: Option<String>,
+    pub evidence: Option<Vec<String>>,
+    pub prompt: Option<String>,
+    pub worktree: Option<String>,
+    /// For `claim`: the raum session id doing the work.
+    pub session: Option<String>,
+    /// For `resolve` / `reopen` / `retire`: one line of justification. For
+    /// `rule`: the instruction text.
+    pub note: Option<String>,
+    /// For `add` / `escalate`: `research` or `fix` — hand it to a stronger
+    /// agent.
+    pub mode: Option<String>,
+    /// For `add`: the watch the fact came from. For `rule`: a watch to switch
+    /// off entirely.
+    pub watch: Option<String>,
+    /// For `add`: the `[key]`s of the watch reports this item covers.
+    pub sources: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DoppelOps {
+    /// What Doppel says in the thread. Only used when the user wrote to it.
+    pub reply: Option<String>,
+    pub ops: Vec<DoppelOp>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toastworthy_mirrors_the_frontend_rule() {
+        let item = |kind: ItemKind, watch: Option<&str>| DoppelItem {
+            kind,
+            watch: watch.map(str::to_string),
+            ..DoppelItem::default()
+        };
+        // Same cases as `doppelToastworthy` in frontend/src/lib/doppel.test.ts.
+        assert!(item(ItemKind::Risk, None).toastworthy());
+        assert!(item(ItemKind::LooseEnd, Some("pull_requests")).toastworthy());
+        assert!(item(ItemKind::LooseEnd, Some("ci")).toastworthy());
+        assert!(item(ItemKind::LooseEnd, Some("issues")).toastworthy());
+        assert!(!item(ItemKind::LooseEnd, Some("ideas")).toastworthy());
+        assert!(!item(ItemKind::Next, None).toastworthy());
+        assert!(!item(ItemKind::Next, Some("dependencies")).toastworthy());
+        assert!(!item(ItemKind::LooseEnd, None).toastworthy());
+        // A risk raised by a planning watch is still worth interrupting for.
+        assert!(item(ItemKind::Risk, Some("dependencies")).toastworthy());
+        assert!(!item(ItemKind::Gap, Some("sessions")).toastworthy());
+    }
+
+    #[test]
+    fn records_from_before_activities_still_load() {
+        let run: RunRecord =
+            serde_json::from_str(r#"{"atMs":5,"study":true,"model":"m","outcome":"changed"}"#)
+                .unwrap();
+        assert_eq!((run.at_ms, run.kind, run.study), (5, None, true));
+        let item: DoppelItem =
+            serde_json::from_str(r#"{"id":"ab12cd","fixBranch":"doppel/x-ab12cd"}"#).unwrap();
+        assert_eq!(item.fix_worktree, None);
+        assert_eq!(item.fix_branch.as_deref(), Some("doppel/x-ab12cd"));
+        // Nothing new is written for them either.
+        let json = serde_json::to_value(&run).unwrap();
+        assert!(json.get("kind").is_none());
+        assert!(
+            serde_json::to_value(&item)
+                .unwrap()
+                .get("fixWorktree")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn activities_serialise_as_the_frontend_reads_them() {
+        let activity = DoppelActivity {
+            kind: ActivityKind::StartingFix,
+            item_id: Some("ab12cd".into()),
+            detail: None,
+            auto: true,
+            started_at_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&activity).unwrap(),
+            serde_json::json!({
+                "kind": "starting_fix",
+                "itemId": "ab12cd",
+                "auto": true,
+                "startedAtMs": 7,
+            })
+        );
+        let names: Vec<serde_json::Value> = [
+            ActivityKind::Watching,
+            ActivityKind::Probing,
+            ActivityKind::Merging,
+            ActivityKind::Looking,
+            ActivityKind::Answering,
+            ActivityKind::Studying,
+            ActivityKind::Reflecting,
+            ActivityKind::Researching,
+            ActivityKind::Ideas,
+            ActivityKind::Scouting,
+            ActivityKind::StartingFix,
+        ]
+        .iter()
+        .map(|k| serde_json::to_value(k).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "watching",
+                "probing",
+                "merging",
+                "looking",
+                "answering",
+                "studying",
+                "reflecting",
+                "researching",
+                "ideas",
+                "scouting",
+                "starting_fix"
+            ]
+        );
+        let scouting = DoppelActivity {
+            kind: ActivityKind::Scouting,
+            item_id: None,
+            detail: Some("tokio".into()),
+            auto: true,
+            started_at_ms: 1,
+        };
+        let json = serde_json::to_value(&scouting).unwrap();
+        assert_eq!(json["detail"], "tokio");
+        assert!(json.get("itemId").is_none());
+
+        let run = RunRecord {
+            kind: Some(ActivityKind::Reflecting),
+            ..RunRecord::default()
+        };
+        assert_eq!(serde_json::to_value(&run).unwrap()["kind"], "reflecting");
+        let back: RunRecord = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert_eq!(back, run);
+        let item = DoppelItem {
+            fix_worktree: Some("/wt".into()),
+            ..DoppelItem::default()
+        };
+        assert_eq!(serde_json::to_value(&item).unwrap()["fixWorktree"], "/wt");
+    }
+}

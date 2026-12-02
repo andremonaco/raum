@@ -20,15 +20,22 @@
 //!     [`discover_opencode_session_id_via_cli`]); conversations via its
 //!     export / HTTP API (`conversation.rs`).
 //!   * Shell: never has a transcript.
+//!
+//! [`project_sessions`] is the project-wide counterpart: every recent
+//! session of a project across all three harnesses, digested (typed
+//! prompts, closing message, shell commands) and redacted.
 
 use std::path::{Path, PathBuf};
 
 use crate::agent::AgentKind;
 
+mod activity;
+mod assistant;
 mod claude;
 mod codex;
 mod conversation;
 mod opencode;
+mod sessions;
 
 #[cfg(test)]
 mod tests;
@@ -43,6 +50,7 @@ pub use conversation::{
     ConversationMessage, ConversationRole, read_conversation_from_disk, read_opencode_conversation,
 };
 pub use opencode::discover_opencode_session_id_via_cli;
+pub use sessions::{SessionDigest, SessionLimits, project_sessions};
 
 /// Best-effort transcript-file discovery, used by the review brief's
 /// "pointer to the full conversation" line. Returns the absolute path of
@@ -141,6 +149,55 @@ pub fn harness_session_id_matches_cwd(
             }),
         AgentKind::OpenCode | AgentKind::Shell => true,
     }
+}
+
+/// The closing assistant message of the harness session `harness_session_id`,
+/// or — when raum never learned that id — of the newest session in `cwd`.
+///
+/// Best-effort and file-backed only: OpenCode (HTTP store) and Shell return
+/// `None`. Blocking; call from `spawn_blocking`.
+pub fn read_last_assistant_message(
+    kind: AgentKind,
+    cwd: &Path,
+    home_dir: &Path,
+    harness_session_id: Option<&str>,
+) -> Option<String> {
+    match kind {
+        AgentKind::ClaudeCode => {
+            let path = match harness_session_id {
+                Some(id) => claude_transcript_path_for_id(cwd, home_dir, id),
+                None => claude::discover_claude_code_transcript(cwd, home_dir),
+            }?;
+            assistant::last_claude_assistant_message(&path)
+        }
+        AgentKind::Codex => {
+            let path = match harness_session_id {
+                Some(id) => codex_transcript_path_for_id(cwd, home_dir, id),
+                None => codex::discover_codex_transcript(cwd, home_dir),
+            }?;
+            assistant::last_codex_assistant_message(&path)
+        }
+        AgentKind::OpenCode | AgentKind::Shell => None,
+    }
+}
+
+/// Shell commands run by Claude Code sessions in any of `cwds` (a project
+/// root and its worktrees), newest transcripts first, from at most
+/// `max_files` transcripts. Blocking.
+///
+/// Claude Code only; [`project_sessions`] reads every harness.
+pub fn project_shell_commands(cwds: &[PathBuf], home_dir: &Path, max_files: usize) -> Vec<String> {
+    sessions::claude_session_files(cwds, home_dir, 0)
+        .iter()
+        .take(max_files)
+        .flat_map(|(_, path)| activity::claude_shell_commands(path))
+        .collect()
+}
+
+/// Shell commands of one Codex rollout. Exposed for callers that already
+/// know the rollout path.
+pub fn codex_rollout_shell_commands(path: &Path) -> Vec<String> {
+    activity::codex_shell_commands(path)
 }
 
 /// Direct path lookup for a Claude Code session by its UUID. Returns

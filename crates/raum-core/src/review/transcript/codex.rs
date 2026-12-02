@@ -62,9 +62,18 @@ fn newest_rollout_by<T, F>(home_dir: &Path, mut pick: F) -> Option<T>
 where
     F: FnMut(&Path) -> Option<T>,
 {
+    rollouts_newest_first(home_dir)
+        .into_iter()
+        .find_map(|(_, path)| pick(&path))
+}
+
+/// Every `rollout-*.jsonl` under `~/.codex/sessions/<Y>/<M>/<D>/` with its
+/// mtime, newest mtime first. Only directories are listed and files
+/// stat-ed; nothing is opened.
+pub(super) fn rollouts_newest_first(home_dir: &Path) -> Vec<(SystemTime, PathBuf)> {
     let sessions = home_dir.join(".codex").join("sessions");
     if !sessions.is_dir() {
-        return None;
+        return Vec::new();
     }
 
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
@@ -98,7 +107,7 @@ where
     // Newest mtime first; the descending directory walk above already put
     // same-mtime siblings in newest-day order, so this stays stable there.
     candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    candidates.into_iter().find_map(|(_, path)| pick(&path))
+    candidates
 }
 
 /// Immediate subdirectories of `dir`, sorted by name descending. Codex's
@@ -118,29 +127,32 @@ pub(super) fn subdirs_newest_first(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Read just the first line of `path` and check whether the
-/// `session_meta` event reports the session was launched in `cwd`. Two
-/// shapes seen across Codex versions: `{payload: {cwd}}` or `{cwd}`.
+/// `session_meta` event reports the session was launched in `cwd`.
 pub(super) fn codex_rollout_matches_cwd(path: &Path, cwd: &str) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+    codex_rollout_cwd(path).as_deref() == Some(cwd)
+}
+
+/// The `cwd` a rollout's `session_meta` event (its first line) reports.
+/// Two shapes seen across Codex versions: `{payload: {cwd}}` or `{cwd}`.
+pub(super) fn codex_rollout_cwd(path: &Path) -> Option<String> {
+    let meta = codex_rollout_meta(path)?;
+    meta.pointer("/payload/cwd")
+        .or_else(|| meta.pointer("/cwd"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// The first line of a rollout: its `session_meta` (cwd, source, …).
+pub(super) fn codex_rollout_meta(path: &Path) -> Option<Value> {
+    let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
     let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return false;
-    }
+    reader.read_line(&mut line).ok()?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-        return false;
-    };
-    value
-        .pointer("/payload/cwd")
-        .or_else(|| value.pointer("/cwd"))
-        .and_then(|v| v.as_str())
-        == Some(cwd)
+    serde_json::from_str::<Value>(trimmed).ok()
 }
 
 pub(super) fn codex_session_id_from_rollout(path: &Path) -> Option<String> {

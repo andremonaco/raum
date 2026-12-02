@@ -1,0 +1,1684 @@
+//! Doppel's persistent state: one SQLite database, `state/doppel/doppel.db`,
+//! shared by every project.
+//!
+//! * `ledger` — a project's [`Ledger`] as a JSON document, minus its items
+//!   and run history. Those are rows in `ledger_items` and `ledger_runs`, so a
+//!   save writes only the rows that changed and trimming the run history
+//!   deletes rows instead of rewriting the rest.
+//! * `journal`, `thread` — append-only rows, trimmed once they outgrow their
+//!   window.
+//! * `legacy_import` — projects whose old JSON files have been looked for.
+//! * `quarantine` — ledgers that no longer parsed, kept for salvage.
+//!
+//! Every row keeps the whole record as JSON in `body`; the other columns are
+//! an index over it, so a field added to a model type needs no migration.
+//! Schema changes are numbered `MIGRATIONS` tracked in `PRAGMA user_version`.
+//!
+//! Per-run scratch directories stay plain directories under
+//! `state/doppel/<slug>/`. A project that still has the older `ledger.json` /
+//! `journal.jsonl` / `thread.jsonl` files there is imported in one
+//! transaction the first time it is used, and the files are renamed to
+//! `*.imported`.
+//!
+//! A database SQLite reports as corrupt is renamed to `doppel.db.bad-<unix_ms>`
+//! and a fresh one started, the same contract the TOML stores follow. Nothing
+//! is deleted.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::types::{ToSql, Value as Sql};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tracing::{info, warn};
+
+use super::model::{JournalEntry, Ledger, ThreadMessage};
+use crate::store::StoreError;
+
+/// Journal entries kept. An observer run reads far fewer; the rest is
+/// headroom for a long quiet stretch between runs.
+pub const JOURNAL_KEEP: usize = 400;
+/// Thread messages kept.
+pub const THREAD_KEEP: usize = 300;
+/// Trim when the journal (or thread) has grown this far past its keep.
+const JOURNAL_SLACK: usize = 200;
+
+/// The database file inside the store root.
+pub const DB_FILE: &str = "doppel.db";
+/// How long a statement waits for another connection's write lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const LEGACY_LEDGER: &str = "ledger.json";
+const LEGACY_JOURNAL: &str = "journal.jsonl";
+const LEGACY_THREAD: &str = "thread.jsonl";
+
+/// Tables holding per-project rows; `forget` clears a project from each.
+const PROJECT_TABLES: &[&str] = &[
+    "ledger",
+    "ledger_items",
+    "ledger_runs",
+    "journal",
+    "thread",
+    "legacy_import",
+    "quarantine",
+];
+
+/// Schema migrations, in order; `PRAGMA user_version` counts those applied.
+/// Append only — never edit one that has shipped.
+const MIGRATIONS: &[&str] = &[
+    // 1: initial schema.
+    "CREATE TABLE ledger (
+        project TEXT PRIMARY KEY,
+        body TEXT NOT NULL
+     ) WITHOUT ROWID;
+     CREATE TABLE ledger_items (
+        project TEXT NOT NULL,
+        ord INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        watch TEXT,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (project, ord)
+     ) WITHOUT ROWID;
+     CREATE INDEX ledger_items_by_id ON ledger_items (project, id);
+     CREATE TABLE ledger_runs (
+        project TEXT NOT NULL,
+        ord INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        cost_usd REAL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (project, ord)
+     ) WITHOUT ROWID;
+     CREATE TABLE journal (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        session TEXT NOT NULL,
+        key TEXT,
+        body TEXT NOT NULL
+     );
+     CREATE INDEX journal_by_project ON journal (project, seq);
+     CREATE TABLE thread (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        item_id TEXT,
+        body TEXT NOT NULL
+     );
+     CREATE INDEX thread_by_project ON thread (project, seq);
+     CREATE TABLE legacy_import (
+        project TEXT PRIMARY KEY,
+        at_ms INTEGER NOT NULL
+     ) WITHOUT ROWID;
+     CREATE TABLE quarantine (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        body TEXT NOT NULL
+     );",
+];
+
+/// Cheap to clone; clones share one connection.
+#[derive(Debug, Clone)]
+pub struct DoppelStore {
+    root: PathBuf,
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    db: Mutex<Db>,
+    /// Projects whose ledger could not be read on the last load. Saving over
+    /// them is refused until a load succeeds again: the caller holds a
+    /// stand-in, and writing it back would replace the real ledger.
+    unreadable: Mutex<HashSet<String>>,
+}
+
+#[derive(Debug, Default)]
+struct Db {
+    /// Opened on first use, dropped when the file turns out to be corrupt.
+    conn: Option<Connection>,
+    /// Projects checked for legacy files since `conn` was opened.
+    checked: HashSet<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DbError {
+    #[error("sqlite: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    /// SQLite opened the file but it cannot be used: `quick_check` failed,
+    /// or its schema is not one a migration can build on.
+    #[error("unusable database: {0}")]
+    Unusable(String),
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl DbError {
+    /// Errors that mean the file itself is bad, as opposed to busy or
+    /// unreachable: those get the database quarantined.
+    fn is_corruption(&self) -> bool {
+        match self {
+            Self::Sql(e) => matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ),
+            Self::Unusable(_) => true,
+            Self::Io(_) | Self::Json(_) | Self::Refused(_) => false,
+        }
+    }
+}
+
+impl From<DbError> for StoreError {
+    fn from(e: DbError) -> Self {
+        match e {
+            DbError::Io(e) => Self::Io(e),
+            other => Self::Io(io::Error::other(other.to_string())),
+        }
+    }
+}
+
+impl DoppelStore {
+    /// `root` is the doppel state dir (`paths::doppel_dir()` in production).
+    /// Nothing is opened until the first read or write.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            shared: Arc::default(),
+        }
+    }
+
+    /// Per-project directory for run scratch space. Slugs are already
+    /// filesystem-safe; anything that is not is flattened so a hostile slug
+    /// cannot escape the root.
+    pub fn project_dir(&self, slug: &str) -> PathBuf {
+        let safe: String = slug
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.root.join(if safe.is_empty() {
+            "_".to_string()
+        } else {
+            safe
+        })
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.root.join(DB_FILE)
+    }
+
+    /// Missing → empty ledger. Unparsable → moved to the quarantine table,
+    /// empty ledger returned. Unreadable (the database is busy or gone) →
+    /// empty ledger returned and saving over it refused until a load works.
+    pub fn load_ledger(&self, slug: &str) -> Ledger {
+        self.try_load_ledger(slug).unwrap_or_default()
+    }
+
+    /// Read the ledger and surface I/O failures to callers that require
+    /// current persisted state before taking an action.
+    pub fn try_load_ledger(&self, slug: &str) -> Result<Ledger, StoreError> {
+        let loaded = self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction()?;
+            let Some(stored) = read_ledger(&tx, slug)? else {
+                return Ok(Ledger::default());
+            };
+            match stored.assemble() {
+                Ok(ledger) => Ok(ledger),
+                Err(e) => {
+                    quarantine_ledger(&tx, slug, &stored, &e)?;
+                    tx.commit()?;
+                    Ok(Ledger::default())
+                }
+            }
+        });
+        let mut unreadable = self
+            .shared
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match loaded {
+            Ok(ledger) => {
+                unreadable.remove(slug);
+                Ok(ledger)
+            }
+            Err(e) => {
+                warn!(project = slug, error = %e, "doppel: ledger unreadable");
+                unreadable.insert(slug.to_string());
+                Err(e.into())
+            }
+        }
+    }
+
+    pub fn save_ledger(&self, slug: &str, ledger: &Ledger) -> Result<(), StoreError> {
+        let refused = self
+            .shared
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(slug);
+        if refused {
+            return Err(DbError::Refused(format!(
+                "the doppel ledger of {slug} could not be read; not overwriting it"
+            ))
+            .into());
+        }
+        let rows = LedgerRows::split(ledger)?;
+        self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            write_ledger(&tx, slug, &rows)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Append one entry, assigning its sequence number. Returns the entry as
+    /// written.
+    pub fn append_journal(
+        &self,
+        slug: &str,
+        mut entry: JournalEntry,
+    ) -> Result<JournalEntry, StoreError> {
+        self.with_db(Some(slug), |conn| {
+            append_seq(conn, slug, JOURNAL_KEEP, &mut entry)
+        })?;
+        Ok(entry)
+    }
+
+    /// Whole journal, oldest first. Unparsable rows are skipped.
+    pub fn read_journal(&self, slug: &str) -> Vec<JournalEntry> {
+        self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::All))
+    }
+
+    /// Entries with `seq > cursor`, oldest first.
+    pub fn journal_since(&self, slug: &str, cursor: u64) -> Vec<JournalEntry> {
+        self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::After(cursor)))
+    }
+
+    /// Append one message to the project's conversation, assigning its
+    /// sequence number. Returns the message as written.
+    pub fn append_thread(
+        &self,
+        slug: &str,
+        mut message: ThreadMessage,
+    ) -> Result<ThreadMessage, StoreError> {
+        self.with_db(Some(slug), |conn| {
+            append_seq(conn, slug, THREAD_KEEP, &mut message)
+        })?;
+        Ok(message)
+    }
+
+    /// The newest `limit` messages, oldest first.
+    pub fn read_thread(&self, slug: &str, limit: usize) -> Vec<ThreadMessage> {
+        self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::Newest(limit)))
+    }
+
+    /// Forget a project: every row it has and its scratch directory. Used
+    /// when a project is removed.
+    pub fn forget(&self, slug: &str) {
+        let cleared = self.with_db(None, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for table in PROJECT_TABLES {
+                tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [slug])?;
+            }
+            tx.commit()?;
+            Ok(())
+        });
+        if let Err(e) = cleared {
+            warn!(project = slug, error = %e, "doppel: forgetting a project failed");
+        }
+        self.shared
+            .db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .checked
+            .remove(slug);
+        self.shared
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(slug);
+        let _ = fs::remove_dir_all(self.project_dir(slug));
+    }
+
+    fn read_or_empty<T>(
+        &self,
+        slug: &str,
+        f: impl FnMut(&mut Connection) -> Result<Vec<T>, DbError>,
+    ) -> Vec<T> {
+        self.with_db(Some(slug), f).unwrap_or_else(|e| {
+            warn!(project = slug, error = %e, "doppel: read failed");
+            Vec::new()
+        })
+    }
+
+    /// Run `f` on the database, opening it first and — when `slug` is given
+    /// and this connection has not seen it yet — importing the project's
+    /// legacy files. A database found corrupt is quarantined and `f` retried
+    /// once on a fresh one.
+    fn with_db<T>(
+        &self,
+        slug: Option<&str>,
+        mut f: impl FnMut(&mut Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let mut guard = self
+            .shared
+            .db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let db = &mut *guard;
+        let mut retried = false;
+        loop {
+            match self.run(db, slug, &mut f) {
+                Err(e) if e.is_corruption() && !retried => {
+                    retried = true;
+                    // Dropping the connection closes it before the rename.
+                    db.conn = None;
+                    quarantine_db(&self.db_path(), &e);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn run<T>(
+        &self,
+        db: &mut Db,
+        slug: Option<&str>,
+        f: &mut impl FnMut(&mut Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let conn = match &mut db.conn {
+            Some(conn) => conn,
+            slot @ None => {
+                db.checked.clear();
+                slot.insert(open_db(&self.db_path())?)
+            }
+        };
+        if let Some(slug) = slug
+            && !db.checked.contains(slug)
+        {
+            self.import_legacy(conn, slug)?;
+            db.checked.insert(slug.to_string());
+        }
+        f(conn)
+    }
+
+    /// One-time import of `ledger.json`, `journal.jsonl` and `thread.jsonl`
+    /// from the project's directory, in one transaction together with the
+    /// `legacy_import` marker. The files are renamed to `*.imported` only
+    /// after the commit, so a crash at any point leaves either the files or
+    /// the rows (or both — the marker then keeps a second run from importing
+    /// twice).
+    fn import_legacy(&self, conn: &mut Connection, slug: &str) -> Result<(), DbError> {
+        let dir = self.project_dir(slug);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let present: Vec<PathBuf> = [LEGACY_LEDGER, LEGACY_JOURNAL, LEGACY_THREAD]
+            .iter()
+            .map(|name| dir.join(name))
+            .filter(|path| path.exists())
+            .collect();
+        let imported_before: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM legacy_import WHERE project = ?1)",
+            [slug],
+            |r| r.get(0),
+        )?;
+        if imported_before {
+            drop(tx);
+            if !present.is_empty() {
+                warn!(
+                    project = slug,
+                    "doppel: legacy files found for a project imported before; set aside unread"
+                );
+                set_aside(&present, "imported");
+            }
+            return Ok(());
+        }
+
+        let mut corrupt_ledger = None;
+        let ledger_path = dir.join(LEGACY_LEDGER);
+        if let Some(raw) = read_legacy(&ledger_path)? {
+            match serde_json::from_slice::<Ledger>(&raw) {
+                Ok(ledger) => {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM ledger WHERE project = ?1)",
+                        [slug],
+                        |r| r.get(0),
+                    )?;
+                    if exists {
+                        warn!(
+                            project = slug,
+                            "doppel: database already has a ledger; legacy ledger set aside unread"
+                        );
+                    } else {
+                        write_ledger(&tx, slug, &LedgerRows::split(&ledger)?)?;
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        path = %ledger_path.display(),
+                        error = %e,
+                        "doppel: legacy ledger unparsable; quarantined"
+                    );
+                    corrupt_ledger = Some(ledger_path.clone());
+                }
+            }
+        }
+        let journal: Vec<JournalEntry> = read_legacy_lines(&dir.join(LEGACY_JOURNAL))?;
+        for entry in &journal {
+            insert_seq(&tx, slug, entry)?;
+        }
+        let thread: Vec<ThreadMessage> = read_legacy_lines(&dir.join(LEGACY_THREAD))?;
+        for message in &thread {
+            insert_seq(&tx, slug, message)?;
+        }
+        tx.execute(
+            "INSERT INTO legacy_import (project, at_ms) VALUES (?1, ?2)",
+            params![slug, now_ms() as i64],
+        )?;
+        tx.commit()?;
+
+        if !present.is_empty() {
+            info!(
+                project = slug,
+                journal = journal.len(),
+                thread = thread.len(),
+                "doppel: imported legacy files into the database"
+            );
+        }
+        if let Some(path) = &corrupt_ledger {
+            set_aside(std::slice::from_ref(path), "corrupt");
+        }
+        let rest: Vec<PathBuf> = present
+            .into_iter()
+            .filter(|p| Some(p) != corrupt_ledger.as_ref())
+            .collect();
+        set_aside(&rest, "imported");
+        Ok(())
+    }
+}
+
+// ---- opening -----------------------------------------------------------
+
+fn open_db(path: &Path) -> Result<Connection, DbError> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if path.exists() && !path.is_file() {
+        return Err(DbError::Unusable(format!(
+            "{} is not a file",
+            path.display()
+        )));
+    }
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let _mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(DbError::Unusable(check));
+    }
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let Ok(applied) = usize::try_from(version) else {
+        return Err(DbError::Unusable(format!("schema version {version}")));
+    };
+    if applied > MIGRATIONS.len() {
+        // Written by a newer raum. Migrations only add, so the tables this
+        // version knows are still there.
+        warn!(
+            version,
+            known = MIGRATIONS.len(),
+            "doppel: database is from a newer raum; using it as is"
+        );
+        return Ok(());
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+        tx.execute_batch(sql).map_err(|e| {
+            // A plain SQL error here means the tables are not what this
+            // schema version expects (`table ... already exists`).
+            if e.sqlite_error_code() == Some(ErrorCode::Unknown) {
+                DbError::Unusable(format!("migration {} failed: {e}", i + 1))
+            } else {
+                e.into()
+            }
+        })?;
+    }
+    if applied < MIGRATIONS.len() {
+        tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Rename an unusable database (and its WAL sidecars) to
+/// `doppel.db.bad-<unix_ms>` so the next open starts a fresh one and the old
+/// bytes stay on disk for salvage.
+fn quarantine_db(path: &Path, cause: &DbError) {
+    let stamp = now_ms();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(DB_FILE)
+        .to_string();
+    let aside = path.with_file_name(format!("{name}.bad-{stamp}"));
+    match fs::rename(path, &aside) {
+        Ok(()) => {
+            warn!(
+                path = %path.display(),
+                backup = %aside.display(),
+                error = %cause,
+                "doppel: database unusable; quarantined it and started a fresh one",
+            );
+            for suffix in ["-wal", "-shm"] {
+                let side = path.with_file_name(format!("{name}{suffix}"));
+                if side.exists() {
+                    let _ = fs::rename(
+                        &side,
+                        path.with_file_name(format!("{name}.bad-{stamp}{suffix}")),
+                    );
+                }
+            }
+        }
+        Err(e) => warn!(
+            path = %path.display(),
+            error = %cause,
+            rename_error = %e,
+            "doppel: database unusable; quarantine rename failed",
+        ),
+    }
+}
+
+// ---- ledger ------------------------------------------------------------
+
+/// A ledger split into the rows it is stored as.
+struct LedgerRows {
+    /// The ledger without `items` and `runs`.
+    body: String,
+    items: Vec<ListRow>,
+    runs: Vec<ListRow>,
+}
+
+/// One element of a stored list: its JSON and the columns indexed from it.
+struct ListRow {
+    body: String,
+    columns: Vec<Sql>,
+}
+
+/// A ledger list kept as rows ordered by `ord`.
+struct ListTable {
+    name: &'static str,
+    /// JSON key of the list in the ledger.
+    key: &'static str,
+    columns: &'static [&'static str],
+    index: fn(&Value) -> Vec<Sql>,
+}
+
+const ITEMS: ListTable = ListTable {
+    name: "ledger_items",
+    key: "items",
+    columns: &[
+        "id",
+        "status",
+        "kind",
+        "watch",
+        "created_at_ms",
+        "updated_at_ms",
+    ],
+    index: |v| {
+        vec![
+            text(v, "id"),
+            text(v, "status"),
+            text(v, "kind"),
+            opt_text(v, "watch"),
+            int(v, "createdAtMs"),
+            int(v, "updatedAtMs"),
+        ]
+    },
+};
+
+const RUNS: ListTable = ListTable {
+    name: "ledger_runs",
+    key: "runs",
+    columns: &[
+        "at_ms",
+        "outcome",
+        "cost_usd",
+        "input_tokens",
+        "output_tokens",
+    ],
+    index: |v| {
+        vec![
+            int(v, "atMs"),
+            text(v, "outcome"),
+            v.get("costUsd")
+                .and_then(Value::as_f64)
+                .map_or(Sql::Null, Sql::Real),
+            int(v, "inputTokens"),
+            int(v, "outputTokens"),
+        ]
+    },
+};
+
+impl LedgerRows {
+    fn split(ledger: &Ledger) -> Result<Self, DbError> {
+        let mut doc = serde_json::to_value(ledger)?;
+        let mut list = |table: &ListTable| -> Result<Vec<ListRow>, DbError> {
+            let Some(Value::Array(values)) = doc
+                .as_object_mut()
+                .and_then(|obj| obj.shift_remove(table.key))
+            else {
+                return Ok(Vec::new());
+            };
+            values
+                .iter()
+                .map(|v| {
+                    Ok(ListRow {
+                        body: serde_json::to_string(v)?,
+                        columns: (table.index)(v),
+                    })
+                })
+                .collect()
+        };
+        let items = list(&ITEMS)?;
+        let runs = list(&RUNS)?;
+        Ok(Self {
+            body: serde_json::to_string(&doc)?,
+            items,
+            runs,
+        })
+    }
+}
+
+/// A ledger as read back: the raw JSON of every part.
+struct StoredLedger {
+    body: String,
+    items: Vec<String>,
+    runs: Vec<String>,
+}
+
+impl StoredLedger {
+    fn assemble(&self) -> Result<Ledger, serde_json::Error> {
+        let mut doc: Value = serde_json::from_str(&self.body)?;
+        let Some(obj) = doc.as_object_mut() else {
+            return Err(serde::de::Error::custom("ledger body is not a JSON object"));
+        };
+        let parse = |rows: &[String]| -> Result<Value, serde_json::Error> {
+            rows.iter()
+                .map(|r| serde_json::from_str(r))
+                .collect::<Result<Vec<Value>, _>>()
+                .map(Value::Array)
+        };
+        obj.insert(ITEMS.key.to_string(), parse(&self.items)?);
+        obj.insert(RUNS.key.to_string(), parse(&self.runs)?);
+        serde_json::from_value(doc)
+    }
+}
+
+fn read_ledger(conn: &Connection, slug: &str) -> Result<Option<StoredLedger>, DbError> {
+    let Some(body) = conn
+        .query_row("SELECT body FROM ledger WHERE project = ?1", [slug], |r| {
+            r.get(0)
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(StoredLedger {
+        body,
+        items: list_bodies(conn, &ITEMS, slug)?,
+        runs: list_bodies(conn, &RUNS, slug)?,
+    }))
+}
+
+fn list_bodies(conn: &Connection, table: &ListTable, slug: &str) -> Result<Vec<String>, DbError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT body FROM {} WHERE project = ?1 ORDER BY ord",
+        table.name
+    ))?;
+    let rows = stmt
+        .query_map([slug], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+fn write_ledger(tx: &Transaction<'_>, slug: &str, rows: &LedgerRows) -> Result<(), DbError> {
+    let current: Option<String> = tx
+        .query_row("SELECT body FROM ledger WHERE project = ?1", [slug], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if current.as_deref() != Some(rows.body.as_str()) {
+        tx.execute(
+            "INSERT INTO ledger (project, body) VALUES (?1, ?2)
+             ON CONFLICT (project) DO UPDATE SET body = excluded.body",
+            params![slug, rows.body],
+        )?;
+    }
+    sync_list(tx, &ITEMS, slug, &rows.items)?;
+    sync_list(tx, &RUNS, slug, &rows.runs)?;
+    Ok(())
+}
+
+/// Bring `table`'s rows for `slug` in line with `rows`, writing only what
+/// differs. A list trimmed at the front and appended to (the run history)
+/// costs one delete for the dropped rows and an insert per new one.
+fn sync_list(
+    tx: &Transaction<'_>,
+    table: &ListTable,
+    slug: &str,
+    rows: &[ListRow],
+) -> Result<(), DbError> {
+    let existing: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT ord, body FROM {} WHERE project = ?1 ORDER BY ord",
+            table.name
+        ))?;
+        stmt.query_map([slug], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?
+    };
+    let dropped = dropped_front(&existing, rows);
+    if dropped > 0 {
+        tx.execute(
+            &format!("DELETE FROM {} WHERE project = ?1 AND ord < ?2", table.name),
+            params![slug, existing[dropped].0],
+        )?;
+    }
+    let kept = &existing[dropped..];
+    let mut next_ord = existing.last().map_or(0, |(ord, _)| ord + 1);
+    let mut upsert = tx.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO {} (project, ord, {}, body) VALUES (?1, ?2, {}, ?{})",
+        table.name,
+        table.columns.join(", "),
+        placeholders(3, table.columns.len()),
+        table.columns.len() + 3,
+    ))?;
+    for (i, row) in rows.iter().enumerate() {
+        let ord = match kept.get(i) {
+            Some((_, body)) if *body == row.body => continue,
+            Some((ord, _)) => *ord,
+            None => {
+                next_ord += 1;
+                next_ord - 1
+            }
+        };
+        let mut values: Vec<&dyn ToSql> = Vec::with_capacity(table.columns.len() + 3);
+        values.push(&slug);
+        values.push(&ord);
+        values.extend(row.columns.iter().map(|c| c as &dyn ToSql));
+        values.push(&row.body);
+        upsert.execute(values.as_slice())?;
+    }
+    if let Some((first_extra, _)) = kept.get(rows.len()) {
+        tx.execute(
+            &format!(
+                "DELETE FROM {} WHERE project = ?1 AND ord >= ?2",
+                table.name
+            ),
+            params![slug, first_extra],
+        )?;
+    }
+    Ok(())
+}
+
+/// How many leading `existing` rows were dropped from the front of `rows`:
+/// the smallest `k` with `existing[k..]` a prefix of `rows`, or `0` when the
+/// lists do not line up that way.
+fn dropped_front(existing: &[(i64, String)], rows: &[ListRow]) -> usize {
+    let Some(first) = rows.first() else {
+        return 0;
+    };
+    (0..existing.len())
+        .filter(|&k| existing[k].1 == first.body)
+        .find(|&k| {
+            existing.len() - k <= rows.len()
+                && existing[k..]
+                    .iter()
+                    .zip(rows)
+                    .all(|((_, old), new)| *old == new.body)
+        })
+        .unwrap_or(0)
+}
+
+/// Move a ledger that no longer parses out of the way: its raw parts go to
+/// the `quarantine` table and its rows are removed, so the next save starts
+/// clean without overwriting what was there.
+fn quarantine_ledger(
+    tx: &Transaction<'_>,
+    slug: &str,
+    stored: &StoredLedger,
+    err: &serde_json::Error,
+) -> Result<(), DbError> {
+    let raw = serde_json::json!({
+        "ledger": stored.body,
+        "items": stored.items,
+        "runs": stored.runs,
+    });
+    tx.execute(
+        "INSERT INTO quarantine (project, at_ms, reason, body) VALUES (?1, ?2, ?3, ?4)",
+        params![slug, now_ms() as i64, err.to_string(), raw.to_string()],
+    )?;
+    for table in ["ledger", ITEMS.name, RUNS.name] {
+        tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [slug])?;
+    }
+    warn!(project = slug, error = %err, "doppel: ledger unparsable; quarantined");
+    Ok(())
+}
+
+// ---- journal and thread --------------------------------------------------
+
+/// A record kept as append-only rows with a per-project sequence number.
+trait SeqRecord: Serialize + DeserializeOwned {
+    const TABLE: &'static str;
+    const COLUMNS: &'static [&'static str];
+    fn seq(&self) -> u64;
+    fn set_seq(&mut self, seq: u64);
+    fn columns(&self) -> Vec<Sql>;
+}
+
+impl SeqRecord for JournalEntry {
+    const TABLE: &'static str = "journal";
+    const COLUMNS: &'static [&'static str] = &["at_ms", "kind", "session", "key"];
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+    fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+    fn columns(&self) -> Vec<Sql> {
+        vec![
+            Sql::Integer(self.at_ms as i64),
+            Sql::Text(label(&self.kind)),
+            Sql::Text(self.session.clone()),
+            self.key.clone().map_or(Sql::Null, Sql::Text),
+        ]
+    }
+}
+
+impl SeqRecord for ThreadMessage {
+    const TABLE: &'static str = "thread";
+    const COLUMNS: &'static [&'static str] = &["at_ms", "role", "item_id"];
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+    fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+    fn columns(&self) -> Vec<Sql> {
+        vec![
+            Sql::Integer(self.at_ms as i64),
+            Sql::Text(label(&self.role)),
+            self.item_id.clone().map_or(Sql::Null, Sql::Text),
+        ]
+    }
+}
+
+/// Append `record` with the next sequence number (one past the newest
+/// row's). Once the project holds `keep + JOURNAL_SLACK` rows, the oldest are
+/// dropped so `keep` remain, the newest included.
+fn append_seq<T: SeqRecord>(
+    conn: &mut Connection,
+    slug: &str,
+    keep: usize,
+    record: &mut T,
+) -> Result<(), DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (count, last): (i64, Option<i64>) = tx.query_row(
+        &format!(
+            "SELECT COUNT(*), (SELECT seq FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1)
+             FROM {t} WHERE project = ?1",
+            t = T::TABLE
+        ),
+        [slug],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    record.set_seq(last.map_or(1, |s| s as u64 + 1));
+    insert_seq(&tx, slug, record)?;
+    if count as usize >= keep + JOURNAL_SLACK {
+        tx.execute(
+            &format!(
+                "DELETE FROM {t} WHERE project = ?1 AND id <
+                   (SELECT id FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                t = T::TABLE
+            ),
+            params![slug, (keep - 1) as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_seq<T: SeqRecord>(tx: &Transaction<'_>, slug: &str, record: &T) -> Result<(), DbError> {
+    let body = serde_json::to_string(record)?;
+    let seq = record.seq() as i64;
+    let columns = record.columns();
+    let mut stmt = tx.prepare_cached(&format!(
+        "INSERT INTO {} (project, seq, {}, body) VALUES (?1, ?2, {}, ?{})",
+        T::TABLE,
+        T::COLUMNS.join(", "),
+        placeholders(3, T::COLUMNS.len()),
+        T::COLUMNS.len() + 3,
+    ))?;
+    let mut values: Vec<&dyn ToSql> = Vec::with_capacity(T::COLUMNS.len() + 3);
+    values.push(&slug);
+    values.push(&seq);
+    values.extend(columns.iter().map(|c| c as &dyn ToSql));
+    values.push(&body);
+    stmt.execute(values.as_slice())?;
+    Ok(())
+}
+
+/// Which rows of a journal or thread to read; always returned oldest first.
+#[derive(Clone, Copy)]
+enum Range {
+    All,
+    After(u64),
+    Newest(usize),
+}
+
+fn read_seq<T: SeqRecord>(conn: &Connection, slug: &str, range: Range) -> Result<Vec<T>, DbError> {
+    let t = T::TABLE;
+    let after = format!("SELECT body FROM {t} WHERE project = ?1 AND seq > ?2 ORDER BY id");
+    let (sql, bound) = match range {
+        Range::All => (after, i64::MIN),
+        Range::After(cursor) => (after, i64::try_from(cursor).unwrap_or(i64::MAX)),
+        Range::Newest(limit) => (
+            format!(
+                "SELECT body FROM (SELECT id, body FROM {t} WHERE project = ?1
+                   ORDER BY id DESC LIMIT ?2) ORDER BY id"
+            ),
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ),
+    };
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let bodies = stmt
+        .query_map(params![slug, bound], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let total = bodies.len();
+    let records: Vec<T> = bodies
+        .iter()
+        .filter_map(|b| serde_json::from_str(b).ok())
+        .collect();
+    if records.len() < total {
+        warn!(
+            project = slug,
+            table = t,
+            skipped = total - records.len(),
+            "doppel: skipped unparsable rows"
+        );
+    }
+    Ok(records)
+}
+
+// ---- legacy files ----------------------------------------------------------
+
+/// The file's bytes, or `None` when it does not exist.
+fn read_legacy(path: &Path) -> Result<Option<Vec<u8>>, DbError> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Every parsable line of a JSONL file, in file order. Unparsable lines are
+/// skipped, as the file-based store did; the file itself is kept aside.
+fn read_legacy_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, DbError> {
+    let Some(raw) = read_legacy(path)? else {
+        return Ok(Vec::new());
+    };
+    let lines: Vec<&[u8]> = raw
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+        .collect();
+    let parsed: Vec<T> = lines
+        .iter()
+        .filter_map(|l| serde_json::from_slice(l.trim_ascii()).ok())
+        .collect();
+    if parsed.len() < lines.len() {
+        warn!(
+            path = %path.display(),
+            skipped = lines.len() - parsed.len(),
+            "doppel: skipped unparsable legacy lines"
+        );
+    }
+    Ok(parsed)
+}
+
+/// Rename each file to `<name>.<tag>`, or `<name>.<tag>-<unix_ms>` when that
+/// name is taken, so setting a file aside never replaces an earlier one.
+fn set_aside(paths: &[PathBuf], tag: &str) {
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut aside = path.with_file_name(format!("{name}.{tag}"));
+        if aside.exists() {
+            aside = path.with_file_name(format!("{name}.{tag}-{}", now_ms()));
+        }
+        if let Err(e) = fs::rename(path, &aside) {
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "doppel: could not set a legacy file aside"
+            );
+        }
+    }
+}
+
+// ---- helpers -------------------------------------------------------------
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `?from, ?from+1, …` — `n` numbered SQL parameters.
+fn placeholders(from: usize, n: usize) -> String {
+    (from..from + n)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The serde name of a unit enum variant (`"prompt"`, `"doppel"`).
+fn label<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+fn text(v: &Value, key: &str) -> Sql {
+    Sql::Text(
+        v.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
+fn opt_text(v: &Value, key: &str) -> Sql {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map_or(Sql::Null, |s| Sql::Text(s.to_string()))
+}
+
+fn int(v: &Value, key: &str) -> Sql {
+    Sql::Integer(
+        v.get(key)
+            .and_then(Value::as_u64)
+            .map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doppel::model::{DoppelItem, ItemStatus, JournalKind, RunRecord, ThreadRole};
+
+    fn entry(text: &str) -> JournalEntry {
+        JournalEntry {
+            kind: JournalKind::Prompt,
+            session: "s".into(),
+            text: text.into(),
+            ..JournalEntry::default()
+        }
+    }
+
+    fn message(text: &str) -> ThreadMessage {
+        ThreadMessage {
+            text: text.into(),
+            ..ThreadMessage::default()
+        }
+    }
+
+    fn item(id: &str) -> DoppelItem {
+        DoppelItem {
+            id: id.into(),
+            title: format!("title {id}"),
+            ..DoppelItem::default()
+        }
+    }
+
+    fn run(at_ms: u64) -> RunRecord {
+        RunRecord {
+            at_ms,
+            model: "m".into(),
+            cost_usd: Some(0.25),
+            ..RunRecord::default()
+        }
+    }
+
+    fn raw(dir: &Path) -> Connection {
+        Connection::open(dir.join(DB_FILE)).unwrap()
+    }
+
+    fn count(conn: &Connection, table: &str, slug: &str) -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE project = ?1"),
+            [slug],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn seqs<T: SeqRecord>(records: &[T]) -> Vec<u64> {
+        records.iter().map(SeqRecord::seq).collect()
+    }
+
+    fn write_jsonl<T: Serialize>(path: &Path, records: &[T]) {
+        let mut out = Vec::new();
+        for r in records {
+            serde_json::to_writer(&mut out, r).unwrap();
+            out.push(b'\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    fn names_starting(dir: &Path, prefix: &str) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn ledger_round_trips_and_missing_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        assert_eq!(store.load_ledger("p"), Ledger::default());
+        let ledger = Ledger {
+            items: vec![item("abc123")],
+            runs: vec![run(5)],
+            paused: true,
+            journal_cursor: 7,
+            ..Ledger::default()
+        };
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+        // A second handle reads what the first wrote.
+        assert_eq!(DoppelStore::new(dir.path()).load_ledger("p"), ledger);
+    }
+
+    #[test]
+    fn hydration_progress_round_trips_with_the_knowledge() {
+        use crate::doppel::hydrate::{Hydration, HydrationPhase, HydrationState};
+        use crate::doppel::knowledge::Knowledge;
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let mut ledger = Ledger {
+            knowledge: Knowledge {
+                last_study_ms: 42,
+                hydration: Hydration {
+                    state: HydrationState::Running,
+                    phase: Some(HydrationPhase::Chats),
+                    started_at_ms: 40,
+                    finished_at_ms: 0,
+                    sessions_read: 31,
+                    docs_read: 12,
+                    reason: None,
+                },
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        ledger
+            .knowledge
+            .learn("f1".into(), "deploy", "Deployed to Fly.io", 41);
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+
+        ledger.knowledge.hydration.state = HydrationState::Failed;
+        ledger.knowledge.hydration.phase = None;
+        ledger.knowledge.hydration.reason = Some("the harness timed out".into());
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(DoppelStore::new(dir.path()).load_ledger("p"), ledger);
+    }
+
+    #[test]
+    fn ledger_save_writes_only_changed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let mut ledger = Ledger {
+            items: vec![item("a"), item("b"), item("c")],
+            runs: (1..=5).map(run).collect(),
+            ..Ledger::default()
+        };
+        store.save_ledger("p", &ledger).unwrap();
+
+        // Run history trimmed at the front and appended to; one item changed.
+        ledger.runs.drain(..2);
+        ledger.runs.extend([run(6), run(7)]);
+        ledger.items[1].status = ItemStatus::Done;
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+
+        let conn = raw(dir.path());
+        let ords: Vec<(i64, i64)> = conn
+            .prepare("SELECT ord, at_ms FROM ledger_runs WHERE project = 'p' ORDER BY ord")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // The surviving runs kept their rows; the new ones went after them.
+        assert_eq!(ords, vec![(2, 3), (3, 4), (4, 5), (5, 6), (6, 7)]);
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM ledger_items WHERE project = 'p' AND id = 'b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "done");
+
+        // Shrinking the lists removes the extra rows.
+        ledger.items.truncate(1);
+        ledger.runs.clear();
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+        assert_eq!(count(&conn, "ledger_items", "p"), 1);
+        assert_eq!(count(&conn, "ledger_runs", "p"), 0);
+    }
+
+    #[test]
+    fn corrupt_ledger_is_quarantined_not_clobbered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = Ledger {
+            items: vec![item("x")],
+            ..Ledger::default()
+        };
+        store.save_ledger("p", &ledger).unwrap();
+        let conn = raw(dir.path());
+        conn.execute(
+            "UPDATE ledger SET body = '{not json' WHERE project = 'p'",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(store.load_ledger("p"), Ledger::default());
+        let kept: String = conn
+            .query_row("SELECT body FROM quarantine WHERE project = 'p'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(kept.contains("{not json") && kept.contains("title x"));
+        assert_eq!(count(&conn, "ledger_items", "p"), 0);
+        // The next save starts clean.
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+    }
+
+    #[test]
+    fn save_after_a_failed_load_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        store
+            .shared
+            .unreadable
+            .lock()
+            .unwrap()
+            .insert("p".to_string());
+        assert!(store.save_ledger("p", &Ledger::default()).is_err());
+        let _ = store.load_ledger("p");
+        assert!(store.save_ledger("p", &Ledger::default()).is_ok());
+    }
+
+    #[test]
+    fn journal_assigns_sequence_and_filters_by_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        for t in ["a", "b", "c"] {
+            store.append_journal("p", entry(t)).unwrap();
+        }
+        let since = store.journal_since("p", 1);
+        assert_eq!(
+            since
+                .iter()
+                .map(|e| (e.seq, e.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(2, "b"), (3, "c")]
+        );
+        assert!(store.journal_since("other", 0).is_empty());
+    }
+
+    #[test]
+    fn journal_compacts_but_keeps_sequence_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let total = JOURNAL_KEEP + JOURNAL_SLACK + 3;
+        for i in 0..total {
+            store.append_journal("p", entry(&i.to_string())).unwrap();
+        }
+        let all = store.read_journal("p");
+        assert!(all.len() <= JOURNAL_KEEP + JOURNAL_SLACK);
+        assert_eq!(all.last().unwrap().seq, total as u64);
+        assert!(all.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+    }
+
+    #[test]
+    fn journal_trims_to_keep_and_cursor_reads_past_the_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let full = JOURNAL_KEEP + JOURNAL_SLACK;
+        for i in 0..full {
+            store.append_journal("p", entry(&i.to_string())).unwrap();
+        }
+        assert_eq!(store.read_journal("p").len(), full);
+        // The append that finds the journal full trims it to its window.
+        store.append_journal("p", entry("over")).unwrap();
+        let all = store.read_journal("p");
+        assert_eq!(all.len(), JOURNAL_KEEP);
+        let last = (full + 1) as u64;
+        assert_eq!(
+            seqs(&all),
+            ((last - JOURNAL_KEEP as u64 + 1)..=last).collect::<Vec<_>>()
+        );
+        // A cursor behind the trim gets everything kept; one inside it the rest.
+        assert_eq!(store.journal_since("p", 0), all);
+        assert_eq!(
+            seqs(&store.journal_since("p", last - 2)),
+            vec![last - 1, last]
+        );
+        assert!(store.journal_since("p", last).is_empty());
+        assert_eq!(
+            store.append_journal("p", entry("next")).unwrap().seq,
+            last + 1
+        );
+    }
+
+    #[test]
+    fn thread_appends_in_order_and_reads_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        for t in ["one", "two", "three"] {
+            store.append_thread("p", message(t)).unwrap();
+        }
+        let last_two = store.read_thread("p", 2);
+        assert_eq!(
+            last_two
+                .iter()
+                .map(|m| (m.seq, m.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(2, "two"), (3, "three")]
+        );
+        assert_eq!(store.read_thread("p", usize::MAX).len(), 3);
+        assert!(store.read_thread("other", 10).is_empty());
+    }
+
+    #[test]
+    fn thread_trims_to_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        for i in 0..=THREAD_KEEP + JOURNAL_SLACK {
+            store.append_thread("p", message(&i.to_string())).unwrap();
+        }
+        let all = store.read_thread("p", usize::MAX);
+        assert_eq!(all.len(), THREAD_KEEP);
+        assert_eq!(
+            all.last().unwrap().seq,
+            (THREAD_KEEP + JOURNAL_SLACK + 1) as u64
+        );
+    }
+
+    #[test]
+    fn hostile_slug_stays_inside_root() {
+        let store = DoppelStore::new("/tmp/doppel");
+        assert_eq!(
+            store.project_dir("../../etc"),
+            PathBuf::from("/tmp/doppel/______etc")
+        );
+    }
+
+    /// Writes the three legacy files for project `p`; returns its ledger.
+    fn write_legacy(root: &Path) -> Ledger {
+        let pdir = root.join("p");
+        fs::create_dir_all(&pdir).unwrap();
+        let ledger = Ledger {
+            items: vec![item("i1"), item("i2")],
+            runs: vec![run(1), run(2)],
+            paused: true,
+            journal_cursor: 2,
+            ..Ledger::default()
+        };
+        fs::write(
+            pdir.join(LEGACY_LEDGER),
+            serde_json::to_vec_pretty(&ledger).unwrap(),
+        )
+        .unwrap();
+        let journal: Vec<JournalEntry> = (1..=3)
+            .map(|seq| JournalEntry {
+                seq,
+                ..entry(&format!("j{seq}"))
+            })
+            .collect();
+        write_jsonl(&pdir.join(LEGACY_JOURNAL), &journal);
+        let thread: Vec<ThreadMessage> = (1..=2)
+            .map(|seq| ThreadMessage {
+                seq,
+                role: ThreadRole::User,
+                ..message(&format!("t{seq}"))
+            })
+            .collect();
+        write_jsonl(&pdir.join(LEGACY_THREAD), &thread);
+        ledger
+    }
+
+    #[test]
+    fn legacy_files_are_imported_and_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = write_legacy(dir.path());
+        let pdir = dir.path().join("p");
+        let store = DoppelStore::new(dir.path());
+
+        assert_eq!(store.load_ledger("p"), ledger);
+        let unread = store.journal_since("p", ledger.journal_cursor);
+        assert_eq!(
+            unread
+                .iter()
+                .map(|e| (e.seq, e.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(3, "j3")]
+        );
+        assert_eq!(seqs(&store.read_thread("p", 10)), vec![1, 2]);
+        for name in [LEGACY_LEDGER, LEGACY_JOURNAL, LEGACY_THREAD] {
+            assert!(!pdir.join(name).exists(), "{name} still in place");
+            assert!(pdir.join(format!("{name}.imported")).is_file());
+        }
+        // New rows continue the imported sequences.
+        assert_eq!(store.append_journal("p", entry("j4")).unwrap().seq, 4);
+        assert_eq!(store.append_thread("p", message("t3")).unwrap().seq, 3);
+    }
+
+    #[test]
+    fn legacy_import_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = write_legacy(dir.path());
+        let pdir = dir.path().join("p");
+        assert_eq!(DoppelStore::new(dir.path()).read_journal("p").len(), 3);
+
+        // As if raum died between the commit and the renames.
+        for name in [LEGACY_LEDGER, LEGACY_JOURNAL, LEGACY_THREAD] {
+            fs::copy(pdir.join(format!("{name}.imported")), pdir.join(name)).unwrap();
+        }
+        let store = DoppelStore::new(dir.path());
+        assert_eq!(seqs(&store.read_journal("p")), vec![1, 2, 3]);
+        assert_eq!(seqs(&store.read_thread("p", 10)), vec![1, 2]);
+        assert_eq!(store.load_ledger("p"), ledger);
+        for name in [LEGACY_LEDGER, LEGACY_JOURNAL, LEGACY_THREAD] {
+            assert!(!pdir.join(name).exists());
+            // The second copy is set aside next to the first, not over it.
+            assert_eq!(names_starting(&pdir, &format!("{name}.imported")).len(), 2);
+        }
+    }
+
+    #[test]
+    fn failed_import_writes_nothing_and_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy(dir.path());
+        let pdir = dir.path().join("p");
+        // A thread "file" that cannot be read fails the import part way.
+        fs::remove_file(pdir.join(LEGACY_THREAD)).unwrap();
+        fs::create_dir(pdir.join(LEGACY_THREAD)).unwrap();
+        let store = DoppelStore::new(dir.path());
+
+        assert!(store.append_journal("p", entry("new")).is_err());
+        let conn = raw(dir.path());
+        for table in ["ledger", "ledger_items", "journal", "legacy_import"] {
+            assert_eq!(count(&conn, table, "p"), 0, "{table} has rows");
+        }
+        assert!(pdir.join(LEGACY_LEDGER).is_file());
+        assert!(pdir.join(LEGACY_JOURNAL).is_file());
+
+        fs::remove_dir(pdir.join(LEGACY_THREAD)).unwrap();
+        assert_eq!(seqs(&store.read_journal("p")), vec![1, 2, 3]);
+        assert!(store.load_ledger("p").paused);
+    }
+
+    #[test]
+    fn corrupt_legacy_ledger_is_set_aside_and_the_rest_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy(dir.path());
+        let pdir = dir.path().join("p");
+        fs::write(pdir.join(LEGACY_LEDGER), "{not json").unwrap();
+        let store = DoppelStore::new(dir.path());
+
+        assert_eq!(store.load_ledger("p"), Ledger::default());
+        assert_eq!(
+            fs::read_to_string(pdir.join("ledger.json.corrupt")).unwrap(),
+            "{not json"
+        );
+        assert_eq!(store.read_journal("p").len(), 3);
+    }
+
+    #[test]
+    fn forget_removes_every_row_of_one_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = Ledger {
+            items: vec![item("a")],
+            runs: vec![run(1)],
+            ..Ledger::default()
+        };
+        for slug in ["p", "q"] {
+            store.save_ledger(slug, &ledger).unwrap();
+            store.append_journal(slug, entry("e")).unwrap();
+            store.append_thread(slug, message("m")).unwrap();
+        }
+        fs::create_dir_all(store.project_dir("p").join("runs").join("1")).unwrap();
+
+        store.forget("p");
+        let conn = raw(dir.path());
+        for table in PROJECT_TABLES {
+            assert_eq!(count(&conn, table, "p"), 0, "{table} still has rows for p");
+        }
+        assert!(!store.project_dir("p").exists());
+        assert_eq!(store.load_ledger("p"), Ledger::default());
+        assert!(store.read_journal("p").is_empty());
+        assert!(store.read_thread("p", 10).is_empty());
+        assert_eq!(store.append_journal("p", entry("again")).unwrap().seq, 1);
+        // The other project is untouched.
+        assert_eq!(store.load_ledger("q"), ledger);
+        assert_eq!(store.read_journal("q").len(), 1);
+        assert_eq!(store.read_thread("q", 10).len(), 1);
+    }
+
+    #[test]
+    fn corrupt_database_is_quarantined_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbage = b"this is not an SQLite database, only some bytes".repeat(20);
+        fs::write(dir.path().join(DB_FILE), &garbage).unwrap();
+        let store = DoppelStore::new(dir.path());
+
+        assert_eq!(store.load_ledger("p"), Ledger::default());
+        let ledger = Ledger {
+            paused: true,
+            ..Ledger::default()
+        };
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+        let aside = names_starting(dir.path(), "doppel.db.bad-");
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(fs::read(dir.path().join(&aside[0])).unwrap(), garbage);
+    }
+
+    #[test]
+    fn concurrent_appends_from_two_threads_keep_every_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = DoppelStore::new(dir.path());
+        // A second store has a connection of its own.
+        let separate = DoppelStore::new(dir.path());
+        shared.read_journal("p");
+        separate.read_journal("p");
+        let per_thread = 150;
+        let handles: Vec<_> = [shared.clone(), shared.clone(), separate]
+            .into_iter()
+            .enumerate()
+            .map(|(t, store)| {
+                std::thread::spawn(move || {
+                    for i in 0..per_thread {
+                        store
+                            .append_journal("p", entry(&format!("{t}-{i}")))
+                            .unwrap();
+                        store
+                            .append_thread("p", message(&format!("{t}-{i}")))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let journal = shared.read_journal("p");
+        assert_eq!(
+            seqs(&journal),
+            (1..=3 * per_thread as u64).collect::<Vec<_>>()
+        );
+        let texts: HashSet<&str> = journal.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts.len(), 3 * per_thread);
+        let thread = shared.read_thread("p", usize::MAX);
+        assert_eq!(
+            seqs(&thread),
+            (1..=3 * per_thread as u64).collect::<Vec<_>>()
+        );
+    }
+}

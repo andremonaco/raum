@@ -336,6 +336,40 @@ fn fake_codex_rollout(cwd: &str, content: &str) -> (tempfile::TempDir, PathBuf) 
 }
 
 #[test]
+fn closing_message_respects_the_known_session_id() {
+    let cwd = Path::new("/Users/foo/repo");
+    let (claude_home, claude_jsonl) = fake_claude_home(cwd.to_str().unwrap());
+    fs::write(
+        claude_jsonl,
+        r#"{"type":"assistant","message":{"content":"Claude reply"}}"#,
+    )
+    .unwrap();
+    let (codex_home, _) = fake_codex_rollout(
+        cwd.to_str().unwrap(),
+        r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Codex reply"}}"#,
+    );
+    for (kind, home, id, reply) in [
+        (
+            AgentKind::ClaudeCode,
+            claude_home.path(),
+            "aaaa",
+            "Claude reply",
+        ),
+        (AgentKind::Codex, codex_home.path(), "abcd", "Codex reply"),
+    ] {
+        assert_eq!(
+            read_last_assistant_message(kind, cwd, home, Some(id)).as_deref(),
+            Some(reply)
+        );
+        assert_eq!(
+            read_last_assistant_message(kind, cwd, home, None).as_deref(),
+            Some(reply)
+        );
+        assert!(read_last_assistant_message(kind, cwd, home, Some("missing")).is_none());
+    }
+}
+
+#[test]
 fn codex_response_item_message_user_role_is_extracted() {
     let cwd = "/Users/foo/repo";
     let (home, _jsonl) = fake_codex_rollout(

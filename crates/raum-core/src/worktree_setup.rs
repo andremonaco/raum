@@ -23,8 +23,9 @@ use std::path::Path;
 
 use crate::agent::AgentKind;
 
+use crate::config::GateRole;
+use crate::doppel::harness::{GateRun, harness_for};
 use crate::harness::shell_single_quote;
-use crate::review::gate::render_headless_command;
 
 /// Line that opens the script in the agent's reply.
 pub const SCRIPT_BEGIN: &str = "RAUM_SETUP_SCRIPT_BEGIN";
@@ -154,7 +155,13 @@ pub fn render_setup_command(
         ),
         AgentKind::OpenCode | AgentKind::Shell => return None,
     };
-    render_headless_command(harness, prompt, SETUP_CONTRACT, &flags)
+    Some(harness_for(harness)?.gate_command(&GateRun {
+        role: GateRole::Review,
+        prompt,
+        contract: SETUP_CONTRACT,
+        flags: Some(&flags),
+        git_dir: "",
+    }))
 }
 
 /// What the agent answered.
