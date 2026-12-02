@@ -12,7 +12,7 @@
  *     grid — coarser than a pixel, fine enough that the round-trip through
  *     the existing flat-cell TOML is lossless for editor-produced layouts.
  *
- * Mutations are pure-tree (splitAtLeaf / removeLeaf / swapLeaves / …) and run
+ * Mutations are pure-tree (splitAtLeaf / removeLeaf / splitAtRoot / …) and run
  * through `compact()` to maintain the tree invariants.
  *
  * Persistence: the debounced `active_layout_save` still emits flat cells on
@@ -26,6 +26,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { AgentKind } from "../lib/agentKind";
+import type { ShellRunRequest } from "../lib/suggestedCommands";
 import { activeProjectSlug } from "./projectStore";
 import { activeWorktreeStore, matchesWorktreeScope, type WorktreeScope } from "./worktreeStore";
 import {
@@ -43,7 +44,6 @@ import {
   split,
   splitAtLeaf,
   splitAtRoot,
-  swapLeaves,
   tileLeaves,
   type Axis,
   type Direction,
@@ -138,6 +138,8 @@ export interface CellTab {
    *  `modelOverride` on the next spawn and cleared by `clearTabReviewPending`.
    *  Not persisted. */
   modelOverride?: { model: string; effort?: string };
+  /** Managed shell run, forwarded on the next spawn. Not persisted. */
+  pendingRun?: ShellRunRequest;
 }
 
 /** Everything we track per pane that ISN'T layout geometry. Keyed by pane id
@@ -180,7 +182,7 @@ const [runtimeLayoutStore, setRuntimeLayoutStore] = createStore<RuntimeLayoutSta
 
 // ---- bounded layout-undo history ------------------------------------------
 //
-// Contract B (undo): every *structural* mutation (split / move / swap / remove)
+// Contract B (undo): every *structural* mutation (split / move / remove)
 // snapshots the prior tree + focus into a capped LIFO stack BEFORE applying its
 // change. `undoLayout()` pops the newest snapshot and restores it. We snapshot
 // only topology-changing ops — not ratio nudges or tab edits — so a single undo
@@ -287,17 +289,17 @@ export function undoLayout(): boolean {
 
 const [maximizedPaneId, setMaximizedPaneId] = createSignal<string | null>(null);
 // True for the duration of a maximize/restore transition. Drives the
-// `.maximize-anim` class on the grid root, which extends the chrome's
-// position transition to `.terminal-surface-frame` so live xterm pixels
-// grow/shrink in lockstep with the chrome (without polluting the rest
-// of the surface's lifecycle, which intentionally avoids transitions).
+// `.maximize-anim` class on the grid root, which gives the web layers of the
+// maximized pane the zoom transition (`--pane-zoom`), so they grow/shrink in
+// lockstep with the native pane, and makes the native grid animate the
+// snapshot on the same clock.
 const [maximizeAnim, setMaximizeAnim] = createSignal(false);
 // Pane whose position is currently animating. While maximizing it equals
 // the new `maximizedPaneId`; while restoring it equals the previous one.
-// Used in CSS to keep that pane painted (and every other one
-// `visibility: hidden`) for the full transition window — the chrome layer
-// sits above the surface layer, so without this the headers of the other
-// panes would paint over the maximized terminal during restore.
+// Used in CSS to keep that pane's web layers (its surface and overlay frame)
+// painted, and every other one `visibility: hidden`, for the full transition
+// window: the projection already calls a restoring pane hidden, and its
+// overlays must move with the native pane until it lands.
 const [maxAnimTargetId, setMaxAnimTargetId] = createSignal<string | null>(null);
 const [focusedPaneId, setFocusedPaneId] = createSignal<string | null>(null);
 const [minimizedPaneIds, setMinimizedPaneIds] = createSignal<ReadonlySet<string>>(new Set());
@@ -391,8 +393,8 @@ export function isPaneMinimized(id: string): boolean {
 
 /** Take a pane out of the active BSP layout and stash it to the dock.
  *  Removes its leaf from `tree` so siblings reflow to fill the freed space.
- *  The `PaneContent` stays in `panes` and the xterm surface keeps mounting
- *  off-tree (see `projectTerminalSurfaces`), so scrollback survives. */
+ *  The `PaneContent` stays in `panes` and its surfaces stay mounted off-tree
+ *  (see `projectTerminalSurfaces`), so its sessions stay attached. */
 export function minimizePane(paneId: string, opts?: { recordHistory?: boolean }): void {
   if (!runtimeLayoutStore.panes[paneId]) return;
   const mins = minimizedPaneIds();
@@ -1124,18 +1126,12 @@ export function adoptOrphanSession(args: {
 
 /** Remove a pane and its content. Collapses unary parents automatically. */
 export function removePane(id: string): void {
-  // Drop any pending-reset keys for this pane's tabs before we delete it from
-  // the store so the spawn-cleanup helpers don't keep stale entries around.
-  const pane = runtimeLayoutStore.panes[id];
-  if (pane) {
-    for (const t of pane.tabs) pendingResetKeys.delete(tabResetKey(id, t.id));
-  }
   const tree = currentTree();
   if (tree && treeContains(tree, id)) {
     // Deliberately NOT snapshotted for undo: closing a pane kills its
     // tmux session AND drops `panes[id]` below, so a restored leaf would
     // point at a dead session with no content. Close is final; layout-undo
-    // covers reversible rearrangement (split/move/swap/minimize/reshape),
+    // covers reversible rearrangement (split/move/minimize/reshape),
     // not destructive teardown.
     const next = removeLeaf(tree, id);
     setRuntimeLayoutStore("tree", next);
@@ -1154,18 +1150,6 @@ export function removePane(id: string): void {
     next.delete(id);
     setMinimizedPaneIds(next);
   }
-  rebuildCells();
-  scheduleActiveSave();
-}
-
-/** Swap which pane occupies which slot in the tree (same layout, different
- *  content). Used by DnD "drop on center of target". */
-export function swapPanes(a: string, b: string): void {
-  const tree = currentTree();
-  if (!tree) return;
-  pushLayoutHistory();
-  const next = swapLeaves(tree, a, b);
-  setRuntimeLayoutStore("tree", next);
   rebuildCells();
   scheduleActiveSave();
 }
@@ -1382,27 +1366,15 @@ export function setTabSessionId(cellId: string, tabId: string, sessionId: string
   const tabIdx = pane.tabs.findIndex((t) => t.id === tabId);
   if (tabIdx === -1) return;
   setRuntimeLayoutStore("panes", cellId, "tabs", tabIdx, { sessionId });
-  rebuildCells();
-  scheduleActiveSave();
-}
-
-/** Replace every tab reference to a backend session id.
- *
- * Used when restart recovery swaps a stale tmux session for a provider-resumed
- * replacement. The visual tab remains the same; only its backend identity
- * changes.
- */
-export function replaceTabsSessionId(oldSessionId: string, newSessionId: string): void {
-  if (!oldSessionId || !newSessionId || oldSessionId === newSessionId) return;
-  let changed = false;
-  for (const pane of Object.values(runtimeLayoutStore.panes)) {
-    pane.tabs.forEach((tab, idx) => {
-      if (tab.sessionId !== oldSessionId) return;
-      setRuntimeLayoutStore("panes", pane.id, "tabs", idx, { sessionId: newSessionId });
-      changed = true;
-    });
+  // A spawn can resolve after its pane left the grid: the user split off a new
+  // pane and pressed undo before `terminal_spawn` returned. Undo left that pane
+  // out of the dock because it held no session yet. It holds one now, and the
+  // session counts as placed (`placedSessionIds`), so without this it would be
+  // in neither the grid nor the dock nor the orphan list. Dock it.
+  const tree = currentTree();
+  if ((!tree || !treeContains(tree, cellId)) && !minimizedPaneIds().has(cellId)) {
+    setMinimizedPaneIds(new Set([...minimizedPaneIds(), cellId]));
   }
-  if (!changed) return;
   rebuildCells();
   scheduleActiveSave();
 }
@@ -1414,7 +1386,7 @@ export function replaceTabsSessionId(oldSessionId: string, newSessionId: string)
  *  Scoping is per pane (`pruneTreeByScope` reads `pane.worktreeId`), so a tab
  *  that shares its pane is split out first and its siblings stay where they
  *  are: into the dock when the pane is minimized, next to it otherwise. The
- *  tab id is kept, so the xterm surface stays mounted.
+ *  tab id is kept, so the tab's surface stays mounted.
  *
  *  Returns the id of the pane now hosting the session, or null when no tab
  *  references it (an orphan that was never placed in the layout). */
@@ -1443,14 +1415,6 @@ export function relocateSessionPane(sessionId: string, worktreeId: string): stri
   return paneId;
 }
 
-/** Legacy: set sessionId on the active tab. */
-export function setSessionId(cellId: string, sessionId: string | undefined): void {
-  if (!sessionId) return;
-  const pane = runtimeLayoutStore.panes[cellId];
-  if (!pane) return;
-  setTabSessionId(cellId, pane.activeTabId, sessionId);
-}
-
 export function addCellTab(
   cellId: string,
   init?: { projectSlug?: string; worktreeId?: string },
@@ -1473,7 +1437,6 @@ export function removeCellTab(cellId: string, tabId: string): void {
   if (!pane) return;
   if (pane.tabs.length <= 1) {
     removePane(cellId);
-    pendingResetKeys.delete(tabResetKey(cellId, tabId));
     return;
   }
   if (pane.activeTabId === tabId) {
@@ -1484,7 +1447,6 @@ export function removeCellTab(cellId: string, tabId: string): void {
     }
   }
   setRuntimeLayoutStore("panes", cellId, "tabs", (prev) => prev.filter((t) => t.id !== tabId));
-  pendingResetKeys.delete(tabResetKey(cellId, tabId));
   rebuildCells();
   scheduleActiveSave();
 }
@@ -1562,6 +1524,55 @@ export function spawnReviewerPane(
 }
 
 /**
+ * Run suggested commands: open a shell pane below the agent's pane, in the
+ * agent's worktree, that runs `commands` once its shell is up. The shell
+ * becomes the agent's runner when it has spawned (`takeTabPendingRun`).
+ * Returns the new pane + tab ids, or null if the agent's pane is gone.
+ */
+export function spawnCommandRunnerPane(
+  agentCellId: string,
+  args: {
+    projectSlug?: string;
+    worktreeId?: string;
+    run: ShellRunRequest;
+  },
+): { paneId: string; tabId: string } | null {
+  if (!runtimeLayoutStore.panes[agentCellId]) return null;
+  pushLayoutHistory();
+  const paneId = nextCellId();
+  const tabId = nextTabId();
+  const tab: CellTab = {
+    id: tabId,
+    projectSlug: args.projectSlug,
+    worktreeId: args.worktreeId,
+    pendingRun: args.run,
+  };
+  const pane: PaneContent = {
+    id: paneId,
+    kind: "shell",
+    tabs: [tab],
+    activeTabId: tabId,
+    projectSlug: args.projectSlug,
+    worktreeId: args.worktreeId,
+  };
+  splitPane(pane, agentCellId, "bottom");
+  return { paneId, tabId };
+}
+
+/** Read and clear a tab's pending run once its shell has spawned. */
+export function takeTabPendingRun(cellId: string, tabId: string): ShellRunRequest | undefined {
+  const pane = runtimeLayoutStore.panes[cellId];
+  if (!pane) return undefined;
+  const tabIdx = pane.tabs.findIndex((t) => t.id === tabId);
+  if (tabIdx === -1) return undefined;
+  const pending = pane.tabs[tabIdx].pendingRun;
+  if (!pending) return undefined;
+  const taken = unwrap(pending);
+  setRuntimeLayoutStore("panes", cellId, "tabs", tabIdx, { pendingRun: undefined });
+  return taken;
+}
+
+/**
  * Clear the cross-harness-review pending fields on a tab once the linked
  * spawn has resolved. Idempotent — calling it on a tab that has neither
  * field set is a no-op.
@@ -1588,30 +1599,9 @@ export function tabPendingReviewOf(cellId: string, tabId: string): string | unde
   return tab?.pendingReviewOf;
 }
 
-// ---- pending-reset registry (transient; not persisted) --------------------
-//
-// Cmd+R "reset-harness" flips this flag on the old tab BEFORE awaiting the
-// `terminal_kill` for its session. If the tab's spawn was still in flight
-// (oldSessionId undefined), the flag tells `<TerminalPane>`'s post-spawn
-// handler that the resolved session is doomed: kill it instead of plumbing
-// it into the store. Mirrored by `isTabAlive`, which returns false once the
-// tab is gone from `runtimeLayoutStore.panes` — covers the case where
-// `removeCellTab` already pulled the tab.
-
-const pendingResetKeys = new Set<string>();
-
-function tabResetKey(cellId: string, tabId: string): string {
-  return `${cellId}::${tabId}`;
-}
-
-export function markTabPendingReset(cellId: string, tabId: string): void {
-  pendingResetKeys.add(tabResetKey(cellId, tabId));
-}
-
-export function isTabPendingReset(cellId: string, tabId: string): boolean {
-  return pendingResetKeys.has(tabResetKey(cellId, tabId));
-}
-
+/** True while the tab is still in `runtimeLayoutStore.panes`. `<TerminalPane>`
+ *  checks it before spawning and again when a spawn resolves: a session
+ *  spawned for a tab that is gone is killed instead of taken. */
 export function isTabAlive(cellId: string, tabId: string): boolean {
   const pane = runtimeLayoutStore.panes[cellId];
   if (!pane) return false;
@@ -1691,13 +1681,6 @@ export function upsertCell(cell: RuntimeCell): void {
   }
   rebuildCells();
   scheduleActiveSave();
-}
-
-/** @deprecated — gridstack is gone; kept as a no-op for callers in flight. */
-export function patchGeometry(
-  _updates: { id: string; x: number; y: number; w: number; h: number }[],
-): void {
-  // No-op. Geometry is derived from the tree.
 }
 
 /** @deprecated — use `removePane`. */
@@ -1987,7 +1970,6 @@ export function __resetRuntimeLayoutForTests(): void {
   setLayoutRev(0);
   idCounter = 0;
   tabIdCounter = 0;
-  pendingResetKeys.clear();
   // Tests run without an `app.tsx` boot so they never call
   // `openActiveLayoutSaveGate`; default the gate open here so existing
   // tests that exercise `scheduleActiveSave` keep their previous behaviour.

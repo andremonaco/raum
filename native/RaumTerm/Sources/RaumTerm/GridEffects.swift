@@ -1,27 +1,18 @@
 import AppKit
 
-// Views for wave 2's states: outer glows and lift shadows around a pane, the
-// drop anchors, the floating tab of a tab drag, and the in-place tab rename
-// field.
+// Views for a pane's edge (its box-shadow looks: outer shadows and rings),
+// the floating tab of a tab drag, and the in-place tab rename field.
 
 // MARK: - Outer shadows
-
-/// One CSS outer `box-shadow` (`0 y blur spread color`).
-struct OuterShadow: Equatable {
-    var color: RGBA
-    var y: CGFloat = 0
-    var blur: CGFloat
-    var spread: CGFloat = 0
-}
 
 /// CSS outer box-shadows around a pane's rounded frame, painted only outside
 /// it as a browser paints them: the pane's inside stays untouched, so a web
 /// body under a transparent pane is not tinted.
 ///
 /// The view is the pane's bounds grown by `margin` on every side. Its shapes
-/// are static and centered, so they read the same in flipped and unflipped
-/// layer geometry; a frame change that resizes the pane while animating
-/// hides the shadows until it lands (see `layout`).
+/// are paths; when the pane resizes in a motion they move on that motion's
+/// clock and curve, so the shadow follows the frame instead of blinking out
+/// while it moves.
 @MainActor
 final class OuterShadowView: PassiveView {
     /// Room around the pane for the largest blur and offset.
@@ -32,9 +23,6 @@ final class OuterShadowView: PassiveView {
     private(set) var shadows: [OuterShadow] = []
     private var frameSize: CGSize = .zero
     private var radius: CGFloat = -1
-    private var revealGeneration = 0
-    /// Whether the effect is on (it may still be fading).
-    private(set) var visible = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -54,58 +42,20 @@ final class OuterShadowView: PassiveView {
         while shadowLayers.count > shadows.count {
             shadowLayers.removeLast().removeFromSuperlayer()
         }
-        updateShapes()
+        updateShapes(timing: nil, start: 0)
     }
 
-    /// Lay the shadows out around a pane frame of `size`. With `animated` and
-    /// a new size (the pane grows or shrinks inside an animation group) the
-    /// static shapes cannot follow, so they hide for the group's duration and
-    /// fade back in where the pane lands.
-    func layout(frameSize size: CGSize, radius: CGFloat, animated: Bool) {
+    /// Lay the shadows out around a pane frame of `size`. With `timing`, the
+    /// shapes move there on it, starting at `start` (the frame's motion).
+    func layout(frameSize size: CGSize, radius: CGFloat, timing: MotionTiming? = nil, start: CFTimeInterval = 0) {
         guard size != frameSize || radius != self.radius else { return }
-        let resized = size != frameSize && frameSize != .zero
+        let resized = frameSize != .zero
         frameSize = size
         self.radius = radius
-        updateShapes()
-        guard animated, resized, visible else { return }
-        let duration = NSAnimationContext.current.duration
-        revealGeneration += 1
-        let generation = revealGeneration
-        layer?.removeAnimation(forKey: "opacity")
-        alphaValue = 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, duration)) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.revealGeneration == generation, self.visible else { return }
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.12
-                    self.animator().alphaValue = 1
-                }
-            }
-        }
+        updateShapes(timing: resized ? timing : nil, start: start)
     }
 
-    /// Turn the effect on or off.
-    func setVisible(_ value: Bool, animated: Bool, duration: Double = 0.22) {
-        guard value != visible else { return }
-        visible = value
-        // A pending reveal after a resize no longer applies.
-        revealGeneration += 1
-        if value { isHidden = false }
-        let target: CGFloat = value ? 1 : 0
-        guard animated else {
-            layer?.removeAnimation(forKey: "opacity")
-            alphaValue = target
-            isHidden = !value
-            return
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            animator().alphaValue = target
-        }
-    }
-
-    private func updateShapes() {
+    private func updateShapes(timing: MotionTiming?, start: CFTimeInterval) {
         guard frameSize.width > 0, frameSize.height > 0 else { return }
         let margin = OuterShadowView.margin
         let bounds = CGRect(
@@ -117,42 +67,63 @@ final class OuterShadowView: PassiveView {
         // Everything outside the pane, generously past the bounds so a blur
         // is never clipped.
         let mask = CGMutablePath()
-        mask.addRect(bounds.insetBy(dx: -2000, dy: -2000))
+        mask.addRect(CGRect(x: -2000, y: -2000, width: 4000 + 2 * margin, height: 4000 + 2 * margin))
         mask.addRoundedRect(in: pane, cornerWidth: min(r, pane.width / 2), cornerHeight: min(r, pane.height / 2))
         maskLayer.frame = bounds
-        maskLayer.path = mask
+        setPath(mask, on: maskLayer, keyPath: "path", timing: timing, start: start)
         for (shadowLayer, shadow) in zip(shadowLayers, shadows) {
             shadowLayer.frame = bounds
             let shape = pane.insetBy(dx: -shadow.spread, dy: -shadow.spread)
             let shapeRadius = max(0, r + shadow.spread)
-            if shape.width > 0, shape.height > 0 {
-                shadowLayer.shadowPath = CGPath(
+            let path: CGPath? = shape.width > 0 && shape.height > 0
+                ? CGPath(
                     roundedRect: shape,
                     cornerWidth: min(shapeRadius, shape.width / 2),
                     cornerHeight: min(shapeRadius, shape.height / 2),
                     transform: nil
                 )
-            } else {
-                shadowLayer.shadowPath = nil
-            }
-            shadowLayer.shadowColor = CGColor(srgbRed: shadow.color.r, green: shadow.color.g, blue: shadow.color.b, alpha: 1)
+                : nil
+            setPath(path, on: shadowLayer, keyPath: "shadowPath", timing: timing, start: start)
+            shadowLayer.shadowColor = CGColor(
+                srgbRed: shadow.color.r, green: shadow.color.g, blue: shadow.color.b, alpha: 1)
             shadowLayer.shadowOpacity = Float(shadow.color.a)
             // CSS blur is twice the Gaussian deviation Core Animation takes.
             shadowLayer.shadowRadius = shadow.blur / 2
             // "Down" depends on whether this layer's geometry ends up flipped.
             let down: CGFloat = shadowLayer.contentsAreFlipped() ? 1 : -1
-            shadowLayer.shadowOffset = CGSize(width: 0, height: shadow.y * down)
+            shadowLayer.shadowOffset = CGSize(width: shadow.x, height: shadow.y * down)
         }
         CATransaction.commit()
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        updateShapes()
+    /// Set a path, moving there from what is drawn now when `timing` says so.
+    private func setPath(_ path: CGPath?, on layer: CALayer, keyPath: String, timing: MotionTiming?, start: CFTimeInterval) {
+        let current = layer.presentation()?.value(forKeyPath: keyPath) ?? layer.value(forKeyPath: keyPath)
+        layer.setValue(path, forKeyPath: keyPath)
+        guard let timing, timing.duration > 0, let current, path != nil else {
+            layer.removeAnimation(forKey: "raum.shape")
+            return
+        }
+        let animation = CABasicAnimation(keyPath: keyPath)
+        animation.fromValue = current
+        animation.toValue = path
+        animation.duration = timing.duration
+        animation.beginTime = start
+        animation.fillMode = .backwards
+        animation.timingFunction = MotionLayers.timingFunction(timing.curve)
+        layer.add(animation, forKey: "raum.shape")
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateShapes(timing: nil, start: 0)
+    }
+
+    /// The shapes are moving with the pane's frame (inspection for tests).
+    var isReshaping: Bool { maskLayer.animation(forKey: "raum.shape") != nil }
+
     /// Pulse every shadow between its own blur and opacity and `peak` (the
-    /// `pane-unread-pulse` keyframes), or stop.
+    /// unread glow), or stop.
     func setPulse(_ peak: [OuterShadow]?) {
         for (index, shadowLayer) in shadowLayers.enumerated() {
             guard let peak, index < peak.count, index < shadows.count else {
@@ -179,99 +150,59 @@ final class OuterShadowView: PassiveView {
     }
 }
 
-// MARK: - Lift
+// MARK: - Rings
 
-/// Scale `view` about its center to `scale` (1: none), animated from what is
-/// on screen, or from `from` when given (a pop). Kept as a presentation-only
-/// animation so AppKit, which owns a view-backed layer's model transform,
-/// never resets it mid-drag. `size` is the view's size the scale is centered
-/// on (default: its current size), for a view whose frame is changing;
-/// `timing` defaults to `--motion-ease`.
+/// The rings of one pane look (`PaneRing`), each a rounded border
+/// concentric with the pane (`RingGeometry`). Ring views are grid views, so
+/// they move with the pane's frame motion like everything else it lays out.
 @MainActor
-func setLiftScale(
-    _ view: NSView,
-    _ scale: CGFloat,
-    duration: Double,
-    from: CGFloat? = nil,
-    size: CGSize? = nil,
-    timing: CAMediaTimingFunction? = nil
-) {
-    guard let layer = view.layer else { return }
-    let size = size ?? view.bounds.size
-    func transform(_ scale: CGFloat) -> CATransform3D {
-        guard scale != 1 else { return CATransform3DIdentity }
-        var transform = CATransform3DMakeTranslation(size.width / 2, size.height / 2, 0)
-        transform = CATransform3DScale(transform, scale, scale, 1)
-        return CATransform3DTranslate(transform, -size.width / 2, -size.height / 2, 0)
-    }
-    let current = from.map(transform) ?? layer.presentation()?.transform ?? layer.transform
-    let animation = CABasicAnimation(keyPath: "transform")
-    animation.fromValue = NSValue(caTransform3D: current)
-    animation.toValue = NSValue(caTransform3D: transform(scale))
-    animation.duration = max(duration, 0.001)
-    animation.timingFunction = timing ?? motionEase
-    animation.fillMode = .forwards
-    animation.isRemovedOnCompletion = false
-    layer.add(animation, forKey: "raum.lift")
-}
+final class RingSetView: PassiveView {
+    private var ringViews: [PassiveView] = []
+    private(set) var rings: [PaneRing] = []
+    private var paneRadius: CGFloat = 0
 
-// MARK: - Drop anchors
-
-/// A grip pill on a drop boundary (`.drop-anchor`): a solid pill with three
-/// grip dots, revealed with a quick scale-up.
-@MainActor
-final class DropAnchorView: PassiveView {
-    private var vertical = true
-    private var dot: RGBA = .white
-
-    func configure(anchor: DropAnchor, palette: GridPalette) {
-        vertical = anchor.vertical
-        let foreground = palette.headerText
-        layer?.cornerRadius = min(anchor.rect.width, anchor.rect.height) / 2
-        // `color-mix(in oklab, var(--foreground) 16%, var(--background))`.
-        layer?.backgroundColor = foreground.mixed(with: palette.canvas, weight: 0.16).cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = foreground.withAlpha(0.36).cgColor
-        layer?.shadowColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-        layer?.shadowOpacity = 0.6
-        layer?.shadowRadius = 3
-        layer?.shadowOffset = CGSize(width: 0, height: (layer?.contentsAreFlipped() ?? false) ? 3 : -3)
-        dot = foreground.withAlpha(0.72)
-        needsDisplay = true
-    }
-
-    func reveal() {
-        guard let layer else { return }
-        let size = bounds.size
-        var small = CATransform3DMakeTranslation(size.width / 2, size.height / 2, 0)
-        small = CATransform3DScale(small, 0.4, 0.4, 1)
-        small = CATransform3DTranslate(small, -size.width / 2, -size.height / 2, 0)
-        let scale = CABasicAnimation(keyPath: "transform")
-        scale.fromValue = NSValue(caTransform3D: small)
-        scale.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
-        fade.toValue = 1
-        let group = CAAnimationGroup()
-        group.animations = [scale, fade]
-        group.duration = 0.3
-        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
-        layer.add(group, forKey: "raum.reveal")
-    }
-
-    override func draw(_: NSRect) {
-        // Three 3 px dots, 4 px apart, along the pill.
-        let side: CGFloat = 3, spacing: CGFloat = 4
-        let run = side * 3 + spacing * 2
-        (NSColor(cgColor: dot.cgColor) ?? .white).setFill()
-        for index in 0 ..< 3 {
-            let offset = CGFloat(index) * (side + spacing)
-            let rect = vertical
-                ? CGRect(x: (bounds.width - side) / 2, y: (bounds.height - run) / 2 + offset, width: side, height: side)
-                : CGRect(x: (bounds.width - run) / 2 + offset, y: (bounds.height - side) / 2, width: side, height: side)
-            NSBezierPath(ovalIn: rect).fill()
+    func configure(rings: [PaneRing], paneRadius: CGFloat) {
+        self.rings = rings
+        self.paneRadius = paneRadius
+        while ringViews.count < rings.count {
+            let view = PassiveView(frame: .zero)
+            addSubview(view)
+            ringViews.append(view)
+        }
+        while ringViews.count > rings.count {
+            ringViews.removeLast().removeFromSuperview()
+        }
+        for (view, ring) in zip(ringViews, rings) {
+            view.layer?.borderWidth = ring.width
+            view.layer?.borderColor = ring.color.cgColor
+            view.layer?.cornerRadius = RingGeometry.radius(ring, paneRadius: paneRadius)
+            setRingPulse(view, on: ring.pulses)
         }
     }
+
+    /// Place the rings around a pane of `size` (this view is the pane's
+    /// bounds; rings outside it are not clipped).
+    func layout(paneSize size: CGSize) {
+        for (view, ring) in zip(ringViews, rings) {
+            place(view, RingGeometry.frame(ring, paneSize: size), animated: false)
+        }
+    }
+
+    /// Stop the pulses of a look that is not shown.
+    func stopPulses() {
+        for view in ringViews { setRingPulse(view, on: false) }
+    }
+
+    /// Every ring moves with the pane's frame (inspection for tests).
+    var ringsMove: Bool {
+        ringViews.allSatisfy { view in
+            view.layer?.animationKeys()?.contains { $0.hasPrefix(MotionLayers.keyPrefix) } ?? false
+        }
+    }
+
+    /// The ring views (inspection for tests).
+    var ringFrames: [CGRect] { ringViews.map(\.frame) }
+    var ringRadii: [CGFloat] { ringViews.map { $0.layer?.cornerRadius ?? 0 } }
 }
 
 // MARK: - Floating tab
@@ -280,10 +211,7 @@ final class DropAnchorView: PassiveView {
 /// header's fill, lifted with the dragged pane's ring and a soft shadow.
 @MainActor
 final class TabGhostView: PassiveView {
-    let tabId: String
-
     init(tab: TabView, fill: RGBA, palette: GridPalette) {
-        tabId = tab.tabId
         super.init(frame: CGRect(origin: .zero, size: tab.bounds.size))
         layer?.cornerRadius = 6
         layer?.backgroundColor = fill.cgColor
@@ -309,15 +237,15 @@ final class TabGhostView: PassiveView {
 
 // MARK: - Rename field
 
-/// The in-place editor of a tab label (`tab-item.tsx`'s rename `<input>`:
-/// `h-4 w-28 rounded-sm border bg-background px-1 text-[10px]`). Enter
-/// commits, Escape cancels, leaving the field commits.
+/// The in-place editor of a tab label (16 pt tall, 112 pt wide, rounded,
+/// bordered, 4 pt inset). Enter commits, Escape cancels, leaving the field
+/// commits.
 @MainActor
 final class RenameEditor: GridBaseView, NSTextFieldDelegate {
     static let width: CGFloat = 112
     static let height: CGFloat = 16
 
-    let field = NSTextField(frame: .zero)
+    let field = RenameField(frame: .zero)
     var onCommit: (String) -> Void = { _ in }
     var onCancel: () -> Void = {}
     private var finished = false
@@ -345,8 +273,6 @@ final class RenameEditor: GridBaseView, NSTextFieldDelegate {
         field.delegate = self
         addSubview(field)
     }
-
-    var isFinished: Bool { finished }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -391,5 +317,45 @@ final class RenameEditor: GridBaseView, NSTextFieldDelegate {
         } else {
             onCancel()
         }
+    }
+}
+
+/// The rename field's text field. Its editor takes no files: a file dragged
+/// over a tab being renamed is refused, never pasted into the label.
+@MainActor
+final class RenameField: NSTextField {
+    override class var cellClass: AnyClass? {
+        get { RenameFieldCell.self }
+        set { super.cellClass = newValue }
+    }
+}
+
+/// Edits with a `RenameFieldEditor` of its own instead of the window's
+/// shared field editor.
+@MainActor
+final class RenameFieldCell: NSTextFieldCell {
+    private var editor: RenameFieldEditor?
+
+    override func fieldEditor(for _: NSView) -> NSTextView? {
+        if let editor { return editor }
+        let made = RenameFieldEditor(frame: .zero)
+        made.isFieldEditor = true
+        editor = made
+        return made
+    }
+}
+
+/// A field editor that refuses drags of files (file URLs or promises),
+/// whatever else they carry, and does not register for them.
+@MainActor
+final class RenameFieldEditor: NSTextView {
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        super.acceptableDragTypes.filter {
+            !GridView.fileDragTypes.contains($0) && $0.rawValue != "NSFilenamesPboardType"
+        }
+    }
+
+    override func dragOperation(for dragInfo: NSDraggingInfo, type: NSPasteboard.PasteboardType) -> NSDragOperation {
+        GridView.isFileDrag(dragInfo) ? [] : super.dragOperation(for: dragInfo, type: type)
     }
 }

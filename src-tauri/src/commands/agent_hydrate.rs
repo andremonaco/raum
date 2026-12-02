@@ -30,8 +30,7 @@ use std::path::PathBuf;
 
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::config::{ActiveLayoutState, TrackedSession};
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Runtime};
 use tracing::{info, warn};
 
 use crate::commands::agent::{
@@ -40,24 +39,6 @@ use crate::commands::agent::{
 };
 use crate::commands::terminal::{GhostEntry, TerminalListItem, emit_terminal_session_upserted};
 use crate::state::AppHandleState;
-
-/// Tauri event payload summarising the rehydrate pass — emitted once
-/// after `apply_rehydrate_plan` returns so the frontend can show a
-/// quiet "Recovered N harness panes" toast.
-const REHYDRATE_SUMMARY_EVENT: &str = "rehydrate:summary";
-
-#[derive(Debug, Default, Clone, Serialize)]
-pub struct RehydrateSummary {
-    pub revived: usize,
-    pub alive: usize,
-    pub dead: usize,
-    pub forgotten: usize,
-    /// Sessions whose previous tmux server is gone (typically an OS
-    /// reboot) but whose tracked row carries enough state for the
-    /// frontend to invoke the harness's native `--resume` on first
-    /// pane open. The frontend uses this count for an optional toast.
-    pub recoverable_after_reboot: usize,
-}
 
 /// One classified tracked session. The planner produces these; the
 /// applier consumes them.
@@ -146,20 +127,6 @@ impl RehydrateReport {
     #[must_use]
     pub fn count_recoverable_after_reboot(&self) -> usize {
         self.recoverable_after_reboot.len()
-    }
-    #[must_use]
-    pub fn summary(&self) -> RehydrateSummary {
-        // Live = rehydrated minus revived (revived sessions also land
-        // in `rehydrated` because the register-job path runs after a
-        // successful respawn).
-        let alive = self.rehydrated.len().saturating_sub(self.revived.len());
-        RehydrateSummary {
-            revived: self.revived.len(),
-            alive,
-            dead: self.dead_skipped.len(),
-            forgotten: self.forgotten.len(),
-            recoverable_after_reboot: self.recoverable_after_reboot.len(),
-        }
     }
 }
 
@@ -334,11 +301,16 @@ pub fn apply_rehydrate_plan<R: Runtime>(
     }
     // One `list-panes -a` for every row instead of one `display-message` fork
     // per row. A failed listing (not a cold server — that lists empty) falls
-    // back to the per-session probe inside `apply_register_job`.
+    // back to the per-session probe inside `apply_register_job` — but not one
+    // that timed out: each probe would wait out the same budget against a
+    // tmux that is not answering, so the rows are taken as alive instead
+    // (a dead one still shows as exited once its monitor sees it).
+    let mut probe_per_row = true;
     let dead_map: Option<HashMap<String, Option<i32>>> = match state.tmux.check_panes_dead_all() {
         Ok(map) => Some(map),
         Err(e) => {
-            warn!(error = %e, "rehydrate: list-panes probe failed; probing per session");
+            probe_per_row = !e.is_timeout();
+            warn!(error = %e, probe_per_row, "rehydrate: list-panes probe failed");
             None
         }
     };
@@ -365,7 +337,8 @@ pub fn apply_rehydrate_plan<R: Runtime>(
                 // Recover overlay rather than a bridge that fails to open.
                 let pane_dead_status = match &dead_map {
                     Some(map) => map.get(&session_id).copied().unwrap_or(Some(-1)),
-                    None => state.tmux.check_pane_dead(&session_id).ok().flatten(),
+                    None if probe_per_row => state.tmux.check_pane_dead(&session_id).ok().flatten(),
+                    None => None,
                 };
                 let outcome = apply_register_job(
                     app,
@@ -427,10 +400,6 @@ pub fn apply_rehydrate_plan<R: Runtime>(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "rehydrate: plan applied",
     );
-    let summary = report.summary();
-    if let Err(e) = app.emit(REHYDRATE_SUMMARY_EVENT, &summary) {
-        warn!(error=%e, "rehydrate: summary emit failed");
-    }
     report
 }
 
@@ -483,9 +452,9 @@ fn apply_register_job<R: Runtime>(
             outcome = RegisterOutcome::DeadSkipped;
             ghost_dead = true;
         } else {
-            // Do not respawn here: this bootstrap has no frontend PTY
-            // channel, so any harness resume output would be lost before
-            // xterm can capture it. Leave the dead ghost for
+            // Do not respawn here: this bootstrap attaches no bridge, so
+            // any harness resume output would be lost before a terminal
+            // could show it. Leave the dead ghost for
             // `terminal_respawn_dead`, which attaches first and then runs
             // the resume command.
             outcome = RegisterOutcome::DeadSkipped;
@@ -788,8 +757,9 @@ mod tests {
         // `terminal_spawn`) so the orphan/stale reapers leave them alone
         // across app restarts. A live shell row must come back as
         // Register — the applier inserts an identity-only ghost without
-        // any harness runtime — so `kill_orphans_inner` sees it as
-        // tracked and the frontend can reattach to the surviving pane.
+        // any harness runtime — so the reconciler and the boot
+        // `reap_stale` see it as tracked and the frontend can reattach to
+        // the surviving pane.
         let tracked_rows = vec![tracked(
             "raum-shell-1",
             AgentKind::Shell,

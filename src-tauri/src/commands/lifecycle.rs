@@ -3,12 +3,12 @@
 //!
 //! ## Quit-flush (Contract 1)
 //!
-//! Several recovery-critical writes are debounced on the FRONTEND: the
-//! active-layout save (500 ms) and the per-pane terminal snapshots (2 s). A
-//! naive window close tears down the webview with those timers still pending,
-//! losing the last layout mutation and the freshest scrollback — which on the
-//! next launch surfaces as panes missing from the grid (dock orphans) and
-//! stale/empty restored terminals.
+//! Recovery-critical writes are debounced on both sides: the frontend's
+//! active-layout save (500 ms) and the backend's reboot snapshots of every
+//! live session (2 s). A naive window close tears down the app with those
+//! timers still pending, losing the last layout mutation and the freshest
+//! scrollback — which on the next launch surfaces as panes missing from the
+//! grid (dock orphans) and stale restored terminals.
 //!
 //! To close that window the backend intercepts the close, asks the frontend to
 //! flush, and only then exits:
@@ -18,6 +18,8 @@
 //!    for the frontend.
 //! 2. The frontend listens for `app-will-quit`, flushes its debounced writers,
 //!    then invokes [`app_quit_flush_done`].
+//!    Meanwhile the backend writes the pending reboot snapshots
+//!    (`native_term::flush_snapshots`, same bound).
 //! 3. On ack OR a bounded timeout the backend runs its own final flush (a short
 //!    grace so any in-flight agent-state hook event still riding the
 //!    event-socket drain lands in `sessions.toml`, whose writes are synchronous)
@@ -53,6 +55,13 @@ fn quit_ack() -> &'static Notify {
 /// round-trips + the snapshot serialization, short enough that the window
 /// never feels stuck on quit.
 const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Longest the quit waits for tab closes still under way (only when there
+/// are any). A close of a session whose reattach, Recover or self-heal is in
+/// flight finishes after it — about 5 s at most — and only then kills the
+/// tmux session; exiting first would leave the session the user closed
+/// alive, and the next launch would bring it back (contract 9 (d)).
+const QUIT_CLOSE_WAIT: Duration = Duration::from_secs(6);
 
 /// Grace period after the frontend ack (or timeout) during which the backend
 /// lets the event-socket drain + agent-state bridge persist any in-flight hook
@@ -110,9 +119,10 @@ pub fn begin_quit_flush_for_exit<R: Runtime>(app: &tauri::AppHandle<R>) -> bool 
 /// Run the frontend-flush half of the quit dance and return, without exiting.
 ///
 /// Anything that tears down live state while raum keeps running needs the same
-/// guarantee a quit does — the frontend's debounced active-layout (500 ms) and
-/// terminal-snapshot (2 s) writers have to land first, or the next launch
-/// rehydrates a stale grid and stale scrollback. Extracted from
+/// guarantee a quit does — the frontend's debounced active-layout writer
+/// (500 ms) and the backend's pending reboot snapshots (2 s) have to land
+/// first, or the next launch rehydrates a stale grid and stale scrollback.
+/// Extracted from
 /// [`spawn_quit_task`] so those paths reuse the tested protocol instead of
 /// approximating it.
 ///
@@ -123,34 +133,68 @@ pub async fn flush_frontend_writers<R: Runtime>(app: &tauri::AppHandle<R>) {
         warn!(error = %e, "flush: app-will-quit emit failed; continuing after grace");
     }
     let notified = quit_ack().notified();
-    match tokio::time::timeout(QUIT_FLUSH_TIMEOUT, notified).await {
+    let (acked, ()) = tokio::join!(
+        tokio::time::timeout(QUIT_FLUSH_TIMEOUT, notified),
+        flush_native_snapshots(app),
+    );
+    match acked {
         Ok(()) => info!("flush: frontend flush acked"),
         Err(_) => warn!("flush: timed out waiting for frontend ack; continuing anyway"),
     }
     tokio::time::sleep(QUIT_DRAIN_GRACE).await;
 }
 
+/// The backend's share of the flush, beside the wait for the frontend's ack:
+/// the pending reboot snapshots of every live session
+/// (`native_term::flush_snapshots`, bounded by the same timeout, so the quit
+/// takes no longer), and the tab closes still under way (bounded by
+/// [`QUIT_CLOSE_WAIT`]; none pending, no wait).
+async fn flush_native_snapshots<R: Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+    let state = app.state::<AppHandleState>();
+    let (snapshots, closes) = tokio::join!(
+        tokio::time::timeout(
+            QUIT_FLUSH_TIMEOUT,
+            crate::native_term::flush_snapshots(&state),
+        ),
+        tokio::time::timeout(QUIT_CLOSE_WAIT, state.session_lifecycle.closes_settled()),
+    );
+    if snapshots.is_err() {
+        warn!("flush: native snapshots did not finish in time");
+    }
+    if closes.is_err() {
+        warn!("flush: tab closes still under way after {QUIT_CLOSE_WAIT:?}; exiting anyway");
+    }
+}
+
 fn spawn_quit_task<R: Runtime>(app: tauri::AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         // Ask the frontend to flush its debounced writers (active-layout
-        // 500 ms + terminal snapshots 2 s). If the webview is already gone
-        // the emit just fails — we still fall through to the timeout + exit.
+        // 500 ms). If the webview is already gone the emit just fails — we
+        // still fall through to the timeout + exit.
         if let Err(e) = app.emit("app-will-quit", ()) {
             warn!(error = %e, "quit-flush: app-will-quit emit failed; exiting after grace");
         }
 
         // Wait (bounded) for the frontend ack. A stuck or already-dead webview
         // must never wedge the quit, so the timeout always wins eventually.
+        // Meanwhile the backend writes the pending reboot snapshots (same
+        // bound).
         let notified = quit_ack().notified();
-        match tokio::time::timeout(QUIT_FLUSH_TIMEOUT, notified).await {
+        let (acked, ()) = tokio::join!(
+            tokio::time::timeout(QUIT_FLUSH_TIMEOUT, notified),
+            flush_native_snapshots(&app),
+        );
+        match acked {
             Ok(()) => info!("quit-flush: frontend flush acked"),
             Err(_) => warn!("quit-flush: timed out waiting for frontend ack; exiting anyway"),
         }
 
-        // Backend final flush. raum has no live `DebouncedWriter` instances
-        // today (config/session/layout writes are synchronous), so the only
-        // backend-side debounce is the in-flight agent-state hook event riding
-        // the event-socket drain. Give it a short grace to persist before exit.
+        // Backend final flush. Config/session/layout writes are synchronous
+        // and the reboot snapshots were written above, so the only
+        // backend-side debounce left is the in-flight agent-state hook event
+        // riding the event-socket drain. Give it a short grace to persist
+        // before exit.
         tokio::time::sleep(QUIT_DRAIN_GRACE).await;
 
         info!("quit-flush: complete; exiting");

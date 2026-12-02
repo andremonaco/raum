@@ -8,15 +8,14 @@
 //! the app is restarted. Since every pixel and event handler lives in that
 //! page, the whole app appears frozen.
 //!
-//! **Primary path (macOS):** [`install_terminate_hook`] swizzles
+//! **Primary path:** [`install_terminate_hook`] swizzles
 //! `webViewWebContentProcessDidTerminate:` on wry's navigation delegate so
 //! the kill is observed the instant WebKit reports it — often while the
 //! screen is still locked — and the reload runs immediately. By the time
 //! the user unlocks, the page has already rebuilt and reattached.
 //!
-//! **Fallback path (all platforms):** the callback can be missed (app
-//! process napping at kill time, Linux/webkit2gtk has no hook wired), so
-//! the indirect probe stays. It must separate two states that look
+//! **Fallback path:** the callback can be missed (app process napping at
+//! kill time), so the indirect probe stays. It must separate two states that look
 //! identical for the first few seconds after unlock: a *dead* WebContent
 //! process (never answers, at any deadline) and a *suspended-then-resumed*
 //! one (drains its queued event deliveries and answers whenever the OS
@@ -37,12 +36,10 @@
 //! The probe's patience budget is calibrated from six days of real wake
 //! data: every alive wake answered its *first* ping, worst observed lag
 //! 726 ms — so three probes (~6 s) keep >8× margin while halving how long
-//! a dead page sits black when the macOS callback was missed. A
+//! a dead page sits black when the terminate callback was missed. A
 //! false-positive reload throws away the whole page and costs a full
-//! rehydrate, far worse than an extra second on a rare true death.
-//!
-//! Kept cross-platform on purpose: webkit2gtk has the same web-process-crash
-//! failure mode on Linux, and the check is free while the page is healthy.
+//! rehydrate, far worse than an extra second on a rare true death. The
+//! check is free while the page is healthy.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -322,22 +319,12 @@ pub struct NavigationRecord {
     result: Option<String>,
 }
 
-/// Count plus accumulated duration for one scoped hot path.
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScopedCounter {
-    count: u64,
-    total_ms: f64,
-}
-
 /// One flush from the frontend recorder: at most one per second, never one
 /// invoke per record.
 #[derive(Debug, serde::Deserialize)]
 pub struct NavigationReport {
     #[serde(default)]
     records: Vec<NavigationRecord>,
-    #[serde(default)]
-    counters: BTreeMap<String, ScopedCounter>,
 }
 
 /// Frontend -> backend navigation diagnostics, so interaction milestones land
@@ -356,14 +343,6 @@ pub fn webview_navigation_report(payload: NavigationReport) {
             target = ?record.target,
             milestones = ?record.milestones,
             "navigation",
-        );
-    }
-    for (name, counter) in payload.counters {
-        tracing::info!(
-            name = %name,
-            count = counter.count,
-            total_ms = counter.total_ms,
-            "navigation counter",
         );
     }
 }
@@ -461,7 +440,6 @@ pub fn on_focus_gained(handle: &AppHandle) {
 /// screen is still locked — so the page has already rebuilt and reattached
 /// by the time the user unlocks, instead of sitting black through the
 /// probe sequence.
-#[cfg(target_os = "macos")]
 mod terminate_hook {
     use std::sync::OnceLock;
 
@@ -561,7 +539,6 @@ mod terminate_hook {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub use terminate_hook::install_terminate_hook;
 
 #[cfg(test)]

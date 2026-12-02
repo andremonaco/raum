@@ -1,11 +1,11 @@
 /**
  * §3 / §8 — the detail body of an open worktree tab: three keep-alive views
- * (Changes / History / Files) behind the underline `ViewTabBar`.
+ * (Changes / History / Files, plus GitHub) behind the `ViewTabBar` header.
  *
  * Renamed from `worktree-expanded.tsx`. Two structural changes vs the old
  * inline-row panel:
  *   • The views render scroll-less (plain `<div>`s) — the open `WorktreeTab`
- *     owns the one large `Scrollable` wrapping this component, so there are no
+ *     owns the one scroll viewport wrapping this component, so there are no
  *     nested `max-h-64` instances and no nested-momentum jitter (§8).
  *   • Tab + visited-set state lives here. The tab mounts this subtree when it
  *     opens and unmounts it when it collapses — so the selected tab, History
@@ -22,6 +22,7 @@ import { Component, Show, createEffect, createMemo, createSignal } from "solid-j
 import { ghUsable, prForPath } from "../../stores/githubStore";
 import { FolderIcon, GitBranchIcon, HistoryIcon } from "../icons";
 import { ChangesView } from "./changes-view";
+import { DiffBar } from "./diff-bar";
 import { GithubMarkIcon, GithubView } from "./github-view";
 import { FileBrowser } from "./file-browser";
 import { HistoryView } from "./history-view";
@@ -63,11 +64,25 @@ export const WorktreeDetail: Component<WorktreeDetailProps> = (props) => {
   );
 
   return (
-    <div class="flex flex-col">
-      <ViewTabBar tabs={tabs()} active={tab()} onChange={selectTab} />
+    <div class="flex flex-col pe-2">
+      <ViewTabBar
+        tabs={tabs()}
+        active={tab()}
+        onChange={selectTab}
+        meta={
+          <Show when={tab() === "changes"}>
+            <DiffBar
+              insertions={props.status.insertions}
+              deletions={props.status.deletions}
+              width={56}
+              label="Uncommitted changes"
+            />
+          </Show>
+        }
+      />
 
       {/* Changes is always mounted (cheapest view + the default landing tab). */}
-      <div role="tabpanel" hidden={tab() !== "changes"}>
+      <div role="tabpanel" class="ps-2 pb-2" hidden={tab() !== "changes"}>
         <ChangesView
           worktree={props.worktree}
           projectSlug={props.projectSlug}
@@ -79,17 +94,18 @@ export const WorktreeDetail: Component<WorktreeDetailProps> = (props) => {
       </div>
 
       <Show when={visited().has("history")}>
-        <div role="tabpanel" hidden={tab() !== "history"}>
+        <div role="tabpanel" class="ps-2 pb-2" hidden={tab() !== "history"}>
           <HistoryView
             worktree={props.worktree}
             active={tab() === "history"}
+            status={props.status}
             onOpenDiff={props.onOpenDiff}
           />
         </div>
       </Show>
 
       <Show when={visited().has("github") && githubVisible()}>
-        <div role="tabpanel" hidden={tab() !== "github"}>
+        <div role="tabpanel" class="ps-2 pb-2" hidden={tab() !== "github"}>
           <GithubView
             worktree={props.worktree}
             projectSlug={props.projectSlug}
@@ -100,7 +116,7 @@ export const WorktreeDetail: Component<WorktreeDetailProps> = (props) => {
       </Show>
 
       <Show when={visited().has("files")}>
-        <div role="tabpanel" hidden={tab() !== "files"}>
+        <div role="tabpanel" class="ps-2 pb-2" hidden={tab() !== "files"}>
           <FileBrowser
             worktree={props.worktree}
             status={props.status}

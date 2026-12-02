@@ -40,7 +40,7 @@ use async_trait::async_trait;
 
 #[allow(deprecated)]
 use crate::agent::AgentAdapter;
-use crate::agent::{AgentError, AgentKind, SessionId, SpawnOptions, VersionReport, semver_lite};
+use crate::agent::{AgentError, AgentKind, SessionId, SpawnOptions, semver_lite};
 use crate::harness::setup::SetupContext;
 
 use super::hook_script_path;
@@ -238,25 +238,5 @@ impl AgentAdapter for CodexAdapter {
 
     fn supports_native_events(&self) -> bool {
         true
-    }
-
-    async fn detect_version(&self) -> Result<VersionReport, AgentError> {
-        super::claude_code::run_version(
-            <Self as AgentAdapter>::binary_path(self),
-            &<Self as AgentAdapter>::minimum_version(self),
-        )
-        .await
-    }
-
-    fn minimum_version(&self) -> semver_lite::Version {
-        // `HarnessIdentity::minimum_version` is the authoritative answer
-        // for the notification-plan side; keep this at the laxer 0.1.0
-        // so the deprecated preflight does not reject hosts running an
-        // older codex for reasons unrelated to hooks.
-        semver_lite::Version {
-            major: 0,
-            minor: 1,
-            patch: 0,
-        }
     }
 }

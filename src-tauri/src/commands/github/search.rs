@@ -11,7 +11,9 @@
 //! opening a browser.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use raum_hydration::worktree::WorktreeEntry;
 
 use tracing::warn;
 
@@ -44,7 +46,7 @@ pub async fn github_pr_search(
     // `#123` / `123` — ask for that PR directly.
     if let Some(number) = pr_number(&query) {
         match gh::json::<RawPr>(&root, &["pr", "view", &number, "--json", PR_LIST_FIELDS]).await {
-            Ok(Some(raw)) => return Ok(finish(vec![raw], &root)),
+            Ok(Some(raw)) => return Ok(finish(vec![raw], &root).await),
             Ok(None) => {}
             Err(e) => warn!(query = %query, error = %e, "github_pr_search: pr view failed"),
         }
@@ -67,7 +69,7 @@ pub async fn github_pr_search(
     )
     .await?
     .unwrap_or_default();
-    Ok(finish(raw, &root))
+    Ok(finish(raw, &root).await)
 }
 
 /// `123` or `#123` → the bare number; anything else → `None`.
@@ -78,8 +80,12 @@ pub(super) fn pr_number(query: &str) -> Option<String> {
 
 /// Attach the local worktree path for every result whose head branch is
 /// checked out somewhere in this project.
-pub(super) fn finish(raw: Vec<RawPr>, root: &std::path::Path) -> Vec<PullRequestSummary> {
-    let by_branch = branch_paths(root);
+pub(super) async fn finish(raw: Vec<RawPr>, root: &Path) -> Vec<PullRequestSummary> {
+    let by_branch: HashMap<String, String> = worktree_entries(root)
+        .await
+        .into_iter()
+        .filter_map(|e| Some((e.branch?, e.path.to_string_lossy().into_owned())))
+        .collect();
     raw.into_iter()
         .map(|pr| {
             let path = by_branch.get(&pr.head_ref_name).cloned();
@@ -88,14 +94,12 @@ pub(super) fn finish(raw: Vec<RawPr>, root: &std::path::Path) -> Vec<PullRequest
         .collect()
 }
 
-fn branch_paths(root: &std::path::Path) -> HashMap<String, String> {
-    raum_hydration::worktree_list(root)
-        .map(|entries| {
-            entries
-                .into_iter()
-                .filter_map(|e| Some((e.branch?, e.path.to_string_lossy().into_owned())))
-                .collect()
-        })
+/// `git worktree list` for `root`, on the blocking pool. Empty when git
+/// fails — a missing path column is better than a failed search.
+pub(super) async fn worktree_entries(root: &Path) -> Vec<WorktreeEntry> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || raum_hydration::worktree_list(&root).unwrap_or_default())
+        .await
         .unwrap_or_default()
 }
 

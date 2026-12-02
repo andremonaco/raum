@@ -5,24 +5,23 @@
 //! responsible for the per-agent debounce and the permission/sound UX. The
 //! backend is intentionally thin:
 //!
-//! * [`set_dock_badge`] — set/clear the macOS / Linux dock badge count.
-//!   On macOS we drive both Tauri's [`Window::set_badge_count`] AND a
-//!   direct `NSDockTile::setBadgeLabel:` call on the main thread, because
-//!   the Tauri path silently no-ops in some bundle states.
+//! * [`set_dock_badge`] — set/clear the dock badge count. We drive both
+//!   Tauri's [`Window::set_badge_count`] AND a direct
+//!   `NSDockTile::setBadgeLabel:` call on the main thread, because the
+//!   Tauri path silently no-ops in some bundle states.
 //! * [`focus_window`] — re-focus the `main` window when the user clicks an
 //!   OS notification. Used by §11.6 alongside the frontend
 //!   `terminal-focus-requested` event.
 //! * [`send`] — submodule that owns the actual notification dispatch via
-//!   the modern `UNUserNotificationCenter` (macOS) and `notify-rust`
-//!   (Linux). Replaces `tauri-plugin-notification`'s legacy
-//!   `NSUserNotification` path which is broken on modern macOS.
+//!   the modern `UNUserNotificationCenter`. Replaces
+//!   `tauri-plugin-notification`'s legacy `NSUserNotification` path which
+//!   is broken on modern macOS.
 //! * [`delegate`] — submodule that owns the
 //!   `UNUserNotificationCenterDelegate` so we receive click events and
 //!   redeliver them to the frontend as the `notifications:clicked` Tauri
 //!   event.
 
 pub mod clear;
-#[cfg(target_os = "macos")]
 pub mod delegate;
 pub mod send;
 
@@ -41,7 +40,6 @@ use tracing::{info, warn};
 /// Detection uses the executable path: a bundled binary lives at
 /// `…/Foo.app/Contents/MacOS/foo`, so the third parent has the `.app`
 /// extension. No objc round-trip needed.
-#[cfg(target_os = "macos")]
 pub fn is_bundled() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -52,11 +50,10 @@ pub fn is_bundled() -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
-/// Set (or clear when `count == 0`) the dock / taskbar badge count for the
-/// `main` window. macOS + Linux are the supported raum platforms.
+/// Set (or clear when `count == 0`) the dock badge count for the `main`
+/// window.
 ///
-/// On macOS we deliberately call BOTH paths: Tauri's `set_badge_count`
-/// (which also handles Linux's Unity launcher protocol) AND a direct
+/// We deliberately call BOTH paths: Tauri's `set_badge_count` AND a direct
 /// `NSApp.dockTile.setBadgeLabel:` on the main thread. The latter is the
 /// belt-and-braces fix for the symptom that `set_badge_count` silently
 /// no-ops in some bundle states despite returning `Ok(())`.
@@ -79,10 +76,7 @@ pub fn set_dock_badge<R: Runtime>(app: &AppHandle<R>, count: u32) {
         warn!("set_dock_badge: main window not found");
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        set_dock_badge_macos(app, count);
-    }
+    set_dock_badge_macos(app, count);
 }
 
 /// Bring the raum `main` window back to the foreground. Invoked when the
@@ -100,7 +94,6 @@ pub fn focus_window<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn set_dock_badge_macos<R: Runtime>(app: &AppHandle<R>, count: u32) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;

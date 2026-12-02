@@ -288,29 +288,26 @@ impl NotificationSetup for CodexAdapter {
         // missing we defer to the plan-apply path rather than failing
         // the selftest — a freshly-installed binary on a host without
         // a plan yet should still selftest ok.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Walk the standard hooks dir (or the per-host override if
-            // surfaced via env). We don't have the `SetupContext` hooks
-            // dir here — the Harness Health panel calls selftest with a
-            // ctx — so just check the default `~/.config/raum/hooks/`.
-            if let Some(home) = std::env::var_os("HOME") {
-                let p = PathBuf::from(home)
-                    .join(".config")
-                    .join("raum")
-                    .join("hooks")
-                    .join(CODEX_NOTIFY_SCRIPT_NAME);
-                if p.exists() {
-                    if let Ok(meta) = std::fs::metadata(&p) {
-                        let mode = meta.permissions().mode() & 0o111;
-                        if mode == 0 {
-                            return SelftestReport::failed(
-                                AgentKind::Codex,
-                                format!("codex-notify.sh at {} is not executable", p.display()),
-                                started.elapsed().as_millis() as u64,
-                            );
-                        }
+        use std::os::unix::fs::PermissionsExt;
+        // Walk the standard hooks dir (or the per-host override if
+        // surfaced via env). We don't have the `SetupContext` hooks
+        // dir here — the Harness Health panel calls selftest with a
+        // ctx — so just check the default `~/.config/raum/hooks/`.
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home)
+                .join(".config")
+                .join("raum")
+                .join("hooks")
+                .join(CODEX_NOTIFY_SCRIPT_NAME);
+            if p.exists() {
+                if let Ok(meta) = std::fs::metadata(&p) {
+                    let mode = meta.permissions().mode() & 0o111;
+                    if mode == 0 {
+                        return SelftestReport::failed(
+                            AgentKind::Codex,
+                            format!("codex-notify.sh at {} is not executable", p.display()),
+                            started.elapsed().as_millis() as u64,
+                        );
                     }
                 }
             }

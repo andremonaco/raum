@@ -291,23 +291,6 @@ export function removeLeaf(root: LayoutNode | null, targetId: string): LayoutNod
 }
 
 /**
- * Swap the ids of two leaves in-place (keeps layout unchanged, just exchanges
- * which pane content lives in which slot). Used for DnD center-drop swaps.
- */
-export function swapLeaves(root: LayoutNode | null, a: string, b: string): LayoutNode | null {
-  if (!root || a === b) return root;
-  const visit = (node: LayoutNode): LayoutNode => {
-    if (isLeaf(node)) {
-      if (node.id === a) return { kind: "leaf", id: b };
-      if (node.id === b) return { kind: "leaf", id: a };
-      return node;
-    }
-    return { ...node, children: node.children.map(visit) };
-  };
-  return visit(root);
-}
-
-/**
  * Set the ratios on the split that is the ancestor of `childLeafId` along
  * the given axis. Called by divider drag: `childLeafId` is the leaf on one
  * side of the divider; `axis` disambiguates in case the leaf sits inside

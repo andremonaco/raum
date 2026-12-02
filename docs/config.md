@@ -31,9 +31,6 @@ pathPattern       = "{parent-dir}/{base-folder}-worktrees/{branch-slug}"
 branchPrefixMode  = "none"          # "none" | "username" | "custom"
 # branchPrefixCustom  = "feat/"      # required when branchPrefixMode = "custom"
 
-[rendering]
-webgl_on_linux = false   # opt-in: WebGL on WebKitGTK is off by default (§4.3)
-
 [notifications]
 # sound = "/System/Library/Sounds/Glass.aiff"  # optional; OS sound or custom path (§11.5)
 notifications_hint_shown = false   # set true after the "permission denied" banner
@@ -81,8 +78,7 @@ disclaim_tcc_responsibility = false # macOS TCC; see "macOS App Data prompts"
 | `worktreeConfig.pathPattern`              | `"{parent-dir}/{base-folder}-worktrees/{branch-slug}"`           | Template for new worktrees (see [Path patterns](#path-patterns)). |
 | `worktreeConfig.branchPrefixMode`         | `"none"`                                                         | `none` / `username` / `custom`. |
 | `worktreeConfig.branchPrefixCustom`       | _unset_                                                          | Required when `branchPrefixMode = "custom"`. |
-| `rendering.webgl_on_linux`                | `false`                                                          | Opt-in WebGL on WebKitGTK (§4.3). |
-| `notifications.sound`                     | _unset_                                                          | Path to an audio file played on `waiting`. Settings UI offers a dropdown of OS-bundled sounds (`/System/Library/Sounds/*.aiff` on macOS, `/usr/share/sounds/freedesktop/stereo/*.oga` on Linux) or a custom path (§11.5). |
+| `notifications.sound`                     | _unset_                                                          | Path to an audio file played on `waiting`. Settings UI offers a dropdown of OS-bundled sounds (`/System/Library/Sounds/*.aiff`) or a custom path (§11.5). |
 | `notifications.notifications_hint_shown`  | `false`                                                          | Marks the one-time in-app banner as shown. |
 | `sidebar.width_px`                        | `280`                                                            | Persisted drag width (§9.7). |
 | `sidebar.collapsed`                       | `false`                                                          | Persisted collapse toggle. |
@@ -130,9 +126,7 @@ Internal constants (not exposed as keys, documented here for reference):
 | `MAX_HOLD_MS` (raum-tmux)        | `16`     | Coalescer max-hold cap: bound latency for output that never goes quiet (§3.3). |
 | `FLUSH_BYTES` (raum-tmux)        | `131072` | Coalescer size-triggered flush threshold (§3.3). |
 | `DEFAULT_SILENCE_THRESHOLD_MS`   | `10000`  | Silence-heuristic fallback, per-harness overridable (§7.7). |
-| `DEFAULT_DEBOUNCE_MS`            | `500`    | TOML write debounce (§10.9). |
-| `XTERM_SCROLLBACK_LINES`         | `100000` | xterm.js scrollback cap (§3.8). |
-| `QUICKFIRE_HISTORY_LIMIT`        | `100`    | Quick-fire history size (§9.6). |
+| `TMUX_HISTORY_LIMIT`             | `100000` | tmux `history-limit` of every raum session: the deepest history a terminal can load back (§3.8). |
 
 ### macOS App Data prompts
 
@@ -189,8 +183,10 @@ color             = "#7dd3fc"      # pseudo-random palette pick on register
 in_repo_settings  = false          # flipped true if .raum.toml was detected
 
 [hydration]
+# mode  = "manual"  # default "auto": every gitignored path is carried over
 copy    = []    # files / dirs copied into new worktrees
 symlink = []    # files / dirs symlinked (win over duplicates in `copy`)
+# exclude = []  # auto mode: gitignored paths to leave out
 
 [worktree]
 pathPattern       = "{parent-dir}/{base-folder}-worktrees/{branch-slug}"
@@ -222,8 +218,9 @@ top-level keys:
 
 ```toml
 [hydration]
-copy    = [".env", "config/secrets.local.toml"]
-symlink = ["node_modules"]
+# Automatic by default; these only adjust single paths.
+exclude = ["tmp"]
+symlink = [".cache/models"]
 
 [worktree]
 pathPattern      = "../{base-folder}-trees/{branch-slug}"
@@ -268,9 +265,9 @@ Accelerator grammar: one or more modifiers (`Cmd`, `Command`, `Super`,
 
 ## Action reference
 
-Source of truth: `src-tauri/src/keymap.rs::DEFAULTS`. Global rows fire as
-OS-level shortcuts via `tauri-plugin-global-shortcut`; everything else is
-an app-level handler.
+Source of truth: `src-tauri/src/keymap.rs::DEFAULTS`. Every action is
+app-level: it fires while raum's window has focus. raum registers no
+system-wide shortcuts.
 
 ### Spawn
 
@@ -322,10 +319,7 @@ an app-level handler.
 | Action                | Default accelerator     | Description |
 | --------------------- | ----------------------- | ----------- |
 | `toggle-sidebar`      | `CmdOrCtrl+B`           | Collapse/expand sidebar |
-| `toggle-quick-fire`   | `CmdOrCtrl+Shift+K`     | Toggle quick-fire input |
-| `focus-quick-fire`    | `CmdOrCtrl+K`           | Focus quick-fire input |
 | `global-search`       | `CmdOrCtrl+F`           | Global search |
-| `cheat-sheet`         | `CmdOrCtrl+/`           | Show keymap cheat-sheet |
 | `reload`              | `CmdOrCtrl+R`           | Reload the app |
 
 ### Worktrees
@@ -333,14 +327,6 @@ an app-level handler.
 | Action                   | Default accelerator     | Description |
 | ------------------------ | ----------------------- | ----------- |
 | `new-worktree`           | `CmdOrCtrl+Shift+N`     | Create a new worktree |
-| `switch-worktree`        | `CmdOrCtrl+P`           | Switch worktree |
-
-### Global (OS-level)
-
-| Action                       | Default accelerator | Description |
-| ---------------------------- | ------------------- | ----------- |
-| `focus-raum`                 | `CmdOrCtrl+Alt+R`   | Focus raum window |
-| `spawn-shell-global`         | `CmdOrCtrl+Alt+T`   | Spawn a shell in the active worktree (global) |
 
 ---
 
@@ -385,10 +371,97 @@ raum only writes the line when it's missing.
 
 ## Hydration manifests
 
-The `hydration` table accepts two lists. `copy` duplicates files or
-directories into the new worktree; `symlink` links them instead. If the
-same path appears in both, `symlink` wins. Paths are relative to the
-project root and must not escape it.
+A new git worktree only has the files git tracks. Hydration gives it the rest,
+so it can build and run straight away. The `hydration` table has a `mode`:
+
+**`auto` (default).** Nothing to configure. raum carries over every path of
+the project root that git ignores — `node_modules`, `target`, `.env`, local
+config, build output — found with `git ls-files --others --ignored`. Each one
+is a copy-on-write clone (APFS `clonefile`): the copy shares its disk blocks
+with the original until one side changes a file, so it takes next to no space
+and a directory of any size is cloned in about a second. Unlike a symlink, the
+worktree has its own files and cannot change another worktree's.
+
+Left out of an automatic plan, because a copy would be wrong:
+
+- other worktrees inside the project root, and raum's own `.raum` folder;
+- Python virtual environments (a directory with a `pyvenv.cfg`): their scripts
+  and editable installs point at the folder they were created in. They are
+  recreated by the [worktree setup script](#worktree-setup-script);
+- OS metadata such as `.DS_Store`.
+
+An automatic clone never overwrites a file git checked out, and never falls
+back to a full copy of a directory: if the worktree is on another volume, or
+the volume is not APFS, the directory is reported as not cloned and the
+worktree is still created.
+
+Three lists adjust single paths in `auto` mode:
+
+| List      | Effect                                                                    |
+| --------- | ------------------------------------------------------------------------- |
+| `exclude` | Leave this gitignored path out.                                           |
+| `symlink` | Link to the project root's path instead of cloning it (shared, not owned). |
+| `copy`    | Copy it even if raum would leave it out, or if git does not ignore it.     |
+
+A list entry may point inside an ignored directory (`node_modules/.cache`);
+the rest of that directory is still cloned.
+
+**`manual`.** Only the paths in `copy` and `symlink` are carried over. If the
+same path appears in both, `symlink` wins.
+
+Paths are relative to the project root and must not escape it. The create
+dialog shows the resolved plan before the worktree is made; Project settings →
+Hydration switches the mode and sets a path to Copy, Symlink or Skip.
+
+## Worktree setup script
+
+Hydration cannot carry everything over. For what it leaves out and a worktree
+still needs — today: Python virtual environments — raum has an agent write a
+`postCreate` script, and uses it. You do not have to do anything.
+
+1. **When.** By itself, the first time a project turns out to need one: when
+   the project is added, or the first time it is opened if it was added
+   before. So the script normally exists before the first worktree. As a last
+   net, also when a worktree is created — from the app, or by an agent running
+   `raum worktree create` in a raum pane. Only if you have no
+   `postCreate` script of your own and no earlier run has settled the
+   question. Any time from Project settings → Setup script.
+2. **How.** raum uses the project's default harness when it is Claude Code or
+   Codex and is installed. It falls back to the first installed harness from
+   those two. The agent runs unattended with read-only project access and
+   receives the paths hydration carried over or left out. raum reads the
+   script from the agent's successful final response.
+3. **Activation.** raum saves the script, makes it the project's `postCreate`
+   hook, and tells you. It then runs it once in every worktree that was
+   created while the agent was still writing — including the one that
+   prompted the run, so the first worktree is set up too, a minute or two
+   after it appears.
+
+**A project changes, and so does its setup.** What hydration clones is worked
+out again for every worktree, so new dependencies, build folders and env files
+are carried over without anything being updated. The script is kept up to date
+too: every run records what it was told to recreate, and when hydration later
+leaves out something that is not on that list — a project started from scratch
+gets its first virtual environment, or a second one appears in a new service —
+the agent is asked again and the script is replaced. A change that leaves the
+same paths behind (switching from Poetry to uv, say) is not noticed; use
+Project settings → Setup script → "Have an agent rewrite it".
+
+**A script never overrides you.** If you have your own `postCreate` script, or
+have edited the script in use by hand, a new one is stored as a proposal:
+Project settings shows it, **Approve** puts it in use, **Discard** throws it
+away.
+
+The script is written by an agent and runs with your user's permissions for
+every new worktree. Project settings shows it at any time; it is an ordinary
+file you can edit, and clearing Post-create stops using it.
+
+The files live next to the project's `project.toml`
+(`~/.config/raum/projects/<slug>/`): `worktree-setup.sh` (in use),
+`worktree-setup.proposed.sh`, `worktree-setup.log` (the agent's transcript),
+`worktree-setup.basis.json` (what the last run was told to recreate, so the
+agent is asked again only when that changes) and `worktree-setup.outcome.json`
+(why the last run produced no script).
 
 ## Worktree lifecycle hooks
 

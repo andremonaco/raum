@@ -3,9 +3,10 @@ import CoreGraphics
 import XCTest
 
 /// The dwell gate (`DragHover`): a landing engages after the pointer held it
-/// for `EDGE_PREVIEW_DWELL_MS` (140 ms), lets go the moment the pointer is on
-/// another landing or none, and restarts the dwell for the next one. No
-/// timers: time is an input.
+/// for `EDGE_PREVIEW_DWELL_MS` (140 ms); an engaged landing stays at least
+/// `minimumHold` and lets go only after `leaveGrace` off it, and another
+/// landing replaces it directly once it has dwelt. No timers: time is an
+/// input.
 final class DragHoverTests: XCTestCase {
     private let left = DropTarget(pane: "b", zone: .left)
     private let bottom = DropTarget(pane: "b", zone: .bottom)
@@ -47,34 +48,91 @@ final class DragHoverTests: XCTestCase {
         XCTAssertEqual(hover.tick(at: 0.24), .engage(bottom))
     }
 
-    func testLeavingAnEngagedLandingLetsGoAtOnce() {
+    func testTheHoldsAreAPaneMoveAndAShortGrace() {
+        XCTAssertEqual(DragHover.minimumHold, 0.24, accuracy: 1e-9, "one `--pane-move`")
+        XCTAssertEqual(DragHover.leaveGrace, 0.10, accuracy: 1e-9)
+    }
+
+    func testLeavingAnEngagedLandingLetsGoAfterTheGrace() {
         var hover = DragHover()
         _ = hover.hover(left, at: 0)
-        _ = hover.tick(at: 0.2)
-        XCTAssertEqual(hover.hover(nil, at: 0.3), .disengage)
-        XCTAssertNil(hover.engaged)
+        XCTAssertEqual(hover.tick(at: 0.2), .engage(left))
+        // Off it, well past the minimum hold: lets go after the grace.
+        XCTAssertNil(hover.hover(nil, at: 0.5), "a graze is not a leave")
+        XCTAssertEqual(hover.engaged, left, "still previewed")
         XCTAssertNil(hover.hovered)
+        XCTAssertEqual(hover.deadline ?? 0, 0.6, accuracy: 1e-9)
+        XCTAssertNil(hover.tick(at: 0.55))
+        XCTAssertEqual(hover.tick(at: 0.6), .disengage)
+        XCTAssertNil(hover.engaged)
         XCTAssertNil(hover.deadline)
         XCTAssertNil(hover.tick(at: 5), "nothing to engage")
     }
 
-    func testAnotherLandingLetsGoThenEngagesAfterItsOwnDwell() {
+    func testGrazingAZoneBoundaryDoesNotFlap() {
         var hover = DragHover()
         _ = hover.hover(left, at: 0)
-        _ = hover.tick(at: 0.2)
-        XCTAssertEqual(hover.hover(root, at: 1), .disengage)
-        XCTAssertNil(hover.tick(at: 1.1))
-        XCTAssertEqual(hover.tick(at: 1.14), .engage(root))
+        _ = hover.tick(at: 0.14)
+        // The pointer jitters off and back within the grace: nothing changes.
+        for step in 0 ..< 10 {
+            let time = 0.5 + Double(step) * 0.03
+            XCTAssertNil(hover.hover(step.isMultiple(of: 2) ? nil : left, at: time))
+        }
+        XCTAssertEqual(hover.engaged, left)
     }
 
-    func testComingBackRestartsTheDwell() {
+    func testAPreviewStaysAtLeastTheMinimumHold() {
+        var hover = DragHover()
+        _ = hover.hover(left, at: 0)
+        XCTAssertEqual(hover.tick(at: 0.14), .engage(left))
+        // Left at once: the preview still finishes its reflow first.
+        XCTAssertNil(hover.hover(nil, at: 0.15))
+        XCTAssertNil(hover.tick(at: 0.26), "grace over, hold not")
+        XCTAssertEqual(hover.deadline ?? 0, 0.38, accuracy: 1e-9)
+        XCTAssertEqual(hover.tick(at: 0.38), .disengage)
+    }
+
+    func testAnotherLandingReplacesTheEngagedOneDirectly() {
         var hover = DragHover()
         _ = hover.hover(left, at: 0)
         _ = hover.tick(at: 0.2)
-        _ = hover.hover(nil, at: 0.3)
-        XCTAssertNil(hover.hover(left, at: 0.31))
-        XCTAssertNil(hover.tick(at: 0.4))
-        XCTAssertEqual(hover.tick(at: 0.45), .engage(left))
+        // No trip back through the real layout: one change, to the new one.
+        XCTAssertNil(hover.hover(root, at: 1))
+        XCTAssertEqual(hover.engaged, left)
+        XCTAssertNil(hover.tick(at: 1.1))
+        XCTAssertEqual(hover.tick(at: 1.14), .engage(root))
+        XCTAssertEqual(hover.engaged, root)
+    }
+
+    func testAReplacementWaitsForTheMinimumHoldToo() {
+        var hover = DragHover()
+        _ = hover.hover(left, at: 0)
+        _ = hover.tick(at: 0.14)
+        XCTAssertNil(hover.hover(bottom, at: 0.15))
+        XCTAssertNil(hover.tick(at: 0.29), "dwelt, but left has not been shown long enough")
+        XCTAssertEqual(hover.tick(at: 0.38), .engage(bottom))
+    }
+
+    func testComingBackWithinTheGraceKeepsTheEngagement() {
+        var hover = DragHover()
+        _ = hover.hover(left, at: 0)
+        _ = hover.tick(at: 0.2)
+        _ = hover.hover(nil, at: 0.5)
+        XCTAssertNil(hover.hover(left, at: 0.55))
+        XCTAssertEqual(hover.engaged, left)
+        XCTAssertNil(hover.deadline, "nothing pending")
+        XCTAssertNil(hover.tick(at: 2))
+    }
+
+    func testComingBackAfterLettingGoRestartsTheDwell() {
+        var hover = DragHover()
+        _ = hover.hover(left, at: 0)
+        _ = hover.tick(at: 0.2)
+        _ = hover.hover(nil, at: 0.5)
+        XCTAssertEqual(hover.tick(at: 0.6), .disengage)
+        XCTAssertNil(hover.hover(left, at: 0.61))
+        XCTAssertNil(hover.tick(at: 0.7))
+        XCTAssertEqual(hover.tick(at: 0.75), .engage(left))
     }
 
     func testResetLetsGoOnlyWhenEngaged() {
@@ -101,11 +159,11 @@ final class DragHoverTests: XCTestCase {
         // 60 pt in: past the 32 pt entry band, inside the 64 pt exit band.
         XCTAssertNil(hover.move(to: CGPoint(x: 560, y: 300), at: 0.3, gridSize: grid, candidates: candidates))
         XCTAssertEqual(hover.engaged, left)
-        // Into the interior: lets go.
-        XCTAssertEqual(
-            hover.move(to: CGPoint(x: 700, y: 300), at: 0.4, gridSize: grid, candidates: candidates), .disengage)
+        // Into the interior: lets go once the grace is over.
+        XCTAssertNil(hover.move(to: CGPoint(x: 700, y: 300), at: 0.5, gridSize: grid, candidates: candidates))
+        XCTAssertEqual(hover.tick(at: 0.6), .disengage)
         // Nothing takes drops: no landing anywhere.
-        XCTAssertNil(hover.move(to: CGPoint(x: 10, y: 300), at: 0.5, gridSize: grid, candidates: nil))
+        XCTAssertNil(hover.move(to: CGPoint(x: 10, y: 300), at: 0.7, gridSize: grid, candidates: nil))
         XCTAssertNil(hover.hovered)
     }
 }

@@ -134,7 +134,7 @@ pub fn harness_launch_command_with_prompt_and_override(
 
     match kind {
         AgentKind::ClaudeCode => Some(render_claude(flags, prompt_suffix, override_)),
-        AgentKind::Codex => Some(render_codex(flags, prompt_suffix, override_)),
+        AgentKind::Codex => Some(render_codex("codex", flags, prompt_suffix, override_)),
         AgentKind::OpenCode => {
             // OpenCode is always launched as the interactive TUI. Any
             // `prompt` is intentionally ignored here — see the doc-comment
@@ -150,7 +150,7 @@ pub fn harness_launch_command_with_prompt_and_override(
 }
 
 // raum renders one tmux pane per terminal. Claude's auto/tmux teammate mode
-// splits that window behind xterm's back, leaving the lead at reduced width.
+// splits that window behind the terminal's back, leaving the lead at reduced width.
 // Keep teammates in the lead UI unless the user explicitly opts into splits.
 fn claude_entrypoint(flags: Option<&str>) -> &'static str {
     if flags_contain_token(flags, "--teammate-mode") {
@@ -184,32 +184,30 @@ fn render_claude(flags: Option<&str>, prompt_suffix: &str, ovr: Option<&ModelOve
     }
 }
 
-fn render_codex(flags: Option<&str>, prompt_suffix: &str, ovr: Option<&ModelOverride>) -> String {
-    let mut prefix = String::new();
-    let mut suffix = String::new();
-    if let Some(o) = ovr {
-        if let Some(model) = o.trimmed_model()
-            && !flags_contain_any(flags, &["--model", "-m"])
-        {
-            let _ = write!(prefix, "-m {} ", shell_single_quote(model));
-        }
-        if let Some(effort) = o.trimmed_effort()
-            && !flags_contain_effort_override(flags)
-        {
-            // Codex consumes reasoning effort via `-c model_reasoning_effort=<e>`.
-            // Effort values are unquoted-ASCII (low/medium/high/xhigh) so we can
-            // emit them inline without shell quoting.
-            let _ = write!(suffix, " -c model_reasoning_effort={effort}");
-        }
+fn render_codex(
+    entrypoint: &str,
+    flags: Option<&str>,
+    positional_suffix: &str,
+    ovr: Option<&ModelOverride>,
+) -> String {
+    // Inline mode keeps the conversation in the terminal's scrollback.
+    // Codex applies later -c overrides last, so extra flags can select fullscreen.
+    let mut command = format!("{entrypoint} -c tui.alternate_screen=never");
+    if let Some(model) = ovr.and_then(ModelOverride::trimmed_model)
+        && !flags_contain_any(flags, &["--model", "-m"])
+    {
+        let _ = write!(command, " -m {}", shell_single_quote(model));
     }
-    let trimmed_prefix = prefix.trim_end();
-    let base = match (flags, trimmed_prefix.is_empty()) {
-        (Some(f), true) => format!("codex {f}"),
-        (Some(f), false) => format!("codex {trimmed_prefix} {f}"),
-        (None, true) => "codex".to_string(),
-        (None, false) => format!("codex {trimmed_prefix}"),
-    };
-    format!("{base}{suffix}{prompt_suffix}")
+    if let Some(flags) = flags {
+        let _ = write!(command, " {flags}");
+    }
+    if let Some(effort) = ovr.and_then(ModelOverride::trimmed_effort)
+        && !flags_contain_effort_override(flags)
+    {
+        let _ = write!(command, " -c model_reasoning_effort={effort}");
+    }
+    command.push_str(positional_suffix);
+    command
 }
 
 fn render_opencode(
@@ -294,7 +292,7 @@ fn flags_contain_effort_override(flags: Option<&str>) -> bool {
 /// Per-harness syntax:
 ///
 /// * Claude Code: `claude --resume <id> [extra_flags]`
-/// * Codex: `codex resume [extra_flags] <id>` (subcommand, not a flag)
+/// * Codex: `codex resume -c tui.alternate_screen=never [extra_flags] <id>`
 /// * OpenCode: `opencode --session <id> [--port <port>] [extra_flags]`
 /// * Shell: `None` — shells have no session concept.
 ///
@@ -329,10 +327,12 @@ pub fn harness_resume_command(
                 None => format!("{command} --resume {id_quoted}"),
             })
         }
-        AgentKind::Codex => Some(match flags {
-            Some(f) => format!("codex resume {f} {id_quoted}"),
-            None => format!("codex resume {id_quoted}"),
-        }),
+        AgentKind::Codex => Some(render_codex(
+            "codex resume",
+            flags,
+            &format!(" {id_quoted}"),
+            None,
+        )),
         AgentKind::OpenCode => {
             // Same port-handling rules as the launch path: caller-pinned
             // `--port` in extra_flags wins; otherwise inject the chosen
@@ -449,7 +449,7 @@ mod tests {
     fn codex_with_flags() {
         assert_eq!(
             harness_launch_command(AgentKind::Codex, Some("--model gpt-5"), None).as_deref(),
-            Some("codex --model gpt-5"),
+            Some("codex -c tui.alternate_screen=never --model gpt-5"),
         );
     }
 
@@ -462,7 +462,22 @@ mod tests {
                 None
             )
             .as_deref(),
-            Some("codex --no-alt-screen --model gpt-5"),
+            Some("codex -c tui.alternate_screen=never --no-alt-screen --model gpt-5"),
+        );
+    }
+
+    #[test]
+    fn codex_screen_mode_in_extra_flags_follows_the_default() {
+        let flags = Some("-c 'tui.alternate_screen=\"always\"'");
+        assert_eq!(
+            harness_launch_command(AgentKind::Codex, flags, None).as_deref(),
+            Some("codex -c tui.alternate_screen=never -c 'tui.alternate_screen=\"always\"'"),
+        );
+        assert_eq!(
+            harness_resume_command(AgentKind::Codex, flags, None, "rollout-uuid").as_deref(),
+            Some(
+                "codex resume -c tui.alternate_screen=never -c 'tui.alternate_screen=\"always\"' 'rollout-uuid'"
+            ),
         );
     }
 
@@ -531,7 +546,7 @@ mod tests {
     fn codex_with_prompt() {
         let cmd = harness_launch_command_with_prompt(AgentKind::Codex, None, None, Some("review"))
             .unwrap();
-        assert_eq!(cmd, "codex 'review'");
+        assert_eq!(cmd, "codex -c tui.alternate_screen=never 'review'");
     }
 
     #[test]
@@ -615,7 +630,7 @@ mod tests {
             harness_launch_command_with_prompt(AgentKind::Codex, None, None, Some(prompt)).unwrap();
         assert_eq!(
             cmd,
-            "codex 'line1\nline2 `backtick` $VAR \"quoted\" back\\slash'"
+            "codex -c tui.alternate_screen=never 'line1\nline2 `backtick` $VAR \"quoted\" back\\slash'"
         );
     }
 
@@ -671,7 +686,10 @@ mod tests {
     fn resume_codex_uses_subcommand_form() {
         // Codex's resume is a subcommand (`codex resume <id>`), not a flag.
         let cmd = harness_resume_command(AgentKind::Codex, None, None, "rollout-uuid").unwrap();
-        assert_eq!(cmd, "codex resume 'rollout-uuid'");
+        assert_eq!(
+            cmd,
+            "codex resume -c tui.alternate_screen=never 'rollout-uuid'"
+        );
     }
 
     #[test]
@@ -683,7 +701,10 @@ mod tests {
             "rollout-uuid",
         )
         .unwrap();
-        assert_eq!(cmd, "codex resume --model gpt-5 'rollout-uuid'");
+        assert_eq!(
+            cmd,
+            "codex resume -c tui.alternate_screen=never --model gpt-5 'rollout-uuid'"
+        );
     }
 
     #[test]
@@ -697,7 +718,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             cmd,
-            "codex resume --no-alt-screen --model gpt-5 'rollout-uuid'"
+            "codex resume -c tui.alternate_screen=never --no-alt-screen --model gpt-5 'rollout-uuid'"
         );
     }
 
@@ -838,7 +859,7 @@ mod tests {
         // be wrong; verify it lands before the prompt arg.
         assert_eq!(
             cmd,
-            "codex -m 'gpt-5.4' -c model_reasoning_effort=high 'brief'"
+            "codex -c tui.alternate_screen=never -m 'gpt-5.4' -c model_reasoning_effort=high 'brief'"
         );
     }
 
@@ -852,7 +873,10 @@ mod tests {
             Some(&override_("gpt-5.4", Some("high"))),
         )
         .unwrap();
-        assert_eq!(cmd, "codex -m gpt-5.3-codex -c model_reasoning_effort=high");
+        assert_eq!(
+            cmd,
+            "codex -c tui.alternate_screen=never -m gpt-5.3-codex -c model_reasoning_effort=high"
+        );
     }
 
     #[test]
@@ -865,7 +889,10 @@ mod tests {
             Some(&override_("gpt-5.4", None)),
         )
         .unwrap();
-        assert_eq!(cmd, "codex --model gpt-5.3-codex");
+        assert_eq!(
+            cmd,
+            "codex -c tui.alternate_screen=never --model gpt-5.3-codex"
+        );
     }
 
     #[test]
@@ -878,7 +905,10 @@ mod tests {
             Some(&override_("gpt-5.4", Some("high"))),
         )
         .unwrap();
-        assert_eq!(cmd, "codex -m 'gpt-5.4' -c model_reasoning_effort=low");
+        assert_eq!(
+            cmd,
+            "codex -c tui.alternate_screen=never -m 'gpt-5.4' -c model_reasoning_effort=low"
+        );
     }
 
     #[test]

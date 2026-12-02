@@ -59,8 +59,9 @@ struct CSSRect: Equatable, Decodable {
 
 /// How to get from the previous snapshot to this one.
 struct GridAnimation: Equatable, Decodable {
-    /// CSS `--motion-ease`, used when `easing` is missing or malformed.
-    static let defaultEasing: [Double] = [0.2, 0.9, 0.25, 1]
+    /// CSS `--pane-ease` (contract 6), used when `easing` is missing or
+    /// malformed.
+    static let defaultEasing: [Double] = PaneMotion.defaultEase
 
     var durationMs: Double
     /// Cubic-bezier control points x1, y1, x2, y2.
@@ -73,7 +74,8 @@ struct GridAnimation: Equatable, Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        durationMs = max(0, c.lenient(Double.self, .durationMs) ?? 160)
+        // `--pane-move` when missing.
+        durationMs = max(0, c.lenient(Double.self, .durationMs) ?? 240)
         let easing = c.lenient([Double].self, .easing) ?? []
         self.easing = easing.count == 4 ? easing : GridAnimation.defaultEasing
     }
@@ -143,17 +145,17 @@ struct GridTab: Equatable, Decodable {
     }
 }
 
-/// A pane's highlight state (contract 4), as the web's `.file-drop-target`
-/// and `.pane-review-linked` rules draw it.
+/// A pane's highlight state (contract 4): its session in a review. (Files
+/// dragged over a pane are the grid's own, `GridView+FileDrop`; the web's
+/// `file-drop` value is gone, contract 9, and reads as none.)
 enum PaneHighlight: String, Equatable {
-    case fileDrop = "file-drop"
     case reviewLink = "review-link"
 }
 
 struct GridPane: Equatable, Decodable {
     var id: String
     var rect: LayoutRect
-    /// "shell" | "claude-code" | "codex" | "opencode" | "empty" | anything else.
+    /// "shell" | "claude-code" | "codex" | "opencode" | anything else.
     var kind: String
     var visible: Bool
     var activeTabId: String?
@@ -164,6 +166,14 @@ struct GridPane: Equatable, Decodable {
     var highlight: PaneHighlight?
     /// The header shows the review button (contract 5).
     var reviewable: Bool
+    /// The pane just joined the layout (`enteringPaneIds` in `paneMotion.ts`,
+    /// contract 6): it plays the entrance when it appears.
+    var entering: Bool
+    /// A pane of the cross-project spotlight (contract 9): read-only chrome.
+    /// The header is the active tab's title alone, with no controls; a press
+    /// only focuses the pane (`focus`), and nothing else is reported for it
+    /// but its body's context menu and file drops.
+    var spotlight: Bool
 
     init(
         id: String,
@@ -174,7 +184,9 @@ struct GridPane: Equatable, Decodable {
         tabs: [GridTab] = [],
         draggable: Bool = false,
         highlight: PaneHighlight? = nil,
-        reviewable: Bool = false
+        reviewable: Bool = false,
+        entering: Bool = false,
+        spotlight: Bool = false
     ) {
         self.id = id
         self.rect = rect
@@ -185,6 +197,8 @@ struct GridPane: Equatable, Decodable {
         self.draggable = draggable
         self.highlight = highlight
         self.reviewable = reviewable
+        self.entering = entering
+        self.spotlight = spotlight
     }
 
     init(from decoder: Decoder) throws {
@@ -202,6 +216,8 @@ struct GridPane: Equatable, Decodable {
         draggable = c.lenient(Bool.self, .draggable) ?? false
         highlight = c.lenient(String.self, .highlight).flatMap(PaneHighlight.init)
         reviewable = c.lenient(Bool.self, .reviewable) ?? false
+        entering = c.lenient(Bool.self, .entering) ?? false
+        spotlight = c.lenient(Bool.self, .spotlight) ?? false
     }
 
     /// The active tab, or the first one when `activeTabId` names none.
@@ -210,7 +226,7 @@ struct GridPane: Equatable, Decodable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, rect, kind, visible, activeTabId, tabs, draggable, highlight, reviewable
+        case id, rect, kind, visible, activeTabId, tabs, draggable, highlight, reviewable, entering, spotlight
     }
 }
 
@@ -224,10 +240,14 @@ enum DividerOrientation: String, Equatable {
 struct GridDivider: Equatable, Decodable {
     var id: String
     var orientation: DividerOrientation
-    /// Hit area, layout units.
+    /// Split span and center, in layout units.
     var rect: LayoutRect
     var path: [Int]
     var index: Int
+
+    var position: Double {
+        orientation == .vertical ? rect.x + rect.w / 2 : rect.y + rect.h / 2
+    }
 
     init(
         id: String,
@@ -269,6 +289,8 @@ struct GridThemeSpec: Equatable, Decodable {
     var numbers: [String: Double] = [:]
     var chromeFontFamily: String?
     var terminal: Appearance?
+    /// `motion` (contract 6): the web's motion timings.
+    var motion: GridMotionSpec?
 
     init() {}
 
@@ -278,6 +300,8 @@ struct GridThemeSpec: Equatable, Decodable {
             switch key.stringValue {
             case "terminal":
                 terminal = c.lenient(Appearance.self, key)
+            case "motion":
+                motion = c.lenient(GridMotionSpec.self, key)
             case "chromeFontFamily":
                 chromeFontFamily = c.lenient(String.self, key)
             default:
@@ -286,6 +310,79 @@ struct GridThemeSpec: Equatable, Decodable {
                 } else if let number = c.lenient(Double.self, key) {
                     numbers[key.stringValue] = number
                 }
+            }
+        }
+    }
+}
+
+/// `theme.motion` (contract 6): the web's pane motions, each `{ durationMs,
+/// easing, delayMs? }`, read from the live CSS. An entry that is absent from
+/// a present object does not run (reduced motion: the end state at once).
+struct GridMotionSpec: Equatable, Decodable {
+    struct Timing: Equatable, Decodable {
+        var durationMs: Double
+        var easing: [Double]
+        var delayMs: Double
+        /// `dragShrink`'s and `enter`'s `scale`, when sent.
+        var scale: Double?
+        /// `enter`'s starting `opacity`, when sent.
+        var opacity: Double?
+
+        init(
+            durationMs: Double, easing: [Double], delayMs: Double = 0, scale: Double? = nil, opacity: Double? = nil
+        ) {
+            self.durationMs = durationMs
+            self.easing = easing
+            self.delayMs = delayMs
+            self.scale = scale
+            self.opacity = opacity
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: AnyKey.self)
+            func number(_ name: String) -> Double? {
+                AnyKey(stringValue: name).flatMap { c.lenient(Double.self, $0) }.flatMap { $0.isFinite ? $0 : nil }
+            }
+            durationMs = max(0, number("durationMs") ?? 0)
+            let easing = AnyKey(stringValue: "easing").flatMap { c.lenient([Double].self, $0) } ?? []
+            self.easing = easing.count == 4 ? easing : PaneMotion.defaultEase
+            delayMs = max(0, number("delayMs") ?? 0)
+            scale = number("scale").flatMap { $0 > 0 && $0 <= 2 ? $0 : nil }
+            opacity = number("opacity").flatMap { $0 >= 0 && $0 <= 1 ? $0 : nil }
+        }
+
+        var timing: MotionTiming { MotionTiming(duration: durationMs / 1000, curve: CubicBezier(easing)) }
+    }
+
+    /// `move`, `zoom`, `dragReflow`, `dragShrink`, `enter`, `border`,
+    /// `shadow`, `dim`, `controls`.
+    var timings: [String: Timing] = [:]
+    /// `maximizeSiblings.out` / `.in` / `.scale`.
+    var siblingsOut: Timing?
+    var siblingsIn: Timing?
+    var siblingsScale: Double?
+
+    init(
+        timings: [String: Timing] = [:], siblingsOut: Timing? = nil, siblingsIn: Timing? = nil,
+        siblingsScale: Double? = nil
+    ) {
+        self.timings = timings
+        self.siblingsOut = siblingsOut
+        self.siblingsIn = siblingsIn
+        self.siblingsScale = siblingsScale
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: AnyKey.self)
+        for key in c.allKeys {
+            if key.stringValue == "maximizeSiblings" {
+                guard let siblings = try? c.nestedContainer(keyedBy: AnyKey.self, forKey: key) else { continue }
+                siblingsOut = AnyKey(stringValue: "out").flatMap { siblings.lenient(Timing.self, $0) }
+                siblingsIn = AnyKey(stringValue: "in").flatMap { siblings.lenient(Timing.self, $0) }
+                siblingsScale = AnyKey(stringValue: "scale").flatMap { siblings.lenient(Double.self, $0) }
+                    .flatMap { $0.isFinite && $0 > 0 && $0 <= 2 ? $0 : nil }
+            } else if let timing = c.lenient(Timing.self, key) {
+                timings[key.stringValue] = timing
             }
         }
     }
@@ -319,7 +416,6 @@ struct GridDragPreview: Equatable, Decodable {
 }
 
 struct GridSnapshot: Equatable, Decodable {
-    var generation: Int
     /// The grid canvas in CSS pixels from the top-left of the window content.
     var bounds: CSSRect
     var gap: Double
@@ -335,7 +431,6 @@ struct GridSnapshot: Equatable, Decodable {
     var drag: GridDragPreview?
 
     init(
-        generation: Int = 0,
         bounds: CSSRect,
         gap: Double = 6,
         maximized: String? = nil,
@@ -347,7 +442,6 @@ struct GridSnapshot: Equatable, Decodable {
         dropTargets: Bool = false,
         drag: GridDragPreview? = nil
     ) {
-        self.generation = generation
         self.bounds = bounds
         self.gap = gap
         self.maximized = maximized
@@ -362,8 +456,6 @@ struct GridSnapshot: Equatable, Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        generation = c.lenient(Int.self, .generation)
-            ?? c.lenient(Double.self, .generation).map { Int($0) } ?? 0
         bounds = c.lenient(CSSRect.self, .bounds) ?? CSSRect(x: 0, y: 0, width: 0, height: 0)
         gap = max(0, c.lenient(Double.self, .gap) ?? 6)
         maximized = c.lenient(String.self, .maximized)
@@ -420,7 +512,7 @@ struct GridSnapshot: Equatable, Decodable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case generation, bounds, gap, maximized, focused, animate, panes, dividers, theme, dropTargets, drag
+        case bounds, gap, maximized, focused, animate, panes, dividers, theme, dropTargets, drag
     }
 }
 

@@ -5,7 +5,7 @@
  * Previews (live, via Tauri commands):
  *   • prefixed branch name (derived from branchPrefixMode)
  *   • target path (rendered through previewPathPattern with the chosen strategy)
- *   • hydration manifest (copy + symlink lists)
+ *   • hydration plan (what is cloned, copied, symlinked and left out)
  *
  * On submit, calls `worktree_create` and clears the `useWorktreeCreate`
  * resource so the caller can refresh its worktree list.
@@ -108,10 +108,22 @@ interface WorktreePathPreview {
 }
 
 interface WorktreeManifestPreview {
+  mode: "auto" | "manual";
+  /** Copied because the project lists them. */
   copy: string[];
+  /** Cloned copy-on-write because automatic hydration found them. */
+  clone: string[];
   symlink: string[];
+  /** Gitignored paths automatic hydration leaves out. */
+  leftOut: { path: string; reason: "excluded" | "worktree" | "virtualenv" }[];
   fromRaumToml: boolean;
 }
+
+const LEFT_OUT_LABEL: Record<WorktreeManifestPreview["leftOut"][number]["reason"], string> = {
+  excluded: "excluded in project settings",
+  worktree: "another worktree",
+  virtualenv: "Python virtual environment, recreated by the project's setup script",
+};
 
 interface WorktreeCreated {
   path: string;
@@ -545,16 +557,34 @@ export const CreateWorktreeModal: Component<CreateWorktreeModalProps> = (props) 
               </p>
             </div>
 
-            <div class="min-h-[64px] rounded-md bg-muted p-2 text-xs">
+            <div class="max-h-48 min-h-[64px] overflow-y-auto rounded-md bg-muted p-2 text-xs">
               <div class="mb-1 text-muted-foreground">
-                <span>Hydration manifest</span>
+                <span>
+                  {manifest()?.mode === "manual" ? "Hydration (manual)" : "Hydration (automatic)"}
+                </span>
               </div>
               <Show
-                when={(manifest()?.copy?.length ?? 0) + (manifest()?.symlink?.length ?? 0) > 0}
+                when={
+                  (manifest()?.copy?.length ?? 0) +
+                    (manifest()?.clone?.length ?? 0) +
+                    (manifest()?.symlink?.length ?? 0) +
+                    (manifest()?.leftOut?.length ?? 0) >
+                  0
+                }
                 fallback={
-                  <div class="text-muted-foreground/70">No hydration rules configured.</div>
+                  <div class="text-muted-foreground/70">
+                    {manifest()?.mode === "manual"
+                      ? "No hydration rules configured."
+                      : "This project has no gitignored files to carry over."}
+                  </div>
                 }
               >
+                <Show when={(manifest()?.clone ?? []).length > 0}>
+                  <div class="mt-1 text-muted-foreground">Carried over (no extra disk):</div>
+                  <ul class="ml-4 list-disc font-mono text-foreground">
+                    <For each={manifest()?.clone ?? []}>{(entry) => <li>{entry}</li>}</For>
+                  </ul>
+                </Show>
                 <Show when={(manifest()?.copy ?? []).length > 0}>
                   <div class="mt-1 text-muted-foreground">Copy:</div>
                   <ul class="ml-4 list-disc font-mono text-foreground">
@@ -565,6 +595,19 @@ export const CreateWorktreeModal: Component<CreateWorktreeModalProps> = (props) 
                   <div class="mt-1 text-muted-foreground">Symlink:</div>
                   <ul class="ml-4 list-disc font-mono text-foreground">
                     <For each={manifest()?.symlink ?? []}>{(entry) => <li>{entry}</li>}</For>
+                  </ul>
+                </Show>
+                <Show when={(manifest()?.leftOut ?? []).length > 0}>
+                  <div class="mt-1 text-muted-foreground">Left out:</div>
+                  <ul class="ml-4 list-disc text-muted-foreground">
+                    <For each={manifest()?.leftOut ?? []}>
+                      {(entry) => (
+                        <li>
+                          <span class="font-mono">{entry.path}</span> —{" "}
+                          {LEFT_OUT_LABEL[entry.reason]}
+                        </li>
+                      )}
+                    </For>
                   </ul>
                 </Show>
               </Show>

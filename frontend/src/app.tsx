@@ -1,5 +1,7 @@
 import {
+  Match,
   Show,
+  Switch,
   createEffect,
   createResource,
   createSignal,
@@ -10,10 +12,12 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "solid-sonner";
+import { subscribeWorktreeSetupEvents } from "./lib/worktreeSetup";
 import { TopRow } from "./components/top-row";
 import { Sidebar } from "./components/sidebar";
 import { TerminalGrid } from "./components/terminal-grid";
 import { OnboardingWizard } from "./components/onboarding-wizard";
+import { NativeLibraryError } from "./components/native-library-error";
 import { SpotlightDock } from "./components/spotlight-dock";
 import { Toaster } from "./components/ui/sonner";
 import { AttentionToasts } from "./components/attention-toasts";
@@ -41,7 +45,7 @@ import { installGlobalContextMenuSuppressor } from "./lib/suppressContextMenu";
 import { installDevtoolsShortcut } from "./lib/devtoolsShortcut";
 import { loadThemeFromConfig } from "./lib/theme/themeController";
 import { initHomeDir } from "./lib/pathDisplay";
-import { installFileDrop } from "./lib/fileDrop";
+import { loadNativeLibraryStatus, nativeLibraryStatus } from "./lib/nativeGrid";
 import { installPaneFocusAcknowledger } from "./lib/paneFocusAcknowledger";
 import { installWebviewHealth } from "./lib/webviewHealth";
 import { installWindowActivation } from "./lib/windowActivation";
@@ -56,6 +60,7 @@ import {
 import { activeProjectSlug, setActiveProjectSlug } from "./stores/projectStore";
 import {
   refreshGhStatus,
+  resyncPrSubscriptions,
   setGithubActiveProject,
   subscribeGithubEvents,
 } from "./stores/githubStore";
@@ -201,8 +206,8 @@ async function hydrateActiveLayout(): Promise<Set<string> | null> {
 
     // Restore keyboard focus to the pane that had it at save time (falling
     // back to the active project's first in-grid cell) so exactly one surface
-    // is `active` from the first render: it takes the WebGL priority slot,
-    // bypasses the bounded attach queue, and grabs focus on attach.
+    // is `active` from the first render: it bypasses the bounded attach queue
+    // and grabs focus on attach.
     const inTree = runtimeLayoutStore.cells;
     const focusTarget =
       inTree.find((c) => c.id === saved.focused_pane_id) ??
@@ -252,16 +257,17 @@ async function hydrateActiveLayout(): Promise<Set<string> | null> {
   }
 }
 
-/** Pure count of recovered orphan sessions: alive (non-dead) live sessions the
- *  just-hydrated layout did NOT place into a cell. Exported for unit tests so
- *  the diff rule lives somewhere exercisable without a Tauri host. */
+/** Pure count of recovered orphan sessions: the live sessions the
+ *  just-hydrated layout did NOT place into a cell, dead ones included — the
+ *  dock lists those too, so the toast counts what the docks show. Exported
+ *  for unit tests so the diff rule lives somewhere exercisable without a Tauri
+ *  host. */
 export function countRecoveredSessions(
   placed: ReadonlySet<string>,
-  live: readonly Pick<TerminalListItem, "session_id" | "dead">[],
+  live: readonly Pick<TerminalListItem, "session_id">[],
 ): number {
   let recovered = 0;
   for (const item of live) {
-    if (item.dead === true) continue;
     if (placed.has(item.session_id)) continue;
     recovered += 1;
   }
@@ -277,7 +283,7 @@ export function countRecoveredSessions(
  *  `placed` is the set of session ids the just-hydrated layout mounted into
  *  cells (or `null` when hydration didn't resolve — see `hydrateActiveLayout`).
  *  We diff that against the authoritative live list from `terminal_list`:
- *  every alive (non-dead) session NOT in `placed` is a recovered orphan. The
+ *  every session NOT in `placed`, running or exited, is a recovered orphan. The
  *  Rust boot reconcile (`reconcile_inner`) has already adopted these into the
  *  registry by the time we read, so `terminal_list` is the reliable source —
  *  the frontend's own later `terminal_reconcile` call usually returns `[]`.
@@ -300,14 +306,14 @@ async function notifyRecoveredSessions(placed: Set<string> | null): Promise<void
   if (recovered === 0) return;
   const noun = recovered === 1 ? "session" : "sessions";
   // The count spans ALL projects (terminal_list is global), but each project's
-  // dock only shows its OWN orphans — so don't claim "N waiting in the dock"
-  // when the user may be on a project whose dock shows 0. Acknowledge that
-  // some may live under other projects.
+  // dock shows only its OWN orphans plus those of no project (which show in
+  // every project's dock) — so don't claim "N waiting in the dock" when the
+  // user may be on a project whose dock shows fewer. Say where each one is.
   toast(`Recovered ${recovered} ${noun}`, {
     description:
       recovered === 1
-        ? "It's waiting in the dock — if it isn't under this project, switch projects to find it. Click its chip to place it back in the grid."
-        : "They're waiting in the dock, some possibly under other projects — switch projects to find them. Click a chip to place one back in the grid.",
+        ? "It's waiting in the dock of its project, or of every project if it has none. Click its chip to place it back in the grid."
+        : "They're waiting in the dock of their project, or of every project for one without a project. Click a chip to place one back in the grid.",
   });
 }
 
@@ -321,6 +327,16 @@ const RootShortcuts: Component = () => {
 };
 
 const App: Component = () => {
+  // The native terminal library is required (contract 9). Ask whether it
+  // loaded before the app's shell mounts: until the answer the window shows
+  // its bare canvas, without it only the error screen, and no pane is mounted
+  // behind either.
+  loadNativeLibraryStatus();
+  const libraryProblem = () => {
+    const status = nativeLibraryStatus();
+    return status && status.state !== "loaded" ? status : null;
+  };
+
   onMount(() => {
     void startNotificationCenter().catch((e) => console.warn("startNotificationCenter failed", e));
     installGlobalContextMenuSuppressor();
@@ -329,8 +345,9 @@ const App: Component = () => {
     void initHomeDir();
     let disposed = false;
     // GitHub integration: one event fan-in for the whole app plus the `gh`
-    // prerequisite probe. The repo pollers follow the active project (effect
-    // below), the same rule the git watcher uses.
+    // prerequisite probe (re-read on every focus gain, see `onAfterUsable`).
+    // The repo pollers follow the active project (effect below), the same rule
+    // the git watcher uses.
     let stopGithub: (() => void) | undefined;
     void subscribeGithubEvents()
       .then((unlisten) => {
@@ -358,21 +375,26 @@ const App: Component = () => {
         /* Tauri context unavailable (tests). */
       });
     onCleanup(() => stopGate?.());
-    void refreshGhStatus();
-    createEffect(() => {
-      setGithubActiveProject(activeProjectSlug() ?? null);
-    });
-    onCleanup(() => stopGithub?.());
-    let stopFileDrop: (() => void) | undefined;
-    void installFileDrop()
+    // An agent may finish a worktree setup script at any time; it does nothing
+    // until the user approves it, so say when one is waiting.
+    let stopWorktreeSetup: (() => void) | undefined;
+    void subscribeWorktreeSetupEvents()
       .then((unlisten) => {
         if (disposed) {
           unlisten();
           return;
         }
-        stopFileDrop = unlisten;
+        stopWorktreeSetup = unlisten;
       })
-      .catch((e) => console.warn("installFileDrop failed", e));
+      .catch(() => {
+        /* Tauri context unavailable (tests). */
+      });
+    onCleanup(() => stopWorktreeSetup?.());
+    void refreshGhStatus();
+    createEffect(() => {
+      setGithubActiveProject(activeProjectSlug() ?? null);
+    });
+    onCleanup(() => stopGithub?.());
     // Answer the backend's focus-gated liveness pings so a webview whose
     // WebContent process died during screen lock gets auto-reloaded
     // instead of staying black until the app is restarted.
@@ -393,13 +415,6 @@ const App: Component = () => {
     // writes queued here still land — otherwise the post-unlock reload
     // re-surfaces completions the user already dismissed, and a layout
     // mutation inside its 500 ms debounce is lost (the dock-orphan bug).
-    // Registered BEFORE the window-activation coordinator below on purpose:
-    // listeners run in registration order, and these IPC calls must be queued
-    // before its paint-suspension work eats the remaining pre-suspension
-    // time. (Terminal snapshots are deliberately NOT
-    // flushed here — visibilitychange fires on every app switch, and a
-    // full SerializeAddon pass over every pane per Cmd-Tab is too heavy;
-    // their debounce plus the quit flush cover them.)
     const flushBeforePageDeath = (): void => {
       void flushPendingAcks();
       // Only when a debounced save is actually pending — visibilitychange
@@ -412,18 +427,13 @@ const App: Component = () => {
     };
     window.addEventListener("pagehide", flushBeforePageDeath);
     document.addEventListener("visibilitychange", flushWhenHidden);
-    // One coordinator owns blur / hide / reclaim / return. It suspends
-    // painting the moment the page is hidden (screen lock, full occlusion),
-    // reclaims the expensive renderer resources only once a five-second wall
-    // clock grace has actually elapsed while still hidden, and resumes on
-    // return — coalescing the Tauri focus event and the DOM visibility event
-    // for one return into a single activation. Peripheral refreshes (status
-    // subscriptions, shell labels) run after the first usable frame rather
-    // than competing with it.
+    // One coordinator owns the return to the window: it coalesces the Tauri
+    // focus event and the DOM visibility event for one return into a single
+    // activation, and runs the peripheral refreshes (status subscriptions,
+    // shell labels) after the first usable frame rather than competing with
+    // it. A blur or a hide costs nothing: the terminals are native views.
     const stopWindowActivation = installWindowActivation({
       now: () => Date.now(),
-      setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),
-      clearTimeout: (handle) => window.clearTimeout(handle),
       isHidden: () => document.hidden,
       subscribeVisibility: (callback) => {
         document.addEventListener("visibilitychange", callback);
@@ -431,25 +441,25 @@ const App: Component = () => {
       },
       subscribeNativeFocus: (callback) =>
         getCurrentWindow().onFocusChanged(({ payload: focused }) => callback(focused)),
-      // Nothing to release or rebuild around a hide: the terminals draw
-      // through one shared WebGPU pipeline that stops presenting by itself
-      // while the page is hidden, so coming back costs no renderer work.
-      onHidden: () => {},
-      onReclaim: () => {},
-      onReturn: () => {},
       onAfterUsable: () => {
         // The status push is declarative + idempotent, so it costs nothing
         // when everything is healthy — but it lets the backend detect and
         // respawn a watch task that died silently while the sidebar kept the
         // same rows (the frozen-diffstat case with no refcount change).
         resyncStatusSubscriptions();
+        // Same insurance for the PR poll tasks (a frozen PR chip).
+        resyncPrSubscriptions();
+        // `gh` may have been installed or logged into while raum was in the
+        // background — without this the GitHub chrome stays hidden until a
+        // restart. Deduped and answered from the backend's cache.
+        void refreshGhStatus();
         pollShellContextNow();
       },
     });
     const stopShellContextPoller = startShellContextPoller();
     installPaneFocusAcknowledger();
     // Contract 1 (quit-flush): listen for the backend's `app-will-quit` and
-    // flush every debounced writer (layout + terminal snapshots) before the
+    // flush every debounced writer (layout, agent-state acks) before the
     // process exits, so a quit landing inside the 500 ms save debounce doesn't
     // lose the last layout mutation.
     let stopQuitFlush: (() => void) | undefined;
@@ -464,7 +474,6 @@ const App: Component = () => {
       .catch((e) => console.warn("installQuitFlush failed", e));
     onCleanup(() => {
       disposed = true;
-      stopFileDrop?.();
       stopWebviewHealth?.();
       stopWindowActivation();
       window.removeEventListener("pagehide", flushBeforePageDeath);
@@ -530,26 +539,35 @@ const App: Component = () => {
   return (
     <KeymapProvider>
       <RootShortcuts />
-      <div class="flex h-full w-full flex-col text-foreground font-mono">
-        <TopRow />
-        <div class="flex flex-1 min-h-0">
-          <Sidebar />
-          <main class="relative flex-1 min-w-0 overflow-hidden">
-            <TerminalGrid />
-          </main>
-        </div>
-        <Show when={showWizard()}>
-          <OnboardingWizard
-            onDone={() => {
-              setDismissed(true);
-              setPreviewOnboarding(false);
-            }}
-          />
-        </Show>
-        <SpotlightDock />
-        <Toaster />
-        <AttentionToasts />
-      </div>
+      <Switch fallback={<div data-tauri-drag-region class="h-full w-full bg-canvas" />}>
+        <Match when={libraryProblem()}>
+          {(problem) => <NativeLibraryError status={problem()} />}
+        </Match>
+        {/* Mounted once the library is known to have loaded: a pane must
+            not spawn or attach without it. */}
+        <Match when={nativeLibraryStatus()?.state === "loaded"}>
+          <div class="flex h-full w-full flex-col text-foreground font-mono">
+            <TopRow />
+            <div class="flex flex-1 min-h-0">
+              <Sidebar />
+              <main class="relative flex-1 min-w-0 overflow-hidden">
+                <TerminalGrid />
+              </main>
+            </div>
+            <Show when={showWizard()}>
+              <OnboardingWizard
+                onDone={() => {
+                  setDismissed(true);
+                  setPreviewOnboarding(false);
+                }}
+              />
+            </Show>
+            <SpotlightDock />
+            <Toaster />
+            <AttentionToasts />
+          </div>
+        </Match>
+      </Switch>
     </KeymapProvider>
   );
 };

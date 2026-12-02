@@ -30,7 +30,8 @@ pub async fn terminal_pane_context(
     Ok(res.unwrap_or_default().into())
 }
 
-/// Older scrollback for the on-demand history load (see
+/// The `lines` history rows above a session's screen plus the screen, for
+/// the web's text features (`terminalTextSource.ts`; see
 /// `TmuxManager::capture_pane_history`). `None` while the pane is alt-screen.
 #[tauri::command]
 pub async fn terminal_capture_history(
@@ -44,19 +45,6 @@ pub async fn terminal_capture_history(
         .map_err(|e| format!("spawn_blocking join: {e}"))?
         .map_err(|e| e.to_string())?;
     Ok(res.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-/// The frontend dropped this session's terminal (pane hidden long enough to be
-/// parked): stop sending it output. Resolves `false` when the session has no
-/// live bridge, in which case the caller must keep its terminal. Un-parking is
-/// `terminal_reattach` — see `OutputDelivery`.
-#[tauri::command]
-pub fn terminal_park(state: tauri::State<'_, AppHandleState>, session_id: String) -> bool {
-    let live = state
-        .terminals
-        .lock()
-        .is_ok_and(|registry| registry.get_bridge(&session_id).is_some());
-    live && state.output_delivery.park(&session_id)
 }
 
 #[tauri::command]

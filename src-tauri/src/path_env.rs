@@ -42,8 +42,7 @@ const END_MARKER: &str = "__RAUM_ENV_END__";
 const PROBED_VARS: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
 
 /// Fallback locale when neither the shell probe nor the existing process
-/// env has a usable value. `en_US.UTF-8` is near-universally present on
-/// macOS and every mainstream Linux distro.
+/// env has a usable value. `en_US.UTF-8` is always present on macOS.
 const DEFAULT_LOCALE: &str = "en_US.UTF-8";
 
 /// Prepend the user's interactive-shell `PATH` and well-known developer
@@ -337,14 +336,8 @@ fn parse_probe_output(stdout: &str) -> std::collections::HashMap<String, String>
     env
 }
 
-#[cfg(target_os = "macos")]
 fn default_shell() -> String {
     "/bin/zsh".into()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn default_shell() -> String {
-    "/bin/bash".into()
 }
 
 /// Well-known developer tool directories, used both as a safety net when

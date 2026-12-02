@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,8 @@ pub struct AppHandleState {
     /// background and decides whether a PR may merge. Fed by
     /// [`Self::github_pr`]; `None` when setup failed — nothing is gated then.
     pub review_gate: Mutex<Option<crate::commands::github::ReviewGateService>>,
+    /// Agents currently writing a worktree setup script, by project.
+    pub worktree_setup: crate::commands::worktree_setup::SetupRuns,
     /// Deployments + releases poll service for the active project.
     pub github_repo: Mutex<Option<crate::commands::github::GithubRepoService>>,
     /// §7.6 — hook-event UDS socket handle. Populated once during Tauri
@@ -88,24 +90,19 @@ pub struct AppHandleState {
     /// `commands::terminal::open_bridge_and_monitor`; cleared when a
     /// session is killed or reattached away from.
     pub session_activity: Arc<SessionActivity>,
-    /// Per-session "the webview is not rendering this pane" flags — see
-    /// [`OutputDelivery`].
-    pub output_delivery: Arc<OutputDelivery>,
+    /// Reattach (and Recover / self-heal) against close, per session — see
+    /// [`SessionLifecycle`].
+    pub session_lifecycle: SessionLifecycle,
     /// Last working directory each harness session reported through its
     /// hooks. Lets `commands::terminal::relocate` notice a session crossing
     /// into another worktree and move its pane along.
     pub session_cwds: crate::commands::terminal::SessionCwdTracker,
-    /// Per-session resize/attach geometry gate. `terminal_resize` and
-    /// `terminal_reattach` both mutate the same tmux window + PTY viewport;
-    /// serialize those operations per session so a live user drag cannot
-    /// interleave with startup/recovery attach geometry.
+    /// Per-session resize/attach geometry gate. The native terminal's
+    /// resizes (`resize_session`) and `terminal_reattach` both mutate the
+    /// same tmux window size; serialize those operations per session so a
+    /// live user drag cannot interleave with startup/recovery attach
+    /// geometry.
     pub terminal_resize_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Wall-clock timestamp (epoch seconds) of the most recent hook
-    /// event received over the UDS socket or an SSE channel. `None`
-    /// means nothing has ever arrived — the typical diagnostic answer
-    /// to "why is raum not showing busy state?". Updated by
-    /// `commands::agent::drive_event_socket`.
-    pub last_hook_at: Arc<Mutex<Option<LastHook>>>,
     /// Cross-harness review feature: maps each reviewer session id to the
     /// session id it is reviewing. Populated by `start_review`, consumed by
     /// the frontend via the `review:linked` / `review:unlinked` Tauri events
@@ -113,6 +110,10 @@ pub struct AppHandleState {
     /// and lets us clean up on session teardown). Session-scoped — not
     /// persisted across raum restarts.
     pub review_links: Mutex<HashMap<String, String>>,
+    /// The commands each session's latest final reply asked its user to run
+    /// (`commands::agent::suggest`). In memory only.
+    pub suggested_commands: crate::commands::agent::SuggestedCommandsStore,
+    pub(crate) command_runs: Arc<crate::commands::agent::CommandRuns>,
     /// Cross-harness review feature: per-kind cache of available harness
     /// models, populated by `list_harness_models` and invalidated by
     /// `list_harness_models_refresh`. Holding the cache here (instead of
@@ -146,7 +147,6 @@ pub struct AppHandleState {
     /// moment its `Retained` ref count hits zero, which would silently
     /// stop click events from reaching the frontend. Set once during
     /// `.setup`; never cleared.
-    #[cfg(target_os = "macos")]
     pub notification_delegate: Mutex<
         Option<objc2::rc::Retained<crate::notifications::delegate::RaumNotificationDelegate>>,
     >,
@@ -169,57 +169,155 @@ pub struct SessionActivity {
     slots: Mutex<HashMap<Arc<str>, Arc<AtomicU64>>>,
 }
 
-/// Which sessions currently have no terminal in the webview to render them.
+/// Orders a session's reattach against its close, so a tab closed while its
+/// pane reattaches, recovers or self-heals leaves no session behind
+/// (`native/PLAN.md`, contract 9 (d)).
 ///
-/// A parked pane (hidden long enough that the frontend dropped its xterm) still
-/// needs its bridge: the output stream drives the silence heuristic, Codex OSC 9
-/// notifications and pane-context refreshes. What it does not need is the bytes
-/// themselves crossing IPC to be parsed by a terminal nobody is looking at — at
-/// a dozen streaming agents that was most of the webview's CPU. The bridge's
-/// data callback reads this flag once per chunk and skips the channel send.
+/// `terminal_reattach` — and so `terminal_respawn_dead` and
+/// `terminal_self_heal`, which end in it — holds the session's [`lock`] for
+/// its whole run, taken with `try_lock`: a second reattach of the session
+/// meanwhile is refused (`reattach-in-flight`) rather than queued. A close
+/// marks the session closing ([`begin_close`]), detaches it at once, then
+/// takes the lock — waiting for a reattach in flight to finish — removes
+/// whatever that reattach put back and kills the tmux session, and only
+/// then ends the mark ([`end_close`]). While the mark is set a reattach
+/// starts nothing, and whatever it would surface goes through
+/// [`unless_closing`], which runs under the same mutex as [`begin_close`]:
+/// an upsert is either sent before the close begins (so the close's
+/// removal follows it) or not at all.
 ///
-/// There is no "resume": un-parking goes through `terminal_reattach`, which
-/// opens a fresh bridge (clearing the flag) and replays tmux's current screen,
-/// so a pane can never be left showing a stream with a hole in it.
+/// A finished close is remembered for [`CLOSED_MEMORY`], so the reconciler
+/// never adopts a session whose close finished between its listing and its
+/// check ([`is_closing_or_closed`]); ids are never reused. The quit flush
+/// waits (bounded) for closes still under way ([`closes_settled`]).
+///
+/// [`lock`]: SessionLifecycle::lock
+/// [`begin_close`]: SessionLifecycle::begin_close
+/// [`end_close`]: SessionLifecycle::end_close
+/// [`unless_closing`]: SessionLifecycle::unless_closing
+/// [`is_closing_or_closed`]: SessionLifecycle::is_closing_or_closed
+/// [`closes_settled`]: SessionLifecycle::closes_settled
 #[derive(Debug, Default)]
-pub struct OutputDelivery {
-    parked: Mutex<HashMap<Arc<str>, Arc<AtomicBool>>>,
+pub struct SessionLifecycle {
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    closes: Mutex<Closes>,
+    /// Notified when the last close under way ends.
+    settled: tokio::sync::Notify,
 }
 
-impl OutputDelivery {
-    /// Get (or create) the flag for `session_id`. Bridges hold the result so
-    /// the map lock is taken once per bridge, not once per output chunk.
+/// How long a finished close is remembered ([`SessionLifecycle`]).
+pub const CLOSED_MEMORY: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct Closes {
+    /// Closes under way per session (two closes of one session may overlap;
+    /// the mark holds until both are done).
+    pending: HashMap<String, usize>,
+    /// Sessions whose last close finished, and when.
+    finished: HashMap<String, Instant>,
+}
+
+impl Closes {
+    fn closing_or_closed(&self, session_id: &str) -> bool {
+        self.pending.contains_key(session_id)
+            || self
+                .finished
+                .get(session_id)
+                .is_some_and(|at| at.elapsed() < CLOSED_MEMORY)
+    }
+}
+
+impl SessionLifecycle {
+    /// The session's lock; hold its guard across the whole operation.
     #[must_use]
-    pub fn flag(&self, session_id: &str) -> Arc<AtomicBool> {
-        match self.parked.lock() {
-            Ok(mut parked) => parked
-                .entry(Arc::from(session_id))
-                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-                .clone(),
-            // Degrade to a detached "deliver everything" flag.
-            Err(_) => Arc::new(AtomicBool::new(false)),
+    pub fn lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Drop locks nobody holds or waits on, so the map tracks sessions in
+        // use rather than every session ever opened.
+        if locks.len() > 64 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
+        locks.entry(session_id.to_string()).or_default().clone()
     }
 
-    /// Stop forwarding `session_id`'s output to the webview. Returns `false`
-    /// when no bridge has registered the session (nothing to park).
-    pub fn park(&self, session_id: &str) -> bool {
-        let Ok(parked) = self.parked.lock() else {
-            return false;
+    fn closes(&self) -> std::sync::MutexGuard<'_, Closes> {
+        self.closes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A close of `session_id` starts.
+    pub fn begin_close(&self, session_id: &str) {
+        *self
+            .closes()
+            .pending
+            .entry(session_id.to_string())
+            .or_default() += 1;
+    }
+
+    /// A close of `session_id` has finished.
+    pub fn end_close(&self, session_id: &str) {
+        let mut closes = self.closes();
+        let Some(count) = closes.pending.get_mut(session_id) else {
+            return;
         };
-        match parked.get(session_id) {
-            Some(flag) => {
-                flag.store(true, Ordering::Relaxed);
-                true
-            }
-            None => false,
+        *count = count.saturating_sub(1);
+        if *count > 0 {
+            return;
+        }
+        closes.pending.remove(session_id);
+        let now = Instant::now();
+        closes
+            .finished
+            .retain(|_, at| now.saturating_duration_since(*at) < CLOSED_MEMORY);
+        closes.finished.insert(session_id.to_string(), now);
+        if closes.pending.is_empty() {
+            self.settled.notify_waiters();
         }
     }
 
-    /// Forget a session that no longer exists.
-    pub fn remove(&self, session_id: &str) {
-        if let Ok(mut parked) = self.parked.lock() {
-            parked.remove(session_id);
+    /// Whether a close of `session_id` is under way.
+    #[must_use]
+    pub fn is_closing(&self, session_id: &str) -> bool {
+        self.closes().pending.contains_key(session_id)
+    }
+
+    /// Whether a close of `session_id` is under way or finished within
+    /// [`CLOSED_MEMORY`].
+    #[must_use]
+    pub fn is_closing_or_closed(&self, session_id: &str) -> bool {
+        self.closes().closing_or_closed(session_id)
+    }
+
+    /// Run `surface` (an upsert, a ghost) unless a close of `session_id` is
+    /// under way or finished within [`CLOSED_MEMORY`], holding the mutex
+    /// [`Self::begin_close`] takes, so a close cannot begin between the check
+    /// and `surface`: no upsert of a session follows the removal its close
+    /// emits. `None` when skipped. `surface` must not call back into this
+    /// lifecycle.
+    pub fn unless_closing<T>(&self, session_id: &str, surface: impl FnOnce() -> T) -> Option<T> {
+        let closes = self.closes();
+        if closes.closing_or_closed(session_id) {
+            return None;
+        }
+        let out = surface();
+        drop(closes);
+        Some(out)
+    }
+
+    /// Resolves once no close is under way (at once when none is).
+    pub async fn closes_settled(&self) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.closes().pending.is_empty() {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -322,16 +420,6 @@ impl Default for SessionActivity {
     }
 }
 
-/// Snapshot of the most recent hook event, surfaced via
-/// `hooks_diagnostics` so the Harness Health UI can answer "are hooks
-/// actually firing?" without the user digging through logs.
-#[derive(Clone, Debug)]
-pub struct LastHook {
-    pub at_unix: u64,
-    pub harness: String,
-    pub event: String,
-}
-
 impl Default for AppHandleState {
     fn default() -> Self {
         Self {
@@ -345,20 +433,21 @@ impl Default for AppHandleState {
             status_service: Mutex::new(None),
             github_pr: Mutex::new(None),
             review_gate: Mutex::new(None),
+            worktree_setup: crate::commands::worktree_setup::SetupRuns::default(),
             github_repo: Mutex::new(None),
             event_socket: Mutex::new(None),
             harness_runtimes: HarnessRuntimeRegistry::new(),
             channel_event_tx: Mutex::new(None),
             session_activity: Arc::new(SessionActivity::new()),
-            output_delivery: Arc::new(OutputDelivery::default()),
+            session_lifecycle: SessionLifecycle::default(),
             session_cwds: crate::commands::terminal::SessionCwdTracker::default(),
             terminal_resize_locks: Mutex::new(HashMap::new()),
-            last_hook_at: Arc::new(Mutex::new(None)),
             review_links: Mutex::new(HashMap::new()),
+            suggested_commands: crate::commands::agent::SuggestedCommandsStore::default(),
+            command_runs: Arc::default(),
             models_cache: ModelsCache::default(),
             webview_health: crate::commands::webview_health::WebviewHealthState::default(),
             rehydrate_done_tx: tokio::sync::watch::channel(false).0,
-            #[cfg(target_os = "macos")]
             notification_delegate: Mutex::new(None),
         }
     }
@@ -366,29 +455,132 @@ impl Default for AppHandleState {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
+    /// One lock per session, the same one for every caller; the closing mark
+    /// holds until every close that set it has ended.
     #[test]
-    fn output_delivery_parks_only_sessions_a_bridge_registered() {
-        let delivery = OutputDelivery::default();
-        // No bridge ever asked for this session's flag: nothing to park, so
-        // the frontend must keep its terminal.
-        assert!(!delivery.park("ghost"));
+    fn session_lifecycle_locks_per_session_and_counts_closes() {
+        let lifecycle = SessionLifecycle::default();
+        let a = lifecycle.lock("raum-a");
+        assert!(Arc::ptr_eq(&a, &lifecycle.lock("raum-a")));
+        assert!(!Arc::ptr_eq(&a, &lifecycle.lock("raum-b")));
 
-        let flag = delivery.flag("live");
-        assert!(!flag.load(Ordering::Relaxed));
-        assert!(delivery.park("live"));
-        assert!(flag.load(Ordering::Relaxed));
-
-        // A reattach resolves the same flag and clears it — the only un-park.
-        let reattached = delivery.flag("live");
-        reattached.store(false, Ordering::Relaxed);
-        assert!(!flag.load(Ordering::Relaxed));
-
-        delivery.remove("live");
-        assert!(!delivery.park("live"));
+        assert!(!lifecycle.is_closing("raum-a"));
+        lifecycle.begin_close("raum-a");
+        lifecycle.begin_close("raum-a");
+        assert!(lifecycle.is_closing("raum-a"));
+        assert!(!lifecycle.is_closing("raum-b"));
+        lifecycle.end_close("raum-a");
+        assert!(lifecycle.is_closing("raum-a"), "one close still running");
+        lifecycle.end_close("raum-a");
+        assert!(!lifecycle.is_closing("raum-a"));
+        // An end without a begin changes nothing.
+        lifecycle.end_close("raum-a");
+        assert!(!lifecycle.is_closing("raum-a"));
     }
 
-    use super::*;
+    /// A finished close is remembered, so the reconciler never adopts a
+    /// session whose close finished after its listing (review 8, M3).
+    #[test]
+    fn a_finished_close_is_remembered() {
+        let lifecycle = SessionLifecycle::default();
+        assert!(!lifecycle.is_closing_or_closed("raum-gone"));
+        lifecycle.begin_close("raum-gone");
+        assert!(lifecycle.is_closing_or_closed("raum-gone"), "under way");
+        lifecycle.end_close("raum-gone");
+        assert!(!lifecycle.is_closing("raum-gone"));
+        assert!(lifecycle.is_closing_or_closed("raum-gone"), "finished");
+        assert!(!lifecycle.is_closing_or_closed("raum-other"));
+    }
+
+    /// Surfacing runs only while no close is under way, and a close cannot
+    /// begin while it runs (review 8, M4).
+    #[test]
+    fn surfacing_is_atomic_with_the_closing_check() {
+        let lifecycle = Arc::new(SessionLifecycle::default());
+        assert_eq!(lifecycle.unless_closing("raum-s", || 7), Some(7));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let surfacing = {
+            let lifecycle = lifecycle.clone();
+            std::thread::spawn(move || {
+                lifecycle.unless_closing("raum-s", || {
+                    entered_tx.send(()).expect("entered");
+                    release_rx.recv().expect("release");
+                })
+            })
+        };
+        entered_rx.recv().expect("surfacing started");
+        let closer = {
+            let lifecycle = lifecycle.clone();
+            std::thread::spawn(move || lifecycle.begin_close("raum-s"))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!closer.is_finished(), "the close waits for the surfacing");
+        release_tx.send(()).expect("release");
+        assert_eq!(surfacing.join().expect("surfacing"), Some(()));
+        closer.join().expect("closer");
+        assert_eq!(lifecycle.unless_closing("raum-s", || 7), None);
+        lifecycle.end_close("raum-s");
+        assert_eq!(
+            lifecycle.unless_closing("raum-s", || 7),
+            None,
+            "nor after the close"
+        );
+    }
+
+    /// The quit flush's wait: at once with no close, otherwise when the last
+    /// one ends (review 8, M2).
+    #[tokio::test]
+    async fn closes_settle_when_the_last_one_ends() {
+        let lifecycle = Arc::new(SessionLifecycle::default());
+        tokio::time::timeout(Duration::from_millis(100), lifecycle.closes_settled())
+            .await
+            .expect("no close: settled at once");
+        lifecycle.begin_close("raum-x");
+        lifecycle.begin_close("raum-y");
+        let waiter = {
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move { lifecycle.closes_settled().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        lifecycle.end_close("raum-x");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "raum-y is still closing");
+        lifecycle.end_close("raum-y");
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("settled")
+            .expect("waiter");
+    }
+
+    /// A close waits for a reattach that holds the lock, and a reattach that
+    /// comes after a close has begun sees the mark.
+    #[tokio::test]
+    async fn a_close_waits_for_the_reattach_in_flight() {
+        let lifecycle = Arc::new(SessionLifecycle::default());
+        let reattach_lock = lifecycle.lock("raum-c");
+        let reattaching = reattach_lock.lock().await;
+        lifecycle.begin_close("raum-c");
+        let closer = {
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move {
+                let lock = lifecycle.lock("raum-c");
+                let _held = lock.lock().await;
+                lifecycle.end_close("raum-c");
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!closer.is_finished(), "the close waits for the reattach");
+        assert!(
+            lifecycle.is_closing("raum-c"),
+            "the reattach sees the close"
+        );
+        drop(reattaching);
+        closer.await.expect("closer");
+        assert!(!lifecycle.is_closing("raum-c"));
+    }
 
     /// Contract 2 backstop: `terminal_rehydrate_ready` reads
     /// `rehydrate_done_tx.borrow()`. The boot rehydrate flips the latch while no

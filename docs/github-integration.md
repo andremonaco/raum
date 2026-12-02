@@ -13,7 +13,7 @@ See [Privacy](./privacy.md#github-integration-opt-in-via-gh) for what is sent.
 ## Prerequisites
 
 1. Install `gh` version **2.42 or newer** from <https://cli.github.com>
-   (`brew install gh`, `apt install gh`).
+   (`brew install gh`).
 2. Authenticate once: `gh auth login`. Any pane inside raum works.
 3. Open **Settings → Harnesses → Prerequisites**. The GitHub CLI row shows
    `✓ active` with the hosts you are logged in to. If it shows `○ sign in`,
@@ -184,15 +184,25 @@ follows the state.
 | Releases    | always                           | 5 min      |
 | all         | window unfocused, project inactive | paused   |
 
+Pull requests are read per repository, not per worktree: every checked-out
+branch of a repository goes into one query, at the fastest tick any of its
+pull requests needs. Ticks carry ±10 % jitter. Returning to the window
+re-reads everything unless the last read is less than 15 s old. A failed read
+backs off from 30 s up to 10 min.
+
 A push from a pane is picked up immediately: raum watches the remote ref and
 follows the affected worktrees at the 10 s tick for up to a minute — also
 while the window is unfocused — so a fresh PR shows up, and reaches the review
 gate, without waiting for the slow poll.
 
-Five actively building pull requests cost roughly 1 800 requests per hour
-against GitHub's authenticated limit of 5 000. Settled pull requests cost
-about 40 per hour each. If you hit the limit, `gh` reports it and raum shows
-the message in the GitHub tab; polling backs off until the window resets.
+One query covers up to five branches for one point of GitHub's GraphQL budget
+(5 000 points per hour), so a repository with up to five building pull
+requests costs about 360 points per hour, and a settled one about 40. A branch
+that `gh` resolves through a remote other than `origin`, and a pull request
+with more than 100 checks, are read with their own `gh pr view`. When GitHub
+reports a rate limit, all polling pauses for five minutes, or until the limit
+resets when the budget is spent (at most an hour). Merging, search and the
+review gate are not paused.
 
 ## Troubleshooting
 
@@ -212,9 +222,9 @@ add the scope with `gh auth refresh -s repo_deployment`.
 **"gh version too old".** Releases need `gh` 2.42 and the checks rollup needs
 2.20. Upgrade with `brew upgrade gh` or your package manager, then Re-check.
 
-**No PR chip on a branch that has a PR.** raum resolves the PR through `gh`
-from the worktree directory, using the `origin` remote only. A branch pushed
-to a different remote is not picked up in this version.
+**No PR chip on a branch that has a PR.** raum only shows GitHub state when
+the `origin` remote is on a host `gh` is logged into; the pull request itself
+is found the way `gh pr view` finds it. A detached HEAD has no pull request.
 
 **The review gate never starts.** It needs all of: the toggle on in Settings →
 Pull requests, at least one enabled reviewer with a prompt, a non-draft pull

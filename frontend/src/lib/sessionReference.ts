@@ -24,7 +24,7 @@ class BackendError extends Error {}
  * the content, which is what `ClipboardItem` accepts. Where that is missing we
  * fall back to fetching first.
  */
-async function writePendingText(text: Promise<string>): Promise<void> {
+export async function writePendingText(text: Promise<string>): Promise<void> {
   if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
     const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
     await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);

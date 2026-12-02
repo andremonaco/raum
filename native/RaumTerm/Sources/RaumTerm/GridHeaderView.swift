@@ -2,12 +2,16 @@ import AppKit
 
 /// What a header needs to know besides its pane's model.
 struct HeaderState: Equatable {
-    /// The pane is the focused one: its header inverts (`.pane-selected`).
+    /// The pane is the focused one: its window controls show at full
+    /// strength. The header itself
+    /// never changes colour on focus.
     var focused: Bool
     var maximized: Bool
-    /// The pane is review-linked and not focused: the header takes the
-    /// quiet linked tint (`.pane-review-linked .pane-drag-handle`).
+    /// The pane is review-linked: the header takes the quiet linked tint
+    /// (3 % foreground).
     var reviewTint = false
+    /// …stronger while a linked pane is hovered (7 %).
+    var reviewHover = false
 }
 
 /// Callbacks from a pane's header, wired by the grid to grid events.
@@ -33,23 +37,30 @@ struct HeaderActions {
     var renameTab: (String, String) -> Void = { _, _ in }
     /// The rename field closed (committed or cancelled).
     var renameEnded: () -> Void = {}
+    /// The pointer entered (true) or left (false) the header.
+    var hover: (Bool) -> Void = { _ in }
 }
 
-/// One tab of the strip (`tab-item.tsx`).
+/// One tab of the strip: the harness logo (monochrome, in
+/// the tab's text tone), the label, the working dots while the harness
+/// works, and a close button on hover. A pane's only tab is a plain title
+/// on the sheet; with more tabs each is a chip.
 @MainActor
 final class TabView: GridBaseView {
     let tabId: String
     private let icon = KindIconView(frame: .zero)
     private let label = LabelView(frame: .zero)
+    private let dots = WorkingDotsView(frame: .zero)
     private let closeButton = GlyphButton(glyph: .close, cornerRadius: 4)
     private var colors = TabColors(background: .clear, hoverBackground: .clear, text: .white, hoverText: .white)
     private var kind = ""
     private var showsClose = false
+    private var working = false
     private var hovered = false
     private var pressed = false
     private var lastState: AgentState?
     /// What the last `configure` was given, so the tab can copy itself.
-    private var config: (tab: GridTab, kind: String, isActive: Bool, focusedHeader: Bool, palette: GridPalette, font: NSFont)?
+    private var config: (tab: GridTab, kind: String, isActive: Bool, solo: Bool, palette: GridPalette, font: NSFont)?
     private var renamable = false
     private(set) var renameEditor: RenameEditor?
     /// A copy floating with a tab drag: no hover, no tooltip.
@@ -70,8 +81,15 @@ final class TabView: GridBaseView {
         closeButton.alphaValue = 0
         closeButton.onPress = { [weak self] in self?.onClose() }
         closeButton.transitionDuration = 0.15
+        closeButton.name = "Close tab"
+        dots.isHidden = true
+        dots.setAccessibilityRole(.staticText)
+        dots.setAccessibilityLabel("Working")
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
         addSubview(icon)
         addSubview(label)
+        addSubview(dots)
         addSubview(closeButton)
         addTrackingArea(NSTrackingArea(
             rect: .zero,
@@ -85,33 +103,36 @@ final class TabView: GridBaseView {
         kind: String,
         isActive: Bool,
         showsClose: Bool,
-        focusedHeader: Bool,
+        solo: Bool,
         palette: GridPalette,
         font: NSFont
     ) {
         colors = TabColors.resolve(
-            palette, isActive: isActive, state: tab.agentState, unread: tab.unread,
-            focusedHeader: focusedHeader
-        )
-        config = (tab, kind, isActive, focusedHeader, palette, font)
+            palette, isActive: isActive, state: tab.agentState, unread: tab.unread, solo: solo)
+        config = (tab, kind, isActive, solo, palette, font)
         self.kind = kind
         self.showsClose = showsClose
         renamable = tab.renamable
         if !isGhost { toolTip = tab.tooltip }
         label.text = tab.label
+        setAccessibilityLabel(tab.label.isEmpty ? TabView.untitled(kind) : tab.label)
+        setAccessibilityValue(NSNumber(value: isActive ? 1 : 0))
+        setAccessibilityHelp(tab.tooltip)
         label.font = font
-        label.kern = font.pointSize * 0.025
         closeButton.isHidden = !showsClose || renameEditor != nil
         label.isHidden = renameEditor != nil
-        closeButton.colors = ButtonColors(
-            glyph: colors.text,
-            hoverGlyph: focusedHeader ? colors.hoverText : palette.headerText,
-            hoverBackground: focusedHeader ? palette.tabHoverFocused : palette.tabIdle
-        )
+        // `hover:bg-hover hover:text-foreground`.
+        closeButton.colors = ButtonColors(glyph: colors.text, hoverGlyph: palette.headerText, hoverBackground: palette.tabIdle)
         icon.isHidden = !GridGlyphs.hasKindIcon(kind)
-        icon.setPulsing(tab.agentState == .working || tab.agentState == .waiting)
+        icon.viewBox = GridGlyphs.viewBox(kind)
+        // Two cues that cannot be confused: waiting pulses the logo,
+        // working rolls the dots after the label.
+        icon.setPulsing(tab.agentState == .waiting)
+        working = tab.agentState == .working
+        dots.isHidden = !working || renameEditor != nil
+        dots.setAccessibilityElement(!dots.isHidden)
 
-        // The web wiggles a tab when its harness starts waiting, or finishes
+        // A tab wiggles when its harness starts waiting, or finishes
         // a turn it was working on.
         let state = tab.agentState
         if let previous = lastState,
@@ -129,14 +150,26 @@ final class TabView: GridBaseView {
         animateLayer(layer, "backgroundColor", to: background.cgColor,
                      duration: animated ? 0.15 : 0, timing: motionEase)
         label.color = text
-        icon.image = GridGlyphs.kindIcon(kind, color: text)
+        dots.color = text
+        icon.image = GridGlyphs.kindIcon(kind, color: text, monochrome: true)
+    }
+
+    /// The width the tab asks for when it hugs its content (a pane's only
+    /// tab), the rename field included while it is open.
+    var contentWidth: CGFloat {
+        TabLayout.contentWidth(
+            labelWidth: renameEditor != nil ? RenameEditor.width : label.textWidth,
+            hasIcon: !icon.isHidden, showsClose: showsClose && renameEditor == nil,
+            working: working && renameEditor == nil
+        )
     }
 
     func layoutContents(size: CGSize, animated: Bool) {
         let layout = TabLayout.compute(
-            size: size, hasIcon: !icon.isHidden, showsClose: showsClose)
+            size: size, hasIcon: !icon.isHidden, showsClose: showsClose, working: working && renameEditor == nil)
         if let rect = layout.icon { place(icon, rect, animated: animated) }
         place(label, layout.label, animated: animated)
+        if let rect = layout.dots { place(dots, rect, animated: animated) }
         if let rect = layout.close { place(closeButton, rect, animated: animated) }
         if let editor = renameEditor {
             place(editor, renameRect(size: size, layout: layout), animated: animated)
@@ -158,11 +191,29 @@ final class TabView: GridBaseView {
         for area in copy.trackingAreas { copy.removeTrackingArea(area) }
         copy.configure(
             tab: config.tab, kind: config.kind, isActive: config.isActive, showsClose: false,
-            focusedHeader: config.focusedHeader, palette: config.palette, font: config.font
+            solo: config.solo, palette: config.palette, font: config.font
         )
         copy.frame = CGRect(origin: .zero, size: bounds.size)
         copy.layoutContents(size: bounds.size, animated: false)
         return copy
+    }
+
+    /// The accessibility name of a tab without a label: its harness.
+    static func untitled(_ kind: String) -> String {
+        switch TerminalKind(kind) {
+        case .claudeCode: "Claude Code"
+        case .codex: "Codex"
+        case .opencode: "OpenCode"
+        case .shell: "Shell"
+        case .other: "Tab"
+        }
+    }
+
+    /// VoiceOver's press selects the tab, as a click does.
+    override func accessibilityPerformPress() -> Bool {
+        guard !isGhost, renameEditor == nil else { return false }
+        onSelect()
+        return true
     }
 
     // MARK: Rename
@@ -179,10 +230,17 @@ final class TabView: GridBaseView {
         addSubview(editor)
         label.isHidden = true
         closeButton.isHidden = true
+        dots.isHidden = true
+        dots.setAccessibilityElement(!dots.isHidden)
+        onContentWidthChange()
         let layout = TabLayout.compute(size: bounds.size, hasIcon: !icon.isHidden, showsClose: showsClose)
         place(editor, renameRect(size: bounds.size, layout: layout), animated: false)
         editor.focus(caret: config.palette.headerText)
     }
+
+    /// The tab's content width changed (a rename opened or closed): a solo
+    /// tab's header lays its strip out again.
+    var onContentWidthChange: () -> Void = {}
 
     /// Close the field without committing (the tab is going away).
     func cancelRename() {
@@ -196,6 +254,9 @@ final class TabView: GridBaseView {
         editor.removeFromSuperview()
         label.isHidden = false
         closeButton.isHidden = !showsClose
+        dots.isHidden = !working
+        dots.setAccessibilityElement(!dots.isHidden)
+        onContentWidthChange()
         if let text {
             // Whitespace only clears the label, as `setTabLabel` trims.
             onRename(text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -217,6 +278,18 @@ final class TabView: GridBaseView {
 
     override func mouseEntered(with _: NSEvent) { setHovered(true) }
     override func mouseExited(with _: NSEvent) { setHovered(false) }
+
+    /// Hidden under the pointer (a pane covered by a maximize) there is no
+    /// `mouseExited`: the hover ends here instead.
+    override func viewDidHide() {
+        super.viewDidHide()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isHiddenOrHasHiddenAncestor else { return }
+                self.setHovered(false)
+            }
+        }
+    }
 
     private func setHovered(_ value: Bool) {
         guard !isGhost, value != hovered else { return }
@@ -265,7 +338,10 @@ final class TabView: GridBaseView {
     }
 }
 
-/// A pane's header strip (`pane-header.tsx`, `.pane-drag-handle`).
+/// A pane's header strip: not a title bar. It is the same flat sheet as the body under it (no fill of a
+/// different colour, no divider line), with the title or tabs on the left and
+/// the window controls on the right. The controls (and the `+`) rest at
+/// 45 % and come up when the header is hovered or the pane is focused.
 @MainActor
 final class HeaderView: GridBaseView {
     private let stripClip = GridBaseView(frame: .zero)
@@ -280,24 +356,43 @@ final class HeaderView: GridBaseView {
     private var showsDot = false
     private var showsReview = false
     private var scrollOffset: CGFloat = 0
-    private var fill: (top: RGBA, bottom: RGBA, line: RGBA) = (.clear, .clear, .clear)
+    private var fill: RGBA = .clear
+    private var focused = false
+    private(set) var hovered = false
+    /// `motion.controls` of the latest palette.
+    private var controlsFade = PaneMotion.controlsTiming
     /// How the strip lays out while a tab is dragged over it.
     private(set) var stripDrag: TabStripDrag?
     /// A left press on the header's empty area is being tracked.
     private var pressed = false
     var actions = HeaderActions()
 
+    /// The controls' opacity at rest when the snapshot sends no
+    /// `headerControlsOpacity`.
+    static let controlsRestingOpacity: CGFloat = 0.45
+    private var restingOpacity = HeaderView.controlsRestingOpacity
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         stripClip.layer?.masksToBounds = true
-        if #available(macOS 14.0, *) { stripClip.clipsToBounds = true }
+        stripClip.clipsToBounds = true
         addSubview(stripClip)
         stripClip.addSubview(stripContent)
+        stripContent.setAccessibilityElement(true)
+        stripContent.setAccessibilityRole(.tabGroup)
+        stripContent.setAccessibilityLabel("Tabs")
         stripContent.addSubview(plusButton)
         plusButton.transitionDuration = 0.15
+        plusButton.name = "New tab"
         dot.layer?.cornerRadius = HeaderLayout.dotSize / 2
+        dot.toolTip = HeaderView.completedDotName
+        dot.setAccessibilityRole(.staticText)
+        dot.setAccessibilityLabel(HeaderView.completedDotName)
         addSubview(dot)
-        reviewButton.toolTip = "Review this session"
+        reviewButton.name = "Review this session"
+        minimizeButton.name = "Minimize to dock"
+        maximizeButton.name = "Maximize"
+        closeButton.name = "Close"
         reviewButton.isHidden = true
         addSubview(reviewButton)
         addSubview(minimizeButton)
@@ -308,13 +403,39 @@ final class HeaderView: GridBaseView {
         maximizeButton.onPress = { [weak self] in self?.actions.toggleMaximize() }
         closeButton.onPress = { [weak self] in self?.actions.close() }
         reviewButton.onPress = { [weak self] in self?.actions.review() }
+        for control in controls { control.alphaValue = HeaderView.controlsRestingOpacity }
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
     }
 
+    /// The window controls: the `+` and the right cluster.
+    private var controls: [NSView] { [plusButton, dot, reviewButton, minimizeButton, maximizeButton, closeButton] }
+
+    /// The hidden-completion dot's tooltip and accessibility label.
+    static let completedDotName = "Completed harness in this pane"
+
+    /// A spotlight pane's header (contract 9): its active tab's title alone,
+    /// no controls.
+    private(set) var readOnly = false
+
     func configure(pane: GridPane, state: HeaderState, palette: GridPalette, font: NSFont) {
+        readOnly = pane.spotlight
+        // A spotlight pane shows its active tab alone, as a title that
+        // cannot be renamed or closed.
+        let tabs = pane.spotlight
+            ? pane.activeTab.map { tab -> [GridTab] in
+                var title = tab
+                title.renamable = false
+                return [title]
+            } ?? []
+            : pane.tabs
         // Tabs, in snapshot order; views are kept per tab id.
         var byId = Dictionary(uniqueKeysWithValues: tabViews.map { ($0.tabId, $0) })
         var ordered: [TabView] = []
-        for tab in pane.tabs {
+        for tab in tabs {
             let view = byId.removeValue(forKey: tab.id) ?? makeTabView(tab.id)
             ordered.append(view)
         }
@@ -324,47 +445,93 @@ final class HeaderView: GridBaseView {
         }
         tabViews = ordered
         let activeId = pane.activeTab?.id
-        for (view, tab) in zip(tabViews, pane.tabs) {
+        let solo = tabs.count == 1
+        for (view, tab) in zip(tabViews, tabs) {
             view.configure(
                 tab: tab, kind: pane.kind, isActive: tab.id == activeId,
-                showsClose: pane.tabs.count > 1, focusedHeader: state.focused,
-                palette: palette, font: font
+                showsClose: tabs.count > 1, solo: solo, palette: palette, font: font
             )
         }
 
-        showsDot = pane.tabs.contains {
+        showsDot = !readOnly && pane.tabs.contains {
             $0.id != activeId && $0.agentState == .completed && $0.unread
         }
         dot.isHidden = !showsDot
+        dot.setAccessibilityElement(showsDot)
         dot.layer?.backgroundColor = palette.stateCompleted.cgColor
-        showsReview = pane.reviewable
+        showsReview = pane.reviewable && !readOnly
         reviewButton.isHidden = !showsReview
-        reviewButton.colors = .resolve(palette, danger: false, focusedHeader: state.focused)
+        reviewButton.colors = .resolve(palette, danger: false)
 
-        plusButton.colors = .resolve(palette, danger: false, focusedHeader: state.focused)
-        minimizeButton.colors = .resolve(palette, danger: false, focusedHeader: state.focused)
-        maximizeButton.colors = .resolve(palette, danger: false, focusedHeader: state.focused)
+        for button in [plusButton, minimizeButton, maximizeButton, closeButton] {
+            button.isHidden = readOnly
+        }
+        plusButton.colors = .resolve(palette, danger: false)
+        minimizeButton.colors = .resolve(palette, danger: false)
+        maximizeButton.colors = .resolve(palette, danger: false)
         maximizeButton.glyph = state.maximized ? .restore : .maximize
-        closeButton.colors = .resolve(palette, danger: true, focusedHeader: state.focused)
+        maximizeButton.name = state.maximized ? "Restore" : "Maximize"
+        closeButton.colors = .resolve(palette, danger: true)
 
-        let newFill = if state.focused {
-            (top: palette.headerFocused, bottom: palette.headerFocused, line: palette.headerBorderFocused)
+        // The sheet's own fill; a review link tints it.
+        let newFill = if state.reviewHover {
+            palette.headerReviewHovered
         } else if state.reviewTint {
-            (top: palette.headerReviewLinked, bottom: palette.headerReviewLinked, line: palette.headerBorder)
+            palette.headerReviewLinked
         } else {
-            (top: palette.headerSheenTop, bottom: palette.header, line: palette.headerBorder)
+            palette.pane
         }
         if newFill != fill {
-            if placed, let layer {
-                // `.pane-drag-handle` transitions its background over 180 ms.
-                let fade = CATransition()
-                fade.type = .fade
-                fade.duration = 0.18
-                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                layer.add(fade, forKey: "raum.fill")
-            }
+            // The header's fill moves on the dim fade (180 ms).
+            let dim = palette.motion.dim
+            animateLayer(layer, "backgroundColor", to: newFill.cgColor,
+                         duration: placed && fill != .clear ? dim.duration : 0,
+                         timing: MotionLayers.timingFunction(dim.curve))
             fill = newFill
-            needsDisplay = true
+        }
+        controlsFade = palette.motion.controls
+        let resting = CGFloat(palette.headerControlsOpacity)
+        if state.focused != focused || resting != restingOpacity {
+            focused = state.focused
+            restingOpacity = resting
+            updateControls(animated: placed)
+        }
+    }
+
+    /// The controls at full strength while hovered or focused.
+    private func updateControls(animated: Bool) {
+        let alpha: CGFloat = hovered || focused ? 1 : restingOpacity
+        for control in controls {
+            fade(control, to: alpha, duration: animated ? controlsFade.duration : 0,
+                 timing: MotionLayers.timingFunction(controlsFade.curve))
+        }
+    }
+
+    /// The controls' opacity (inspection for tests).
+    var controlsOpacity: CGFloat { closeButton.alphaValue }
+
+    override func mouseEntered(with _: NSEvent) { setHovered(true) }
+    override func mouseExited(with _: NSEvent) { setHovered(false) }
+
+    func setHovered(_ value: Bool) {
+        guard value != hovered else { return }
+        hovered = value
+        updateControls(animated: true)
+        actions.hover(value)
+    }
+
+    /// Hidden under the pointer (its pane covered by a maximize, a keyboard
+    /// maximize of another pane) there is no `mouseExited`: the hover ends
+    /// here, so the controls rest again and a review-linked hover tint does
+    /// not stay on every linked header. After the current change, so the
+    /// grid is not re-entered while it applies a snapshot.
+    override func viewDidHide() {
+        super.viewDidHide()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isHiddenOrHasHiddenAncestor else { return }
+                self.setHovered(false)
+            }
         }
     }
 
@@ -378,6 +545,10 @@ final class HeaderView: GridBaseView {
         view.onRelease = { [weak self] event in self?.actions.release(event) ?? false }
         view.onRename = { [weak self] label in self?.actions.renameTab(id, label) }
         view.onRenameEnd = { [weak self] in self?.actions.renameEnded() }
+        view.onContentWidthChange = { [weak self] in
+            guard let self, self.placed else { return }
+            self.layoutContents(size: self.bounds.size, animated: false)
+        }
         stripContent.addSubview(view, positioned: .below, relativeTo: plusButton)
         return view
     }
@@ -397,8 +568,11 @@ final class HeaderView: GridBaseView {
     }
 
     private func headerLayout(size: CGSize, tabCount: Int? = nil) -> HeaderLayout {
-        HeaderLayout.compute(
-            size: size, tabCount: tabCount ?? slotPlan.count, showsDot: showsDot, showsReview: showsReview
+        let count = tabCount ?? slotPlan.count
+        // A pane's only tab is a title that hugs its text.
+        let solo = tabViews.count == 1 && count == 1 ? tabViews[0].contentWidth : nil
+        return HeaderLayout.compute(
+            size: size, tabCount: count, showsDot: showsDot, showsReview: showsReview, soloWidth: solo
         )
         .snapped(scale: window?.backingScaleFactor ?? 2)
     }
@@ -455,24 +629,6 @@ final class HeaderView: GridBaseView {
         place(minimizeButton, layout.minimize, animated: animated)
         place(maximizeButton, layout.maximize, animated: animated)
         place(closeButton, layout.close, animated: animated)
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        if newSize != frame.size { needsDisplay = true }
-        super.setFrameSize(newSize)
-    }
-
-    override func draw(_: NSRect) {
-        let lineY = bounds.height - 1
-        if let gradient = NSGradient(
-            starting: NSColor(cgColor: fill.top.cgColor) ?? .clear,
-            ending: NSColor(cgColor: fill.bottom.cgColor) ?? .clear
-        ) {
-            // Flipped: from the top edge (y 0) down to the hairline.
-            gradient.draw(from: .zero, to: CGPoint(x: 0, y: lineY), options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
-        }
-        (NSColor(cgColor: fill.line.cgColor) ?? .clear).setFill()
-        CGRect(x: 0, y: lineY, width: bounds.width, height: 1).fill()
     }
 
     override func scrollWheel(with event: NSEvent) {

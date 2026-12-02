@@ -8,35 +8,81 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Nothing here writes to the repository or uses a secret.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # The Xcode the native job selects. Keep in step with release.yml.
+  XCODE_VERSION: "26.6"
+  # Task (taskfile.dev), pinned by version and by the checksum of its macOS
+  # arm64 release archive. Keep in step with release.yml.
+  TASK_VERSION: "3.45.4"
+  TASK_SHA256: 14ae69f7f161532ea1e187a176de9c963b4431b1b6a60a7fdaa40c1ea8b64b26
 
 jobs:
   # ---------------------------------------------------------------------------
+  # What a pull request has to run. Only the native job is filtered: it is the
+  # slowest macOS job, and its result depends on nothing outside `native/`,
+  # the Taskfile, this workflow and the Rust side of the library's C ABI
+  # (`src-tauri/src/native_term.rs`, whose function list `native:load`
+  # mirrors). Pushes to main always run it, and so does a pull request whose
+  # changes cannot be listed.
+  # ---------------------------------------------------------------------------
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          # The pull request's merge commit and its parents; HEAD^1 is the
+          # base branch it merges into.
+          fetch-depth: 2
+      - name: filter
+        id: filter
+        run: |
+          set -uo pipefail
+          native=true
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            if changed="$(git diff --name-only HEAD^1 HEAD)"; then
+              grep -qE '^(native/|Taskfile\.yml$|\.github/workflows/ci\.yml$|src-tauri/src/native_term\.rs$)' <<<"$changed" \
+                || native=false
+            else
+              echo "::warning::could not list the pull request's changes; running the native job"
+            fi
+          fi
+          echo "native=$native" >> "$GITHUB_OUTPUT"
+          echo "native job: $native"
+
+  # ---------------------------------------------------------------------------
   # Single lint/format gate — runs every prek hook against every file.
   # Keeps CI and local (task hooks) in lockstep.
+  #
+  # Runs on macOS because raum is a macOS-only app: clippy has to compile
+  # the code behind `#[cfg(target_os = "macos")]` (the native terminal
+  # bridge, the notification delegate, the webview hooks), which a Linux
+  # runner never sees. Same pinned image as the `native` job.
   # ---------------------------------------------------------------------------
   hooks:
     name: hooks (prek)
-    runs-on: ubuntu-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          # No token left in .git/config for the build code that follows.
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: ". -> target" }
       - uses: oven-sh/setup-bun@v2
-      # GTK/WebKit dev libs: `cargo clippy` builds the tauri crate which
-      # links against gdk-3.0 etc on Linux. Kept in sync with the `rust`
-      # job below.
-      - name: install linux deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            tmux libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-            patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
       - name: install frontend deps
         working-directory: frontend
         run: bun install --frozen-lockfile
@@ -51,34 +97,22 @@ jobs:
         run: prek run --all-files --hook-stage pre-push
 
   # ---------------------------------------------------------------------------
-  # Rust matrix — build + test on every target.
-  # Lint/format is handled by the hooks job above.
+  # Rust — build + test (macOS arm64, the macOS 26 image the app targets).
+  # Lint/format is handled by the hooks job above. The job name is kept as
+  # it was under the old per-target matrix, so a required status check on
+  # `rust (macos-arm64)` keeps matching.
   # ---------------------------------------------------------------------------
   rust:
-    name: rust (${{ matrix.target.name }})
-    runs-on: ${{ matrix.target.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - { name: macos-arm64, os: macos-latest, triple: aarch64-apple-darwin }
-          - { name: linux-x86_64, os: ubuntu-latest, triple: x86_64-unknown-linux-gnu }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, triple: aarch64-unknown-linux-gnu }
+    name: rust (macos-arm64)
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          # No token left in .git/config for the build code that follows.
+          persist-credentials: false
       - name: install rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target.triple }}
-      - name: install linux deps
-        if: startsWith(matrix.target.os, 'ubuntu')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            tmux libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-            patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
-      - name: install macOS deps
-        if: startsWith(matrix.target.os, 'macos')
+      - name: install tmux
         run: brew install tmux
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: ". -> target" }
@@ -93,39 +127,131 @@ jobs:
         run: cargo test --workspace --locked
 
   # ---------------------------------------------------------------------------
-  # Notification fallback — verify the `python3` transport is exercised
-  # when neither `socat` nor `nc` is on PATH. This targets the Phase 5
-  # `notification_roundtrip` E2E suite in raum-core.
+  # Native terminal library (macOS) — the Swift package `native/RaumTerm`,
+  # built into `libRaumTerm.dylib`, with Ghostty built from source. Builds it
+  # in release, runs its tests, and stages it for both release architectures
+  # exactly as `task build` and release.yml do, then loads each staged
+  # library in a separate process (the x86_64 one under Rosetta), so a
+  # staging, cross-arch or loading break shows up on the PR, not on release
+  # day. The Rust jobs do not need the library: the app loads it at runtime.
   # ---------------------------------------------------------------------------
-  notification-fallback:
-    name: notification fallback (no socat / nc)
-    runs-on: ubuntu-latest
+  native:
+    name: native (macOS Swift package)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    # The package declares swift-tools-version 6.2, so it needs Xcode 26 or
+    # newer: the macOS 26 image, with its Xcode selected explicitly below.
+    runs-on: macos-26
+    # A run that has to build Ghostty (a pin, build.sh or the Xcode changed,
+    # or the cache was evicted) spends most of its time in two Zig builds.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with: { workspaces: ". -> target" }
-      - name: remove socat + nc from the runner
-        # ubuntu-latest (currently ubuntu-24.04) ships socat + netcat-openbsd
-        # preinstalled; strip them so the hook scripts are forced onto their
-        # python3 fallback. `python3` is a core system package on every
-        # supported Ubuntu image and is not removed.
+        with:
+          # No token left in .git/config while Zig, Ghostty's build and its
+          # fetched dependencies run.
+          persist-credentials: false
+      # Pinned rather than the image default, so an image update cannot
+      # change the Swift toolchain under the build. Xcode_<version>.app must
+      # exist on the macos-26 image (actions/runner-images,
+      # images/macos/macos-26-arm64-Readme.md); once GitHub removes it, this
+      # step fails instead of switching toolchains silently.
+      - name: select Xcode
         run: |
-          sudo apt-get remove -y socat netcat-openbsd ncat || true
-          ! command -v socat
-          ! command -v nc
-          command -v python3
-      - name: cargo test -p raum-core --test notification_roundtrip
-        run: cargo test -p raum-core --test notification_roundtrip --locked
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+          swift --version
+      # SwiftPM's dependency state only: the MSDisplayLink checkout (Ghostty
+      # is the local package built below; no binary is downloaded). Build
+      # products are not cached. The key covers Package.resolved, which every
+      # build follows strictly (`--force-resolved-versions`), and the Xcode
+      # whose SwiftPM wrote it.
+      - name: cache SwiftPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            native/RaumTerm/.build/checkouts
+            native/RaumTerm/.build/repositories
+            native/RaumTerm/.build/workspace-state.json
+          key: spm-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('native/RaumTerm/Package.swift', 'native/RaumTerm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-
+      - name: install Task
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/task.tar.gz" \
+            "https://github.com/go-task/task/releases/download/v${TASK_VERSION}/task_darwin_arm64.tar.gz"
+          echo "${TASK_SHA256}  $RUNNER_TEMP/task.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/task"
+          tar -xzf "$RUNNER_TEMP/task.tar.gz" -C "$RUNNER_TEMP/task" task
+          echo "$RUNNER_TEMP/task" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/task/task" --version
+      # Ghostty, built from the source pinned in native/ghostty/pins.env
+      # (`task native:ghostty`, native/ghostty/build.sh): the local
+      # libghostty-spm package with GhosttyKit.xcframework that
+      # native/RaumTerm depends on by path, with its third-party notices.
+      # The cache key is build.sh's own build key (`--key`: the pins, the
+      # build and notices scripts, the libintl patch, the committed licence
+      # texts and the selected Xcode version and build). An Xcode build update
+      # misses the cache, rebuilds once and saves. Exact key only. On a restore
+      # build.sh checks the key and the sha256 of the package's files again
+      # and rebuilds if either differs. Zig (pinned, sha256-checked) is
+      # installed only when Ghostty has to be built. Saved right after the
+      # build, so a later failing test does not throw a fresh build away.
+      - name: Ghostty build key
+        id: ghostty-key
+        run: echo "key=$(bash native/ghostty/build.sh --key)" >> "$GITHUB_OUTPUT"
+      - name: restore Ghostty built from source
+        id: ghostty-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: native/ghostty/.build/libghostty-spm
+          key: ghostty-${{ runner.os }}-${{ runner.arch }}-${{ steps.ghostty-key.outputs.key }}
+      - name: build Ghostty from source
+        run: |
+          set -euo pipefail
+          if ! bash native/ghostty/build.sh --up-to-date; then
+            task native:zig
+            # Ghostty's shaders need Xcode's Metal Toolchain component. The
+            # image installs it for every Xcode 26+ (runner-images
+            # Install-Xcode.ps1), but has shipped without it before.
+            xcrun -sdk macosx metal --version >/dev/null 2>&1 \
+              || xcodebuild -downloadComponent MetalToolchain
+          fi
+          task native:ghostty
+          cat native/ghostty/.build/libghostty-spm/.raum-build-info
+      - name: save Ghostty built from source
+        if: steps.ghostty-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: native/ghostty/.build/libghostty-spm
+          key: ${{ steps.ghostty-cache.outputs.cache-primary-key }}
+      - name: build (release)
+        run: task native:build
+      - name: test
+        run: task native:test
+      - name: stage for bundling and load (arm64 + x86_64)
+        run: |
+          task native:stage NATIVE_ARCH=arm64
+          python3 -m json.tool native/RaumTerm/.build/bundle/tauri.native.conf.json > /dev/null
+          test -s native/RaumTerm/.build/bundle/THIRD-PARTY-NOTICES
+          task native:load NATIVE_ARCH=arm64
+          task native:stage NATIVE_ARCH=x86_64
+          task native:load NATIVE_ARCH=x86_64
 
   # ---------------------------------------------------------------------------
-  # Frontend — typecheck + vitest. Lint/format lives in the hooks job.
+  # Frontend — typecheck + vitest. Lint/format lives in the hooks job. Stays
+  # on Linux: neither needs macOS, and the Linux runner is the cheap one.
   # ---------------------------------------------------------------------------
   frontend:
     name: frontend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # No token left in .git/config for the build code that follows.
+          persist-credentials: false
       - uses: oven-sh/setup-bun@v2
       - name: install
         working-directory: frontend

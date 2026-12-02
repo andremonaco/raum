@@ -53,6 +53,7 @@ fn map_status(s: raum_hydration::StepStatus) -> StepStatus {
 
 #[tauri::command]
 pub async fn worktree_create(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppHandleState>,
     project_slug: String,
     branch: String,
@@ -127,6 +128,13 @@ pub async fn worktree_create(
                 StepStatus::Completed,
             );
             emit_done(&on_progress);
+            // Covers projects added before setup scripts existed: an agent
+            // writes the script now, and this worktree gets it when it is done.
+            crate::commands::worktree_setup::maybe_start(
+                &app,
+                &project_slug,
+                Some(report.path.clone()),
+            );
             Ok(WorktreeCreated {
                 path: report.path.to_string_lossy().into_owned(),
                 branch: report.branch,

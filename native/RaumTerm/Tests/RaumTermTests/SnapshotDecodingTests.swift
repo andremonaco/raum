@@ -6,7 +6,6 @@ import XCTest
 final class SnapshotDecodingTests: XCTestCase {
     private let full = """
     {
-      "generation": 42,
       "bounds": { "x": 320, "y": 76, "width": 2190, "height": 1228 },
       "gap": 6,
       "maximized": null,
@@ -61,10 +60,8 @@ final class SnapshotDecodingTests: XCTestCase {
         "tabActive": "#1e1e23",
         "tabHover": "#19191d",
         "accent": "#7aa2f7",
-        "stateWorking": "#38bdf8",
         "stateWaiting": "#eab308",
         "stateCompleted": "#22c55e",
-        "stateErrored": "#ef4444",
         "radius": 12,
         "headerHeight": 33,
         "chromeFontFamily": "JetBrains Mono",
@@ -79,7 +76,6 @@ final class SnapshotDecodingTests: XCTestCase {
 
     func testDecodesTheFullContractExample() throws {
         let snapshot = try XCTUnwrap(GridSnapshot.decode(full))
-        XCTAssertEqual(snapshot.generation, 42)
         XCTAssertEqual(snapshot.bounds, CSSRect(x: 320, y: 76, width: 2190, height: 1228))
         XCTAssertEqual(snapshot.gap, 6)
         XCTAssertNil(snapshot.maximized)
@@ -130,7 +126,8 @@ final class SnapshotDecodingTests: XCTestCase {
           "dividers": [{ "id": "d", "orientation": "horizontal", "rect": { "x": 0, "y": 4970, "w": 10000, "h": 60 },
                          "path": [], "index": 0, "leftLeafIds": ["a"] }],
           "theme": { "pane": "#101010", "glow": "#ff00ff", "headerTextFocused": "#141418",
-                     "headerDimOpacity": 0.5, "terminal": { "fontSize": 12, "ligatures": true } }
+                     "border": "#202020", "headerDimOpacity": 0.5,
+                     "terminal": { "fontSize": 12, "ligatures": true } }
         }
         """
         let snapshot = try XCTUnwrap(GridSnapshot.decode(json))
@@ -139,7 +136,8 @@ final class SnapshotDecodingTests: XCTestCase {
         XCTAssertEqual(snapshot.dividers.first?.orientation, .horizontal)
         XCTAssertEqual(snapshot.theme.terminal?.fontSize, 12)
         XCTAssertEqual(GridPalette(snapshot.theme).headerDimOpacity, 0.5)
-        XCTAssertEqual(GridPalette(snapshot.theme).headerTextFocused, RGBA(css: "#141418"))
+        XCTAssertEqual(GridPalette(snapshot.theme).border, RGBA(css: "#202020"))
+        XCTAssertEqual(GridPalette(snapshot.theme).pane, RGBA(css: "#101010"))
     }
 
     func testDefaultsMissingOptionals() throws {
@@ -147,7 +145,6 @@ final class SnapshotDecodingTests: XCTestCase {
         { "panes": [{ "id": "a", "tabs": [{ "id": "t" }] }] }
         """
         let snapshot = try XCTUnwrap(GridSnapshot.decode(json))
-        XCTAssertEqual(snapshot.generation, 0)
         XCTAssertEqual(snapshot.bounds, CSSRect(x: 0, y: 0, width: 0, height: 0))
         XCTAssertEqual(snapshot.gap, 6)
         XCTAssertNil(snapshot.maximized)
@@ -173,7 +170,8 @@ final class SnapshotDecodingTests: XCTestCase {
 
     func testAnimationDefaultsAndMalformedEasing() throws {
         let missing = try XCTUnwrap(GridSnapshot.decode(#"{ "animate": {} }"#))
-        XCTAssertEqual(missing.animate?.durationMs, 160)
+        XCTAssertEqual(missing.animate?.durationMs, 240, "`--pane-move`")
+        XCTAssertEqual(GridAnimation.defaultEasing, [0.32, 0.72, 0, 1], "`--pane-ease`")
         XCTAssertEqual(missing.animate?.easing, GridAnimation.defaultEasing)
 
         let malformed = try XCTUnwrap(GridSnapshot.decode(#"{ "animate": { "durationMs": 200, "easing": [1, 2] } }"#))
@@ -193,8 +191,7 @@ final class SnapshotDecodingTests: XCTestCase {
             { "id": "ok", "visible": "yes", "tabs": [{ "label": "no id" }, { "id": "t2", "unread": 1 }] }
           ],
           "dividers": [{ "orientation": "vertical" }, { "id": "d", "rect": { "x": 0, "y": 0, "w": 60, "h": 10000 } }],
-          "gap": "wide",
-          "generation": 7.0
+          "gap": "wide"
         }
         """
         let snapshot = try XCTUnwrap(GridSnapshot.decode(json))
@@ -205,7 +202,6 @@ final class SnapshotDecodingTests: XCTestCase {
         XCTAssertEqual(snapshot.dividers.map(\.id), ["d"])
         XCTAssertEqual(snapshot.dividers[0].orientation, .vertical, "inferred from the hit area")
         XCTAssertEqual(snapshot.gap, 6)
-        XCTAssertEqual(snapshot.generation, 7)
     }
 
     func testUnknownStateReadsAsIdle() throws {
@@ -268,7 +264,7 @@ final class SnapshotDecodingTests: XCTestCase {
         """))
         XCTAssertTrue(snapshot.dropTargets)
         XCTAssertTrue(snapshot.panes[0].draggable)
-        XCTAssertEqual(snapshot.panes[0].highlight, .fileDrop)
+        XCTAssertNil(snapshot.panes[0].highlight, "the web's old `file-drop` reads as none")
         XCTAssertEqual(snapshot.panes[1].highlight, .reviewLink)
         XCTAssertEqual(snapshot.panes[0].tabs[0].tooltip, "Fix the build\nlast prompt")
         XCTAssertTrue(snapshot.panes[0].tabs[0].renamable)
@@ -329,6 +325,17 @@ final class SnapshotDecodingTests: XCTestCase {
         XCTAssertFalse(snapshot.panes[0].reviewable)
     }
 
+    func testDecodesTheWave4Fields() throws {
+        let snapshot = try XCTUnwrap(GridSnapshot.decode("""
+        { "panes": [{ "id": "a", "entering": true }, { "id": "b" }, { "id": "c", "entering": "yes" }],
+          "theme": { "paneShadow": "0 1px 2px rgb(0 0 0 / 0.5)" } }
+        """))
+        XCTAssertEqual(snapshot.panes.map(\.entering), [true, false, false], "optional, lenient")
+        let palette = GridPalette(snapshot.theme)
+        XCTAssertEqual(palette.paneShadow, [OuterShadow(color: RGBA(0, 0, 0, 0.5), y: 1, blur: 2)])
+        XCTAssertEqual(palette.motion, PaneMotion.standard)
+    }
+
     func testNativeSessionIdsAreTheNativeBodyTabsOnly() throws {
         let snapshot = try XCTUnwrap(GridSnapshot.decode("""
         { "panes": [
@@ -348,5 +355,25 @@ final class SnapshotDecodingTests: XCTestCase {
         XCTAssertNil(terminal.fontSize)
         XCTAssertEqual(terminal.background, "#000000")
         XCTAssertNil(terminal.palette)
+    }
+
+    func testTerminalAppearanceKeysOfContract6() throws {
+        let snapshot = try XCTUnwrap(GridSnapshot.decode(##"""
+        { "theme": { "terminal": {
+            "palette": ["#000000", null, "#ff0000", 7],
+            "cursorText": "#111111", "selectionBackground": "#222222", "selectionForeground": "#333333",
+            "boldIsBright": false, "lineHeight": 1.1 } } }
+        """##))
+        let terminal = try XCTUnwrap(snapshot.theme.terminal)
+        // A slot that is unset or not a color keeps the terminal's default;
+        // the others still apply (the palette is no longer all or nothing).
+        XCTAssertEqual(terminal.palette, ["#000000", nil, "#ff0000", nil])
+        XCTAssertEqual(terminal.cursorText, "#111111")
+        XCTAssertEqual(terminal.selectionBackground, "#222222")
+        XCTAssertEqual(terminal.selectionForeground, "#333333")
+        XCTAssertEqual(terminal.boldIsBright, false)
+        XCTAssertEqual(terminal.cellHeightAdjustment, "10%", "a 1.1 line height")
+        XCTAssertNil(Appearance(lineHeight: 1).cellHeightAdjustment)
+        XCTAssertEqual(Appearance().cellHeightAdjustment, "10%", "1.1 when not sent")
     }
 }

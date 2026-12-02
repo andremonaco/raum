@@ -3,12 +3,12 @@ import CoreGraphics
 import XCTest
 
 /// Pure drag-and-drop geometry: drop-zone hit-testing with the web's bands
-/// and hysteresis, a detached tab's landing, the anchors, and the tab
+/// and hysteresis, a detached tab's landing, and the tab
 /// strip's slots and insertion index.
 final class DropZoneTests: XCTestCase {
     private let pane = CGRect(x: 100, y: 100, width: 400, height: 200)
 
-    // MARK: Pane zones (`paneZone` in paneDnD.ts)
+    // MARK: Pane zones
 
     // 400 × 200: the entry band is min(15 %, 32 px) = 32 px across and
     // 30 px down; the exit band min(30 %, 64 px) = 64 px across, 60 px down.
@@ -62,7 +62,7 @@ final class DropZoneTests: XCTestCase {
         XCTAssertEqual(DropZones.zone(at: CGPoint(x: 110, y: 110), in: pane), .left)
     }
 
-    // MARK: Root edges (`rootEdgeZone` in paneDnD.ts)
+    // MARK: Root edges
 
     func testRootEdgesWithin72PointsOfTheGrid() {
         let grid = CGSize(width: 1000, height: 600)
@@ -166,24 +166,6 @@ final class DropZoneTests: XCTestCase {
             nested,
         ]
         XCTAssertEqual(DropZones.rootSplit(root), RootSplit(vertical: true, children: 3))
-    }
-
-    // MARK: Anchors
-
-    func testAnchorsSitOnEverySeamAndOuterEdge() {
-        let grid = CGSize(width: 1000, height: 600)
-        XCTAssertTrue(DropAnchors.compute(dividers: [], gridSize: grid).isEmpty, "a single pane has none")
-        let divider = GridDivider(
-            id: "d", orientation: .vertical, rect: LayoutRect(x: 4970, y: 0, w: 60, h: 10000), path: [])
-        let anchors = DropAnchors.compute(dividers: [divider], gridSize: grid)
-        XCTAssertEqual(anchors.count, 5)
-        // The seam: a tall pill centered on the divider.
-        XCTAssertEqual(anchors[0], DropAnchor(rect: CGRect(x: 494, y: 281, width: 12, height: 38), vertical: true))
-        // Edge pills sit flush inside the grid.
-        XCTAssertEqual(anchors[1].rect, CGRect(x: 0, y: 281, width: 12, height: 38))
-        XCTAssertEqual(anchors[2].rect, CGRect(x: 988, y: 281, width: 12, height: 38))
-        XCTAssertEqual(anchors[3], DropAnchor(rect: CGRect(x: 481, y: 0, width: 38, height: 12), vertical: false))
-        XCTAssertEqual(anchors[4].rect, CGRect(x: 481, y: 588, width: 38, height: 12))
     }
 
     // MARK: Tab strip

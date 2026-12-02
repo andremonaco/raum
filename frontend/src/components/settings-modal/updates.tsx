@@ -31,14 +31,9 @@ export const UpdatesSection: Component = () => {
   });
 
   /** True when this install can accept `downloadAndInstall()` — i.e. it's
-   *  neither a distro-managed `.deb` nor a Homebrew cask install. For
-   *  `deb` we surface a link to the release page; for `homebrew` we
-   *  surface the `brew upgrade --cask raum` command so brew stays
-   *  authoritative. */
-  const canSelfUpdate = () => {
-    const f = installFlavor();
-    return f !== "deb" && f !== "homebrew";
-  };
+   *  not a Homebrew cask install. For `homebrew` we surface the
+   *  `brew upgrade --cask raum` command so brew stays authoritative. */
+  const canSelfUpdate = () => installFlavor() !== "homebrew";
 
   const [initialPref] = createResource<boolean>(async () => {
     try {
@@ -138,9 +133,9 @@ export const UpdatesSection: Component = () => {
     }
   };
 
-  /** `.deb` installs can't self-update — apt owns the binary. Open the
-   *  GitHub release page for the detected version so the user can grab
-   *  the new `.deb` manually (or update via their package manager). */
+  /** Homebrew installs don't self-update in-app — brew owns the cask. Open
+   *  the GitHub release page for the detected version so the user can read
+   *  what changed before running `brew upgrade`. */
   const openReleasePage = async (version: string) => {
     try {
       await openUrl(releasePageUrl(version));
@@ -153,7 +148,7 @@ export const UpdatesSection: Component = () => {
    *  reqwest-level failures (TLS / proxy / cert quirks baked into the
    *  bundled HTTP client) that we can't recover from inside this binary.
    *  Send the user to the "latest release" redirector so they always
-   *  have a working route to the signed DMG / .deb / AppImage. */
+   *  have a working route to the signed DMG. */
   const openLatestRelease = async () => {
     try {
       await openUrl(LATEST_RELEASE_URL);
@@ -244,12 +239,6 @@ export const UpdatesSection: Component = () => {
                 {(() => {
                   const p = phase();
                   if (p.kind !== "available") return null;
-                  const fallbackCopy = () => {
-                    if (installFlavor() === "homebrew") {
-                      return "You installed raum with Homebrew, so updates go through brew. Run the command below in your terminal to upgrade.";
-                    }
-                    return "raum was installed through your system's package manager, so in-app updates are off. Grab the latest build from the release page or update the way you usually do.";
-                  };
                   return (
                     <>
                       <p class="text-[13px] text-foreground">
@@ -261,9 +250,9 @@ export const UpdatesSection: Component = () => {
                           ? `Released ${
                               p.update.date ?? "recently"
                             }. Click "Install" to download and relaunch.`
-                          : fallbackCopy()}
+                          : "You installed raum with Homebrew, so updates go through brew. Run the command below in your terminal to upgrade."}
                       </p>
-                      <Show when={!canSelfUpdate() && installFlavor() === "homebrew"}>
+                      <Show when={!canSelfUpdate()}>
                         <div class="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-2 py-1">
                           <code class="min-w-0 flex-1 truncate font-mono text-[13px] text-foreground">
                             {BREW_UPGRADE_COMMAND}

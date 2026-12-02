@@ -1,17 +1,21 @@
 /**
- * §2 / §9 — WorktreeAccordion: the expanded sidebar body.
+ * §2 / §9 — WorktreeAccordion: the expanded sidebar body, in two sections.
  *
- * A vertical stack of collapsible worktree "tabs". The main worktree is pinned
- * first as the local *base* repo; exactly one tab is open at a time (single-open
- * accordion) and its Changes / History / Files detail fills the remaining
- * height. This replaces the short-lived top/bottom split (DetailPanel +
- * WorktreeSwitcher) — the changes handle is per-worktree again, fused with the
- * worktree's own info instead of floating as a general panel.
+ * The first is the session tree: every worktree of the project (the main one
+ * pinned first as the local *base* repo) with its sessions nested beneath it,
+ * and a "+" on the main row that starts a new worktree. The second is the detail of the one
+ * open worktree — Changes / History / Files / GitHub — and fills the
+ * remaining height. Neither has a surface or a header of its own: both sit on
+ * the app canvas, parted only by a gap (`SIDEBAR_SECTION_CLASS`).
+ *
+ * Exactly one worktree is open at a time. Its `WorktreeTab` owns the detail's
+ * state and modals and renders the detail into the second section through a
+ * portal, so the changes handle stays per-worktree.
  *
  * Absorbs the retired `project-section.tsx` duties: lazy worktree-list fetch +
- * status seeding, main-vs-additional partition, and the Delete / Unlink / Merge
- * / Create modal lifecycle (with the exact cache-invalidation preserved). Owns
- * the mini-toolbar (filter + "+") and the `openPath` accordion coordinator.
+ * status seeding, main-vs-additional partition, and the Delete / Merge /
+ * Create modal lifecycle (with the exact cache-invalidation preserved). Owns
+ * the `openPath` coordinator.
  */
 
 import {
@@ -37,12 +41,12 @@ import {
   type Worktree,
   type WorktreeScope,
 } from "../../stores/worktreeStore";
-import { activeProjectSlug, removeProject, type ProjectListItem } from "../../stores/projectStore";
+import type { ProjectListItem } from "../../stores/projectStore";
 import { activateView } from "../../lib/viewActivation";
-import { harnessCountsForProject } from "../../stores/terminalStore";
 import { PlusIcon } from "../icons";
 import { CreateWorktreeModal } from "../create-worktree-modal";
 import { AllTerminalsRow } from "./all-terminals-row";
+import { SIDEBAR_SECTION_CLASS } from "./constants";
 import { WorktreeTab } from "./worktree-tab";
 import type { WorktreeAccordionProps } from "./types";
 
@@ -52,9 +56,6 @@ const DeleteWorktreeModal = lazy(() =>
 const MergeWorktreeModal = lazy(() =>
   import("../merge-worktree-modal").then((m) => ({ default: m.MergeWorktreeModal })),
 );
-const UnlinkProjectModal = lazy(() =>
-  import("../unlink-project-modal").then((m) => ({ default: m.UnlinkProjectModal })),
-);
 
 /**
  * Inner accordion bound to a *definite* project — mirrors the retired
@@ -63,8 +64,8 @@ const UnlinkProjectModal = lazy(() =>
  */
 const ProjectAccordion: Component<{
   project: ProjectListItem;
-  worktreeFilter: string;
   createOpen: boolean;
+  onRequestCreate: () => void;
   onCreateClose: () => void;
 }> = (listProps) => {
   const slug = createMemo(() => listProps.project.slug);
@@ -76,11 +77,9 @@ const ProjectAccordion: Component<{
     void refreshWorktreeList(s);
   });
 
-  // Delete/unlink target — `null` = closed. `{ kind: "wt", wt }` opens the
-  // worktree-delete modal; `{ kind: "project" }` opens the unlink modal.
-  const [deleteTarget, setDeleteTarget] = createSignal<
-    { kind: "wt"; wt: Worktree } | { kind: "project" } | null
-  >(null);
+  // Worktree whose delete modal is open — `null` = closed. (Unlinking the
+  // project itself lives in the project's settings, reached from its tab.)
+  const [deleteTarget, setDeleteTarget] = createSignal<Worktree | null>(null);
   const closeDeleteTarget = () => setDeleteTarget(null);
 
   // Merge target — `null` = closed.
@@ -96,16 +95,6 @@ const ProjectAccordion: Component<{
     if (paths.length > 0) void untrack(() => refreshWorktreeStatuses(paths, { onlyMissing: true }));
   });
 
-  const filteredItems = createMemo<Worktree[]>(() => {
-    const q = listProps.worktreeFilter.toLowerCase().trim();
-    if (!q) return items();
-    return items().filter(
-      (wt) =>
-        (wt.branch ?? "").toLowerCase().includes(q) ||
-        wt.path.split("/").pop()?.toLowerCase().includes(q),
-    );
-  });
-
   const scope = createMemo<WorktreeScope>(
     () => activeWorktreeStore.byProject[slug()] ?? ALL_WORKTREES_SCOPE,
   );
@@ -114,14 +103,13 @@ const ProjectAccordion: Component<{
     return s.mode === "worktree" ? s.path : undefined;
   });
   const isAllActive = createMemo(() => scope().mode === "all");
-  const projectHarnessCounts = createMemo(() => harnessCountsForProject(slug()));
 
   // Main worktree = the one whose path equals the project root; pinned first.
   const mainWorktree = createMemo(
-    () => filteredItems().find((wt) => wt.path === listProps.project.rootPath) ?? null,
+    () => items().find((wt) => wt.path === listProps.project.rootPath) ?? null,
   );
   const additionalWorktrees = createMemo(() =>
-    filteredItems().filter((wt) => wt.path !== listProps.project.rootPath),
+    items().filter((wt) => wt.path !== listProps.project.rootPath),
   );
 
   // Single-open accordion: which worktree path has its detail expanded. Seeded
@@ -152,63 +140,99 @@ const ProjectAccordion: Component<{
     }
   };
 
+  // Body of the detail section. The open `WorktreeTab` portals its detail here.
+  const [detailMount, setDetailMount] = createSignal<HTMLElement>();
+  const detailShown = createMemo(() => {
+    const open = openPath();
+    return open !== null && items().some((wt) => wt.path === open);
+  });
+
   return (
     <>
-      <ul class="flex min-h-0 flex-1 flex-col px-2 pb-2">
-        <Show
-          when={filteredItems().length > 0}
-          fallback={
-            <li class="px-2 py-1 text-[11px] text-foreground-dim">
-              {items().length === 0 ? "No worktrees yet." : "No matching worktrees."}
-            </li>
-          }
-        >
-          {/* Aggregate "All scopes" divider — selects the cross-worktree scope. */}
-          <AllTerminalsRow
-            projectSlug={slug()}
-            projectName={listProps.project.name}
-            isActive={isAllActive()}
-            counts={projectHarnessCounts()}
-          />
-
-          {/* Main worktree — pinned first, tagged as the local base repo. */}
-          <Show when={mainWorktree()}>
-            {(main) => (
-              <WorktreeTab
-                worktree={main()}
+      <section class={`${SIDEBAR_SECTION_CLASS} max-h-[55%] shrink-0`} aria-label="Worktrees">
+        <ul class="no-scrollbar flex min-h-0 flex-col gap-px overflow-y-auto px-1">
+          <Show
+            when={items().length > 0}
+            fallback={<li class="px-2 py-1 text-[11px] text-foreground-dim">No worktrees yet.</li>}
+          >
+            {/* "All worktrees" scope — only worth a row once there is more
+                than one worktree to tell apart. */}
+            <Show when={items().length > 1}>
+              <AllTerminalsRow
                 projectSlug={slug()}
-                isActive={activePath() === main().path}
-                isOpen={openPath() === main().path}
-                isMain={true}
-                projectColor={listProps.project.color}
-                projectSigil={listProps.project.sigil}
-                mainBranchFallback={main().branch}
-                onToggle={() => toggle(main().path)}
-                onRequestDelete={() => setDeleteTarget({ kind: "project" })}
+                projectName={listProps.project.name}
+                isActive={isAllActive()}
               />
-            )}
+            </Show>
+
+            {/* Main worktree — pinned first, tagged as the local base repo. */}
+            <Show when={mainWorktree()}>
+              {(main) => (
+                <WorktreeTab
+                  worktree={main()}
+                  projectSlug={slug()}
+                  isActive={activePath() === main().path}
+                  isOpen={openPath() === main().path}
+                  isMain={true}
+                  projectColor={listProps.project.color}
+                  projectSigil={listProps.project.sigil}
+                  mainBranchFallback={main().branch}
+                  detailMount={detailMount()}
+                  onToggle={() => toggle(main().path)}
+                  onRequestCreate={() => listProps.onRequestCreate()}
+                />
+              )}
+            </Show>
+
+            {/* Added worktrees. */}
+            <For each={additionalWorktrees()}>
+              {(wt) => (
+                <WorktreeTab
+                  worktree={wt}
+                  projectSlug={slug()}
+                  isActive={activePath() === wt.path}
+                  isOpen={openPath() === wt.path}
+                  isMain={false}
+                  projectColor={listProps.project.color}
+                  projectSigil={listProps.project.sigil}
+                  mainBranchFallback={mainWorktree()?.branch ?? null}
+                  detailMount={detailMount()}
+                  onToggle={() => toggle(wt.path)}
+                  onRequestDelete={() => setDeleteTarget(wt)}
+                  onRequestMerge={() => setMergeTarget(wt)}
+                />
+              )}
+            </For>
           </Show>
+          {/* New worktrees are started from the main row's "+". Only a project
+              whose main worktree is missing needs a row of its own for it. */}
+          <Show when={!mainWorktree()}>
+            <li class="mt-2">
+              <button
+                type="button"
+                class="focus-ring flex h-7 w-full items-center gap-1.5 rounded-lg px-2 text-left text-[11px] text-foreground-dim transition-colors duration-150 hover:bg-hover hover:text-foreground"
+                onClick={() => listProps.onRequestCreate()}
+              >
+                <PlusIcon class="size-3 shrink-0" />
+                <span class="truncate">New worktree</span>
+              </button>
+            </li>
+          </Show>
+        </ul>
+      </section>
 
-          {/* Added worktrees. */}
-          <For each={additionalWorktrees()}>
-            {(wt) => (
-              <WorktreeTab
-                worktree={wt}
-                projectSlug={slug()}
-                isActive={activePath() === wt.path}
-                isOpen={openPath() === wt.path}
-                isMain={false}
-                projectColor={listProps.project.color}
-                projectSigil={listProps.project.sigil}
-                mainBranchFallback={mainWorktree()?.branch ?? null}
-                onToggle={() => toggle(wt.path)}
-                onRequestDelete={() => setDeleteTarget({ kind: "wt", wt })}
-                onRequestMerge={() => setMergeTarget(wt)}
-              />
-            )}
-          </For>
+      <section class={`${SIDEBAR_SECTION_CLASS} flex-1`} aria-label="Worktree detail">
+        <Show when={!detailShown()}>
+          <p class="px-3 py-2 text-[11px] text-foreground-dim">
+            Select a worktree to see its changes, history and files.
+          </p>
         </Show>
-      </ul>
+        <div
+          ref={setDetailMount}
+          class="min-h-0 flex-1 flex-col"
+          classList={{ flex: detailShown(), hidden: !detailShown() }}
+        />
+      </section>
 
       <CreateWorktreeModal
         projectSlug={slug()}
@@ -220,41 +244,27 @@ const ProjectAccordion: Component<{
         }}
       />
 
-      {(() => {
-        const target = deleteTarget();
-        if (target === null) return null;
-        if (target.kind === "wt") {
+      <Show when={deleteTarget()}>
+        {(wt) => {
+          // Captured: `onDeleted` runs after the modal has closed the target.
+          const target = wt();
           return (
             <Suspense>
               <DeleteWorktreeModal
                 open={true}
                 projectSlug={slug()}
-                worktree={target.wt}
+                worktree={target}
                 onClose={closeDeleteTarget}
                 onDeleted={() => {
-                  pruneWorktreeStatus(target.wt.path);
+                  pruneWorktreeStatus(target.path);
                   clearWorktreeListCache(slug());
                   void refreshWorktreeList(slug());
                 }}
               />
             </Suspense>
           );
-        }
-        return (
-          <Suspense>
-            <UnlinkProjectModal
-              open={true}
-              project={listProps.project}
-              onClose={closeDeleteTarget}
-              onUnlinked={() => {
-                for (const wt of items()) pruneWorktreeStatus(wt.path);
-                removeProject(slug());
-                clearWorktreeListCache(slug());
-              }}
-            />
-          </Suspense>
-        );
-      })()}
+        }}
+      </Show>
 
       <Show when={mergeTarget()}>
         {(wt) => (
@@ -276,46 +286,26 @@ const ProjectAccordion: Component<{
   );
 };
 
-export const WorktreeAccordion: Component<WorktreeAccordionProps> = (props) => {
-  const [worktreeFilter, setWorktreeFilter] = createSignal("");
-
-  return (
-    <div class="flex min-h-0 flex-1 flex-col">
-      {/* Mini-toolbar — filter worktrees + "+" new worktree. */}
-      <div class="flex shrink-0 items-center gap-1 px-2 py-2">
-        <input
-          type="search"
-          class="h-7 min-w-0 flex-1 rounded bg-selected px-2 text-[11px] text-foreground placeholder:text-foreground-dim focus:outline-none focus:ring-1 focus:ring-ring"
-          placeholder="Filter worktrees…"
-          value={worktreeFilter()}
-          onInput={(e) => setWorktreeFilter(e.currentTarget.value)}
-          aria-label="Filter worktrees"
+export const WorktreeAccordion: Component<WorktreeAccordionProps> = (props) => (
+  // The two sections sit directly on the app canvas, inset by the grid's own
+  // gutter: one pane gap from the window edge and from each other. The grid
+  // supplies the gap on the right.
+  <div class="flex min-h-0 flex-1 flex-col gap-[var(--pane-gap)] py-[var(--pane-gap)] pl-[var(--pane-gap)]">
+    <Show
+      when={props.project}
+      keyed
+      fallback={
+        <p class="px-3 py-1 text-[11px] text-foreground-dim">No projects registered yet.</p>
+      }
+    >
+      {(project) => (
+        <ProjectAccordion
+          project={project}
+          createOpen={props.createOpen}
+          onRequestCreate={props.onRequestCreate}
+          onCreateClose={props.onCreateClose}
         />
-        <button
-          type="button"
-          class="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-selected text-muted-foreground transition-all duration-100 hover:bg-hover hover:text-foreground active:scale-90 disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100"
-          title={activeProjectSlug() ? "New worktree" : "Select a project first"}
-          disabled={!props.project}
-          onClick={() => props.onRequestCreate()}
-        >
-          <PlusIcon class="size-4" />
-        </button>
-      </div>
-
-      <Show
-        when={props.project}
-        keyed
-        fallback={<p class="px-2 py-1 text-foreground-dim">No projects registered yet.</p>}
-      >
-        {(project) => (
-          <ProjectAccordion
-            project={project}
-            worktreeFilter={worktreeFilter()}
-            createOpen={props.createOpen}
-            onCreateClose={props.onCreateClose}
-          />
-        )}
-      </Show>
-    </div>
-  );
-};
+      )}
+    </Show>
+  </div>
+);

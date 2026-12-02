@@ -1,19 +1,21 @@
 /**
- * The GitHub view of an open worktree tab — the branch's pull request on top,
- * then the repo-wide Deployments and Releases sections.
+ * The GitHub view of an open worktree tab.
  *
- * Top to bottom: the detail of this branch's own pull request (header, one
- * status line with three dot+token items, actions, the review gate's
- * reviewers, checks grouped by workflow with all-green groups collapsed),
- * then every other open PR of the repo as a
- * compact row, then the latest deployment and the latest release as single
- * rows that unfold their history on click.
+ * Top to bottom: the repo's deployments, one line per environment; this
+ * branch's own pull request — title, one line each for
+ * checks, review, merge and the review gate (a mark and the state in words),
+ * and the merge button — then the repo-wide sections: other pull requests
+ * and releases. Each section is a single header line carrying a
+ * summary, and detail (the checks by workflow, the gate's reviewers) sits
+ * behind the line it belongs to, so the view stays a short list until
+ * something is opened or needs acting on.
  *
- * Restraint: the only semantic colour is the 6px bucket dot. Nothing fills,
+ * Restraint: the only semantic colour is the 6px status mark. Nothing fills,
  * stripes or glows. Like the other views this renders flat into the worktree
  * tab's single Scrollable — no inner scroll container.
  */
 
+import { prNumberClass, statusCells, type StatusCell as Cell } from "../../lib/prChip";
 import {
   Component,
   For,
@@ -25,6 +27,7 @@ import {
   onCleanup,
   Suspense,
   type ComponentProps,
+  type JSX,
 } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
@@ -61,7 +64,6 @@ import type {
 import { ChevronDownIcon, ChevronRightIcon, LoaderIcon } from "../icons";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "../ui/tooltip";
 import type { GithubViewProps } from "./types";
-import type { WorktreeStatus } from "../../stores/worktreeStore";
 
 const MergePrSheet = lazy(() =>
   import("../merge-pr-sheet").then((m) => ({ default: m.MergePrSheet })),
@@ -90,98 +92,9 @@ export const GithubMarkIcon = (props: ComponentProps<"svg">) => (
 
 /* ---------- derived state ---------- */
 
-type Tone = "ok" | "warn" | "bad" | "dim";
-
-interface Cell {
-  bucket: CheckBucket;
-  /** Fits a 200px sidebar: `6/10`, `✓`, `blocked`. */
-  short: string;
-  /** Full sentence for the tooltip. */
-  label: string;
-  sub: string;
-}
-
 /** Only these two let GitHub merge right now. */
 function mergeableNow(state: MergeStateStatus): boolean {
   return state === "CLEAN" || state === "HAS_HOOKS";
-}
-
-/** The three status cells: checks · review · merge. */
-function statusCells(pr: PullRequest): { checks: Cell; review: Cell; merge: Cell } {
-  const s = pr.checksSummary;
-  const checks: Cell =
-    s.total === 0
-      ? { bucket: "skipped", short: "–", label: "No checks", sub: "" }
-      : s.fail > 0
-        ? {
-            bucket: "fail",
-            short: `${s.fail}✗`,
-            label: `${s.fail} failing`,
-            sub: `${s.pass}/${s.total} passed`,
-          }
-        : s.pending > 0
-          ? {
-              bucket: "pending",
-              short: `${s.pass}/${s.total}`,
-              label: `${s.pass}/${s.total} passed`,
-              sub: `${s.pending} running`,
-            }
-          : {
-              bucket: "pass",
-              short: `${s.pass}/${s.total}`,
-              label: `${s.pass}/${s.total} passed`,
-              sub: s.skipped > 0 ? `${s.skipped} skipped` : "",
-            };
-
-  const review: Cell =
-    pr.reviewDecision === "APPROVED"
-      ? { bucket: "pass", short: "approved", label: "Approved", sub: "" }
-      : pr.reviewDecision === "CHANGES_REQUESTED"
-        ? { bucket: "fail", short: "changes", label: "Changes requested", sub: "" }
-        : pr.reviewDecision === "REVIEW_REQUIRED"
-          ? { bucket: "pending", short: "review", label: "Review required", sub: "" }
-          : { bucket: "skipped", short: "–", label: "No review needed", sub: "" };
-
-  let merge: Cell;
-  switch (pr.mergeStateStatus) {
-    case "CLEAN":
-    case "HAS_HOOKS":
-      merge = { bucket: "pass", short: "ready", label: "Ready to merge", sub: "" };
-      break;
-    case "DIRTY":
-      merge = {
-        bucket: "fail",
-        short: "conflicts",
-        label: "Conflicts",
-        sub: `rebase onto ${pr.baseRefName}`,
-      };
-      break;
-    case "BEHIND":
-      merge = {
-        bucket: "pending",
-        short: "behind",
-        label: `Behind ${pr.baseRefName}`,
-        sub: "update branch",
-      };
-      break;
-    case "BLOCKED":
-      merge = {
-        bucket: "pending",
-        short: "blocked",
-        label: "Blocked",
-        sub: "by branch protection",
-      };
-      break;
-    case "DRAFT":
-      merge = { bucket: "skipped", short: "draft", label: "Draft", sub: "" };
-      break;
-    case "UNSTABLE":
-      merge = { bucket: "pending", short: "waiting", label: "Waiting on checks", sub: "" };
-      break;
-    default:
-      merge = { bucket: "skipped", short: "?", label: "State unknown", sub: "" };
-  }
-  return { checks, review, merge };
 }
 
 /**
@@ -286,125 +199,132 @@ const openExternal = (url: string | null): void => {
 
 /* ---------- small pieces ---------- */
 
-/** Status glyph: a 6px dot, or a spinner while something is still running. */
-const Dot: Component<{ bucket: CheckBucket; class?: string }> = (p) => (
+/** Status mark: a 6px square, or a spinner while something is still running. */
+const Mark: Component<{ bucket: CheckBucket }> = (p) => (
   <Show
     when={p.bucket === "pending"}
-    fallback={
-      <span class={`size-1.5 shrink-0 rounded-full ${bucketDotClass(p.bucket)} ${p.class ?? ""}`} />
-    }
+    fallback={<span class={`size-1.5 shrink-0 rounded-[2px] ${bucketDotClass(p.bucket)}`} />}
   >
-    <LoaderIcon class={`size-2.5 shrink-0 animate-spin text-warning ${p.class ?? ""}`} />
+    <LoaderIcon class="size-2.5 shrink-0 animate-spin text-warning" />
   </Show>
 );
 
-const TONE_TEXT: Record<Tone, string> = {
-  ok: "text-success",
-  warn: "text-warning",
-  bad: "text-destructive",
-  dim: "text-foreground-dim",
+const Chevron: Component<{ open: boolean }> = (p) => (
+  <Show when={p.open} fallback={<ChevronRightIcon class="size-3 shrink-0 text-foreground-dim" />}>
+    <ChevronDownIcon class="size-3 shrink-0 text-foreground-dim" />
+  </Show>
+);
+
+/** A fold whose default depends on the data until the user has a say. */
+function createFold(byDefault: () => boolean): [() => boolean, () => void] {
+  const [choice, setChoice] = createSignal<boolean | null>(null);
+  const open = () => choice() ?? byDefault();
+  return [open, () => setChoice(!open())];
+}
+
+/**
+ * A section of the view: one header line — title left, a summary of what is
+ * inside on the right — that folds its body. Everything below the pull request
+ * is one of these, so the view is a short list of lines until one is opened.
+ */
+const Section: Component<{
+  title: string;
+  summary?: JSX.Element;
+  openByDefault: boolean;
+  children: JSX.Element;
+}> = (p) => {
+  const [open, toggle] = createFold(() => p.openByDefault);
+  return (
+    <section class="px-1">
+      <button
+        type="button"
+        class="focus-ring flex h-7 w-full items-center gap-2 rounded-lg px-2 text-left hover:bg-hover"
+        aria-expanded={open()}
+        onClick={toggle}
+      >
+        <Chevron open={open()} />
+        <span class="shrink-0 text-[11px] font-medium text-foreground-subtle">{p.title}</span>
+        <span class="ml-auto flex min-w-0 items-center gap-1.5 font-mono text-[10px] text-foreground-dim">
+          {p.summary}
+        </span>
+      </button>
+      <Show when={open()}>{p.children}</Show>
+    </section>
+  );
 };
 
-/** One item of the status line: dot + short token, full text in the tooltip. */
-const StatusItem: Component<{ cell: Cell; title: string }> = (p) => (
-  <Tooltip openDelay={200}>
-    <TooltipTrigger
-      as="span"
-      class="flex min-w-0 items-center gap-1 font-mono text-[10px] text-foreground-subtle"
-      aria-label={`${p.title}: ${p.cell.label}${p.cell.sub ? `, ${p.cell.sub}` : ""}`}
-    >
-      <Dot bucket={p.cell.bucket} />
-      <span class="truncate">{p.cell.short}</span>
-    </TooltipTrigger>
-    <TooltipPortal>
-      <TooltipContent>
-        <span class="text-foreground-dim">{p.title} · </span>
-        {p.cell.label}
-        <Show when={p.cell.sub}>
-          <span class="text-foreground-dim"> · {p.cell.sub}</span>
-        </Show>
-      </TooltipContent>
-    </TooltipPortal>
-  </Tooltip>
-);
-
-/** Collapsible header for a check group or a repo-wide section. */
-const Disclosure: Component<{
-  open: boolean;
-  onToggle: () => void;
-  bucket?: CheckBucket;
+/**
+ * One line of a pull request's state: what it is about, a mark, and the state
+ * in words. With `onToggle` the line folds the detail behind it (the checks,
+ * the gate's reviewers).
+ */
+const StatusRow: Component<{
   title: string;
-  meta?: string;
-  /** Native tooltip; carries what the row has no room to print. */
-  hint?: string;
-  trailing?: string;
-  uppercase?: boolean;
-}> = (p) => (
-  <button
-    type="button"
-    class="focus-ring flex w-full items-center gap-1.5 rounded px-1 py-1 text-left hover:bg-hover"
-    aria-expanded={p.open}
-    title={p.hint}
-    onClick={() => p.onToggle()}
-  >
-    <Show when={p.open} fallback={<ChevronRightIcon class="size-3 shrink-0 text-foreground-dim" />}>
-      <ChevronDownIcon class="size-3 shrink-0 text-foreground-dim" />
+  cell: Cell;
+  open?: boolean;
+  onToggle?: () => void;
+}> = (p) => {
+  const body = () => (
+    <>
+      <Show when={p.onToggle} fallback={<span class="size-3 shrink-0" aria-hidden="true" />}>
+        <Chevron open={p.open === true} />
+      </Show>
+      <span class="w-11 shrink-0 text-foreground-dim">{p.title}</span>
+      <Mark bucket={p.cell.bucket} />
+      <span class="min-w-0 truncate text-foreground-subtle">{p.cell.label}</span>
+      <Show when={p.cell.sub}>
+        <span class="ml-auto min-w-0 truncate text-[10px] text-foreground-dim">{p.cell.sub}</span>
+      </Show>
+    </>
+  );
+  const cls = "flex h-6 w-full items-center gap-2 rounded-md px-2 text-left text-[11px]";
+  return (
+    <Show when={p.onToggle} fallback={<div class={cls}>{body()}</div>}>
+      <button
+        type="button"
+        class={`focus-ring hover:bg-hover ${cls}`}
+        aria-expanded={p.open}
+        onClick={() => p.onToggle?.()}
+      >
+        {body()}
+      </button>
     </Show>
-    <Show when={p.bucket}>{(b) => <Dot bucket={b()} />}</Show>
-    <span
-      class="min-w-0 truncate font-mono text-[10px] text-foreground-subtle"
-      classList={{ "uppercase tracking-wide text-foreground-dim": p.uppercase }}
-    >
-      {p.title}
-    </span>
-    <Show when={p.meta}>
-      <span class="shrink-0 font-mono text-[10px] text-foreground-dim">{p.meta}</span>
-    </Show>
-    <Show when={p.trailing}>
-      <span class="ml-auto shrink-0 font-mono text-[9px] tabular-nums text-foreground-dim opacity-60">
-        {p.trailing}
-      </span>
-    </Show>
-  </button>
-);
+  );
+};
 
-/** A clickable leaf row: dot, name, dim detail, right-aligned trailing text. */
+/** A clickable leaf row: mark, name, dim detail, right-aligned trailing text. */
 const Row: Component<{
   bucket?: CheckBucket;
   name: string;
   detail?: string;
   trailing: string;
   url: string | null;
-  indent?: boolean;
-  highlight?: boolean;
-  tone?: Tone;
+  /** Sits one level deeper (a job under its workflow). */
+  deep?: boolean;
+  /** Sits at the view's edge, not under a section header. */
+  flush?: boolean;
   /** Native tooltip; defaults to the name so a truncated row is still readable. */
   hint?: string;
 }> = (p) => (
   <button
     type="button"
-    class="focus-ring flex w-full items-center gap-1.5 rounded py-0.5 pr-1 text-left hover:bg-hover disabled:cursor-default"
-    classList={{ "pl-5": p.indent, "pl-1": !p.indent, "bg-hover": p.highlight }}
+    class="focus-ring flex h-6 w-full items-center gap-2 rounded-md pr-2 text-left text-[11px] hover:bg-hover disabled:cursor-default"
+    classList={{ "pl-12": p.deep, "pl-2": p.flush, "pl-7": !p.deep && !p.flush }}
     disabled={!p.url}
     title={p.hint ?? p.name}
     onClick={() => openExternal(p.url)}
   >
-    <Show when={p.bucket} fallback={<span class="size-1.5 shrink-0" />}>
-      {(b) => <Dot bucket={b()} />}
-    </Show>
+    <Show when={p.bucket}>{(b) => <Mark bucket={b()} />}</Show>
     <span
-      class="min-w-0 truncate font-mono text-[10px]"
-      classList={{
-        "text-foreground-subtle": !p.tone,
-        [TONE_TEXT[p.tone ?? "dim"]]: !!p.tone,
-      }}
+      class="min-w-0 truncate"
+      classList={{ "text-foreground-subtle": !!p.bucket, "text-foreground-dim": !p.bucket }}
     >
       {p.name}
     </span>
     <Show when={p.detail}>
-      <span class="min-w-0 truncate font-mono text-[10px] text-foreground-dim">{p.detail}</span>
+      <span class="min-w-0 truncate text-foreground-dim">{p.detail}</span>
     </Show>
-    <span class="ml-auto shrink-0 font-mono text-[9px] tabular-nums text-foreground-dim opacity-60">
+    <span class="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-foreground-dim">
       {p.trailing}
     </span>
   </button>
@@ -412,19 +332,25 @@ const Row: Component<{
 
 /* ---------- checks ---------- */
 
+/** One workflow: a line that folds its jobs. */
 const CheckGroupRow: Component<{ group: CheckGroup }> = (p) => {
-  const [toggle, setToggle] = createSignal<boolean | null>(null);
-  const open = () => toggle() ?? p.group.openByDefault;
+  const [open, toggle] = createFold(() => p.group.openByDefault);
   return (
     <li>
-      <Disclosure
-        open={open()}
-        onToggle={() => setToggle(!open())}
-        bucket={p.group.bucket}
-        title={p.group.name}
-        hint={`${p.group.name} · ${p.group.checks.length} job${p.group.checks.length === 1 ? "" : "s"}`}
-        trailing={p.group.duration}
-      />
+      <button
+        type="button"
+        class="focus-ring flex h-6 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left text-[11px] hover:bg-hover"
+        aria-expanded={open()}
+        title={`${p.group.name} · ${p.group.checks.length} job${p.group.checks.length === 1 ? "" : "s"}`}
+        onClick={toggle}
+      >
+        <Chevron open={open()} />
+        <Mark bucket={p.group.bucket} />
+        <span class="min-w-0 truncate text-foreground-subtle">{p.group.name}</span>
+        <span class="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-foreground-dim">
+          {p.group.duration}
+        </span>
+      </button>
       <Show when={open()}>
         <ul class="flex flex-col">
           <For each={p.group.checks}>
@@ -436,7 +362,7 @@ const CheckGroupRow: Component<{ group: CheckGroup }> = (p) => {
                   detail={check.workflow ? undefined : (check.description ?? undefined)}
                   trailing={checkDuration(check)}
                   url={check.url}
-                  indent
+                  deep
                 />
               </li>
             )}
@@ -456,7 +382,7 @@ function reviewerDuration(run: ReviewerRun): string {
   return formatSeconds(Math.max(0, Math.floor((end - run.startedAt) / 1000)));
 }
 
-/** Only the end of a transcript is worth the rail's width. */
+/** Only the end of a transcript is worth the sidebar's width. */
 const LOG_LINES = 80;
 
 /**
@@ -482,28 +408,34 @@ const ReviewerRow: Component<{ path: string; run: ReviewerRun }> = (p) => {
   });
   return (
     <li>
-      <Disclosure
-        open={open()}
-        onToggle={() => setOpen(!open())}
-        bucket={reviewerBucket(p.run.status)}
-        title={p.run.label}
-        hint={`${p.run.label} · ${p.run.status}${p.run.detail ? `\n${p.run.detail}` : ""}\n${p.run.logPath}`}
-        trailing={reviewerDuration(p.run)}
-      />
+      <button
+        type="button"
+        class="focus-ring flex h-6 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left text-[11px] hover:bg-hover"
+        aria-expanded={open()}
+        title={`${p.run.label} · ${p.run.status}${p.run.detail ? `\n${p.run.detail}` : ""}\n${p.run.logPath}`}
+        onClick={() => setOpen(!open())}
+      >
+        <Chevron open={open()} />
+        <Mark bucket={reviewerBucket(p.run.status)} />
+        <span class="min-w-0 truncate text-foreground-subtle">{p.run.label}</span>
+        <span class="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-foreground-dim">
+          {reviewerDuration(p.run)}
+        </span>
+      </button>
       <Show when={open()}>
-        <div class="pb-1 pl-5 pr-1">
+        <div class="pb-1 pl-12 pr-2">
           <Show when={p.run.detail}>
-            <p class="font-mono text-[10px] text-foreground-dim">{p.run.detail}</p>
+            <p class="text-[10px] text-foreground-dim">{p.run.detail}</p>
           </Show>
           <Show
             when={log()}
             fallback={
-              <p class="font-mono text-[10px] text-foreground-dim">
+              <p class="text-[10px] text-foreground-dim">
                 {log() === null ? "Loading…" : "No output yet"}
               </p>
             }
           >
-            <pre class="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded bg-surface-sunken px-1.5 py-1 font-mono text-[9px] leading-snug text-foreground-subtle">
+            <pre class="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-surface-sunken px-1.5 py-1 font-mono text-[9px] leading-snug text-foreground-subtle">
               {log()}
             </pre>
           </Show>
@@ -516,7 +448,7 @@ const ReviewerRow: Component<{ path: string; run: ReviewerRun }> = (p) => {
 const GateButton: Component<{ label: string; hint: string; onClick: () => void }> = (p) => (
   <button
     type="button"
-    class="focus-ring rounded px-1 py-0.5 font-mono text-[9px] text-foreground-dim hover:bg-hover hover:text-foreground-subtle"
+    class="focus-ring rounded-md px-1.5 py-0.5 text-[10px] text-foreground-dim hover:bg-hover hover:text-foreground"
     title={p.hint}
     onClick={() => p.onClick()}
   >
@@ -525,12 +457,11 @@ const GateButton: Component<{ label: string; hint: string; onClick: () => void }
 );
 
 /**
- * The review gate of this worktree's pull request: who reviews it, how far
- * they are, and the two things the user may do about it — run it again, or
- * wave this head through. Skipping asks twice; it is the one way around the
- * gate.
+ * Behind the gate's status line: who reviews this pull request, and the two
+ * things the user may do about it — run it again, or wave this head through.
+ * Skipping asks twice; it is the one way around the gate.
  */
-const GateSection: Component<{ path: string; gate: ReviewGate | undefined }> = (p) => {
+const GateBody: Component<{ path: string; gate: ReviewGate | undefined }> = (p) => {
   const [confirmSkip, setConfirmSkip] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const act = (run: (path: string) => Promise<void>) => {
@@ -540,54 +471,46 @@ const GateSection: Component<{ path: string; gate: ReviewGate | undefined }> = (
   };
   const skippable = () => p.gate?.status !== "passed" && p.gate?.status !== "overridden";
   return (
-    <div class="mt-2.5 border-t border-border-subtle pt-1.5">
-      <div class="flex items-center gap-1.5 px-1 py-0.5">
-        <span class="font-mono text-[9px] uppercase tracking-wide text-foreground-dim">
-          Review gate
-        </span>
-        <span class="min-w-0 truncate font-mono text-[9px] text-foreground-dim opacity-60">
-          {gateLabel(p.gate).label}
-        </span>
-        <span class="ml-auto flex shrink-0 items-center">
-          <Show
-            when={!confirmSkip()}
-            fallback={
-              <>
-                <GateButton
-                  label="skip gate"
-                  hint="Let this pull request merge without a passing review"
-                  onClick={() => act(skipGate)}
-                />
-                <GateButton
-                  label="cancel"
-                  hint="Keep the gate"
-                  onClick={() => setConfirmSkip(false)}
-                />
-              </>
-            }
-          >
-            <GateButton
-              label={p.gate?.status === "running" ? "restart" : "run"}
-              hint="Review this pull request again, from scratch"
-              onClick={() => act(rerunGate)}
-            />
-            <Show when={skippable()}>
-              <GateButton
-                label="skip…"
-                hint="Merge without a passing review"
-                onClick={() => setConfirmSkip(true)}
-              />
-            </Show>
-          </Show>
-        </span>
-      </div>
+    <>
       <ul class="flex flex-col">
         <For each={p.gate?.reviewers ?? []}>{(run) => <ReviewerRow path={p.path} run={run} />}</For>
       </ul>
+      <div class="flex items-center pl-[22px]">
+        <Show
+          when={!confirmSkip()}
+          fallback={
+            <>
+              <GateButton
+                label="Skip the gate"
+                hint="Let this pull request merge without a passing review"
+                onClick={() => act(skipGate)}
+              />
+              <GateButton
+                label="Cancel"
+                hint="Keep the gate"
+                onClick={() => setConfirmSkip(false)}
+              />
+            </>
+          }
+        >
+          <GateButton
+            label={p.gate?.status === "running" ? "Restart" : "Run again"}
+            hint="Review this pull request again, from scratch"
+            onClick={() => act(rerunGate)}
+          />
+          <Show when={skippable()}>
+            <GateButton
+              label="Skip…"
+              hint="Merge without a passing review"
+              onClick={() => setConfirmSkip(true)}
+            />
+          </Show>
+        </Show>
+      </div>
       <Show when={error()}>
-        <p class="px-1 py-0.5 font-mono text-[10px] text-destructive">{error()}</p>
+        <p class="py-0.5 pl-7 pr-2 text-[10px] text-destructive">{error()}</p>
       </Show>
-    </div>
+    </>
   );
 };
 
@@ -606,20 +529,14 @@ function activatePr(pr: PullRequestSummary): void {
   openExternal(pr.url);
 }
 
-/** Dot colour for a PR row: draft is quiet, changes requested is red, else the rollup. */
-function prBucket(pr: PullRequestSummary): CheckBucket {
-  if (pr.isDraft) return "skipped";
-  if (pr.reviewDecision === "CHANGES_REQUESTED") return "fail";
-  return pr.rollup;
-}
-
-/** Suffix after the title; empty when the dot already says everything. */
-function prSuffix(pr: PullRequestSummary): string {
-  if (pr.isDraft) return "draft";
+/** What the colour of the row's number means, in words, for its tooltip. */
+function prStateWords(pr: PullRequestSummary): string {
+  if (pr.isDraft) return "Draft";
+  if (pr.reviewDecision === "CHANGES_REQUESTED") return "Changes requested";
   const s = pr.checksSummary;
-  if (s.fail > 0) return `${s.fail}✗`;
-  if (s.pending > 0) return `${s.pass}/${s.total}`;
-  return "";
+  if (s.fail > 0) return `${s.fail} check${s.fail === 1 ? "" : "s"} failing`;
+  if (s.pending > 0) return `${s.pass}/${s.total} checks passed, ${s.pending} running`;
+  return s.total > 0 ? "All checks passed" : "No checks";
 }
 
 /** One open PR that is not this worktree's. */
@@ -627,132 +544,32 @@ const PrRow: Component<{ pr: PullRequestSummary }> = (p) => (
   <li>
     <button
       type="button"
-      class="focus-ring flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-hover"
+      class="focus-ring flex h-6 w-full items-center gap-2 rounded-md pl-7 pr-2 text-left text-[11px] hover:bg-hover"
       title={[
         `#${p.pr.number} ${p.pr.title}`,
+        prStateWords(p.pr),
         [p.pr.headRefName, p.pr.author].filter(Boolean).join(" · "),
         p.pr.worktreePath ? "Checked out here — opens its worktree" : "Opens on GitHub",
       ].join("\n")}
       onClick={() => activatePr(p.pr)}
     >
-      <Dot bucket={prBucket(p.pr)} />
-      <span class="shrink-0 font-mono text-[10px] text-foreground-dim">#{p.pr.number}</span>
-      <span class="min-w-0 truncate font-mono text-[10px] text-foreground-subtle">
-        {p.pr.title}
+      <span
+        class={`shrink-0 font-mono text-[10px] ${prNumberClass(p.pr) || "text-foreground-dim"}`}
+      >
+        #{p.pr.number}
       </span>
-      <Show when={prSuffix(p.pr)}>
-        {(suffix) => (
-          <span class="shrink-0 font-mono text-[10px] text-foreground-dim">{suffix()}</span>
-        )}
-      </Show>
-      <span class="ml-auto shrink-0 font-mono text-[9px] tabular-nums text-foreground-dim opacity-60">
+      <span class="min-w-0 truncate text-foreground-subtle">{p.pr.title}</span>
+      <span class="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-foreground-dim">
         {formatAge(p.pr.updatedAt)}
       </span>
-      <Show when={p.pr.worktreePath}>
-        <span class="shrink-0 font-mono text-[9px] text-foreground-dim" aria-hidden="true">
-          ⎇
-        </span>
-      </Show>
     </button>
   </li>
 );
 
-/**
- * "Latest first" section: one row for the newest item with a chevron; clicking
- * the row unfolds the rest. The trailing `↗` opens the newest item itself.
- * `kind` is the dim word that tells the two sections apart on a narrow rail.
- */
-const LatestSection: Component<{
-  kind: string;
-  latest: { bucket: CheckBucket; name: string; detail?: string; age: string; url: string | null };
-  history: {
-    bucket?: CheckBucket;
-    name: string;
-    detail?: string;
-    age: string;
-    url: string | null;
-    highlight?: boolean;
-  }[];
-  hint: string;
-}> = (p) => {
-  const [open, setOpen] = createSignal(false);
-  const hasHistory = () => p.history.length > 0;
-  return (
-    <section class="border-t border-border-subtle px-1 py-1">
-      <div class="flex items-center">
-        <button
-          type="button"
-          class="focus-ring flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-1 text-left hover:bg-hover disabled:cursor-default"
-          aria-expanded={hasHistory() ? open() : undefined}
-          disabled={!hasHistory()}
-          title={p.hint}
-          onClick={() => setOpen(!open())}
-        >
-          <Show when={hasHistory()} fallback={<span class="size-3 shrink-0" aria-hidden="true" />}>
-            <Show
-              when={open()}
-              fallback={<ChevronRightIcon class="size-3 shrink-0 text-foreground-dim" />}
-            >
-              <ChevronDownIcon class="size-3 shrink-0 text-foreground-dim" />
-            </Show>
-          </Show>
-          <Dot bucket={p.latest.bucket} />
-          <span class="shrink-0 font-mono text-[9px] uppercase tracking-wide text-foreground-dim">
-            {p.kind}
-          </span>
-          <span class="min-w-0 truncate font-mono text-[10px] text-foreground-subtle">
-            {p.latest.name}
-          </span>
-          <Show when={p.latest.detail}>
-            <span class="min-w-0 truncate font-mono text-[10px] text-foreground-dim">
-              {p.latest.detail}
-            </span>
-          </Show>
-          <span class="ml-auto shrink-0 font-mono text-[9px] tabular-nums text-foreground-dim opacity-60">
-            {p.latest.age}
-          </span>
-        </button>
-        <Show when={p.latest.url}>
-          <button
-            type="button"
-            class="focus-ring flex size-6 shrink-0 items-center justify-center rounded text-[11px] text-foreground-dim hover:bg-hover hover:text-foreground-subtle"
-            aria-label={`Open ${p.latest.name} on GitHub`}
-            title="Open on GitHub"
-            onClick={() => openExternal(p.latest.url)}
-          >
-            <span aria-hidden="true">↗</span>
-          </button>
-        </Show>
-      </div>
-      <Show when={open()}>
-        <ul class="flex flex-col pb-0.5">
-          <For each={p.history}>
-            {(row) => (
-              <li>
-                <Row
-                  bucket={row.bucket}
-                  tone={row.bucket ? undefined : "dim"}
-                  name={row.name}
-                  detail={row.detail}
-                  trailing={row.age}
-                  url={row.url}
-                  highlight={row.highlight}
-                  indent
-                />
-              </li>
-            )}
-          </For>
-        </ul>
-      </Show>
-    </section>
-  );
-};
-
-/** The full detail of this worktree's own pull request. */
+/** This worktree's own pull request: what it is, where it stands, the merge. */
 const PrDetail: Component<{
   pr: PullRequest;
   path: string;
-  status: WorktreeStatus;
   onMerge: () => void;
 }> = (props) => {
   const groups = createMemo(() => groupChecks(props.pr.checks));
@@ -766,72 +583,87 @@ const PrDetail: Component<{
     sub: "",
   }));
   const action = createMemo(() => mergeAction(props.pr, gateBlocker(props.pr, gate())));
+  // Detail unfolds by itself only when it holds something to act on.
+  const [checksOpen, toggleChecks] = createFold(() => cells().checks.bucket === "fail");
+  const [gateOpen, toggleGate] = createFold(() => gateCell().bucket === "fail");
   return (
-    <section class="px-2 pb-2 pt-2.5">
-      {/* Header: number + title, then the provenance line. */}
-      <div class="flex items-baseline gap-1.5">
-        <span class="shrink-0 font-mono text-[10px] text-foreground-dim">#{props.pr.number}</span>
-        <span class="line-clamp-2 min-w-0 flex-1 text-xs leading-snug text-foreground">
+    <section class="px-1 pb-1 pt-2">
+      <div class="flex items-start gap-1 pl-2">
+        <p class="line-clamp-2 min-w-0 flex-1 text-xs font-medium leading-snug text-foreground">
+          <span class="font-mono text-[11px] font-normal text-foreground-dim">
+            #{props.pr.number}
+          </span>{" "}
           {props.pr.title}
-        </span>
-      </div>
-      <div
-        class="mt-1 flex items-center gap-1.5 truncate font-mono text-[10px] text-foreground-dim"
-        title={`${props.pr.headRefName} → ${props.pr.baseRefName}${
-          props.pr.author ? ` · by ${props.pr.author}` : ""
-        }`}
-      >
-        <span class="truncate">→ {props.pr.baseRefName}</span>
-        <span aria-hidden="true">·</span>
-        <span class="shrink-0">{formatAge(props.pr.updatedAt)} ago</span>
-        <Show when={props.pr.isDraft}>
-          <span class="shrink-0 rounded bg-surface-sunken px-1 py-px text-[8px] uppercase tracking-wide">
-            draft
-          </span>
-        </Show>
-      </div>
-
-      {/* Status line: checks · review · merge, each a dot and a token. */}
-      <div class="mt-2 flex items-center gap-3">
-        <StatusItem cell={cells().checks} title="Checks" />
-        <StatusItem cell={cells().review} title="Review" />
-        <StatusItem cell={cells().merge} title="Merge" />
-        <Show when={gated()}>
-          <StatusItem cell={gateCell()} title="Gate" />
-        </Show>
-      </div>
-
-      {/* Actions */}
-      <div class="mt-2 flex items-center justify-end gap-1">
+        </p>
         <Tooltip openDelay={200}>
           <TooltipTrigger
             as="button"
             type="button"
-            class="focus-ring flex size-6 items-center justify-center rounded text-foreground-dim hover:bg-hover hover:text-foreground-subtle"
+            class="focus-ring flex size-5 shrink-0 items-center justify-center rounded-md text-[11px] text-foreground-dim hover:bg-hover hover:text-foreground"
             aria-label="Open pull request on GitHub"
             onClick={() => openExternal(props.pr.url)}
           >
-            <span aria-hidden="true" class="text-[11px]">
-              ↗
-            </span>
+            <span aria-hidden="true">↗</span>
           </TooltipTrigger>
           <TooltipPortal>
             <TooltipContent>Open on GitHub</TooltipContent>
           </TooltipPortal>
         </Tooltip>
+      </div>
+      <p
+        class="mt-0.5 truncate px-2 text-[10px] text-foreground-dim"
+        title={`${props.pr.headRefName} → ${props.pr.baseRefName}${
+          props.pr.author ? ` · by ${props.pr.author}` : ""
+        }`}
+      >
+        {props.pr.isDraft ? "Draft · " : ""}into {props.pr.baseRefName} · updated{" "}
+        {formatAge(props.pr.updatedAt)} ago
+      </p>
+
+      <div class="mt-2 flex flex-col">
+        <Show
+          when={groups().length > 0}
+          fallback={<StatusRow title="Checks" cell={cells().checks} />}
+        >
+          <StatusRow
+            title="Checks"
+            cell={cells().checks}
+            open={checksOpen()}
+            onToggle={toggleChecks}
+          />
+          <Show when={checksOpen()}>
+            <ul class="flex flex-col">
+              <For each={groups()}>{(group) => <CheckGroupRow group={group} />}</For>
+            </ul>
+          </Show>
+        </Show>
+        <StatusRow title="Review" cell={cells().review} />
+        <StatusRow title="Merge" cell={cells().merge} />
+        {/* The review gate: background reviewers, not panes. */}
+        <Show when={gated()}>
+          <StatusRow title="Gate" cell={gateCell()} open={gateOpen()} onToggle={toggleGate} />
+          <Show when={gateOpen()}>
+            <GateBody path={props.path} gate={gate()} />
+          </Show>
+        </Show>
+      </div>
+
+      <div class="mt-2 px-2">
         <Tooltip openDelay={200}>
           <TooltipTrigger
             as="button"
             type="button"
-            class="focus-ring flex min-w-0 items-center gap-1 rounded border border-border-subtle bg-surface-raised px-2 py-0.5 font-mono text-[10px] text-foreground hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+            class="focus-ring flex h-7 w-full items-center justify-center gap-1 rounded-lg text-[11px] font-medium transition-colors disabled:cursor-not-allowed"
+            classList={{
+              "bg-primary text-primary-foreground hover:bg-primary/90": !action().disabled,
+              "border border-border text-foreground-dim": action().disabled,
+            }}
             disabled={action().disabled}
             onClick={() => props.onMerge()}
           >
             <span class="truncate">{action().label}</span>
             <Show when={!action().disabled}>
-              <span class="text-foreground-dim" aria-hidden="true">
-                ▾
-              </span>
+              <span aria-hidden="true">▾</span>
             </Show>
           </TooltipTrigger>
           <TooltipPortal>
@@ -839,18 +671,6 @@ const PrDetail: Component<{
           </TooltipPortal>
         </Tooltip>
       </div>
-
-      {/* The review gate: background reviewers, not panes. */}
-      <Show when={gated()}>
-        <GateSection path={props.path} gate={gate()} />
-      </Show>
-
-      {/* Checks, grouped by workflow. */}
-      <Show when={groups().length > 0}>
-        <ul class="mt-2.5 flex flex-col border-t border-border-subtle pt-1.5">
-          <For each={groups()}>{(group) => <CheckGroupRow group={group} />}</For>
-        </ul>
-      </Show>
     </section>
   );
 };
@@ -868,12 +688,14 @@ export const GithubView: Component<GithubViewProps> = (props) => {
       .filter((p) => p.number !== own)
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   });
+  const failingPrs = createMemo(
+    () => otherPrs().filter((p) => prNumberClass(p) === "text-destructive").length,
+  );
 
   const [mergeOpen, setMergeOpen] = createSignal(false);
   const [deleteOffer, setDeleteOffer] = createSignal(false);
 
-  // Newest deployment first; this branch's own deployments are tinted in the
-  // unfolded history so "is my branch on dev yet" needs no reading.
+  // Newest deployment first.
   const deployments = createMemo<DeploymentEnv[]>(() =>
     [...deploymentsForProject(props.projectSlug)].sort(
       (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
@@ -893,100 +715,98 @@ export const GithubView: Component<GithubViewProps> = (props) => {
             : undefined;
 
   return (
-    <div class="flex flex-col pb-2">
+    <div class="flex flex-col gap-1 pb-2">
+      {/* Deployments lead the view as the repo's standing: one line per
+          environment, always shown. Absent when the repo has none. */}
+      <Show when={deployments().length > 0}>
+        <ul class="flex flex-col px-1 pt-1" aria-label="Deployments">
+          <For each={deployments()}>
+            {(env) => (
+              <li>
+                <Row
+                  flush
+                  bucket={env.bucket}
+                  name={env.environment}
+                  detail={env.ref ? `from ${env.ref}` : undefined}
+                  trailing={formatAge(env.updatedAt)}
+                  url={env.environmentUrl ?? env.logUrl}
+                  hint={`Deployment to ${env.environment} · ${env.state.toLowerCase()}${
+                    env.sha ? ` · ${env.sha}` : ""
+                  }${env.message ? `\n${env.message}` : ""}`}
+                />
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
       <Show
         when={!loading()}
-        fallback={<p class="px-2 py-2 text-[11px] text-foreground-dim">Loading…</p>}
+        fallback={<p class="px-3 py-2 text-[11px] text-foreground-dim">Loading…</p>}
       >
-        {/* This branch's pull request, in full. */}
-        <Show when={pr()}>
+        {/* This branch's pull request. */}
+        <Show
+          when={pr()}
+          fallback={
+            <p class="px-3 pb-1 pt-2 text-[11px] text-foreground-dim">
+              No pull request for this branch
+            </p>
+          }
+        >
           {(p) => (
-            <PrDetail
-              pr={p()}
-              path={props.worktree.path}
-              status={props.status}
-              onMerge={() => setMergeOpen(true)}
-            />
+            <PrDetail pr={p()} path={props.worktree.path} onMerge={() => setMergeOpen(true)} />
           )}
         </Show>
 
-        {/* Every other open PR of the repo. */}
-        <section class="px-1 py-1" classList={{ "border-t border-border-subtle": pr() !== null }}>
-          <Show
-            when={otherPrs().length > 0}
-            fallback={
-              <p class="px-1 py-1 font-mono text-[10px] text-foreground-dim">
-                {pr() ? "No other open pull requests" : "No open pull requests"}
-              </p>
+        {/* Every other open PR of the repo: one line until opened. On the base
+            row, which has no pull request of its own, it starts open. */}
+        <Show when={otherPrs().length > 0}>
+          <Section
+            title={pr() ? "Other pull requests" : "Pull requests"}
+            openByDefault={props.isMain && pr() === null}
+            summary={
+              <>
+                <Show when={failingPrs() > 0}>
+                  <span class="text-destructive">{failingPrs()} failing</span>
+                </Show>
+                <span>{otherPrs().length}</span>
+              </>
             }
           >
-            <div class="flex items-center gap-1.5 px-1 py-1 font-mono text-[9px] uppercase tracking-wide text-foreground-dim">
-              <span>{pr() ? "Other pull requests" : "Pull requests"}</span>
-              <span>{otherPrs().length}</span>
-            </div>
             <ul class="flex flex-col">
               <For each={otherPrs()}>{(row) => <PrRow pr={row} />}</For>
             </ul>
-          </Show>
-        </section>
+          </Section>
+        </Show>
       </Show>
 
-      {/* Deployments: every environment, newest first, like the GitHub repo
-          sidebar. A spinner marks one still running. Absent when the repo has
-          none. */}
-      <Show when={deployments().length > 0}>
-        <section class="border-t border-border-subtle px-1 py-1">
-          <div class="flex items-center gap-1.5 px-1 py-1 font-mono text-[9px] uppercase tracking-wide text-foreground-dim">
-            <span>Deployments</span>
-            <span>{deployments().length}</span>
-          </div>
-          <ul class="flex flex-col">
-            <For each={deployments()}>
-              {(env) => (
-                <li>
-                  <Row
-                    bucket={env.bucket}
-                    name={env.environment}
-                    detail={[env.ref, env.sha].filter(Boolean).join(" · ")}
-                    trailing={formatAge(env.updatedAt)}
-                    url={env.environmentUrl ?? env.logUrl}
-                    highlight={env.ref === props.worktree.branch}
-                    hint={`${env.environment} · ${env.state.toLowerCase()}${
-                      env.message ? `\n${env.message}` : ""
-                    }`}
-                  />
-                </li>
-              )}
-            </For>
-          </ul>
-        </section>
-      </Show>
-
-      {/* Latest release, history on click. Absent when the repo has none. */}
+      {/* Releases: the header names the newest. Absent when the repo has none. */}
       <Show when={releases()[0]}>
         {(latest) => (
-          <LatestSection
-            kind="release"
-            hint={`${latest().tagName}${latest().name && latest().name !== latest().tagName ? ` · ${latest().name}` : ""}${
-              releases().length > 1 ? `\n${releases().length - 1} older — click to unfold` : ""
-            }`}
-            latest={{
-              bucket: latest().isLatest ? "pass" : "skipped",
-              name: latest().tagName,
-              detail: releaseDetail(latest()),
-              age: formatAge(latest().publishedAt),
-              url: latest().url,
-            }}
-            history={releases()
-              .slice(1)
-              .map((r) => ({
-                bucket: undefined,
-                name: r.tagName,
-                detail: releaseDetail(r),
-                age: formatAge(r.publishedAt),
-                url: r.url,
-              }))}
-          />
+          <Section
+            title="Releases"
+            openByDefault={false}
+            summary={
+              <span class="truncate">
+                {latest().tagName} · {formatAge(latest().publishedAt)}
+              </span>
+            }
+          >
+            <ul class="flex flex-col">
+              <For each={releases()}>
+                {(r) => (
+                  <li>
+                    <Row
+                      bucket={r.isLatest ? "pass" : "skipped"}
+                      name={r.tagName}
+                      detail={releaseDetail(r)}
+                      trailing={formatAge(r.publishedAt)}
+                      url={r.url}
+                    />
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Section>
         )}
       </Show>
 

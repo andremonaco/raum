@@ -5,7 +5,11 @@
 //! GraphQL query return, so a change in how raum normalises them shows up as a
 //! failing assertion rather than as an empty section in the UI.
 
-use super::gh::{self, GhOut};
+use std::time::Duration;
+
+use super::gh::{self, GhFailure, GhOut};
+use super::pace;
+use super::pr_batch::{self, GitConfig, HeadState, Lookup};
 use super::pr_service::{
     PUSH_FOLLOW_TICKS, TICK_HOT, TICK_IDLE, TICK_SETTLED, follow_push, tick_for, transitions,
 };
@@ -436,9 +440,12 @@ fn tick_follows_the_pull_request_state() {
 
 #[test]
 fn checks_turning_green_and_breaking_are_both_reported() {
+    // Three sightings of one pull request as its checks move.
     let pending = parse_pr(PR_VIEW_PENDING);
-    let passing = parse_pr(PR_VIEW_PASSING);
-    let failing = parse_pr(PR_VIEW_FAILING);
+    let mut passing = parse_pr(PR_VIEW_PASSING);
+    passing.number = pending.number;
+    let mut failing = parse_pr(PR_VIEW_FAILING);
+    failing.number = pending.number;
 
     assert_eq!(
         transitions(&pending, &passing),
@@ -482,6 +489,25 @@ fn review_and_merge_edges_are_reported() {
     );
     // A PR that was already merged doesn't announce itself again.
     assert!(transitions(&merged, &merged).is_empty());
+}
+
+/// After a branch switch the previous sighting is a different pull request:
+/// a red PR followed by someone else's green one is not "checks passed", and
+/// an open one followed by a merged one is not "merged".
+#[test]
+fn edges_are_only_reported_between_sightings_of_the_same_pull_request() {
+    let pending = parse_pr(PR_VIEW_PENDING); // #44
+    let passing = parse_pr(PR_VIEW_PASSING); // #42
+    assert!(transitions(&pending, &passing).is_empty());
+
+    let mut merged_elsewhere = passing.clone();
+    merged_elsewhere.state = "MERGED".to_string();
+    assert!(transitions(&pending, &merged_elsewhere).is_empty());
+
+    // The same number keeps reporting as before.
+    let mut same = pending.clone();
+    same.state = "MERGED".to_string();
+    assert_eq!(transitions(&pending, &same), vec![PrTransitionKind::Merged]);
 }
 
 /* ---------- gh plumbing ---------- */
@@ -804,4 +830,618 @@ fn a_push_is_followed_until_the_pull_request_changes() {
     assert_eq!(follow_push(3, true, TICK_SETTLED), (0, TICK_SETTLED));
     // The budget ends on its own.
     assert_eq!(follow_push(1, false, TICK_IDLE), (0, TICK_HOT));
+}
+
+/* ---------- batched pull-request query ---------- */
+
+/// One `PullRequest` node as the batched GraphQL query returns it: a running
+/// and a queued check run (GitHub sends `null` timestamps and conclusion), a
+/// skipped one, and two commit statuses, one with no target URL.
+const GQL_PR_PENDING: &str = r#"{
+  "number": 42,
+  "title": "Coalesce PTY output",
+  "url": "https://github.com/acme/raum/pull/42",
+  "state": "OPEN",
+  "isDraft": false,
+  "author": { "__typename": "User", "login": "andre" },
+  "baseRefName": "main",
+  "headRefName": "feat/coalesce",
+  "headRefOid": "1111111111111111111111111111111111111111",
+  "isCrossRepository": false,
+  "reviewDecision": null,
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "BLOCKED",
+  "updatedAt": "2026-09-16T10:00:00Z",
+  "commits": { "totalCount": 3 },
+  "statusCheckRollup": { "nodes": [ { "commit": { "statusCheckRollup": { "contexts": {
+    "pageInfo": { "hasNextPage": false },
+    "nodes": [
+      { "__typename": "CheckRun", "name": "test", "status": "IN_PROGRESS", "conclusion": null,
+        "startedAt": "2026-09-16T09:50:00Z", "completedAt": null,
+        "detailsUrl": "https://github.com/acme/raum/actions/runs/1/job/2",
+        "checkSuite": { "workflowRun": { "workflow": { "name": "CI" } } } },
+      { "__typename": "CheckRun", "name": "lint", "status": "QUEUED", "conclusion": null,
+        "startedAt": null, "completedAt": null, "detailsUrl": null,
+        "checkSuite": { "workflowRun": null } },
+      { "__typename": "CheckRun", "name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED",
+        "startedAt": "2026-09-16T09:49:00Z", "completedAt": "2026-09-16T09:49:01Z",
+        "detailsUrl": "https://github.com/acme/raum/actions/runs/1/job/3",
+        "checkSuite": { "workflowRun": { "workflow": { "name": "CI" } } } },
+      { "__typename": "StatusContext", "context": "license/cla", "state": "SUCCESS",
+        "targetUrl": "https://cla.example/1", "createdAt": "2026-09-16T09:48:00Z" },
+      { "__typename": "StatusContext", "context": "raum/review-gate", "state": "PENDING",
+        "targetUrl": null, "createdAt": "2026-09-16T09:51:00Z" }
+    ] } } } } ] }
+}"#;
+
+/// The same pull request as `gh pr view --json …` exports it (shape verified
+/// against gh 2.93): `null` check-run timestamps become Go's zero time, a
+/// missing conclusion or URL an empty string, a status context's `startedAt`
+/// is its `createdAt` and carries no description, `reviewDecision` is `""`,
+/// and `commits` is the commit list itself.
+const GH_PR_PENDING: &str = r#"{
+  "number": 42,
+  "title": "Coalesce PTY output",
+  "url": "https://github.com/acme/raum/pull/42",
+  "state": "OPEN",
+  "isDraft": false,
+  "author": { "id": "U_1", "is_bot": false, "login": "andre", "name": "André" },
+  "baseRefName": "main",
+  "headRefName": "feat/coalesce",
+  "headRefOid": "1111111111111111111111111111111111111111",
+  "reviewDecision": "",
+  "mergeable": "MERGEABLE",
+  "mergeStateStatus": "BLOCKED",
+  "updatedAt": "2026-09-16T10:00:00Z",
+  "commits": [ { "oid": "a" }, { "oid": "b" }, { "oid": "c" } ],
+  "statusCheckRollup": [
+    { "__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "IN_PROGRESS",
+      "conclusion": "", "startedAt": "2026-09-16T09:50:00Z",
+      "completedAt": "0001-01-01T00:00:00Z",
+      "detailsUrl": "https://github.com/acme/raum/actions/runs/1/job/2" },
+    { "__typename": "CheckRun", "name": "lint", "workflowName": "", "status": "QUEUED",
+      "conclusion": "", "startedAt": "0001-01-01T00:00:00Z",
+      "completedAt": "0001-01-01T00:00:00Z", "detailsUrl": "" },
+    { "__typename": "CheckRun", "name": "docs", "workflowName": "CI", "status": "COMPLETED",
+      "conclusion": "SKIPPED", "startedAt": "2026-09-16T09:49:00Z",
+      "completedAt": "2026-09-16T09:49:01Z",
+      "detailsUrl": "https://github.com/acme/raum/actions/runs/1/job/3" },
+    { "__typename": "StatusContext", "context": "license/cla", "state": "SUCCESS",
+      "targetUrl": "https://cla.example/1", "startedAt": "2026-09-16T09:48:00Z" },
+    { "__typename": "StatusContext", "context": "raum/review-gate", "state": "PENDING",
+      "targetUrl": "", "startedAt": "2026-09-16T09:51:00Z" }
+  ]
+}"#;
+
+/// `gh` exports a time GitHub reports as null as Go's zero time. A queued
+/// check must read as not started and a running one as not finished.
+#[test]
+fn zero_time_check_timestamps_read_as_unset() {
+    let pr = parse_pr(GH_PR_PENDING);
+    let by_name = |name: &str| pr.checks.iter().find(|c| c.name == name).unwrap();
+
+    let running = by_name("test");
+    assert_eq!(running.started_at.as_deref(), Some("2026-09-16T09:50:00Z"));
+    assert!(running.completed_at.is_none());
+
+    let queued = by_name("lint");
+    assert!(queued.started_at.is_none());
+    assert!(queued.completed_at.is_none());
+
+    let done = by_name("docs");
+    assert_eq!(done.completed_at.as_deref(), Some("2026-09-16T09:49:01Z"));
+}
+
+/// A whole batched answer for five branches of `acme/raum`.
+fn batch_fixture() -> String {
+    format!(
+        r#"{{ "data": {{ "repository": {{
+  "defaultBranchRef": {{ "name": "main" }},
+  "h0": {{ "nodes": [
+    {GQL_PR_PENDING},
+    {{ "number": 30, "title": "First try", "url": "https://github.com/acme/raum/pull/30",
+       "state": "CLOSED", "isDraft": false, "author": {{ "__typename": "User", "login": "andre" }},
+       "baseRefName": "main", "headRefName": "feat/coalesce",
+       "headRefOid": "0000000000000000000000000000000000000030", "isCrossRepository": false,
+       "reviewDecision": null, "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",
+       "updatedAt": "2026-09-01T10:00:00Z", "commits": {{ "totalCount": 1 }},
+       "statusCheckRollup": {{ "nodes": [] }} }}
+  ] }},
+  "h1": {{ "nodes": [
+    {{ "number": 50, "title": "Fork main", "url": "https://github.com/acme/raum/pull/50",
+       "state": "OPEN", "isDraft": false, "author": {{ "__typename": "User", "login": "someone" }},
+       "baseRefName": "main", "headRefName": "main",
+       "headRefOid": "0000000000000000000000000000000000000050", "isCrossRepository": true,
+       "reviewDecision": "REVIEW_REQUIRED", "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED",
+       "updatedAt": "2026-09-15T10:00:00Z", "commits": {{ "totalCount": 2 }},
+       "statusCheckRollup": {{ "nodes": [ {{ "commit": {{ "statusCheckRollup": null }} }} ] }} }},
+    {{ "number": 10, "title": "Old main PR", "url": "https://github.com/acme/raum/pull/10",
+       "state": "MERGED", "isDraft": false, "author": {{ "__typename": "User", "login": "andre" }},
+       "baseRefName": "release", "headRefName": "main",
+       "headRefOid": "0000000000000000000000000000000000000010", "isCrossRepository": false,
+       "reviewDecision": "APPROVED", "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",
+       "updatedAt": "2026-01-01T10:00:00Z", "commits": {{ "totalCount": 9 }},
+       "statusCheckRollup": {{ "nodes": [] }} }}
+  ] }},
+  "h2": {{ "nodes": [] }},
+  "h3": {{ "nodes": [
+    {{ "number": 61, "title": "chore(release): v1", "url": "https://github.com/acme/raum/pull/61",
+       "state": "MERGED", "isDraft": false,
+       "author": {{ "__typename": "Bot", "login": "github-actions" }},
+       "baseRefName": "main", "headRefName": "release/v1",
+       "headRefOid": "0000000000000000000000000000000000000061", "isCrossRepository": false,
+       "reviewDecision": null, "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",
+       "updatedAt": "2026-09-10T10:00:00Z", "commits": {{ "totalCount": 124 }},
+       "statusCheckRollup": {{ "nodes": [ {{ "commit": {{ "statusCheckRollup": null }} }} ] }} }},
+    {{ "number": 60, "title": "chore(release): v1 (old)", "url": "https://github.com/acme/raum/pull/60",
+       "state": "CLOSED", "isDraft": false,
+       "author": {{ "__typename": "Bot", "login": "github-actions" }},
+       "baseRefName": "main", "headRefName": "release/v1",
+       "headRefOid": "0000000000000000000000000000000000000060", "isCrossRepository": false,
+       "reviewDecision": null, "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",
+       "updatedAt": "2026-09-09T10:00:00Z", "commits": {{ "totalCount": 1 }},
+       "statusCheckRollup": {{ "nodes": [] }} }}
+  ] }},
+  "h4": {{ "nodes": [
+    {{ "number": 70, "title": "Typo", "url": "https://github.com/acme/raum/pull/70",
+       "state": "OPEN", "isDraft": false, "author": {{ "__typename": "User", "login": "drive-by" }},
+       "baseRefName": "main", "headRefName": "patch-1",
+       "headRefOid": "0000000000000000000000000000000000000070", "isCrossRepository": true,
+       "reviewDecision": null, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+       "updatedAt": "2026-09-14T10:00:00Z", "commits": {{ "totalCount": 1 }},
+       "statusCheckRollup": {{ "nodes": [ {{ "commit": {{ "statusCheckRollup": {{ "contexts": {{
+         "pageInfo": {{ "hasNextPage": false }},
+         "nodes": [ {{ "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                       "conclusion": "FAILURE", "startedAt": "2026-09-14T09:00:00Z",
+                       "completedAt": "2026-09-14T09:05:00Z", "detailsUrl": null,
+                       "checkSuite": null }} ] }} }} }} }} ] }} }},
+    {{ "number": 65, "title": "Our patch-1", "url": "https://github.com/acme/raum/pull/65",
+       "state": "CLOSED", "isDraft": true, "author": null,
+       "baseRefName": "main", "headRefName": "patch-1",
+       "headRefOid": "0000000000000000000000000000000000000065", "isCrossRepository": false,
+       "reviewDecision": null, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+       "updatedAt": "2026-08-14T10:00:00Z", "commits": {{ "totalCount": 2 }},
+       "statusCheckRollup": {{ "nodes": [ {{ "commit": {{ "statusCheckRollup": {{ "contexts": {{
+         "pageInfo": {{ "hasNextPage": false }},
+         "nodes": [ {{ "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                       "conclusion": "FAILURE", "startedAt": "2026-08-14T09:00:00Z",
+                       "completedAt": "2026-08-14T09:05:00Z",
+                       "detailsUrl": "https://github.com/acme/raum/actions/runs/7",
+                       "checkSuite": {{ "workflowRun": {{ "workflow": {{ "name": "CI" }} }} }} }} ] }} }} }} }} ] }} }}
+  ] }}
+}} }} }}"#
+    )
+}
+
+fn batch_answer() -> pr_batch::BatchAnswer {
+    pr_batch::parse_batch(&batch_fixture(), 5).expect("batch fixture must parse")
+}
+
+fn pick(answer: &pr_batch::BatchAnswer, i: usize, head: &str) -> Option<PullRequest> {
+    pr_batch::select_pr(
+        answer.heads[i].clone(),
+        head,
+        None,
+        answer.default_branch.as_deref(),
+    )
+    .map(pr_batch::GqlPr::into_pull_request)
+}
+
+/// The whole point of the batch: the UI, the notifications and the review
+/// gate must not be able to tell which path a value came from.
+#[test]
+fn a_batched_pull_request_equals_what_gh_pr_view_exports() {
+    let batched = serde_json::from_str::<pr_batch::GqlPr>(GQL_PR_PENDING)
+        .expect("GraphQL fixture must parse")
+        .into_pull_request();
+    assert_eq!(batched, parse_pr(GH_PR_PENDING));
+
+    assert_eq!(batched.rollup, CheckBucket::Pending);
+    assert_eq!(batched.commit_count, 3);
+    assert!(batched.review_decision.is_none());
+    let lint = batched.checks.iter().find(|c| c.name == "lint").unwrap();
+    assert_eq!(lint.bucket, CheckBucket::Pending);
+    assert!(lint.workflow.is_none() && lint.url.is_none());
+    let gate = batched
+        .checks
+        .iter()
+        .find(|c| c.name == "raum/review-gate")
+        .unwrap();
+    assert!(gate.url.is_none() && gate.description.is_none());
+}
+
+#[test]
+fn batch_selection_follows_gh_pr_view() {
+    let answer = batch_answer();
+    assert_eq!(answer.default_branch.as_deref(), Some("main"));
+
+    // The open PR wins over the older closed one from the same branch.
+    let coalesce = pick(&answer, 0, "feat/coalesce").unwrap();
+    assert_eq!(coalesce.number, 42);
+    assert_eq!(coalesce.state, "OPEN");
+
+    // The default branch: a fork's open PR never matches, and a merged one
+    // does not count there.
+    assert!(pick(&answer, 1, "main").is_none());
+
+    // A branch nobody opened a PR for.
+    assert!(pick(&answer, 2, "fix/flake").is_none());
+
+    // A fork PR with the same branch name is skipped; our own closed draft is
+    // still this branch's pull request, as with gh.
+    let patch = pick(&answer, 4, "patch-1").unwrap();
+    assert_eq!(patch.number, 65);
+    assert_eq!(patch.state, "CLOSED");
+    assert!(patch.is_draft);
+    assert!(patch.author.is_none(), "a deleted author must not panic");
+    assert_eq!(patch.rollup, CheckBucket::Fail);
+    assert_eq!(patch.checks[0].workflow.as_deref(), Some("CI"));
+}
+
+#[test]
+fn a_merged_pull_request_still_belongs_to_the_branch_and_reads_like_gh() {
+    let answer = batch_answer();
+    let release = pick(&answer, 3, "release/v1").unwrap();
+    // No open PR: the newest one, merged, as gh shows it. The gate forgets it
+    // and the poller can report the merge edge.
+    assert_eq!(release.number, 61);
+    assert_eq!(release.state, "MERGED");
+    // gh exports a bot author as `app/<login>`.
+    assert_eq!(release.author.as_deref(), Some("app/github-actions"));
+    // gh's commit list is one page of 100.
+    assert_eq!(release.commit_count, 100);
+    // A commit without a check rollup: no CI here, neither green nor red.
+    assert!(release.checks.is_empty());
+    assert_eq!(release.rollup, CheckBucket::Skipped);
+
+    let mut open = release.clone();
+    open.state = "OPEN".to_string();
+    assert_eq!(transitions(&open, &release), vec![PrTransitionKind::Merged]);
+}
+
+#[test]
+fn a_base_filter_narrows_the_candidates() {
+    let answer = batch_answer();
+    // `branch.<name>.gh-merge-base` naming another base: no match.
+    assert!(
+        pr_batch::select_pr(
+            answer.heads[0].clone(),
+            "feat/coalesce",
+            Some("release"),
+            answer.default_branch.as_deref()
+        )
+        .is_none()
+    );
+    // Off the default branch, a merged PR into the named base matches.
+    let old = pr_batch::select_pr(answer.heads[1].clone(), "main", Some("release"), None).unwrap();
+    assert_eq!(old.number, 10);
+}
+
+#[test]
+fn more_checks_than_a_page_are_left_to_gh_pr_view() {
+    let truncated = GQL_PR_PENDING.replace(r#""hasNextPage": false"#, r#""hasNextPage": true"#);
+    let pr: pr_batch::GqlPr = serde_json::from_str(&truncated).unwrap();
+    assert!(pr.checks_truncated());
+    let pr: pr_batch::GqlPr = serde_json::from_str(GQL_PR_PENDING).unwrap();
+    assert!(!pr.checks_truncated());
+}
+
+#[test]
+fn the_batch_query_has_one_alias_per_branch() {
+    let query = pr_batch::batch_query(3);
+    assert!(query.contains("$owner: String!, $repo: String!, $h0: String!"));
+    assert!(query.contains("$h2: String!"));
+    assert!(query.contains("h2: pullRequests(headRefName: $h2"));
+    assert!(!query.contains("$h3"));
+    assert!(query.contains("defaultBranchRef { name }"));
+    assert!(query.contains("fragment pr on PullRequest"));
+    assert!(query.contains("contexts(first: 100)"));
+    // Exactly the fields gh pr view is asked for, never the commit payload.
+    assert!(query.contains("commits { totalCount }"));
+    assert!(!query.contains("authors"));
+}
+
+#[test]
+fn a_broken_batch_answer_is_an_error_not_an_empty_one() {
+    assert!(pr_batch::parse_batch(r#"{ "data": { "repository": null } }"#, 1).is_err());
+    assert!(pr_batch::parse_batch("not json", 1).is_err());
+    let missing =
+        r#"{ "data": { "repository": { "defaultBranchRef": null, "h0": { "nodes": [] } } } }"#;
+    assert!(pr_batch::parse_batch(missing, 2).is_err());
+    // `null` connections and `null` items read as "no PRs".
+    let nulls = r#"{ "data": { "repository": { "defaultBranchRef": null,
+        "h0": null, "h1": { "nodes": null }, "h2": { "nodes": [null] } } } }"#;
+    let answer = pr_batch::parse_batch(nulls, 3).unwrap();
+    assert!(answer.default_branch.is_none());
+    assert!(answer.heads.iter().all(Vec::is_empty));
+}
+
+/* ---------- worktree branch lookup ---------- */
+
+#[test]
+fn head_files_name_the_branch_or_nothing() {
+    assert_eq!(
+        pr_batch::parse_head("ref: refs/heads/feat/coalesce\n"),
+        HeadState::Branch("feat/coalesce".to_string())
+    );
+    assert_eq!(
+        pr_batch::parse_head("1111111111111111111111111111111111111111\n"),
+        HeadState::Detached
+    );
+    assert_eq!(
+        pr_batch::parse_head("ref: refs/remotes/origin/main"),
+        HeadState::Detached
+    );
+    assert_eq!(pr_batch::parse_head(""), HeadState::Unreadable);
+}
+
+#[test]
+fn head_is_read_from_main_and_linked_worktrees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("repo");
+    std::fs::create_dir_all(main.join(".git/worktrees/feat")).unwrap();
+    std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        main.join(".git/worktrees/feat/HEAD"),
+        "ref: refs/heads/feat/x\n",
+    )
+    .unwrap();
+
+    let linked = tmp.path().join("feat");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(
+        linked.join(".git"),
+        format!("gitdir: {}\n", main.join(".git/worktrees/feat").display()),
+    )
+    .unwrap();
+    // A relative pointer resolves against the worktree.
+    let relative = tmp.path().join("rel");
+    std::fs::create_dir_all(&relative).unwrap();
+    std::fs::write(
+        relative.join(".git"),
+        "gitdir: ../repo/.git/worktrees/feat\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        pr_batch::head_of(&main),
+        HeadState::Branch("main".to_string())
+    );
+    assert_eq!(
+        pr_batch::head_of(&linked),
+        HeadState::Branch("feat/x".to_string())
+    );
+    assert_eq!(
+        pr_batch::head_of(&relative),
+        HeadState::Branch("feat/x".to_string())
+    );
+    assert_eq!(
+        pr_batch::head_of(&tmp.path().join("gone")),
+        HeadState::Unreadable
+    );
+}
+
+/// `git config -z --get-regexp` output, as git prints it: lowercase sections
+/// and variables, branch and remote names verbatim.
+fn config(entries: &[(&str, &str)]) -> GitConfig {
+    let mut raw = String::new();
+    for (key, value) in entries {
+        raw.push_str(key);
+        raw.push('\n');
+        raw.push_str(value);
+        raw.push('\0');
+    }
+    GitConfig::parse_z(&raw)
+}
+
+fn batch(head: &str, base: Option<&str>) -> Lookup {
+    Lookup::Batch {
+        head: head.to_string(),
+        base: base.map(str::to_string),
+    }
+}
+
+#[test]
+fn ordinary_branches_are_batched() {
+    let cfg = config(&[
+        ("remote.origin.url", "https://github.com/acme/raum.git"),
+        ("branch.dev.remote", "origin"),
+        ("branch.dev.merge", "refs/heads/dev"),
+        // Created from origin/main and never pushed: gh still looks for the
+        // local name (push.default is simple).
+        ("branch.feat.x.remote", "origin"),
+        ("branch.feat.x.merge", "refs/heads/main"),
+        ("branch.local.remote", "."),
+        ("branch.local.merge", "refs/heads/dev"),
+        ("branch.based.gh-merge-base", "release"),
+    ]);
+    assert!(cfg.base_is_origin());
+    assert_eq!(cfg.lookup("dev"), batch("dev", None));
+    assert_eq!(cfg.lookup("feat.x"), batch("feat.x", None));
+    assert_eq!(cfg.lookup("local"), batch("local", None));
+    assert_eq!(cfg.lookup("never-pushed"), batch("never-pushed", None));
+    assert_eq!(cfg.lookup("based"), batch("based", Some("release")));
+    assert_eq!(GitConfig::parse_z("").lookup("x"), batch("x", None));
+}
+
+#[test]
+fn branches_gh_would_resolve_elsewhere_are_delegated() {
+    let fork = config(&[
+        ("remote.origin.url", "https://github.com/acme/raum.git"),
+        ("remote.fork.url", "https://github.com/me/raum.git"),
+        ("branch.a.pushremote", "fork"),
+        ("branch.b.remote", "fork"),
+        ("branch.b.merge", "refs/heads/b"),
+        ("branch.c.remote", "https://github.com/someone/raum.git"),
+        ("branch.c.merge", "refs/pull/12/head"),
+        ("branch.d.remote", "origin"),
+        ("branch.d.merge", "refs/pull/13/head"),
+    ]);
+    for branch in ["a", "b", "c", "d"] {
+        assert_eq!(fork.lookup(branch), Lookup::Delegate, "{branch}");
+    }
+    // A plain branch next to them is still batched.
+    assert_eq!(fork.lookup("e"), batch("e", None));
+
+    let push_default = config(&[("remote.pushdefault", "fork")]);
+    assert_eq!(push_default.lookup("x"), Lookup::Delegate);
+    let push_origin = config(&[("remote.pushdefault", "origin")]);
+    assert_eq!(push_origin.lookup("x"), batch("x", None));
+
+    // push.default = upstream pushes to the merge ref's name.
+    let upstream = config(&[
+        ("push.default", "upstream"),
+        ("branch.x.remote", "origin"),
+        ("branch.x.merge", "refs/heads/y"),
+        ("branch.z.remote", "origin"),
+        ("branch.z.merge", "refs/heads/z"),
+    ]);
+    assert_eq!(upstream.lookup("x"), Lookup::Delegate);
+    assert_eq!(upstream.lookup("z"), batch("z", None));
+
+    // A push refspec renames what lands on origin.
+    let refspec = config(&[("remote.origin.push", "refs/heads/*:refs/heads/me/*")]);
+    assert_eq!(refspec.lookup("x"), Lookup::Delegate);
+}
+
+#[test]
+fn the_gh_base_repository_must_be_origin_for_the_batch() {
+    let origin_only = config(&[("remote.origin.url", "git@github.com:acme/raum.git")]);
+    assert!(origin_only.base_is_origin());
+    // Another remote with a neutral name does not change gh's pick.
+    let mirror = config(&[
+        ("remote.origin.url", "git@github.com:acme/raum.git"),
+        ("remote.mirror.url", "git@github.com:me/raum.git"),
+    ]);
+    assert!(mirror.base_is_origin());
+    // `upstream` (and `github`) outrank `origin` in gh.
+    for name in ["upstream", "github", "Upstream"] {
+        let key = format!("remote.{name}.url");
+        let cfg = config(&[
+            ("remote.origin.url", "git@github.com:me/raum.git"),
+            (key.as_str(), "git@github.com:acme/raum.git"),
+        ]);
+        assert!(!cfg.base_is_origin(), "{name}");
+    }
+    // `gh repo set-default` decides outright.
+    let set_upstream = config(&[
+        ("remote.origin.url", "git@github.com:me/raum.git"),
+        ("remote.mine.url", "git@github.com:acme/raum.git"),
+        ("remote.mine.gh-resolved", "base"),
+    ]);
+    assert!(!set_upstream.base_is_origin());
+    let set_origin = config(&[
+        ("remote.origin.url", "git@github.com:acme/raum.git"),
+        ("remote.origin.gh-resolved", "base"),
+        ("remote.upstream.url", "git@github.com:other/raum.git"),
+    ]);
+    assert!(set_origin.base_is_origin());
+}
+
+/* ---------- pacing ---------- */
+
+#[test]
+fn failures_back_off_exponentially_up_to_a_ceiling() {
+    assert_eq!(pace::error_backoff(0), pace::BACKOFF_BASE);
+    assert_eq!(pace::error_backoff(1), Duration::from_secs(30));
+    assert_eq!(pace::error_backoff(2), Duration::from_secs(60));
+    assert_eq!(pace::error_backoff(3), Duration::from_secs(120));
+    assert_eq!(pace::error_backoff(5), Duration::from_secs(480));
+    assert_eq!(pace::error_backoff(6), pace::BACKOFF_MAX);
+    assert_eq!(pace::error_backoff(u32::MAX), pace::BACKOFF_MAX);
+}
+
+#[test]
+fn jitter_stays_within_ten_percent() {
+    let tick = Duration::from_secs(100);
+    assert_eq!(pace::jittered(tick, 0.0), tick);
+    assert_eq!(pace::jittered(tick, 1.0), Duration::from_secs(110));
+    assert_eq!(pace::jittered(tick, -1.0), Duration::from_secs(90));
+    // Out-of-range input is clamped, never a negative or doubled tick.
+    assert_eq!(pace::jittered(tick, 7.0), Duration::from_secs(110));
+    for _ in 0..200 {
+        let t = pace::jitter(tick);
+        assert!(t >= Duration::from_secs(90) && t <= Duration::from_secs(110));
+    }
+}
+
+#[test]
+fn a_focus_right_after_a_read_does_not_read_again() {
+    assert!(!pace::focus_is_fresh(None), "never read: read");
+    assert!(pace::focus_is_fresh(Some(Duration::from_secs(3))));
+    assert!(!pace::focus_is_fresh(Some(pace::FOCUS_FRESHNESS)));
+    assert!(!pace::focus_is_fresh(Some(Duration::from_secs(600))));
+}
+
+/* ---------- gh failure classification ---------- */
+
+#[test]
+fn gh_failures_are_classified_from_stderr() {
+    // Primary limits, GraphQL and REST, as gh prints them.
+    for stderr in [
+        "GraphQL: API rate limit already exceeded for user ID 1.",
+        "gh: API rate limit exceeded for user ID 1.",
+        "HTTP 403: API rate limit exceeded for 1.2.3.4. (https://api.github.com/repos/a/b)",
+        "HTTP 429: Too Many Requests (https://api.github.com/graphql)",
+    ] {
+        assert_eq!(
+            gh::classify_failure(stderr),
+            GhFailure::RateLimit,
+            "{stderr}"
+        );
+    }
+    for stderr in [
+        "HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes.",
+        "You have triggered an abuse detection mechanism.",
+    ] {
+        assert_eq!(
+            gh::classify_failure(stderr),
+            GhFailure::SecondaryRateLimit,
+            "{stderr}"
+        );
+    }
+    for stderr in [
+        "HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login",
+        "To get started with GitHub CLI, please run:  gh auth login",
+    ] {
+        assert_eq!(gh::classify_failure(stderr), GhFailure::Auth, "{stderr}");
+    }
+    // A missing scope is a 403 too, and must not pause everything.
+    for stderr in [
+        "HTTP 403: Resource not accessible by integration (https://api.github.com/graphql)",
+        "no pull requests found for branch \"x\"",
+        "gh: Not Found (HTTP 404)",
+    ] {
+        assert_eq!(gh::classify_failure(stderr), GhFailure::Other, "{stderr}");
+    }
+}
+
+#[test]
+fn a_spent_quota_pauses_until_its_reset() {
+    let now = 1_796_206_342;
+    let spent = r#"{ "resources": {
+        "core": { "limit": 5000, "remaining": 4806, "reset": 1796207302, "used": 194 },
+        "graphql": { "limit": 5000, "remaining": 0, "reset": 1796206987, "used": 5000 },
+        "search": { "limit": 30, "remaining": 0, "reset": 1796209999, "used": 30 } } }"#;
+    // GraphQL resets in 645 s; search is not a quota raum spends.
+    assert_eq!(
+        gh::rate_limit_wait(spent, now),
+        Some(Duration::from_secs(645 + 5))
+    );
+
+    // Quota left everywhere: it was a secondary limit, the fixed pause stands.
+    let fine = spent.replace(
+        r#""remaining": 0, "reset": 1796206987"#,
+        r#""remaining": 9, "reset": 1796206987"#,
+    );
+    assert_eq!(gh::rate_limit_wait(&fine, now), None);
+    // A reset already past, or garbage, is no reason to wait.
+    assert_eq!(gh::rate_limit_wait(spent, 1_796_300_000), None);
+    assert_eq!(gh::rate_limit_wait("not json", now), None);
+    // Never more than an hour.
+    let far = r#"{ "resources": { "core": { "remaining": 0, "reset": 1800000000 } } }"#;
+    assert_eq!(
+        gh::rate_limit_wait(far, now),
+        Some(Duration::from_secs(3600))
+    );
 }

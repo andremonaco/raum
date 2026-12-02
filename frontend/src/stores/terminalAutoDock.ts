@@ -20,10 +20,11 @@
  * meaningful (those ids are global; they only matter for visible panes).
  *
  * "Used" per tab = max(backend `lastPrompt.submittedAtMs`, `created_unix` floor,
- * focus stamp from `lib/sessionActivity`, last PTY output). The output channel
- * (`lastOutputBySession`) is read via `untrack` so the scan does NOT recompute
- * on every coalesced PTY chunk — it samples the latest value on each clock tick
- * / layout change instead. This makes a still-producing shell (`tail -f`, a dev
+ * focus stamp from `lib/sessionActivity`, last output). Output recency
+ * (`lastOutputBySession`, from the backend's `output-activity`, at most once a
+ * second per session) is read via `untrack` so the scan does NOT recompute on
+ * every report — it samples the latest value on each clock tick / layout
+ * change instead. This makes a still-producing shell (`tail -f`, a dev
  * server) count as used even though it sends no harness prompt.
  *
  * Guards (uphold the session-visibility invariant — never bury active work):

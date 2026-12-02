@@ -45,18 +45,16 @@ final class GridInteractionTests: XCTestCase {
         aKind: String = "shell",
         a aRect: LayoutRect = LayoutRect(x: 0, y: 0, w: 5000, h: 10000),
         b bRect: LayoutRect = LayoutRect(x: 5000, y: 0, w: 5000, h: 10000),
-        bTabs: [String] = ["tb", "tc"],
-        highlightA: PaneHighlight? = nil
+        bTabs: [String] = ["tb", "tc"]
     ) -> GridSnapshot {
         GridSnapshot(
-            generation: 1,
             bounds: CSSRect(x: 0, y: 100, width: 800, height: 600),
             gap: 6,
             maximized: maximized,
             animate: GridAnimation(durationMs: 160),
             panes: [
                 GridPane(id: "a", rect: aRect, kind: aKind, activeTabId: "ta",
-                         tabs: [GridTab(id: "ta", label: "zsh")], draggable: draggable, highlight: highlightA),
+                         tabs: [GridTab(id: "ta", label: "zsh")], draggable: draggable),
                 GridPane(id: "b", rect: bRect, kind: "claude-code", activeTabId: bTabs.first,
                          tabs: bTabs.map { GridTab(id: $0, sessionId: "s-\($0)", label: $0, renamable: true) },
                          draggable: draggable),
@@ -104,13 +102,13 @@ final class GridInteractionTests: XCTestCase {
         // The pane moved with the pointer: +210 right, +281 down (AppKit y up).
         XCTAssertEqual(a.frame.origin, CGPoint(x: 213, y: -278))
         XCTAssertTrue(a.lifted)
-        XCTAssertEqual(grid.anchorViews.count, 5, "one seam and four edges")
+        XCTAssertTrue(grid.dragExtras.isEmpty, "no grip pills: the card simply floats")
         XCTAssertTrue(events.isEmpty, "nothing is announced before the dwell")
 
         // Held: the landing engages and is announced.
         grid.dwellElapsed(at: t0 + 0.15)
         XCTAssertEqual(types, ["drag-hover"])
-        XCTAssertTrue(grid.anchorViews.isEmpty, "the guides give way once a landing arms")
+        XCTAssertTrue(grid.dragExtras.isEmpty)
 
         // Released before the preview arrived: it still commits.
         XCTAssertTrue(grid.pressEnded(at: CGPoint(x: 410, y: 300), time: t0 + 0.2))
@@ -222,7 +220,7 @@ final class GridInteractionTests: XCTestCase {
         grid.pressMoved(to: CGPoint(x: 770, y: 300))
         XCTAssertTrue(grid.isDragging, "it lifts")
         XCTAssertNil(grid.drag?.target, "but nothing takes it")
-        XCTAssertTrue(grid.anchorViews.isEmpty)
+        XCTAssertTrue(grid.dragExtras.isEmpty)
         grid.pressEnded(at: CGPoint(x: 770, y: 300))
         XCTAssertEqual(types, ["drag-end"])
         XCTAssertEqual(events[0]["committed"] as? Bool, false)
@@ -333,7 +331,7 @@ final class GridInteractionTests: XCTestCase {
         grid.pressMoved(to: CGPoint(x: 600, y: 300), time: t0)
         XCTAssertNil(grid.drag?.tabMode)
         XCTAssertEqual(grid.paneView("b")?.headerView.stripDrag, .away("tc"))
-        XCTAssertEqual(grid.anchorViews.count, 5, "off the strips the guides show")
+        XCTAssertTrue(grid.dragExtras.isEmpty, "off the strips the tab simply floats")
         // Its own pane's left edge: split it.
         grid.pressMoved(to: CGPoint(x: 410, y: 300), time: t0)
         XCTAssertEqual(grid.drag?.tabMode, .detach(DropTarget(pane: "b", zone: .left)))
@@ -428,7 +426,11 @@ final class GridInteractionTests: XCTestCase {
         let a = try XCTUnwrap(grid.paneView("a"))
         let b = try XCTUnwrap(grid.paneView("b"))
         XCTAssertLessThan(grid.subviews.firstIndex(of: a)!, grid.subviews.firstIndex(of: b)!)
-        grid.apply(snapshot(highlightA: .fileDrop))
+        a.setFileDragHover(true)
+        grid.restackNow()
         XCTAssertGreaterThan(grid.subviews.firstIndex(of: a)!, grid.subviews.firstIndex(of: b)!)
+        a.setFileDragHover(false)
+        grid.restackNow()
+        XCTAssertLessThan(grid.subviews.firstIndex(of: a)!, grid.subviews.firstIndex(of: b)!)
     }
 }

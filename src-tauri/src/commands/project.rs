@@ -21,7 +21,7 @@
 //!   `raum_core::store::merge_project_with_raum_toml`.
 //! * `project_list_gitignored(slug)` — walk `root_path` and return a tree
 //!   of files/directories that are covered by `.gitignore` rules, so the UI
-//!   can offer a copy/symlink picker for worktree hydration.
+//!   can offer a per-path copy/symlink/skip picker for worktree hydration.
 
 use std::path::PathBuf;
 
@@ -99,6 +99,9 @@ pub struct ProjectUpdate {
     pub hydration: Option<HydrationManifest>,
     #[serde(default)]
     pub worktree: Option<WorktreeConfig>,
+    /// Keep the persisted post-create hook if the settings form did not edit it.
+    #[serde(default)]
+    pub preserve_post_create_hook: bool,
     #[serde(default)]
     pub agent_defaults: Option<AgentDefaults>,
 }
@@ -183,6 +186,7 @@ impl From<EffectiveProjectConfig> for EffectiveProjectDto {
 /// registration if the new project becomes the selected tab.
 #[tauri::command]
 pub fn project_register(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppHandleState>,
     root_path: String,
     name: String,
@@ -219,6 +223,10 @@ pub fn project_register(
 
     drop(store);
 
+    // If hydration cannot make this project's worktrees runnable by itself,
+    // have an agent propose a setup script now, before the first worktree.
+    crate::commands::worktree_setup::maybe_start(&app, &project.slug, None);
+
     Ok(ProjectListItem::from_project(&project, has_raum_toml))
 }
 
@@ -241,6 +249,13 @@ pub async fn project_set_active<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppHandleState>();
         git_watcher::set_active_project(&app, &state, slug.as_deref());
+        // A project registered before setup scripts existed never went through
+        // the check at registration. Opening it is the next-earliest moment —
+        // well before its next worktree — and the check settles itself after
+        // one run, so later switches cost a few file lookups.
+        if let Some(slug) = slug.as_deref() {
+            crate::commands::worktree_setup::maybe_start(&app, slug, None);
+        }
     })
     .await
     .map_err(|e| format!("project_set_active join: {e}"))
@@ -364,6 +379,9 @@ pub fn project_update<R: Runtime>(
         project.hydration = hydration;
     }
     if let Some(mut worktree) = update.worktree {
+        if update.preserve_post_create_hook {
+            worktree.hooks.post_create = project.worktree.hooks.post_create.take();
+        }
         // Snap pattern to canonical preset (or re-classify a stale strategy)
         // before persisting, so on-disk TOML stays self-consistent.
         worktree.normalize();
@@ -578,24 +596,7 @@ pub struct GitignoreNode {
     pub children: Vec<GitignoreNode>,
 }
 
-/// OS-generated metadata files that clutter the tree and are never useful for
-/// worktree hydration. Checked against the final path component only. Also
-/// used by the worktree file browser (`worktree_list_dir`).
-pub(crate) fn is_noise_filename(name: &str) -> bool {
-    matches!(
-        name,
-        ".DS_Store"
-            | "Thumbs.db"
-            | "ehthumbs.db"
-            | "Desktop.ini"
-            | ".localized"
-            | ".Spotlight-V100"
-            | ".Trashes"
-            | ".fseventsd"
-            | ".AppleDouble"
-            | ".TemporaryItems"
-    ) || name.starts_with("._")
-}
+pub(crate) use raum_hydration::is_noise_filename;
 
 /// Insert a node at the correct position in the tree, creating intermediate
 /// directory nodes as needed. `raw` is the full forward-slashed path; `is_dir`
@@ -707,30 +708,14 @@ pub async fn project_list_gitignored(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        // `--directory` collapses entirely-ignored subtrees (e.g. `node_modules/`)
-        // into a single entry so we never enumerate thousands of files inside them.
-        let output = crate::git::git_bare()
-            .args([
-                "ls-files",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-                "--directory",
-                "--no-empty-directory",
-            ])
-            .current_dir(&root)
-            .output()
-            .map_err(|e| format!("git ls-files: {e}"))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("git ls-files failed: {stderr}"));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(build_tree_from_git_lines(
-            stdout.lines().map(|l| l.to_string()),
-        ))
+        // The same listing the automatic hydration plan is built from: an
+        // entirely-ignored subtree (e.g. `node_modules/`) is a single entry, so
+        // the thousands of files inside it are never enumerated.
+        let entries =
+            raum_hydration::list_ignored(&root).map_err(|e| format!("list gitignored: {e}"))?;
+        Ok(build_tree_from_git_lines(entries.into_iter().map(
+            |(path, is_dir)| if is_dir { format!("{path}/") } else { path },
+        )))
     })
     .await
     .map_err(|e| format!("project_list_gitignored join: {e}"))?

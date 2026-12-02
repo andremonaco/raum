@@ -96,7 +96,6 @@ pub fn cli_install_shim() -> Result<ShimInstall, String> {
 ///
 /// All errors are swallowed; the "Install 'raum' Terminal Command" menu item
 /// remains the manual fallback/repair.
-#[cfg(target_os = "macos")]
 pub(crate) fn auto_install_shim_if_safe() {
     // Homebrew cask owns the `raum` binary on PATH; don't fight it.
     if crate::commands::updater::updater_install_flavor() == "homebrew" {
@@ -130,7 +129,6 @@ pub(crate) fn auto_install_shim_if_safe() {
 /// auto-installer skip a rewrite when the shim is current while still
 /// replacing a stale one — one pointing at a moved bundle, or one written by
 /// an older build whose body lacks the foreground subcommand dispatch.
-#[cfg(target_os = "macos")]
 fn shim_is_current(contents: &str, script: &str) -> bool {
     contents == script
 }
@@ -285,7 +283,6 @@ mod tests {
         assert_eq!(gui.status.code(), Some(0));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn shim_is_current_detects_matching_exe() {
         const EXE: &str = "/Applications/raum.app/Contents/MacOS/raum";

@@ -15,7 +15,7 @@ export const BADGE_MODE_OPTIONS: {
   {
     value: "off",
     label: "Off",
-    description: "Never show a dock or taskbar badge.",
+    description: "Never show a dock badge.",
   },
   {
     value: "critical",
@@ -82,14 +82,14 @@ export const WORKTREE_PRESETS = {
  *  release workflow's `bump-homebrew` job. */
 export const BREW_UPGRADE_COMMAND = "brew upgrade --cask raum";
 
-/** GitHub release page for a given raum version, used as the fallback
- *  "open in browser" target for `.deb` installs. Matches the repo owner +
- *  tag convention baked into `release.yml`. */
+/** GitHub release page for a given raum version, the "View release" target
+ *  for Homebrew installs. Matches the repo owner + tag convention baked into
+ *  `release.yml`. */
 export const releasePageUrl = (version: string): string =>
   `https://github.com/andremonaco/raum/releases/tag/v${version}`;
 
 /** GitHub's "latest release" redirector. Fallback target for the in-app
  *  updater error state — older bundled clients can hit reqwest-level
  *  TLS/proxy/cert failures we can't recover from inside the binary, so
- *  the user always has a working route to grab signed DMG/.deb/AppImage. */
+ *  the user always has a working route to grab the signed DMG. */
 export const LATEST_RELEASE_URL = "https://github.com/andremonaco/raum/releases/latest";

@@ -56,7 +56,7 @@ import {
   DialogPortal,
   DialogTitle,
 } from "../ui/dialog";
-import { worktreeListDir } from "./git-commands";
+import { worktreeFsBrowse, worktreeListDir } from "./git-commands";
 import { RaumLogo } from "./main-branch-picker";
 import { StatusLetter } from "./status-letter";
 import type { FileBrowserProps } from "./types";
@@ -172,10 +172,36 @@ export const FileBrowser: Component<FileBrowserProps> = (props) => {
     ),
   );
 
+  // The watcher only reports changes inside directory levels named here, so a
+  // build in a folder nobody opened costs the webview nothing. Sent when the
+  // loaded set changes (keyed, so a silent refetch of the same levels sends
+  // nothing) and emptied when the worktree changes or the browser goes away.
+  const loadedDirs = createMemo(
+    () => {
+      const loaded: string[] = [];
+      for (const [relPath, state] of dirs()) if (state.entries) loaded.push(relPath);
+      return loaded.sort();
+    },
+    undefined,
+    { equals: (a, b) => a.length === b.length && a.every((dir, i) => dir === b[i]) },
+  );
+  createEffect(() => {
+    const worktreePath = props.worktree.path;
+    void worktreeFsBrowse(worktreePath, loadedDirs()).catch(() => {});
+  });
+  createEffect(
+    on(
+      () => props.worktree.path,
+      (worktreePath) => {
+        onCleanup(() => void worktreeFsBrowse(worktreePath, []).catch(() => {}));
+      },
+    ),
+  );
+
   // Live refresh: the working-tree watcher (worktree/fs_watcher.rs) emits
-  // `worktree-fs-changed` with the dirs whose listings changed — unfiltered
-  // except `.git`, so gitignored files (.env, build output) refresh too,
-  // Finder-style. Refetch every loaded level named in the payload; `dirs:
+  // `worktree-fs-changed` with the loaded dirs whose listings changed.
+  // gitignore is not applied, so ignored files (.env, build output) refresh
+  // too, Finder-style. Refetch every loaded level named in the payload; `dirs:
   // null` means the burst overflowed the payload cap — refetch all loaded.
   // Refetches are silent (old entries stay up while in flight).
   createEffect(() => {
@@ -370,7 +396,7 @@ export const FileBrowser: Component<FileBrowserProps> = (props) => {
       tabIndex={-1}
     >
       <Show when={filterOpen()}>
-        <div class="mb-1 flex items-center gap-1 rounded border border-border-subtle bg-surface-sunken/50 px-1 py-0.5">
+        <div class="mb-1 flex items-center gap-1 rounded-md bg-hover px-1.5 py-0.5">
           <SearchIcon class="size-3 shrink-0 text-foreground-dim" />
           <input
             ref={(el) => (filterInput = el)}

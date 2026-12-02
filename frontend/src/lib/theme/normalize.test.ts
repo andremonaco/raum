@@ -6,7 +6,7 @@ import { normalizeTheme, parseRawTheme } from "./normalize";
 import type { RawThemeJson } from "./types";
 
 describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
-  it("maps Dracula's terminal.* tokens straight into the xterm palette", () => {
+  it("maps Dracula's terminal.* tokens straight into the terminal palette", () => {
     const raw = dracula as RawThemeJson;
     const theme = normalizeTheme(raw, {
       id: "dracula",
@@ -19,13 +19,13 @@ describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
     expect(theme.type).toBe("dark");
 
     // Direct mappings — Dracula sets every terminal.* key explicitly, so the
-    // xterm palette should match the raw JSON without falling through to the
+    // terminal palette should match the raw JSON without falling through to the
     // baseline ANSI table.
     const colors = raw.colors!;
-    expect(theme.xterm.background).toBe(colors["terminal.background"]);
-    expect(theme.xterm.foreground).toBe(colors["terminal.foreground"]);
-    expect(theme.xterm.red).toBe(colors["terminal.ansiRed"]);
-    expect(theme.xterm.brightCyan).toBe(colors["terminal.ansiBrightCyan"]);
+    expect(theme.terminal.background).toBe(colors["terminal.background"]);
+    expect(theme.terminal.foreground).toBe(colors["terminal.foreground"]);
+    expect(theme.terminal.red).toBe(colors["terminal.ansiRed"]);
+    expect(theme.terminal.brightCyan).toBe(colors["terminal.ansiBrightCyan"]);
 
     // Chrome: editor.background drives the workbench background
     expect(theme.chrome.background).toBe(colors["editor.background"]);
@@ -49,9 +49,9 @@ describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
       sourceVersion: "test",
     });
     // No terminal.background → falls back to editor.background
-    expect(theme.xterm.background).toBe("#101010");
+    expect(theme.terminal.background).toBe("#101010");
     // No terminal.ansiRed → falls back to baked-in DARK_ANSI
-    expect(theme.xterm.red).toBe("#cd3131");
+    expect(theme.terminal.red).toBe("#cd3131");
     // chrome.background uses editor.background
     expect(theme.chrome.background).toBe("#101010");
   });

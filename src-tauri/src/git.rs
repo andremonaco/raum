@@ -9,9 +9,13 @@
 //!
 //! Use [`git_cmd`] when the repo is addressed by path (`git -C <path> …`) and
 //! [`git_bare`] when the caller sets `current_dir` itself or runs git against
-//! the inherited cwd.
+//! the inherited cwd. Both are synchronous `std::process::Command`s with no
+//! time limit. [`git_output_timeout`] is the async variant for background
+//! work that must not hang: it is built from [`git_cmd`] (so it inherits the
+//! same environment) and kills git when the ceiling passes.
 
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 /// A bare `git` command with optional locks disabled. The caller supplies the
 /// repo context (`.current_dir(…)`, or the inherited cwd).
@@ -26,4 +30,62 @@ pub(crate) fn git_cmd(path: &str) -> Command {
     let mut cmd = git_bare();
     cmd.args(["-C", path]);
     cmd
+}
+
+/// Run `git -C <path> <args>` asynchronously, capturing stdout and stderr,
+/// with a hard ceiling. A git that hangs (network filesystem, a stuck lock)
+/// is killed when `limit` passes instead of pinning its caller forever.
+///
+/// `Err` means git never produced an exit status (spawn failure or timeout); a
+/// non-zero exit comes back as `Ok` so callers can tell "not a repo" from
+/// "could not ask". Only for read-only commands: a killed writer could leave
+/// a lock file behind.
+pub(crate) async fn git_output_timeout(
+    path: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Result<Output, String> {
+    let mut cmd = tokio::process::Command::from(git_cmd(path));
+    // `kill_on_drop`: the timeout drops the `output()` future, which kills
+    // the child rather than leaving it running unobserved.
+    cmd.args(args).kill_on_drop(true);
+    match tokio::time::timeout(limit, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("git {}: {e}", args.join(" "))),
+        Err(_) => Err(format!("git {} timed out after {limit:?}", args.join(" "))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn git_output_timeout_reports_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        // Not a repository: git runs and exits non-zero — that is `Ok`.
+        let out = git_output_timeout(path, &["status"], Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+    }
+
+    #[tokio::test]
+    async fn git_output_timeout_kills_a_hung_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        // A shell alias that sleeps stands in for a git stuck on a network
+        // filesystem.
+        let started = std::time::Instant::now();
+        let err = git_output_timeout(
+            path,
+            &["-c", "alias.hang=!sleep 20", "hang"],
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

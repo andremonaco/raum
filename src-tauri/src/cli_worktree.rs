@@ -174,7 +174,8 @@ fn create(args: &[String]) -> i32 {
         &mut cb,
     ) {
         Ok(report) => {
-            let followed = !parsed.no_follow && notify_worktree_created(&report.path);
+            let follow = !parsed.no_follow;
+            let followed = notify_worktree_created(&effective.slug, &report.path, follow) && follow;
             if parsed.json {
                 println!("{}", report_json(&report));
             } else {
@@ -184,6 +185,13 @@ fn create(args: &[String]) -> i32 {
                     "  copied: {}  symlinked: {}  skipped: {}",
                     report.copied, report.symlinked, report.skipped
                 );
+                if report.not_cloned > 0 {
+                    println!(
+                        "  not cloned: {} gitignored path(s) could not be cloned \
+                         copy-on-write and are missing from the worktree",
+                        report.not_cloned
+                    );
+                }
                 if !report.hooks_ran.is_empty() {
                     println!("  hooks: {}", report.hooks_ran.join(", "));
                 }
@@ -204,10 +212,12 @@ fn create(args: &[String]) -> i32 {
 }
 
 /// Tell the running raum app that the pane this command runs in created a
-/// worktree, so it can move the pane there. Best effort: outside a raum pane
+/// worktree of `project_slug`. The app moves the pane there when `follow` is
+/// set, and — either way — checks whether the project still needs a worktree
+/// setup script and has an agent propose one. Best effort: outside a raum pane
 /// (no `$RAUM_SESSION` / `$RAUM_EVENT_SOCK`) or with the app gone this is a
 /// no-op. Returns whether the app was told.
-fn notify_worktree_created(path: &Path) -> bool {
+fn notify_worktree_created(project_slug: &str, path: &Path, follow: bool) -> bool {
     use std::io::Write;
 
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -217,7 +227,7 @@ fn notify_worktree_created(path: &Path) -> bool {
     ) else {
         return false;
     };
-    let line = worktree_created_line(&session_id, path);
+    let line = worktree_created_line(&session_id, project_slug, path, follow);
     let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) else {
         return false;
     };
@@ -227,12 +237,21 @@ fn notify_worktree_created(path: &Path) -> bool {
 
 /// The newline-terminated event-socket envelope for
 /// [`raum_hooks::WORKTREE_CREATED_EVENT`].
-fn worktree_created_line(session_id: &str, path: &Path) -> String {
+fn worktree_created_line(
+    session_id: &str,
+    project_slug: &str,
+    path: &Path,
+    follow: bool,
+) -> String {
     let mut line = serde_json::json!({
         "harness": "raum",
         "event": raum_hooks::WORKTREE_CREATED_EVENT,
         "session_id": session_id,
-        "payload": { "path": path.to_string_lossy() },
+        "payload": {
+            "path": path.to_string_lossy(),
+            "project": project_slug,
+            "follow": follow,
+        },
     })
     .to_string();
     line.push('\n');
@@ -388,6 +407,7 @@ fn report_json(r: &CreateReport) -> String {
         "copied": r.copied,
         "symlinked": r.symlinked,
         "skipped": r.skipped,
+        "notCloned": r.not_cloned,
         "hooksRan": r.hooks_ran,
     })
     .to_string()
@@ -431,12 +451,16 @@ mod tests {
 
     #[test]
     fn worktree_created_line_is_a_hook_event() {
-        let line = worktree_created_line("raum-abc", Path::new("/repo-wt/feat"));
+        let line = worktree_created_line("raum-abc", "my-proj", Path::new("/repo-wt/feat"), false);
         assert!(line.ends_with('\n'));
         let ev: raum_hooks::HookEvent = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(ev.event, raum_hooks::WORKTREE_CREATED_EVENT);
         assert_eq!(ev.session_id.as_deref(), Some("raum-abc"));
         assert_eq!(ev.payload["path"], "/repo-wt/feat");
+        // The app needs the project to check for a setup script, and must not
+        // move the pane when the caller passed `--no-follow`.
+        assert_eq!(ev.payload["project"], "my-proj");
+        assert_eq!(ev.payload["follow"], false);
     }
 
     #[test]

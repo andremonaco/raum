@@ -105,7 +105,7 @@ Run `raum session --help` for the full reference.
 
 `raum worktree create` creates git worktrees that honor the user's configured
 worktree settings (placement + branch prefix), apply the project's hydration
-manifest (copy/symlink rules), and run any pre/post-create scripts.
+settings (by default every gitignored path is cloned in), and run any pre/post-create scripts.
 
 ### Create a worktree
 

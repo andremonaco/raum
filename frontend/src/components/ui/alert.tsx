@@ -44,20 +44,6 @@ export const Alert = <T extends ValidComponent = "button">(props: AlertProps<T>)
   );
 };
 
-export type AlertTitleProps = ComponentProps<"div">;
-
-export const AlertTitle = (props: AlertTitleProps) => {
-  const [, rest] = splitProps(props, ["class"]);
-
-  return (
-    <div
-      data-slot="alert-title"
-      class={cx("col-start-2 line-clamp-1 min-h-4 font-medium tracking-tight", props.class)}
-      {...rest}
-    />
-  );
-};
-
 export type AlertDescriptionProps = ComponentProps<"div">;
 
 export const AlertDescription = (props: AlertDescriptionProps) => {

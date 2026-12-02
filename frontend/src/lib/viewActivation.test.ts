@@ -24,7 +24,6 @@ import {
   activeWorktreeStore,
   setActiveWorktree,
 } from "../stores/worktreeStore";
-import { __clearRegistryForTests, registerTerminal } from "./terminalRegistry";
 import { __resetProjectionCacheForTests } from "./scopedProjection";
 import {
   __resetNavigationDiagnosticsForTests,
@@ -120,53 +119,8 @@ function seedTerminals(ids = ["session-a", "session-f", "session-b"]): void {
   );
 }
 
-/** Fire the `onRender` subscribers of one registered surface. */
-const renderTriggers = new Map<string, () => void>();
-
-function renderSurface(tabId: string): void {
-  renderTriggers.get(tabId)?.();
-}
-
-/** Register a fake xterm for each tab so `activateView`'s scheduled DOM focus
- *  has something to call, plus a `data-pane-id` host so the focus actually
- *  lands where `paneOwnsFocus` looks for it. Returns the ordered list of
- *  focused tab ids. */
-function seedRegistry(tabIds: string[]): string[] {
-  const focused: string[] = [];
-  for (const tabId of tabIds) {
-    const host = document.createElement("div");
-    host.setAttribute("data-pane-id", tabId);
-    host.tabIndex = -1;
-    document.body.append(host);
-    const subscribers = new Set<() => void>();
-    renderTriggers.set(tabId, () => {
-      for (const subscriber of subscribers) subscriber();
-    });
-    registerTerminal({
-      paneId: tabId,
-      sessionId: null,
-      kind: "codex",
-      projectSlug: null,
-      worktreeId: null,
-      terminal: {
-        onRender: (callback: () => void) => {
-          subscribers.add(callback);
-          return { dispose: () => subscribers.delete(callback) };
-        },
-      } as never,
-      search: {} as never,
-      revealBufferLine: () => undefined,
-      focus: () => {
-        focused.push(tabId);
-        host.focus();
-      },
-    });
-  }
-  return focused;
-}
-
-/** Drain the scheduled focus callbacks (one animation frame). */
-function flushFocus(): void {
+/** Drain the scheduled settle callbacks (one animation frame). */
+function flushFrame(): void {
   vi.advanceTimersByTime(50);
 }
 
@@ -179,10 +133,8 @@ describe("viewActivation", () => {
     __resetProjectionCacheForTests();
     __resetActiveWorktreeScopesForTests();
     __resetViewActivationForTests();
-    __clearRegistryForTests();
     __resetNavigationDiagnosticsForTests();
     setNavigationDiagnosticsEnabled(true);
-    renderTriggers.clear();
     document.body.innerHTML = "";
     seedProjects();
     seedLayout();
@@ -193,21 +145,19 @@ describe("viewActivation", () => {
     vi.useRealTimers();
   });
 
-  it("commits project, scope and focus, then focuses the target terminal", () => {
-    const focused = seedRegistry(["tab-a", "tab-f", "tab-b"]);
-
+  it("commits project, scope and focus, then settles its record a frame later", () => {
     activateView({ projectSlug: "beta", source: "mouse" });
 
     expect(activeProjectSlug()).toBe("beta");
     expect(focusedPaneId()).toBe("cell-b");
-    expect(focused).toEqual([]);
-    flushFocus();
-    expect(focused).toEqual(["tab-b"]);
+    expect(snapshotNavigationDiagnostics().inFlight).toHaveLength(1);
+    flushFrame();
+    const { completed, inFlight } = snapshotNavigationDiagnostics();
+    expect(inFlight).toEqual([]);
+    expect(completed.map((record) => record.result)).toEqual(["complete"]);
   });
 
-  it("focuses only the newest target across a rapid A→B→C burst", () => {
-    const focused = seedRegistry(["tab-a", "tab-f", "tab-b"]);
-
+  it("settles only the newest target across a rapid A→B→C burst", () => {
     activateView({
       projectSlug: "alpha",
       scope: { mode: "worktree", path: ALPHA_MAIN },
@@ -223,10 +173,15 @@ describe("viewActivation", () => {
     expect(third).toBeGreaterThan(second);
     expect(currentNavigationGeneration()).toBe(third);
 
-    flushFocus();
+    flushFrame();
     // The first two activations' scheduled callbacks ran too, but each saw a
-    // newer generation and bowed out — only C's focus lands.
-    expect(focused).toEqual(["tab-b"]);
+    // newer generation and bowed out — only C's record reaches focus-ready.
+    const { completed } = snapshotNavigationDiagnostics();
+    expect(completed.map((record) => record.milestones["focus-ready"] !== undefined)).toEqual([
+      false,
+      false,
+      true,
+    ]);
     expect(focusedPaneId()).toBe("cell-b");
   });
 
@@ -312,8 +267,7 @@ describe("viewActivation", () => {
     expect(focusedPaneId()).toBe("cell-a");
   });
 
-  it("makes no focus attempt for an empty scope", () => {
-    const focused = seedRegistry(["tab-a", "tab-f", "tab-b"]);
+  it("leaves the focus alone for an empty scope", () => {
     setFocusedPaneId("cell-a");
 
     activateView({
@@ -327,10 +281,11 @@ describe("viewActivation", () => {
       mode: "worktree",
       path: "/tmp/alpha-empty",
     });
-    // Focus is left exactly where it was; nothing is focused in the DOM.
+    // Focus is left exactly where it was, and the record is done at once.
     expect(focusedPaneId()).toBe("cell-a");
-    flushFocus();
-    expect(focused).toEqual([]);
+    const { completed } = snapshotNavigationDiagnostics();
+    expect(completed.map((record) => record.result)).toEqual(["complete"]);
+    expect(completed[0].milestones["focus-ready"]).toBeUndefined();
   });
 
   it("distinguishes an explicit All Worktrees scope from an omitted one", () => {
@@ -363,7 +318,6 @@ describe("viewActivation", () => {
   });
 
   it("resolves a notification-style session target in another project and scope", () => {
-    const focused = seedRegistry(["tab-a", "tab-f", "tab-b"]);
     activateView({
       projectSlug: "alpha",
       scope: { mode: "worktree", path: ALPHA_MAIN },
@@ -381,10 +335,6 @@ describe("viewActivation", () => {
     expect(activeProjectSlug()).toBe("alpha");
     expect(focusedPaneId()).toBe("cell-f");
     expect(runtimeLayoutStore.panes["cell-f"].activeTabId).toBe("tab-f");
-    // Only the newest activation's scheduled focus survives the generation
-    // check — the first one was superseded before the frame ran.
-    flushFocus();
-    expect(focused).toEqual(["tab-f"]);
   });
 
   it("activates the tab named by a session target", () => {
@@ -413,8 +363,6 @@ describe("viewActivation", () => {
   });
 
   it("records one diagnostics record per intent, superseding the ones it replaced", () => {
-    seedRegistry(["tab-a", "tab-f", "tab-b"]);
-
     activateView({
       projectSlug: "alpha",
       scope: { mode: "worktree", path: ALPHA_MAIN },
@@ -427,8 +375,7 @@ describe("viewActivation", () => {
     });
     activateView({ projectSlug: "beta", source: "keyboard" });
 
-    flushFocus();
-    renderSurface("tab-b");
+    flushFrame();
 
     const { completed } = snapshotNavigationDiagnostics();
     expect(completed.map((record) => record.result)).toEqual([
@@ -441,35 +388,29 @@ describe("viewActivation", () => {
     expect(current.source).toBe("keyboard");
     expect(current.target).toMatchObject({ projectSlug: "beta", cellId: "cell-b" });
     expect(Object.keys(current.milestones).sort()).toEqual([
-      "all-visible-rendered",
       "focus-ready",
       "handler",
       "selection-committed",
-      "target-rendered",
     ]);
   });
 
   it("marks focus-ready only for the activation that still owns the generation", () => {
-    seedRegistry(["tab-a", "tab-f", "tab-b"]);
-
     activateView({
       projectSlug: "alpha",
       scope: { mode: "worktree", path: ALPHA_MAIN },
       source: "mouse",
     });
     activateView({ projectSlug: "beta", source: "mouse" });
-    flushFocus();
+    flushFrame();
 
-    const { completed, inFlight } = snapshotNavigationDiagnostics();
+    const { completed } = snapshotNavigationDiagnostics();
     expect(completed[0].result).toBe("superseded");
     expect(completed[0].milestones["focus-ready"]).toBeUndefined();
-    // The winner is still in flight (its surface hasn't painted yet) but has
-    // already taken focus.
-    expect(inFlight[0].milestones["focus-ready"]).toEqual(expect.any(Number));
+    expect(completed[1].result).toBe("complete");
+    expect(completed[1].milestones["focus-ready"]).toEqual(expect.any(Number));
   });
 
-  it("leaves an explicitly focused search input or modal alone", () => {
-    const focused = seedRegistry(["tab-a", "tab-f", "tab-b"]);
+  it("never moves the DOM focus: a focused search input keeps the caret", () => {
     const input = document.createElement("input");
     input.type = "search";
     document.body.append(input);
@@ -477,24 +418,10 @@ describe("viewActivation", () => {
     expect(document.activeElement).toBe(input);
 
     activateView({ projectSlug: "beta", source: "keyboard" });
-    flushFocus();
+    flushFrame();
 
-    // Selection still commits — only the caret is left where the user put it.
+    // Selection still commits — the caret stays where the user put it.
     expect(focusedPaneId()).toBe("cell-b");
-    expect(focused).toEqual([]);
     expect(document.activeElement).toBe(input);
-
-    // Same for a button inside a modal dialog.
-    input.remove();
-    const dialog = document.createElement("div");
-    dialog.setAttribute("role", "dialog");
-    const button = document.createElement("button");
-    dialog.append(button);
-    document.body.append(dialog);
-    button.focus();
-
-    activateView({ projectSlug: "alpha", source: "keyboard" });
-    flushFocus();
-    expect(focused).toEqual([]);
   });
 });

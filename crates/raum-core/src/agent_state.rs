@@ -147,6 +147,36 @@ pub fn extract_user_prompt(harness: AgentKind, payload: &serde_json::Value) -> O
     Some(text.to_string())
 }
 
+/// Pull the agent's final reply of a turn out of a turn-end payload.
+///
+/// * Claude Code (2.1.47+) puts it in the `Stop` hook's
+///   `last_assistant_message`.
+/// * Codex puts it in its `Stop` hook's `last_assistant_message`, and in the
+///   legacy `notify` program's `agent-turn-complete` payload as
+///   `last-assistant-message`.
+/// * OpenCode's idle event carries no text; the caller reads the session's
+///   messages over OpenCode's HTTP server instead.
+///
+/// `None` when the field is absent, null or blank.
+#[must_use]
+pub fn extract_last_assistant_message(
+    harness: AgentKind,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    let candidate = match harness {
+        AgentKind::ClaudeCode => payload.get("last_assistant_message"),
+        AgentKind::Codex => payload
+            .get("last_assistant_message")
+            .or_else(|| payload.get("last-assistant-message")),
+        AgentKind::OpenCode | AgentKind::Shell => None,
+    };
+    candidate
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Pull the *harness's own* session id out of a hook / notification
 /// payload — the Claude Code / Codex / OpenCode id, distinct from raum's
 /// internal `session_id` (which lives at envelope level). Returns
@@ -1125,6 +1155,38 @@ mod tests {
             extract_user_prompt(AgentKind::Codex, &user_msg).as_deref(),
             Some("fallback")
         );
+    }
+
+    #[test]
+    fn extract_last_assistant_message_per_harness() {
+        let stop = serde_json::json!({
+            "session_id": "s",
+            "stop_hook_active": false,
+            "last_assistant_message": "  Run `! make` yourself.\n",
+        });
+        assert_eq!(
+            extract_last_assistant_message(AgentKind::ClaudeCode, &stop).as_deref(),
+            Some("Run `! make` yourself.")
+        );
+        assert_eq!(
+            extract_last_assistant_message(AgentKind::Codex, &stop).as_deref(),
+            Some("Run `! make` yourself.")
+        );
+        // Codex's legacy notify program uses kebab-case.
+        let notify = serde_json::json!({
+            "type": "agent-turn-complete",
+            "last-assistant-message": "done",
+        });
+        assert_eq!(
+            extract_last_assistant_message(AgentKind::Codex, &notify).as_deref(),
+            Some("done")
+        );
+        // OpenCode's idle event has no text; null / blank is no reply.
+        assert!(extract_last_assistant_message(AgentKind::OpenCode, &stop).is_none());
+        let null = serde_json::json!({ "last_assistant_message": null });
+        assert!(extract_last_assistant_message(AgentKind::Codex, &null).is_none());
+        let blank = serde_json::json!({ "last_assistant_message": "  " });
+        assert!(extract_last_assistant_message(AgentKind::ClaudeCode, &blank).is_none());
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub mod updater;
 pub mod webview_health;
 pub mod worktree;
 pub mod worktree_progress;
+pub mod worktree_setup;
 
 // Each submodule's `#[tauri::command]` items are referenced fully-qualified from
 // `lib.rs::generate_handler!`, so we only re-export the small + small surfaces
@@ -35,8 +36,3 @@ pub mod worktree_progress;
 pub use config::*;
 pub use hotkeys::*;
 pub use worktree::*;
-
-#[tauri::command]
-pub fn ping() -> &'static str {
-    "pong"
-}

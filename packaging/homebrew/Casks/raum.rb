@@ -15,7 +15,9 @@ cask "raum" do
     strategy :github_latest
   end
 
-  depends_on macos: :big_sur
+  # The app needs macOS 26 (bundle.macOS.minimumSystemVersion in
+  # src-tauri/tauri.conf.json); a bare symbol means "this release or newer".
+  depends_on macos: :tahoe
   depends_on formula: "tmux"
 
   app "raum.app"

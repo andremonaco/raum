@@ -14,11 +14,9 @@ import {
   __resetTerminalStoreForTests,
   activeCount,
   applyAgentStateToTerminal,
-  globalHarnessCounts,
   harnessCountsForProject,
   harnessCountsForWorktree,
   harnessIds,
-  idleCount,
   idsByProjectSlug,
   idsByWorktreeId,
   lastOutputBySession,
@@ -28,6 +26,7 @@ import {
   setTerminals,
   subscribeTerminalEvents,
   terminalStore,
+  upsertListedTerminal,
   upsertTerminal,
   waitingCount,
   waitingIds,
@@ -72,7 +71,7 @@ describe("terminalStore harness counts", () => {
 
     expect(activeCount()).toBe(1);
     expect(waitingCount()).toBe(0);
-    expect(idleCount()).toBe(0);
+    expect(harnessCountsForProject("alpha")).toEqual({ active: 1, waiting: 0, idle: 0 });
   });
 
   it("tracks per-project and global totals from project-scoped harnesses", () => {
@@ -93,7 +92,8 @@ describe("terminalStore harness counts", () => {
 
     expect(harnessCountsForProject("alpha")).toEqual({ active: 1, waiting: 1, idle: 0 });
     expect(harnessCountsForProject("beta")).toEqual({ active: 0, waiting: 0, idle: 1 });
-    expect(globalHarnessCounts()).toEqual({ active: 1, waiting: 1, idle: 1 });
+    expect(activeCount()).toBe(1);
+    expect(waitingCount()).toBe(1);
   });
 
   it("tracks per-worktree totals", () => {
@@ -119,12 +119,14 @@ describe("terminalStore harness counts", () => {
 
   it("drops sessions from every aggregate as soon as they are removed", () => {
     setTerminals([terminal({ session_id: "remove-me" })]);
+    applyAgentStateToTerminal("remove-me", "waiting");
 
-    expect(idleCount()).toBe(1);
+    expect(waitingCount()).toBe(1);
 
     removeTerminal("remove-me");
 
-    expect(globalHarnessCounts()).toEqual({ active: 0, waiting: 0, idle: 0 });
+    expect(activeCount()).toBe(0);
+    expect(waitingCount()).toBe(0);
     expect(harnessCountsForProject("alpha")).toEqual({ active: 0, waiting: 0, idle: 0 });
   });
 
@@ -163,7 +165,7 @@ describe("terminalStore harness counts", () => {
 
     expect(activeCount()).toBe(1);
     expect(waitingCount()).toBe(1);
-    expect(idleCount()).toBe(0);
+    expect(harnessCountsForProject("alpha").idle).toBe(0);
   });
 
   it("buffers agent states that arrive before the terminal exists", () => {
@@ -181,7 +183,7 @@ describe("terminalStore harness counts", () => {
 
     expect(waitingCount()).toBe(1);
     expect(activeCount()).toBe(1);
-    expect(idleCount()).toBe(0);
+    expect(harnessCountsForProject("alpha").idle).toBe(0);
   });
 
   it("lists working and awaiting cross-project sessions from the live state buckets", () => {
@@ -249,7 +251,7 @@ describe("terminalStore harness counts", () => {
     upsertTerminal(terminal({ session_id: "stale-pending" }));
 
     expect(waitingCount()).toBe(0);
-    expect(idleCount()).toBe(1);
+    expect(harnessCountsForProject("alpha").idle).toBe(1);
   });
 
   it("applies pane-context events to the matching session only", async () => {
@@ -328,6 +330,32 @@ describe("terminalStore harness counts", () => {
     unlisten();
   });
 
+  it("lets no list read before a removal bring the session back", async () => {
+    const listeners: Record<string, (ev: { payload: unknown }) => void> = {};
+    listenMock.mockImplementation(async (event, handler) => {
+      listeners[event] = handler as (ev: { payload: unknown }) => void;
+      return () => undefined;
+    });
+    const unlisten = await subscribeTerminalEvents();
+    const closed = terminal({ session_id: "closed", kind: "shell" });
+    const kept = terminal({ session_id: "kept", kind: "shell" });
+    setTerminals([closed, kept]);
+
+    // The session is closed while a full list (the startup snapshot, the
+    // rehydrate gate's `terminal_list`) is on its way; the list still has it.
+    listeners["terminal-session-removed"]({ payload: { session_id: "closed" } });
+    setTerminals([closed, kept]);
+    upsertListedTerminal(closed);
+    expect(Object.keys(terminalStore.byId)).toEqual(["kept"]);
+
+    // A session that really comes back says so with an upsert event; lists
+    // carry it again from then on.
+    listeners["terminal-session-upserted"]({ payload: closed });
+    setTerminals([closed, kept]);
+    expect(Object.keys(terminalStore.byId).sort()).toEqual(["closed", "kept"]);
+    unlisten();
+  });
+
   it("keeps membership and counts stable across PTY-output storms", () => {
     setTerminals([terminal({ session_id: "streamer", worktree_id: "/tmp/alpha-stream" })]);
     applyAgentStateToTerminal("streamer", "working");
@@ -336,7 +364,7 @@ describe("terminalStore harness counts", () => {
     const harnessBefore = harnessIds();
     const projectBucketBefore = idsByProjectSlug();
     const worktreeBucketBefore = idsByWorktreeId();
-    const globalBefore = globalHarnessCounts();
+    const activeBefore = activeCount();
 
     for (let i = 0; i < 1000; i++) markOutput("streamer");
 
@@ -344,7 +372,7 @@ describe("terminalStore harness counts", () => {
     expect(harnessIds()).toBe(harnessBefore);
     expect(idsByProjectSlug()).toBe(projectBucketBefore);
     expect(idsByWorktreeId()).toBe(worktreeBucketBefore);
-    expect(globalHarnessCounts()).toEqual(globalBefore);
+    expect(activeCount()).toBe(activeBefore);
     expect(lastOutputBySession().get("streamer")).toBeGreaterThan(0);
   });
 

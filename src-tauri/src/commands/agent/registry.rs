@@ -89,12 +89,6 @@ impl AgentRegistry {
         self.adapters.iter().find(|a| a.kind() == kind).cloned()
     }
 
-    #[must_use]
-    #[allow(dead_code)]
-    pub fn adapters(&self) -> &[Arc<dyn AgentAdapter>] {
-        &self.adapters
-    }
-
     /// Clobbering register (inserts unconditionally). Production callers
     /// should prefer `register_machine_if_absent` so a pre-populated
     /// machine (e.g. from the startup rehydrate task) isn't reset to

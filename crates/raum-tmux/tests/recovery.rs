@@ -1,6 +1,6 @@
 //! Integration test: spawn a session, drop the TmuxManager (simulating
 //! an app exit), spawn a fresh TmuxManager on the same socket, assert the
-//! session is still listed. Also exercises the PTY-attached client bridge
+//! session is still listed. Also exercises the control-mode client bridge
 //! against a real tmux server.
 //!
 //! The test uses a *unique* socket name per run (pid + nanos suffix) so it
@@ -13,13 +13,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use raum_tmux::{TmuxManager, attach_via_control, attach_via_pty};
+use raum_tmux::{TmuxManager, attach_via_control};
 
 fn tmux_available() -> bool {
     Command::new("tmux")
         .arg("-V")
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// Kills the test's server however the test ends, so a failed assertion
+/// leaves no tmux server behind.
+struct KillServerOnDrop(TmuxManager);
+
+impl Drop for KillServerOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill_server();
+    }
 }
 
 /// Per-process socket counter. `SystemTime::now()` alone collides between
@@ -82,6 +92,7 @@ async fn recovers_session_across_manager_drops() {
     }
 
     let socket = unique_socket();
+    let _server = KillServerOnDrop(TmuxManager::with_socket(socket.clone()));
     let session_id = format!("recov-{}", std::process::id());
 
     // Phase 1 — spawn manager A, create a session, then drop A.
@@ -109,7 +120,6 @@ async fn recovers_session_across_manager_drops() {
 
     // Cleanup — kill the test session and the whole test server.
     let _ = mgr_b.kill_session(&session_id);
-    let _ = mgr_b.kill_server();
 }
 
 /// Computer-restart recovery, end-to-end at the tmux-crate layer.
@@ -124,8 +134,8 @@ async fn recovers_session_across_manager_drops() {
 ///
 /// 1. `list_sessions()` returns `Ok(empty)` (NOT `Err`) on a cold socket, so
 ///    the boot rehydrate classifies rows as Recover rather than blowing up.
-/// 2. `reap_stale()` and `check_pane_dead()` tolerate the cold socket without
-///    erroring — the reaper no-ops and the dead-pane probe reports "gone".
+/// 2. `check_pane_dead()` tolerates the cold socket — the dead-pane probe
+///    reports "gone".
 /// 3. The lazy recreate that `terminal_reattach` performs on the reboot path —
 ///    `new_session_with_env` under the SAME session id — succeeds, and a fresh
 ///    bridge attached to it streams live output. That is "the pane comes back".
@@ -139,6 +149,7 @@ async fn recovers_session_after_server_killed_simulating_reboot() {
     let socket = unique_socket();
     let session_id = format!("reboot-{}", std::process::id());
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
 
     // Phase 1 — a session is alive before the "reboot".
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((80, 24)))
@@ -164,17 +175,7 @@ async fn recovers_session_after_server_killed_simulating_reboot() {
         "cold socket must report zero live sessions, got {listed:?}"
     );
 
-    // 2b. reap_stale must not error / panic on the cold socket; with nothing
-    //     live it reaps nothing. (keep-set is irrelevant when the list is
-    //     empty, but pass the stale id anyway to mirror the boot call.)
-    let keep: std::collections::HashSet<String> = std::iter::once(session_id.clone()).collect();
-    let reaped = mgr.reap_stale(0, &keep);
-    assert!(
-        reaped.is_empty(),
-        "reap_stale on a cold socket must no-op, got {reaped:?}"
-    );
-
-    // 2c. check_pane_dead on a session that no longer exists must not panic.
+    // 2b. check_pane_dead on a session that no longer exists must not panic.
     //     The reboot recovery path calls this and treats Err/None as "gone".
     let probe = mgr.check_pane_dead(&session_id);
     assert!(
@@ -255,159 +256,6 @@ async fn recovers_session_after_server_killed_simulating_reboot() {
 
     drop(bridge);
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pty_bridge_streams_attached_client_output() {
-    if !tmux_available() {
-        eprintln!("pty bridge test: tmux not on PATH, skipping");
-        return;
-    }
-
-    let socket = unique_socket();
-    let session_id = format!("pty-{}", std::process::id());
-
-    let mgr = TmuxManager::with_socket(socket.clone());
-    let cwd = PathBuf::from("/tmp");
-    // Create the session detached. The PTY-attached client will render its
-    // viewport once we attach below.
-    mgr.new_session(&session_id, &cwd, None, Some((80, 24)))
-        .expect("new-session");
-
-    // Apply server options — matches what the host does at boot. Disabling
-    // the prefix and dropping the status bar makes the rendered output
-    // predictable.
-    let _ = mgr.apply_server_options();
-
-    let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let exited: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
-
-    let received_for_sink = received.clone();
-    let exited_for_sink = exited.clone();
-    let bridge = attach_via_pty(
-        &mgr,
-        &session_id,
-        80,
-        24,
-        Box::new(move |bytes| {
-            received_for_sink.lock().unwrap().extend_from_slice(&bytes);
-            true
-        }),
-        Box::new(move |code| {
-            *exited_for_sink.lock().unwrap() = Some(code);
-        }),
-    )
-    .expect("attach_via_pty");
-
-    // Wait for the attached client to deliver any frame at all. tmux flushes
-    // its initial repaint within a handful of milliseconds; budget 2 s on CI.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while received.lock().unwrap().is_empty() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        !received.lock().unwrap().is_empty(),
-        "PTY bridge should deliver at least one frame from the attached tmux client"
-    );
-
-    // Killing the tmux session ends the attached client. The waiter thread
-    // fires the exit sink; verify it lands within a generous budget.
-    let _ = mgr.kill_session(&session_id);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while exited.lock().unwrap().is_none() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        exited.lock().unwrap().is_some(),
-        "exit sink should fire once the attached tmux client exits"
-    );
-
-    drop(bridge);
-    let _ = mgr.kill_server();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pty_bridge_preserves_large_burst_markers() {
-    if !tmux_available() {
-        eprintln!("pty bridge burst test: tmux not on PATH, skipping");
-        return;
-    }
-
-    let socket = unique_socket();
-    let session_id = format!("burst-{}", std::process::id());
-
-    let mgr = TmuxManager::with_socket(socket.clone());
-    mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((100, 30)))
-        .expect("new-session");
-    let _ = mgr.apply_server_options();
-
-    let received_bytes: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-    let received_for_sink = received_bytes.clone();
-    let bridge = attach_via_pty(
-        &mgr,
-        &session_id,
-        100,
-        30,
-        Box::new(move |bytes| {
-            *received_for_sink.lock().unwrap() += bytes.len();
-            true
-        }),
-        Box::new(|_| {}),
-    )
-    .expect("attach_via_pty");
-
-    mgr.respawn_with(
-        &session_id,
-        "sh -lc 'printf \"RAUM_BURST_START\\n\"; i=0; while [ \"$i\" -lt 2500 ]; do printf \"RAUM_BURST_LINE_%04d abcdefghijklmnopqrstuvwxyz 0123456789\\n\" \"$i\"; i=$((i + 1)); done; printf \"RAUM_BURST_END\\n\"; sleep 2'",
-    )
-    .expect("respawn_with");
-
-    // Verify the burst landed in tmux's scrollback rather than the live PTY
-    // stream: an attached client paints a rendered terminal, and Linux tmux
-    // collapses rapid 2.5k-line scrolls via cursor-position deltas, so the
-    // literal markers may never appear in the bridge bytes even though they
-    // are preserved in the pane history. capture-pane sees the real buffer.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut captured = String::new();
-    while Instant::now() < deadline {
-        let snapshot = mgr
-            .capture_pane_snapshot(&session_id)
-            .expect("capture_pane_snapshot");
-        captured = String::from_utf8_lossy(&snapshot.normal).into_owned();
-        if captured.contains("RAUM_BURST_START") && captured.contains("RAUM_BURST_END") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    // The attached client's first paint races the burst: a fast runner can
-    // finish the whole 2.5k-line loop (and capture-pane can see both markers)
-    // before `tmux attach` has handshaked and the PTY reader delivered a single
-    // frame. The pane keeps repainting for the trailing `sleep 2`, so give the
-    // bridge a bounded window to forward anything at all.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while *received_bytes.lock().unwrap() == 0 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        *received_bytes.lock().unwrap() > 0,
-        "PTY bridge should have forwarded some bytes from the burst"
-    );
-    assert!(
-        captured.contains("RAUM_BURST_START"),
-        "scrollback should retain the start marker; captured {} bytes",
-        captured.len()
-    );
-    assert!(
-        captured.contains("RAUM_BURST_END"),
-        "scrollback should retain the end marker; captured {} bytes",
-        captured.len()
-    );
-
-    drop(bridge);
-    let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
 #[tokio::test]
@@ -424,6 +272,7 @@ async fn paste_into_pane_round_trips_payload_with_spaces_and_quotes() {
     let _ = std::fs::remove_file(&tmp);
 
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     // Run `cat` into a temp file so we can verify the bytes tmux injects hit
     // the pane exactly as delivered. `cat` does not enable bracketed paste,
     // so tmux will *not* wrap the payload in CSI 200/201 here — that's the
@@ -469,7 +318,6 @@ async fn paste_into_pane_round_trips_payload_with_spaces_and_quotes() {
 
     let _ = std::fs::remove_file(&tmp);
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
 /// Two panes, one tmux call: each comes back with its own title and rows,
@@ -488,6 +336,7 @@ async fn capture_screens_reads_title_and_rows_for_several_panes() {
 
     start_server_with_pinned_lifetime(&socket);
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     for (id, word) in [(&a, "alpha"), (&b, "bravo")] {
         mgr.new_session(id, &PathBuf::from("/tmp"), None, Some((80, 24)))
             .expect("new-session");
@@ -514,11 +363,13 @@ async fn capture_screens_reads_title_and_rows_for_several_panes() {
 
     let _ = mgr.kill_session(&a);
     let _ = mgr.kill_session(&b);
-    let _ = mgr.kill_server();
 }
 
+/// The reboot snapshot of a pane (`capture_normal_buffer`, what the backend
+/// writes for natively drawn sessions): its rows CRLF-joined so a terminal
+/// returns to column 0 on each, no bare LF, ending in an SGR reset.
 #[tokio::test]
-async fn capture_pane_snapshot_returns_normal_buffer_with_crlf() {
+async fn capture_normal_buffer_returns_crlf_rows_ending_in_a_reset() {
     if !tmux_available() {
         eprintln!("capture-pane test: tmux not on PATH, skipping");
         return;
@@ -529,6 +380,7 @@ async fn capture_pane_snapshot_returns_normal_buffer_with_crlf() {
 
     start_server_with_pinned_lifetime(&socket);
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((80, 24)))
         .expect("new-session");
     mgr.respawn_with(
@@ -541,10 +393,9 @@ async fn capture_pane_snapshot_returns_normal_buffer_with_crlf() {
     // it is still alive.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let snapshot = mgr
-        .capture_pane_snapshot(&session_id)
-        .expect("capture_pane_snapshot");
-    let captured = snapshot.normal;
+    let captured = mgr
+        .capture_normal_buffer(&session_id, 10_000)
+        .expect("capture_normal_buffer");
 
     // Non-empty — the shell ran something.
     assert!(
@@ -559,8 +410,8 @@ async fn capture_pane_snapshot_returns_normal_buffer_with_crlf() {
         "captured snapshot should contain the echo marker, got: {captured_str:?}"
     );
 
-    // Line terminators must be CRLF (the method rewrites lone LF → CRLF so
-    // xterm returns to column 0 on each line).
+    // Line terminators must be CRLF so a terminal returns to column 0 on
+    // each row.
     assert!(
         captured.windows(2).any(|w| w == b"\r\n"),
         "captured history should use CRLF line endings"
@@ -569,13 +420,15 @@ async fn capture_pane_snapshot_returns_normal_buffer_with_crlf() {
         !captured.windows(2).any(|w| w[0] != b'\r' && w[1] == b'\n'),
         "captured history must not contain bare LFs"
     );
+    assert!(captured.ends_with(b"\x1b[0m"), "ends in an SGR reset");
 
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
+/// A long scrollback reaches the native terminal's seed and the reboot
+/// snapshot whole, oldest row included.
 #[tokio::test]
-async fn capture_pane_snapshot_preserves_long_scrollback() {
+async fn captures_preserve_long_scrollback() {
     if !tmux_available() {
         eprintln!("long capture-pane test: tmux not on PATH, skipping");
         return;
@@ -586,6 +439,7 @@ async fn capture_pane_snapshot_preserves_long_scrollback() {
 
     start_server_with_pinned_lifetime(&socket);
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((100, 24)))
         .expect("new-session");
     mgr.respawn_with(
@@ -598,9 +452,9 @@ async fn capture_pane_snapshot_preserves_long_scrollback() {
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let snapshot = mgr
-            .capture_pane_snapshot(&session_id)
-            .expect("capture_pane_snapshot");
-        captured = String::from_utf8_lossy(&snapshot.normal).into_owned();
+            .capture_normal_buffer(&session_id, 10_000)
+            .expect("capture_normal_buffer");
+        captured = String::from_utf8_lossy(&snapshot).into_owned();
         if captured.contains("raum-long-5200") {
             break;
         }
@@ -616,12 +470,26 @@ async fn capture_pane_snapshot_preserves_long_scrollback() {
         "full snapshot should include the newest marker"
     );
 
+    let target = mgr
+        .seed_target(&session_id)
+        .expect("seed_target")
+        .expect("session exists");
+    let seed = mgr
+        .capture_seed_window(&target.pane_id, 10_000, target.history_size, &[])
+        .expect("capture_seed_window");
+    let seeded = String::from_utf8_lossy(&seed.content);
+    assert!(
+        seeded.contains("raum-long-0001\n") && seeded.contains("raum-long-5200\n"),
+        "the seed holds the whole scrollback"
+    );
+
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
+/// A pane inside a full-screen program: the reboot snapshot holds the normal
+/// history, never the program's frame; the seed holds both, apart.
 #[tokio::test]
-async fn capture_pane_snapshot_separates_normal_history_from_live_alt_screen() {
+async fn captures_separate_normal_history_from_live_alt_screen() {
     if !tmux_available() {
         eprintln!("alt-screen snapshot test: tmux not on PATH, skipping");
         return;
@@ -632,12 +500,13 @@ async fn capture_pane_snapshot_separates_normal_history_from_live_alt_screen() {
 
     start_server_with_pinned_lifetime(&socket);
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((80, 24)))
         .expect("new-session");
-    // Re-pin after new_session: new_session_with_env sets `terminal-overrides`
-    // via `set-option -s`, which on some macOS tmux builds resets server-level
-    // defaults including exit-empty. Calling start_server_with_pinned_lifetime
-    // again is idempotent (start-server is a no-op on a running server).
+    // Re-pin after new_session: on some macOS tmux builds a server option
+    // set while the session is created can reset server-level defaults
+    // including exit-empty. Calling start_server_with_pinned_lifetime again
+    // is idempotent (start-server is a no-op on a running server).
     start_server_with_pinned_lifetime(&socket);
     mgr.respawn_with(
         &session_id,
@@ -651,30 +520,42 @@ async fn capture_pane_snapshot_separates_normal_history_from_live_alt_screen() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let snapshot = mgr
-        .capture_pane_snapshot(&session_id)
-        .expect("capture_pane_snapshot");
-    let normal = String::from_utf8_lossy(&snapshot.normal);
-    let alternate = String::from_utf8_lossy(snapshot.alternate.as_deref().unwrap_or_default());
-
+        .capture_normal_buffer(&session_id, 10_000)
+        .expect("capture_normal_buffer");
+    let snapshot = String::from_utf8_lossy(&snapshot);
     assert!(
-        normal.contains("raum-main-marker"),
-        "normal snapshot should preserve pre-alt history, got {normal:?}"
+        snapshot.contains("raum-main-marker"),
+        "the snapshot should preserve pre-alt history, got {snapshot:?}"
     );
     assert!(
-        !normal.contains("raum-alt-marker"),
-        "normal snapshot must not be overwritten by the visible alt frame, got {normal:?}"
+        !snapshot.contains("raum-alt-marker"),
+        "the snapshot must not be overwritten by the visible alt frame, got {snapshot:?}"
+    );
+
+    let target = mgr
+        .seed_target(&session_id)
+        .expect("seed_target")
+        .expect("session exists");
+    assert!(target.alternate_on);
+    let seed = mgr
+        .capture_seed_alternate(&target.pane_id, 10_000, target.history_size, &[])
+        .expect("capture_seed_alternate");
+    let normal = String::from_utf8_lossy(&seed.content);
+    let alternate = String::from_utf8_lossy(seed.alternate.as_deref().unwrap_or_default());
+    assert!(
+        normal.contains("raum-main-marker") && !normal.contains("raum-alt-marker"),
+        "the seed's normal buffer is the pre-alt history, got {normal:?}"
     );
     assert!(
         alternate.contains("raum-alt-marker"),
-        "alternate snapshot should contain the visible alt frame, got {alternate:?}"
+        "the seed's frame is the visible alt frame, got {alternate:?}"
     );
 
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
 #[tokio::test]
-async fn apply_server_options_strips_attached_client_alt_screen() {
+async fn apply_server_options_keeps_the_inner_alt_screen() {
     if !tmux_available() {
         eprintln!("server options test: tmux not on PATH, skipping");
         return;
@@ -684,30 +565,13 @@ async fn apply_server_options_strips_attached_client_alt_screen() {
     let session_id = format!("opts-{}", std::process::id());
 
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((80, 24)))
         .expect("new-session");
     mgr.apply_server_options().expect("apply_server_options");
 
-    // `terminal-overrides` is a server option that governs the *attached*
-    // client's capability set. Stripping smcup/rmcup for xterm-256color
-    // keeps the attached `tmux attach-session` client out of xterm.js's
-    // alternate buffer on connect, which is what makes xterm.js's 10k-line
-    // normal-buffer scrollback usable for wheel scroll. The inner pane's
-    // alt-screen behavior is driven by `alternate-screen` (a window
-    // option) and the inner process's own TERM, and is not affected.
-    let overrides = Command::new("tmux")
-        .args(["-L", &socket, "show-options", "-sv", "terminal-overrides"])
-        .output()
-        .expect("tmux show-options terminal-overrides");
-    let overrides_out = String::from_utf8_lossy(&overrides.stdout);
-    assert!(
-        overrides_out.contains("smcup@") && overrides_out.contains("rmcup@"),
-        "server options must strip smcup/rmcup from the attached client's \
-         terminfo so xterm.js scrollback is reachable, got {overrides_out:?}"
-    );
-
     // The inner pane's alt-screen option must stay on so TUIs like Claude
-    // Code get a real alt buffer within tmux.
+    // Code get a real alt buffer within tmux (the native seed reads it).
     let alt_screen = Command::new("tmux")
         .args(["-L", &socket, "show-options", "-wgv", "alternate-screen"])
         .output()
@@ -720,7 +584,6 @@ async fn apply_server_options_strips_attached_client_alt_screen() {
     );
 
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,6 +597,7 @@ async fn control_bridge_streams_every_burst_line_losslessly() {
     let session_id = format!("ctl-burst-{}", std::process::id());
 
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((100, 30)))
         .expect("new-session");
     let _ = mgr.apply_server_options();
@@ -752,6 +616,25 @@ async fn control_bridge_streams_every_burst_line_losslessly() {
     )
     .expect("attach_via_control");
 
+    // `attach_via_control` returns once the client process is spawned, before
+    // tmux has attached it. Output printed before the attach is in the
+    // pane's history, not in the client's stream: under load the burst
+    // below used to start first and its first lines were never sent (a
+    // missing prefix, never a gap). Start it once tmux lists the client.
+    let attached_by = Instant::now() + Duration::from_secs(10);
+    while mgr
+        .seed_target(&session_id)
+        .ok()
+        .flatten()
+        .is_none_or(|target| target.control_clients.is_empty())
+    {
+        assert!(
+            Instant::now() < attached_by,
+            "the control client never attached"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     const LINES: usize = 2500;
     mgr.respawn_with(
         &session_id,
@@ -760,10 +643,9 @@ async fn control_bridge_streams_every_burst_line_losslessly() {
     .expect("respawn_with");
 
     // The control transport's whole point: the live byte stream itself is
-    // lossless. Unlike the PTY-attached client (which may collapse a rapid
-    // 2.5k-line scroll into redraw deltas — see
-    // `pty_bridge_preserves_large_burst_markers`), every single marker line
-    // must arrive verbatim in the bridge bytes.
+    // lossless. A rendered (attached) client may collapse a rapid 2.5k-line
+    // scroll into redraw deltas; here every single marker line must arrive
+    // verbatim in the bridge bytes.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         {
@@ -780,24 +662,28 @@ async fn control_bridge_streams_every_burst_line_losslessly() {
     }
 
     let text = String::from_utf8_lossy(&received.lock().unwrap()).into_owned();
-    assert!(text.contains("RAUM_CTL_START"), "start marker missing");
-    let mut missing = Vec::new();
-    for i in 0..LINES {
-        let marker = format!("RAUM_CTL_LINE_{i:04}");
-        if !text.contains(&marker) {
-            missing.push(marker);
-        }
-    }
+    let missing: Vec<usize> = (0..LINES)
+        .filter(|i| !text.contains(&format!("RAUM_CTL_LINE_{i:04}")))
+        .collect();
+    // A prefix missing would mean the client was not attached yet when the
+    // program started; a gap after a received line would be a loss.
+    let prefix = missing.iter().enumerate().all(|(n, &i)| n == i);
     assert!(
-        missing.is_empty(),
-        "control transport must be lossless; {} of {LINES} lines missing (first: {:?})",
+        text.contains("RAUM_CTL_START") && missing.is_empty(),
+        "control transport must be lossless: start marker {}, {} of {LINES} lines missing \
+         (first {:?}, last {:?}, a prefix: {prefix})",
+        if text.contains("RAUM_CTL_START") {
+            "present"
+        } else {
+            "missing"
+        },
         missing.len(),
-        missing.first()
+        missing.first(),
+        missing.last()
     );
 
     drop(bridge);
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -811,6 +697,7 @@ async fn control_bridge_round_trips_input_and_reports_exit() {
     let session_id = format!("ctl-io-{}", std::process::id());
 
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((80, 24)))
         .expect("new-session");
     let _ = mgr.apply_server_options();
@@ -873,7 +760,6 @@ async fn control_bridge_round_trips_input_and_reports_exit() {
     );
 
     drop(bridge);
-    let _ = mgr.kill_server();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -887,6 +773,7 @@ async fn control_bridge_initial_sync_paints_preexisting_content() {
     let session_id = format!("ctl-sync-{}", std::process::id());
 
     let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(mgr.clone());
     mgr.new_session(&session_id, &PathBuf::from("/tmp"), None, Some((80, 24)))
         .expect("new-session");
     let _ = mgr.apply_server_options();
@@ -941,5 +828,48 @@ async fn control_bridge_initial_sync_paints_preexisting_content() {
 
     drop(bridge);
     let _ = mgr.kill_session(&session_id);
-    let _ = mgr.kill_server();
+}
+
+/// `pane_launch` tells the placeholder from a launched program, alive or
+/// dead — what a retry of an unconfirmed harness launch reads before it
+/// launches anything (review 9: never a second harness over the first).
+#[tokio::test]
+async fn pane_launch_tells_the_placeholder_from_a_launched_program() {
+    if !tmux_available() {
+        eprintln!("recovery test: tmux not on PATH, skipping");
+        return;
+    }
+    let socket = unique_socket();
+    start_server_with_pinned_lifetime(&socket);
+    let mgr = TmuxManager::with_socket(socket.clone());
+    let _server = KillServerOnDrop(TmuxManager::with_socket(socket));
+    mgr.new_session(
+        "launch",
+        &PathBuf::from("/tmp"),
+        Some("placeholder"),
+        Some((80, 24)),
+    )
+    .expect("new_session");
+    let placeholder = mgr.pane_launch("launch").expect("pane_launch");
+    assert!(placeholder.is_placeholder(), "{placeholder:?}");
+    assert!(!placeholder.dead);
+
+    mgr.respawn_with("launch", "sleep 30").expect("respawn");
+    let launched = mgr.pane_launch("launch").expect("pane_launch");
+    assert!(!launched.is_placeholder(), "{launched:?}");
+    assert!(!launched.dead);
+    assert!(launched.start_command.contains("sleep 30"), "{launched:?}");
+
+    mgr.respawn_with("launch", "exit 3").expect("respawn");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let exited = mgr.pane_launch("launch").expect("pane_launch");
+        if exited.dead {
+            assert!(!exited.is_placeholder());
+            break;
+        }
+        assert!(Instant::now() < deadline, "never exited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(mgr.pane_launch("no-such-session").is_err());
 }

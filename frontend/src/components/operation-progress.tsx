@@ -66,7 +66,9 @@ export const OperationProgress: Component<OperationProgressProps> = (props) => {
                     {step.detail}
                   </span>
                 </Show>
-                <Show when={step.detail && step.status === "skipped"}>
+                <Show
+                  when={step.detail && (step.status === "skipped" || step.status === "completed")}
+                >
                   <span class="font-mono text-[11px] leading-snug text-muted-foreground [word-break:break-word]">
                     {step.detail}
                   </span>

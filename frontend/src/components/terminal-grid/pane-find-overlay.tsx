@@ -1,33 +1,51 @@
 /**
- * In-pane find box (⌘F when a terminal is focused).
+ * In-pane find box (⌘F while a pane's terminal has the keyboard).
  *
  * A small floating control mounted inside a `<TerminalPane>` that drives the
- * pane's own `SearchAddon` (`findNext` / `findPrevious`). It is deliberately
- * scoped to ONE terminal: the global cross-pane spotlight dock owns the app-wide
- * ⌘F search, but when an xterm textarea has focus the pane intercepts ⌘F first
- * (see `terminal-pane.tsx`) and opens this local box instead, so the keystroke
- * acts like a browser's find-in-page on the focused buffer.
+ * pane's native terminal's own search (`native/PLAN.md`, contract 7). It is
+ * deliberately scoped to ONE terminal: the global cross-pane spotlight dock
+ * owns the app-wide ⌘F search, but when the focused pane's terminal hands the
+ * chord back the pane opens this local box instead (see `terminal-pane.tsx`),
+ * so the keystroke acts like a browser's find-in-page on that terminal.
  *
- * Match counts come from the addon's `onDidChangeResults` event, which only
- * fires when the search runs with `decorations` enabled — the pane passes a
- * decoration recipe through on every find so the count stays live and matches
- * get highlighted in the buffer + overview ruler.
+ * The search starts at the newest match and steps towards older ones,
+ * highlights in the native terminal, and reports its count back as a
+ * `search-result` event. It has no case, regex or whole-word options, so the
+ * box shows none; closing it clears the search.
+ *
+ * While open, the box owns that terminal's search. A dock jump to a search
+ * hit in the pane (`landOnNativeMatch`) made while it is open puts its query
+ * into the box, which searches it as its own: the box shows what the
+ * terminal highlights, and the highlight is not cleared behind its back. The
+ * box shows a count only for the query it ran itself.
  */
 
-import { Component, createEffect, createSignal, onCleanup, onMount } from "solid-js";
-import type { SearchAddon, ISearchOptions } from "@xterm/addon-search";
+import { Component, createEffect, createSignal, onCleanup, onMount, untrack } from "solid-js";
 
 import { cx } from "~/lib/cva";
+import type { NativeSearchDirection } from "~/lib/nativeGrid";
 import { SearchIcon } from "../icons";
 
+/** `native_grid_search` directions (contract 7). */
+const NATIVE_SEARCH_START: NativeSearchDirection = 0;
+const NATIVE_SEARCH_OLDER: NativeSearchDirection = 1;
+const NATIVE_SEARCH_NEWER: NativeSearchDirection = -1;
+
+/** The native terminal's search for the pane's session. */
+export interface PaneNativeSearch {
+  /** Run `native_grid_search` for the pane's session. An empty `query`
+   *  clears the search. */
+  run(query: string, direction: NativeSearchDirection): void;
+  /** The latest `search-result` for the pane's session (`index` 0-based, -1
+   *  for none), or null. Reactive. `query` is the query it answers; `jump`
+   *  is the id of the dock jump that ran it (`nativeSearchResult`). */
+  result(): { total: number; index: number; query?: string; jump?: number } | null;
+}
+
 export interface PaneFindOverlayProps {
-  /** The pane's loaded SearchAddon. `null` until xterm finishes initialising
-   *  (jsdom tests never mount it), in which case the box renders inert. */
-  search: SearchAddon | null;
-  /** Match-highlight colors so decorations read against the active theme. The
-   *  pane derives these from CSS vars; we forward them verbatim to the addon. */
-  decorations?: ISearchOptions["decorations"];
-  /** Close the box and hand focus back to the terminal. */
+  /** The pane's native search. */
+  search: PaneNativeSearch;
+  /** Close the box and hand the keyboard back to the terminal. */
   onClose: () => void;
 }
 
@@ -39,21 +57,22 @@ export interface PaneFindOverlayProps {
 export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
   let input: HTMLInputElement | undefined;
   const [query, setQuery] = createSignal("");
-  const [caseSensitive, setCaseSensitive] = createSignal(false);
-  // -1 active index means "no current match" (threshold exceeded or no hits).
-  const [resultIndex, setResultIndex] = createSignal(-1);
-  const [resultCount, setResultCount] = createSignal(0);
+  // The query this box last ran ("" = none, or cleared). The count is shown
+  // only for it, so a result still standing from an earlier query (or from a
+  // search the box did not run) is never shown as this one's.
+  const [ranQuery, setRanQuery] = createSignal("");
+  // A query the box took over from a dock jump and already searched: the
+  // query effect must not search it a second time.
+  let adopted: string | null = null;
 
-  const options = (): ISearchOptions => ({
-    caseSensitive: caseSensitive(),
-    decorations: props.decorations,
-  });
+  const run = (q: string, direction: NativeSearchDirection): void => {
+    setRanQuery(q);
+    props.search.run(q, direction);
+  };
 
-  // Re-run the search whenever the query or case toggle changes so the count
-  // and active-match highlight track the box live (incremental, like a
-  // browser's find-as-you-type). Empty query clears the addon's decorations.
-  // Debounced: with decorations on, every `findNext` walks the whole 100k-line
-  // buffer, so a per-keystroke run stalls typing on a full pane.
+  // Every edit starts a new search at the newest match, debounced so a burst
+  // of keystrokes costs one search; an empty query clears the search this box
+  // ran (one it did not run is left).
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   const cancelPendingSearch = (): void => {
     if (searchTimer !== null) clearTimeout(searchTimer);
@@ -61,54 +80,56 @@ export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
   };
   createEffect(() => {
     const q = query();
-    const opts = options();
-    const addon = props.search;
+    if (adopted !== null && q === adopted) {
+      adopted = null;
+      return;
+    }
     cancelPendingSearch();
-    if (!addon) return;
     if (q.length === 0) {
-      try {
-        addon.clearDecorations();
-      } catch {
-        /* best-effort */
-      }
-      setResultIndex(-1);
-      setResultCount(0);
+      if (untrack(ranQuery) !== "") run("", NATIVE_SEARCH_START);
       return;
     }
     searchTimer = setTimeout(() => {
       searchTimer = null;
-      try {
-        addon.findNext(q, { ...opts, incremental: true });
-      } catch {
-        /* addon may be mid-dispose */
-      }
+      run(q, NATIVE_SEARCH_START);
     }, 150);
   });
   onCleanup(cancelPendingSearch);
 
-  // Stepping explicitly must kill any armed debounce: the addon advances
-  // whenever its cached term equals the new term, so a trailing incremental
-  // run would jump a match past where the user just stepped.
-  const findNext = (): void => {
+  // A dock jump searched this pane's terminal while the box is open. The box
+  // takes the jump's query and searches it as its own — at the newest match,
+  // where the jump landed — so it shows what the terminal highlights, and that
+  // search (now the box's) ends the jump and its timed clear.
+  // (Also when the box already shows that query: the jump's search would
+  // otherwise be cleared under it.)
+  // A jump that ran before the box opened is not the box's: the box starts
+  // empty and leaves that jump to end on its own.
+  const jumpBeforeOpen = untrack(() => props.search.result()?.jump);
+  createEffect(() => {
+    const result = props.search.result();
+    const q = result?.jump && result.jump !== jumpBeforeOpen ? result.query : undefined;
+    if (!q) return;
+    untrack(() => {
+      cancelPendingSearch();
+      if (query() !== q) {
+        adopted = q;
+        setQuery(q);
+      }
+      run(q, NATIVE_SEARCH_START);
+    });
+  });
+
+  // Enter steps to the next (older) match, Shift+Enter to the previous (newer)
+  // one; either starts the search first when the debounced run for this query
+  // has not happened yet.
+  const step = (direction: NativeSearchDirection): void => {
     const q = query();
     cancelPendingSearch();
-    if (!props.search || q.length === 0) return;
-    try {
-      props.search.findNext(q, options());
-    } catch {
-      /* best-effort */
-    }
+    if (q.length === 0) return;
+    run(q, ranQuery() === q ? direction : NATIVE_SEARCH_START);
   };
-  const findPrevious = (): void => {
-    const q = query();
-    cancelPendingSearch();
-    if (!props.search || q.length === 0) return;
-    try {
-      props.search.findPrevious(q, options());
-    } catch {
-      /* best-effort */
-    }
-  };
+  const findOlder = (): void => step(NATIVE_SEARCH_OLDER);
+  const findNewer = (): void => step(NATIVE_SEARCH_NEWER);
 
   const onInputKeyDown = (e: KeyboardEvent): void => {
     // Keep terminal-bound shortcuts from leaking out of the box while the user
@@ -122,8 +143,8 @@ export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
     if (e.key === "Enter") {
       e.preventDefault();
       e.stopPropagation();
-      if (e.shiftKey) findPrevious();
-      else findNext();
+      if (e.shiftKey) findNewer();
+      else findOlder();
       return;
     }
     // ⌘F again while the box is open is a no-op (the box is already here);
@@ -135,48 +156,45 @@ export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
   };
 
   onMount(() => {
-    const addon = props.search;
-    if (addon) {
-      const disposable = addon.onDidChangeResults((ev) => {
-        setResultIndex(ev.resultIndex);
-        setResultCount(ev.resultCount);
-      });
-      onCleanup(() => {
-        try {
-          disposable.dispose();
-        } catch {
-          /* best-effort */
-        }
-        // Drop any lingering match highlights when the box closes.
-        try {
-          addon.clearDecorations();
-        } catch {
-          /* best-effort */
-        }
-      });
-    }
-    // Defer focus a frame so the box is laid out before we steal focus from
-    // the terminal textarea (avoids a focus/scroll jump on open).
+    // Closing the box ends its search: the native terminal drops the
+    // highlights and the pane's result.
+    onCleanup(() => {
+      if (untrack(ranQuery) !== "") props.search.run("", NATIVE_SEARCH_START);
+    });
+    // Defer focus a frame so the box is laid out before it takes the keyboard.
     requestAnimationFrame(() => input?.focus());
   });
 
-  const countLabel = (): string => {
-    if (query().length === 0) return "";
-    if (resultCount() === 0) return "0/0";
-    // `resultIndex` is -1 when the match count exceeds the addon's highlight
-    // threshold; show just the total in that case rather than a bogus index.
-    if (resultIndex() < 0) return `${resultCount()}`;
-    return `${resultIndex() + 1}/${resultCount()}`;
+  /** The count to show: `index` -1 = no current match. Null: nothing to show
+   *  yet (before this box ran a search for the current query). */
+  const results = (): { index: number; count: number } | null => {
+    if (ranQuery() !== query()) return null;
+    const result = props.search.result();
+    // Only an answer to this box's query (not a jump's still standing).
+    if (!result || (result.query !== undefined && result.query !== query())) return null;
+    return { index: result.index, count: result.total };
   };
 
-  const hasNoMatch = (): boolean => query().length > 0 && resultCount() === 0;
+  const countLabel = (): string => {
+    if (query().length === 0) return "";
+    const current = results();
+    if (!current) return "";
+    if (current.count === 0) return "0/0";
+    // No match selected: show just the total.
+    if (current.index < 0) return `${current.count}`;
+    return `${current.index + 1}/${current.count}`;
+  };
 
+  const hasNoMatch = (): boolean => query().length > 0 && results()?.count === 0;
+
+  // The search runs from the newest match up, so its "next" is the match
+  // above: the up arrow steps to older matches (Enter), the down arrow back to
+  // newer ones (Shift+Enter).
   return (
     <div
       class="floating-surface absolute right-3 top-3 z-30 flex items-center gap-1 rounded-lg border border-border-subtle bg-popover px-1.5 py-1 text-popover-foreground shadow-[var(--shadow-md)]"
       data-testid="pane-find-overlay"
-      // Clicks inside the box must not bubble to the terminal (which would
-      // re-focus xterm and blur the input mid-search).
+      // Clicks inside the box must not bubble to the pane underneath.
       onMouseDown={(e) => e.stopPropagation()}
     >
       <SearchIcon class="ml-1 h-3.5 w-3.5 text-muted-foreground" />
@@ -203,9 +221,9 @@ export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
       <button
         type="button"
         class="focus-ring flex h-6 w-6 items-center justify-center rounded-sm text-foreground-subtle transition-colors hover:bg-hover hover:text-foreground"
-        title="Previous match (Shift+Enter)"
-        aria-label="Previous match"
-        onClick={findPrevious}
+        title="Older match (Enter)"
+        aria-label="Older match"
+        onClick={findOlder}
       >
         <span aria-hidden="true" class="text-[13px] leading-none">
           &uarr;
@@ -214,28 +232,13 @@ export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
       <button
         type="button"
         class="focus-ring flex h-6 w-6 items-center justify-center rounded-sm text-foreground-subtle transition-colors hover:bg-hover hover:text-foreground"
-        title="Next match (Enter)"
-        aria-label="Next match"
-        onClick={findNext}
+        title="Newer match (Shift+Enter)"
+        aria-label="Newer match"
+        onClick={findNewer}
       >
         <span aria-hidden="true" class="text-[13px] leading-none">
           &darr;
         </span>
-      </button>
-      <button
-        type="button"
-        class={cx(
-          "focus-ring flex h-6 items-center justify-center rounded-sm px-1.5 font-mono text-[11px] font-semibold transition-colors",
-          caseSensitive()
-            ? "bg-active text-foreground"
-            : "text-foreground-subtle hover:bg-hover hover:text-foreground",
-        )}
-        title="Match case"
-        aria-label="Match case"
-        aria-pressed={caseSensitive()}
-        onClick={() => setCaseSensitive((v) => !v)}
-      >
-        Aa
       </button>
       <button
         type="button"
@@ -251,5 +254,3 @@ export const PaneFindOverlay: Component<PaneFindOverlayProps> = (props) => {
     </div>
   );
 };
-
-export default PaneFindOverlay;

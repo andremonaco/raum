@@ -275,8 +275,6 @@ export const GITHUB_COMMANDS = {
   status: "github_status",
   /** { paths: string[] } => void — full set reconciliation of PR-polled worktree paths */
   prSubscribe: "github_pr_subscribe",
-  /** { path: string } => void */
-  prRefresh: "github_pr_refresh",
   /** { projectSlug: string; query: string; limit: number } => PullRequestSummary[] */
   prSearch: "github_pr_search",
   /** { path: string } => MergePolicy */
@@ -285,8 +283,6 @@ export const GITHUB_COMMANDS = {
   prMerge: "github_pr_merge",
   /** { slug: string | null } => void — deployments + releases polling for the active project */
   repoSubscribe: "github_repo_subscribe",
-  /** { slug: string } => void */
-  repoRefresh: "github_repo_refresh",
   /** () => GateSnapshot */
   gateList: "review_gate_list",
   /** { path: string } => void — review the PR on this worktree again */

@@ -26,10 +26,12 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(right.minX - left.maxX, 6)
     }
 
-    func testMaximizedPaneFillsTheBoundsExactly() {
+    func testMaximizedPaneTakesTheGridButStaysACard() {
+        // `.pane-maximized { left/top/right/bottom: var(--inset) }`: the whole
+        // grid, inset by half the gap like any pane.
         let maximized = GridGeometry.paneFrame(
-            LayoutRect(x: 5000, y: 5000, w: 5000, h: 5000), gridSize: grid, gap: 6, maximized: true)
-        XCTAssertEqual(maximized, CGRect(origin: .zero, size: grid))
+            LayoutRect(x: 5000, y: 5000, w: 5000, h: 5000), gridSize: grid, gap: 10, maximized: true)
+        XCTAssertEqual(maximized, CGRect(origin: .zero, size: grid).insetBy(dx: 5, dy: 5))
     }
 
     func testPaneFrameNeverGoesNegative() {
@@ -93,43 +95,35 @@ final class GeometryTests: XCTestCase {
         )
     }
 
-    func testInterpolation() {
-        let from = CGRect(x: 0, y: 0, width: 100, height: 100)
-        let to = CGRect(x: 100, y: 50, width: 300, height: 200)
-        XCTAssertEqual(GridGeometry.interpolate(from, to, 0), from)
-        XCTAssertEqual(GridGeometry.interpolate(from, to, 1), to)
-        XCTAssertEqual(GridGeometry.interpolate(from, to, 0.5), CGRect(x: 50, y: 25, width: 200, height: 150))
-    }
-
     // MARK: Header
 
     func testHeaderRightClusterIsAnchoredRight() {
         let layout = HeaderLayout.compute(size: CGSize(width: 1000, height: 32), tabCount: 1, showsDot: false)
-        // px-1.5 → 6 px from the edge; gap-1 → 4 px between 16 px buttons.
-        XCTAssertEqual(layout.close, CGRect(x: 978, y: 7.5, width: 16, height: 16))
+        // px-2 → 8 px from the edge; gap-1 → 4 px between 16 px buttons.
+        XCTAssertEqual(layout.close, CGRect(x: 976, y: 8, width: 16, height: 16))
         XCTAssertEqual(layout.maximize.maxX + 4, layout.close.minX)
         XCTAssertEqual(layout.minimize.maxX + 4, layout.maximize.minX)
         XCTAssertNil(layout.dot)
         // The strip ends where the cluster's left padding starts.
-        XCTAssertEqual(layout.strip.maxX, layout.minimize.minX - 6)
-        // 22 px tabs are centered over the 31 px above the hairline.
-        XCTAssertEqual(layout.tabs[0].minY, 4.5)
+        XCTAssertEqual(layout.strip.maxX, layout.minimize.minX - 8)
+        // 22 px tabs are centered in the 32 px header (no hairline any more).
+        XCTAssertEqual(layout.tabs[0].minY, 5)
     }
 
     func testTabsGrowFromTheirBasisUpToTheMaximum() {
         let wide = HeaderLayout.compute(size: CGSize(width: 2000, height: 32), tabCount: 2, showsDot: false)
         XCTAssertEqual(wide.tabs.map(\.width), [300, 300])
         XCTAssertEqual(wide.tabs[0].minX, 6)
-        XCTAssertEqual(wide.tabs[1].minX, 6 + 300 + 6)
+        XCTAssertEqual(wide.tabs[1].minX, 6 + 300 + 4, "gap-1")
         // `+` sits right after the last tab.
-        XCTAssertEqual(wide.plus.minX, wide.tabs[1].maxX + 6)
+        XCTAssertEqual(wide.plus.minX, wide.tabs[1].maxX + 4)
         XCTAssertEqual(wide.plus.size, CGSize(width: 22, height: 22))
     }
 
     func testTabsShareTheStripBetweenMinimumAndMaximum() {
         let layout = HeaderLayout.compute(size: CGSize(width: 600, height: 32), tabCount: 2, showsDot: false)
-        // strip = 600 − 6 − 3·16 − 2·4 − 6 = 532; free = 532 − 6 − 22 − 2·6 = 492.
-        XCTAssertEqual(layout.strip.width, 532)
+        // strip = 600 − 8 − 3·16 − 2·4 − 8 = 528; free = 528 − 6 − 22 − 2·4 = 492.
+        XCTAssertEqual(layout.strip.width, 528)
         XCTAssertEqual(layout.tabs[0].width, 246)
         XCTAssertEqual(layout.plus.maxX, layout.strip.width)
     }
@@ -161,7 +155,7 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(review.maxX + 4, with.minimize.minX, "gap-1 before minimize")
         XCTAssertEqual(with.minimize, without.minimize, "the other buttons stay put")
         XCTAssertEqual(without.strip.width - with.strip.width, 20, "one more button and its gap")
-        XCTAssertEqual(with.strip.maxX, review.minX - 6, "tabs end before the cluster")
+        XCTAssertEqual(with.strip.maxX, review.minX - 8, "tabs end before the cluster")
         // The completion dot moves left of it.
         let dotted = HeaderLayout.compute(
             size: CGSize(width: 800, height: 32), tabCount: 2, showsDot: true, showsReview: true)
@@ -171,25 +165,59 @@ final class GeometryTests: XCTestCase {
     }
 
     func testTabInteriorLayout() {
+        // `px-2 gap-1.5`.
         let layout = TabLayout.compute(size: CGSize(width: 180, height: 22), hasIcon: true, showsClose: true)
-        XCTAssertEqual(layout.icon, CGRect(x: 10, y: 5, width: 12, height: 12))
-        XCTAssertEqual(layout.close, CGRect(x: 156, y: 4, width: 14, height: 14))
-        XCTAssertEqual(layout.label, CGRect(x: 28, y: 0, width: 122, height: 22))
+        XCTAssertEqual(layout.icon, CGRect(x: 8, y: 5, width: 12, height: 12))
+        XCTAssertEqual(layout.close, CGRect(x: 158, y: 4, width: 14, height: 14))
+        XCTAssertEqual(layout.label, CGRect(x: 26, y: 0, width: 126, height: 22))
+        XCTAssertNil(layout.dots)
 
         let bare = TabLayout.compute(size: CGSize(width: 180, height: 22), hasIcon: false, showsClose: false)
         XCTAssertNil(bare.icon)
         XCTAssertNil(bare.close)
-        XCTAssertEqual(bare.label, CGRect(x: 10, y: 0, width: 160, height: 22))
+        XCTAssertEqual(bare.label, CGRect(x: 8, y: 0, width: 164, height: 22))
     }
 
-    func testDividerGripRestsShortAndCenteredAndBloomsWhenLit() {
+    func testWorkingDotsFollowTheLabel() throws {
+        // `.tab-working-dots`: 22 × 10 after the label, before the close button.
+        let layout = TabLayout.compute(size: CGSize(width: 180, height: 22), hasIcon: true, showsClose: true, working: true)
+        let dots = try XCTUnwrap(layout.dots)
+        XCTAssertEqual(dots, CGRect(x: 130, y: 6, width: 22, height: 10))
+        XCTAssertEqual(layout.label.maxX + 6, dots.minX)
+        XCTAssertEqual(dots.maxX + 6, layout.close?.minX)
+    }
+
+    func testAnOnlyTabHugsItsTitleAndThePlusFollows() {
+        // icon 12 + gap 6 + label 80 + px-2 on both sides.
+        let width = TabLayout.contentWidth(labelWidth: 80, hasIcon: true, showsClose: false, working: false)
+        XCTAssertEqual(width, 8 + 12 + 6 + 80 + 8)
+        XCTAssertEqual(
+            TabLayout.contentWidth(labelWidth: 80, hasIcon: true, showsClose: false, working: true),
+            width + 6 + 22, "the dots and their gap")
+        let layout = HeaderLayout.compute(
+            size: CGSize(width: 1000, height: 32), tabCount: 1, showsDot: false, soloWidth: width)
+        XCTAssertEqual(layout.tabs[0].width, width, "not a 180 pt chip")
+        XCTAssertEqual(layout.plus.minX, layout.tabs[0].maxX + 4)
+        // At most 300 pt, and it shrinks before the `+` is pushed out.
+        let long = HeaderLayout.compute(
+            size: CGSize(width: 1000, height: 32), tabCount: 1, showsDot: false, soloWidth: 900)
+        XCTAssertEqual(long.tabs[0].width, 300)
+        let narrow = HeaderLayout.compute(
+            size: CGSize(width: 200, height: 32), tabCount: 1, showsDot: false, soloWidth: 150)
+        XCTAssertLessThanOrEqual(narrow.plus.maxX, narrow.strip.width)
+        XCTAssertGreaterThan(narrow.tabs[0].width, 0)
+    }
+
+    func testDividerGripBloomsAlongThePaneBorder() {
         let size = CGSize(width: 6, height: 1000)
-        let rest = DividerGrip.rect(in: size, orientation: .vertical, expanded: false)
-        XCTAssertEqual(rest, CGRect(x: 2.25, y: 486, width: 1.5, height: 28))
-        let lit = DividerGrip.rect(in: size, orientation: .vertical, expanded: true)
+        let rest = DividerGrip.rect(in: size, orientation: .vertical, side: .leading, expanded: false)
+        XCTAssertEqual(rest, CGRect(x: 0, y: 486, width: 1.5, height: 28))
+        let lit = DividerGrip.rect(in: size, orientation: .vertical, side: .trailing, expanded: true)
+        XCTAssertEqual(lit.maxX, size.width)
         XCTAssertEqual(lit.minY, 60, accuracy: 1e-9)
         XCTAssertEqual(lit.height, 880, accuracy: 1e-9)
-        let horizontal = DividerGrip.rect(in: CGSize(width: 1000, height: 6), orientation: .horizontal, expanded: false)
-        XCTAssertEqual(horizontal, CGRect(x: 486, y: 2.25, width: 28, height: 1.5))
+        let horizontal = DividerGrip.rect(
+            in: CGSize(width: 1000, height: 6), orientation: .horizontal, side: .trailing, expanded: false)
+        XCTAssertEqual(horizontal, CGRect(x: 486, y: 4.5, width: 28, height: 1.5))
     }
 }

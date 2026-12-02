@@ -110,13 +110,40 @@ const HYDRATION_CHOICE_COLOR: Record<
 
 // ---- row component ----------------------------------------------------------
 
+/** Why automatic hydration leaves a gitignored path out by itself. */
+export type HydrationLeftOutReason = "excluded" | "worktree" | "virtualenv";
+
+const LEFT_OUT_HINT: Record<HydrationLeftOutReason, { tag: string; title: string } | null> = {
+  excluded: null,
+  worktree: { tag: "worktree", title: "Another worktree of this repository — never copied." },
+  virtualenv: {
+    tag: "venv",
+    title:
+      "A Python virtual environment points at the folder it was created in, so a copy would run the original's code. Recreate it with a postCreate script, or pick Copy to carry it over anyway.",
+  },
+};
+
+/** Called with the choice to apply and what the path gets when nothing is
+ *  set for it (`none` in manual mode; in automatic mode usually `copy`). */
+export type HydrationToggle = (
+  path: string,
+  choice: HydrationChoice,
+  defaultChoice: HydrationChoice,
+) => void;
+
 interface FileTreeRowProps {
   node: FileTreeNode;
   depth: number;
   slug: string;
+  /** Automatic mode: every gitignored path is carried over unless set otherwise. */
+  auto: boolean;
+  /** Automatic mode: what this row gets from its parent folder. */
+  inherited: HydrationChoice;
   copySet: Set<string>;
   symlinkSet: Set<string>;
-  onToggle: (path: string, choice: HydrationChoice) => void;
+  excludeSet: Set<string>;
+  leftOut: Map<string, HydrationLeftOutReason>;
+  onToggle: HydrationToggle;
 }
 
 const FileTreeRow: Component<FileTreeRowProps> = (props) => {
@@ -162,14 +189,41 @@ const FileTreeRow: Component<FileTreeRowProps> = (props) => {
     }
   }
 
-  const currentChoice = (): HydrationChoice => {
-    if (props.copySet.has(props.node.path)) return "copy";
+  const explicitChoice = (): HydrationChoice | null => {
     if (props.symlinkSet.has(props.node.path)) return "symlink";
-    return "none";
+    if (props.copySet.has(props.node.path)) return "copy";
+    if (props.auto && props.excludeSet.has(props.node.path)) return "none";
+    return null;
+  };
+
+  // A folder git does not ignore as a whole (it only *contains* ignored
+  // paths) is not carried over itself; its ignored children are.
+  const isContainer = () => preloaded.length > 0;
+
+  const leftOutHint = () => {
+    if (!props.auto || explicitChoice() !== null) return null;
+    const reason = props.leftOut.get(props.node.path);
+    return reason ? LEFT_OUT_HINT[reason] : null;
+  };
+
+  /** What the row gets when nothing is set for it. */
+  const defaultChoice = (): HydrationChoice => {
+    if (!props.auto || isContainer() || props.leftOut.has(props.node.path)) return "none";
+    return props.inherited;
+  };
+
+  const currentChoice = (): HydrationChoice => explicitChoice() ?? defaultChoice();
+
+  const childInherited = (): HydrationChoice => {
+    if (!props.auto) return "none";
+    return explicitChoice() ?? (isContainer() ? props.inherited : defaultChoice());
   };
 
   function handleToggle(choice: HydrationChoice) {
-    props.onToggle(props.node.path, currentChoice() === choice ? "none" : choice);
+    // Clicking the active choice clears it: back to "none" in manual mode,
+    // back to what raum would do by itself in automatic mode.
+    const next = currentChoice() === choice ? defaultChoice() : choice;
+    props.onToggle(props.node.path, next, defaultChoice());
   }
 
   const canExpand = () => props.node.isDir && hasOrMayHaveChildren();
@@ -265,6 +319,16 @@ const FileTreeRow: Component<FileTreeRowProps> = (props) => {
               <span class="text-muted-foreground">/</span>
             </Show>
           </span>
+          <Show when={leftOutHint()}>
+            {(hint) => (
+              <span
+                class="shrink-0 rounded bg-muted px-1 text-[9px] uppercase tracking-wide text-muted-foreground"
+                title={hint().title}
+              >
+                {hint().tag}
+              </span>
+            )}
+          </Show>
         </button>
 
         {/* Copy / Symlink / Skip icon toggles */}
@@ -311,8 +375,12 @@ const FileTreeRow: Component<FileTreeRowProps> = (props) => {
                 node={child}
                 depth={props.depth + 1}
                 slug={props.slug}
+                auto={props.auto}
+                inherited={childInherited()}
                 copySet={props.copySet}
                 symlinkSet={props.symlinkSet}
+                excludeSet={props.excludeSet}
+                leftOut={props.leftOut}
                 onToggle={props.onToggle}
               />
             )}
@@ -328,9 +396,14 @@ const FileTreeRow: Component<FileTreeRowProps> = (props) => {
 export interface HydrationFileTreeProps {
   nodes: FileTreeNode[];
   slug: string;
+  /** Automatic mode: gitignored paths are carried over unless set otherwise. */
+  auto: boolean;
   copyPaths: string[];
   symlinkPaths: string[];
-  onToggle: (path: string, choice: HydrationChoice) => void;
+  excludePaths: string[];
+  /** Paths automatic hydration leaves out by itself, with the reason. */
+  leftOut: { path: string; reason: HydrationLeftOutReason }[];
+  onToggle: HydrationToggle;
   /** Extra classes forwarded to the container (e.g. "h-full" for sidecar). */
   class?: string;
 }
@@ -338,6 +411,8 @@ export interface HydrationFileTreeProps {
 export const HydrationFileTree: Component<HydrationFileTreeProps> = (props) => {
   const copySet = () => new Set(props.copyPaths);
   const symlinkSet = () => new Set(props.symlinkPaths);
+  const excludeSet = () => new Set(props.excludePaths);
+  const leftOut = () => new Map(props.leftOut.map((entry) => [entry.path, entry.reason]));
 
   const rootClass = () =>
     `select-none rounded-xl bg-background py-2 shadow-inner ring-1 ring-white/5 ${props.class ? "h-full" : "max-h-[240px]"}`;
@@ -355,8 +430,12 @@ export const HydrationFileTree: Component<HydrationFileTreeProps> = (props) => {
               node={node}
               depth={0}
               slug={props.slug}
+              auto={props.auto}
+              inherited={props.auto ? "copy" : "none"}
               copySet={copySet()}
               symlinkSet={symlinkSet()}
+              excludeSet={excludeSet()}
+              leftOut={leftOut()}
               onToggle={props.onToggle}
             />
           )}

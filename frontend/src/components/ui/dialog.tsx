@@ -12,26 +12,6 @@ export const Dialog = (props: DialogProps) => {
   return <DialogPrimitive data-slot="dialog" {...props} />;
 };
 
-export type DialogTriggerProps<T extends ValidComponent = "button"> = ComponentProps<
-  typeof DialogPrimitive.Trigger<T>
->;
-
-export const DialogTrigger = <T extends ValidComponent = "button">(
-  props: DialogTriggerProps<T>,
-) => {
-  return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />;
-};
-
-export type DialogCloseButtonProps<T extends ValidComponent = "button"> = ComponentProps<
-  typeof DialogPrimitive.CloseButton<T>
->;
-
-export const DialogCloseButton = <T extends ValidComponent = "button">(
-  props: DialogCloseButtonProps<T>,
-) => {
-  return <DialogPrimitive.CloseButton data-slot="dialog-close" {...props} />;
-};
-
 export type DialogContentProps<T extends ValidComponent = "div"> = ComponentProps<
   typeof DialogPrimitive.Content<T>
 > & {

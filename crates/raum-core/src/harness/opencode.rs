@@ -314,22 +314,6 @@ impl AgentAdapter for OpenCodeAdapter {
     fn supports_native_events(&self) -> bool {
         true
     }
-
-    async fn detect_version(&self) -> Result<VersionReport, AgentError> {
-        super::claude_code::run_version(
-            <Self as AgentAdapter>::binary_path(self),
-            &<Self as AgentAdapter>::minimum_version(self),
-        )
-        .await
-    }
-
-    fn minimum_version(&self) -> semver_lite::Version {
-        semver_lite::Version {
-            major: 0,
-            minor: 1,
-            patch: 0,
-        }
-    }
 }
 
 // ---- New trait split (Phase 2/4) -------------------------------------------

@@ -1,10 +1,10 @@
 import AppKit
 
 // A native view is a different responder from the webview, so what the web UI
-// handles — raum's shortcuts, double-click to maximize — never reaches it while
-// a native terminal has the keyboard or the pointer. One local event monitor
-// hands exactly those events back, for the per-pane terminals and for the
-// grid, and lets everything else through to Ghostty.
+// handles — raum's shortcuts — never reaches it while a grid terminal has the
+// keyboard. One local event monitor hands exactly those events back, gives the
+// grid the presses it reports itself (focus, double-click to maximize) and
+// lets everything else through to Ghostty.
 
 /// Command chords the terminal keeps for itself: clipboard, select-all, and
 /// the macOS line-editing keys Ghostty binds (start/end of line, delete line).
@@ -54,7 +54,7 @@ func domKey(for event: NSEvent) -> String {
     }
 }
 
-/// The `key` event payload both APIs send for a Command chord.
+/// The `key` event payload for a Command chord.
 func keyPayload(for event: NSEvent) -> [String: Any] {
     [
         "type": "key",
@@ -110,29 +110,26 @@ private func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
             grid.cancelDrag()
             return nil
         }
+        if let grid = GridRuntime.grid, grid.window === event.window {
+            // Web UI over a native terminal holds the keyboard (`blur`): the
+            // key goes to the webview, which is now first responder.
+            if grid.handKeyToWebIfBlurred(event) { return event }
+            // Keys a grid terminal's pane kind rewrites (Shift+Enter in a
+            // harness, Cmd+V with an image): sent as bytes, nowhere else.
+            if grid.handleTerminalKey(event) { return nil }
+        }
         guard event.modifierFlags.contains(.command) else { return event }
         let responder = event.window?.firstResponder as? NSView
-        if let grid = GridRuntime.grid, grid.ownsTerminal(containing: responder) {
-            if isTerminalOwnedChord(event) { return event }
-            GridRuntime.emit(.key(keyPayload(for: event)))
-            return nil
-        }
-        guard let id = paneID(containing: responder) else { return event }
-        if isTerminalOwnedChord(event) { return event }
-        emit(id, keyPayload(for: event))
+        guard let grid = GridRuntime.grid, grid.ownsTerminal(containing: responder),
+              !isTerminalOwnedChord(event)
+        else { return event }
+        GridRuntime.emit(.key(keyPayload(for: event)))
         return nil
     case .leftMouseDown, .rightMouseDown:
-        let hit = viewUnderPointer(event)
-        if let grid = GridRuntime.grid, grid.window === event.window,
-           let consumed = grid.handlePointerDown(event, hit: hit)
-        {
-            return consumed ? nil : event
-        }
-        guard event.type == .leftMouseDown, event.clickCount == 2,
-              let id = paneID(containing: hit)
+        guard let grid = GridRuntime.grid, grid.window === event.window,
+              let consumed = grid.handlePointerDown(event, hit: viewUnderPointer(event))
         else { return event }
-        emit(id, ["type": "dblclick"])
-        return nil
+        return consumed ? nil : event
     default:
         return event
     }

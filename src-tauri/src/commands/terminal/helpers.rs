@@ -11,9 +11,8 @@ use raum_core::AgentKind;
 use crate::commands::agent::resolve_project_dir;
 use crate::state::AppHandleState;
 
-/// Clamp webview-supplied dimensions into a sane range so a broken frontend
-/// can't push tmux into a degenerate size. Matches what xterm.js will actually
-/// use in practice.
+/// Clamp caller-supplied dimensions into a sane range so a broken frontend
+/// (or terminal report) can't push tmux into a degenerate size.
 pub(super) const MIN_COLS: u32 = 20;
 pub(super) const MAX_COLS: u32 = 500;
 pub(super) const MIN_ROWS: u32 = 5;
@@ -44,48 +43,26 @@ pub(crate) fn now_unix_millis() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Whether `keys` submit a prompt. The rule lives in
+/// [`super::io::Keystrokes`], shared by `terminal_send_keys` and the native
+/// terminal's input; this is its old name, kept for the parity tests.
+#[cfg(test)]
 pub(super) fn contains_submit_input(keys: &str) -> bool {
-    keys.contains('\r') || keys.contains('\n')
+    super::io::Keystrokes::read(keys.as_bytes()).submit
 }
 
-/// User signalled they want to abort the running turn.
-///
-/// Ctrl-C (0x03, SIGINT) always counts. ESC (0x1b) counts only when the
-/// agent is currently `Waiting` — i.e. the harness has asked for input
-/// (permission request or idle prompt). In `Working` ESC is overloaded
-/// (menu-dismiss, vim, slash-menu cancel) and would cause constant false
-/// demotions back to `Idle`, so it is forwarded to the harness unchanged.
-///
-/// Only a *bare* ESC counts. xterm.js also routes CSI / SS3 sequences
-/// through the same data path — arrow keys (`ESC [ A`), and the DECSET
-/// 1004 focus reports `ESC [ I` / `ESC [ O` that fire every time the pane
-/// gains or loses focus. Matching those as an abort tore down a parked
-/// `PermissionRequest` the moment the user clicked into a waiting pane,
-/// which for Codex (native prompt gated on the hook) made the approval
-/// prompt appear only on focus.
+/// Whether `keys` abort the agent's turn in `state`: Ctrl-C always, a bare
+/// Escape key only while `Waiting` — never the ESC that starts an arrow key,
+/// a focus report (`ESC [ I` / `ESC [ O`, sent on every focus change; once
+/// tore down parked permission requests) or a meta chord. See
+/// [`super::io::Keystrokes`]; this is its old name, kept for the parity
+/// tests.
+#[cfg(test)]
 pub(super) fn contains_abort_input(
     keys: &str,
     state: Option<raum_core::agent::AgentState>,
 ) -> bool {
-    if keys.contains('\x03') {
-        return true;
-    }
-    matches!(state, Some(raum_core::agent::AgentState::Waiting)) && has_bare_escape(keys)
-}
-
-/// An ESC byte that is the Escape *key*, not the prefix of a longer sequence.
-///
-/// Each keystroke arrives as its own call, so the Escape key is an ESC with
-/// nothing after it (or another ESC). An ESC followed by any other byte in the
-/// same payload is one chord: CSI (`ESC [`), SS3 (`ESC O`), or a meta-prefixed
-/// key — Option+Left is `ESC b`, Option+Backspace `ESC DEL`, Shift+Enter
-/// `ESC CR`. Treating those as an abort would cancel a parked permission
-/// request when the user merely moved the cursor by a word.
-fn has_bare_escape(keys: &str) -> bool {
-    let b = keys.as_bytes();
-    b.iter()
-        .enumerate()
-        .any(|(i, &c)| c == 0x1b && matches!(b.get(i + 1), None | Some(0x1b)))
+    super::io::Keystrokes::read(keys.as_bytes()).aborts(state)
 }
 
 /// tmux's `kill-session` exits non-zero when the target session doesn't exist.

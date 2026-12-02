@@ -16,8 +16,8 @@ use raum_core::config::{HydrationManifest, ProjectConfig, WorktreeConfig};
 
 use crate::{
     CreateOptions, HookContext, HookError, HookPhase, PatternInputs, PrefixContext,
-    apply_branch_prefix, apply_hydration_with_progress, preview_path_pattern, resolve_hook_path,
-    run_hook, validate_path_pattern, worktree_create,
+    apply_branch_prefix, apply_plan_with_progress, plan_hydration, preview_path_pattern,
+    resolve_hook_path, run_hook, validate_path_pattern, worktree_create,
 };
 
 /// Per-step `(id, label)` tuples. The `id` strings MUST stay in sync with the
@@ -80,6 +80,10 @@ pub struct CreateReport {
     pub copied: usize,
     pub symlinked: usize,
     pub skipped: usize,
+    /// Automatically planned paths that could not be cloned copy-on-write
+    /// (for example a worktree on another volume). The worktree exists; these
+    /// paths are missing from it.
+    pub not_cloned: usize,
     pub hooks_ran: Vec<String>,
 }
 
@@ -157,7 +161,8 @@ fn format_hook_error(phase: &str, err: &HookError) -> String {
 /// Create a worktree end to end.
 ///
 /// `worktree` must already carry the effective path pattern, branch-prefix mode,
-/// and hooks; `manifest` the effective hydration rules. Progress is reported
+/// and hooks; `manifest` the effective hydration settings (in `auto` mode the
+/// paths are worked out here, from the repository's gitignored files). Progress is reported
 /// through `progress`; the function returns the [`CreateReport`] on success.
 pub fn create_worktree(
     project_slug: &str,
@@ -289,23 +294,36 @@ pub fn create_worktree(
     let mut copied = 0usize;
     let mut symlinked = 0usize;
     let mut skipped = 0usize;
+    let mut not_cloned = 0usize;
     if params.skip_hydration {
         emit(progress, STEP_HYDRATE, StepStatus::Skipped);
     } else {
         emit(progress, STEP_HYDRATE, StepStatus::Running);
-        let res = apply_hydration_with_progress(repo, &target, manifest, |cur, tot| {
-            progress(Progress::Counter {
-                id: STEP_HYDRATE.0,
-                current: cur,
-                total: tot,
-            });
+        let res = plan_hydration(repo, manifest).and_then(|plan| {
+            apply_plan_with_progress(repo, &target, &plan, |cur, tot| {
+                progress(Progress::Counter {
+                    id: STEP_HYDRATE.0,
+                    current: cur,
+                    total: tot,
+                });
+            })
         });
         match res {
             Ok(report) => {
                 copied = report.copied.len();
                 symlinked = report.symlinked.len();
                 skipped = report.skipped.len();
-                emit(progress, STEP_HYDRATE, StepStatus::Completed);
+                not_cloned = report.failed.len();
+                if let Some((path, reason)) = report.failed.first() {
+                    let detail = format!(
+                        "{not_cloned} gitignored path(s) could not be cloned and are \
+                         missing from the worktree (first: {}: {reason})",
+                        path.display()
+                    );
+                    emit_detail(progress, STEP_HYDRATE, StepStatus::Completed, detail);
+                } else {
+                    emit(progress, STEP_HYDRATE, StepStatus::Completed);
+                }
             }
             Err(e) => {
                 let msg = format!("hydration: {e}");
@@ -353,6 +371,7 @@ pub fn create_worktree(
         copied,
         symlinked,
         skipped,
+        not_cloned,
         hooks_ran,
     })
 }

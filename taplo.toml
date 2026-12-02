@@ -1,7 +1,7 @@
 # taplo — https://taplo.tamasfe.dev/configuration/
 
 include = ["**/*.toml"]
-exclude = ["target/**", "frontend/node_modules/**", "**/Cargo.lock"]
+exclude = ["target/**", "frontend/node_modules/**", "native/ghostty/.build/**", "**/Cargo.lock"]
 
 [formatting]
 align_entries = false

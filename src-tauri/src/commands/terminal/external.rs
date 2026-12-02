@@ -7,6 +7,7 @@
 //! client is a second view of the same session, not a copy. raum keeps owning
 //! the window size (`window-size manual`), so the two views stay in step.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -22,15 +23,29 @@ fn is_safe_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// `value` as one single-quoted shell word. A `'` cannot appear inside single
+/// quotes, so each one closes the quote, adds an escaped `'`, and reopens it.
+/// POSIX quoting only: the script is run by `/bin/sh` (its `#!` line), never
+/// by the user's shell, so fish's different single quotes do not apply.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 /// The attach command as one shell line. `=` makes tmux match the session name
-/// exactly instead of by prefix.
-fn attach_command(binary: &Path, socket: &str, session_id: &str) -> String {
-    format!(
-        "exec '{}' -L '{}' attach-session -t '={}'",
-        binary.display(),
-        socket,
-        session_id
-    )
+/// exactly instead of by prefix. The binary path and socket name are quoted
+/// for the shell: a tmux installed under a directory with a `'` in its name
+/// (a home directory like `o'brien`) would otherwise break the script. A
+/// binary path that is not UTF-8 is refused: a lossy copy names another file.
+fn attach_command(binary: &Path, socket: &str, session_id: &str) -> Result<String, String> {
+    let binary = binary
+        .to_str()
+        .ok_or_else(|| format!("the tmux path is not UTF-8: {}", binary.display()))?;
+    Ok(format!(
+        "exec {} -L {} attach-session -t {}",
+        shell_quote(binary),
+        shell_quote(socket),
+        shell_quote(&format!("={session_id}"))
+    ))
 }
 
 fn attach_script_path(session_id: &str) -> PathBuf {
@@ -44,17 +59,12 @@ fn write_attach_script(path: &Path, command: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(path, format!("#!/bin/sh\n{command}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
-/// macOS: `.command` files open in the user's default terminal handler
-/// (Terminal.app unless they changed it).
-#[cfg(target_os = "macos")]
+/// `.command` files open in the user's default terminal handler (Terminal.app
+/// unless they changed it).
 fn launch(script: &Path) -> Result<(), String> {
     Command::new("open")
         .arg(script)
@@ -69,47 +79,6 @@ fn launch(script: &Path) -> Result<(), String> {
                 .then_some(())
                 .ok_or_else(|| format!("open exited with {status}"))
         })
-}
-
-/// Linux has no single "default terminal"; try the standard launchers in
-/// order of how deliberately the user chose them.
-#[cfg(not(target_os = "macos"))]
-fn launch(script: &Path) -> Result<(), String> {
-    let mut candidates: Vec<(String, Vec<&str>)> = vec![("xdg-terminal-exec".into(), vec![])];
-    if let Ok(term) = std::env::var("TERMINAL")
-        && !term.is_empty()
-    {
-        candidates.push((term, vec!["-e"]));
-    }
-    for (bin, args) in [
-        ("x-terminal-emulator", vec!["-e"]),
-        ("ghostty", vec!["-e"]),
-        ("kitty", vec![]),
-        ("wezterm", vec!["start", "--"]),
-        ("alacritty", vec!["-e"]),
-        ("foot", vec![]),
-        ("gnome-terminal", vec!["--"]),
-        ("konsole", vec!["-e"]),
-        ("xterm", vec!["-e"]),
-    ] {
-        candidates.push((bin.to_string(), args));
-    }
-    for (bin, args) in candidates {
-        if which::which(&bin).is_err() {
-            continue;
-        }
-        let spawned = Command::new(&bin)
-            .args(&args)
-            .arg(script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if spawned.is_ok() {
-            return Ok(());
-        }
-    }
-    Err("no terminal emulator found (set $TERMINAL)".into())
 }
 
 /// Open `session_id` in the user's terminal emulator.
@@ -135,8 +104,8 @@ pub async fn terminal_open_external(
         // may find a different build than the one serving raum's socket.
         let binary = which::which(&tmux.binary).unwrap_or_else(|_| tmux.binary.clone());
         let script = attach_script_path(&session_id);
-        write_attach_script(&script, &attach_command(&binary, &tmux.socket, &session_id))
-            .map_err(|e| format!("write attach script: {e}"))?;
+        let command = attach_command(&binary, &tmux.socket, &session_id)?;
+        write_attach_script(&script, &command).map_err(|e| format!("write attach script: {e}"))?;
         launch(&script)
     })
     .await
@@ -158,11 +127,30 @@ mod tests {
 
     #[test]
     fn attach_command_targets_the_exact_session_on_raums_socket() {
-        let line = attach_command(Path::new("/opt/homebrew/bin/tmux"), "raum", "raum-shell-1");
+        let line =
+            attach_command(Path::new("/opt/homebrew/bin/tmux"), "raum", "raum-shell-1").unwrap();
         assert_eq!(
             line,
             "exec '/opt/homebrew/bin/tmux' -L 'raum' attach-session -t '=raum-shell-1'"
         );
+    }
+
+    #[test]
+    fn attach_command_survives_a_quote_in_the_tmux_path() {
+        let line =
+            attach_command(Path::new("/Users/o'brien/bin/tmux"), "raum", "raum-shell-1").unwrap();
+        assert_eq!(
+            line,
+            r"exec '/Users/o'\''brien/bin/tmux' -L 'raum' attach-session -t '=raum-shell-1'"
+        );
+    }
+
+    #[test]
+    fn attach_command_refuses_a_tmux_path_that_is_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let binary = Path::new(OsStr::from_bytes(b"/opt/\xff/tmux"));
+        assert!(attach_command(binary, "raum", "raum-shell-1").is_err());
     }
 
     #[test]
@@ -174,12 +162,8 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "#!/bin/sh\nexec true\n"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o111, 0o111);
-        }
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0o111);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

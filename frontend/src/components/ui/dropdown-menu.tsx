@@ -29,16 +29,6 @@ export const DropdownMenuTrigger = <T extends ValidComponent = "div">(
   return <DropdownMenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
 };
 
-export type DropdownMenuGroupProps<T extends ValidComponent = "div"> = ComponentProps<
-  typeof DropdownMenuPrimitive.Group<T>
->;
-
-export const DropdownMenuGroup = <T extends ValidComponent = "div">(
-  props: DropdownMenuGroupProps<T>,
-) => {
-  return <DropdownMenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />;
-};
-
 export type DropdownMenuContentProps<T extends ValidComponent = "div"> = ComponentProps<
   typeof DropdownMenuPrimitive.Content<T>
 >;
@@ -109,20 +99,6 @@ export const DropdownMenuSeparator = <T extends ValidComponent = "hr">(
     <DropdownMenuPrimitive.Separator
       data-slot="dropdown-menu-separator"
       class={cx("bg-border-subtle -mx-1 my-1 h-px", props.class)}
-      {...rest}
-    />
-  );
-};
-
-export type DropdownMenuShortcutProps = ComponentProps<"span">;
-
-export const DropdownMenuShortcut = (props: DropdownMenuShortcutProps) => {
-  const [, rest] = splitProps(props, ["class"]);
-
-  return (
-    <span
-      data-slot="dropdown-menu-shortcut"
-      class={cx("text-foreground-subtle ml-auto text-[10px] tracking-widest", props.class)}
       {...rest}
     />
   );

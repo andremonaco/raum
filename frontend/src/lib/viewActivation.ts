@@ -6,11 +6,11 @@
  * Why it exists: each entry point used to fire its own loose sequence of
  * store writes (`setActiveProjectSlug` here, `setActiveTabId` + `setFocusedPaneId`
  * there, a bare `requestAnimationFrame(focus)` somewhere else). Each write is
- * its own reactive pass, and a late `focus()` from an abandoned navigation
- * could steal the caret back from the view the user actually chose. This
- * module commits the whole intent in ONE Solid `batch` and hangs a monotonic
- * navigation generation off it, so a stale scheduled focus can recognise that
- * it lost the race and bow out.
+ * its own reactive pass. This module commits the whole intent in ONE Solid
+ * `batch` and hangs a monotonic navigation generation off it, so scheduled
+ * work of a navigation that lost the race can recognise that and bow out.
+ * The keyboard follows the focused pane by itself: the native grid hands it
+ * to that pane's terminal when the focused pane changes.
  *
  * Dependency direction is one-way: this helper imports stores, stores never
  * import it. `crossProjectViewMode` lives here (rather than in `top-row.tsx`,
@@ -19,19 +19,15 @@
  */
 
 import { batch, createSignal, untrack } from "solid-js";
-import type { Terminal } from "@xterm/xterm";
 
 import {
   beginNavigation,
-  expectVisibleTargets,
   finishNavigation,
   markNavigation,
-  markTargetRendered,
   type NavigationKind,
   type NavigationToken,
 } from "./navigationDiagnostics";
 import { getScopedProjection } from "./scopedProjection";
-import { getTerminal } from "./terminalRegistry";
 import { activeProjectSlug, projectBySlug, setActiveProjectSlug } from "../stores/projectStore";
 import {
   focusedPaneId,
@@ -171,145 +167,27 @@ function resolveCell(
   return firstEligible;
 }
 
-// ---- DOM focus -------------------------------------------------------------
-
-/** Focus the user deliberately placed in a search field, an editor or a modal
- *  dialog is theirs to keep — navigation must not yank it. xterm's own hidden
- *  textarea is explicitly not protected: moving between terminals is exactly
- *  what activation is for. Mirrors `keymapContext.tsx`'s xterm check. */
-function focusIsProtected(): boolean {
-  const el = document.activeElement;
-  if (!(el instanceof HTMLElement)) return false;
-  if (el.classList.contains("xterm-helper-textarea")) return false;
-  if (el.closest('[role="dialog"]')) return true;
-  return el.isContentEditable || el.matches("input, textarea, select");
-}
-
-/** True when keyboard focus already sits inside the target pane (its terminal
- *  or its find box). Both the chrome and the surface frame carry
- *  `data-pane-id={tabId}`. */
-function paneOwnsFocus(tabId: string): boolean {
-  const el = document.activeElement;
-  if (!(el instanceof HTMLElement)) return false;
-  return el.closest("[data-pane-id]")?.getAttribute("data-pane-id") === tabId;
-}
+// ---- diagnostics -----------------------------------------------------------
 
 function scheduleFrame(cb: () => void): void {
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(cb);
   else setTimeout(cb, 0);
 }
 
-/** One scheduled callback per activation: the target host has to be shown
- *  (and laid out) before its textarea can take focus. Aborts when a newer
- *  activation has happened — A must never steal focus back after B. */
-function scheduleTerminalFocus(generation: number, cellId: string, token: NavigationToken): void {
+/**
+ * One record per user intent. The native grid publishes the new focused pane
+ * in the next animation frame and hands that pane's terminal the keyboard, so
+ * the record settles in the frame after the selection committed:
+ * `focus-ready`, then `complete`. A callback of an older activation finds a
+ * newer generation and does nothing (the recorder already superseded its
+ * record).
+ */
+function scheduleFocusSettle(generation: number, token: NavigationToken): void {
   scheduleFrame(() => {
     if (generation !== navigationGeneration) return;
-    const tabId = runtimeLayoutStore.panes[cellId]?.activeTabId;
-    if (!tabId) return settleFocus(generation, token, false);
-    if (paneOwnsFocus(tabId)) return settleFocus(generation, token, true);
-    if (focusIsProtected()) return settleFocus(generation, token, false);
-    getTerminal(tabId)?.focus();
-    settleFocus(generation, token, paneOwnsFocus(tabId));
+    markNavigation(token, "focus-ready");
+    finishNavigation(token, "complete");
   });
-}
-
-// ---- diagnostics -----------------------------------------------------------
-//
-// One record per user intent, from this handler to the moment every visible
-// target has painted. The recorder itself owns the supersede rule; all this
-// side has to do is stop awaiting renders it no longer cares about.
-
-interface PendingNavigation {
-  token: NavigationToken;
-  generation: number;
-  /** Surface keys still waiting for their first `onRender`. */
-  remaining: Set<string>;
-  disposers: (() => void)[];
-  /** The scheduled focus callback has run (marked ready or bowed out). */
-  focusSettled: boolean;
-}
-
-let pendingNavigation: PendingNavigation | null = null;
-
-function disposePendingNavigation(): void {
-  if (!pendingNavigation) return;
-  for (const dispose of pendingNavigation.disposers) dispose();
-  pendingNavigation = null;
-}
-
-function finishIfSettled(nav: PendingNavigation): void {
-  if (pendingNavigation !== nav || !nav.focusSettled || nav.remaining.size > 0) return;
-  disposePendingNavigation();
-  finishNavigation(nav.token, "complete");
-}
-
-function settleFocus(generation: number, token: NavigationToken, ready: boolean): void {
-  if (ready) markNavigation(token, "focus-ready");
-  const nav = pendingNavigation;
-  if (!nav || nav.generation !== generation) return;
-  nav.focusSettled = true;
-  finishIfSettled(nav);
-}
-
-/**
- * Subscribe to the first paint of every surface this activation expects to
- * show, BEFORE the selection batch commits, so a surface that paints in the
- * very next frame is still observed. A retained, already-painted surface may
- * never fire again — that record expires as `timeout` rather than being
- * forced to repaint just to make the metric look complete.
- */
-function watchRenders(
-  token: NavigationToken,
-  generation: number,
-  surfaceKeys: string[],
-  focusedKey: string | undefined,
-): void {
-  disposePendingNavigation();
-  const live: { key: string; terminal: Terminal }[] = [];
-  for (const key of surfaceKeys) {
-    const terminal = getTerminal(key)?.terminal;
-    if (typeof terminal?.onRender === "function") live.push({ key, terminal });
-  }
-  const nav: PendingNavigation = {
-    token,
-    generation,
-    remaining: new Set(live.map((entry) => entry.key)),
-    disposers: [],
-    focusSettled: false,
-  };
-  pendingNavigation = nav;
-  expectVisibleTargets(
-    token,
-    live.map((entry) => entry.key),
-    focusedKey,
-  );
-  for (const { key, terminal } of live) {
-    const sub = terminal.onRender(() => {
-      sub.dispose();
-      if (pendingNavigation !== nav) return;
-      nav.remaining.delete(key);
-      markTargetRendered(token, key);
-      finishIfSettled(nav);
-    });
-    nav.disposers.push(() => sub.dispose());
-  }
-}
-
-/** Surfaces (tab ids) the target view will show. The projection cache makes a
- *  repeat activation of an unchanged layout a map lookup, not a tree walk. */
-function visibleSurfaceKeys(
-  slug: string,
-  scope: WorktreeScope,
-  cellId: string | null,
-  tabId: string | undefined,
-): string[] {
-  const keys: string[] = [];
-  for (const id of visibleCellIds(slug, scope).keys()) {
-    const key = (id === cellId ? tabId : undefined) ?? activeTabIdOf(id);
-    if (key) keys.push(key);
-  }
-  return keys;
 }
 
 /** Which axis of the view the user actually moved. */
@@ -366,20 +244,6 @@ export function activateView(target: ActivationTarget): number {
       sessionId: target.sessionId,
     });
     markNavigation(token, "handler");
-    // Subscribe BEFORE the batch so a surface that paints in the next frame is
-    // still observed. The cross-project spotlight paints a different set than
-    // the scoped projection, so there we only await the target itself.
-    const targetKey = tabId ?? (cellId ? activeTabIdOf(cellId) : undefined);
-    watchRenders(
-      token,
-      generation,
-      target.crossProjectMode
-        ? targetKey
-          ? [targetKey]
-          : []
-        : visibleSurfaceKeys(slug, scope, cellId, tabId),
-      targetKey,
-    );
 
     batch(() => {
       setActiveProjectSlug(slug);
@@ -396,10 +260,10 @@ export function activateView(target: ActivationTarget): number {
     });
     markNavigation(token, "selection-committed");
 
-    // An empty scope schedules no focus at all, so settle that stage here or
-    // the record would sit in flight until it expired.
-    if (cellId) scheduleTerminalFocus(generation, cellId, token);
-    else settleFocus(generation, token, false);
+    // An empty scope focuses nothing, so settle the record here or it would
+    // sit in flight until it expired.
+    if (cellId) scheduleFocusSettle(generation, token);
+    else finishNavigation(token, "complete");
     return generation;
   });
 }
@@ -414,6 +278,5 @@ function rememberCurrentFocus(): void {
 export function __resetViewActivationForTests(): void {
   navigationGeneration = 0;
   lastFocusByScope.clear();
-  disposePendingNavigation();
   setCrossProjectViewMode(null);
 }

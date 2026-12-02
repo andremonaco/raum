@@ -18,9 +18,6 @@ raum-core = { path = "../raum-core" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
-portable-pty = "0.9"
-
-[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

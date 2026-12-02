@@ -35,10 +35,6 @@ export interface NotifConfig {
   badge_mode: BadgeMode;
 }
 
-export interface NotifOsInfo {
-  family: "macos" | "linux" | "other";
-}
-
 export interface HarnessEntry {
   id: HarnessIconKind;
   label: string;
@@ -56,12 +52,11 @@ export interface ProjectListItem {
 }
 
 /** How this binary was installed — reported by the Rust `updater_install_flavor`
- *  command. `deb` and `homebrew` must NOT try in-app install: apt owns the
- *  Linux `.deb` file, and Homebrew owns the macOS cask record (replacing the
- *  bundle out of band leaves `brew list` stale and breaks later
- *  `brew upgrade`/`uninstall`). For everything else
- *  `update.downloadAndInstall()` works. */
-export type InstallFlavor = "macos" | "homebrew" | "appimage" | "deb" | "unknown";
+ *  command (`unknown` when the call fails). `homebrew` must NOT try in-app
+ *  install: Homebrew owns the cask record (replacing the bundle out of band
+ *  leaves `brew list` stale and breaks later `brew upgrade`/`uninstall`). For
+ *  everything else `update.downloadAndInstall()` works. */
+export type InstallFlavor = "macos" | "homebrew" | "unknown";
 
 export type UpdatePhase =
   | { kind: "idle" }

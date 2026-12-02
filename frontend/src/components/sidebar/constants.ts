@@ -13,3 +13,7 @@ export const SIDEBAR_MAX_PX = 800;
 // Wide enough to hold three size-2.5 icons (10 px each) + two gap-0.5 gaps
 // (2 px each) + minimal padding on either side = 34 px content + ~10 px room.
 export const SIDEBAR_COLLAPSED_PX = 44;
+
+// The sidebar's two sections sit straight on the app canvas — no fill,
+// hairline, radius or shadow of their own. Only the terminal panes are cards.
+export const SIDEBAR_SECTION_CLASS = "flex min-h-0 flex-col overflow-hidden";

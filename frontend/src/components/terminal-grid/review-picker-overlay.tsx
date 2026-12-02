@@ -53,9 +53,9 @@ const REVIEWER_KINDS: readonly AgentKind[] = ["claude-code", "codex", "opencode"
  * next to the reviewed pane; cancel (Esc / backdrop / Cancel) drops the review
  * without leaving artefacts.
  *
- * Mounted from `<LeafFrame>` so it inherits the cell's container query and
- * sizes itself relative to the pane (same approach as `<FileDropOverlay>`,
- * see commit `7c08bbe`).
+ * Mounted from `<PaneOverlayFrame>` on the pane's rect; it declares its own
+ * size container (`.review-picker-overlay`), so it sizes itself relative to
+ * the pane.
  */
 export const ReviewPickerOverlay: Component<{ cellId: string }> = (props) => {
   const active = createMemo<PendingReviewPicker | null>(() => {
@@ -231,6 +231,8 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
       <div
         ref={(el) => (card = el)}
         class="review-picker-card"
+        role="dialog"
+        aria-label="Review"
         onClick={(ev) => ev.stopPropagation()}
       >
         <div class="review-picker-header">

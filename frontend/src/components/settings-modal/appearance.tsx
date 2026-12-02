@@ -27,7 +27,7 @@ import {
 
 /**
  * Curated VSCode theme picker. Drives `lib/theme/themeController` —
- * persistence + xterm/CodeMirror retheme — while keeping the picker UI
+ * persistence + terminal/CodeMirror retheme — while keeping the picker UI
  * pattern identical to the Notifications "Sound" dropdown so the two
  * sibling Appearance pickers feel familiar.
  *

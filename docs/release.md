@@ -1,9 +1,14 @@
 # raum release process
 
 This document covers how to cut and ship a signed, notarized raum
-release. The automation lives in `.github/workflows/release.yml`,
-driven by [release-plz](https://release-plz.ieni.dev/). It runs on every
-push to `main` and also supports manual `workflow_dispatch`.
+release. The automation lives in two workflows that run on every push to
+`main` (and support manual `workflow_dispatch`):
+`.github/workflows/propose-release.yml` opens the release PR from the
+conventional commits since the last tag, and `.github/workflows/release.yml`
+tags the merged release with [release-plz](https://release-plz.ieni.dev/),
+builds and signs the macOS bundles, publishes the release and bumps the
+Homebrew cask. (release-plz's own `release-pr` cannot propose bumps for this
+`publish = false` workspace; see the comment at the top of `release.yml`.)
 
 Why release-plz (vs. semantic-release or hand-tagging):
 
@@ -43,16 +48,107 @@ since the last release. Pure `chore:` / `docs:` / `ci:` / `style:` /
 
 ## Artifacts
 
-Each release builds three bundles with matching Tauri updater manifests:
+raum ships for macOS only (26 or later). Each release builds two bundles,
+each with its signed Tauri updater archive (`raum_<arch>.app.tar.gz` +
+`.sig`):
 
 | Platform       | Target triple          | Artifact                |
 | -------------- | ---------------------- | ----------------------- |
 | macOS (arm64)  | `aarch64-apple-darwin` | `raum_<version>_aarch64.dmg` |
 | macOS (x86_64) | `x86_64-apple-darwin`  | `raum_<version>_x64.dmg`     |
-| Linux (x86_64) | native                 | `raum_<version>_amd64.AppImage`, `raum_<version>_amd64.deb` |
 
-The Tauri updater manifest (`latest.json`) is generated and uploaded by
-`tauri-apps/tauri-action@v0` alongside the bundles.
+The Tauri updater manifest (`latest.json`) is written once, after every
+build job has finished, by the `publish-release` job: it collects the `.sig`
+assets from the draft release, maps them to `darwin-aarch64` and
+`darwin-x86_64`, and refuses to publish when either is missing. The build
+jobs upload no manifest of their own (per-job manifests used to race each
+other).
+
+Linux was retired on 2026-12-01 with no final release. Existing `.deb` and
+AppImage installs stay on the last release that shipped them: the manifest
+has no `linux-*` entry any more, so their in-app update check fails ("None of
+the fallback platforms … were found") instead of offering an update.
+
+### Native terminal library
+
+Both `.app`s carry raum's native terminal library, built from the
+Swift package in `native/RaumTerm` (see [`native/README.md`](../native/README.md)):
+
+| Path in `raum.app` | What |
+| --- | --- |
+| `Contents/Frameworks/libRaumTerm.dylib` | the library, built for the bundle's architecture |
+| `Contents/Resources/RaumTerm_RaumTerm.bundle` | its resources (the chrome font) |
+| `Contents/Resources/GhosttyKit_GhosttyTerminal.bundle` | `libghostty-spm`'s shell integration (MIT) and Ghostty's terminfo |
+| `Contents/Resources/THIRD-PARTY-NOTICES` | notices for Ghostty and Swift packages, Rust runtime crates, and bundled frontend packages and assets |
+
+The Ghostty inside the library is built from source in each build job:
+`task native:zig` installs the pinned Zig (0.15.2, sha256-checked) and `task
+native:ghostty` fetches Ghostty and `libghostty-spm` at the commits pinned in
+`native/ghostty/pins.env`, checks a sha256 over their files, applies
+`libghostty-spm`'s patch stack and builds `GhosttyKit.xcframework` for arm64
+and x86_64 (see [`native/README.md`](../native/README.md), "Ghostty, built
+from source"). The release jobs never restore it from a cache, so every
+release is built from source by its own run; that costs each job a few
+minutes before `native:stage` (3 minutes on an M3 Pro; not yet measured on
+the 3-core runner, expect 5–10). It also needs Xcode's Metal Toolchain
+component, which the image normally has; the step downloads it only if
+`xcrun metal` is missing. Its log prints `.raum-build-info` (commits, Zig,
+Xcode, Metal compiler, the sha256 of `libghostty.a`).
+
+The build jobs run on the `macos-26` runner image, because the package
+needs Xcode 26 or newer, and select one Xcode explicitly (`XCODE_VERSION` in
+`release.yml`, the same as `ci.yml`); when GitHub drops that Xcode from the
+image, the job fails rather than building with another one. Before
+`tauri-action`, each builds Ghostty (above) and runs `task native:stage
+NATIVE_ARCH=arm64|x86_64` (Task is pinned by version and checksum), which
+refuses a `Package.resolved` that pins a remote `libghostty-spm` (the
+prebuilt binary), builds the library, copies the native files to
+`native/RaumTerm/.build/bundle/` and writes a Tauri config
+overlay there, and `task native:load`, which loads the staged library in a
+separate process (the x86_64 one under Rosetta). The overlay's Tauri build
+hook verifies the pinned JetBrains Mono webfonts, builds the frontend and
+extends the native notices with the locked Rust dependency graph for that
+architecture and Vite's list of bundled modules. It adds notices for CSS,
+generated runtime helpers, the copied icon set and theme data, and the
+webfonts. A component with missing licence material fails the build.
+See [`scripts/licenses/README.md`](../scripts/licenses/README.md) for the
+sources of the texts omitted from published packages. `tauri-action` gets
+`--config <that overlay>` and `-- --locked`. Tauri copies the library into
+`Contents/Frameworks` and signs it with the same Developer ID as the app,
+before the app; the resource bundles hold no code and are sealed by the
+app's signature. Notarization covers all of it. No new secrets are needed.
+
+`tauri-action` only builds, signs and notarizes; it uploads nothing. The
+step **verify native library in raum.app** then fails the job, before
+anything reaches the draft release (which therefore stays a draft), unless
+the library is present, matches the target architecture and is free of
+GNU libintl, both bundles and `THIRD-PARTY-NOTICES` are present, the
+bundled library loads, `codesign --verify --deep --strict` passes, the
+library is signed by `APPLE_TEAM_ID` with a secure timestamp,
+and Gatekeeper accepts the app. A missing Ghostty bundle is not cosmetic:
+the app would crash on its first native terminal. The notices must be the
+file prepared by the build hook, include sections for the target Rust
+crates and the frontend, name every component the Ghostty build marked
+as shipped and carry every text in `native/ghostty/licenses/`. Only
+after that and the DMG's notarization does the build job hand the DMG and
+the updater archive with its signature, under the names `tauri-action`
+used to give them, to the `upload` job as workflow artifacts.
+
+**Tokens.** The workflow's token is read-only by default. The `build` jobs
+run a lot of fetched build code (Zig, Ghostty's and its dependencies'
+`build.zig`, bun lifecycle scripts, cargo build scripts), so they keep a
+read-only token and check out with `persist-credentials: false`; they write
+nothing. Only `release` (release-plz), `upload` (checks the artifacts
+against the checksums the build jobs recorded, then `gh release upload`)
+and `publish-release` get `contents: write`, and none of them builds
+anything. The Apple and Tauri secrets are passed only to the key-decoding
+step, `tauri-action` and the DMG notarization; the API key file is removed
+at the end of the job. `tauri-action` itself still runs the cargo and
+frontend builds in the step that holds the signing secrets; separating
+those needs a build-unsigned, sign-elsewhere pipeline (not done).
+
+`task build` builds the same bundle locally (without a Developer ID
+signature unless `APPLE_SIGNING_IDENTITY` is set).
 
 ## Required signing secrets
 
@@ -97,11 +193,15 @@ key body (between the BEGIN/END markers, newlines preserved) into the
 secret; paste the public key body into
 `src-tauri/tauri.conf.json → plugins.updater.pubkey`.
 
-### Linux signing (optional)
+### Known break: the first macOS 26-only release
 
-The `.deb` and `.AppImage` bundles are shipped unsigned today. If you want
-signed `.deb`s, add `LINUX_GPG_KEY` (ASCII-armored private key) + a
-`dpkg-sig` step to the workflow.
+The in-app updater compares versions only; it does not check the minimum
+macOS. v0.1.23 and earlier run on macOS 11 and newer, so on macOS 15 or older
+they offer and install the first release that needs macOS 26, and the app then
+fails to launch. This was accepted (owner decision, 2026-12-02): no bridge
+release is cut. The release notes of that release must say so at the top and
+link the v0.1.23 DMG for anyone who needs to go back. Homebrew installs are
+not affected, because the cask's `:tahoe` requirement refuses the upgrade.
 
 ## Cutting a release
 
@@ -110,11 +210,11 @@ signed `.deb`s, add `LINUX_GPG_KEY` (ASCII-armored private key) + a
    release-plz can classify them. Only `feat` / `fix` / `perf` /
    `revert` trigger a release PR; everything else is quiet.
 2. **Review the release PR.** As soon as a user-visible commit lands,
-   the `release-pr` job opens (or updates) a PR titled
-   `chore: release vX.Y.Z` containing:
+   `.github/workflows/propose-release.yml` opens (or updates) a PR titled
+   `chore(release): vX.Y.Z` containing:
    - bumped `version` in `src-tauri/Cargo.toml`
    - updated `Cargo.lock`
-   - updated `CHANGELOG.md`
+   - updated `src-tauri/CHANGELOG.md`
 
    **This is the bump control point.** If release-plz proposed `0.2.0`
    but you want `0.1.4`, edit `src-tauri/Cargo.toml` on the PR branch
@@ -126,14 +226,35 @@ signed `.deb`s, add `LINUX_GPG_KEY` (ASCII-armored private key) + a
      changelog entry as its body
 4. **Artifacts build automatically.** The `build` matrix fires when the
    `release` job outputs `releases_created == true`. It checks out the
-   new tag, builds each target (`macos-arm64`, `macos-x86_64`,
-   `linux-x86_64`), signs + notarizes `.dmg`s, signs bundles with the
-   Tauri updater key, and attaches everything plus `latest.json` to the
-   draft release.
-5. **Publish the draft** on GitHub once the post-release smoke test
-   passes. The updater feed at
+   new tag, builds each target (`macos-arm64`, `macos-x86_64`), signs +
+   notarizes the `.app`s and `.dmg`s, signs the updater archives with the
+   Tauri updater key, verifies each bundle, and only then attaches it to
+   the draft release.
+5. **Publishing is automatic.** Once every build job has succeeded, the
+   `publish-release` job writes `latest.json` and flips the draft to
+   published (and latest); `bump-homebrew` then updates the cask. The
+   updater feed at
    `https://github.com/andremonaco/raum/releases/latest/download/latest.json`
-   resolves automatically.
+   resolves from then on. Nothing waits for a person between the merge and
+   the public release, so smoke-test a dry run of the release PR's branch
+   before merging (below), and run the post-release smoke test right after.
+
+### Dry run
+
+Run the `release` workflow by hand with **dry_run** checked, on the branch
+to test (the release PR's, or any other):
+
+```sh
+gh workflow run release.yml --ref <branch> -f dry_run=true
+```
+
+It skips release-plz and builds both targets from that branch exactly as a
+release does — Xcode, native stage and load check, `tauri-action` with
+signing and notarization, the verify step, DMG notarization — but tags,
+uploads and publishes nothing. The two notarized DMGs are kept as workflow
+artifacts (`raum-dry-run-macos-arm64`, `raum-dry-run-macos-x86_64`) for
+seven days: run the smoke test below on them. The version in their names is
+the branch's `src-tauri/Cargo.toml` version.
 
 ### Files updated per release
 
@@ -169,8 +290,8 @@ work.
 
 ## Post-release smoke test (§14.7)
 
-Run the following checklist on a fresh macOS and a fresh Linux VM (no prior
-raum install). This is the minimum acceptance for a release — it covers
+Run the following checklist on a fresh macOS 26 VM (no prior raum
+install). This is the minimum acceptance for a release — it covers
 install-path wiring, recovery, presets, and search.
 
 - [ ] macOS VM: install via `brew install --cask andremonaco/raum/raum` on
@@ -179,31 +300,36 @@ install-path wiring, recovery, presets, and search.
       the `APPLE_*` secrets and the build job logs.) Repeat with a direct
       `.dmg` download from the GitHub Release; both paths must launch
       cleanly.
-- [ ] Linux VM (Ubuntu): install the `.deb` with
-      `sudo dpkg -i raum_*_amd64.deb`. Launch from the app grid.
-- [ ] Linux VM (anything with FUSE): run the `.AppImage` directly.
-      Confirm it boots without requiring additional deps.
 - [ ] On launch, complete (or skip) the onboarding wizard: tmux/git probe
       passes, a real directory registers, default harness persists, first
       pane spawns.
 - [ ] Register at least one project pointing at a real git repo.
 - [ ] Spawn all three agent harnesses in succession (`⌘⇧C`, `⌘⇧X`, `⌘⇧O`).
       Confirm each pane streams output and the agent-state dots update.
+- [ ] The panes are drawn by the native terminal library. raum's log
+      (`raum.log.<date>`) has `native_term: library loaded` with a path
+      inside `raum.app/Contents/Frameworks`, and neither `library not
+      available` nor `library or its Ghostty resource bundle missing`.
+      Typing, scrolling and maximize work in an agent pane.
 - [ ] `⌘Q` to quit raum (leaving tmux running), reopen. All sessions
       should still be listed + attached; output replays correctly.
 - [ ] Minimize a running harness, confirm it surfaces as a chip in the
       bottom dock, try each of the Working / Recent / Attention sort pills
       and restore the pane by clicking its chip.
-- [ ] Run `⌘⇧F` global search. Confirm it queries every mounted pane and
-      the *scroll-to-match* behaviour works on click.
+- [ ] Click the sidebar, then `⌘F` for the global search. Confirm it
+      queries every open pane and that clicking a hit lands the pane's
+      terminal on the match. In a focused terminal, `⌘F` opens that pane's
+      find box instead.
 - [ ] Trigger the updater check (relaunch app after the version is cut).
       The manifest at
       `https://github.com/andremonaco/raum/releases/latest/download/latest.json`
       should be fetched and (if a newer version exists) the update prompt
       should appear.
 
-<!-- TODO(§14.7): Running this smoke test requires maintainer-provided
-macOS + Linux VMs; it cannot be executed from this repository alone.
+<!-- TODO(§14.7): Running this smoke test requires a maintainer-provided
+macOS VM; it cannot be executed from this repository alone.
 The checklist above *is* the deliverable — a maintainer cutting the real
-release works through it and records results in the GitHub release notes
-before publishing the draft. -->
+release works through it on the dry-run DMGs before merging the release PR
+(publishing is automatic, so there is no draft window to test in), then
+again on the published release, and records results in the GitHub release
+notes. -->

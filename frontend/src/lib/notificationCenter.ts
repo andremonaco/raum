@@ -7,8 +7,8 @@
  * dispatches three side effects:
  *
  *   1. An OS notification via the Rust `notifications_send` Tauri command
- *      (which calls `UNUserNotificationCenter.add` on macOS via
- *      `objc2-user-notifications`, and `notify-rust`/zbus on Linux). Fires
+ *      (which calls `UNUserNotificationCenter.add` via
+ *      `objc2-user-notifications`). Fires
  *      only while the raum window is **unfocused** — when raum is on top the
  *      in-app Attention rail (FLEET mission control) already lists every
  *      agent needing a human, so an OS banner on top of it is a redundant
@@ -19,11 +19,11 @@
  *      notifications are off" rule means we always attempt the OS path and
  *      accept that macOS will drop the notification if permission is denied.
  *   2. An optional sound played via the backend `notifications_play_sound`
- *      command, which delegates to the OS event-sound player (afplay /
- *      canberra-gtk-play). Path from `Config.notifications.sound` (§11.5).
+ *      command, which delegates to the OS event-sound player (afplay).
+ *      Path from `Config.notifications.sound` (§11.5).
  *      We don't use the webview's `<audio>` element because WKWebView
  *      registers it with macOS's Now Playing session and pauses Spotify.
- *   3. A dock/taskbar badge counter reflecting the cross-project count
+ *   3. A dock badge counter reflecting the cross-project count
  *      of agents currently in `waiting` (§11.3). The counter is driven
  *      from the store; callers only need to invoke
  *      `startNotificationCenter`.
@@ -125,7 +125,7 @@ const [permissionState, setPermissionState] = createSignal<"granted" | "denied" 
 export { permissionState };
 
 /**
- * The bundle id (macOS) or DBus service name (Linux) the OS attributes our
+ * The bundle id the OS attributes our
  * notifications to. Surfaced in the Settings badge so the user knows which
  * app's permission to toggle.
  */
@@ -133,7 +133,7 @@ const [notificationBundleId, setNotificationBundleId] = createSignal("");
 export { notificationBundleId };
 
 /**
- * True when running unbundled (`task dev`). On macOS that means there is
+ * True when running unbundled (`task dev`). That means there is
  * no Info.plist for `UNUserNotificationCenter` to attach to — the auth
  * probe early-returns `"unknown"`. Surfaced so Settings can hint that a
  * `task build` is needed to verify the full path.
@@ -143,8 +143,7 @@ export { notificationDevMode };
 
 /**
  * Optional human-readable note returned by the backend, used for surface-level
- * caveats like the dev-mode "no Info.plist" hint or the Linux missing-daemon
- * message.
+ * caveats like the dev-mode "no Info.plist" hint.
  */
 const [notificationStateNote, setNotificationStateNote] = createSignal<string | null>(null);
 export { notificationStateNote };
@@ -188,7 +187,7 @@ const [windowFocused, setWindowFocused] = createSignal(false);
 export { windowFocused };
 
 /**
- * §11.3 — dock/taskbar badge verbosity. Mirrors `raum_core::config::BadgeMode`
+ * §11.3 — dock badge verbosity. Mirrors `raum_core::config::BadgeMode`
  * (serialised snake_case). Default matches the Rust default so a fresh
  * install gets "all unread" behavior before `config_get` completes.
  */
@@ -330,8 +329,7 @@ interface NotificationAuthorization {
 
 /**
  * Probe the actual OS authorization state via the Rust backend, which
- * uses `UNUserNotificationCenter.getNotificationSettings` on macOS and
- * the session notification service on Linux. Updates the reactive signals
+ * uses `UNUserNotificationCenter.getNotificationSettings`. Updates the reactive signals
  * and returns the raw payload for callers that need the bundle/dev fields.
  *
  * Note: `permissionState` is informational for the Settings UI badge.
@@ -360,9 +358,7 @@ export async function refreshNotificationAuthorization(): Promise<NotificationAu
 
 /**
  * Open the OS notification settings panel — the canonical place for the user
- * to toggle authorization. On macOS this lands on the Notifications pane in
- * System Settings; on Linux it tries the active desktop environment's control
- * panel. After the user returns, callers should re-invoke
+ * to toggle authorization: the Notifications pane in System Settings. After the user returns, callers should re-invoke
  * [`refreshNotificationAuthorization`] to pick up the new state.
  */
 export async function openNotificationSystemSettings(): Promise<void> {
@@ -430,9 +426,7 @@ async function emitOsNotification(
 
 /**
  * Ask the backend to dismiss every delivered notification owned by
- * `sessionId` whose embedded kind matches one of `kinds`. macOS-only
- * dismissal; Linux is a no-op on the backend (notify-rust has no clean
- * dismiss API). Best-effort — failures are logged and swallowed.
+ * `sessionId` whose embedded kind matches one of `kinds`. Best-effort — failures are logged and swallowed.
  */
 async function clearOsNotifications(sessionId: string, kinds: NotificationKind[]): Promise<void> {
   if (!sessionId || kinds.length === 0) return;
@@ -953,7 +947,7 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     focusSession(sessionId);
   });
 
-  // §11.3 — mode-aware dock/taskbar badge driver. Reads `badgeMode` +
+  // §11.3 — mode-aware dock badge driver. Reads `badgeMode` +
   // `pendingPermissionCount` + `unreadAgentCount` so the badge stays in
   // sync with whichever verbosity level the user has picked.
   //
@@ -1070,7 +1064,7 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
 let lastBadgeCount = -1;
 
 /**
- * Push a waiting-count to the dock / taskbar badge. Deduped against the
+ * Push a waiting-count to the dock badge. Deduped against the
  * previous value so we don't spam the Tauri IPC bus on every re-render.
  * Callers typically wrap this in a `createEffect` that reads
  * `waitingCount()` from the terminal store.

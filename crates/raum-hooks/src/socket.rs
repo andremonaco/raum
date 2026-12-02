@@ -30,11 +30,13 @@ pub const RAUM_PROJECT_ROOT_ENV: &str = "RAUM_PROJECT_ROOT";
 pub const RAUM_WORKTREE_ID_ENV: &str = "RAUM_WORKTREE_ID";
 pub const PER_AGENT_BACKLOG: usize = 8_000;
 
-/// Ceiling on a single newline-delimited event. Real hook payloads are a few
-/// hundred bytes; the largest plausible one is a `PermissionRequest` carrying
-/// a tool input, still far under this. A peer that never sends a newline is
-/// cut off here instead of growing the line buffer without limit.
-const MAX_EVENT_LINE_BYTES: u64 = 64 * 1024;
+/// Ceiling on a single newline-delimited event. A turn's `Stop` carries the
+/// agent's whole final reply (`last_assistant_message`, Claude Code and
+/// Codex), JSON-escaped once or twice on the way here, so a long reply runs to
+/// hundreds of KiB; an event over the limit is dropped whole, and a dropped
+/// `Stop` leaves the pane looking busy. A peer that never sends a newline is
+/// still cut off here instead of growing the line buffer without limit.
+const MAX_EVENT_LINE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Pause after a failed `accept` before trying again, so an error that
 /// reproduces immediately (EMFILE, unlinked socket) cannot spin the accept
@@ -662,6 +664,33 @@ mod tests {
         assert_eq!(ev.payload, serde_json::Value::String("hi".to_string()));
         assert!(ev.session_id.is_none());
         assert!(ev.request_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_carrying_a_long_final_reply_is_delivered() {
+        // Claude Code and Codex put the agent's whole final reply into the
+        // Stop payload; the old 64 KiB line cap dropped such a Stop entirely.
+        let dir = tempdir().unwrap();
+        let sock_path = dir.path().join("events.sock");
+        let mut handle = spawn_event_socket(&sock_path).unwrap();
+
+        let reply = "x".repeat(300 * 1024);
+        let payload = serde_json::json!({ "last_assistant_message": reply }).to_string();
+        let line = serde_json::json!({ "harness": "codex", "event": "Stop", "payload": payload });
+        let mut client = UnixStream::connect(&sock_path).await.unwrap();
+        client
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        drop(client);
+
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), handle.rx.recv())
+            .await
+            .expect("timed out waiting for hook event")
+            .expect("channel closed before event arrived");
+        assert_eq!(ev.event, "Stop");
+        assert!(ev.payload.as_str().is_some_and(|p| p.len() > 300 * 1024));
     }
 
     #[tokio::test]

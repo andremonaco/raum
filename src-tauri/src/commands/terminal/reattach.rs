@@ -1,54 +1,37 @@
-//! Reattach to an existing tmux session, plus the two provider-replay
-//! command wrappers (`terminal_provider_replay`, `terminal_provider_replace`).
+//! Reattach to an existing tmux session, optionally resuming the harness in
+//! it (`resume_after_attach`: self-heal, dead-pane respawn, post-reboot
+//! recovery).
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use raum_core::AgentKind;
-use raum_core::config::XTERM_SCROLLBACK_LINES;
+use raum_core::config::TMUX_HISTORY_LIMIT;
 use raum_tmux::TmuxManager;
-use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Runtime};
 
 use crate::commands::agent::{
     RegisterOptions, cleanup_harness_session, infer_reattach_hook_fallback,
-    prepare_harness_launch_fast_async, register_harness_session_runtime_opts, resolve_project_dir,
-    spawn_harness_launch_refresh,
+    register_harness_session_runtime_opts, resolve_project_dir,
 };
 use crate::state::AppHandleState;
 
-use super::XTERM_SCROLLBACK;
 use super::bridge::{
-    attach_pipeline, build_snapshot_replay, open_bridge_and_monitor, send_snapshot_replay_chunks,
-    spawn_pane_context_monitor, spawn_pane_death_monitor,
+    native_open_size, open_bridge_and_monitor, spawn_pane_context_monitor, spawn_pane_death_monitor,
 };
 use super::entry::{
     ReattachArgs, ReconnectResult, TerminalEntry, emit_agent_session_removed,
-    emit_terminal_session_removed, emit_terminal_session_replaced, emit_terminal_session_upserted,
-    shutdown_removed_entry,
+    emit_terminal_session_removed, emit_terminal_session_upserted, shutdown_removed_entry,
 };
 use super::helpers::{
-    clamp_pty_dims, generate_session_id, harness_session_env_pairs, now_unix_millis, now_unix_secs,
-    resize_lock_for, resolve_harness_extra_flags, resolve_reattach_context, resolve_spawn_cwd,
+    clamp_pty_dims, harness_session_env_pairs, now_unix_millis, now_unix_secs, resize_lock_for,
+    resolve_harness_extra_flags, resolve_reattach_context, resolve_spawn_cwd,
     sanitize_initial_size, tracked_session_context,
 };
-use super::registry::{BridgeRuntime, TerminalRegistry};
+use super::registry::BridgeRuntime;
 use super::respawn::{
-    ResumePreference, ResumeTarget, resolve_resume_target, respawn_harness_pane_in_place,
+    InPlaceError, ResumePreference, ResumeTarget, resolve_resume_target,
+    respawn_harness_pane_in_place,
 };
-
-pub(super) struct ReattachInFlightGuard<'a> {
-    pub(super) terminals: &'a Mutex<TerminalRegistry>,
-    pub(super) session_id: String,
-}
-
-impl Drop for ReattachInFlightGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut reg) = self.terminals.lock() {
-            reg.finish_reattach(&self.session_id);
-        }
-    }
-}
 
 /// Kills the lazily-created placeholder tmux session unless explicitly
 /// disarmed via [`PlaceholderKillGuard::disarm`]. The post-reboot lazy-create
@@ -91,24 +74,27 @@ impl Drop for PlaceholderKillGuard {
         if !self.armed {
             return;
         }
-        // Best-effort synchronous kill. We're on Drop (often inside an async
-        // fn's early return), so we can't await; `kill_session` is a short
-        // blocking tmux call and this only runs on the cold reboot recovery
-        // failure path, never on the hot happy path.
+        // We're on Drop (often inside an async fn's early return), so we
+        // can't await; the kill is a tmux call (bounded, but up to its
+        // budget when tmux is slow), so it runs on the blocking pool rather
+        // than on the async thread dropping the guard. This only runs on the
+        // cold reboot recovery failure path, never on the hot happy path.
         let session_id = self.session_id.clone();
         let tmux = self.tmux.clone();
-        if let Err(e) = tmux.kill_session(&session_id) {
-            tracing::warn!(
-                session_id = %session_id,
-                error = %e,
-                "terminal_reattach: failed to kill leaked placeholder session on early exit"
-            );
-        } else {
-            tracing::info!(
-                session_id = %session_id,
-                "terminal_reattach: killed leaked placeholder session on early exit"
-            );
-        }
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(e) = tmux.kill_session(&session_id) {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "terminal_reattach: failed to kill leaked placeholder session on early exit"
+                );
+            } else {
+                tracing::info!(
+                    session_id = %session_id,
+                    "terminal_reattach: killed leaked placeholder session on early exit"
+                );
+            }
+        });
     }
 }
 
@@ -123,6 +109,8 @@ impl Drop for PlaceholderKillGuard {
 /// We re-insert an identity-only ghost carrying `dead: true` +
 /// `recoverable_after_reboot: true` so `terminal_list` and the
 /// `terminal-session-upserted` event reflect the dead-but-recoverable state.
+/// Not for a session the user is closing: its tab is gone, and the close
+/// removes the session once this reattach is over.
 fn resurface_recoverable_ghost<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppHandleState,
@@ -141,38 +129,87 @@ fn resurface_recoverable_ghost<R: Runtime>(
         dead: true,
         recoverable_after_reboot: true,
     };
-    let item = {
-        let Ok(mut reg) = state.terminals.lock() else {
-            tracing::warn!(
-                session_id = %session_id,
-                "terminal_reattach: could not lock registry to re-surface recoverable ghost"
-            );
-            return;
+    // The check and the upsert are one step against a close beginning.
+    state.session_lifecycle.unless_closing(session_id, || {
+        let item = {
+            let Ok(mut reg) = state.terminals.lock() else {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "terminal_reattach: could not lock registry to re-surface recoverable ghost"
+                );
+                return;
+            };
+            reg.upsert_ghost(ghost);
+            reg.item(session_id)
         };
-        reg.upsert_ghost(ghost);
-        reg.item(session_id)
-    };
-    if let Some(item) = item {
-        emit_terminal_session_upserted(app, &item);
-    }
+        if let Some(item) = item {
+            emit_terminal_session_upserted(app, &item);
+        }
+    });
+}
+
+/// Take `session_id`'s entry out of the registry; the caller shuts it down
+/// after the lock is released.
+fn remove_entry(state: &AppHandleState, session_id: &str) -> Option<TerminalEntry> {
+    state
+        .terminals
+        .lock()
+        .ok()
+        .and_then(|mut reg| reg.remove(session_id))
 }
 
 /// §3.6 — reattach to a pre-existing tmux session that survived a previous
 /// raum run. Verifies the session still exists on the `-L raum` socket, then
-/// opens a fresh PTY-attached client the same way `terminal_spawn` does (minus
-/// `new-session` and harness boot). tmux owns the redraw on attach, so xterm
-/// sees the current pane viewport with no manual replay logic.
+/// opens a fresh control-mode client the same way `terminal_spawn` does (minus
+/// `new-session` and harness boot). The bridge paints the current pane
+/// viewport in-band before live output, so no replay is sent from here.
 ///
 /// The frontend invokes this when `TerminalPane` mounts with a persisted
 /// `sessionId`. On `Err("not-found")` (or any other error) the caller should
 /// fall back to `terminal_spawn` and create a fresh session.
+///
+/// Holds the session's lifecycle lock for its whole run
+/// ([`crate::state::SessionLifecycle`]): a second reattach of the session
+/// meanwhile (duplicate surfaces, a reload racing the old webview's call)
+/// answers `Err("reattach-in-flight")` at once, and a close of the session
+/// finishes after it. While a close is under way this call surfaces nothing
+/// (no upsert, no ghost: [`crate::state::SessionLifecycle::unless_closing`])
+/// and starts no resume; it creates no placeholder once the close has begun
+/// (one already being created when it begins is reaped on return). It
+/// answers `Err("closed")` when it finds the close at its start, before
+/// creating a placeholder or before launching a resume; otherwise it
+/// returns its normal answer, unsurfaced.
+/// Refused, touching nothing, while the native library is not loaded.
 #[tauri::command]
 pub async fn terminal_reattach<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, AppHandleState>,
-    args: ReattachArgs,
-    on_data: Channel<InvokeResponseBody>,
+    mut args: ReattachArgs,
 ) -> Result<ReconnectResult, String> {
+    crate::native_term::ensure_library()?;
+    // tmux did not confirm the last harness launch into this session: finish
+    // it on the resume path, which looks at the pane before launching —
+    // committing a launch that landed, launching into a placeholder that is
+    // still waiting — so a plain reattach leaves neither a blank pane nor a
+    // second harness.
+    if !args.resume_after_attach
+        && !matches!(args.kind, AgentKind::Shell)
+        && super::respawn::launch_unconfirmed(&args.session_id)
+    {
+        args.resume_after_attach = true;
+    }
+    let lifecycle = state.session_lifecycle.lock(&args.session_id);
+    let closing = || state.session_lifecycle.is_closing(&args.session_id);
+    if closing() {
+        return Err("closed".to_string());
+    }
+    let Ok(_lifecycle_guard) = lifecycle.try_lock() else {
+        tracing::debug!(
+            session_id = %args.session_id,
+            "terminal_reattach: duplicate request ignored while attach is in flight"
+        );
+        return Err("reattach-in-flight".to_string());
+    };
     let tmux: Arc<TmuxManager> = state.tmux.clone();
     let session_id = args.session_id.clone();
     let app_handle = app.clone();
@@ -182,7 +219,7 @@ pub async fn terminal_reattach<R: Runtime>(
     // user's other panes — removing a stale registry entry or tearing
     // down a still-live bridge before we've even looked at tmux would
     // cause the top-row counters to briefly flash zero.
-    let exists = {
+    let listed = {
         let tmux_for_check = tmux.clone();
         let target = session_id.clone();
         tokio::task::spawn_blocking(move || {
@@ -192,7 +229,19 @@ pub async fn terminal_reattach<R: Runtime>(
         })
         .await
         .map_err(|e| format!("spawn_blocking join: {e}"))?
-        .map_err(|e| format!("tmux list-sessions: {e}"))?
+    };
+    let exists = match listed {
+        Ok(exists) => exists,
+        // tmux did not answer: the session may well be alive. Its own answer
+        // keeps the pane on it, offering to try again — not "exited", not an
+        // error the frontend would read as "gone" and replace with a spawn.
+        Err(e) if e.is_timeout() => {
+            return Ok(ReconnectResult::tmux_timeout(
+                session_id,
+                format!("tmux did not answer in time ({e}); the session may still be running"),
+            ));
+        }
+        Err(e) => return Err(format!("tmux list-sessions: {e}")),
     };
     // Resume target resolved exactly ONCE for the whole reattach. Threading
     // this single value through the placeholder env wiring, the harness
@@ -279,7 +328,13 @@ pub async fn terminal_reattach<R: Runtime>(
             spawn_project_slug.as_deref(),
             spawn_worktree_id.as_deref(),
         );
-        let initial_size = sanitize_initial_size(args.cols, args.rows);
+        // The pane may already be drawn natively (showing the stored
+        // snapshot while it waits for Recover): start the resumed harness
+        // at that terminal's size rather than the caller's guess.
+        let initial_size = match native_open_size(&session_id).await {
+            Some((c, r)) => Some((u32::from(c), u32::from(r))),
+            None => sanitize_initial_size(args.cols, args.rows),
+        };
         let raum_session_value = session_id.clone();
         let raum_event_sock_value: Option<String> = state
             .event_socket
@@ -287,9 +342,12 @@ pub async fn terminal_reattach<R: Runtime>(
             .ok()
             .and_then(|g| g.as_ref().map(|h| h.path.to_string_lossy().into_owned()));
         let harness_env: Vec<(String, String)> = harness_session_env_pairs(&state, args.kind);
+        if closing() {
+            return Err("closed".to_string());
+        }
         let tmux_for_new = tmux.clone();
         let id_for_new = session_id.clone();
-        tokio::task::spawn_blocking(move || {
+        let created = tokio::task::spawn_blocking(move || {
             let mut env_pairs: Vec<(&str, &str)> =
                 vec![(raum_hooks::RAUM_SESSION_ENV, raum_session_value.as_str())];
             if let Some(p) = raum_event_sock_value.as_deref() {
@@ -307,8 +365,20 @@ pub async fn terminal_reattach<R: Runtime>(
             )
         })
         .await
-        .map_err(|e| format!("spawn_blocking join: {e}"))?
-        .map_err(|e| format!("tmux new-session: {e}"))?;
+        .map_err(|e| format!("spawn_blocking join: {e}"))?;
+        match created {
+            Ok(()) => {}
+            // tmux may have created it after all, under this tracked id: the
+            // pane offers to try again, and that reattach finds it. Nothing
+            // is spawned under a new id.
+            Err(e) if e.is_timeout() => {
+                return Ok(ReconnectResult::tmux_timeout(
+                    session_id,
+                    format!("tmux did not answer in time ({e}); try again"),
+                ));
+            }
+            Err(e) => return Err(format!("tmux new-session: {e}")),
+        }
         created_placeholder = true;
         placeholder_guard = Some(PlaceholderKillGuard::new(tmux.clone(), session_id.clone()));
     }
@@ -339,36 +409,18 @@ pub async fn terminal_reattach<R: Runtime>(
         let tmux_for_history = tmux.clone();
         let id_for_history = session_id.clone();
         tokio::task::spawn_blocking(move || {
-            tmux_for_history.set_history_limit(&id_for_history, XTERM_SCROLLBACK_LINES);
+            tmux_for_history.set_history_limit(&id_for_history, TMUX_HISTORY_LIMIT);
         })
         .await
         .map_err(|e| format!("spawn_blocking join: {e}"))?;
     }
 
-    let _reattach_guard = {
-        let mut reg = state
-            .terminals
-            .lock()
-            .map_err(|e| format!("terminals lock: {e}"))?;
-        if !reg.begin_reattach(&session_id) {
-            tracing::debug!(
-                session_id = %session_id,
-                "terminal_reattach: duplicate request ignored while attach is in flight"
-            );
-            return Err("reattach-in-flight".to_string());
-        }
-        ReattachInFlightGuard {
-            terminals: &state.terminals,
-            session_id: session_id.clone(),
-        }
-    };
-
     // Shut down the stale bridge on the existing registry entry WITHOUT
     // removing it. The entry stays visible to `terminal_list` for the
     // duration of the reattach, so the top-row counters don't flash to
-    // zero during webview reload. Webview-reload path: Rust survives; the old reader
-    // thread is still pumping bytes into an orphaned channel and must
-    // be torn down before we wire the new one. Full-restart path: no
+    // zero during webview reload. Webview-reload path: Rust survives and
+    // the old bridge still runs; it is torn down before the new one is
+    // wired, so one client feeds the session's terminal. Full-restart path: no
     // prior entry exists, `had_entry == false` tells us to insert
     // fresh below.
     //
@@ -386,6 +438,11 @@ pub async fn terminal_reattach<R: Runtime>(
         let ghost = reg.promote_ghost(&session_id);
         (existing, detached, ghost)
     };
+    // Shut the stale client down outside the registry lock.
+    let had_entry = had_entry.is_some_and(|stale| {
+        stale.shutdown_silent();
+        true
+    });
     if had_entry {
         tracing::info!(session_id = %session_id, "terminal_reattach: tearing down stale bridge");
     }
@@ -455,9 +512,17 @@ pub async fn terminal_reattach<R: Runtime>(
         }
     }
 
-    let (cols, rows) = match args.cols.zip(args.rows) {
-        Some((c, r)) => clamp_pty_dims(c, r),
-        None => (200, 50),
+    // A session the native grid draws is reattached at its native
+    // terminal's size — the pre-attach resize, the alt-screen bounce and the
+    // bridge all use it — so tmux is never resized to the caller's guess and
+    // back (the seed's resize remains the safety net). Otherwise the size the
+    // caller passed. Neither (a pane that was never laid out, not drawn):
+    // tmux keeps the size it has — no resize, no bounce — so a harness is not
+    // repainted at a guess in the background; the terminal's first size
+    // report sizes it once the pane is shown.
+    let size = match native_open_size(&session_id).await {
+        Some(size) => Some(size),
+        None => args.cols.zip(args.rows).map(|(c, r)| clamp_pty_dims(c, r)),
     };
     let project_dir = resolve_project_dir(
         &state,
@@ -514,33 +579,26 @@ pub async fn terminal_reattach<R: Runtime>(
     };
 
     // Reattach is per-pane-mode. We branch on the pane's *runtime* alt-screen
-    // state rather than on harness kind so the path adapts to e.g. Codex's
-    // `--no-alt-screen` flag or Claude Code with `CLAUDE_CODE_NO_FLICKER=0`.
+    // state so it adapts to either rendering mode for Codex and Claude Code.
     //
-    // * Alt-screen TUIs (Codex/OpenCode default, Claude Code in fullscreen):
+    // * Alt-screen TUIs (OpenCode by default, Codex or Claude Code in fullscreen):
     //   the harness owns the entire viewport and repaints from source on
-    //   every SIGWINCH. We skip snapshot replay (replaying serialized alt
-    //   bytes into the normal buffer corrupts scrollback with stale frames)
-    //   and instead force a clean repaint via a +1/-1 column resize bounce.
-    //   The tmux attach repaint plus the harness's own SIGWINCH handler
-    //   produce a current frame at the live width.
+    //   every SIGWINCH, so we force a clean repaint via a +1/-1 column
+    //   resize bounce. The tmux attach repaint plus the harness's own
+    //   SIGWINCH handler produce a current frame at the live width.
     //
     // * Inline / soft-wrap panes (Claude Code legacy inline, shell):
-    //   the pane has true scrollback that the user wants to see. We keep
-    //   the single pre-snapshot resize and use `capture_pane_view_snapshot`
-    //   to capture only the recent visible viewport — full-history replay
-    //   here would ship tmux's mixed-width scrollback into a fresh xterm
-    //   and reproduce the "1 char per line" artefact. Cross-restart
-    //   scrollback restore is handled separately by the disk-backed
-    //   frontend snapshot, replayed by the frontend before the bridge bytes
-    //   start arriving.
+    //   a single resize to the live size before the bridge opens. The
+    //   native terminal is re-seeded from tmux once the bridge delivers
+    //   (`native_term::slot`), so nothing is replayed from here.
+    //   Cross-reboot restore is the disk-backed snapshot.
     //
     // Provider replay (`resume_after_attach`) intentionally skips both
-    // paths: the fresh PTY bridge must be consuming bytes before
+    // paths: the fresh bridge must be consuming bytes before
     // `respawn-pane` starts the harness resume command, otherwise a large
-    // transcript repaint can be rendered only into tmux while the webview
+    // transcript repaint can be rendered only into tmux while the terminal
     // misses part of the stream.
-    let pane_alt_screen = if resume_after_attach {
+    let pane_alt_screen = if resume_after_attach || size.is_none() {
         // Provider replay forces a brand-new resume command into the pane;
         // the alt-screen state we'd read here is about to be replaced.
         false
@@ -553,112 +611,74 @@ pub async fn terminal_reattach<R: Runtime>(
             .unwrap_or(false)
     };
 
-    if pane_alt_screen {
-        // SIGWINCH bounce: resize to one less column and back. tmux's own
-        // attach repaint handles the visible frame; the bounce guarantees
-        // the inner harness fires its SIGWINCH handler even when the
-        // post-resize geometry equals the pre-resize geometry (raum
-        // restart at identical window size).
-        let bounce_cols = cols.saturating_sub(1).max(1);
-        let tmux_for_bounce = tmux.clone();
-        let id_for_bounce = session_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            tmux_for_bounce.resize(&id_for_bounce, u32::from(bounce_cols), u32::from(rows))
-        })
-        .await;
-        let tmux_for_resize = tmux.clone();
-        let id_for_resize = session_id.clone();
-        match tokio::task::spawn_blocking(move || {
-            tmux_for_resize.resize(&id_for_resize, u32::from(cols), u32::from(rows))
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(
-                session_id = %session_id,
-                error = %e,
-                "terminal_reattach: alt-screen resize bounce failed"
-            ),
-            Err(e) => tracing::warn!(
-                session_id = %session_id,
-                error = %e,
-                "terminal_reattach: alt-screen resize bounce task failed"
-            ),
-        }
-    } else {
-        // Inline / shell: single resize before snapshot replay. Otherwise
-        // a restart into a larger window first paints the old, smaller
-        // tmux surface and only fixes itself once the live attached client
-        // catches up.
-        let tmux_for_resize = tmux.clone();
-        let id_for_resize = session_id.clone();
-        match tokio::task::spawn_blocking(move || {
-            tmux_for_resize.resize(&id_for_resize, u32::from(cols), u32::from(rows))
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(
-                session_id = %session_id,
-                error = %e,
-                "terminal_reattach: pre-snapshot resize failed"
-            ),
-            Err(e) => tracing::warn!(
-                session_id = %session_id,
-                error = %e,
-                "terminal_reattach: pre-snapshot resize task failed"
-            ),
-        }
-
-        if !resume_after_attach && !super::bridge::control_transport_enabled() {
-            // PTY transport only — the control bridge paints its own initial
-            // frame in-band (escape-preserving capture, replayed exactly
-            // before live output starts), so a pre-attach replay here would
-            // double-paint the viewport.
-            //
-            // View-only capture: only the recent visible viewport at the
-            // current width. Full-history replay would ship tmux's
-            // mixed-width scrollback into the fresh xterm.
-            let tmux_for_capture = tmux.clone();
-            let id_for_capture = session_id.clone();
-            let view_rows = rows;
+    if let Some((cols, rows)) = size {
+        if pane_alt_screen {
+            // SIGWINCH bounce: resize to one less column and back. tmux's own
+            // attach repaint handles the visible frame; the bounce guarantees
+            // the inner harness fires its SIGWINCH handler even when the
+            // post-resize geometry equals the pre-resize geometry (raum
+            // restart at identical window size).
+            let bounce_cols = cols.saturating_sub(1).max(1);
+            let tmux_for_bounce = tmux.clone();
+            let id_for_bounce = session_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                tmux_for_bounce.resize(&id_for_bounce, u32::from(bounce_cols), u32::from(rows))
+            })
+            .await;
+            let tmux_for_resize = tmux.clone();
+            let id_for_resize = session_id.clone();
             match tokio::task::spawn_blocking(move || {
-                tmux_for_capture.capture_pane_view_snapshot(&id_for_capture, view_rows)
+                tmux_for_resize.resize(&id_for_resize, u32::from(cols), u32::from(rows))
             })
             .await
             {
-                Ok(Ok(snapshot)) => {
-                    let replay = build_snapshot_replay(snapshot);
-                    let _ = send_snapshot_replay_chunks(&on_data, &session_id, replay);
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "terminal_reattach: pane view-snapshot failed, continuing without replay"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "terminal_reattach: pane view-snapshot task join failed, continuing without replay"
-                    );
-                }
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "terminal_reattach: alt-screen resize bounce failed"
+                ),
+                Err(e) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "terminal_reattach: alt-screen resize bounce task failed"
+                ),
+            }
+        } else {
+            // Inline / shell: single resize before the bridge opens. Otherwise
+            // a restart into a larger window first paints the old, smaller
+            // tmux surface and only fixes itself once the live client catches
+            // up.
+            let tmux_for_resize = tmux.clone();
+            let id_for_resize = session_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                tmux_for_resize.resize(&id_for_resize, u32::from(cols), u32::from(rows))
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "terminal_reattach: pre-snapshot resize failed"
+                ),
+                Err(e) => tracing::warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "terminal_reattach: pre-snapshot resize task failed"
+                ),
             }
         }
     }
 
-    // Open the fresh PTY bridge + monitor. This is the only long-running
+    // Open the fresh bridge + monitor. This is the only long-running
     // work, and we hold no registry lock across it.
     let (bridge, bridge_output_cancelled) = match open_bridge_and_monitor(
         app,
         tmux.clone(),
         session_id.clone(),
         args.kind,
-        on_data,
-        cols,
-        rows,
+        size,
         state.session_activity.clone(),
         state.channel_event_tx.lock().ok().and_then(|g| g.clone()),
         pane_context_dirty_tx,
@@ -682,9 +702,7 @@ pub async fn terminal_reattach<R: Runtime>(
                 // never a pre-existing session). Returning the structured
                 // recoverable-unavailable keeps Contract 4's GC keep-set
                 // protecting the snapshot for a later Recover.
-                if let Ok(mut reg) = state.terminals.lock()
-                    && let Some(entry) = reg.remove(&session_id)
-                {
+                if let Some(entry) = remove_entry(&state, &session_id) {
                     shutdown_removed_entry(entry, true);
                 }
                 resurface_recoverable_ghost(
@@ -705,16 +723,13 @@ pub async fn terminal_reattach<R: Runtime>(
                 );
                 return Ok(ReconnectResult::unavailable_recoverable(session_id, err));
             }
-            // Non-resume reattach (webview reload / live bridge). Here a bridge
+            // Non-resume reattach (webview reload / remount). Here a bridge
             // failure is a genuine teardown of a session we were merely
             // re-bridging — preserve the legacy destructive cleanup. There is
             // never a placeholder on this path (it is only created on the
             // resume branch above), so nothing to disarm.
             cleanup_harness_session(&state, &session_id);
-            if had_entry
-                && let Ok(mut reg) = state.terminals.lock()
-                && let Some(entry) = reg.remove(&session_id)
-            {
+            if had_entry && let Some(entry) = remove_entry(&state, &session_id) {
                 shutdown_removed_entry(entry, true);
             }
             emit_terminal_session_removed(&app_handle, &session_id);
@@ -734,7 +749,8 @@ pub async fn terminal_reattach<R: Runtime>(
 
     // Land the fresh handles: replace on the existing entry (webview reload)
     // or insert a brand-new one (full app restart — the
-    // backend started empty so `detach_bridge` returned false).
+    // backend started empty so `detach_bridge` returned nothing).
+    let mut vanished = None;
     let item = {
         let mut reg = state
             .terminals
@@ -747,15 +763,15 @@ pub async fn terminal_reattach<R: Runtime>(
                 monitor_task,
                 context_task,
             };
-            if !reg.replace_bridge(&session_id, runtime, cols, rows) {
+            if let Err(orphaned) = reg.replace_bridge(&session_id, runtime) {
                 // The entry was removed concurrently (a `terminal_kill`
-                // raced the reattach). The bridge and monitor we just
-                // built are dropped here — the pane will stay blank
-                // until it re-spawns on the next mount.
+                // raced the reattach). The bridge we just built is shut
+                // down once the registry lock is released, below.
                 tracing::warn!(
                     session_id = %session_id,
                     "terminal_reattach: entry vanished between detach and replace"
                 );
+                vanished = Some(orphaned);
             }
         } else {
             // Prefer the rehydrated ghost's `created_unix` so the
@@ -779,20 +795,37 @@ pub async fn terminal_reattach<R: Runtime>(
                 bridge_output_cancelled,
                 monitor_task,
                 context_task,
-                last_cols: cols,
-                last_rows: rows,
             });
         }
         reg.item(&session_id)
     };
+    if let Some(orphaned) = vanished {
+        orphaned.shutdown_silent();
+    }
     // On the resume path the entry is in the registry (so resize/input work
     // while the harness boots) but we intentionally DEFER the upserted emit
     // until `respawn-pane` has committed. Emitting now would tell the frontend
     // the pane is a healthy live bridge while it is still showing the silent
     // placeholder; if the resume then fails we'd have to walk that back. On
-    // the non-resume path emit immediately as before.
+    // the non-resume path emit immediately as before. A session being closed
+    // is not surfaced again at all (the check and the emit are one step
+    // against a close beginning).
     if !resume_after_attach && let Some(item) = item.as_ref() {
-        emit_terminal_session_upserted(&app_handle, item);
+        state.session_lifecycle.unless_closing(&session_id, || {
+            emit_terminal_session_upserted(&app_handle, item);
+        });
+    }
+
+    if resume_after_attach && closing() {
+        // Its tab is gone: launching the resume would only start a harness
+        // the close kills right after this returns. Take the entry inserted
+        // above out and silence its bridge now, so killing the placeholder
+        // we created (`placeholder_guard`, on return) reports no lost
+        // bridge; the close removes whatever else is left.
+        if let Some(entry) = remove_entry(&state, &session_id) {
+            shutdown_removed_entry(entry, true);
+        }
+        return Err("closed".to_string());
     }
 
     if resume_after_attach {
@@ -828,9 +861,12 @@ pub async fn terminal_reattach<R: Runtime>(
                         );
                     }
                 }
-                // Resume committed — NOW surface the live pane to the frontend.
+                // Resume committed — NOW surface the live pane to the
+                // frontend (unless it is being closed meanwhile).
                 if let Some(item) = item {
-                    emit_terminal_session_upserted(&app_handle, &item);
+                    state.session_lifecycle.unless_closing(&session_id, || {
+                        emit_terminal_session_upserted(&app_handle, &item);
+                    });
                 }
                 tracing::info!(
                     session_id = %session_id,
@@ -839,7 +875,39 @@ pub async fn terminal_reattach<R: Runtime>(
                     "terminal_reattach: resumed harness after bridge attach",
                 );
             }
-            Err(err) => {
+            Err(InPlaceError::TmuxTimeout(message)) => {
+                // tmux did not answer the launch: the harness may be running,
+                // or the placeholder still waiting. Nothing is known, so
+                // nothing is torn down: the placeholder (ours or not) stays,
+                // the bridge stays, the tracked row stays. The pane-death
+                // monitor watches it; Retry reattaches, and the launch is
+                // finished then without a second harness (`landed_launch`).
+                if let Some(mut guard) = placeholder_guard.take() {
+                    guard.disarm();
+                }
+                let monitor =
+                    spawn_pane_death_monitor(app_handle.clone(), tmux.clone(), session_id.clone());
+                match state.terminals.lock() {
+                    Ok(mut reg) => {
+                        let _ = reg.set_monitor_task(&session_id, monitor);
+                    }
+                    Err(_) => monitor.abort(),
+                }
+                if let Some(item) = item {
+                    state.session_lifecycle.unless_closing(&session_id, || {
+                        emit_terminal_session_upserted(&app_handle, &item);
+                    });
+                }
+                tracing::warn!(
+                    session_id = %session_id,
+                    kind = ?args.kind,
+                    error = %message,
+                    created_placeholder,
+                    "terminal_reattach: tmux did not answer the harness launch; kept the session"
+                );
+                return Ok(ReconnectResult::tmux_timeout(session_id, message));
+            }
+            Err(InPlaceError::Failed(err)) => {
                 // RECOVERABLE teardown. The harness resume could not commit
                 // (stale/pruned id, version prompt, MCP failure during the
                 // grace window) — but the conversation is still recoverable.
@@ -866,9 +934,7 @@ pub async fn terminal_reattach<R: Runtime>(
                 // a pre-existing (`exists == true`) session — e.g. a Cmd+R
                 // self-heal of a live tracked pane — is NEVER killed here, it
                 // is re-surfaced as a recoverable ghost (invariant 1).
-                if let Ok(mut reg) = state.terminals.lock()
-                    && let Some(entry) = reg.remove(&session_id)
-                {
+                if let Some(entry) = remove_entry(&state, &session_id) {
                     shutdown_removed_entry(entry, true);
                 }
                 // `placeholder_guard` would kill the placeholder on drop; take
@@ -916,10 +982,9 @@ pub async fn terminal_reattach<R: Runtime>(
 
     tracing::info!(
         session_id = %session_id,
-        cols, rows,
+        ?size,
         had_entry,
-        xterm_scrollback = XTERM_SCROLLBACK,
-        "terminal_reattach: pty bridge ready"
+        "terminal_reattach: bridge ready"
     );
 
     if resume_after_attach {
@@ -927,330 +992,4 @@ pub async fn terminal_reattach<R: Runtime>(
     } else {
         Ok(ReconnectResult::live_bridge(session_id))
     }
-}
-
-/// Replay provider-owned history for a harness pane without changing its raum
-/// session id. This is the explicit recovery path used after a bridge-only
-/// reconnect once the pane is known not to be Working/Waiting.
-#[tauri::command]
-pub async fn terminal_provider_replay<R: Runtime>(
-    app: AppHandle<R>,
-    state: tauri::State<'_, AppHandleState>,
-    mut args: ReattachArgs,
-    on_data: Channel<InvokeResponseBody>,
-) -> Result<ReconnectResult, String> {
-    if matches!(args.kind, AgentKind::Shell) {
-        return Ok(ReconnectResult::unavailable(
-            args.session_id,
-            "shell panes do not support provider replay",
-        ));
-    }
-    args.resume_after_attach = true;
-    terminal_reattach(app, state, args, on_data).await
-}
-
-/// Replace a recovered harness tmux session with a fresh provider-resume
-/// session. This is the app-restart recovery path for Codex / Claude Code:
-/// keep the old tmux session alive while raum is down, start a new pane using
-/// the provider's native `resume` command so it reconstructs the full
-/// transcript into a clean xterm, then silently retire the old tmux session.
-#[tauri::command]
-pub async fn terminal_provider_replace<R: Runtime>(
-    app: AppHandle<R>,
-    state: tauri::State<'_, AppHandleState>,
-    args: ReattachArgs,
-    on_data: Channel<InvokeResponseBody>,
-) -> Result<ReconnectResult, String> {
-    if matches!(args.kind, AgentKind::Shell) {
-        return Ok(ReconnectResult::unavailable(
-            args.session_id,
-            "shell panes do not support provider replacement",
-        ));
-    }
-
-    let tmux: Arc<TmuxManager> = state.tmux.clone();
-    let old_session_id = args.session_id.clone();
-    let new_session_id = generate_session_id(args.kind);
-    let app_handle = app.clone();
-
-    let extra_flags = resolve_harness_extra_flags(&state, args.kind);
-    let resume_target = match resolve_resume_target(
-        &state,
-        &tmux,
-        &old_session_id,
-        args.kind,
-        extra_flags.as_deref(),
-    )
-    .await
-    {
-        Ok(target) => target,
-        Err(err) => return Ok(ReconnectResult::unavailable(old_session_id, err)),
-    };
-
-    let existing_item = {
-        let reg = state
-            .terminals
-            .lock()
-            .map_err(|e| format!("terminals lock: {e}"))?;
-        reg.item(&old_session_id)
-    };
-    let (tracked_project_slug, tracked_worktree_id) =
-        tracked_session_context(&state, &old_session_id);
-    let (effective_project_slug, effective_worktree_id) = resolve_reattach_context(
-        (args.project_slug.as_deref(), args.worktree_id.as_deref()),
-        (
-            existing_item
-                .as_ref()
-                .and_then(|item| item.project_slug.as_deref()),
-            existing_item
-                .as_ref()
-                .and_then(|item| item.worktree_id.as_deref()),
-        ),
-        (None, None),
-        (
-            tracked_project_slug.as_deref(),
-            tracked_worktree_id.as_deref(),
-        ),
-    );
-    let project_dir = resolve_project_dir(
-        &state,
-        effective_project_slug.as_deref(),
-        effective_worktree_id.as_deref(),
-    );
-    if effective_project_slug.is_none() || project_dir.as_os_str().is_empty() {
-        return Ok(ReconnectResult::unavailable(
-            old_session_id,
-            "provider replacement requires a registered project",
-        ));
-    }
-
-    let launch_report = prepare_harness_launch_fast_async(
-        &app,
-        args.kind,
-        effective_project_slug.clone(),
-        project_dir.clone(),
-    )
-    .await?;
-    if launch_report.binary_missing {
-        return Ok(ReconnectResult::unavailable(
-            old_session_id,
-            format!("binary `{}` not found on PATH", launch_report.binary),
-        ));
-    }
-    spawn_harness_launch_refresh(
-        app.clone(),
-        args.kind,
-        effective_project_slug.clone(),
-        project_dir.clone(),
-    );
-
-    let (cols, rows) = match args.cols.zip(args.rows) {
-        Some((c, r)) => clamp_pty_dims(c, r),
-        None => (200, 50),
-    };
-    let initial_size = Some((u32::from(cols), u32::from(rows)));
-    let cwd_path: PathBuf = resume_target
-        .cwd
-        .clone()
-        .map_or_else(|| project_dir.clone(), PathBuf::from);
-    let raum_session_value = new_session_id.clone();
-    let raum_event_sock_value: Option<String> = state
-        .event_socket
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|h| h.path.to_string_lossy().into_owned()));
-    let harness_env: Vec<(String, String)> = harness_session_env_pairs(&state, args.kind);
-    {
-        let tmux_for_new = tmux.clone();
-        let id_for_new = new_session_id.clone();
-        let cwd_for_new = cwd_path.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut env_pairs: Vec<(&str, &str)> =
-                vec![(raum_hooks::RAUM_SESSION_ENV, raum_session_value.as_str())];
-            if let Some(p) = raum_event_sock_value.as_deref() {
-                env_pairs.push((raum_hooks::RAUM_EVENT_SOCK_ENV, p));
-            }
-            for (k, v) in &harness_env {
-                env_pairs.push((k.as_str(), v.as_str()));
-            }
-            tmux_for_new.new_session_with_env(
-                &id_for_new,
-                &cwd_for_new,
-                Some("placeholder"),
-                initial_size,
-                &env_pairs,
-            )
-        })
-        .await
-        .map_err(|e| format!("spawn_blocking join: {e}"))?
-        .map_err(|e| format!("tmux new-session: {e}"))?;
-    }
-
-    let cleanup_new_session = |state: &tauri::State<'_, AppHandleState>,
-                               tmux: Arc<TmuxManager>,
-                               app: &AppHandle<R>,
-                               session_id: String| {
-        cleanup_harness_session(state, &session_id);
-        if let Ok(mut reg) = state.terminals.lock()
-            && let Some(entry) = reg.remove(&session_id)
-        {
-            shutdown_removed_entry(entry, true);
-        }
-        emit_terminal_session_removed(app, &session_id);
-        tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || tmux.kill_session(&session_id)).await;
-        });
-    };
-
-    if let Err(err) = register_harness_session_runtime_opts(
-        &app,
-        &state,
-        args.kind,
-        &new_session_id,
-        effective_project_slug.as_deref(),
-        effective_worktree_id.as_deref(),
-        project_dir.clone(),
-        launch_report.hook_fallback,
-        RegisterOptions {
-            opencode_port: resume_target.opencode_port,
-            ..RegisterOptions::default()
-        },
-    ) {
-        let tmux_cleanup = tmux.clone();
-        let id_cleanup = new_session_id.clone();
-        let _ = tokio::task::spawn_blocking(move || tmux_cleanup.kill_session(&id_cleanup)).await;
-        return Err(err);
-    }
-    if let Ok(store) = state.config_store.lock() {
-        let _ = store.update_session_harness_id(
-            &new_session_id,
-            args.kind,
-            &resume_target.harness_session_id,
-            now_unix_millis(),
-        );
-    }
-
-    if let Err(err) = attach_pipeline(
-        app.clone(),
-        &state,
-        new_session_id.clone(),
-        args.kind,
-        effective_project_slug.clone(),
-        effective_worktree_id.clone(),
-        tmux.clone(),
-        on_data,
-        cols,
-        rows,
-        false,
-    )
-    .await
-    {
-        cleanup_new_session(&state, tmux.clone(), &app, new_session_id);
-        return Err(err);
-    }
-
-    let cmd = resume_target.command.clone();
-    let cwd_for_respawn = resume_target.cwd.clone();
-    {
-        let tmux_for_respawn = tmux.clone();
-        let id_for_respawn = new_session_id.clone();
-        let cmd_for_respawn = cmd.clone();
-        tokio::task::spawn_blocking(move || {
-            tmux_for_respawn.respawn_with_cwd(
-                &id_for_respawn,
-                &cmd_for_respawn,
-                cwd_for_respawn.as_deref(),
-            )
-        })
-        .await
-        .map_err(|e| format!("spawn_blocking join: {e}"))?
-        .map_err(|e| format!("tmux respawn-pane: {e}"))?;
-    }
-
-    const RESUME_GRACE_TOTAL_MS: u64 = 1500;
-    const RESUME_GRACE_POLL_MS: u64 = 100;
-    let grace_start = std::time::Instant::now();
-    let grace_total = std::time::Duration::from_millis(RESUME_GRACE_TOTAL_MS);
-    let grace_poll = std::time::Duration::from_millis(RESUME_GRACE_POLL_MS);
-    loop {
-        let dead = {
-            let tmux_for_check = tmux.clone();
-            let id_for_check = new_session_id.clone();
-            tokio::task::spawn_blocking(move || tmux_for_check.check_pane_dead(&id_for_check))
-                .await
-                .map_err(|e| format!("spawn_blocking join: {e}"))?
-        };
-        match dead {
-            Ok(Some(exit_code)) => {
-                cleanup_new_session(&state, tmux.clone(), &app, new_session_id);
-                return Ok(ReconnectResult::unavailable(
-                    old_session_id,
-                    format!("provider resume exited early (code {exit_code})"),
-                ));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(
-                    session_id = %new_session_id,
-                    error = %e,
-                    "terminal_provider_replace: pane-dead probe failed during resume grace, assuming alive",
-                );
-                break;
-            }
-        }
-        if grace_start.elapsed() >= grace_total {
-            break;
-        }
-        tokio::time::sleep(grace_poll).await;
-    }
-
-    let monitor = spawn_pane_death_monitor(app.clone(), tmux.clone(), new_session_id.clone());
-    match state.terminals.lock() {
-        Ok(mut reg) => {
-            let _ = reg.set_monitor_task(&new_session_id, monitor);
-        }
-        Err(e) => {
-            // Nobody owns the handle now — abort it rather than leaking a
-            // detached monitor task for a session we can't track.
-            monitor.abort();
-            tracing::warn!(
-                session_id = %new_session_id,
-                error = %e,
-                "terminal_respawn: failed to install pane-death monitor"
-            );
-        }
-    }
-
-    if let Ok(store) = state.config_store.lock() {
-        let _ = store.forget_session(&old_session_id);
-    }
-    cleanup_harness_session(&state, &old_session_id);
-    if let Ok(mut reg) = state.terminals.lock()
-        && let Some(entry) = reg.remove(&old_session_id)
-    {
-        shutdown_removed_entry(entry, true);
-    }
-    {
-        let tmux_for_old = tmux.clone();
-        let id_for_old = old_session_id.clone();
-        tokio::spawn(async move {
-            let _ =
-                tokio::task::spawn_blocking(move || tmux_for_old.kill_session(&id_for_old)).await;
-        });
-    }
-    emit_terminal_session_replaced(&app_handle, &old_session_id, &new_session_id);
-    emit_agent_session_removed(&app_handle, &old_session_id);
-
-    tracing::info!(
-        old_session_id = %old_session_id,
-        new_session_id = %new_session_id,
-        kind = ?args.kind,
-        cmd = %cmd,
-        "terminal_provider_replace: recovered harness into provider-resume session",
-    );
-
-    Ok(ReconnectResult::provider_replacement(
-        new_session_id,
-        old_session_id,
-    ))
 }

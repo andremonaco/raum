@@ -5,6 +5,10 @@
 //! subscribe/mutation/watcher/focus triggers plus a slow fallback tick — the
 //! frontend no longer polls.
 //!
+//! Each subprocess (status, numstat, and the occasional `git stash list`) runs
+//! under [`STATUS_GIT_TIMEOUT`] and is killed when it passes; a pass with a
+//! timed-out call fails as a whole instead of reporting a half-empty status.
+//!
 //! Every invocation sets `GIT_OPTIONAL_LOCKS=0`: without it `git status`
 //! opportunistically rewrites `.git/index` (stat-cache refresh), which would
 //! feed back into the index watcher that triggers recomputes — a perfect
@@ -16,75 +20,82 @@
 //! 2 s × N-rows poll storm) the full-scan cost is paid rarely.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
-use super::git_parse::{assemble_status, parse_numstat_z, parse_porcelain_v2_z};
+use super::git_parse::{PorcelainStatus, assemble_status, parse_numstat_z, parse_porcelain_v2_z};
 use super::types::WorktreeStatus;
 /// Every git subprocess in raum goes through [`crate::git::git_cmd`], which
-/// disables optional locks (see that module for why the flag is load-bearing).
-use crate::git::git_cmd;
+/// disables optional locks (see that module for why the flag is load-bearing);
+/// [`git_output_timeout`] is built from it.
+use crate::git::{git_cmd, git_output_timeout};
+
+/// Hard ceiling for each git subprocess of a status pass. A git that hangs
+/// (network filesystem, stuck lock) is killed and the recompute fails, so the
+/// status service's per-path task is never pinned: the previous status stays
+/// on screen and the next trigger retries.
+const STATUS_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run + parse the porcelain status. `Ok(None)` means git exited non-zero —
 /// usually "not a git repository" because the worktree dir was deleted out
 /// from under us; callers degrade to a clean default rather than poisoning
-/// the sidebar with an error row.
-fn run_porcelain_status(path: &str) -> Result<Option<super::git_parse::PorcelainStatus>, String> {
-    let output = git_cmd(path)
-        .args([
+/// the sidebar with an error row. `Err`: git never answered (spawn failure,
+/// timeout).
+async fn run_porcelain_status(path: &str) -> Result<Option<PorcelainStatus>, String> {
+    let output = git_output_timeout(
+        path,
+        &[
             "status",
             "--porcelain=v2",
             "--branch",
             "--untracked-files=all",
             "-z",
-        ])
-        .output()
-        .map_err(|e| format!("git status: {e}"))?;
+        ],
+        STATUS_GIT_TIMEOUT,
+    )
+    .await?;
     if !output.status.success() {
         return Ok(None);
     }
     Ok(Some(parse_porcelain_v2_z(&output.stdout)))
 }
 
-/// Run + parse `git diff --numstat HEAD`. Failure (unborn HEAD on a brand-new
-/// repo) degrades to an empty map → totals 0/0, per-file counts `None`.
-fn run_numstat(path: &str) -> HashMap<String, (Option<u32>, Option<u32>)> {
-    let output = git_cmd(path)
-        .args(["diff", "--numstat", "-z", "-M", "HEAD"])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => parse_numstat_z(&out.stdout),
-        _ => HashMap::new(),
-    }
+/// Run + parse `git diff --numstat HEAD`. A non-zero exit (unborn HEAD on a
+/// brand-new repo) degrades to an empty map → totals 0/0, per-file counts
+/// `None`. `Err`: git never answered — reporting 0/0 then would be a lie.
+async fn run_numstat(path: &str) -> Result<HashMap<String, (Option<u32>, Option<u32>)>, String> {
+    let out = git_output_timeout(
+        path,
+        &["diff", "--numstat", "-z", "-M", "HEAD"],
+        STATUS_GIT_TIMEOUT,
+    )
+    .await?;
+    Ok(if out.status.success() {
+        parse_numstat_z(&out.stdout)
+    } else {
+        HashMap::new()
+    })
 }
 
 /// One full status computation for the worktree at `path`.
 ///
 /// `cached_stash`: pass a cached count to skip the `git stash list`
 /// subprocess (the status service holds one with a TTL); `None` recounts.
+/// `Err` when any of the git calls never answered (spawn failure, or
+/// [`STATUS_GIT_TIMEOUT`]).
 pub(super) async fn compute_status(
-    path: String,
+    path: &str,
     cached_stash: Option<u32>,
 ) -> Result<WorktreeStatus, String> {
-    let status_path = path.clone();
-    let status_task = tokio::task::spawn_blocking(move || run_porcelain_status(&status_path));
-    let numstat_path = path.clone();
-    let numstat_task = tokio::task::spawn_blocking(move || run_numstat(&numstat_path));
-    let (status_res, numstat_res) = tokio::join!(status_task, numstat_task);
-
-    let porcelain = status_res.map_err(|e| format!("spawn_blocking join: {e}"))??;
-    let Some(porcelain) = porcelain else {
+    let (porcelain, numstat) = tokio::join!(run_porcelain_status(path), run_numstat(path));
+    let Some(porcelain) = porcelain? else {
         return Ok(WorktreeStatus::default());
     };
-    let numstat = numstat_res.map_err(|e| format!("spawn_blocking join: {e}"))?;
+    let numstat = numstat?;
 
-    let stash_count = if let Some(n) = cached_stash {
-        n
-    } else if let Some(branch) = porcelain.branch.clone() {
-        let stash_path = path.clone();
-        tokio::task::spawn_blocking(move || count_stash_for_branch(&stash_path, &branch))
-            .await
-            .unwrap_or(0)
-    } else {
-        0
+    let stash_count = match (cached_stash, porcelain.branch.as_deref()) {
+        (Some(n), _) => n,
+        (None, Some(branch)) => count_stash_for_branch(path, branch).await?,
+        (None, None) => 0,
     };
 
     Ok(assemble_status(porcelain, &numstat, stash_count))
@@ -104,7 +115,7 @@ pub(super) fn is_dirty(path: &str) -> bool {
 /// the subscription stream (delete-worktree modal, startup pre-warm).
 #[tauri::command]
 pub async fn worktree_status(path: String) -> Result<WorktreeStatus, String> {
-    compute_status(path, None).await
+    compute_status(&path, None).await
 }
 
 /// Batch variant of [`worktree_status`]. Off the hot path since the status
@@ -116,7 +127,7 @@ pub async fn worktree_status_batch(
     let mut tasks = tokio::task::JoinSet::new();
     for path in paths {
         tasks.spawn(async move {
-            let status = compute_status(path.clone(), None).await.unwrap_or_default();
+            let status = compute_status(&path, None).await.unwrap_or_default();
             (path, status)
         });
     }
@@ -131,17 +142,19 @@ pub async fn worktree_status_batch(
 
 /// Count the stash entries whose `WIP on <branch>` / `On <branch>` header
 /// matches `branch`. `git stash list` is repo-wide, but each entry records
-/// the branch it was stashed from, so we filter client-side.
-pub(super) fn count_stash_for_branch(path: &str, branch: &str) -> u32 {
-    let out = git_cmd(path).args(["stash", "list"]).output();
-    let Ok(out) = out else { return 0 };
+/// the branch it was stashed from, so we filter client-side. A non-zero exit
+/// counts as no stashes; `Err`: git never answered.
+async fn count_stash_for_branch(path: &str, branch: &str) -> Result<u32, String> {
+    let out = git_output_timeout(path, &["stash", "list"], STATUS_GIT_TIMEOUT).await?;
     if !out.status.success() {
-        return 0;
+        return Ok(0);
     }
     let s = String::from_utf8_lossy(&out.stdout);
     let wip_tag = format!("WIP on {branch}:");
     let on_tag = format!("On {branch}:");
-    s.lines()
+    let n = s
+        .lines()
         .filter(|l| l.contains(&wip_tag) || l.contains(&on_tag))
-        .count() as u32
+        .count();
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
 }

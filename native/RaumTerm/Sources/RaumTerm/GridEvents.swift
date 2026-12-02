@@ -13,7 +13,9 @@ enum GridEvent {
     case dividerReset(path: [Int], index: Int)
     /// A Command chord for the web keymap; payload built by `keyPayload`.
     case key([String: Any])
-    case contextMenu(pane: String, tab: String?, x: Double, y: Double)
+    /// A right click on a pane's header or native body (contract 7 adds
+    /// `area`, and for the body `hasSelection` and `link`).
+    case contextMenu(pane: String, tab: String?, x: Double, y: Double, area: ContextMenuArea = .header)
     case input(sessionId: String, bytes: Data)
     case resize(sessionId: String, cols: Int, rows: Int)
     // Contract 4 (wave 2).
@@ -36,10 +38,44 @@ enum GridEvent {
     case dragEnd(committed: Bool)
     /// The header's review button: review that tab's session.
     case paneReview(pane: String, tab: String?)
-    /// The drag look (`.dnd-active`) turned on or off: the grid shrinks every
-    /// pane but the dragged one, and the web's surfaces under web bodies must
-    /// shrink with them.
+    /// The drag look turned on or off: the grid shrinks every pane but the
+    /// dragged one; the web times its answers by it and shrinks what it
+    /// draws under see-through bodies with them.
     case dragActive(active: Bool, kind: DragKind, source: String, tab: String?)
+    // Contract 7 (wave 6).
+    /// The answer to `raum_grid_search`, and any later change of it:
+    /// `index` is the selected match (0 = newest), -1 when none is. `query`
+    /// is the search it describes, as the call passed it (contract 9): ""
+    /// for the answer to a call that ended the search, the running search's
+    /// for a recount, the ended search's when its terminal goes.
+    case searchResult(sessionId: String, query: String, total: Int, index: Int)
+    /// A terminal's viewport left (`true`) or returned to (`false`) the
+    /// bottom.
+    case scrollState(sessionId: String, scrolledUp: Bool)
+    /// Files dropped on a native body: absolute paths, nothing inserted.
+    case fileDrop(pane: String, tab: String?, paths: [String])
+    // Contract 8 (wave 6b).
+    /// The user scrolled to the top of what a terminal holds: Rust seeds it
+    /// again with deeper history (handled in Rust, not forwarded to the web).
+    /// `rows`: the scrollback rows the terminal holds above its screen;
+    /// `maxRows`: the most history rows a seed into it can carry at its
+    /// width (the deepest surface, less screen and headroom).
+    case historyRequest(sessionId: String, rows: UInt64, maxRows: Int)
+    /// A terminal on a deep surface sat at the bottom for a while: Rust may
+    /// seed it at base depth again, which shrinks it back.
+    case historyRelease(sessionId: String)
+    // Contract 9 (phase 2).
+    /// Ghostty did not build a session's terminal surface (`failure`: the
+    /// pane shows nothing; retried), or built it after failures (nil).
+    case terminalSurface(sessionId: String, failure: SurfaceFailure?)
+
+    /// Where a right click landed.
+    enum ContextMenuArea: Equatable {
+        case header
+        /// The native body: whether its terminal has a selection, and the
+        /// link under the pointer.
+        case body(hasSelection: Bool, link: String?)
+    }
 
     /// What a `drag-hover` moves.
     enum DragKind: String {
@@ -70,8 +106,19 @@ enum GridEvent {
             var key = payload
             key["type"] = "key"
             return key
-        case let .contextMenu(pane, tab, x, y):
-            return ["type": "context-menu", "pane": pane, "tab": tab ?? NSNull(), "x": x, "y": y]
+        case let .contextMenu(pane, tab, x, y, area):
+            var payload: [String: Any] = [
+                "type": "context-menu", "pane": pane, "tab": tab ?? NSNull(), "x": x, "y": y,
+            ]
+            switch area {
+            case .header:
+                payload["area"] = "header"
+            case let .body(hasSelection, link):
+                payload["area"] = "body"
+                payload["hasSelection"] = hasSelection
+                payload["link"] = link ?? NSNull()
+            }
+            return payload
         case let .input(sessionId, bytes):
             return ["type": "input", "sessionId": sessionId, "base64": bytes.base64EncodedString()]
         case let .resize(sessionId, cols, rows):
@@ -106,6 +153,26 @@ enum GridEvent {
             ]
             if kind == .tab { payload["tab"] = tab ?? NSNull() }
             return payload
+        case let .searchResult(sessionId, query, total, index):
+            return [
+                "type": "search-result", "sessionId": sessionId, "query": query, "total": total, "index": index,
+            ]
+        case let .scrollState(sessionId, scrolledUp):
+            return ["type": "scroll-state", "sessionId": sessionId, "scrolledUp": scrolledUp]
+        case let .fileDrop(pane, tab, paths):
+            return ["type": "file-drop", "pane": pane, "tab": tab ?? NSNull(), "paths": paths]
+        case let .historyRequest(sessionId, rows, maxRows):
+            return ["type": "history-request", "sessionId": sessionId, "rows": rows, "maxRows": maxRows]
+        case let .historyRelease(sessionId):
+            return ["type": "history-release", "sessionId": sessionId]
+        case let .terminalSurface(sessionId, failure?):
+            return [
+                "type": "terminal-surface", "sessionId": sessionId, "state": "failed",
+                "attempt": failure.attempt, "retryInMs": failure.retryInMs,
+                "reason": failure.reason, "detail": failure.detail ?? NSNull(),
+            ]
+        case let .terminalSurface(sessionId, nil):
+            return ["type": "terminal-surface", "sessionId": sessionId, "state": "ready"]
         }
     }
 

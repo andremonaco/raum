@@ -1,6 +1,6 @@
 //! Worktree commands (§6.5–§6.8, §9.1–§9.7). Owned by Wave 2B;
-//! Wave 3C adds `worktree_status`, `quickfire_history_*`, and
-//! `config_set_sidebar_width` for the sidebar
+//! Wave 3C adds `worktree_status` and `config_set_sidebar_width` for the
+//! sidebar
 //! (`frontend/src/components/Sidebar.tsx`).
 //!
 //! Exposes the Tauri surface that the Solid UI calls:
@@ -13,8 +13,6 @@
 //!   `git worktree add`, then apply the hydration manifest.
 //! * `worktree_list` — list worktrees for a project.
 //! * `worktree_remove` — remove a worktree.
-//! * `worktree_config_write` — save a TOML fragment either into the project's
-//!   `.raum.toml` (if `in_repo`) or into the user-level `project.toml`.
 //! * `worktree_status` — §9.1 one-shot `git status --porcelain=v2 -z`
 //!   snapshot with per-file [`types::FileChange`] entries. Live updates flow
 //!   through `worktree_status_subscribe` + the `worktree-status-changed`
@@ -23,9 +21,6 @@
 //!   history for the sidebar's History tab (see `history`).
 //! * `worktree_list_dir` — lazy directory listing for the sidebar's
 //!   per-worktree file browser (see `browse`).
-//! * `quickfire_history_get` / `quickfire_history_push` — §9.6 persist the
-//!   bounded ring of recent quick-fire commands in
-//!   `~/.config/raum/state/quickfire-history.toml`.
 //! * `config_set_sidebar_width` — §9.7 persist the sidebar width drag handle
 //!   into `config.toml.sidebar.width_px` (debounced client-side).
 
@@ -55,7 +50,6 @@ mod tests;
 // simplest way to forward both halves.
 pub use branches::*;
 pub use browse::*;
-pub use config_io::*;
 pub use create::*;
 pub use git_ops::*;
 pub use history::*;

@@ -1,11 +1,11 @@
 /**
  * Quit-flush protocol — frontend half (Contract 1).
  *
- * Both the active-layout save and the per-pane terminal-snapshot persist are
- * debounced (500 ms / per-snapshot timers). A quit that lands inside one of
- * those quiet windows would otherwise discard the pending write when the OS
- * tears down the webview, losing the last layout mutation (a just-spawned pane
- * vanishes and its still-alive tmux session surfaces as a dock orphan).
+ * The active-layout save and the agent-state acks are debounced. A quit that
+ * lands inside one of those quiet windows would otherwise discard the pending
+ * write when the OS tears down the webview, losing the last layout mutation (a
+ * just-spawned pane vanishes and its still-alive tmux session surfaces as a
+ * dock orphan).
  *
  * To close that gap the backend intercepts `WindowEvent::CloseRequested`,
  * calls `api.prevent_close()`, emits `app-will-quit`, and waits (bounded) for
@@ -25,23 +25,17 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { flushPendingAcks } from "../stores/agentStore";
 import { flushActiveLayoutNow } from "../stores/runtimeLayoutStore";
-import { flushAllTerminalSnapshotsNow } from "./terminalSnapshotPersistence";
 
 /** Flush every debounced writer, swallowing per-writer errors so one failure
  *  doesn't skip the others (or the ack). Ordered by importance against the
  *  backend's bounded quit-flush wait: layout first (losing it resurrects
- *  panes as dock orphans), snapshots second, agent-state acks last (losing
- *  one only re-surfaces an already-seen completion). Exposed for tests. */
+ *  panes as dock orphans), agent-state acks last (losing one only
+ *  re-surfaces an already-seen completion). Exposed for tests. */
 export async function flushAllForQuit(): Promise<void> {
   try {
     await flushActiveLayoutNow();
   } catch (e) {
     console.warn("flushActiveLayoutNow (quit) failed", e);
-  }
-  try {
-    await flushAllTerminalSnapshotsNow();
-  } catch (e) {
-    console.warn("flushAllTerminalSnapshotsNow (quit) failed", e);
   }
   try {
     await flushPendingAcks();

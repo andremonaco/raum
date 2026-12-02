@@ -88,6 +88,11 @@ is preserved byte-for-byte.
 
 ## Codex adapter
 
+raum launches and resumes Codex inline so the conversation is available in
+terminal scrollback. To allow fullscreen mode, add
+`-c tui.alternate_screen=always` in **Settings → Harnesses → Codex → Extra flags**.
+The screen mode takes effect when the Codex process is next started or resumed.
+
 `CodexAdapter` wires three complementary observation channels:
 
 1. **Hooks** (`<project>/.codex/hooks.json`, gated on `[features]
@@ -332,6 +337,48 @@ different build from the running app — and reports the parse error instead.
 On macOS the `raum` command on `PATH` is a launcher script. It runs
 `raum worktree …`, `raum gate …` and `raum session …` in the foreground so their output and
 exit code reach the caller; everything else still opens the app detached.
+
+## Suggested commands
+
+Agents often end a turn by asking the user to run commands themselves (Claude
+Code writes `! <command>`, Codex and OpenCode a fenced shell block). When a
+turn ends with commands, the agent's pane shows a card listing them, with two
+ways to run any number of them. **⌘⇧↵** runs the highlighted one.
+
+**What counts.** raum reads the turn's final reply from the Claude Code or Codex
+Stop payload, the Codex completion notification, or OpenCode's session server.
+
+- Shell fences such as `bash`, `sh`, `zsh` and `fish` preserve the shell source.
+  Simple standalone lines get separate checkboxes. Blocks with continuations,
+  heredocs, compound commands, or uncertain boundaries stay together.
+- Transcript fences such as `console` and `shell-session` contribute their
+  prompt and continuation lines.
+- Inline code and non-shell fences can contain explicit `! <command>` suggestions.
+
+The card offers at most ten entries and marks commands that look destructive
+or need a terminal. Selected entries run in order, and a failed entry skips
+the remaining ones. A fenced script runs with its named interpreter when
+available. Generic shell suggestions use zsh.
+
+**Run in the agent.** A short `!` shell invocation runs a private temporary
+script. Multiline source reaches its interpreter with newlines and quoting
+intact. The harness receives the command and its output. raum checks for an
+empty composer, confirms shell mode, and verifies the invocation before
+submitting. It refuses to type into an active turn, a dialog, or a draft. If
+the pane is too narrow to verify the invocation, widen it or use the shell
+button. Commands that need a terminal use **Run in shell**.
+
+**Run in a shell.** raum starts the command in a managed terminal pane below the
+agent, in the same worktree. You can interact with prompts such as `sudo` in
+that terminal. Later runs reuse the managed pane when it is available. Each
+run has its own output and exit status. **Send output to <agent>** forwards the
+last 8 KiB and the exit code when the agent's composer is ready.
+
+Code: `crates/raum-core/src/suggested_commands.rs` (the parser),
+`src-tauri/src/commands/agent/suggest.rs` (turn ends, both routes),
+`src-tauri/src/prompt_delivery.rs` (screen-checked typing, shared with
+`raum session send`), `frontend/src/lib/suggestedCommands.ts` and
+`frontend/src/components/terminal-grid/suggested-commands-card.tsx`.
 
 ## Missing-binary + minimum-version handling
 

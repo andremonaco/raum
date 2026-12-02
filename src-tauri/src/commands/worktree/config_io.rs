@@ -1,7 +1,7 @@
-//! Effective-config loading, TOML write-through, and small environment
-//! helpers shared across the rest of the worktree submodules.
+//! Effective-config loading and small environment helpers shared across the
+//! rest of the worktree submodules.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use raum_core::config::WorktreeConfig;
 
@@ -78,57 +78,4 @@ pub(super) fn rescan_git_watcher(
             w.rescan(root);
         }
     }
-}
-
-/// Reject slugs that could escape the config root when joined into a path.
-///
-/// Mirrors `raum_core::store::validate_slug` (which is private to that crate):
-/// a slug is a single path component, never empty, never containing a
-/// separator or a parent-dir hop. Frontend-supplied slugs reach
-/// [`worktree_config_write`] verbatim, so without this a slug like
-/// `../../../tmp/x` would let the editor write anywhere on disk.
-fn ensure_safe_slug(slug: &str) -> Result<(), String> {
-    if slug.is_empty() || slug.contains('/') || slug.contains('\\') || slug.contains("..") {
-        return Err(format!("invalid project slug: {slug}"));
-    }
-    Ok(())
-}
-
-/// §6.8 — in-app TOML-fragment editor.
-///
-/// Writes the provided TOML text verbatim to either
-/// `<project_root>/.raum.toml` (when `in_repo` is true) or
-/// `~/.config/raum/projects/<slug>/project.toml`. The caller (the Solid
-/// editor UI) is responsible for round-tripping the current file contents
-/// so the write is non-destructive; the backend stays out of the TOML
-/// parser to keep the dependency surface minimal.
-///
-/// Parse errors in the written file surface on next read via `ConfigStore`,
-/// which logs a WARN and returns defaults (for `.raum.toml`) or propagates
-/// the parse error (for `project.toml`).
-#[tauri::command]
-pub fn worktree_config_write(
-    state: tauri::State<'_, AppHandleState>,
-    project_slug: String,
-    in_repo: bool,
-    toml_fragment: String,
-) -> Result<(), String> {
-    ensure_safe_slug(&project_slug)?;
-    let store = state.config_store.lock().map_err(|e| e.to_string())?;
-    let target: PathBuf = if in_repo {
-        let project = store
-            .read_project(&project_slug)
-            .map_err(|e| format!("read project: {e}"))?
-            .ok_or_else(|| format!("project not found: {project_slug}"))?;
-        project.root_path.join(".raum.toml")
-    } else {
-        store
-            .root
-            .join("projects")
-            .join(&project_slug)
-            .join("project.toml")
-    };
-    raum_core::store::atomic_write(&target, toml_fragment.as_bytes())
-        .map_err(|e| format!("atomic_write {}: {e}", target.display()))?;
-    Ok(())
 }

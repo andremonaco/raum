@@ -23,26 +23,18 @@ pub fn config_set_updater_check_on_launch(
     store.write_config(&cfg).map_err(|e| e.to_string())
 }
 
-/// How this binary was delivered, as far as the update flow cares.
+/// How this binary was delivered, as far as the update flow cares:
+/// `"homebrew"` or `"macos"` (a DMG install).
 ///
-/// Tauri v2's updater can replace a macOS `.app` in place and can swap out
-/// an AppImage on Linux, but two cases must NOT self-update:
+/// Tauri v2's updater replaces the `.app` in place, which must NOT happen
+/// for a Homebrew cask install: brew owns the cask record. Replacing
+/// `/Applications/raum.app` out of band leaves `brew list --cask` stuck on
+/// the old version, and a later `brew upgrade` becomes a confused no-op. For
+/// Homebrew the frontend hides the in-app Install button and offers to copy
+/// `brew upgrade --cask raum` instead.
 ///
-/// * Linux `.deb` — apt owns the file.
-/// * macOS Homebrew cask — brew owns the cask record. Replacing
-///   `/Applications/raum.app` out of band leaves `brew list --cask` stuck on
-///   the old version, and a later `brew upgrade` becomes a confused no-op.
-///
-/// In both cases the frontend hides the in-app Install button and surfaces
-/// a package-manager-friendly path instead (release page for `.deb`, copy
-/// `brew upgrade --cask raum` for Homebrew).
-///
-/// Linux detection relies on `APPIMAGE`, which the AppImage runtime sets
-/// automatically when it mounts + executes the bundle. Its absence on
-/// Linux is taken as `.deb` (the only other bundle we ship).
-///
-/// macOS Homebrew detection probes the Caskroom metadata directory rather
-/// than shelling out to `brew`. The directory is created by
+/// Homebrew detection probes the Caskroom metadata directory rather than
+/// shelling out to `brew`. The directory is created by
 /// `brew install --cask raum` and removed by `brew uninstall --cask raum`,
 /// so its presence is a reliable signal even though brew copies (rather
 /// than symlinks) the bundle into `/Applications`. Both prefixes are
@@ -50,29 +42,13 @@ pub fn config_set_updater_check_on_launch(
 /// `/usr/local` on Intel.
 #[tauri::command(async)]
 pub fn updater_install_flavor() -> &'static str {
-    #[cfg(target_os = "macos")]
+    const CASKROOM_PATHS: [&str; 2] = ["/opt/homebrew/Caskroom/raum", "/usr/local/Caskroom/raum"];
+    if CASKROOM_PATHS
+        .iter()
+        .any(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
     {
-        const CASKROOM_PATHS: [&str; 2] =
-            ["/opt/homebrew/Caskroom/raum", "/usr/local/Caskroom/raum"];
-        if CASKROOM_PATHS
-            .iter()
-            .any(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
-        {
-            "homebrew"
-        } else {
-            "macos"
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("APPIMAGE").is_some() {
-            "appimage"
-        } else {
-            "deb"
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        "unknown"
+        "homebrew"
+    } else {
+        "macos"
     }
 }

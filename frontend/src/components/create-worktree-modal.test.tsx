@@ -39,7 +39,14 @@ describe("<CreateWorktreeModal>", () => {
             pathStrategy: "nested",
           });
         case "worktree_preview_manifest":
-          return Promise.resolve({ copy: [], symlink: [], fromRaumToml: false });
+          return Promise.resolve({
+            mode: "auto",
+            copy: [],
+            clone: [],
+            symlink: [],
+            leftOut: [],
+            fromRaumToml: false,
+          });
         default:
           return Promise.resolve(null);
       }

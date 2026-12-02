@@ -7,29 +7,24 @@ mod cli_worktree;
 mod commands;
 mod git;
 mod keymap;
-#[cfg(target_os = "macos")]
 mod native_term;
 mod notifications;
 mod path_env;
+mod prompt_delivery;
 mod state;
 
 use raum_core::logging;
 use raum_core::paths;
-use raum_core::store::ConfigStore;
 use raum_hooks::{set_event_sock_env, spawn_event_socket};
 use tauri::menu::Menu;
-#[cfg(target_os = "macos")]
 use tauri::menu::{AboutMetadataBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, Runtime};
-#[cfg(target_os = "macos")]
 use tauri_plugin_decorum::WebviewWindowExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tracing::{debug, info, warn};
 
 /// ID of the "Settings…" item in the macOS app submenu. Clicking it emits
 /// `menu-action` with this string as the payload so the frontend can route
 /// the event to the same handler as the in-app settings gear.
-#[cfg(target_os = "macos")]
 const MENU_ID_OPEN_SETTINGS: &str = "open-settings";
 
 /// ID of the "Install 'raum' Terminal Command" item in the macOS app submenu.
@@ -38,28 +33,22 @@ const MENU_ID_OPEN_SETTINGS: &str = "open-settings";
 /// get the `raum <dir>` terminal command (Homebrew users get it via the cask).
 /// raum also attempts this automatically on first launch (see
 /// [`cli::auto_install_shim_if_safe`]); this item is the manual fallback/repair.
-#[cfg(target_os = "macos")]
 const MENU_ID_INSTALL_CLI: &str = "install-cli";
 
 /// ID of the "Check for Updates…" item in the macOS app submenu. Clicking it
 /// emits `menu-action` with this payload; the frontend routes it to a silent
 /// updater check that surfaces an in-app toast (`updateNotifier`).
-#[cfg(target_os = "macos")]
 const MENU_ID_CHECK_UPDATES: &str = "check-updates";
 
-/// Bump `RLIMIT_NOFILE` to the hard cap on macOS.
+/// Bump `RLIMIT_NOFILE` to the hard cap.
 ///
 /// GUI apps launched by Finder/Dock inherit launchd's soft limit (256 by
-/// default). raum holds ~10–20 fds per terminal between PTY masters, tmux
+/// default). raum holds ~10–20 fds per terminal between tmux
 /// client pipes, hook IPC sockets, and per-project file watchers, so 12
 /// terminals saturates the cap and `tmux new-session` returns
 /// `EMFILE` ("Too many open files"). The hard cap is `kern.maxfilesperproc`,
 /// usually 24 576, which gives plenty of headroom for any sane number of
 /// terminals.
-///
-/// Linux distros leave the soft limit at the per-user value (1024+) and the
-/// system bus does not need help here, so the bump is macOS-only.
-#[cfg(target_os = "macos")]
 fn raise_nofile_limit() {
     use libc::{RLIMIT_NOFILE, getrlimit, rlimit, setrlimit};
     let mut lim = rlimit {
@@ -117,7 +106,6 @@ pub fn run() {
     // Lift the launchd-imposed 256-fd ceiling before anything opens
     // descriptors (tmux, file watchers, hook sockets). Must happen after
     // tracing init so the bump is visible in the log.
-    #[cfg(target_os = "macos")]
     raise_nofile_limit();
 
     // Bundled apps launched from Finder inherit a minimal PATH that doesn't
@@ -179,7 +167,6 @@ pub fn run() {
                 }
             }
         }))
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
@@ -189,8 +176,8 @@ pub fn run() {
         // every time, which forces users with bigger monitors to maximize on
         // every launch — and any harness pane spawned during the early-mount
         // window picks up the small intermediate size, leaving narrow content
-        // permanently in xterm scrollback (xterm cannot reflow Ink-style
-        // hard-wrapped lines once written).
+        // permanently in the terminal's scrollback (no terminal can reflow
+        // Ink-style hard-wrapped lines once written).
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .menu(build_app_menu)
         .on_menu_event(|app, event| {
@@ -201,7 +188,6 @@ pub fn run() {
         })
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
-            commands::ping,
             // Terminal-launch bridge (`raum <dir>`): cold-start drain + the
             // "Install 'raum' Command in PATH" action.
             commands::cli::cli_take_pending_open,
@@ -214,7 +200,6 @@ pub fn run() {
             // poll (Contract 2).
             commands::lifecycle::app_quit_flush_done,
             commands::lifecycle::terminal_rehydrate_ready,
-            commands::os_info,
             commands::keymap_get_defaults,
             commands::keymap_get_effective,
             commands::keymap_set_override,
@@ -228,48 +213,41 @@ pub fn run() {
             commands::tmux_health::tmux_version_dismiss,
             commands::terminal::terminal_spawn,
             commands::terminal::terminal_reattach,
-            commands::terminal::terminal_provider_replace,
-            commands::terminal::terminal_provider_replay,
             commands::terminal::terminal_self_heal,
             commands::terminal::terminal_respawn_dead,
             commands::terminal::terminal_kill,
-            commands::terminal::terminal_resize,
             commands::terminal::terminal_list,
             commands::terminal::terminal_send_keys,
             commands::terminal::terminal_paste_paths,
-            commands::terminal::terminal_paste_text,
             commands::terminal::terminal_pane_context,
             commands::terminal::terminal_pane_context_batch,
             commands::terminal::terminal_capture_history,
-            commands::terminal::terminal_park,
             commands::terminal::terminal_open_external,
-            #[cfg(target_os = "macos")]
-            native_term::native_grid_available,
-            #[cfg(target_os = "macos")]
+            native_term::native_grid_status,
             native_term::native_grid_apply,
-            #[cfg(target_os = "macos")]
             native_term::native_grid_set_overlays,
-            #[cfg(target_os = "macos")]
             native_term::native_grid_destroy,
-            commands::terminal::terminal_reap_stale,
-            commands::terminal::terminal_kill_orphans,
+            native_term::native_grid_search,
+            native_term::native_grid_perform,
+            native_term::native_grid_set_input_mirror,
+            native_term::native_grid_replay_snapshot,
             commands::terminal::terminal_reconcile,
-            commands::terminal::terminal_snapshot_persist,
-            commands::terminal::terminal_snapshot_load,
-            commands::terminal::terminal_snapshot_delete,
             // Cross-harness review feature.
             commands::review::prepare_review,
             commands::review::record_review_link,
             commands::review::clear_review_link,
-            commands::review::session_first_prompt,
             // Session references (clipboard half; `raum session` resolves them).
             commands::session_ref::session_reference,
             commands::agent::agent_list,
-            commands::agent::agent_spawn,
             commands::agent::agent_state,
             // Record that the user saw a completion (rail dismiss) so it
             // stays quiet across a webview reload / app restart.
             commands::agent::agent_ack_state,
+            commands::agent::agent_suggested_commands,
+            commands::agent::agent_run_suggested,
+            commands::agent::agent_send_shell_output,
+            commands::agent::terminal_run_in_shell,
+            commands::agent::terminal_commands_finished,
             // Cross-review picker: enumerate models per harness kind so the
             // overlay can present a real choice instead of a hardcoded list.
             commands::agent::list_harness_models,
@@ -277,11 +255,6 @@ pub fn run() {
             // Atomic agents + terminals snapshot used by the top-row on
             // mount / cmd+r to seed both stores before any memo runs.
             commands::agent::agent_snapshot,
-            // Hook-pipeline diagnostic (Harness Health panel): returns
-            // "is the socket bound?" + "when did a hook last arrive?".
-            commands::agent::hooks_diagnostics,
-            // Synthetic round-trip probe for the UDS pipeline.
-            commands::agent::hooks_selftest,
             // Phase 6 — on-demand per-harness selftest (Harness Health panel).
             commands::agent::harness_selftest,
             // Phase 7 — pure-read scan + on-demand install (Harness Health panel).
@@ -303,6 +276,10 @@ pub fn run() {
             commands::worktree_preview_path,
             commands::worktree_preview_manifest,
             commands::worktree_create,
+            commands::worktree_setup::worktree_setup_status,
+            commands::worktree_setup::worktree_setup_generate,
+            commands::worktree_setup::worktree_setup_approve,
+            commands::worktree_setup::worktree_setup_discard,
             commands::worktree_list,
             commands::worktree_list_all,
             commands::worktree_branches,
@@ -311,21 +288,18 @@ pub fn run() {
             commands::worktree_remove,
             commands::worktree_merge_preview,
             commands::worktree_merge,
-            commands::worktree_config_write,
             // §9 — sidebar surface (Wave 3C).
             commands::worktree_status,
             commands::worktree_status_batch,
             commands::worktree_status_subscribe,
-            commands::worktree_status_refresh,
+            commands::worktree_fs_browse,
             // GitHub integration (opt-in, via the user's own `gh` CLI).
             commands::github::github_status,
             commands::github::github_pr_subscribe,
-            commands::github::github_pr_refresh,
             commands::github::github_pr_search,
             commands::github::github_merge_policy,
             commands::github::github_pr_merge,
             commands::github::github_repo_subscribe,
-            commands::github::github_repo_refresh,
             commands::github::review_gate_list,
             commands::github::review_gate_rerun,
             commands::github::review_gate_skip,
@@ -339,8 +313,6 @@ pub fn run() {
             commands::git_diff,
             commands::git_discard,
             commands::git_discard_all,
-            commands::quickfire_history_get,
-            commands::quickfire_history_push,
             commands::config_set_sidebar_width,
             // §11 — notifications surface (Wave 3E).
             commands::notifications::set_dock_badge,
@@ -360,11 +332,9 @@ pub fn run() {
             commands::config_set_claude_fullscreen,
             commands::config_set_worktree_path_pattern,
             commands::config_set_appearance_theme,
-            commands::config_set_appearance_show_prompt_overlay,
             commands::config_set_projects_auto_hide,
             commands::config_set_terminals_auto_dock,
-            // Global search — file search over a project's root or arbitrary path.
-            commands::search::project_find_files,
+            // Global search — file search over an arbitrary path.
             commands::search::search_files_in_path,
             commands::search::terminal_capture_text,
             // File editor — read/write files on behalf of the frontend.
@@ -374,9 +344,8 @@ pub fn run() {
             // Updater — persists the "check on launch" pref; actual
             // check/install happen via tauri-plugin-updater directly.
             commands::updater::config_set_updater_check_on_launch,
-            // Reports how this binary was installed so the UI can disable
-            // in-app install on distro-managed Linux `.deb` and fall back
-            // to a "download from GitHub" link.
+            // Reports whether this is a Homebrew cask install, so the UI
+            // offers `brew upgrade --cask raum` instead of the in-app install.
             commands::updater::updater_install_flavor,
             // Devtools — opened via keyboard shortcut since the native
             // right-click "Inspect" entry is globally suppressed.
@@ -396,7 +365,6 @@ pub fn run() {
             // We call set_title_bar_style directly — do NOT call
             // create_overlay_titlebar() which injects a JS drag-overlay div
             // that sits over the header and swallows all pointer events.
-            #[cfg(target_os = "macos")]
             {
                 use objc2::msg_send;
                 use objc2::runtime::AnyObject;
@@ -417,11 +385,6 @@ pub fn run() {
                 }
             }
 
-            // Linux / Windows: remove native decorations so our custom
-            // titlebar takes over.
-            #[cfg(not(target_os = "macos"))]
-            main_window.set_decorations(false).unwrap();
-
             // Show after all titlebar setup to avoid flashing native chrome.
             main_window.show().unwrap();
             info!(elapsed_ms = boot_elapsed_ms(), "boot: window shown");
@@ -432,7 +395,6 @@ pub fn run() {
             // the "Install 'raum' Terminal Command" menu item is the explicit
             // fallback. Release-only — in dev the exe is the throwaway
             // target/debug binary, which we must not wire onto $PATH.
-            #[cfg(target_os = "macos")]
             if !cfg!(debug_assertions) {
                 std::thread::spawn(commands::cli::auto_install_shim_if_safe);
             }
@@ -453,11 +415,6 @@ pub fn run() {
             {
                 let _ = main_window.set_focus();
             }
-
-            // §12.3 — register the three OS-level global shortcuts. Their
-            // accelerators can be overridden via keybindings.toml; we look them
-            // up through `merged_keymap` so user overrides take effect.
-            register_global_shortcuts(app.handle());
 
             // Must come before the first pane can be created: the flag is
             // consulted at tmux-server birth, which is whatever `new_session`
@@ -487,31 +444,25 @@ pub fn run() {
             // follow-up start hook is missed.
             commands::agent::spawn_silence_tick(app.handle());
 
+            // Load the native terminal library (on this, the main thread),
+            // then start the reboot snapshots of every live session and the
+            // replay of a stored one into a terminal whose session died into
+            // Recover. A library that fails to load is reported by
+            // `native_grid_status`; the app still starts, and no session is
+            // attached, so there is nothing to snapshot.
+            native_term::start(app.handle());
+
             // Screen watcher: reads what each harness pane visibly shows
             // and lets that override what hooks claimed — a prompt answered
             // in the harness's own TUI is reported by no hook.
             commands::agent::spawn_screen_watch(app.handle());
 
-            // Apply the server-wide tmux options that make every PTY-attached
-            // `tmux attach-session` client transparent (no prefix key, no
-            // status bar, zero ESC delay, no synthesized focus/title escapes).
-            // Idempotent — safe to re-run on every launch.
-            // Consume an accepted "restart the terminal server" prompt. Must
-            // run BEFORE the rehydrate below reads the socket: the whole point
-            // is that rehydrate then sees a cold server and takes its
-            // recover-after-reboot path, resuming each harness conversation.
-            // No-op unless the user explicitly accepted the prompt last run.
-            commands::server_restart::apply_pending_server_restart(app);
-
-            bootstrap_apply_server_options(app);
-
             // Rehydrate harness state for tmux sessions that survived the
             // previous app run: live sessions are re-registered with a seeded
             // state machine + terminal-registry ghost so top-row counters and
             // hook-driven transitions work from the first frame of the webview,
-            // live-but-untracked sessions are adopted as closable orphans, and
-            // only then are day-old untracked leftovers age-reaped (the reap
-            // runs AFTER adoption so it can never destroy recoverable work).
+            // and live-but-untracked sessions are adopted as closable orphans.
+            // Nothing is killed by age.
             bootstrap_rehydrate_sessions(app);
 
             // Reconcile the live tmux socket with the tracked-session set on a
@@ -536,9 +487,7 @@ pub fn run() {
 
             // 5-min fd-count probe. Existence of this line in the log
             // turns the next leak repro into "read one number" instead
-            // of "replay the day from grep". macOS + Linux only;
-            // Windows lacks `/dev/fd`.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            // of "replay the day from grep".
             spawn_fd_probe();
 
             // §11 — install the UNUserNotificationCenter delegate. Must
@@ -546,7 +495,6 @@ pub fn run() {
             // so click events route back to the frontend, including the
             // case where macOS relaunches raum after the user clicks an
             // unread notification while it was quit.
-            #[cfg(target_os = "macos")]
             {
                 // Skip when running unbundled (e.g. `task dev` launches
                 // `target/debug/raum` directly): UNUserNotificationCenter
@@ -700,9 +648,11 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
 /// Runs once at app start on the tokio blocking pool. tmux lazily spawns the
 /// server when the first session is created, so this call may emit "no server
 /// running" warnings on a clean launch — those are absorbed silently.
-fn bootstrap_apply_server_options(app: &mut tauri::App) {
-    let state: tauri::State<'_, state::AppHandleState> = app.state();
-    let tmux = state.tmux.clone();
+/// Apply the server-wide tmux options that make every attached client
+/// transparent (no prefix key, no status bar, zero ESC delay, no synthesized
+/// focus/title escapes). Idempotent — safe to re-run on every launch.
+fn bootstrap_apply_server_options(tmux: &std::sync::Arc<raum_tmux::TmuxManager>) {
+    let tmux = tmux.clone();
     tauri::async_runtime::spawn(async move {
         let result = tokio::task::spawn_blocking(move || tmux.apply_server_options()).await;
         match result {
@@ -757,34 +707,41 @@ const REHYDRATE_EVENT_SOCKET_POLL: std::time::Duration = std::time::Duration::fr
 ///    Per-session failures are logged but don't abort the rest.
 ///    3/4. Apply the plan, then reconcile the other direction — adopt every
 ///    live-but-untracked session so it surfaces as a closable orphan.
-/// 5. ONLY THEN age-reap (`reap_stale(1)`) any tmux leftover still
-///    untracked after adoption. The reap deliberately runs AFTER adopt so
-///    a live session whose tracking row was lost is never age-reaped out
-///    from under recoverable work (Theme 8 — session-visibility invariant).
-/// 6. Latch the rehydrate-done watch + emit `rehydrate:complete`
+/// 5. Latch the rehydrate-done watch + emit `rehydrate:complete`
 ///    (Contract 2). Done on every exit path so a gated pane never hangs.
+///
+/// No step kills a session by age (the session-visibility invariant: surface
+/// orphans, never auto-kill). An age reap used to follow the reconcile; with
+/// a reconcile that failed (tmux not answering) or a quarantined
+/// `sessions.toml` it would have killed every untracked session older than a
+/// day, so it is gone.
 fn bootstrap_rehydrate_sessions(app: &mut tauri::App) {
     let app_handle = app.handle().clone();
     let state: tauri::State<'_, state::AppHandleState> = app.state();
     let tmux = state.tmux.clone();
 
     tauri::async_runtime::spawn(async move {
-        // NOTE on ordering: the boot age-reap used to run FIRST, against a
-        // `keep` set that — at boot — was only `state/sessions.toml` rows
-        // (the in-memory registry is still empty here). A live session whose
-        // tracked row was lost (a spawn that crashed before its tracking
-        // write, a forgotten-while-alive row, leftovers from an older build,
-        // a partial `sessions.toml`) was therefore age-reaped BEFORE step-5
-        // reconcile could adopt it — destroying live, recoverable work and
-        // violating the session-visibility invariant. The reap is now moved
-        // AFTER reconcile (step 6) so every live tmux session is first adopted
-        // (tracked row + ghost) and thus protected; age alone can no longer
-        // kill a live session at boot.
-
         // The event-socket wait (step 2b) is only needed by the register
         // step; start the clock now and overlap it with the tmux listing,
         // the tracked read, the snapshot GC and the plan build.
         let socket_deadline = std::time::Instant::now() + REHYDRATE_EVENT_SOCKET_WAIT;
+
+        // 0. Consume an accepted "restart the terminal server" prompt, then
+        // apply the server-wide options. The restart must land BEFORE the
+        // listing below reads the socket: the whole point is that rehydrate
+        // then sees a cold server and takes its recover-after-reboot path,
+        // resuming each harness conversation (a no-op unless the user
+        // accepted the prompt last run). Both ask tmux, so they run on the
+        // blocking pool, never on the main thread.
+        let restarting = app_handle.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            commands::server_restart::apply_pending_server_restart(&restarting);
+        })
+        .await
+        {
+            warn!(error = %e, "server-restart: task failed");
+        }
+        bootstrap_apply_server_options(&tmux);
 
         // 1. Build the plan.
         let live_ids: std::collections::HashSet<String> = match tokio::task::spawn_blocking({
@@ -925,15 +882,26 @@ fn bootstrap_rehydrate_sessions(app: &mut tauri::App) {
         if plan.is_empty() {
             info!("rehydrate: no tracked rows to replay");
         } else {
-            let _report = commands::agent_hydrate::apply_rehydrate_plan(&app_handle, &state, plan);
+            // It probes tmux (bounded calls, but seconds each when tmux is
+            // slow): off the async threads.
+            let applier = app_handle.clone();
+            let applied = tokio::task::spawn_blocking(move || {
+                let state: tauri::State<'_, state::AppHandleState> = applier.state();
+                commands::agent_hydrate::apply_rehydrate_plan(&applier, &state, plan);
+            })
+            .await;
+            if let Err(e) = applied {
+                warn!(error = %e, "rehydrate: apply task failed");
+            }
         }
 
         // 4. Reconcile the other direction: adopt every live tmux session that
         // rehydrate did NOT account for (no `sessions.toml` row — a spawn that
         // crashed before tracking, a forgotten-while-alive row, leftovers from
-        // an older build). Without this they stay invisible to the frontend
-        // and either leak fds or get silently age-reaped. Adoption writes a
-        // tracked row + a live ghost so they surface in the orphan tray.
+        // an older build). Without this they stay invisible to the frontend.
+        // Adoption writes a tracked row + a live ghost so they surface in the
+        // orphan tray. A failed reconcile is retried on focus and on the
+        // timer; nothing is killed meanwhile.
         match commands::terminal::reconcile_inner(&app_handle, &state).await {
             Ok(adopted) if !adopted.is_empty() => {
                 info!(count = adopted.len(), ids = ?adopted, "rehydrate: adopted orphan tmux sessions");
@@ -942,45 +910,12 @@ fn bootstrap_rehydrate_sessions(app: &mut tauri::App) {
             Err(e) => warn!(error = %e, "rehydrate: reconcile failed"),
         }
 
-        // 5. Backstop age-reap, now that reconcile has adopted every live
-        // session. `protected_session_ids` reflects the freshly-populated
-        // registry + tracked set, so this only ever targets sessions that are
-        // STILL untracked after adoption (effectively none on the boot path) —
-        // it can no longer kill a live, recoverable session purely on age. We
-        // keep it as a cheap guard against a leftover that appears in the
-        // narrow window between adoption and this call. A protected-read or
-        // reap failure is logged and skipped: a missing reap never blocks
-        // launch, and never destroys data.
-        let keep = match commands::terminal::protected_session_ids(&state) {
-            Ok(ids) => Some(ids),
-            Err(e) => {
-                warn!(error = %e, "rehydrate: protected-session read failed; skipping boot reap");
-                None
-            }
-        };
-        if let Some(keep) = keep {
-            match tokio::task::spawn_blocking({
-                let tmux = tmux.clone();
-                move || tmux.reap_stale(1, &keep)
-            })
-            .await
-            {
-                Ok(killed) if !killed.is_empty() => {
-                    info!(
-                        count = killed.len(),
-                        ids = ?killed,
-                        "rehydrate: age-reaped untracked tmux leftovers (post-adopt)",
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => warn!(error = %e, "rehydrate: reap_stale join failed"),
-            }
-        }
-
-        // 6. Latch the rehydrate-complete signal. The reconciler's focus/timer
-        // triggers wait on this so they can't race the boot pass, and the
-        // (now backstop-only) orphan reaper stays gated behind a fully
-        // populated registry + tracked set. `latch_rehydrate_done` also emits
+        // 5. Latch the rehydrate-complete signal. The reconciler's focus/timer
+        // triggers wait on this so they can't race the boot pass.
+        // Nothing here kills a session by age: whatever the reconcile could
+        // not adopt (it failed, tmux did not answer, `sessions.toml` was
+        // quarantined) is adopted by its next run and shown, never reaped.
+        // `latch_rehydrate_done` also emits
         // `rehydrate:complete` so a late-mounting pane that missed the watch
         // flip can still observe it (Contract 2); panes also poll
         // `terminal_rehydrate_ready`.
@@ -1017,9 +952,6 @@ fn latch_rehydrate_done<R: Runtime>(app: &tauri::AppHandle<R>) {
 /// the count started climbing or which user action did it. Counting
 /// entries in `/dev/fd` is cheap (one `read_dir`) and uniquely
 /// disambiguates "slow leak" from "single-step jump".
-///
-/// macOS + Linux only — Windows has no `/dev/fd` analogue.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn spawn_fd_probe() {
     use std::time::Duration;
     const INTERVAL: Duration = Duration::from_secs(300);
@@ -1037,7 +969,6 @@ fn spawn_fd_probe() {
     });
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn report_fd_count() {
     let count = match std::fs::read_dir("/dev/fd") {
         Ok(iter) => iter.count(),
@@ -1054,7 +985,6 @@ fn report_fd_count() {
 /// Read the current `RLIMIT_NOFILE` soft cap. Returns 0 on failure so
 /// the log line is still useful (`soft=0` is obviously wrong and
 /// indicates the probe couldn't read its budget).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn current_nofile_soft_limit() -> u64 {
     use libc::{RLIMIT_NOFILE, getrlimit, rlimit};
     let mut lim = rlimit {
@@ -1079,9 +1009,9 @@ fn current_nofile_soft_limit() -> u64 {
 /// which (a) silently destroyed live sessions and (b) raced relaunch by
 /// firing against an empty registry. fd pressure (the
 /// `git_watcher: notify error` EMFILE storm in `raum.log.2026-04-27`) is now
-/// bounded by surfacing leaks for the user to close, plus the boot
-/// `reap_stale(1)` backstop for sessions abandoned over a day. The boot pass
-/// runs inside `bootstrap_rehydrate_sessions` (step 5); this covers sessions
+/// bounded by surfacing leaks for the user to close; nothing is killed by
+/// age. The boot pass runs inside `bootstrap_rehydrate_sessions` (step 4);
+/// this covers sessions
 /// that appear *after* launch (e.g. a spawn whose tracking write lost to a
 /// crash).
 fn bootstrap_reconciler(app: &mut tauri::App) {
@@ -1160,14 +1090,13 @@ fn bootstrap_reconciler(app: &mut tauri::App) {
 /// page answers late, a dead one never does; see
 /// `commands::webview_health` for the full story. Registered as a second
 /// `on_window_event` handler; Tauri appends listeners, so this never
-/// disturbs the orphan reaper's focus hook.
+/// disturbs the reconciler's focus hook.
 fn bootstrap_webview_health(app: &mut tauri::App) {
     let Some(win) = app.get_webview_window("main") else {
         warn!("bootstrap_webview_health: main window not found");
         return;
     };
     let handle = app.handle().clone();
-    #[cfg(target_os = "macos")]
     commands::webview_health::install_terminate_hook(&win, handle.clone());
     win.on_window_event(move |event| {
         if let tauri::WindowEvent::Focused(true) = event {
@@ -1208,7 +1137,11 @@ fn bootstrap_quit_flush(app: &mut tauri::App) {
 /// during early launch must not reconcile against a half-populated registry,
 /// or it would adopt — as project-less orphans — sessions the boot rehydrate
 /// is about to register with full metadata.
-async fn run_reconcile(handle: &tauri::AppHandle, trigger: &'static str) {
+/// `false` when the pass failed (tmux did not answer, for one).
+pub(crate) async fn run_reconcile<R: tauri::Runtime>(
+    handle: &tauri::AppHandle<R>,
+    trigger: &'static str,
+) -> bool {
     const GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let mut rehydrate_done = {
         let state: tauri::State<'_, state::AppHandleState> = handle.state();
@@ -1232,10 +1165,12 @@ async fn run_reconcile(handle: &tauri::AppHandle, trigger: &'static str) {
                 adopted = adopted.len(),
                 "reconcile: adopted orphan tmux sessions",
             );
+            true
         }
-        Ok(_) => {}
+        Ok(_) => true,
         Err(e) => {
             warn!(trigger = trigger, error = %e, "reconcile: failed");
+            false
         }
     }
 }
@@ -1335,127 +1270,74 @@ fn bootstrap_github_services(app: &mut tauri::App) {
     }
 }
 
-/// Build the application menu. On macOS we expose only the app submenu
+/// Build the application menu. We expose only the app submenu
 /// (About, Services, Hide, Quit); File/Edit/View/Window/Help are deliberately
-/// omitted because raum drives every shortcut through the frontend keymap or
-/// `tauri-plugin-global-shortcut` — the default menus would expose actions we
-/// don't implement. On Linux/Windows the window runs decoration-less, so an
-/// empty menu is a no-op.
+/// omitted because raum drives every shortcut through the frontend keymap —
+/// the default menus would expose actions we don't implement.
 ///
 /// The About item carries a runtime-loaded icon so the About panel shows the
 /// raum mark even in `cargo tauri dev`, where the unbundled binary can't
 /// resolve `icon.icns` via `CFBundleIconFile`.
 fn build_app_menu<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
-    #[cfg(target_os = "macos")]
-    {
-        let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png"))?;
-        let about_metadata = AboutMetadataBuilder::new()
-            .name(Some("raum"))
-            .version(Some(env!("CARGO_PKG_VERSION")))
-            .short_version(Some(env!("CARGO_PKG_VERSION")))
-            .icon(Some(icon))
-            .copyright(Some("© 2026 raum contributors"))
-            .website(Some("https://github.com/andremonaco/raum"))
-            .website_label(Some("github.com/andremonaco/raum"))
-            .build();
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png"))?;
+    let about_metadata = AboutMetadataBuilder::new()
+        .name(Some("raum"))
+        .version(Some(env!("CARGO_PKG_VERSION")))
+        .short_version(Some(env!("CARGO_PKG_VERSION")))
+        .icon(Some(icon))
+        .copyright(Some("© 2026 raum contributors"))
+        .website(Some("https://github.com/andremonaco/raum"))
+        .website_label(Some("github.com/andremonaco/raum"))
+        .build();
 
-        let check_updates_item =
-            MenuItemBuilder::with_id(MENU_ID_CHECK_UPDATES, "Check for Updates…").build(app)?;
+    let check_updates_item =
+        MenuItemBuilder::with_id(MENU_ID_CHECK_UPDATES, "Check for Updates…").build(app)?;
 
-        let settings_item = MenuItemBuilder::with_id(MENU_ID_OPEN_SETTINGS, "Settings…")
-            .accelerator("Cmd+,")
+    let settings_item = MenuItemBuilder::with_id(MENU_ID_OPEN_SETTINGS, "Settings…")
+        .accelerator("Cmd+,")
+        .build(app)?;
+
+    let install_cli_item =
+        MenuItemBuilder::with_id(MENU_ID_INSTALL_CLI, "Install 'raum' Terminal Command")
             .build(app)?;
 
-        let install_cli_item =
-            MenuItemBuilder::with_id(MENU_ID_INSTALL_CLI, "Install 'raum' Terminal Command")
-                .build(app)?;
+    let app_submenu = SubmenuBuilder::new(app, "raum")
+        .item(&PredefinedMenuItem::about(
+            app,
+            Some("About raum"),
+            Some(about_metadata),
+        )?)
+        .separator()
+        .item(&check_updates_item)
+        .separator()
+        .item(&settings_item)
+        .item(&install_cli_item)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
 
-        let app_submenu = SubmenuBuilder::new(app, "raum")
-            .item(&PredefinedMenuItem::about(
-                app,
-                Some("About raum"),
-                Some(about_metadata),
-            )?)
-            .separator()
-            .item(&check_updates_item)
-            .separator()
-            .item(&settings_item)
-            .item(&install_cli_item)
-            .separator()
-            .services()
-            .separator()
-            .hide()
-            .hide_others()
-            .show_all()
-            .separator()
-            .quit()
-            .build()?;
+    // Installing a custom menu on macOS replaces the default menu bar,
+    // which would otherwise include the Edit submenu that binds
+    // ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z / ⇧⌘Z to the standard NSResponder actions.
+    // Webviews rely on those menu items being present to route the
+    // shortcuts into the focused text input — without them, typing into
+    // a dialog's textbox can't copy or select-all. So re-add an Edit
+    // submenu with just the predefined items.
+    let edit_submenu = SubmenuBuilder::new(app, "Edit")
+        .item(&PredefinedMenuItem::undo(app, None)?)
+        .item(&PredefinedMenuItem::redo(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, None)?)
+        .item(&PredefinedMenuItem::copy(app, None)?)
+        .item(&PredefinedMenuItem::paste(app, None)?)
+        .item(&PredefinedMenuItem::select_all(app, None)?)
+        .build()?;
 
-        // Installing a custom menu on macOS replaces the default menu bar,
-        // which would otherwise include the Edit submenu that binds
-        // ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z / ⇧⌘Z to the standard NSResponder actions.
-        // Webviews rely on those menu items being present to route the
-        // shortcuts into the focused text input — without them, typing into
-        // a dialog's textbox can't copy or select-all. So re-add an Edit
-        // submenu with just the predefined items.
-        let edit_submenu = SubmenuBuilder::new(app, "Edit")
-            .item(&PredefinedMenuItem::undo(app, None)?)
-            .item(&PredefinedMenuItem::redo(app, None)?)
-            .separator()
-            .item(&PredefinedMenuItem::cut(app, None)?)
-            .item(&PredefinedMenuItem::copy(app, None)?)
-            .item(&PredefinedMenuItem::paste(app, None)?)
-            .item(&PredefinedMenuItem::select_all(app, None)?)
-            .build()?;
-
-        return Menu::with_items(app, &[&app_submenu, &edit_submenu]);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Menu::new(app)
-    }
-}
-
-/// §12.3 — register the OS-level global shortcuts (`focus-raum`,
-/// `spawn-shell-global`). Each handler emits a `global-action-requested`
-/// event carrying the action name; the frontend listens and dispatches.
-/// Registration failures are logged and skipped so one bad accelerator can
-/// never take the app down.
-fn register_global_shortcuts<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    let store = ConfigStore::default();
-    let keymap = keymap::merged_keymap(&store);
-    let shortcuts = app.global_shortcut();
-
-    for entry in keymap.into_iter().filter(|e| e.global) {
-        let action = entry.action.clone();
-        let app_for_handler = app.clone();
-        let result =
-            shortcuts.on_shortcut(entry.accelerator.as_str(), move |_app, _shortcut, event| {
-                if event.state() != ShortcutState::Pressed {
-                    return;
-                }
-                if let Err(e) = app_for_handler.emit("global-action-requested", action.clone()) {
-                    warn!(
-                        action = %action,
-                        error = %e,
-                        "global shortcut: emit failed"
-                    );
-                }
-            });
-        if let Err(e) = result {
-            warn!(
-                action = %entry.action,
-                accelerator = %entry.accelerator,
-                error = %e,
-                "global shortcut: registration failed"
-            );
-        } else {
-            info!(
-                action = %entry.action,
-                accelerator = %entry.accelerator,
-                "global shortcut registered"
-            );
-        }
-    }
+    Menu::with_items(app, &[&app_submenu, &edit_submenu])
 }

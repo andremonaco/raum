@@ -76,7 +76,9 @@ impl SessionCwdTracker {
         }
     }
 
-    fn forget(&self, session_id: &str) {
+    /// Drop what is remembered about `session_id` (it has no binding any
+    /// more, or it ended).
+    pub(crate) fn forget(&self, session_id: &str) {
         if let Ok(mut seen) = self.seen.lock() {
             seen.remove(session_id);
         }
@@ -276,16 +278,19 @@ fn relocate<R: Runtime>(
         reason,
         "terminal session relocated to another worktree",
     );
-    emit_terminal_session_upserted(app, &item);
     let payload = SessionRelocatedPayload {
         session_id: session_id.to_string(),
         project_slug: bound.project_slug.clone(),
         worktree_id: worktree_id.to_string(),
         previous_worktree_id: bound.worktree_id.clone(),
     };
-    if let Err(e) = app.emit(TERMINAL_SESSION_RELOCATED_EVENT, &payload) {
-        warn!(error = %e, session_id, "terminal-session-relocated emit failed");
-    }
+    // Not for a session being closed: its removal must stay the last word.
+    state.session_lifecycle.unless_closing(session_id, || {
+        emit_terminal_session_upserted(app, &item);
+        if let Err(e) = app.emit(TERMINAL_SESSION_RELOCATED_EVENT, &payload) {
+            warn!(error = %e, session_id, "terminal-session-relocated emit failed");
+        }
+    });
 }
 
 #[cfg(test)]

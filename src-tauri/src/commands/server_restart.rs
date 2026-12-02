@@ -73,28 +73,45 @@ pub const REMOVE_AT_VERSION: &str = "0.2.0";
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerRestartStatus {
     /// True only when a legacy-born server is live AND the user hasn't
-    /// dismissed the prompt. False on a fresh install, on Linux, and — without
+    /// dismissed the prompt. False on a fresh install, and — without
     /// any flag needing to be set — for anyone who has already restarted.
     pub needed: bool,
     /// How many sessions the restart would take down, so the prompt can be
-    /// honest about the cost instead of hand-waving it.
-    pub live_sessions: u32,
+    /// honest about the cost instead of hand-waving it. `None` when tmux did
+    /// not answer: unknown, not zero.
+    pub live_sessions: Option<u32>,
 }
 
-/// Report whether this install is still on a legacy-born tmux server.
+/// How many sessions the server runs; `None` when tmux did not answer or
+/// the listing failed (a server that is not running lists none: `Some(0)`).
+pub(crate) fn count_live_sessions(state: &AppHandleState) -> Option<u32> {
+    match state.tmux.list_sessions() {
+        Ok(sessions) => Some(u32::try_from(sessions.len()).unwrap_or(u32::MAX)),
+        Err(e) => {
+            warn!(error = %e, "could not count the live sessions");
+            None
+        }
+    }
+}
+
+/// Report whether this install is still on a legacy-born tmux server. It
+/// asks tmux, so it runs on the blocking pool, never on the main thread.
 #[tauri::command]
-pub fn server_restart_status(state: tauri::State<'_, AppHandleState>) -> ServerRestartStatus {
-    let dismissed = read_config(&state).is_some_and(|c| c.terminals.server_restart_hint_dismissed);
+pub async fn server_restart_status(app: tauri::AppHandle) -> Result<ServerRestartStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || restart_status(&app.state::<AppHandleState>()))
+        .await
+        .map_err(|e| format!("server restart status: {e}"))
+}
+
+fn restart_status(state: &AppHandleState) -> ServerRestartStatus {
+    let dismissed = read_config(state).is_some_and(|c| c.terminals.server_restart_hint_dismissed);
     if dismissed || !state.tmux.server_born_legacy_disclaimed() {
         return ServerRestartStatus {
             needed: false,
-            live_sessions: 0,
+            live_sessions: Some(0),
         };
     }
-    let live_sessions = state
-        .tmux
-        .list_sessions()
-        .map_or(0, |s| u32::try_from(s.len()).unwrap_or(u32::MAX));
+    let live_sessions = count_live_sessions(state);
     // Also the breadcrumb that says why this code still exists, for anyone
     // reading a support log long after the reason stopped being obvious.
     info!(
@@ -119,8 +136,8 @@ pub fn server_restart_dismiss(state: tauri::State<'_, AppHandleState>) -> Result
 /// The kill itself happens on the way back up (see
 /// [`apply_pending_server_restart`]) so the cold server is rebuilt by the same
 /// boot path a reboot uses. Flushing first matters: the frontend's debounced
-/// layout and snapshot writers hold the grid and the scrollback that the
-/// recovered panes are rebuilt from.
+/// layout writer and the backend's pending reboot snapshots hold the grid and
+/// the scrollback that the recovered panes are rebuilt from.
 ///
 /// Never returns on success — `AppHandle::restart` execs.
 #[tauri::command]
@@ -140,10 +157,21 @@ pub async fn server_restart_now(app: tauri::AppHandle) -> Result<(), String> {
 /// mid-boot) must not leave raum killing the server on every launch forever.
 /// One missed migration costs a prompt next time; a stuck flag costs sessions
 /// every single boot.
-pub fn apply_pending_server_restart(app: &mut tauri::App) {
+///
+/// Except without the native terminal library (a damaged install, contract
+/// 9 (b)): then raum touches no session, so the restart and its flag wait
+/// for a launch that can recover the sessions. Call after
+/// `native_term::start`, which loads the library.
+pub fn apply_pending_server_restart<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let state: tauri::State<'_, AppHandleState> = app.state();
     let pending = read_config(&state).is_some_and(|c| c.terminals.restart_server_on_next_launch);
     if !pending {
+        return;
+    }
+    if !crate::native_term::library_loaded() {
+        warn!(
+            "server-restart: the native terminal library is not loaded; keeping the restart for a later launch"
+        );
         return;
     }
     if let Err(e) = mutate_terminals(&state, |t| t.restart_server_on_next_launch = false) {

@@ -75,10 +75,6 @@ pub fn sessions_state_file() -> PathBuf {
     state_dir().join("sessions.toml")
 }
 
-pub fn quickfire_history_file() -> PathBuf {
-    state_dir().join("quickfire-history.toml")
-}
-
 pub fn active_layout_file() -> PathBuf {
     state_dir().join("active-layout.toml")
 }
@@ -87,11 +83,8 @@ pub fn event_socket_path() -> PathBuf {
     state_dir().join("events.sock")
 }
 
-/// Per-pane terminal-snapshot directory. raum persists xterm.js
-/// `SerializeAddon`-encoded VT blobs here for the inline-Claude / shell
-/// reattach paths so cross-restart scrollback survives without abusing the
-/// webview's localStorage (which is capped at ~5 MiB and evictable on
-/// macOS WebKit's 7-day storage policy). Snapshots are deleted when the
+/// Per-session terminal-snapshot directory: the reboot snapshots raum
+/// captures from tmux (`snapshot_store`). Snapshots are deleted when the
 /// owning tmux session is killed; the directory itself is GC'd on raum
 /// startup against the live tmux session list.
 pub fn terminal_snapshots_dir() -> PathBuf {

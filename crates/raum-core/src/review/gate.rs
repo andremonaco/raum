@@ -226,7 +226,25 @@ pub fn render_gate_command(
         .filter(|f| !f.is_empty())
         .unwrap_or_else(|| default_flags(harness, reviewer.role))
         .replace("{git-dir}", &shell_single_quote(vars.git_dir));
-    let with_contract = || shell_single_quote(&format!("{prompt}\n\n{GATE_CONTRACT}"));
+    render_headless_command(harness, &prompt, GATE_CONTRACT, &flags)
+}
+
+/// The `sh -c` command line that runs `prompt` unattended on `harness`, or
+/// `None` for the shell "harness". The one place that knows each harness's
+/// headless entry point — the review gate and the worktree setup writer
+/// ([`crate::worktree_setup`]) both go through it.
+///
+/// `contract` is what the run is told on top of its prompt: an appended system
+/// prompt where the harness has one, a prompt suffix elsewhere. `flags` is
+/// spliced in unquoted: it is a shell string.
+#[must_use]
+pub fn render_headless_command(
+    harness: AgentKind,
+    prompt: &str,
+    contract: &str,
+    flags: &str,
+) -> Option<String> {
+    let with_contract = || shell_single_quote(&format!("{prompt}\n\n{contract}"));
 
     let mut cmd = String::new();
     match harness {
@@ -234,8 +252,8 @@ pub fn render_gate_command(
             let _ = write!(
                 cmd,
                 "claude -p {} --append-system-prompt {}",
-                shell_single_quote(&prompt),
-                shell_single_quote(GATE_CONTRACT)
+                shell_single_quote(prompt),
+                shell_single_quote(contract)
             );
             if !flags.is_empty() {
                 let _ = write!(cmd, " {flags}");

@@ -24,13 +24,17 @@ import {
   deploymentsForProject,
   envDotsForProject,
   formatAge,
+  ghStatus,
+  ghUsable,
   prForPath,
+  refreshGhStatus,
   releasePrStream,
   releasesForProject,
+  resyncPrSubscriptions,
   retainPrStream,
   subscribeGithubEvents,
 } from "./githubStore";
-import type { PullRequest } from "../lib/githubTypes";
+import type { GhStatus, PullRequest } from "../lib/githubTypes";
 
 /** The subscription push is armed in a microtask. */
 const settle = async () => {
@@ -38,6 +42,15 @@ const settle = async () => {
 };
 
 const subscribeCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "github_pr_subscribe");
+const statusCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "github_status");
+
+const LOGGED_IN: GhStatus = {
+  installed: true,
+  version: "2.62.0",
+  path: "/opt/homebrew/bin/gh",
+  hosts: ["github.com"],
+  error: null,
+};
 
 const pr = (number: number): PullRequest => ({
   number,
@@ -114,7 +127,7 @@ describe("githubStore", () => {
     expect(deploymentsForProject("demo")).toHaveLength(1);
     expect(releasesForProject("demo")[0]?.tagName).toBe("v1.2.0");
     expect(envDotsForProject("demo", Date.parse("2026-09-16T11:03:00Z"))).toEqual([
-      { environment: "prod", bucket: "pass", ageLabel: "3m" },
+      { environment: "prod", bucket: "pass", ageLabel: "3m", ref: "main" },
     ]);
   });
 
@@ -146,6 +159,81 @@ describe("githubStore", () => {
     releasePrStream("/wt/b");
     await settle();
     expect(subscribeCalls()[1]).toEqual(["github_pr_subscribe", { paths: [] }]);
+  });
+
+  it("re-pushes an unchanged set on resync so a dead poll task revives", async () => {
+    retainPrStream("/wt/a");
+    await settle();
+    expect(subscribeCalls()).toHaveLength(1);
+
+    resyncPrSubscriptions();
+    await settle();
+    expect(subscribeCalls()).toEqual([
+      ["github_pr_subscribe", { paths: ["/wt/a"] }],
+      ["github_pr_subscribe", { paths: ["/wt/a"] }],
+    ]);
+  });
+
+  it("collapses repeated focus resyncs into one in-flight request", async () => {
+    retainPrStream("/wt/a");
+    await settle();
+    expect(subscribeCalls()).toHaveLength(1);
+
+    let release: (() => void) | undefined;
+    invokeMock.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+
+    resyncPrSubscriptions();
+    await settle();
+    expect(subscribeCalls()).toHaveLength(2);
+
+    // Native focus + document-visible for the same return.
+    resyncPrSubscriptions();
+    resyncPrSubscriptions();
+    await settle();
+    expect(subscribeCalls()).toHaveLength(2);
+
+    release?.();
+    await settle();
+    // Exactly one catch-up push for the signals that arrived mid-flight.
+    expect(subscribeCalls()).toHaveLength(3);
+  });
+
+  it("re-reads gh status with one call in flight and keeps an equal answer", async () => {
+    let answer: ((status: GhStatus) => void) | undefined;
+    invokeMock.mockReturnValueOnce(
+      new Promise<GhStatus>((resolve) => {
+        answer = resolve;
+      }),
+    );
+
+    const first = refreshGhStatus();
+    const second = refreshGhStatus();
+    expect(statusCalls()).toHaveLength(1);
+    answer?.(LOGGED_IN);
+    await Promise.all([first, second]);
+    const seen = ghStatus();
+    expect(seen).toEqual(LOGGED_IN);
+
+    // A focus re-read with the same answer leaves the value (and everything
+    // gated on it) untouched.
+    invokeMock.mockResolvedValueOnce({ ...LOGGED_IN, hosts: ["github.com"] });
+    await refreshGhStatus();
+    expect(statusCalls()).toHaveLength(2);
+    expect(ghStatus()).toBe(seen);
+
+    // `gh auth logout` in a pane: the next focus hides the chrome.
+    invokeMock.mockResolvedValueOnce({ ...LOGGED_IN, hosts: [] });
+    await refreshGhStatus();
+    expect(ghUsable()).toBe(false);
+
+    // A failed probe keeps the last good answer.
+    invokeMock.mockRejectedValueOnce(new Error("no host"));
+    expect(await refreshGhStatus()).toBeNull();
+    expect(ghStatus()?.installed).toBe(true);
   });
 
   it("formats ages compactly", () => {

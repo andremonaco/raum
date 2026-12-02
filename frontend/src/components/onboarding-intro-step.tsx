@@ -15,7 +15,7 @@
 
 import { Component, For, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { HARNESS_ICONS, type HarnessIconKind } from "./icons";
-import { RaumLogo } from "./icons/raum-logo";
+import { RaumMark } from "./icons/raum-logo";
 
 const TOPBAR_HARNESSES: HarnessIconKind[] = ["claude-code", "codex", "opencode"];
 const PANE_HARNESSES: HarnessIconKind[] = ["claude-code", "codex", "opencode", "shell"];
@@ -115,7 +115,7 @@ export const OnboardingIntroStep: Component = () => {
     <div data-testid="onboarding-intro">
       <div class="raum-mock" aria-hidden="true">
         <div class="raum-mock__topbar">
-          <RaumLogo class="raum-mock__logo" />
+          <RaumMark class="raum-mock__logo" />
           <For each={TOPBAR_HARNESSES}>
             {(kind) => {
               const Icon = HARNESS_ICONS[kind];
@@ -177,7 +177,7 @@ export const OnboardingIntroStep: Component = () => {
             "Keyboard-first — every action has a shortcut",
             "OS notifications when an agent needs you",
             "Global search across sessions, files, and projects (⌘F)",
-            "Worktrees with copy or symlink hydration",
+            "Worktrees that are ready to run, at no extra disk",
             "Stage and unstage from the sidebar",
             "Edit files in-app with a real editor",
           ]}

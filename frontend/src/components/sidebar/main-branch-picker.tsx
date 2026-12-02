@@ -1,18 +1,17 @@
 /**
- * §9 — main-worktree branch picker + raum logo glyph.
+ * §9 — main-worktree branch list + raum logo glyph.
  *
- * Click-to-switch popover for the main worktree's branch badge. Loads the
- * local branch list via `worktree_branches`, refuses the switch on a dirty
- * tree (surfaces the backend error inline), and closes on success — the
- * `.git/HEAD` watcher will refresh the sidebar.
+ * Unfolds in the tree beneath the main worktree's row when its branch name is
+ * clicked: every local branch, the current one checked. Loads the list via
+ * `worktree_branches`, refuses the switch on a dirty tree (surfaces the
+ * backend error inline), and closes on success — the `.git/HEAD` watcher will
+ * refresh the sidebar. Esc or a click elsewhere folds it again.
  *
- * `RaumLogo` is co-located here because the sidebar's only RaumLogo usage
- * is in the `Open in raum` context menu item, which lives next door in
- * `worktree-row.tsx`.
+ * `RaumLogo` is co-located here because the sidebar's only RaumLogo usages
+ * are the `Open in raum` menu items next door.
  */
 
 import { Component, For, Show, createSignal, onCleanup, onMount } from "solid-js";
-import { Portal } from "solid-js/web";
 import { invoke } from "@tauri-apps/api/core";
 import type { BranchListResult, MainBranchPickerProps } from "./types";
 
@@ -51,8 +50,8 @@ export const MainBranchPicker: Component<MainBranchPickerProps> = (props) => {
     }
   };
 
-  // Dismiss on outside click / Esc. The Portal means we can't rely on
-  // sidebar-level mouseleave.
+  // Fold on outside click / Esc. The row's branch name carries the same
+  // attribute, so clicking it again toggles instead of fold-then-reopen.
   onMount(() => {
     const onDoc = (ev: MouseEvent) => {
       const t = ev.target as Element | null;
@@ -70,53 +69,52 @@ export const MainBranchPicker: Component<MainBranchPickerProps> = (props) => {
   });
 
   return (
-    <Portal>
-      <div
-        data-branch-picker
-        class="floating-surface fixed z-[70] w-56 overflow-hidden rounded-xl border border-border bg-popover p-1 text-xs"
-        style={{ left: `${props.anchor.x}px`, top: `${props.anchor.y}px` }}
-        role="menu"
-      >
-        <Show when={loadError()}>
-          <p class="px-2 py-1.5 text-destructive">{loadError()}</p>
-        </Show>
-        <Show when={!loadError() && !data()}>
-          <p class="px-2 py-1.5 text-foreground-dim">Loading branches…</p>
-        </Show>
-        <Show when={data()}>
-          {(d) => (
-            <>
-              <div class="max-h-64 overflow-auto">
-                <For each={d().branches}>
-                  {(b) => {
-                    const isCurrent = () => b === d().current;
-                    const isBusy = () => submitting() === b;
-                    return (
-                      <button
-                        type="button"
-                        class="flex w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-accent hover:text-accent-foreground disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent"
-                        disabled={isCurrent() || submitting() !== null}
-                        onClick={() => void switchTo(b)}
-                      >
-                        <span class="w-3 shrink-0 text-foreground-dim" aria-hidden="true">
-                          {isCurrent() ? "✓" : isBusy() ? "…" : ""}
-                        </span>
-                        <span class="truncate font-mono">{b}</span>
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
-              <Show when={switchError()}>
-                <p class="border-t border-border-subtle px-2 py-1.5 text-destructive">
-                  {switchError()}
-                </p>
-              </Show>
-            </>
-          )}
-        </Show>
-      </div>
-    </Portal>
+    <div
+      data-branch-picker
+      class="mt-[3px] pl-3.5 text-[11px]"
+      role="menu"
+      aria-label="Switch branch"
+    >
+      <Show when={loadError()}>
+        <p class="px-2 py-1 text-destructive">{loadError()}</p>
+      </Show>
+      <Show when={!loadError() && !data()}>
+        <p class="px-2 py-1 text-foreground-dim">Loading branches…</p>
+      </Show>
+      <Show when={data()}>
+        {(d) => (
+          <>
+            <div class="flex max-h-64 flex-col gap-px overflow-auto">
+              <For each={d().branches}>
+                {(b) => {
+                  const isCurrent = () => b === d().current;
+                  const isBusy = () => submitting() === b;
+                  return (
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isCurrent()}
+                      class="focus-ring flex h-[26px] w-full shrink-0 items-center gap-2 rounded-lg px-2 text-left text-foreground-dim hover:bg-hover hover:text-foreground disabled:cursor-default disabled:hover:bg-transparent"
+                      classList={{ "text-foreground disabled:hover:text-foreground": isCurrent() }}
+                      disabled={isCurrent() || submitting() !== null}
+                      onClick={() => void switchTo(b)}
+                    >
+                      <span class="w-3.5 shrink-0 text-center" aria-hidden="true">
+                        {isCurrent() ? "✓" : isBusy() ? "…" : ""}
+                      </span>
+                      <span class="truncate font-mono">{b}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
+            <Show when={switchError()}>
+              <p class="px-2 py-1 text-destructive">{switchError()}</p>
+            </Show>
+          </>
+        )}
+      </Show>
+    </div>
   );
 };
 

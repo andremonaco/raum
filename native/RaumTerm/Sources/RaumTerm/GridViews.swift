@@ -4,9 +4,11 @@ import CoreText
 // Building blocks of the grid's chrome.
 //
 // Everything is layer-backed and positioned explicitly (no autoresizing, no
-// Auto Layout): the grid computes every frame from the snapshot, and sets the
-// frames through `animator()` inside one `NSAnimationContext` group when a
-// snapshot animates, so frame, header, tabs and terminal move together.
+// Auto Layout): the grid computes every frame from the snapshot and sets it
+// directly; a pane's motion then animates the change of every layer it laid
+// out, additively and on one clock (`GridMotionLayers.swift`), so frame,
+// header, tabs and terminal move together. (Tab strips making room for a
+// dragged tab still use `animator()` inside a group.)
 //
 // Fills, borders and radii are layer properties, which follow an animating
 // bounds for free. Text and glyphs are drawn once at their final size and are
@@ -86,23 +88,9 @@ func animateLayer(
     layer.add(animation, forKey: "raum.\(keyPath)")
 }
 
-/// `--motion-ease`, the web chrome's settle curve.
+/// `--motion-ease`, the app's curve for hover chips, used for the divider
+/// grip (pane motion uses `--pane-ease`, `PaneMotion`).
 let motionEase = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
-
-/// Remove the frame animations AppKit added to `view` and its grid
-/// descendants, keeping the grid's own named ones (`raum.*`: pulses, color
-/// transitions). Used before a frame is set directly while it was animating.
-@MainActor
-func cancelFrameAnimations(_ view: NSView) {
-    if let layer = view.layer {
-        for key in layer.animationKeys() ?? [] where !key.hasPrefix("raum.") {
-            layer.removeAnimation(forKey: key)
-        }
-    }
-    for child in view.subviews where child is GridBaseView {
-        cancelFrameAnimations(child)
-    }
-}
 
 // MARK: - Label
 
@@ -113,9 +101,9 @@ final class LabelView: PassiveView {
     var text = "" { didSet { if text != oldValue { needsDisplay = true } } }
     var font: NSFont = .systemFont(ofSize: 10) { didSet { if font != oldValue { needsDisplay = true } } }
     var color: RGBA = .white { didSet { if color != oldValue { needsDisplay = true } } }
-    /// Letter spacing in points (`tracking-wide` is 0.025em).
-    var kern: CGFloat = 0 { didSet { if kern != oldValue { needsDisplay = true } } }
-    var alignment: CTTextAlignment = .left { didSet { if alignment != oldValue { needsDisplay = true } } }
+    /// `.kern` 0: no pair kerning, as these labels have always been
+    /// measured and drawn.
+    private static let kern: CGFloat = 0
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -128,6 +116,14 @@ final class LabelView: PassiveView {
         super.setFrameSize(newSize)
     }
 
+    /// The width the text takes on one line, untruncated.
+    var textWidth: CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .kern: LabelView.kern]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)).rounded(.up)
+    }
+
     override func draw(_: NSRect) {
         guard !text.isEmpty, bounds.width > 0,
               let context = NSGraphicsContext.current?.cgContext
@@ -135,7 +131,7 @@ final class LabelView: PassiveView {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
-            .kern: kern,
+            .kern: LabelView.kern,
         ]
         let full = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
         let fullWidth = CGFloat(CTLineGetTypographicBounds(full, nil, nil, nil))
@@ -145,19 +141,13 @@ final class LabelView: PassiveView {
                 NSAttributedString(string: "\u{2026}", attributes: attributes))
             line = CTLineCreateTruncatedLine(full, Double(bounds.width), .end, ellipsis) ?? full
         }
-        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        let x: CGFloat = switch alignment {
-        case .center: max(0, (bounds.width - width) / 2)
-        case .right: max(0, bounds.width - width)
-        default: 0
-        }
         // Flipped view: y grows downward. CSS centers the line box, so the
         // baseline sits half the (ascender − |descender|) below the middle.
         let scale = window?.backingScaleFactor ?? 2
         let baseline = ((bounds.midY + (font.ascender + font.descender) / 2) * scale).rounded() / scale
         context.saveGState()
         context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-        context.textPosition = CGPoint(x: x, y: baseline)
+        context.textPosition = CGPoint(x: 0, y: baseline)
         CTLineDraw(line, context)
         context.restoreGState()
     }
@@ -165,8 +155,9 @@ final class LabelView: PassiveView {
 
 // MARK: - Glyph button
 
-/// A header button (`ChromeButton` / the `+` / a tab's close): a rounded hover
-/// chip behind a stroked glyph.
+/// A header button (the `+`, minimize, maximize, close, review, a tab's
+/// close): a rounded hover chip behind a stroked glyph. Its `name` is its
+/// tooltip and its accessibility label; VoiceOver presses it like a click.
 @MainActor
 final class GlyphButton: GridBaseView {
     var glyph: GridGlyphs.Chrome { didSet { if glyph != oldValue { needsDisplay = true } } }
@@ -181,10 +172,19 @@ final class GlyphButton: GridBaseView {
     var transitionDuration = 0.12
     private var hovered = false
     private var pressed = false
+    /// What the button does ("New tab", "Close", …).
+    var name: String? {
+        didSet {
+            toolTip = name
+            setAccessibilityLabel(name)
+        }
+    }
 
     init(glyph: GridGlyphs.Chrome, cornerRadius: CGFloat) {
         self.glyph = glyph
         super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
         layer?.cornerRadius = cornerRadius
         addTrackingArea(NSTrackingArea(
             rect: .zero,
@@ -222,6 +222,14 @@ final class GlyphButton: GridBaseView {
         superview?.rightMouseDown(with: event)
     }
 
+    override func isAccessibilityElement() -> Bool { !isHiddenOrHasHiddenAncestor }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPress, !isHiddenOrHasHiddenAncestor else { return false }
+        onPress()
+        return true
+    }
+
     override func draw(_: NSRect) {
         let side = min(glyphSize, bounds.width, bounds.height)
         let rect = CGRect(
@@ -232,11 +240,14 @@ final class GlyphButton: GridBaseView {
 
 // MARK: - Kind icon
 
-/// The harness glyph of a tab; pulses while the harness works or waits
-/// (`.harness-pulse`: scale 1 → 1.25 → 1 over 1.1 s, ease-in-out).
+/// A harness logo, aspect-fit in its bounds the way the web draws an SVG
+/// (`xMidYMid meet`); pulses while the harness waits (scale 1 → 1.25 → 1
+/// over 1.1 s, ease-in-out).
 @MainActor
 final class KindIconView: PassiveView {
     var image: NSImage? { didSet { if image !== oldValue { needsDisplay = true } } }
+    /// The logo's view box, for its aspect ratio (default: the image's size).
+    var viewBox: CGSize = .zero { didSet { if viewBox != oldValue { needsDisplay = true } } }
     private(set) var pulsing = false
 
     func setPulsing(_ value: Bool) {
@@ -246,8 +257,9 @@ final class KindIconView: PassiveView {
         if value {
             // View-backed layers scale about their origin; translate so the
             // scale is about the center, as `transform-origin: center` does.
-            // The icon is always `TabLayout.iconSize` square.
-            let center = CGPoint(x: TabLayout.iconSize / 2, y: TabLayout.iconSize / 2)
+            // (Set before the first layout: a tab's glyph is 12 pt square.)
+            let side = bounds.width > 0 ? bounds.width : TabLayout.iconSize
+            let center = CGPoint(x: side / 2, y: side / 2)
             var scaled = CATransform3DMakeTranslation(center.x, center.y, 0)
             scaled = CATransform3DScale(scaled, 1.25, 1.25, 1)
             scaled = CATransform3DTranslate(scaled, -center.x, -center.y, 0)
@@ -266,14 +278,94 @@ final class KindIconView: PassiveView {
     }
 
     override func draw(_: NSRect) {
-        image?.draw(
-            in: bounds, from: .zero, operation: .sourceOver, fraction: 1,
+        guard let image else { return }
+        let box = viewBox.width > 0 && viewBox.height > 0 ? viewBox : image.size
+        image.draw(
+            in: GlyphFit.aspectFit(box, in: bounds), from: .zero, operation: .sourceOver, fraction: 1,
             respectFlipped: true, hints: nil
         )
     }
 }
 
-/// Wiggle a view horizontally (`.wiggle`: 0.35 s, ±5 / ±3 px).
+// MARK: - Working dots
+
+/// `.tab-working-dots`: three dots rolling in a wave after a working tab's
+/// label, in the tab's own text tone. Each dot: 4 pt, `opacity .35` and
+/// `scale(.85)` at rest, `opacity 1`, 3 pt up and `scale(1.1)` at 30 % of a
+/// 1.2 s `cubic-bezier(0.4, 0, 0.2, 1)` cycle; 160 ms apart.
+@MainActor
+final class WorkingDotsView: PassiveView {
+    static let dotSize: CGFloat = 4
+    static let dotGap: CGFloat = 3
+    static let padding: CGFloat = 2
+    private let dots = (0 ..< 3).map { _ in CALayer() }
+    var color: RGBA = .white {
+        didSet { if color != oldValue { for dot in dots { dot.backgroundColor = color.cgColor } } }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        for dot in dots {
+            dot.cornerRadius = WorkingDotsView.dotSize / 2
+            dot.backgroundColor = color.cgColor
+            dot.opacity = 0.35
+            dot.bounds = CGRect(x: 0, y: 0, width: WorkingDotsView.dotSize, height: WorkingDotsView.dotSize)
+            layer?.addSublayer(dot)
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, dot) in dots.enumerated() {
+            let x = WorkingDotsView.padding + CGFloat(index) * (WorkingDotsView.dotSize + WorkingDotsView.dotGap)
+            dot.position = CGPoint(x: x + WorkingDotsView.dotSize / 2, y: newSize.height / 2)
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        restart()
+    }
+
+    override var isHidden: Bool {
+        didSet { if isHidden != oldValue { restart() } }
+    }
+
+    /// (Re)start the wave, or stop it while hidden.
+    func restart() {
+        let now = CACurrentMediaTime()
+        for (index, dot) in dots.enumerated() {
+            dot.removeAnimation(forKey: "raum.wave")
+            guard !isHidden else { continue }
+            let up = (layer?.contentsAreFlipped() ?? true) ? -3.0 : 3.0
+            let rest = CATransform3DMakeScale(0.85, 0.85, 1)
+            var peak = CATransform3DMakeTranslation(0, up, 0)
+            peak = CATransform3DScale(peak, 1.1, 1.1, 1)
+            let curve = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.2, 1)
+            let transform = CAKeyframeAnimation(keyPath: "transform")
+            transform.values = [rest, peak, rest, rest].map { NSValue(caTransform3D: $0) }
+            let opacity = CAKeyframeAnimation(keyPath: "opacity")
+            opacity.values = [0.35, 1, 0.35, 0.35]
+            for animation in [transform, opacity] {
+                animation.keyTimes = [0, 0.3, 0.6, 1]
+                animation.timingFunctions = [curve, curve, curve]
+            }
+            let group = CAAnimationGroup()
+            group.animations = [transform, opacity]
+            group.duration = 1.2
+            group.repeatCount = .infinity
+            group.beginTime = now + 0.16 * Double(index)
+            group.fillMode = .backwards
+            dot.transform = rest
+            dot.add(group, forKey: "raum.wave")
+        }
+    }
+}
+
+/// Wiggle a view horizontally (0.35 s, ±5 / ±3 pt).
 @MainActor
 func wiggle(_ view: NSView) {
     let animation = CAKeyframeAnimation(keyPath: "transform.translation.x")
@@ -284,7 +376,7 @@ func wiggle(_ view: NSView) {
     view.layer?.add(animation, forKey: "raum.wiggle")
 }
 
-/// Pulse an unread pane ring's opacity (`pane-unread-pulse`, 2.4 s).
+/// Pulse an unread pane ring's opacity (2.4 s a cycle).
 @MainActor
 func setRingPulse(_ view: NSView, on: Bool) {
     guard let layer = view.layer else { return }

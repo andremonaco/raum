@@ -4,7 +4,7 @@
  * triggering JSX/runtime cycles.
  */
 
-import type { Component, ComponentProps } from "solid-js";
+import type { Component, ComponentProps, JSX } from "solid-js";
 import type {
   FileChange,
   FileChangeKind,
@@ -18,12 +18,6 @@ export interface HarnessCounts {
   active: number;
   waiting: number;
   idle: number;
-}
-
-export interface HarnessCounterProps {
-  counts: HarnessCounts;
-  /** Compact variant drops the bordered pill — used in dense rows. */
-  compact?: boolean;
 }
 
 /** What the diff-viewer modal should show: a working-tree diff (staged or
@@ -47,6 +41,8 @@ export interface ViewTabBarProps {
   tabs: readonly ViewTabItem[];
   active: ExpandedTabId;
   onChange: (id: ExpandedTabId) => void;
+  /** Rendered right after the active view's name (e.g. the diffstat bar). */
+  meta?: JSX.Element;
 }
 
 // ── Worktree accordion (the expanded sidebar body) ──────────────────────────
@@ -58,7 +54,7 @@ export interface WorktreeAccordionProps {
   project: ProjectListItem | undefined;
   /** True while the create-worktree modal should be open for this project. */
   createOpen: boolean;
-  /** The "+" button asks the owner (index.tsx) to open the create modal so the
+  /** The "New worktree" row asks the owner (index.tsx) to open the create modal so the
    *  keymap action and the button share one source of truth. */
   onRequestCreate: () => void;
   onCreateClose: () => void;
@@ -114,10 +110,20 @@ export interface WorktreeTabProps {
   mainBranchFallback: string | null;
   /** Toggle this tab open/closed; opening also focuses the worktree. */
   onToggle: () => void;
-  /** Called when the user clicks the row-level delete/unlink icon. */
-  onRequestDelete: () => void;
+  /** Called when the user clicks the row-level delete icon (additional only;
+   *  the main repo is unlinked from the project's settings instead). */
+  onRequestDelete?: () => void;
+  /** Main row only: its "+" was clicked — start a new worktree. */
+  onRequestCreate?: () => void;
   /** Called when the user clicks the row-level merge icon (additional only). */
   onRequestMerge?: () => void;
+  /**
+   * Where the open tab renders its detail. The sidebar passes the body of its
+   * second card, so the worktree list and the detail are two cards while this
+   * component keeps owning the detail's state and modals. Without it the
+   * detail renders inline beneath the header.
+   */
+  detailMount?: HTMLElement;
 }
 
 // ── View props: drop inner-scroll assumptions; add active-file + diff to Files ─
@@ -135,6 +141,10 @@ export interface HistoryViewProps {
   /** True while the History tab is the visible panel — used to refresh the
    *  newest page on re-activation. */
   active: boolean;
+  /** Live status of this worktree (streamed while the owning tab is mounted).
+   *  A change while the panel is visible re-checks the head commit, so a
+   *  commit made in a pane shows up without leaving the tab. */
+  status: WorktreeStatus;
   onOpenDiff: (target: DiffTarget) => void;
 }
 
@@ -183,7 +193,6 @@ export interface AllTerminalsRowProps {
   projectSlug: string;
   projectName: string;
   isActive: boolean;
-  counts: HarnessCounts;
 }
 
 export interface ResizeHandleProps {
@@ -195,7 +204,6 @@ export interface ResizeHandleProps {
 
 export interface MainBranchPickerProps {
   projectSlug: string;
-  anchor: { x: number; y: number };
   onClose: () => void;
 }
 

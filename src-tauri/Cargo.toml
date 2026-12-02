@@ -15,7 +15,9 @@ workspace = true
 
 [lib]
 name = "raum_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: `main.rs` links the library as a plain rlib. The template's
+# `staticlib` / `cdylib` exist for Tauri's iOS / Android builds.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -29,7 +31,6 @@ raum-hooks = { path = "../crates/raum-hooks" }
 tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-decorum = "1"
 tauri-plugin-single-instance = "2"
-tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
@@ -43,17 +44,14 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 which = "8"
+tempfile = "3"
 ignore = "0.4"
 notify = "6"
 dirs = "6"
 uuid = { version = "1", features = ["v4"] }
 trash = "5"
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Spike: loads `native/RaumTerm` at runtime (see `src/native_term.rs`).
+# Loads `native/RaumTerm` (libRaumTerm.dylib) at runtime, see `src/native_term.rs`.
 libloading = "0.7"
 block2 = "0.6"
 objc2 = "0.6"
@@ -78,11 +76,7 @@ objc2-user-notifications = { version = "0.3", features = [
     "UNUserNotificationCenter",
 ] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-notify-rust = "4"
-
 [dev-dependencies]
-tempfile = "3"
 # test-util enables tokio::test(start_paused) for the webview-health probe
 # tests, which fast-forward through the 12 s patience budget.
 tokio = { version = "1", features = ["full", "test-util"] }

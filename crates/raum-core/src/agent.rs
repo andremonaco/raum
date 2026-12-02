@@ -149,8 +149,6 @@ pub trait AgentAdapter: Send + Sync {
     async fn spawn(&self, opts: SpawnOptions) -> Result<SessionId, AgentError>;
     async fn install_hooks(&self, hooks_dir: &Path) -> Result<(), AgentError>;
     fn supports_native_events(&self) -> bool;
-    async fn detect_version(&self) -> Result<VersionReport, AgentError>;
-    fn minimum_version(&self) -> semver_lite::Version;
 }
 
 /// Build the default set of registered adapters (§7.3-§7.5).

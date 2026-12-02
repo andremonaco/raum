@@ -1,6 +1,10 @@
 # cargo-deny — https://embarkstudios.github.io/cargo-deny/
 
 [graph]
+# raum ships for macOS only (arm64 and x86_64). Restricting the graph keeps
+# advisories and licenses of Linux/Windows-only dependencies (GTK, zbus,
+# WinRT, …) out of the check.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 all-features = false
 no-default-features = false
 
@@ -13,42 +17,13 @@ feature-depth = 1
 [advisories]
 version = 2
 yanked = "deny"
-# Unmaintained-crate advisories from Tauri's transitive dependencies.
-# These cannot be resolved until upstream Tauri updates its dependency tree.
 ignore = [
-    "RUSTSEC-2024-0370",
-    "RUSTSEC-2024-0411",
-    "RUSTSEC-2024-0412",
-    "RUSTSEC-2024-0413",
-    "RUSTSEC-2024-0414",
-    "RUSTSEC-2024-0415",
-    "RUSTSEC-2024-0416",
-    "RUSTSEC-2024-0417",
-    "RUSTSEC-2024-0418",
-    "RUSTSEC-2024-0419",
-    "RUSTSEC-2024-0420",
-    "RUSTSEC-2025-0057",
-    "RUSTSEC-2025-0075",
-    "RUSTSEC-2025-0080",
-    "RUSTSEC-2025-0081",
-    "RUSTSEC-2025-0098",
-    "RUSTSEC-2025-0100",
     # quick-xml DoS advisories (quadratic tag scan / unbounded namespace
-    # allocation). Reached only through Tauri's tree: plist -> tauri (parses
-    # local, trusted .plist files) and notify-rust -> tauri-winrt-notification
-    # (Windows-only; raum targets macOS/Linux). No patched quick-xml is
-    # reachable without a coordinated tauri/plist/notify-rust bump — same
-    # "resolved when upstream updates" situation as the entries above.
+    # allocation). Reached only through plist -> tauri, which parses local,
+    # trusted .plist files. No patched quick-xml is reachable without a
+    # coordinated tauri/plist bump; drop these once upstream updates.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
-    # zvariant / zbus_names / zvariant_derive are unmaintained: their code
-    # moved into zbus 6. Linux-only, reached through zbus 5 from
-    # tauri-plugin-opener and tauri-plugin-single-instance, whose newest 2.x
-    # releases (2.7.3 / 2.5.5) still depend on zbus 5. No vulnerability is
-    # reported; drop these once both plugins move to zbus 6.
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0372",
 ]
 
 # ---------------------------------------------------------------------------

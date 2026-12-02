@@ -110,12 +110,6 @@ interface PrereqReport {
   git: ToolStatus;
 }
 
-interface OsInfo {
-  family: "macos" | "linux" | "other";
-  linuxId: string | null;
-  linuxIdLike: string[];
-}
-
 type ToolName = "tmux" | "git";
 
 interface InstallHint {
@@ -123,81 +117,17 @@ interface InstallHint {
   command: string;
 }
 
-function installHintsFor(tool: ToolName, os: OsInfo | undefined): InstallHint[] {
-  if (!os) return [];
-  if (os.family === "macos") {
-    return [
-      {
-        pkgManager: "Homebrew",
-        command: `brew install ${tool} || brew upgrade ${tool}`,
-      },
-      {
-        pkgManager: "MacPorts",
-        command: `sudo port install ${tool} || sudo port upgrade ${tool}`,
-      },
-    ];
-  }
-  if (os.family === "linux") {
-    const ids = [...(os.linuxId ? [os.linuxId] : []), ...os.linuxIdLike].map((s) =>
-      s.toLowerCase(),
-    );
-    const matches = (...keys: string[]) => keys.some((k) => ids.includes(k));
-    if (matches("ubuntu", "debian", "pop", "linuxmint")) {
-      return [
-        {
-          pkgManager: "apt (Ubuntu/Debian)",
-          command: `sudo apt update && sudo apt install --only-upgrade -y ${tool} || sudo apt install -y ${tool}`,
-        },
-      ];
-    }
-    if (matches("fedora", "rhel", "centos", "rocky", "almalinux")) {
-      return [
-        {
-          pkgManager: "dnf (Fedora/RHEL)",
-          command: `sudo dnf install -y ${tool}`,
-        },
-      ];
-    }
-    if (matches("arch", "manjaro", "endeavouros")) {
-      return [
-        {
-          pkgManager: "pacman (Arch)",
-          command: `sudo pacman -S --needed ${tool}`,
-        },
-      ];
-    }
-    if (matches("opensuse", "opensuse-tumbleweed", "opensuse-leap", "suse")) {
-      return [
-        {
-          pkgManager: "zypper (openSUSE)",
-          command: `sudo zypper install -y ${tool}`,
-        },
-      ];
-    }
-    if (matches("alpine")) {
-      return [
-        {
-          pkgManager: "apk (Alpine)",
-          command: `sudo apk add ${tool}`,
-        },
-      ];
-    }
-    return [
-      {
-        pkgManager: "apt (Debian-family)",
-        command: `sudo apt install -y ${tool}`,
-      },
-      {
-        pkgManager: "dnf (RHEL-family)",
-        command: `sudo dnf install -y ${tool}`,
-      },
-      {
-        pkgManager: "pacman (Arch)",
-        command: `sudo pacman -S --needed ${tool}`,
-      },
-    ];
-  }
-  return [];
+function installHintsFor(tool: ToolName): InstallHint[] {
+  return [
+    {
+      pkgManager: "Homebrew",
+      command: `brew install ${tool} || brew upgrade ${tool}`,
+    },
+    {
+      pkgManager: "MacPorts",
+      command: `sudo port install ${tool} || sudo port upgrade ${tool}`,
+    },
+  ];
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -225,11 +155,11 @@ function StatusDot(props: { ok: boolean }) {
   );
 }
 
-function ToolRow(props: { tool: ToolStatus; os: OsInfo | undefined }) {
+function ToolRow(props: { tool: ToolStatus }) {
   const ok = () => props.tool.found && props.tool.meets_minimum;
   const hints = (): InstallHint[] => {
     if (ok()) return [];
-    return installHintsFor(props.tool.name as ToolName, props.os);
+    return installHintsFor(props.tool.name as ToolName);
   };
   const reason = (): "missing" | "outdated" | null => {
     if (ok()) return null;
@@ -275,24 +205,12 @@ function ToolRow(props: { tool: ToolStatus; os: OsInfo | undefined }) {
               <>Install {props.tool.name} with one of:</>
             </Show>
           </p>
-          <Show when={props.os?.family === "macos"}>
-            <p class="mb-2 text-[11px] text-muted-foreground/80">
-              Homebrew is the quickest way — the same package manager you likely used to install
-              raum.
-            </p>
-          </Show>
-          <Show
-            when={hints().length > 0}
-            fallback={
-              <p class="text-[11px] text-muted-foreground/70">
-                No suggestion for this OS — see your package manager docs.
-              </p>
-            }
-          >
-            <ul class="space-y-1.5">
-              <For each={hints()}>{(hint) => <InstallCommand hint={hint} />}</For>
-            </ul>
-          </Show>
+          <p class="mb-2 text-[11px] text-muted-foreground/80">
+            Homebrew is the quickest way — the same package manager you likely used to install raum.
+          </p>
+          <ul class="space-y-1.5">
+            <For each={hints()}>{(hint) => <InstallCommand hint={hint} />}</For>
+          </ul>
         </div>
       </Show>
     </li>
@@ -447,14 +365,6 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
     if (!r) return false;
     return r.tmux.found && r.tmux.meets_minimum && r.git.found && r.git.meets_minimum;
   };
-
-  const [osInfo] = createResource<OsInfo>(() =>
-    invoke<OsInfo>("os_info").catch(() => ({
-      family: "other" as const,
-      linuxId: null,
-      linuxIdLike: [],
-    })),
-  );
 
   const [projectPath, setProjectPath] = createSignal("");
   const [projectName, setProjectName] = createSignal("");
@@ -662,8 +572,8 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
                   >
                     {(report) => (
                       <ul class="space-y-2" data-testid="onboarding-prereqs">
-                        <ToolRow tool={report().tmux} os={osInfo()} />
-                        <ToolRow tool={report().git} os={osInfo()} />
+                        <ToolRow tool={report().tmux} />
+                        <ToolRow tool={report().git} />
                       </ul>
                     )}
                   </Show>

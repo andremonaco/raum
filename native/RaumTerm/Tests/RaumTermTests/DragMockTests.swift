@@ -3,7 +3,7 @@ import GhosttyTerminal
 @testable import RaumTerm
 import XCTest
 
-/// The web's drag look, natively: the dragged pane is a mock card (frame,
+/// The drag look: the dragged pane is a mock card (frame,
 /// header, harness icon for a body) whose terminal keeps its size underneath
 /// until the drop settles, and every other pane shrinks to 96.5 % while the
 /// drag is on.
@@ -74,9 +74,10 @@ final class DragMockTests: XCTestCase {
     // "a" on the grid's bottom edge: b over a, each half the height.
     private let aLanding = LayoutRect(x: 0, y: 5000, w: 10000, h: 5000)
     private let bAbove = LayoutRect(x: 0, y: 0, w: 10000, h: 5000)
-    /// a's body at rest (394 × 594 frame) and in its landing (794 × 294).
-    private let restBody = CGSize(width: 392, height: 560)
-    private let landingBody = CGSize(width: 792, height: 260)
+    /// a's body at rest (394 × 594 frame) and in its landing (794 × 294):
+    /// 33 pt header on top, `bodyInset` 2 on the other sides.
+    private let restBody = CGSize(width: 390, height: 559)
+    private let landingBody = CGSize(width: 790, height: 259)
 
     private func terminalA() throws -> GridTerminal { try XCTUnwrap(grid.terminal(for: "s-a")) }
 
@@ -190,7 +191,7 @@ final class DragMockTests: XCTestCase {
         XCTAssertEqual(try terminalA().view.frame.size, restBody)
 
         // The snap has landed by the time the answer comes.
-        a.flight = nil
+        a.finishMotion()
         grid.apply(snapshot(a: aLanding, b: bAbove))
         XCTAssertNil(grid.pendingDrop)
         XCTAssertFalse(a.mock)
@@ -248,18 +249,20 @@ final class DragMockTests: XCTestCase {
         let b = try XCTUnwrap(grid.paneView("b"))
         grid.pressBegan(pane: "a", tab: nil, at: CGPoint(x: 200, y: 19))
         grid.pressMoved(to: CGPoint(x: 300, y: 300), time: t0)
-        let before = try XCTUnwrap(b.layer?.animation(forKey: "raum.lift") as? CABasicAnimation)
+        let before = try XCTUnwrap(b.layer?.animation(forKey: "raum.transform") as? CAKeyframeAnimation)
         // A preview resizes b: its scale is re-centered for the new size.
         grid.pressMoved(to: CGPoint(x: 400, y: 590), time: t0 + 0.01)
         grid.dwellElapsed(at: t0 + 0.3)
         grid.apply(snapshot(a: aLanding, b: bAbove, drag: GridDragPreview(source: "a")))
-        let after = try XCTUnwrap(b.layer?.animation(forKey: "raum.lift") as? CABasicAnimation)
+        let after = try XCTUnwrap(b.layer?.animation(forKey: "raum.transform") as? CAKeyframeAnimation)
         XCTAssertFalse(before === after)
-        let to = try XCTUnwrap((after.toValue as? NSValue)?.caTransform3DValue)
+        let last = try XCTUnwrap((after.values?.last as? NSValue)?.caTransform3DValue)
         // scale(.965) about the center of 794 × 294: translation (1 − .965) · size / 2.
-        XCTAssertEqual(to.m11, 0.965, accuracy: 1e-6)
-        XCTAssertEqual(to.m41, 0.035 * 794 / 2, accuracy: 1e-3)
-        XCTAssertEqual(to.m42, 0.035 * 294 / 2, accuracy: 1e-3)
+        XCTAssertEqual(last.m11, 0.965, accuracy: 1e-6)
+        XCTAssertEqual(last.m41, 0.035 * 794 / 2, accuracy: 1e-3)
+        XCTAssertEqual(last.m42, 0.035 * 294 / 2, accuracy: 1e-3)
+        XCTAssertEqual(after.fillMode, .both, "held once it lands")
+        XCTAssertFalse(after.isRemovedOnCompletion)
         grid.cancelDrag()
     }
 }

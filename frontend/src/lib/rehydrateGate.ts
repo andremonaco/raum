@@ -1,7 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { markBoot } from "./bootTiming";
-import { type TerminalListItem, upsertTerminal } from "../stores/terminalStore";
+import {
+  type TerminalListItem,
+  upsertListedTerminal,
+  upsertTerminal,
+} from "../stores/terminalStore";
 
 /**
  * One shared rehydrate gate for every pane (Contract 2). A pane with a
@@ -42,12 +46,13 @@ function start(): void {
   // Rows registered before this listener attached: one `terminal_list`. Each
   // row is pushed into terminalStore first so a pane released here already
   // sees its `recoverable_after_reboot` flag (idempotent with the store's own
-  // event listener / reconcile refresh).
+  // event listener / reconcile refresh). A row of a session removed while the
+  // list was on its way is stale and stays out of the store.
   void invoke<TerminalListItem[]>("terminal_list")
     .then((rows) => {
       for (const r of rows) {
         if (!r.session_id) continue;
-        upsertTerminal(r);
+        upsertListedTerminal(r);
         release(r.session_id);
       }
     })

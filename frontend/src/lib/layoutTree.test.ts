@@ -14,7 +14,6 @@ import {
   split,
   splitAtLeaf,
   splitAtRoot,
-  swapLeaves,
   tileLeaves,
   type LayoutNode,
 } from "./layoutTree";
@@ -108,17 +107,6 @@ describe("removeLeaf", () => {
 
   it("returns null when emptying tree", () => {
     expect(removeLeaf(leaf("a"), "a")).toBeNull();
-  });
-});
-
-describe("swapLeaves", () => {
-  it("swaps ids without changing structure", () => {
-    const tree = split("row", [leaf("a"), split("col", [leaf("b"), leaf("c")])]);
-    const out = swapLeaves(tree, "a", "c");
-    expect(leafIds(out!)).toEqual(["c", "b", "a"]);
-    // structure preserved
-    if (out!.kind !== "split") throw new Error("expected split");
-    expect(out!.axis).toBe("row");
   });
 });
 

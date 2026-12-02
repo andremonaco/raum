@@ -110,6 +110,7 @@ fn worktree_creation_respects_pattern_prefix_and_hydration() {
         hydration: HydrationManifest {
             copy: vec!["should-be-overridden".into()],
             symlink: vec![],
+            ..HydrationManifest::default()
         },
         ..ProjectConfig::default()
     };

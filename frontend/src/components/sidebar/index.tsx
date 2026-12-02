@@ -38,7 +38,6 @@ import { harnessCountsForProject, harnessCountsForWorktree } from "../../stores/
 import { AlertCircleIcon, CheckIcon, GridEqualIcon, LoaderIcon } from "../icons";
 import { useKeymapAction } from "../../lib/keymapContext";
 import { sidebarHidden } from "../../lib/sidebarVisibility";
-import { Scrollable } from "../ui/scrollable";
 import { SIDEBAR_COLLAPSED_PX } from "./constants";
 import { ResizeHandle } from "./resize-handle";
 import { WorktreeAccordion } from "./worktree-accordion";
@@ -131,7 +130,7 @@ export const Sidebar: Component = () => {
   return (
     <Show when={!sidebarHidden()}>
       <aside
-        class={`relative flex shrink-0 flex-col overflow-hidden bg-canvas text-xs text-muted-foreground${
+        class={`relative flex shrink-0 flex-col bg-canvas text-xs text-muted-foreground${
           dragging()
             ? ""
             : " transition-[width] duration-[240ms] ease-[cubic-bezier(0.32,0.72,0,1)]"
@@ -144,7 +143,7 @@ export const Sidebar: Component = () => {
         {/* dimmed to foreground-dim when 0 — identical semantics to the global widget */}
         {/* so users build one visual vocabulary across the whole UI.             */}
         <Show when={collapsed()}>
-          <Scrollable class="flex flex-col py-1 animate-in fade-in-0 duration-200">
+          <div class="no-scrollbar min-h-0 overflow-y-auto py-1 animate-in fade-in-0 duration-200">
             <Show when={activeProject()}>
               {(project) => {
                 const wts = createMemo(() => worktreesByProject()[project().slug] ?? []);
@@ -249,27 +248,31 @@ export const Sidebar: Component = () => {
                 );
               }}
             </Show>
-          </Scrollable>
+          </div>
         </Show>
 
         <Show when={!collapsed()}>
-          {/* ---- Expanded body: the worktree accordion (§2) --------------------- */}
-          {/* A vertical stack of collapsible worktree tabs; the open tab owns the */}
-          {/* one focused Scrollable for its Changes/History/Files detail, so the  */}
-          {/* changes handle is per-worktree and never nests scroll regions (§8).  */}
+          {/* ---- Expanded body: two cards (§2) -------------------------------- */}
+          {/* The session tree (worktrees with their sessions) above, the open   */}
+          {/* worktree's Changes/History/Files/GitHub detail below. The detail    */}
+          {/* owns one focused scroll viewport and never nests scroll regions.    */}
           {/* Pinned to the expanded width (not the animating one) so the     */}
           {/* contents are revealed by the collapse/expand slide instead of    */}
           {/* re-wrapping on every frame of it.                                */}
-          <div
-            class="flex min-h-0 flex-1 flex-col animate-in fade-in-0 duration-200"
-            style={{ width: `${width()}px` }}
-          >
-            <WorktreeAccordion
-              project={activeProject()}
-              createOpen={createModalSlug() !== null && createModalSlug() === activeProject()?.slug}
-              onRequestCreate={() => setCreateModalSlug(activeProjectSlug() ?? null)}
-              onCreateClose={() => setCreateModalSlug(null)}
-            />
+          <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div
+              class="flex min-h-0 flex-1 flex-col animate-in fade-in-0 duration-200"
+              style={{ width: `${width()}px` }}
+            >
+              <WorktreeAccordion
+                project={activeProject()}
+                createOpen={
+                  createModalSlug() !== null && createModalSlug() === activeProject()?.slug
+                }
+                onRequestCreate={() => setCreateModalSlug(activeProjectSlug() ?? null)}
+                onCreateClose={() => setCreateModalSlug(null)}
+              />
+            </div>
           </div>
           <ResizeHandle
             getWidth={() => width()}

@@ -2,7 +2,7 @@
  * Normalize a raw VSCode color theme JSON into a {@link RaumTheme}.
  *
  * The normalizer's job is to produce a *complete* {@link ChromePalette} +
- * {@link XtermPalette} from a (potentially sparse) VSCode theme. Real-world
+ * {@link TerminalPalette} from a (potentially sparse) VSCode theme. Real-world
  * themes omit big chunks of the workbench color set — e.g. Catppuccin Mocha
  * omits `terminal.background`, Solarized omits `sideBar.*`, GitHub Light
  * omits half the panel tokens — so every read goes through a fallback chain
@@ -16,7 +16,7 @@
 
 import { parse as parseJsonc } from "jsonc-parser";
 
-import type { ChromePalette, RawThemeJson, RaumTheme, ThemeKind, XtermPalette } from "./types";
+import type { ChromePalette, RawThemeJson, RaumTheme, ThemeKind, TerminalPalette } from "./types";
 
 // ---------------------------------------------------------------------------
 // Per-`type` fallback baselines
@@ -113,7 +113,7 @@ const LIGHT_BASELINE: ChromePalette = {
 /** Standard ANSI-16 dark palette, modeled on VSCode's Dark+ defaults. */
 const DARK_ANSI: Required<
   Pick<
-    XtermPalette,
+    TerminalPalette,
     | "black"
     | "red"
     | "green"
@@ -382,7 +382,7 @@ export function normalizeTheme(
     shadowLg: baseline.shadowLg,
   };
 
-  const xterm: XtermPalette = {
+  const terminal: TerminalPalette = {
     background: chrome.terminalBackground,
     foreground: chrome.terminalForeground,
     cursor: pick(
@@ -397,7 +397,6 @@ export function normalizeTheme(
       chrome.muted,
     ),
     selectionForeground: colors["terminal.selectionForeground"],
-    selectionInactiveBackground: colors["terminal.inactiveSelectionBackground"],
     black: pick(colors, ["terminal.ansiBlack"], ansi.black),
     red: pick(colors, ["terminal.ansiRed"], ansi.red),
     green: pick(colors, ["terminal.ansiGreen"], ansi.green),
@@ -422,7 +421,7 @@ export function normalizeTheme(
     type,
     sourceVersion: meta.sourceVersion,
     chrome,
-    xterm,
+    terminal,
     rawColors: colors,
     tokenColors: raw.tokenColors ?? [],
   };

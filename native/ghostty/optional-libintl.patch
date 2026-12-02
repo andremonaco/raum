@@ -1,0 +1,21 @@
+diff --git a/src/build/SharedDeps.zig b/src/build/SharedDeps.zig
+--- a/src/build/SharedDeps.zig
++++ b/src/build/SharedDeps.zig
+@@ -458,7 +458,7 @@
+         // This is LGPL but since our source code is open source we are
+         // in compliance with the LGPL since end users can modify this
+         // build script to replace the bundled libintl with their own.
+-        if (b.lazyDependency("libintl", .{
++        if (self.config.i18n) if (b.lazyDependency("libintl", .{
+             .target = target,
+             .optimize = optimize,
+         })) |libintl_dep| {
+@@ -467,7 +467,7 @@
+                 b.allocator,
+                 libintl_dep.artifact("intl").getEmittedBin(),
+             );
+-        }
++        };
+     }
+ 
+     // cimgui — only needed for inspector

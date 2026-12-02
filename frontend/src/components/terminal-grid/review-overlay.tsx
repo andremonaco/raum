@@ -35,8 +35,8 @@ import { type ReviewTetherPosition } from "./types";
  * affordance.
  *
  * Renders only for *adjacent* linked pairs. Non-adjacent links (e.g.
- * after the user manually rearranged the layout) fall back to the small
- * header badge in `<PaneHeader>` so the link is still visible somewhere.
+ * after the user manually rearranged the layout) still show on both panes:
+ * the native grid tints a review-linked pane's header (`review-link`).
  */
 export const ReviewBracesLayer: Component = () => {
   // Tick that bumps whenever something that affects pane geometry changes:
@@ -51,11 +51,6 @@ export const ReviewBracesLayer: Component = () => {
   // entirely new items — triggering a full unmount/remount of the dot+line
   // DOM and visibly restarting the `review-tether-fade-in` CSS animation.
   const positionCache = new Map<string, ReviewTetherPosition>();
-
-  // Cell id currently under the mouse (any pane, not just linked ones).
-  // Cheap to track because we only listen for `mouseover` (fires once per
-  // pane crossing, never per-pixel), and we update only on transitions.
-  const [hoveredCellId, setHoveredCellId] = createSignal<string | null>(null);
 
   onMount(() => {
     const bump = (): void => {
@@ -74,31 +69,9 @@ export const ReviewBracesLayer: Component = () => {
       ro.observe(root);
     }
 
-    // Track which pane the cursor is over so the tether can dim out when
-    // the user reaches into a linked pane to interact with it. We attach
-    // to the dnd-root (covers every pane) and use bubbling `mouseover`
-    // which fires on element-crossing transitions, not on every pixel.
-    function onMouseOver(e: Event): void {
-      const target = e.target as HTMLElement | null;
-      const cell = target?.closest<HTMLElement>("[data-cell-id]");
-      const id = cell?.getAttribute("data-cell-id") ?? null;
-      setHoveredCellId(id);
-    }
-    function onMouseLeave(): void {
-      setHoveredCellId(null);
-    }
-    if (root) {
-      root.addEventListener("mouseover", onMouseOver);
-      root.addEventListener("mouseleave", onMouseLeave);
-    }
-
     onCleanup(() => {
       window.removeEventListener("resize", bump);
       ro?.disconnect();
-      if (root) {
-        root.removeEventListener("mouseover", onMouseOver);
-        root.removeEventListener("mouseleave", onMouseLeave);
-      }
     });
   });
 
@@ -301,20 +274,14 @@ export const ReviewBracesLayer: Component = () => {
           {(pos) => {
             const ReviewerIcon = HARNESS_ICONS[pos.reviewerKind as keyof typeof HARNESS_ICONS];
             const ReviewedIcon = HARNESS_ICONS[pos.reviewedKind as keyof typeof HARNESS_ICONS];
-            // Tether recedes when the user reaches into either linked
-            // pane (mouse-hover OR focus). Stays present but dimmed so
-            // it doesn't compete with the work the user's doing inside
-            // the pane. Pure CSS opacity transition — no layout work,
-            // no impact on xterm.
+            // Tether recedes while either linked pane is focused. Stays
+            // present but dimmed so it doesn't compete with the work the
+            // user's doing inside the pane. Pure CSS opacity transition —
+            // no layout work. (The pointer over a native pane never reaches
+            // the webview, so hover cannot be followed.)
             const recede = (): boolean => {
               const fid = focusedPaneId();
-              const hid = hoveredCellId();
-              return (
-                fid === pos.reviewerCellId ||
-                fid === pos.reviewedCellId ||
-                hid === pos.reviewerCellId ||
-                hid === pos.reviewedCellId
-              );
+              return fid === pos.reviewerCellId || fid === pos.reviewedCellId;
             };
             return (
               <div

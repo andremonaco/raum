@@ -25,9 +25,9 @@ block in `tauri.conf.json` before building from source.
 
 ## Everything else stays local
 
-- **Terminal output** is streamed from tmux over a Unix FIFO on your local
-  machine, coalesced into the webview process via Tauri IPC (Channel), and
-  rendered by xterm.js. It never leaves the host.
+- **Terminal output** is streamed from tmux over a control-mode client on your
+  local machine and drawn by a native terminal view in the app. It never
+  leaves the host.
 - **Hook events** travel over a Unix domain socket at
   `~/.config/raum/state/events.sock`. No TCP, no UDP.
 - **OpenCode harness** events reach raum through a loopback-only HTTP

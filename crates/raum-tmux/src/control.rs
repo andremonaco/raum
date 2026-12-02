@@ -4,8 +4,8 @@
 //! with **piped stdio** (no PTY). In control mode tmux does not render a
 //! screen for the client at all; it streams the *raw bytes the pane's program
 //! wrote* as `%output` notifications and never applies the redraw-compression
-//! it uses to protect itself from slow rendered clients. That gives xterm.js
-//! the same byte stream a bare terminal emulator would see — every escape
+//! it uses to protect itself from slow rendered clients. That gives the
+//! session's terminal the same byte stream a bare terminal emulator would see — every escape
 //! sequence, every intermediate scroll line — with tmux buffering (not
 //! dropping) when the consumer briefly falls behind. This is the same
 //! mechanism iTerm2's tmux integration is built on.
@@ -22,10 +22,10 @@
 //!    (content + SGR reset + restored modes + cursor position) is emitted
 //!    as the first frame, then live `%output` is forwarded verbatim.
 //! 3. Input goes back as `send-keys -H <hex…>` commands on the same stdin,
-//!    so keystroke bytes reach the pane unmodified. Operational commands
-//!    ([`ControlBridgeHandle::run_command`]) ride the same stdin and their
-//!    reply block is correlated back to the caller — that is what lets
-//!    `resize-window` stop forking a `tmux` process per pointer-move event.
+//!    so keystroke bytes reach the pane unmodified. `resize-window` rides
+//!    the same stdin ([`ControlBridgeHandle::resize_window`]), so a resize
+//!    does not fork a `tmux` process per pointer-move event. Every command's
+//!    reply block is consumed by the reader; nobody waits on it.
 //! 4. A waiter thread polls the child for exit and signals `on_exit` unless
 //!    the bridge was torn down deliberately (`shutdown_silent`).
 //!
@@ -34,19 +34,27 @@
 //! never participates in size negotiation and `resize` on this handle is a
 //! no-op.
 
-use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
+use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::bounded;
 use crate::manager::TmuxManager;
-use crate::pty_bridge::{DataSink, ExitSink};
+
+/// Callback invoked from the coalescer thread for every frame of pane output.
+/// Returns `false` to signal the caller has gone away — the reader exits.
+pub type DataSink = Box<dyn FnMut(Vec<u8>) -> bool + Send>;
+
+/// Callback invoked once after the control client exits on its own (not via
+/// [`ControlBridgeHandle::shutdown_silent`]). Receives the client's exit code
+/// (`-1` if not available).
+pub type ExitSink = Box<dyn FnOnce(i32) + Send>;
 
 #[derive(Debug, Error)]
 pub enum ControlBridgeError {
@@ -85,8 +93,8 @@ const HEX_PAIRS: [[u8; 2]; 256] = {
 /// 512-slot channel into a ~50 KB pipe and woke the coalescer per line.
 const BATCH_BYTES: usize = 16 * 1024;
 
-/// ≥50 ms blocked on a full channel means the IPC pipeline (coalescer →
-/// WebView) was the bottleneck for that interval. Warned once per reader —
+/// ≥50 ms blocked on a full channel means the pipeline downstream (coalescer
+/// → the session's terminal) was the bottleneck for that interval. Warned once per reader —
 /// see [`forward_chunk`].
 const BLOCKED_SEND_WARN_MS: u128 = 50;
 
@@ -94,86 +102,6 @@ const BLOCKED_SEND_WARN_MS: u128 = 50;
 /// PTY we can block on, and `Child::wait` would hold the kill mutex forever,
 /// so the waiter polls `try_wait` instead.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
-
-/// How long [`ControlBridgeHandle::run_command`] waits for its reply before
-/// declaring the control path unusable. A wedged client must never brick a
-/// caller — it falls back to a `tmux` subprocess — and the first timeout
-/// latches the path off (`degraded`) so later callers don't each pay the
-/// stall. Note this is a *reply* deadline, not a command one: a busy pane can
-/// hold the reader off for far longer than tmux takes to apply the command,
-/// which is why the resize path doesn't wait at all.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// A command reply: the block's content lines, or the server's `%error` text.
-type ReplyResult = Result<Vec<Vec<u8>>, String>;
-
-/// Reply correlation for commands written to this client's stdin.
-///
-/// tmux answers one control client's commands **in order**, one
-/// `%begin`…`%end`/`%error` block each, so a sequence number is all the
-/// correlation needed: every command written bumps `written` (input
-/// `send-keys` included — those consume a reply block too), the reader bumps
-/// `answered` per finished block, and a waiter fires when the two meet.
-/// Both counters start after the attach-time sync commands, whose blocks the
-/// parser consumes in its pre-`Live` phases.
-#[derive(Default)]
-struct Pending {
-    written: u64,
-    answered: u64,
-    /// `(sequence number, reply channel)` in issue order. Holds only the
-    /// commands somebody is actually waiting on — normally zero or one.
-    waiters: VecDeque<(u64, SyncSender<ReplyResult>)>,
-}
-
-impl Pending {
-    /// Writer side: account for one command about to hit stdin. Callers hold
-    /// the stdin lock, so the numbering matches the order tmux receives them.
-    fn issued(&mut self) -> u64 {
-        self.written += 1;
-        self.written
-    }
-
-    /// Reader side: one reply block finished. Wakes its waiter, if any.
-    fn complete(&mut self, lines: Vec<Vec<u8>>, errored: bool) {
-        self.answered += 1;
-        let reply = if errored {
-            Err(block_error_text(&lines))
-        } else {
-            Ok(lines)
-        };
-        let mut reply = Some(reply);
-        while let Some(&(seq, _)) = self.waiters.front() {
-            if seq > self.answered {
-                break;
-            }
-            // `seq < answered` can only mean the counters desynced (a write
-            // that never produced a block). Popping drops the sender, which
-            // fails that waiter immediately instead of hanging it.
-            let (_, tx) = self.waiters.pop_front().unwrap_or_else(|| unreachable!());
-            if seq == self.answered {
-                if let Some(reply) = reply.take() {
-                    let _ = tx.try_send(reply);
-                }
-                break;
-            }
-        }
-    }
-}
-
-/// `%error` block content → one error string. Dropping the senders instead
-/// would look like a torn-down client, so an empty body still gets text.
-fn block_error_text(lines: &[Vec<u8>]) -> String {
-    let text = lines
-        .iter()
-        .map(|l| String::from_utf8_lossy(l))
-        .collect::<Vec<_>>()
-        .join("; ");
-    if text.trim().is_empty() {
-        "tmux reported an error".to_string()
-    } else {
-        text
-    }
-}
 
 /// Owning handle returned by [`attach_via_control`]. Cheap to clone via the
 /// internal `Arc`; dropping the last clone kills the child and tears down the
@@ -188,18 +116,38 @@ struct ControlInner {
     /// `None` after a deliberate shutdown — closing stdin asks the control
     /// client to exit gracefully before the kill lands.
     stdin: Mutex<Option<ChildStdin>>,
-    child: Mutex<Child>,
+    /// Shared with the waiter thread, which must not hold the whole
+    /// `ControlInner`: a reference there would keep `Drop` from ever running
+    /// while the client lives, so dropping the last handle would not kill it.
+    child: Arc<Mutex<Child>>,
     /// Set by callers tearing the bridge down deliberately (reattach,
     /// explicit kill, reap). Suppresses the waiter thread's exit sink so the
     /// frontend doesn't see a spurious bridge-lost event for a session that
     /// is still very much alive.
     suppress_exit: Arc<AtomicBool>,
-    /// Command-reply correlation, shared with the reader thread.
-    pending: Arc<Mutex<Pending>>,
-    /// Latched when the command path proved unusable (reply timeout, failed
-    /// write). Streaming and input are unaffected — only [`ControlBridgeHandle::run_command`]
-    /// gives up, so its callers stay on their subprocess fallback.
-    degraded: AtomicBool,
+    /// Where in the delivered stream tmux's last `%pause` for this pane
+    /// fell, see [`ControlBridgeHandle::delivered_past_pause`].
+    fence: Arc<PauseFence>,
+    /// How long one write (keys, a resize) may wait for tmux to take it
+    /// (the manager's call budget). Stdin is non-blocking: a server that
+    /// stops reading costs a write this long, then the client is killed
+    /// (its exit is reported) — never a thread or the stdin lock for good.
+    write_budget: Duration,
+}
+
+/// The stream position of `%pause` notifications. tmux writes `%pause` to a
+/// client after every byte of the pane's output it sent that client before
+/// the pause (what it had queued but not sent is discarded), so once every
+/// byte the reader forwarded before the notification has been handed to
+/// `on_data`, the client has delivered all it will until it is continued.
+#[derive(Debug, Default)]
+struct PauseFence {
+    /// `%pause` notifications for this pane seen so far.
+    pauses: AtomicU64,
+    /// Bytes the reader had forwarded when the latest one arrived.
+    at: AtomicU64,
+    /// Bytes `on_data` has been handed (and returned from) so far.
+    delivered: AtomicU64,
 }
 
 impl std::fmt::Debug for ControlBridgeHandle {
@@ -211,7 +159,7 @@ impl std::fmt::Debug for ControlBridgeHandle {
 }
 
 impl ControlBridgeHandle {
-    /// Forward a chunk of bytes from xterm's `onData` to the pane.
+    /// Forward a chunk of typed bytes to the pane.
     ///
     /// Encoded as `send-keys -H <hex>…` on the control client's stdin — the
     /// hex form writes each byte literally into the pane's PTY, so control
@@ -238,6 +186,7 @@ impl ControlBridgeHandle {
         };
         let prefix_len = self.inner.session_id.len() + 17;
         let mut cmd: Vec<u8> = Vec::with_capacity(prefix_len + INPUT_CHUNK_BYTES * 3);
+        let deadline = Instant::now() + self.inner.write_budget;
         for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
             cmd.clear();
             cmd.extend_from_slice(b"send-keys -t ");
@@ -248,66 +197,35 @@ impl ControlBridgeHandle {
                 cmd.extend_from_slice(&HEX_PAIRS[usize::from(b)]);
             }
             cmd.push(b'\n');
-            // Count the command *before* it is written: its reply block can
-            // land the instant the write returns, and the reader must not
-            // credit that block to a later command's waiter. A failed write
-            // leaves the counter one ahead, so it also latches the command
-            // path off (input itself is already failing at that point).
-            self.inner.lock_pending().issued();
-            if let Err(e) = stdin.write_all(&cmd) {
-                self.inner.degraded.store(true, Ordering::Relaxed);
-                return Err(e);
+            if let Err(error) = bounded::write_all_before(stdin, &cmd, deadline) {
+                drop(guard);
+                self.abandon(&error);
+                return Err(error);
             }
         }
-        stdin.flush()
+        Ok(())
     }
 
-    /// Issue a tmux command on this control client and wait for its reply.
-    ///
-    /// Returns the reply block's content lines, or the server's message when
-    /// tmux answered `%error`. Every failure mode (no live client, wedged
-    /// reader, tmux refusal) is an `Err` the caller is expected to answer with
-    /// its subprocess fallback.
-    ///
-    /// **Waiting couples the caller to the pane's output backlog.** The reply
-    /// is parsed by the same reader thread that parses `%output`, and that
-    /// thread blocks in [`forward_chunk`] whenever the data channel to the
-    /// coalescer saturates — so on a pane spewing output the `%end` sits
-    /// behind megabytes of queued `%output`. Only use this where a reply is
-    /// actually needed and a [`REPLY_TIMEOUT`] stall is acceptable; anything
-    /// on a latency path wants a fire-and-forget `issue(cmd, None)` the way
-    /// [`ControlBridgeHandle::resize_window`] does.
-    ///
-    /// ponytail: the pane-context and pane-death polls could ride this too,
-    /// but round 1 already batched them to one fork per 200 ms tick for *all*
-    /// panes — routing them would trade that for one control round trip per
-    /// pane. Not worth it; revisit only if the batched tick shows up in a
-    /// profile.
-    pub fn run_command(&self, cmd: &str) -> ReplyResult {
-        if self.inner.degraded.load(Ordering::Relaxed) {
-            return Err("control command path degraded".to_string());
+    /// A write that failed or ran out of time may have left half a command
+    /// line on stdin, which would garble every later one: kill the client.
+    /// Its exit is reported (`on_exit`, `terminal:bridge-lost`) unless the
+    /// bridge was being shut down anyway, so the pane reattaches.
+    fn abandon(&self, error: &std::io::Error) {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            tracing::warn!(
+                session_id = %self.inner.session_id,
+                budget = ?self.inner.write_budget,
+                "control bridge: tmux did not take a write in time; killing the client",
+            );
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        self.issue(cmd, Some(tx))?;
-        match rx.recv_timeout(REPLY_TIMEOUT) {
-            Ok(reply) => reply,
-            Err(RecvTimeoutError::Timeout) => {
-                self.inner.degraded.store(true, Ordering::Relaxed);
-                Err(format!("control command timed out after {REPLY_TIMEOUT:?}"))
-            }
-            // Sender dropped: the reader hit EOF or the bridge was torn down.
-            Err(RecvTimeoutError::Disconnected) => Err("control client gone".to_string()),
-        }
+        self.kill();
     }
 
-    /// Write one command line and, when the caller wants the reply, register
-    /// its waiter. The stdin lock is held across both so a command line can
-    /// never interleave with `send-keys` input bytes mid-line, and so the
-    /// sequence number matches the order the server will answer in.
-    ///
-    /// `waiter: None` is fire-and-forget: the command still consumes a reply
-    /// block and the reader still counts it, nobody is woken.
-    fn issue(&self, cmd: &str, waiter: Option<SyncSender<ReplyResult>>) -> Result<(), String> {
+    /// Write one command line, fire-and-forget: tmux still answers it with a
+    /// reply block, which the reader consumes and nobody waits on. The stdin
+    /// lock is held across the line so a command can never interleave with
+    /// `send-keys` input bytes mid-line.
+    fn issue(&self, cmd: &str) -> Result<(), String> {
         let mut guard = self
             .inner
             .stdin
@@ -316,25 +234,35 @@ impl ControlBridgeHandle {
         let Some(stdin) = guard.as_mut() else {
             return Err("control client stdin closed".to_string());
         };
-        {
-            let mut pending = self.inner.lock_pending();
-            let seq = pending.issued();
-            if let Some(tx) = waiter {
-                pending.waiters.push_back((seq, tx));
-            }
-        }
-        if let Err(e) = stdin
-            .write_all(cmd.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-        {
-            // The counter (and the queued waiter) are now one ahead of what
-            // tmux will ever answer. Latch the path off rather than unwind:
-            // a client whose stdin fails is not coming back.
-            self.inner.degraded.store(true, Ordering::Relaxed);
-            return Err(format!("control client write: {e}"));
+        let line = [cmd.as_bytes(), b"\n"].concat();
+        let deadline = Instant::now() + self.inner.write_budget;
+        if let Err(error) = bounded::write_all_before(stdin, &line, deadline) {
+            drop(guard);
+            self.abandon(&error);
+            return Err(format!("control client write: {error}"));
         }
         Ok(())
+    }
+
+    /// `%pause` notifications for this bridge's pane seen so far (tmux sends
+    /// one each time the client is paused for the pane, e.g. by
+    /// `TmuxManager::pause_control_clients`). Read it before pausing and pass
+    /// it to [`Self::delivered_past_pause`].
+    #[must_use]
+    pub fn pauses_seen(&self) -> u64 {
+        self.inner.fence.pauses.load(Ordering::SeqCst)
+    }
+
+    /// True once a `%pause` newer than `since` (a [`Self::pauses_seen`]
+    /// value) has arrived and every byte of output that preceded it has been
+    /// handed to the data sink and returned from it: everything the client
+    /// was sent before the pause has been delivered, exactly, with no quiet
+    /// period to guess at.
+    #[must_use]
+    pub fn delivered_past_pause(&self, since: u64) -> bool {
+        let fence = &self.inner.fence;
+        fence.pauses.load(Ordering::SeqCst) > since
+            && fence.delivered.load(Ordering::SeqCst) >= fence.at.load(Ordering::SeqCst)
     }
 
     /// Server-side `resize-window` over this client instead of a `tmux
@@ -342,29 +270,19 @@ impl ControlBridgeHandle {
     ///
     /// Fire-and-forget on purpose: a divider drag fires this at pointer-move
     /// rate, and waiting for the reply would put resize latency behind the
-    /// pane's `%output` backlog (see [`ControlBridgeHandle::run_command`]) —
-    /// dragging next to a pane running `yes` stalled the full
-    /// [`REPLY_TIMEOUT`]. Command order on this client's stdin is the only
-    /// guarantee the caller's grow/shrink sequencing rests on, and that
-    /// survives.
-    ///
-    /// ponytail: this gives up the `%error` → subprocess-fallback path, so a
-    /// resize tmux *refuses* (dead session) now reads as success; a failed
-    /// write still falls back. Route the reply to a background waiter if a
-    /// refusal ever needs to be acted on.
+    /// pane's `%output` backlog — the reply is parsed by the same reader that
+    /// forwards output, and that reader blocks whenever the consumer falls
+    /// behind (dragging next to a pane running `yes` once stalled for
+    /// seconds). Command order on this client's stdin is the only guarantee
+    /// the caller's sequencing rests on, and that survives. A resize tmux
+    /// *refuses* (dead session) reads as success; a failed write falls back
+    /// to the subprocess (`resize_session`).
     pub fn resize_window(&self, cols: u32, rows: u32) -> Result<(), String> {
         let cmd = format!(
             "resize-window -t {} -x {cols} -y {rows}",
             self.inner.session_id
         );
-        self.issue(&cmd, None)
-    }
-
-    /// No-op: the control client has no viewport. Pane geometry is owned by
-    /// the server-side `resize-window` the resize command already issues
-    /// (`window-size manual` on every session).
-    pub fn resize(&self, _cols: u16, _rows: u16) -> Result<(), ControlBridgeError> {
-        Ok(())
+        self.issue(&cmd)
     }
 
     /// Best-effort kill of the control client. The reader thread observes
@@ -382,26 +300,13 @@ impl ControlBridgeHandle {
     pub fn shutdown_silent(&self) {
         self.inner.suppress_exit.store(true, Ordering::SeqCst);
         // Close stdin first: a control client exits cleanly on stdin EOF,
-        // which lets tmux detach it properly before the kill races in.
-        if let Ok(mut stdin) = self.inner.stdin.lock() {
+        // which lets tmux detach it properly before the kill races in. A
+        // write holding stdin right now (tmux not reading) is not waited
+        // for: the kill ends it (`EPIPE`) and frees the lock.
+        if let Ok(mut stdin) = self.inner.stdin.try_lock() {
             let _ = stdin.take();
         }
-        self.inner.fail_pending();
         self.kill();
-    }
-}
-
-impl ControlInner {
-    /// A panicking writer must not wedge every later command — the counters
-    /// are plain integers, so the recovered state is still coherent.
-    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Pending> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Drop every waiter's sender so pending callers fail *now* rather than
-    /// sitting out [`REPLY_TIMEOUT`] on a client that is going away.
-    fn fail_pending(&self) {
-        self.lock_pending().waiters.clear();
     }
 }
 
@@ -415,7 +320,6 @@ impl Drop for ControlInner {
         if let Ok(mut stdin) = self.stdin.lock() {
             let _ = stdin.take();
         }
-        self.fail_pending();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
         }
@@ -451,7 +355,7 @@ struct PaneMeta {
 /// sees the rest — it identifies the session's own pane so live `%output` can
 /// be filtered to it (a foreign tool running `split-window` in our window,
 /// e.g. Claude Code's tmux teammate mode, must not bleed its panes' bytes
-/// into this xterm).
+/// into this terminal).
 const META_FORMAT: &str = "#{pane_id},#{alternate_on},#{cursor_x},#{cursor_y},#{cursor_flag},\
 #{keypad_cursor_flag},#{keypad_flag},#{wrap_flag},#{origin_flag},#{insert_flag},\
 #{mouse_standard_flag},#{mouse_button_flag},#{mouse_any_flag},#{mouse_sgr_flag},\
@@ -497,7 +401,7 @@ enum SyncPhase {
 /// One parsed wire event the bridge has to act on.
 #[derive(Debug, PartialEq, Eq)]
 enum ControlEvent {
-    /// Bytes for xterm — either the assembled initial replay or live,
+    /// Bytes for the terminal — either the assembled initial replay or live,
     /// unescaped `%output` data — were appended to the caller's buffer.
     /// The parser never owns a payload: the reader thread passes the batch
     /// buffer straight in, so a `%output` line costs no allocation at all
@@ -509,10 +413,12 @@ enum ControlEvent {
     /// outside tool split our one-pane session. Surfaced once so the bridge
     /// can log it; foreign panes' output is dropped either way.
     ForeignSplit,
-    /// A command's reply block closed while live — its content lines, and
-    /// whether tmux terminated it with `%error`. Block content, never pane
-    /// output: it goes to the command's waiter, not to xterm.
-    Reply { lines: Vec<Vec<u8>>, errored: bool },
+    /// A command's reply block (`send-keys`, `resize-window`, …) closed
+    /// while live. Block content, never pane output; nobody waits on it.
+    Reply,
+    /// `%pause` for the session's pane while live: tmux stopped sending its
+    /// output, and everything it sent before is ahead of this line.
+    Pause,
     /// Nothing actionable (notification we ignore, block bookkeeping, …).
     None,
 }
@@ -526,7 +432,7 @@ struct ControlParser {
     /// `%output` for any other pane is discarded: raum sessions are one
     /// window/one pane by construction, so another pane can only be a foreign
     /// split (Claude Code agent teams in tmux mode) whose bytes would
-    /// otherwise interleave into the same xterm.
+    /// otherwise interleave into the same terminal.
     lead_pane: Option<Vec<u8>>,
     /// Debounces [`ControlEvent::ForeignSplit`] to once per bridge.
     foreign_split_seen: bool,
@@ -544,7 +450,7 @@ impl ControlParser {
     }
 
     /// Feed one wire line (trailing `\n`/`\r` already stripped). Bytes for
-    /// xterm are appended to `out`; [`ControlEvent::Data`] says it grew.
+    /// the terminal are appended to `out`; [`ControlEvent::Data`] says it grew.
     fn feed_line(&mut self, line: &[u8], out: &mut Vec<u8>) -> ControlEvent {
         // Hot path: once live, essentially every line is `%output`. Test it
         // before the block/`%begin` bookkeeping so the common line costs one
@@ -593,7 +499,14 @@ impl ControlParser {
             }
             return ControlEvent::None;
         }
-        // %session-changed, %window-renamed, %pause, … — nothing raum
+        if let Some(pane) = line.strip_prefix(b"%pause ") {
+            let ours = self.lead_pane.as_deref().is_none_or(|lead| lead == pane);
+            if self.phase == SyncPhase::Live && ours {
+                return ControlEvent::Pause;
+            }
+            return ControlEvent::None;
+        }
+        // %session-changed, %window-renamed, %continue, … — nothing raum
         // consumes today.
         ControlEvent::None
     }
@@ -605,7 +518,7 @@ impl ControlParser {
             return ControlEvent::None;
         };
         let (pane, data) = (&rest[..idx], &rest[idx + 1..]);
-        // Foreign panes (see `lead_pane`) never reach xterm. Unknown lead
+        // Foreign panes (see `lead_pane`) never reach the terminal. Unknown lead
         // (meta reply errored) degrades to forwarding everything.
         if self.lead_pane.as_deref().is_some_and(|lead| lead != pane) {
             return ControlEvent::None;
@@ -655,7 +568,7 @@ impl ControlParser {
             // Live-phase blocks are command replies: the attach-time sync is
             // long done, so the only `%begin` blocks left are answers to
             // commands raum wrote on stdin (`send-keys`, `resize-window`, …).
-            SyncPhase::Live => ControlEvent::Reply { lines, errored },
+            SyncPhase::Live => ControlEvent::Reply,
         }
     }
 }
@@ -755,7 +668,7 @@ fn unescape_into(out: &mut Vec<u8>, data: &[u8]) {
     }
 }
 
-/// Build the first frame for xterm from the sync replies: viewport content
+/// Build the first frame for the terminal from the sync replies: viewport content
 /// (escape-preserving capture, trailing blank rows trimmed), an SGR reset,
 /// the pane's DECSET-style modes, and finally the cursor position. With no
 /// rendered client there is no attach repaint — this replay *is* the initial
@@ -770,9 +683,8 @@ fn assemble_replay(meta: Option<&PaneMeta>, lines: &[Vec<u8>]) -> Vec<u8> {
     let mut replay: Vec<u8> = Vec::new();
     let alt = meta.is_some_and(|m| m.alternate_on);
     if alt {
-        // Mirror `build_snapshot_replay`: flip xterm into the alternate
-        // buffer and paint the visible TUI frame there, leaving the normal
-        // buffer's scrollback untouched.
+        // Flip the terminal into the alternate buffer and paint the visible
+        // TUI frame there, leaving the normal buffer's scrollback untouched.
         replay.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
     }
     for (i, line) in lines.iter().enumerate() {
@@ -849,9 +761,9 @@ fn replay_str(buf: &mut Vec<u8>) -> impl std::fmt::Write + '_ {
 
 /// Spawn a control-mode tmux client against `session_id` and start streaming.
 ///
-/// `rows` bounds the initial viewport capture (mirrors the PTY transport's
-/// view-only snapshot — full-history replay would ship tmux's mixed-width
-/// scrollback into a fresh xterm).
+/// `rows` bounds the initial viewport capture (the visible viewport only —
+/// full-history replay would ship tmux's mixed-width scrollback into a fresh
+/// terminal).
 ///
 /// `on_data` receives coalesced frames: first the assembled initial paint,
 /// then raw pane output verbatim. `on_exit` fires once when the control
@@ -896,23 +808,41 @@ pub fn attach_via_control(
         "display-message -p -t {session_id} '{META_FORMAT}'\n\
          capture-pane -p -e -J -S {start} -E - -t {session_id}\n"
     );
-    stdin
-        .write_all(sync.as_bytes())
-        .and_then(|()| stdin.flush())
-        .map_err(|e| ControlBridgeError::Stdio(e.to_string()))?;
+    // Every write to this client is bounded (`ControlInner::write_budget`):
+    // stdin is non-blocking, and a write waits for room only so long.
+    let written = crate::fdio::set_nonblocking(stdin.as_raw_fd()).and_then(|()| {
+        bounded::write_all_before(
+            &mut stdin,
+            sync.as_bytes(),
+            Instant::now() + mgr.timeouts.call,
+        )
+    });
+    if let Err(error) = written {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ControlBridgeError::Stdio(error.to_string()));
+    }
 
     let suppress_exit = Arc::new(AtomicBool::new(false));
+    // Set by the reader once the attach is done (the parser is live).
+    let synced = Arc::new(AtomicBool::new(false));
+    let reader_synced = synced.clone();
 
-    // Reader thread: control protocol → bounded channel. Mirrors the PTY
-    // transport's reader/coalescer split so a busy WebView never stalls the
-    // pipe tmux writes into.
+    // Reader thread: control protocol → bounded channel, drained by a
+    // separate coalescer thread so a busy consumer never stalls the pipe tmux
+    // writes into.
     let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(512);
-    // Both counters start at zero *after* the two sync commands above: their
-    // reply blocks are consumed by the parser's pre-`Live` phases, so the
-    // first block the reader counts is the first command a caller issued.
-    let pending = Arc::new(Mutex::new(Pending::default()));
-    let reader_pending = pending.clone();
     let reader_session = session_id.to_string();
+    let fence = Arc::new(PauseFence::default());
+    let reader_fence = fence.clone();
+    let delivered_fence = fence.clone();
+    let mut on_data = on_data;
+    let on_data: DataSink = Box::new(move |bytes: Vec<u8>| {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let keep = on_data(bytes);
+        delivered_fence.delivered.fetch_add(len, Ordering::SeqCst);
+        keep
+    });
     std::thread::Builder::new()
         .name(format!("raum-ctl-reader-{session_id}"))
         .spawn(move || {
@@ -921,6 +851,8 @@ pub fn attach_via_control(
             let mut line: Vec<u8> = Vec::with_capacity(4096);
             let mut batch: Vec<u8> = Vec::new();
             let mut blocked_send_warned = false;
+            // Bytes handed to the coalescer so far (the `%pause` fence).
+            let mut forwarded: u64 = 0;
             loop {
                 line.clear();
                 match reader.read_until(b'\n', &mut line) {
@@ -929,7 +861,12 @@ pub fn attach_via_control(
                         while line.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
                             line.pop();
                         }
-                        match parser.feed_line(&line, &mut batch) {
+                        let event = parser.feed_line(&line, &mut batch);
+                        if parser.phase == SyncPhase::Live && !reader_synced.load(Ordering::Relaxed)
+                        {
+                            reader_synced.store(true, Ordering::Relaxed);
+                        }
+                        match event {
                             // Bytes landed in `batch`; the send decision is
                             // made below, once per read.
                             ControlEvent::Data => {}
@@ -947,11 +884,24 @@ pub fn attach_via_control(
                                      output — the lead pane will render at reduced width",
                                 );
                             }
-                            ControlEvent::Reply { lines, errored } => {
-                                reader_pending
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .complete(lines, errored);
+                            ControlEvent::Reply => {}
+                            ControlEvent::Pause => {
+                                // Everything before the pause goes out now;
+                                // the fence is where it ends.
+                                if !batch.is_empty() {
+                                    let len = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                                    if !forward_chunk(
+                                        &data_tx,
+                                        std::mem::take(&mut batch),
+                                        &reader_session,
+                                        &mut blocked_send_warned,
+                                    ) {
+                                        break;
+                                    }
+                                    forwarded += len;
+                                }
+                                reader_fence.at.store(forwarded, Ordering::SeqCst);
+                                reader_fence.pauses.fetch_add(1, Ordering::SeqCst);
                             }
                             ControlEvent::None => {}
                         }
@@ -967,14 +917,17 @@ pub fn attach_via_control(
                         // stall ever shows up.
                         if !batch.is_empty()
                             && (batch.len() >= BATCH_BYTES || reader.buffer().is_empty())
-                            && !forward_chunk(
+                        {
+                            let len = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                            if !forward_chunk(
                                 &data_tx,
                                 std::mem::take(&mut batch),
                                 &reader_session,
                                 &mut blocked_send_warned,
-                            )
-                        {
-                            break;
+                            ) {
+                                break;
+                            }
+                            forwarded += len;
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -992,13 +945,6 @@ pub fn attach_via_control(
             if !batch.is_empty() {
                 let _ = forward_chunk(&data_tx, batch, &reader_session, &mut blocked_send_warned);
             }
-            // No further replies can arrive: fail anyone still waiting rather
-            // than leave them to time out.
-            reader_pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .waiters
-                .clear();
             // Drop `data_tx` so the coalescer thread observes channel close.
         })
         .map_err(|e| ControlBridgeError::Spawn(e.to_string()))?;
@@ -1015,25 +961,34 @@ pub fn attach_via_control(
         })
         .map_err(|e| ControlBridgeError::Spawn(e.to_string()))?;
 
+    let child = Arc::new(Mutex::new(child));
     let inner = Arc::new(ControlInner {
         session_id: session_id.to_string(),
         stdin: Mutex::new(Some(stdin)),
-        child: Mutex::new(child),
+        child: child.clone(),
         suppress_exit: suppress_exit.clone(),
-        pending,
-        degraded: AtomicBool::new(false),
+        fence,
+        write_budget: mgr.timeouts.call,
     });
 
     // Waiter thread: polls `try_wait` (the kill path needs the child mutex,
     // so a blocking `wait` would deadlock it) and reports the exit code.
-    let waiter_inner = inner.clone();
+    let waiter_child = child;
+    let waiter_suppress = suppress_exit;
     let waiter_session = session_id.to_string();
+    // A client still short of its attach (greeting, pane metadata, first
+    // capture) after the manager's attach budget is killed: the bridge then
+    // reports its exit like any other lost client (`on_exit`,
+    // `terminal:bridge-lost`), so the pane can try again, instead of a
+    // bridge that silently never delivers.
+    let attach_budget = mgr.timeouts.attach;
+    let attach_deadline = Instant::now() + attach_budget;
     std::thread::Builder::new()
         .name(format!("raum-ctl-waiter-{session_id}"))
         .spawn(move || {
             let exit = loop {
                 {
-                    let Ok(mut child) = waiter_inner.child.lock() else {
+                    let Ok(mut child) = waiter_child.lock() else {
                         break -1;
                     };
                     match child.try_wait() {
@@ -1041,10 +996,20 @@ pub fn attach_via_control(
                         Ok(None) => {}
                         Err(_) => break -1,
                     }
+                    // A hung attach is bounded: kill the client, and the next
+                    // poll reports its exit.
+                    if !synced.load(Ordering::Relaxed) && Instant::now() >= attach_deadline {
+                        tracing::warn!(
+                            session_id = %waiter_session,
+                            "control bridge: attach did not finish within {attach_budget:?}; \
+                             killing the client",
+                        );
+                        let _ = child.kill();
+                    }
                 }
                 std::thread::sleep(EXIT_POLL_INTERVAL);
             };
-            let silenced = waiter_inner.suppress_exit.load(Ordering::SeqCst);
+            let silenced = waiter_suppress.load(Ordering::SeqCst);
             tracing::debug!(
                 session_id = %waiter_session,
                 exit,
@@ -1060,12 +1025,12 @@ pub fn attach_via_control(
     Ok(ControlBridgeHandle { inner })
 }
 
-/// `try_send` first, blocking `send` on a full channel — same no-drop
-/// discipline as the PTY reader. Returns `false` when the coalescer is gone.
+/// `try_send` first, blocking `send` on a full channel — never drops a
+/// chunk. Returns `false` when the coalescer is gone.
 ///
 /// `warned` is the reader thread's one-shot latch: a saturated channel stays
 /// saturated for the whole burst, so warning per blocked send would emit
-/// thousands of identical lines. Mirrors `pty_bridge`'s `blocked_send_warned`.
+/// thousands of identical lines.
 fn forward_chunk(
     tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     bytes: Vec<u8>,
@@ -1098,7 +1063,6 @@ fn forward_chunk(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::Receiver;
 
     use super::*;
 
@@ -1251,6 +1215,22 @@ mod tests {
         );
     }
 
+    /// `%pause` for the session's own pane, once live, is the drain fence;
+    /// another pane's, or one before the handshake ended, is not.
+    #[test]
+    fn pause_of_the_lead_pane_is_surfaced_when_live() {
+        let mut p = ControlParser::new();
+        assert_eq!(
+            line(&mut p, "%pause %0"),
+            ControlEvent::None,
+            "not live yet"
+        );
+        drive_to_live(&mut p, META_SHELL, &["x"]);
+        assert_eq!(line(&mut p, "%pause %0"), ControlEvent::Pause);
+        assert_eq!(line(&mut p, "%pause %7"), ControlEvent::None);
+        assert_eq!(line(&mut p, "%continue %0"), ControlEvent::None);
+    }
+
     #[test]
     fn exit_notification_is_surfaced() {
         let mut p = ControlParser::new();
@@ -1268,7 +1248,7 @@ mod tests {
             feed(&mut p, "%output %0 lead"),
             (ControlEvent::Data, b"lead".to_vec())
         );
-        // A teammate pane from a foreign split-window must not reach xterm.
+        // A teammate pane from a foreign split-window must not reach the terminal.
         assert_eq!(
             feed(&mut p, "%output %7 intruder"),
             (ControlEvent::None, Vec::new())
@@ -1335,17 +1315,11 @@ mod tests {
         // block content — the hot path must not steal it.
         assert_eq!(line(&mut p, "%output %0 not-live"), ControlEvent::None);
         let (ev, out_end) = feed(&mut p, "%end 2 3 1");
-        assert_eq!(
-            ev,
-            ControlEvent::Reply {
-                lines: vec![b"%output %0 not-live".to_vec()],
-                errored: false,
-            }
-        );
-        // Reply content is the waiter's, never xterm's.
+        assert_eq!(ev, ControlEvent::Reply);
+        // Reply content is never the terminal's.
         assert!(
             out.is_empty() && out_end.is_empty(),
-            "reply leaked to xterm"
+            "reply leaked to the terminal"
         );
         assert_eq!(
             feed(&mut p, "%output %0 after"),
@@ -1354,80 +1328,7 @@ mod tests {
         // `%error` terminates a reply block just the same.
         assert_eq!(line(&mut p, "%begin 2 4 1"), ControlEvent::None);
         assert_eq!(line(&mut p, "can't find window: nope"), ControlEvent::None);
-        assert_eq!(
-            line(&mut p, "%error 2 4 1"),
-            ControlEvent::Reply {
-                lines: vec![b"can't find window: nope".to_vec()],
-                errored: true,
-            }
-        );
-    }
-
-    /// Register a waiter the way [`ControlBridgeHandle::issue`] does.
-    fn wait_for(p: &mut Pending) -> Receiver<ReplyResult> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let seq = p.issued();
-        p.waiters.push_back((seq, tx));
-        rx
-    }
-
-    /// tmux answers a control client's commands in order, so the Nth reply
-    /// block belongs to the Nth command written — *including* the `send-keys`
-    /// lines the keystroke path writes, which nobody waits on. Miscounting
-    /// those hands a keystroke's empty reply to a resize waiter.
-    #[test]
-    fn replies_wake_the_command_that_asked_in_issue_order() {
-        let mut p = Pending::default();
-        assert_eq!(
-            p.issued(),
-            1,
-            "a keystroke send-keys still consumes a reply"
-        );
-        let rx = wait_for(&mut p);
-        let later = wait_for(&mut p);
-
-        p.complete(Vec::new(), false); // the send-keys reply
-        assert!(matches!(
-            rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-        p.complete(vec![b"80x24".to_vec()], false);
-        assert_eq!(rx.try_recv().expect("reply"), Ok(vec![b"80x24".to_vec()]));
-        assert!(matches!(
-            later.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ));
-        p.complete(Vec::new(), false);
-        assert_eq!(later.try_recv().expect("reply"), Ok(Vec::new()));
-    }
-
-    #[test]
-    fn error_replies_carry_the_server_message() {
-        let mut p = Pending::default();
-        let rx = wait_for(&mut p);
-        p.complete(vec![b"can't find window: nope".to_vec()], true);
-        assert_eq!(
-            rx.try_recv().expect("reply"),
-            Err("can't find window: nope".to_string())
-        );
-        // An empty `%error` body must still read as a failure, never as Ok.
-        let rx = wait_for(&mut p);
-        p.complete(Vec::new(), true);
-        assert!(rx.try_recv().expect("reply").is_err());
-    }
-
-    /// Teardown (reader EOF, `shutdown_silent`, drop) drops the senders, so a
-    /// caller blocked in `recv_timeout` fails at once instead of hanging out
-    /// the full `REPLY_TIMEOUT` while the app is quitting.
-    #[test]
-    fn teardown_fails_pending_waiters_immediately() {
-        let mut p = Pending::default();
-        let rx = wait_for(&mut p);
-        p.waiters.clear();
-        assert!(matches!(
-            rx.recv_timeout(Duration::ZERO),
-            Err(RecvTimeoutError::Disconnected)
-        ));
+        assert_eq!(line(&mut p, "%error 2 4 1"), ControlEvent::Reply);
     }
 
     /// `tmux` missing → the end-to-end tests below have nothing to talk to.
@@ -1444,6 +1345,56 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         format!("raum-{tag}-{}-{nanos}", std::process::id())
+    }
+
+    /// Kills the test's server however the test ends. Declare it before the
+    /// bridge, so the bridge (and with it the control client) goes first.
+    struct KillServerOnDrop(TmuxManager);
+
+    impl Drop for KillServerOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill_server();
+        }
+    }
+
+    /// Dropping the last handle must kill the control client, with nothing
+    /// else asking it to go. A client left behind outlives the process, and a
+    /// server told to exit waits for it forever when its output is backed up.
+    #[test]
+    fn dropping_the_last_handle_kills_the_control_client() {
+        if no_tmux() {
+            return;
+        }
+        let mgr = TmuxManager::with_socket(test_socket("ctldrop"));
+        let _server = KillServerOnDrop(mgr.clone());
+        let session = "ctldrop-1";
+        mgr.new_session(session, std::path::Path::new("/tmp"), None, Some((80, 24)))
+            .expect("new_session");
+        let bridge = attach_via_control(
+            &mgr,
+            session,
+            24,
+            Box::new(|_| true),
+            Box::new(|_| panic!("a dropped bridge reports no exit")),
+        )
+        .expect("attach_via_control");
+        let clients = || {
+            mgr.seed_target(session)
+                .ok()
+                .flatten()
+                .map_or(0, |target| target.control_clients.len())
+        };
+        let wait_for = |want: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while clients() != want && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            clients()
+        };
+        assert_eq!(wait_for(1), 1, "the control client never attached");
+
+        drop(bridge);
+        assert_eq!(wait_for(0), 0, "the control client outlived its bridge");
     }
 
     /// `resize_window` doesn't wait for tmux's reply, so the new geometry
@@ -1470,21 +1421,21 @@ mod tests {
     /// resize latency behind the pane's *output* pipeline. The reply is parsed
     /// by the same reader thread that pushes `%output` downstream, so a
     /// consumer that stops draining wedges that thread in `forward_chunk`'s
-    /// blocking send and *no* reply can be parsed until it moves — the resize
-    /// then sat out the full [`REPLY_TIMEOUT`] with the caller's per-session
-    /// lock held, and a divider drag next to a pane running `yes` visibly
-    /// stopped following the pointer.
+    /// blocking send and *no* reply can be parsed until it moves — a resize
+    /// that waited sat out a two-second reply timeout with the caller's
+    /// per-session lock held, and a divider drag next to a pane running `yes`
+    /// visibly stopped following the pointer.
     ///
-    /// The test stalls the sink for longer than [`REPLY_TIMEOUT`] while the
-    /// pane floods, so the split is unambiguous: fire-and-forget returns in
-    /// microseconds, waiting cannot return in under two seconds. Skipped
-    /// without `tmux`.
+    /// The test stalls the sink for four seconds while the pane floods, so
+    /// the split is unambiguous: fire-and-forget returns in microseconds.
+    /// Skipped without `tmux`.
     #[test]
     fn resize_does_not_wait_behind_a_stalled_output_consumer() {
         if no_tmux() {
             return;
         }
         let mgr = TmuxManager::with_socket(test_socket("ctlflood"));
+        let _server = KillServerOnDrop(mgr.clone());
         let session = "ctlflood-1";
         mgr.new_session(session, std::path::Path::new("/tmp"), None, Some((80, 24)))
             .expect("new_session");
@@ -1500,7 +1451,7 @@ mod tests {
                 seen.fetch_add(b.len(), Ordering::Relaxed);
                 // Chronically slow, then fully stalled on demand.
                 let nap = if stalling.load(Ordering::Relaxed) {
-                    REPLY_TIMEOUT * 2
+                    Duration::from_secs(4)
                 } else {
                     Duration::from_millis(50)
                 };
@@ -1542,22 +1493,20 @@ mod tests {
             wait_for_size(&mgr, session, (100, 30)),
             "fire-and-forget resize never applied"
         );
-
-        drop(bridge);
-        let _ = mgr.kill_server();
     }
 
     /// End-to-end against a real server: a `resize-window` issued over the
-    /// live control connection must complete (no subprocess, no timeout),
-    /// actually resize the window, and leave the pane streaming afterwards —
-    /// the command path shares stdin with `send-keys` and the reply block
-    /// shares the reader with `%output`. Skipped without `tmux`.
+    /// live control connection must actually resize the window and leave the
+    /// pane streaming afterwards — the command path shares stdin with
+    /// `send-keys` and the reply block shares the reader with `%output`.
+    /// Skipped without `tmux`.
     #[test]
     fn resize_window_over_the_control_client_completes_and_keeps_streaming() {
         if no_tmux() {
             return;
         }
         let mgr = TmuxManager::with_socket(test_socket("ctlcmd"));
+        let _server = KillServerOnDrop(mgr.clone());
         let session = "ctlcmd-1";
         mgr.new_session(session, std::path::Path::new("/tmp"), None, Some((80, 24)))
             .expect("new_session");
@@ -1594,15 +1543,15 @@ mod tests {
         }
         assert!(seen, "pane stopped streaming after a control command");
 
-        // A command tmux refuses maps to Err with its message, and the client
-        // stays usable afterwards.
-        let err = bridge
-            .run_command("resize-window -t raum-no-such-session -x 10 -y 10")
-            .expect_err("tmux should refuse an unknown target");
-        assert!(err.contains("session") || err.contains("find"), "{err}");
+        // A command tmux refuses (its `%error` reply is consumed like any
+        // other) leaves the client usable.
+        bridge
+            .issue("resize-window -t raum-no-such-session -x 10 -y 10")
+            .expect("written");
         bridge.resize_window(90, 26).expect("client still usable");
-
-        drop(bridge);
-        let _ = mgr.kill_server();
+        assert!(
+            wait_for_size(&mgr, session, (90, 26)),
+            "the client stopped taking commands after a refused one"
+        );
     }
 }

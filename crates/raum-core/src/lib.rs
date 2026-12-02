@@ -6,7 +6,6 @@ pub mod agent_state;
 pub mod config;
 pub mod config_io;
 pub mod harness;
-pub mod layout;
 pub mod logging;
 pub mod paths;
 pub mod prereqs;
@@ -16,6 +15,8 @@ pub mod session_ref;
 pub mod sigil;
 pub mod snapshot_store;
 pub mod store;
+pub mod suggested_commands;
+pub mod worktree_setup;
 
 pub use harness::{ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter};
 // Note: `EventStreamParser` (the Codex stdout parser that lived here) was
@@ -32,9 +33,8 @@ pub use agent::{
 pub use agent_state::{AgentStateChanged, AgentStateMachine, HookEvent, resolve_silence_threshold};
 pub use config::{
     BranchPrefixMode, Config, DEFAULT_HOOK_TIMEOUT_SECS, EffectiveProjectConfig, GateReviewer,
-    GateRole, HydrationManifest, Keybindings, ProjectConfig, PullRequestsConfig, QuickfireHistory,
-    RaumToml, RenderingConfig, ReviewGateConfig, SessionState, TrackedSession, WorktreeConfig,
-    WorktreeHooks,
+    GateRole, HydrationManifest, HydrationMode, Keybindings, ProjectConfig, PullRequestsConfig,
+    RaumToml, ReviewGateConfig, SessionState, TrackedSession, WorktreeConfig, WorktreeHooks,
 };
 pub use harness::{
     NotificationEvent, NotificationKind, PermissionRequestId, Reliability, SourceId,

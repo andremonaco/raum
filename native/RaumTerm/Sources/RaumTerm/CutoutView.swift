@@ -6,8 +6,8 @@ import AppKit
 /// that should cover them would be hidden behind them. The frontend reports
 /// the rectangles such overlays occupy; this view stops drawing there (a layer
 /// mask) and stops taking clicks there (`hitTest`), so the overlay is both
-/// visible and usable while the rest stays live. Used per terminal pane and,
-/// as the root of the native grid, for the whole grid.
+/// visible and usable while the rest stays live. The native grid's root view
+/// (`GridView`) is one, so overlays apply to the whole grid.
 ///
 /// Must not be flipped: the overlay rectangles are converted from the web's
 /// top-left origin to AppKit's bottom-left one here.
@@ -41,8 +41,6 @@ class CutoutView: NSView {
         NSRect(x: rect.minX, y: bounds.height - rect.minY - rect.height,
                width: rect.width, height: rect.height)
     }
-
-    var hasOverlays: Bool { !holes.isEmpty || !veilRects.isEmpty }
 
     /// `rects` come from web layout: origin top-left of this view.
     func setOverlays(holes topLeftHoles: [NSRect], veils: [(rect: NSRect, color: CGColor)]) {

@@ -78,6 +78,13 @@ export async function worktreeListDir(worktreePath: string, relPath: string): Pr
   return invoke<DirEntry[]>("worktree_list_dir", { worktreePath, relPath });
 }
 
+/** Tell the working-tree watcher which directory levels of a worktree the
+ *  file browser has loaded (root is `""`); only changes inside those are sent
+ *  back as `worktree-fs-changed`. An empty list means the browser is gone. */
+export async function worktreeFsBrowse(worktreePath: string, dirs: string[]): Promise<void> {
+  await invoke("worktree_fs_browse", { path: worktreePath, dirs });
+}
+
 /** Wrap a string in POSIX single quotes, escaping embedded single quotes.
  *  Exported for unit tests. */
 export function shellQuote(s: string): string {

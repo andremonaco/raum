@@ -19,6 +19,8 @@ frontend/dist/
 frontend/.vite/
 .vite/
 frontend/coverage/
+# written by `tsc -b` in `bun run build`
+frontend/tsconfig.tsbuildinfo
 
 # Tauri
 src-tauri/target/
@@ -46,6 +48,14 @@ bun.lockb
 .prek/
 .raum/
 
-# Swift build output of the native terminal library (spike)
+# Swift build output of the native terminal library. Package.resolved is
+# committed: it pins the Swift dependencies so CI builds what was tested.
 native/RaumTerm/.build/
-native/RaumTerm/Package.resolved
+# Ghostty built from source (`task native:ghostty`): the pinned Zig, the
+# sources, Zig's caches and the local libghostty-spm package with the built
+# GhosttyKit.xcframework. Rebuilt from native/ghostty/pins.env, never committed.
+native/ghostty/.build/
+
+# Python bytecode (the build runs its scripts with -B; this catches the rest)
+__pycache__/
+*.pyc

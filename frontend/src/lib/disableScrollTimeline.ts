@@ -6,7 +6,7 @@
  * With the API present, OverlayScrollbars positions each thumb through a
  * scroll-driven WAAPI animation whose end keyframe is
  * `translateY(calc(-100% + 100cqh))`, created once and never refreshed. WebKit
- * (WKWebView / WebKitGTK) resolves that keyframe when the animation is created,
+ * (WKWebView) resolves that keyframe when the animation is created,
  * so once the track or the thumb changes size afterwards (worktree rows
  * loading in below the open tab, the change list growing) the thumb's travel
  * is stale and it stops short of the bottom of the rail.

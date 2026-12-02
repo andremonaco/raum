@@ -21,8 +21,10 @@ import {
   HYDRATION_CHOICE_META,
   type FileTreeNode,
   type HydrationChoice,
+  type HydrationLeftOutReason,
 } from "./hydration-file-tree";
 import { UnlinkProjectModal } from "./unlink-project-modal";
+import { WorktreeSetupSection } from "./worktree-setup-section";
 import { Dynamic } from "solid-js/web";
 
 interface WorktreeHooksDto {
@@ -41,7 +43,7 @@ interface EffectiveProjectDto {
   rootPath: string;
   inRepoSettings: boolean;
   hasRaumToml: boolean;
-  hydration: { copy: string[]; symlink: string[] };
+  hydration: { mode: HydrationMode; copy: string[]; symlink: string[]; exclude: string[] };
   worktree: {
     pathStrategy: PathStrategy;
     pathPattern: string;
@@ -49,6 +51,13 @@ interface EffectiveProjectDto {
     branchPrefixCustom: string | null;
     hooks: WorktreeHooksDto;
   };
+}
+
+type HydrationMode = "auto" | "manual";
+
+/** The part of `worktree_preview_manifest` the dialog needs. */
+interface HydrationPreview {
+  leftOut: { path: string; reason: HydrationLeftOutReason }[];
 }
 
 const DEFAULT_HOOK_TIMEOUT_SECS = 300;
@@ -67,15 +76,27 @@ interface LegendCard {
   example: string;
 }
 
-const HYDRATION_LEGEND: LegendCard[] = [
-  { choice: "copy", tagline: "Duplicate per worktree", example: ".env" },
-  { choice: "symlink", tagline: "Shared across worktrees", example: "node_modules" },
-  { choice: "none", tagline: "Not present", example: "—" },
+const HYDRATION_LEGEND: Record<HydrationMode, LegendCard[]> = {
+  auto: [
+    { choice: "copy", tagline: "Own copy, shares disk until changed", example: "the default" },
+    { choice: "symlink", tagline: "One folder for all worktrees", example: "a shared cache" },
+    { choice: "none", tagline: "Left out", example: "scratch files" },
+  ],
+  manual: [
+    { choice: "copy", tagline: "Duplicate per worktree", example: ".env" },
+    { choice: "symlink", tagline: "Shared across worktrees", example: "node_modules" },
+    { choice: "none", tagline: "Not present", example: "—" },
+  ],
+};
+
+const HYDRATION_MODES: { mode: HydrationMode; label: string }[] = [
+  { mode: "auto", label: "Automatic" },
+  { mode: "manual", label: "Manual" },
 ];
 
-const HydrationLegend: Component = () => (
+const HydrationLegend: Component<{ mode: HydrationMode }> = (props) => (
   <div class="grid shrink-0 grid-cols-3 gap-2">
-    <For each={HYDRATION_LEGEND}>
+    <For each={HYDRATION_LEGEND[props.mode]}>
       {(card) => {
         const meta = HYDRATION_CHOICE_META[card.choice];
         return (
@@ -105,8 +126,15 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
   const [sigilOverride, setSigilOverride] = createSignal<string | null>(null);
   const [copyPaths, setCopyPaths] = createSignal<string[]>([]);
   const [symlinkPaths, setSymlinkPaths] = createSignal<string[]>([]);
+  const [excludePaths, setExcludePaths] = createSignal<string[]>([]);
+  const [hydrationMode, setHydrationMode] = createSignal<HydrationMode>("auto");
   const [preCreateHook, setPreCreateHook] = createSignal("");
   const [postCreateHook, setPostCreateHook] = createSignal("");
+  const [postCreateEdited, setPostCreateEdited] = createSignal(false);
+  const editPostCreateHook = (value: string) => {
+    setPostCreateEdited(true);
+    setPostCreateHook(value);
+  };
   const [hookTimeoutSecs, setHookTimeoutSecs] = createSignal(DEFAULT_HOOK_TIMEOUT_SECS);
   const [saving, setSaving] = createSignal(false);
   const [error, setError] = createSignal<string | undefined>(undefined);
@@ -128,6 +156,20 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
     },
   );
 
+  // Which gitignored paths automatic hydration leaves out by itself (other
+  // worktrees, Python virtual environments), so the tree can show them as such.
+  const [hydrationPreview] = createResource(
+    () => (props.open ? props.project.slug : null),
+    async (slug) => {
+      if (!slug) return null;
+      try {
+        return await invoke<HydrationPreview>("worktree_preview_manifest", { projectSlug: slug });
+      } catch {
+        return null;
+      }
+    },
+  );
+
   createEffect(() => {
     const eff = effective();
     if (eff) {
@@ -136,8 +178,11 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
       setSigilOverride(null);
       setCopyPaths([...eff.hydration.copy]);
       setSymlinkPaths([...eff.hydration.symlink]);
+      setExcludePaths([...(eff.hydration.exclude ?? [])]);
+      setHydrationMode(eff.hydration.mode ?? "auto");
       setPreCreateHook(eff.worktree.hooks.preCreate ?? "");
       setPostCreateHook(eff.worktree.hooks.postCreate ?? "");
+      setPostCreateEdited(false);
       setHookTimeoutSecs(eff.worktree.hooks.timeoutSecs);
     }
   });
@@ -164,17 +209,20 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
     setSigilOverride(glyph);
   }
 
-  function handleHydrationToggle(path: string, choice: HydrationChoice) {
-    if (choice === "copy") {
-      setCopyPaths((prev) => [...new Set([...prev, path])]);
-      setSymlinkPaths((prev) => prev.filter((p) => p !== path));
-    } else if (choice === "symlink") {
-      setSymlinkPaths((prev) => [...new Set([...prev, path])]);
-      setCopyPaths((prev) => prev.filter((p) => p !== path));
-    } else {
-      setCopyPaths((prev) => prev.filter((p) => p !== path));
-      setSymlinkPaths((prev) => prev.filter((p) => p !== path));
-    }
+  function handleHydrationToggle(
+    path: string,
+    choice: HydrationChoice,
+    defaultChoice: HydrationChoice,
+  ) {
+    const without = (prev: string[]) => prev.filter((p) => p !== path);
+    setCopyPaths(without);
+    setSymlinkPaths(without);
+    setExcludePaths(without);
+    // Only a choice that differs from what the path gets anyway is stored.
+    if (choice === defaultChoice) return;
+    if (choice === "copy") setCopyPaths((prev) => [...prev, path]);
+    else if (choice === "symlink") setSymlinkPaths((prev) => [...prev, path]);
+    else setExcludePaths((prev) => [...prev, path]);
   }
 
   async function save() {
@@ -204,8 +252,15 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
           slug: props.project.slug,
           color: color(),
           ...(override !== null ? { sigil: override } : {}),
-          hydration: { copy: copyPaths(), symlink: symlinkPaths() },
-          ...(worktreePayload ? { worktree: worktreePayload } : {}),
+          hydration: {
+            mode: hydrationMode(),
+            copy: copyPaths(),
+            symlink: symlinkPaths(),
+            exclude: excludePaths(),
+          },
+          ...(worktreePayload
+            ? { worktree: worktreePayload, preservePostCreateHook: !postCreateEdited() }
+            : {}),
         },
       });
       upsertProject(updated);
@@ -321,6 +376,17 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
                   </button>
                 </section>
 
+                {/* Setup script — written by an agent, approved here */}
+                <WorktreeSetupSection
+                  slug={props.project.slug}
+                  open={props.open}
+                  onApproved={(value) => {
+                    setPostCreateHook(value);
+                    setPostCreateEdited(false);
+                  }}
+                  onError={setError}
+                />
+
                 {/* Setup hooks — executable scripts run around worktree creation */}
                 <section class="flex flex-col gap-3">
                   <h4 class="text-xs font-medium text-muted-foreground">Setup hooks</h4>
@@ -361,13 +427,13 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
                         class="flex-1 min-w-0 rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground focus:border-ring focus:outline-none"
                         placeholder="scripts/post-worktree.sh"
                         value={postCreateHook()}
-                        onInput={(e) => setPostCreateHook(e.currentTarget.value)}
+                        onInput={(e) => editPostCreateHook(e.currentTarget.value)}
                       />
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        onClick={() => void pickHookScript(setPostCreateHook)}
+                        onClick={() => void pickHookScript(editPostCreateHook)}
                       >
                         …
                       </Button>
@@ -398,14 +464,52 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
             {/* RIGHT — hydration (full height) */}
             <div class="flex min-w-0 flex-1 flex-col gap-3 overflow-hidden p-5">
               <div class="shrink-0">
-                <h4 class="text-xs font-medium text-foreground">Hydration</h4>
+                <div class="flex items-center justify-between gap-3">
+                  <h4 class="text-xs font-medium text-foreground">Hydration</h4>
+                  <div
+                    class="flex rounded-md bg-background p-0.5 ring-1 ring-white/5"
+                    role="radiogroup"
+                    aria-label="Hydration mode"
+                  >
+                    <For each={HYDRATION_MODES}>
+                      {(option) => (
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={hydrationMode() === option.mode}
+                          class="rounded px-2 py-0.5 text-[11px] transition-colors"
+                          classList={{
+                            "bg-muted text-foreground": hydrationMode() === option.mode,
+                            "text-muted-foreground hover:text-foreground":
+                              hydrationMode() !== option.mode,
+                          }}
+                          onClick={() => setHydrationMode(option.mode)}
+                          data-testid={`hydration-mode-${option.mode}`}
+                        >
+                          {option.label}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
                 <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                  New worktrees only get tracked files. Tag gitignored paths below so essentials
-                  follow along.
+                  <Show
+                    when={hydrationMode() === "auto"}
+                    fallback={
+                      <>
+                        New worktrees only get tracked files. Tag gitignored paths below so
+                        essentials follow along.
+                      </>
+                    }
+                  >
+                    New worktrees get every gitignored path — dependencies, build output, env files
+                    — as a copy that takes no extra disk until it changes. Nothing to set up; change
+                    single paths below if you need to.
+                  </Show>
                 </p>
               </div>
 
-              <HydrationLegend />
+              <HydrationLegend mode={hydrationMode()} />
 
               {/* Tree fills the remaining column height */}
               <div class="min-h-0 flex-1">
@@ -416,8 +520,11 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
                   <HydrationFileTree
                     nodes={gitignoreTree() ?? []}
                     slug={props.project.slug}
+                    auto={hydrationMode() === "auto"}
                     copyPaths={copyPaths()}
                     symlinkPaths={symlinkPaths()}
+                    excludePaths={excludePaths()}
+                    leftOut={hydrationPreview()?.leftOut ?? []}
                     onToggle={handleHydrationToggle}
                     class="h-full"
                   />

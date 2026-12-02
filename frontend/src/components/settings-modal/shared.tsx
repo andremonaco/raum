@@ -9,8 +9,6 @@ import {
   refreshNotificationAuthorization,
 } from "../../lib/notificationCenter";
 
-import { linuxNotificationServiceUnavailable } from "./utils";
-
 // ---------------------------------------------------------------------------
 // Permission status badge
 // ---------------------------------------------------------------------------
@@ -18,16 +16,12 @@ import { linuxNotificationServiceUnavailable } from "./utils";
 export const PermissionBadge: Component = () => {
   const label = () => {
     if (notificationDevMode()) return "Dev build";
-    if (linuxNotificationServiceUnavailable()) return "Unavailable";
     const s = permissionState();
     return s === "granted" ? "Granted" : s === "denied" ? "Denied" : "Not set";
   };
   const color = () => {
     if (notificationDevMode()) {
       return "bg-muted text-muted-foreground hover:bg-muted/70";
-    }
-    if (linuxNotificationServiceUnavailable()) {
-      return "bg-warning/15 text-warning hover:bg-warning/25";
     }
     const s = permissionState();
     return s === "granted"

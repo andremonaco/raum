@@ -141,12 +141,6 @@ export function hydrateActiveWorktreeScopes(scopes: Record<string, string>): voi
   }
 }
 
-/** Legacy reader — returns the pinned worktree path, or `undefined` when "all". */
-export function getActiveWorktree(projectSlug: string): string | undefined {
-  const scope = activeWorktreeStore.byProject[projectSlug];
-  return scope?.mode === "worktree" ? scope.path : undefined;
-}
-
 /**
  * Does a pane with `worktreeId` match the current scope? `mainPath` is the
  * project's root/main-worktree path — panes spawned before the worktree-id
@@ -271,11 +265,6 @@ export async function refreshWorktreeStatuses(
   } finally {
     setStatusLoading(initialTargets, false);
   }
-}
-
-export async function refreshWorktreeStatus(path: string): Promise<WorktreeStatus> {
-  const statuses = await refreshWorktreeStatuses([path]);
-  return statuses[path] ?? worktreeStatusByPath()[path] ?? EMPTY_WORKTREE_STATUS;
 }
 
 export function clearWorktreeListCache(projectSlug: string): void {

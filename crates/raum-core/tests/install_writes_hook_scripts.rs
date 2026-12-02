@@ -18,8 +18,6 @@
 //! `opencode` on `$PATH`). We downgrade to asserting every action that
 //! is not `AssertBinary` or `RemoveManagedJsonEntries` applied cleanly.
 
-#![cfg(unix)]
-
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 

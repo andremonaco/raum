@@ -2,7 +2,7 @@
 //!
 //! Exposes:
 //!
-//! * `set_dock_badge(count)` — set / clear the dock or taskbar badge count.
+//! * `set_dock_badge(count)` — set / clear the dock badge count.
 //!   Called from the frontend notification center whenever the cross-project
 //!   `waiting` agent total changes.
 //! * `notifications_focus_main` — bring the raum main window back to the
@@ -12,13 +12,12 @@
 //!   one-time in-app banner has been rendered (§11.4). Reading the field is
 //!   covered by the existing `config_get` command.
 //! * `notifications_list_system_sounds` — enumerate the OS-bundled alert
-//!   sounds (macOS `/System/Library/Sounds`, Linux freedesktop) so the
-//!   settings dropdown can populate without bundling any audio.
+//!   sounds (`/System/Library/Sounds`) so the settings dropdown can populate
+//!   without bundling any audio.
 //! * `notifications_play_sound` — fire-and-forget playback of a sound
-//!   file using the OS-standard event-sound player (`afplay` on macOS,
-//!   `canberra-gtk-play` / `paplay` on Linux). These APIs are designed
-//!   to mix with other audio, so they don't pause Spotify / Music the
-//!   way an in-webview `<audio>` element does.
+//!   file using the OS event-sound player (`afplay`), which is designed to
+//!   mix with other audio, so it doesn't pause Spotify / Music the way an
+//!   in-webview `<audio>` element does.
 
 use std::process::Command as ProcessCommand;
 
@@ -67,7 +66,7 @@ pub fn notifications_mark_hint_shown(
 
 /// §11 — persist user notification preferences from the settings modal.
 /// Updates `notify_on_waiting`, `notify_on_done`, the banner master switch,
-/// the optional sound path, and the dock/taskbar `badge_mode` atomically in a
+/// the optional sound path, and the dock `badge_mode` atomically in a
 /// single config write.
 #[tauri::command(async)]
 pub fn config_set_notifications(
@@ -101,73 +100,50 @@ pub struct SystemSound {
     pub path: String,
 }
 
-/// Directories scanned for OS-bundled alert sounds, in priority order. The
-/// first directory that yields any matching files wins so we don't mix
-/// macOS's curated set with anything weird sitting in `/usr/share/sounds`.
-fn system_sound_dirs() -> &'static [&'static str] {
-    #[cfg(target_os = "macos")]
-    {
-        &["/System/Library/Sounds"]
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        &["/usr/share/sounds/freedesktop/stereo"]
-    }
-    #[cfg(not(unix))]
-    {
-        &[]
-    }
-}
+/// Directory holding the OS-bundled alert sounds.
+const SYSTEM_SOUND_DIR: &str = "/System/Library/Sounds";
 
-/// File extensions considered audio. AIFF for macOS system sounds, OGA/OGG
-/// for freedesktop sounds, plus the common formats users are likely to drop
-/// in via the "Custom path" escape hatch.
-const AUDIO_EXTENSIONS: &[&str] = &["aiff", "aif", "oga", "ogg", "wav", "mp3", "flac", "m4a"];
+/// File extensions considered audio: AIFF for the system sounds, plus the
+/// other formats `afplay` plays.
+const AUDIO_EXTENSIONS: &[&str] = &["aiff", "aif", "wav", "mp3", "flac", "m4a"];
 
 /// §11.5 — list OS-bundled alert sounds for the settings dropdown. Returns an
-/// empty `Vec` on platforms without a known sound directory; the caller is
+/// empty `Vec` when the sound directory cannot be read; the caller is
 /// expected to gracefully degrade to the "None" / "Custom path" options.
 #[tauri::command(async)]
 pub fn notifications_list_system_sounds() -> Vec<SystemSound> {
     let mut out: Vec<SystemSound> = Vec::new();
-    for dir in system_sound_dirs() {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(SYSTEM_SOUND_DIR) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !AUDIO_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            out.push(SystemSound {
-                name: stem.to_string(),
-                path: path.to_string_lossy().into_owned(),
-            });
+        if !AUDIO_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+            continue;
         }
-        if !out.is_empty() {
-            break;
-        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        out.push(SystemSound {
+            name: stem.to_string(),
+            path: path.to_string_lossy().into_owned(),
+        });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
-/// §11.5 — play `path` as an OS event sound. Fire-and-forget: spawns the
-/// standard per-OS player and returns immediately.
+/// §11.5 — play `path` as an OS event sound. Fire-and-forget: spawns
+/// `afplay` and returns immediately.
 ///
 /// We delegate to the OS event-sound player instead of the webview's
-/// `<audio>` element because `HTMLAudioElement` in WKWebView (and to a
-/// lesser extent WebKitGTK) registers with the system's "Now Playing"
-/// media session, which pauses Spotify / Apple Music / Music for Linux and
-/// never resumes them. `afplay` (macOS) and `canberra-gtk-play` / `paplay`
-/// (Linux) are designed as short event-sound players and mix with other
-/// audio by default.
+/// `<audio>` element because `HTMLAudioElement` in WKWebView registers with
+/// the system's "Now Playing" media session, which pauses Spotify / Apple
+/// Music and never resumes them. `afplay` is a short event-sound player and
+/// mixes with other audio by default.
 ///
 /// Errors are swallowed into `Ok(())` and logged — notification delivery
 /// must not fail just because the user's sound file is missing or the
@@ -182,8 +158,7 @@ pub fn notifications_play_sound(path: String) -> Result<(), String> {
 ///
 /// `afplay` does **not** understand the `--` end-of-options marker (it errors
 /// with "unknown argument: --"), so we can't rely on that alone; prefixing a
-/// leading-dash path with `./` makes it unambiguously a path for every player.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// leading-dash path with `./` makes it unambiguously a path.
 fn option_safe_path(path: &str) -> std::borrow::Cow<'_, str> {
     if path.starts_with('-') {
         std::borrow::Cow::Owned(format!("./{path}"))
@@ -192,7 +167,6 @@ fn option_safe_path(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn spawn_event_sound(path: &str) {
     let arg = option_safe_path(path);
     match ProcessCommand::new("afplay").arg(arg.as_ref()).spawn() {
@@ -201,34 +175,9 @@ fn spawn_event_sound(path: &str) {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn spawn_event_sound(path: &str) {
-    // libcanberra is the freedesktop event-sound standard; fall back to
-    // paplay (PulseAudio / PipeWire compat shim) when it isn't installed.
-    // Both parse GNU-style options, so `--` terminates the option list.
-    let arg = option_safe_path(path);
-    let attempt = ProcessCommand::new("canberra-gtk-play")
-        .args(["-f", arg.as_ref()])
-        .spawn()
-        .or_else(|_| {
-            ProcessCommand::new("paplay")
-                .arg("--")
-                .arg(arg.as_ref())
-                .spawn()
-        });
-    match attempt {
-        Ok(child) => reap_detached(child),
-        Err(e) => eprintln!("event-sound spawn failed ({path}): {e}"),
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn spawn_event_sound(_path: &str) {}
-
-/// Dropping a `Child` on Unix does not reap it, leaving a zombie until the
-/// parent exits. A tiny detached thread waits on the process so the kernel
-/// can clean it up promptly.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Dropping a `Child` does not reap it, leaving a zombie until the parent
+/// exits. A tiny detached thread waits on the process so the kernel can
+/// clean it up promptly.
 fn reap_detached(mut child: std::process::Child) {
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -245,8 +194,8 @@ fn reap_detached(mut child: std::process::Child) {
 /// Result of [`notifications_check_authorization`].
 ///
 /// `status` is `"granted" | "denied" | "unknown"`. `bundle_id` names the
-/// principal that actually receives the notifications — important on macOS
-/// where `tauri-plugin-notification` masquerades as Terminal in unbundled
+/// principal that actually receives the notifications — important because
+/// `tauri-plugin-notification` masquerades as Terminal in unbundled
 /// dev builds, so the badge reflects Terminal's permission rather than the
 /// raum bundle's. `is_dev_mode` lets the UI surface that masquerade.
 #[derive(Debug, serde::Serialize)]
@@ -261,80 +210,45 @@ pub struct NotificationAuthorization {
 /// place of `@tauri-apps/plugin-notification`'s `isPermissionGranted` because
 /// the plugin's desktop impl returns `Granted` unconditionally.
 ///
-/// Runs on the blocking pool: the macOS probe parks the calling thread on
+/// Runs on the blocking pool: the probe parks the calling thread on
 /// `recv_timeout` for up to 2 s waiting for the UserNotifications completion
-/// block, and the Linux probe blocks on a `dbus-send` subprocess. Either would
-/// freeze the UI if it ran inline on the main thread.
+/// block, which would freeze the UI if it ran inline on the main thread.
 #[tauri::command]
 pub async fn notifications_check_authorization<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<NotificationAuthorization, String> {
     tauri::async_runtime::spawn_blocking(move || check_authorization_blocking(&app))
         .await
-        .map_err(|e| format!("notifications_check_authorization join: {e}"))?
+        .map_err(|e| format!("notifications_check_authorization join: {e}"))
 }
 
-fn check_authorization_blocking<R: Runtime>(
-    #[allow(unused_variables)] app: &AppHandle<R>,
-) -> Result<NotificationAuthorization, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let is_dev = tauri::is_dev();
-        let bundle_id = app.config().identifier.clone();
-        let status = if is_dev {
-            "unknown"
-        } else {
-            check_macos_authorization()
-        };
-        let note = if is_dev {
-            Some(
-                "Dev build: the unbundled binary has no Info.plist, so the \
-                 modern UserNotifications API has no bundle to attach to. \
-                 Build and launch the bundled app (`task build`) to verify \
-                 raum's own macOS authorization end to end."
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-        return Ok(NotificationAuthorization {
-            status: status.to_string(),
-            bundle_id,
-            is_dev_mode: is_dev,
-            note,
-        });
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let status = check_linux_dbus_notifications();
-        let note = if status == "denied" {
-            Some(
-                "No notification daemon is registered on the session DBus. \
-                 Install/start one (e.g. dunst, mako, GNOME Shell, KDE Plasma)."
-                    .to_string(),
-            )
-        } else {
-            None
-        };
-        return Ok(NotificationAuthorization {
-            status: status.to_string(),
-            bundle_id: "org.freedesktop.Notifications".to_string(),
-            is_dev_mode: false,
-            note,
-        });
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Ok(NotificationAuthorization {
-            status: "unknown".to_string(),
-            bundle_id: String::new(),
-            is_dev_mode: false,
-            note: None,
-        })
+fn check_authorization_blocking<R: Runtime>(app: &AppHandle<R>) -> NotificationAuthorization {
+    let is_dev = tauri::is_dev();
+    let bundle_id = app.config().identifier.clone();
+    let status = if is_dev {
+        "unknown"
+    } else {
+        check_macos_authorization()
+    };
+    let note = if is_dev {
+        Some(
+            "Dev build: the unbundled binary has no Info.plist, so the \
+             modern UserNotifications API has no bundle to attach to. \
+             Build and launch the bundled app (`task build`) to verify \
+             raum's own macOS authorization end to end."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    NotificationAuthorization {
+        status: status.to_string(),
+        bundle_id,
+        is_dev_mode: is_dev,
+        note,
     }
 }
 
-#[cfg(target_os = "macos")]
 fn check_macos_authorization() -> &'static str {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -360,7 +274,6 @@ fn check_macos_authorization() -> &'static str {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn map_macos_authorization_status(
     status: objc2_user_notifications::UNAuthorizationStatus,
 ) -> &'static str {
@@ -378,41 +291,11 @@ fn map_macos_authorization_status(
     }
 }
 
-#[cfg(target_os = "linux")]
-fn check_linux_dbus_notifications() -> &'static str {
-    let Ok(out) = ProcessCommand::new("dbus-send")
-        .args([
-            "--session",
-            "--print-reply",
-            "--dest=org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus.NameHasOwner",
-            "string:org.freedesktop.Notifications",
-        ])
-        .output()
-    else {
-        return "unknown";
-    };
-    if !out.status.success() {
-        return "unknown";
-    }
-    let s = String::from_utf8_lossy(&out.stdout);
-    if s.contains("boolean true") {
-        "granted"
-    } else if s.contains("boolean false") {
-        "denied"
-    } else {
-        "unknown"
-    }
-}
-
 /// Open the OS notification settings panel so the user can toggle the
-/// permission directly. Per-platform deep links land on the right pane;
-/// Linux iterates known DE control panels and uses the first one present.
+/// permission directly; the deep link lands on the right pane.
 ///
-/// Every branch only spawns (never waits): `open` blocks until System Settings
-/// has finished launching, which is seconds on a cold start. Still on the
-/// blocking pool because the Linux branch probes several binaries in turn.
+/// Only spawns (never waits): `open` blocks until System Settings has
+/// finished launching, which is seconds on a cold start.
 #[tauri::command]
 pub async fn notifications_open_system_settings() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(open_system_settings_blocking)
@@ -421,50 +304,20 @@ pub async fn notifications_open_system_settings() -> Result<(), String> {
 }
 
 fn open_system_settings_blocking() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        // The `Notifications-Settings.extension` URL is the macOS 13+ form;
-        // older releases that don't recognise it just open System Settings
-        // to the home page, which is still better than nothing.
-        let child = ProcessCommand::new("open")
-            .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        reap_detached(child);
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let candidates: &[(&str, &[&str])] = &[
-            ("gnome-control-center", &["notifications"]),
-            ("systemsettings", &["kcm_notifications"]),
-            ("systemsettings5", &["kcm_notifications"]),
-            ("kcmshell6", &["kcm_notifications"]),
-            ("kcmshell5", &["kcm_notifications"]),
-            ("xdg-open", &["settings://notifications"]),
-        ];
-        for (cmd, args) in candidates {
-            if let Ok(child) = ProcessCommand::new(cmd).args(*args).spawn() {
-                reap_detached(child);
-                return Ok(());
-            }
-        }
-        Err("no notification settings panel found on this system".to_string())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err("unsupported platform".to_string())
-    }
+    // The `Notifications-Settings.extension` URL is the macOS 13+ form.
+    let child = ProcessCommand::new("open")
+        .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    reap_detached(child);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     use super::map_macos_authorization_status;
-    #[cfg(target_os = "macos")]
     use objc2_user_notifications::UNAuthorizationStatus;
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn maps_authorized_statuses_to_granted() {
         assert_eq!(
@@ -481,7 +334,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn maps_denied_status_to_denied() {
         assert_eq!(
@@ -490,7 +342,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn maps_not_determined_to_unknown() {
         assert_eq!(

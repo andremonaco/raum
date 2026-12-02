@@ -36,7 +36,7 @@ import { Scrollable } from "./ui/scrollable";
 // src-tauri/src/keymap.rs so the UI reflects the same mental model.
 // ---------------------------------------------------------------------------
 
-const CATEGORY_ORDER = ["Spawn", "Navigation", "Panes", "Chrome", "Worktrees", "Global"] as const;
+const CATEGORY_ORDER = ["Spawn", "Navigation", "Panes", "Chrome", "Worktrees"] as const;
 type Category = (typeof CATEGORY_ORDER)[number];
 
 const CATEGORY_BY_ACTION: Record<string, Category> = {
@@ -73,15 +73,9 @@ const CATEGORY_BY_ACTION: Record<string, Category> = {
   "reset-harness": "Panes",
   "new-tab-same-harness": "Panes",
   "toggle-sidebar": "Chrome",
-  "toggle-quick-fire": "Chrome",
-  "focus-quick-fire": "Chrome",
   "global-search": "Chrome",
-  "cheat-sheet": "Chrome",
   spotlight: "Chrome",
   "new-worktree": "Worktrees",
-  "switch-worktree": "Worktrees",
-  "focus-raum": "Global",
-  "spawn-shell-global": "Global",
 };
 
 function categoryFor(action: string): Category {
@@ -98,7 +92,6 @@ interface Row {
   effective: string;
   default: string;
   overridden: boolean;
-  global: boolean;
   category: Category;
 }
 
@@ -115,7 +108,6 @@ function buildRows(effective: KeymapEntry[], defaults: KeymapEntry[]): Row[] {
       effective: e.accelerator,
       default: def?.accelerator ?? e.accelerator,
       overridden: !!def && def.accelerator !== e.accelerator,
-      global: e.global,
       category: categoryFor(e.action),
     });
   }
@@ -379,11 +371,6 @@ const ShortcutRow: Component<{
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2">
             <span class="truncate text-xs text-foreground/90">{props.row.description}</span>
-            <Show when={props.row.global}>
-              <Badge class="shrink-0 bg-warning/10 px-1.5 py-0.5 text-[9px] font-medium text-warning">
-                restart required
-              </Badge>
-            </Show>
             <Show when={props.row.overridden}>
               <Badge class="shrink-0 bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground/70">
                 custom
@@ -443,49 +430,30 @@ const ShortcutRow: Component<{
   );
 };
 
-const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
-
 /** Pretty-print a single accelerator token (modifier or key) for the UI. */
 function prettifyToken(token: string): string {
-  if (IS_MAC) {
-    switch (token) {
-      case "Meta":
-      case "CmdOrCtrl":
-      case "Cmd":
-      case "Command":
-        return "⌘";
-      case "Ctrl":
-      case "Control":
-        return "⌃";
-      case "Alt":
-      case "Option":
-        return "⌥";
-      case "Shift":
-        return "⇧";
-      case "Up":
-        return "↑";
-      case "Down":
-        return "↓";
-      case "Left":
-        return "←";
-      case "Right":
-        return "→";
-    }
-  } else {
-    switch (token) {
-      case "Meta":
-      case "CmdOrCtrl":
-      case "Cmd":
-      case "Command":
-      case "Ctrl":
-      case "Control":
-        return "Ctrl";
-      case "Alt":
-      case "Option":
-        return "Alt";
-      case "Shift":
-        return "Shift";
-    }
+  switch (token) {
+    case "Meta":
+    case "CmdOrCtrl":
+    case "Cmd":
+    case "Command":
+      return "⌘";
+    case "Ctrl":
+    case "Control":
+      return "⌃";
+    case "Alt":
+    case "Option":
+      return "⌥";
+    case "Shift":
+      return "⇧";
+    case "Up":
+      return "↑";
+    case "Down":
+      return "↓";
+    case "Left":
+      return "←";
+    case "Right":
+      return "→";
   }
   return token;
 }
@@ -506,8 +474,8 @@ const AcceleratorTokens: Component<{ accelerator: string }> = (props) => {
 /**
  * Build a backend-style accelerator string (e.g. `"CmdOrCtrl+Shift+F"`) from
  * a `KeyboardEvent`. Re-uses `acceleratorFromEvent` to get the canonical
- * frontend representation and then remaps `Meta`/`Ctrl` to `CmdOrCtrl` so the
- * stored override is portable across platforms. The backend grammar accepts
+ * frontend representation and then remaps `Meta` to `CmdOrCtrl`, the
+ * spelling the default keymap uses. The backend grammar accepts
  * single-character keys directly (see `is_key_token` in
  * `src-tauri/src/keymap.rs`), so no further remapping is needed.
  *
@@ -521,12 +489,7 @@ function buildBackendAccelerator(e: KeyboardEvent): string | null {
   if (!key || key === "Meta" || key === "Ctrl" || key === "Alt" || key === "Shift") return null;
 
   const mods = parts.slice(0, -1);
-  const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
-  const mapped = mods.map((m) => {
-    if (m === "Meta" && isMac) return "CmdOrCtrl";
-    if (m === "Ctrl" && !isMac) return "CmdOrCtrl";
-    return m;
-  });
+  const mapped = mods.map((m) => (m === "Meta" ? "CmdOrCtrl" : m));
 
   return [...mapped, key].join("+");
 }

@@ -93,6 +93,13 @@ export const THEME_CATALOG: readonly ThemeCatalogEntry[] = [
     sourceVersion: "tm-themes@1.12.2",
   },
   {
+    id: "raum-mist",
+    label: "Mist",
+    type: "light",
+    load: () => import("./raum-mist.json").then((m) => m.default as RawThemeJson),
+    sourceVersion: "local",
+  },
+  {
     id: "github-light",
     label: "GitHub Light",
     type: "light",

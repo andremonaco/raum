@@ -18,10 +18,16 @@ final class GridView: CutoutView {
     var panes: [String: GridPaneView] = [:]
     /// Panes that left the snapshot and are fading out.
     private var departing: [GridPaneView] = []
-    var dividers: [String: GridDividerView] = [:]
-    private var terminals: [String: GridTerminal] = [:]
+    struct DividerEdgeKey: Hashable {
+        let divider: String
+        let pane: String
+    }
+
+    var dividers: [DividerEdgeKey: GridDividerView] = [:]
+    /// The terminals by session (`GridView+Terminal.swift` reads them too).
+    private(set) var terminals: [String: GridTerminal] = [:]
     /// Native-body sessions the latest snapshot names, and their pane.
-    private var wantedSessions: [String: String] = [:]
+    private(set) var wantedSessions: [String: String] = [:]
     /// Sessions the grid claimed in the registry (named by some snapshot).
     private var claimedSessions: Set<String> = []
     private(set) var snapshot: GridSnapshot?
@@ -30,20 +36,82 @@ final class GridView: CutoutView {
     private var controllerStorage: TerminalController?
     private var controller: TerminalController {
         if let existing = controllerStorage { return existing }
-        let created = TerminalController()
-        created.setTerminalConfiguration((terminalAppearance ?? Appearance()).configuration())
+        let created = (terminalAppearance ?? Appearance()).makeController()
         controllerStorage = created
         return created
     }
-    var flightCounter = 0
+
+    /// Ghostty apps for terminals whose surface needs a larger scrollback
+    /// limit, by limit (contract 8). Made when a seed first needs one,
+    /// dropped when no terminal uses it any more.
+    private var deepControllers: [Int: TerminalController] = [:]
+
+    /// The Ghostty app whose surfaces get `limit` of scrollback.
+    func controller(forLimit limit: Int) -> TerminalController {
+        if limit == TerminalScrollback.limitBytes { return controller }
+        if let existing = deepControllers[limit] { return existing }
+        let created = (terminalAppearance ?? Appearance()).makeController(scrollbackLimit: limit)
+        deepControllers[limit] = created
+        return created
+    }
+
+    /// Tests: whether Ghostty may be asked for a surface now. False hands a
+    /// terminal no app, so none is built: what a surface Ghostty refuses
+    /// looks like from here (contract 9). Nil (always) in the app.
+    var surfaceGate: (() -> Bool)?
+
+    /// The app a terminal builds its surface with, unless the gate says no.
+    func surfaceController(forLimit limit: Int) -> TerminalController? {
+        surfaceGate?() == false ? nil : controller(forLimit: limit)
+    }
+
+    /// Drop the deep apps no terminal uses.
+    func pruneControllers() {
+        let used = Set(terminals.values.flatMap { [$0.limit, $0.pendingLimit].compactMap { $0 } })
+        deepControllers = deepControllers.filter { used.contains($0.key) }
+    }
+
+    /// The scrollback limits deep apps exist for (inspection for tests).
+    var deepControllerLimits: Set<Int> { Set(deepControllers.keys) }
+
+    /// The Ghostty configuration every grid terminal runs with, nil before
+    /// the first terminal (inspection for tests).
+    var terminalConfigText: String? { controllerStorage?.renderedConfig }
+
+    /// How often a changed `theme.terminal` was pushed to the open terminals
+    /// (inspection for tests).
+    private(set) var terminalAppearanceUpdates = 0
     private var focusKey: FocusKey?
     let emit: (GridEvent) -> Void
+
+    /// Emit what a pane's chrome asked for, unless the pane is a spotlight
+    /// pane, whose chrome is read-only (contract 9).
+    func emitChrome(_ event: GridEvent, pane id: String) {
+        guard panes[id]?.model.spotlight != true else { return }
+        emit(event)
+    }
+
+    /// Fits a pane's terminal once its motion lands, by pane id.
+    private var landingTimers: [String: DispatchWorkItem] = [:]
+    /// The pane flying to or from the whole grid (maximize, restore) until
+    /// it lands: on top, with the maximize lift.
+    private var zoomingPaneId: String?
+    /// The dividers stay hidden until a restore has landed.
+    private var dividersHeld = false
+    /// The pane whose header the pointer is over (the review-link hover).
+    var hoveredPaneId: String? {
+        didSet {
+            guard hoveredPaneId != oldValue else { return }
+            // Only a review-linked pane's hover changes how headers look.
+            let linked = Set(snapshot?.panes.filter { $0.highlight == .reviewLink }.map(\.id) ?? [])
+            if [hoveredPaneId, oldValue].contains(where: { $0.map(linked.contains) ?? false }) { refreshChrome() }
+        }
+    }
 
     // Drag and drop (`GridView+Drag.swift`).
     var press: GridPress?
     var drag: GridDrag?
     var pendingDrop: PendingDrop?
-    var anchorViews: [DropAnchorView] = []
     var tabGhost: TabGhostView?
     var slotCover: PassiveView?
     var dividersDimmed = false
@@ -62,6 +130,13 @@ final class GridView: CutoutView {
     var keepAliveTimer: DispatchWorkItem?
     /// Fires when a preview nobody wants was not taken back in time.
     var restoreTimer: DispatchWorkItem?
+    /// Recounts the matches of open searches while output arrives
+    /// (`GridView+Terminal.swift`).
+    var searchRefresh: DispatchSourceTimer?
+    /// The web took the keyboard over a native terminal (`blur`).
+    var keyboard = KeyboardHandoff()
+    /// Searched sessions that received output just before the last tick.
+    var searchRecheck: Set<String> = []
     /// The stand-in pane at a detached tab's landing.
     var landingView: GridPaneView?
     /// A previewing drag was cancelled: previews still in flight are stale.
@@ -79,11 +154,19 @@ final class GridView: CutoutView {
         self.emit = emit
         super.init(frame: .zero)
         autoresizesSubviews = false
+        // Every file drag over the grid is the grid's (`GridView+FileDrop`).
+        registerForDraggedTypes(GridView.fileDragTypes)
+        observeDisplayWake()
     }
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// The pane motion of the latest snapshot's theme (`--pane-ease` etc.).
+    var paneMotion: PaneMotion {
+        snapshot.map { GridPalette($0.theme).motion } ?? .standard
     }
 
     // MARK: - Snapshot
@@ -103,6 +186,7 @@ final class GridView: CutoutView {
         let previous = snapshot
         snapshot = snap
         let palette = GridPalette(snap.theme)
+        let motion = palette.motion
         // A dropped tab's strips take their final shape before the tabs are
         // re-laid out, so nothing jumps; the floating tab then flies in.
         if case let .tab(tab, false)? = pendingDrop?.kind { prepareTabLanding(snap, tab: tab) }
@@ -111,16 +195,22 @@ final class GridView: CutoutView {
         let landedTab = landedTabPane(in: snap)
         // The snapshot answering a pane drop settles it: the mock card goes,
         // and the terminal is refitted once for where it ends up (below, by
-        // the usual grow / shrink rule when it moves).
+        // `movePane` when it moves).
         let unmocked = droppedPaneToUnmock()
 
-        // One appearance for every terminal (font size, colors).
+        // One appearance for every terminal (font size, colors). A change
+        // reaches the terminals already open: the controller pushes the new
+        // configuration to every surface it made.
         let look = snap.theme.terminal ?? Appearance()
         if look != terminalAppearance {
             terminalAppearance = look
             if let controller = controllerStorage {
                 controller.setTerminalConfiguration(look.configuration())
+                for (limit, deep) in deepControllers {
+                    deep.setTerminalConfiguration(look.configuration(scrollbackLimit: limit))
+                }
                 for terminal in terminals.values { terminal.view.fitToSize() }
+                terminalAppearanceUpdates += 1
             }
         }
 
@@ -135,19 +225,40 @@ final class GridView: CutoutView {
         isHidden = false
         let size = gridFrame.size
 
-        let transition: GridAnimation? = if previous != nil, window != nil,
-                                            let animate = snap.animate, animate.durationMs > 0
+        let timing: MotionTiming? = if previous != nil, window != nil, let animate = snap.animate,
+                                       animate.durationMs > 0
         {
-            animate
+            MotionTiming(animate)
         } else {
             nil
         }
-        let animated = transition != nil
+        let animated = timing != nil
         let now = CACurrentMediaTime()
 
+        // Maximize and restore: the target flies (lifted, on top) while the
+        // panes it covers recede.
         let maximizedId = snap.effectiveMaximized
+        let previousMaximized = previous?.effectiveMaximized
+        let maximizing = animated && maximizedId != nil && maximizedId != previousMaximized
+        let restoring = animated && maximizedId == nil && previousMaximized != nil
+        if maximizing || restoring {
+            let flying = maximizing ? maximizedId : previousMaximized
+            // A pane still flying from the last maximize or restore (a
+            // restore of A, then B maximized before A landed) lands without
+            // the lift: only the pane in flight now wears it.
+            if let previous = zoomingPaneId, previous != flying {
+                panes[previous]?.setZooming(false, animated: true)
+            }
+            zoomingPaneId = flying
+            dividersHeld = true
+        } else if !animated, maximizedId == nil {
+            dividersHeld = false
+        }
+        // A preview's snap moves on the preview's motion, also when the
+        // snapshot carries none.
+        let snapTiming = snap.animate.map(MotionTiming.init) ?? motion.dragTiming
+
         let font = GridFonts.font(family: palette.chromeFontFamily, size: palette.chromeFontSize)
-        let emptyFont = GridFonts.font(family: palette.chromeFontFamily, size: 12)
 
         // 1. Models and chrome of every pane in the snapshot.
         var seen = Set<String>()
@@ -155,13 +266,7 @@ final class GridView: CutoutView {
         for model in snap.panes where !seen.contains(model.id) {
             seen.insert(model.id)
             let view = panes[model.id] ?? makePane(model)
-            view.configure(
-                model: model,
-                chrome: paneChrome(model, snap),
-                palette: palette,
-                font: font,
-                emptyFont: emptyFont
-            )
+            view.configure(model: model, chrome: paneChrome(model, snap), palette: palette, font: font)
             let topLeft = GridGeometry.snap(
                 GridGeometry.paneFrame(
                     model.rect, gridSize: size, gap: snap.gap, maximized: maximizedId == model.id),
@@ -171,6 +276,7 @@ final class GridView: CutoutView {
         }
         for (id, view) in panes where !seen.contains(id) {
             panes[id] = nil
+            landingTimers.removeValue(forKey: id)?.cancel()
             view.shown = false
             departing.append(view)
         }
@@ -179,10 +285,6 @@ final class GridView: CutoutView {
         let moved = rehostTerminals(snap)
 
         // 3. Geometry and visibility of every pane.
-        var moving: [GridPaneView] = []
-        var fadingIn: [GridPaneView] = []
-        var fadingOut: [GridPaneView] = []
-        var landings: [(pane: String, flight: Int)] = []
         for id in snap.panes.map(\.id) where targets[id] != nil {
             guard let view = panes[id], let model = snap.panes.first(where: { $0.id == id }),
                   let target = targets.removeValue(forKey: id)
@@ -194,174 +296,227 @@ final class GridView: CutoutView {
             if shown, draggedPaneId == id, snapping != id {
                 // Lifted and following the pointer: only its slot changes.
                 view.targetFrame = target
-                view.layoutContents(size: view.frame.size, animated: false)
+                view.layoutContents(size: view.frame.size)
                 continue
             }
 
             if !shown {
                 // Keeps its frame (`targetFrame` stays what it was placed at);
-                // it is placed anew when it appears again.
-                if wasShown, animated {
-                    startFade(view)
-                    fadingOut.append(view)
+                // it is placed anew when it appears again. Covered by a pane
+                // flying over it, it sinks and fades; otherwise it goes at
+                // once, as on the web.
+                if wasShown, maximizing {
+                    view.setReceded(true, timing: motion.zoomTiming)
+                    fadeOut(view, timing: motion.siblingsOut)
                 } else if !view.fadingOut {
+                    // (A sibling still fading under a maximize finishes it.)
                     view.isHidden = true
-                    view.alphaValue = 0
+                    fade(view, to: 0, duration: 0)
                 }
                 continue
             }
 
             if !wasShown, !view.fadingOut {
-                // Appears: lands in place, fitted, and fades in.
-                cancelFrameAnimations(view)
-                view.flight = nil
-                place(view, target, animated: false)
-                view.layoutContents(size: target.size, animated: false)
+                // Appears: lands in place, fitted, and comes in.
+                landingTimers.removeValue(forKey: id)?.cancel()
+                view.move(to: target, timing: nil)
                 view.targetFrame = target
                 view.isHidden = false
                 if let terminal = activeTerminal(of: view) {
                     terminal.fit(to: view.bodySize(for: target.size))
                 }
-                if animated, landedTab != id {
-                    startFade(view)
-                    fadingIn.append(view)
-                } else {
-                    // (A detached tab's pane takes its stand-in's place as is.)
-                    view.layer?.removeAnimation(forKey: "opacity")
-                    view.alphaValue = 1
-                }
+                let entrance = PaneEntrance.classify(
+                    canAnimate: window != nil && landedTab != id, animated: animated,
+                    entering: model.entering, restoring: restoring
+                )
+                appear(view, entrance, motion: motion)
                 continue
             }
 
             if view.fadingOut || view.alphaValue < 1 {
-                // Was fading out (a quick maximize then restore): back in.
-                startFade(view)
-                if animated {
-                    fadingIn.append(view)
-                } else {
-                    view.alphaValue = 1
-                }
+                // Was going (a quick maximize then restore): back in.
+                view.fadingOut = false
+                appear(view, restoring ? .recede : .instant, motion: motion)
             }
 
             // The snapping pane moves even into the slot it came from: it is
-            // under the pointer, or gliding back there.
-            let snaps = snapping == id && (view.flight?.to ?? view.frame) != target
+            // under the pointer, or settling back there.
+            let snaps = snapping == id && view.frame != target
             guard target != view.targetFrame || snaps else {
                 // Same place: only the contents may have changed (a new tab
                 // is placed directly; unchanged children are left alone).
-                view.layoutContents(size: target.size, animated: false)
+                view.layoutContents(size: view.frame.size)
                 continue
             }
-
-            // Moves: start from what is on screen, even mid-flight.
-            let current = view.flight?.frame(at: now) ?? view.frame
-            if view.flight != nil {
-                cancelFrameAnimations(view)
-                place(view, current, animated: false)
-                view.layoutContents(size: current.size, animated: false)
-            }
             view.targetFrame = target
-            let terminal = fittableTerminal(of: view)
-            if let transition {
-                flightCounter += 1
-                view.flight = PaneFlight(
-                    id: flightCounter, from: current, to: target, start: now,
-                    duration: transition.durationMs / 1000, curve: CubicBezier(transition.easing)
-                )
-                landings.append((view.paneId, flightCounter))
-                // Refit once: before a grow (the frame reveals laid-out
-                // content), after a shrink (the content is cropped meanwhile,
-                // and `land` fits it).
-                let from = view.bodySize(for: current.size)
-                let to = view.bodySize(for: target.size)
-                if let terminal, to.width >= from.width, to.height >= from.height,
-                   terminal.view.frame.size != to
-                {
-                    terminal.fit(to: to)
-                }
-                moving.append(view)
-            } else if snapping == id {
-                // A preview without motion still snaps with the settle motion.
-                glide(view, to: target)
+            if zoomingPaneId == id, maximizing || restoring {
+                view.setZooming(true, animated: true)
+            }
+            // The snapped look goes on before the move, so its shadows and
+            // rings ride the card's motion into the slot.
+            if snapping == id { putOnSnapLook(view) }
+            movePane(view, to: target, timing: snapping == id ? snapTiming : timing, now: now)
+            if snapping == id { view.settleDragScale(timing: snapTiming) }
+        }
+
+        // A maximize or restore whose pane did not move has nothing to wait
+        // for.
+        if let id = zoomingPaneId {
+            if let view = panes[id] {
+                if !view.isMoving(at: now) { paneLanded(view) }
             } else {
-                view.flight = nil
-                place(view, target, animated: false)
-                view.layoutContents(size: target.size, animated: false)
-                // Divider drags and window resizes: fit once it holds still.
-                if let terminal, terminal.view.frame.size != view.bodySize(for: target.size) {
-                    terminal.fitWhenSettled(to: view.bodyView)
-                }
+                zoomingPaneId = nil
+                dividersHeld = false
             }
         }
 
-        // Departed panes fade out where they are, then go.
-        for view in departing where !view.fadingOut {
-            if animated, !view.isHidden {
-                startFade(view)
-                fadingOut.append(view)
-            } else {
-                view.removeFromSuperview()
-            }
+        // Departed panes go at once (the web removes them).
+        for view in departing {
+            view.removeFromSuperview()
         }
-        departing.removeAll { $0.superview == nil }
+        departing.removeAll()
 
         // 4. Terminals for sessions that have none yet, now that bodies have
         // their size; and which bodies are native.
         createTerminals(moved: moved)
 
-        // 5. Dividers, hidden while a pane is maximized.
-        let dividerPlan = applyDividers(
-            snap, size: size, scale: scale, animated: animated, palette: palette,
-            showing: maximizedId == nil
-        )
+        // 5. Dividers: hidden while a pane is maximized, and until a restore
+        // has landed.
+        applyDividers(snap, size: size, scale: scale, timing: timing, palette: palette)
 
-        // 6. Stacking: the maximized pane, or the one being restored, on top.
-        let topId = maximizedId ?? (animated ? previous?.effectiveMaximized : nil)
-        restack(order: snap.panes.map(\.id), top: topId)
-
-        // 7. Run the motion.
-        if let transition {
-            let duration = transition.durationMs / 1000
-            let easing = transition.easing.map { Float($0) }
-            let fadedOut = fadingOut
-            let dividersOut = dividerPlan.fadeOuts
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = duration
-                context.timingFunction = CAMediaTimingFunction(
-                    controlPoints: easing[0], easing[1], easing[2], easing[3])
-                for view in moving {
-                    place(view, view.targetFrame, animated: true)
-                    view.layoutContents(size: view.targetFrame.size, animated: true)
-                }
-                for view in fadingIn { view.animator().alphaValue = 1 }
-                for view in fadingOut { view.animator().alphaValue = 0 }
-                for (view, target) in dividerPlan.moves { place(view, target, animated: true) }
-                for view in dividerPlan.fadeIns { view.animator().alphaValue = 1 }
-                for view in dividerPlan.fadeOuts { view.animator().alphaValue = 0 }
-            }, completionHandler: { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.land(landings, fadedOut: fadedOut, dividersOut: dividersOut)
-                }
-            })
-        }
+        // 6. Stacking: the dragged pane, the maximized one or the one flying
+        // home, on top.
+        restackNow()
 
         if drag != nil || pendingDrop != nil || dividersDimmed || landingView != nil { reconcileDrag(role) }
         // A settled pane that did not move is fitted now; a moving one when
         // it lands.
-        if let unmocked, unmocked.flight == nil { settleTerminal(unmocked) }
+        if let unmocked, !unmocked.isMoving() { settleTerminal(unmocked) }
         collectTerminals()
         refreshTerminalDisplay()
         updateFirstResponder(snap)
     }
 
+    /// Move a pane to `target` on `timing` (nil: at once). Its terminal is
+    /// refitted once, up front, for where the pane is going, and the picture
+    /// from before the refit dissolves into the new one while the frame
+    /// moves (`GridPaneView.dissolveBody`): a grow reveals content that is
+    /// already laid out, a shrink closes over it, and neither ends with the
+    /// content jumping to a new layout when the pane lands.
+    func movePane(_ view: GridPaneView, to target: CGRect, timing: MotionTiming?, now: CFTimeInterval = CACurrentMediaTime()) {
+        let terminal = fittableTerminal(of: view)
+        guard let timing, timing.duration > 0, view.placed else {
+            landingTimers.removeValue(forKey: view.paneId)?.cancel()
+            view.move(to: target, timing: nil, now: now)
+            // Divider drags and window resizes: fit once it holds still.
+            if let terminal, terminal.view.frame.size != view.bodySize(for: target.size) {
+                terminal.fitWhenSettled(to: view.bodyView)
+            }
+            if zoomingPaneId == view.paneId { paneLanded(view) }
+            return
+        }
+        let to = view.bodySize(for: target.size)
+        var still: CALayer?
+        if let terminal, terminal.view.frame.size != to {
+            still = terminal.stillLayer()
+            terminal.fit(to: to)
+        }
+        view.move(to: target, timing: timing, now: now)
+        if let still { view.dissolveBody(from: still, now: now) }
+        scheduleLanding(view)
+    }
+
+    /// Wait for a pane's motion to land.
+    private func scheduleLanding(_ view: GridPaneView) {
+        landingTimers.removeValue(forKey: view.paneId)?.cancel()
+        let delay = max(0, view.motion.end - CACurrentMediaTime())
+        let work = DispatchWorkItem { [weak self, weak view] in
+            MainActor.assumeIsolated {
+                guard let self, let view else { return }
+                if view.isMoving() {
+                    self.scheduleLanding(view)
+                } else {
+                    self.paneLanded(view)
+                }
+            }
+        }
+        landingTimers[view.paneId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.01, execute: work)
+    }
+
+    /// A pane's motion is over: fit its terminal, and end a maximize flight.
+    func paneLanded(_ view: GridPaneView) {
+        landingTimers.removeValue(forKey: view.paneId)?.cancel()
+        settleTerminal(view)
+        if zoomingPaneId != view.paneId, view.zooming {
+            // Its flight was taken over by another pane's: land plain.
+            view.setZooming(false, animated: true)
+        }
+        if zoomingPaneId == view.paneId {
+            zoomingPaneId = nil
+            view.setZooming(false, animated: true)
+            if dividersHeld {
+                dividersHeld = false
+                if let snap = snapshot {
+                    applyDividers(snap, size: bounds.size, scale: window?.backingScaleFactor ?? 2,
+                                  timing: nil, palette: GridPalette(snap.theme))
+                    if dividersDimmed { setDividersDimmed(true, animated: false, force: true) }
+                }
+            }
+            restackNow()
+        }
+        collectTerminals()
+        refreshTerminalDisplay()
+    }
+
+    /// Bring a pane that was not drawn onto the grid.
+    private func appear(_ view: GridPaneView, _ entrance: PaneEntrance, motion: PaneMotion) {
+        view.fadingOut = false
+        switch entrance {
+        case .instant:
+            view.setReceded(false, timing: nil)
+            fade(view, to: 1, duration: 0)
+        case .enter:
+            // `pane-enter`: a short fade with a hair of scale.
+            view.setReceded(false, timing: nil)
+            view.enter(motion: motion)
+        case .recede:
+            // Restore: rises back to full size over `--pane-zoom` and fades
+            // in after the flying pane has cleared most of the distance.
+            view.setReceded(true, timing: nil)
+            view.setReceded(false, timing: motion.zoomTiming)
+            fade(view, to: 1, from: 0, duration: motion.siblingsIn.duration, delay: motion.siblingsInDelay,
+                 timing: MotionLayers.timingFunction(motion.siblingsIn.curve))
+        }
+    }
+
+    /// Fade a pane out where it is (a maximize covering it), then hide it.
+    private func fadeOut(_ view: GridPaneView, timing: MotionTiming) {
+        view.fadingOut = true
+        view.isHidden = false
+        fade(view, to: 0, duration: timing.duration, timing: MotionLayers.timingFunction(timing.curve)) { [weak self, weak view] in
+            guard let self, let view, view.fadingOut, !view.shown else { return }
+            view.fadingOut = false
+            view.isHidden = true
+            if self.panes[view.paneId] !== view {
+                view.removeFromSuperview()
+            }
+            self.departing.removeAll { $0.superview == nil }
+            self.collectTerminals()
+            self.refreshTerminalDisplay()
+        }
+    }
+
     /// How `model` is drawn besides its own state.
     private func paneChrome(_ model: GridPane, _ snap: GridSnapshot) -> PaneChrome {
         let focusedId = snap.effectiveFocused
+        let hoveredLinked = hoveredPaneId.flatMap { id in snap.panes.first { $0.id == id } }?.highlight == .reviewLink
         return PaneChrome(
             focused: focusedId == model.id,
             anyFocused: focusedId != nil,
             maximized: snap.effectiveMaximized == model.id,
-            dragActive: draggedPaneId != nil
+            dragActive: draggedPaneId != nil,
+            reviewHover: hoveredLinked
         )
     }
 
@@ -371,49 +526,11 @@ final class GridView: CutoutView {
         guard let snap = snapshot else { return }
         let palette = GridPalette(snap.theme)
         let font = GridFonts.font(family: palette.chromeFontFamily, size: palette.chromeFontSize)
-        let emptyFont = GridFonts.font(family: palette.chromeFontFamily, size: 12)
         for model in snap.panes {
-            panes[model.id]?.configure(
-                model: model, chrome: paneChrome(model, snap), palette: palette, font: font, emptyFont: emptyFont)
+            guard let view = panes[model.id] else { continue }
+            view.configure(model: model, chrome: paneChrome(model, snap), palette: palette, font: font)
+            if view.placed { view.layoutContents(size: view.frame.size) }
         }
-    }
-
-    /// Prepare a fade from what is on screen (an interrupted fade continues).
-    private func startFade(_ view: GridPaneView) {
-        let current = CGFloat(view.layer?.presentation()?.opacity ?? Float(view.alphaValue))
-        view.layer?.removeAnimation(forKey: "opacity")
-        view.alphaValue = current
-        view.isHidden = false
-        view.fadingOut = !view.shown
-    }
-
-    /// The end of an animation group: fit terminals that shrank, hide what
-    /// faded out, drop what left.
-    private func land(
-        _ landings: [(pane: String, flight: Int)],
-        fadedOut: [GridPaneView],
-        dividersOut: [GridDividerView]
-    ) {
-        for (id, flightId) in landings {
-            // A newer snapshot may have re-planned this pane; then it is not
-            // ours to land.
-            guard let view = panes[id], view.flight?.id == flightId else { continue }
-            view.flight = nil
-            if let terminal = fittableTerminal(of: view), terminal.view.frame.size != view.bodyView.bounds.size {
-                terminal.fit(to: view.bodyView.bounds.size)
-            }
-        }
-        for view in fadedOut where view.fadingOut && !view.shown {
-            view.fadingOut = false
-            view.isHidden = true
-            if panes[view.paneId] !== view {
-                view.removeFromSuperview()
-            }
-        }
-        departing.removeAll { $0.superview == nil }
-        for view in dividersOut where !view.shown { view.isHidden = true }
-        collectTerminals()
-        refreshTerminalDisplay()
     }
 
     // MARK: - Panes
@@ -424,20 +541,21 @@ final class GridView: CutoutView {
         view.isHidden = true
         view.alphaValue = 0
         view.headerView.actions = HeaderActions(
-            selectTab: { [weak self] tab in self?.emit(.tabSelect(pane: id, tab: tab)) },
-            closeTab: { [weak self] tab in self?.emit(.tabClose(pane: id, tab: tab)) },
-            newTab: { [weak self] in self?.emit(.tabNew(pane: id)) },
-            minimize: { [weak self] in self?.emit(.paneMinimize(pane: id)) },
-            toggleMaximize: { [weak self] in self?.emit(.paneMaximizeToggle(pane: id)) },
-            close: { [weak self] in self?.emit(.paneClose(pane: id)) },
+            selectTab: { [weak self] tab in self?.emitChrome(.tabSelect(pane: id, tab: tab), pane: id) },
+            closeTab: { [weak self] tab in self?.emitChrome(.tabClose(pane: id, tab: tab), pane: id) },
+            newTab: { [weak self] in self?.emitChrome(.tabNew(pane: id), pane: id) },
+            minimize: { [weak self] in self?.emitChrome(.paneMinimize(pane: id), pane: id) },
+            toggleMaximize: { [weak self] in self?.emitChrome(.paneMaximizeToggle(pane: id), pane: id) },
+            close: { [weak self] in self?.emitChrome(.paneClose(pane: id), pane: id) },
             review: { [weak self, weak view] in
-                self?.emit(.paneReview(pane: id, tab: view?.model.activeTab?.id))
+                self?.emitChrome(.paneReview(pane: id, tab: view?.model.activeTab?.id), pane: id)
             },
             contextMenu: { [weak self, weak view] tab, event in
                 guard let self else { return }
                 let point = self.windowCSSPoint(event)
-                self.emit(.contextMenu(
-                    pane: id, tab: tab ?? view?.model.activeTab?.id, x: point.x, y: point.y))
+                self.emitChrome(.contextMenu(
+                    pane: id, tab: tab ?? view?.model.activeTab?.id, x: point.x, y: point.y, area: .header
+                ), pane: id)
             },
             press: { [weak self] tab, event in
                 guard let self else { return }
@@ -452,10 +570,18 @@ final class GridView: CutoutView {
                 return self.pressEnded(at: self.gridPoint(event))
             },
             renameTab: { [weak self] tab, label in
-                self?.emit(.tabRename(pane: id, tab: tab, label: label))
+                self?.emitChrome(.tabRename(pane: id, tab: tab, label: label), pane: id)
             },
             renameEnded: { [weak self, weak view] in
                 self?.restoreKeyboard(to: view)
+            },
+            hover: { [weak self] inside in
+                guard let self else { return }
+                if inside {
+                    self.hoveredPaneId = id
+                } else if self.hoveredPaneId == id {
+                    self.hoveredPaneId = nil
+                }
             }
         )
         addSubview(view)
@@ -465,11 +591,11 @@ final class GridView: CutoutView {
 
     /// Order: a dragged pane's slot cover, panes as in the snapshot (a
     /// file-drop target above the rest), then dividers, then the top pane (a
-    /// dragged one, else the maximized one), then a detached tab's landing
-    /// stand-in, the anchors and the floating tab.
+    /// dragged one, else the maximized one or the one flying home), then a
+    /// detached tab's landing stand-in and the floating tab.
     private func restack(order: [String], top maximizedTop: String?) {
-        let top = draggedPaneId ?? maximizedTop
-        let raised = Set(snapshot?.panes.filter { $0.highlight == .fileDrop }.map(\.id) ?? [])
+        let top = draggedPaneId ?? maximizedTop ?? zoomingPaneId
+        let raised = Set(panes.filter { $0.value.fileDragHover }.map(\.key))
         var rank = 0
         for id in order where !raised.contains(id) {
             guard let view = panes[id], id != top else { continue }
@@ -485,15 +611,15 @@ final class GridView: CutoutView {
             view.zRank = rank
             rank += 1
         }
-        for id in dividers.keys.sorted() {
-            dividers[id]?.zRank = rank
+        for key in dividers.keys.sorted(by: { ($0.divider, $0.pane) < ($1.divider, $1.pane) }) {
+            dividers[key]?.zRank = rank
             rank += 1
         }
         if let top, let view = panes[top] {
             view.zRank = rank
             rank += 1
         }
-        let floating: [GridBaseView] = [landingView].compactMap { $0 } + anchorViews + [tabGhost].compactMap { $0 }
+        let floating: [GridBaseView] = [landingView].compactMap { $0 } + [tabGhost].compactMap { $0 }
         for view in floating {
             view.zRank = rank
             rank += 1
@@ -514,71 +640,68 @@ final class GridView: CutoutView {
 
     // MARK: - Dividers
 
-    private struct DividerPlan {
-        var moves: [(GridDividerView, CGRect)] = []
-        var fadeIns: [GridDividerView] = []
-        var fadeOuts: [GridDividerView] = []
-    }
-
+    /// Lay out a handle on every pane edge that meets a split. The handles
+    /// move with their panes and stay hidden until a restore lands.
     private func applyDividers(
         _ snap: GridSnapshot,
         size: CGSize,
         scale: CGFloat,
-        animated: Bool,
-        palette: GridPalette,
-        showing: Bool
-    ) -> DividerPlan {
-        var plan = DividerPlan()
-        var seen = Set<String>()
-        for model in snap.dividers where !seen.contains(model.id) {
-            seen.insert(model.id)
-            let view = dividers[model.id] ?? makeDivider(model)
-            view.configure(model: model, palette: palette)
-            view.gridSize = size
-            let target = GridGeometry.flip(
-                GridGeometry.snap(GridGeometry.dividerFrame(model.rect, gridSize: size), scale: scale),
-                height: size.height
-            )
-            let wasShown = view.shown && view.placed
-            view.shown = showing
-            defer { view.targetFrame = target }
-            if !showing {
-                if wasShown, animated {
-                    plan.fadeOuts.append(view)
-                } else {
-                    view.isHidden = true
-                }
-                continue
-            }
-            if !wasShown {
-                cancelFrameAnimations(view)
-                place(view, target, animated: false)
-                view.isHidden = false
-                if animated {
-                    view.alphaValue = CGFloat(view.layer?.presentation()?.opacity ?? 0)
-                    plan.fadeIns.append(view)
-                } else {
-                    view.alphaValue = 1
-                }
-                continue
-            }
-            if target != view.targetFrame {
-                if animated {
-                    plan.moves.append((view, target))
-                } else {
-                    cancelFrameAnimations(view)
-                    place(view, target, animated: false)
-                }
+        timing: MotionTiming?,
+        palette: GridPalette
+    ) {
+        let showing = snap.effectiveMaximized == nil && !dividersHeld
+        let now = CACurrentMediaTime()
+        let frames: [(GridPane, CGRect)] = snap.dividers.isEmpty ? [] : snap.panes.filter(\.visible).map { pane in
+            let frame = GridGeometry.paneFrame(pane.rect, gridSize: size, gap: snap.gap, maximized: false)
+            return (pane, GridGeometry.snap(frame, scale: scale))
+        }
+        var splits = Set<String>()
+        var seen = Set<DividerEdgeKey>()
+        for model in snap.dividers where splits.insert(model.id).inserted {
+            var representsSplit = true
+            for (pane, frame) in frames {
+                guard let edge = GridGeometry.dividerEdge(model, pane: pane.rect, frame: frame,
+                                                         gridSize: size, radius: palette.radius, scale: scale)
+                else { continue }
+                let key = DividerEdgeKey(divider: model.id, pane: pane.id)
+                guard seen.insert(key).inserted else { continue }
+                let view = dividers[key] ?? makeDivider(model, key: key)
+                view.configure(model: model, side: edge.side, representsSplit: representsSplit, palette: palette)
+                representsSplit = false
+                view.gridSize = size
+                let target = GridGeometry.flip(edge.frame, height: size.height)
+                placeDivider(view, at: target, showing: showing, timing: timing, now: now)
             }
         }
-        for (id, view) in dividers where !seen.contains(id) {
+        for (key, view) in dividers where !seen.contains(key) {
             view.removeFromSuperview()
-            dividers[id] = nil
+            dividers[key] = nil
         }
-        return plan
     }
 
-    private func makeDivider(_ model: GridDivider) -> GridDividerView {
+    private func placeDivider(
+        _ view: GridDividerView, at target: CGRect, showing: Bool, timing: MotionTiming?, now: CFTimeInterval
+    ) {
+        let wasShown = view.shown && view.placed
+        view.shown = showing
+        defer { view.targetFrame = target }
+        if !showing {
+            view.isHidden = true
+            view.resetHover()
+        } else if !wasShown {
+            MotionLayers.stop(view)
+            place(view, target, animated: false)
+            view.isHidden = false
+            fade(view, to: dividersDimmed ? 0 : 1, duration: 0)
+        } else if target != view.targetFrame || view.frame != target {
+            let before = MotionLayers.capture(view)
+            if timing == nil { MotionLayers.stop(view) }
+            place(view, target, animated: false)
+            if let timing { MotionLayers.animate(root: view, from: before, timing: timing, start: now) }
+        }
+    }
+
+    private func makeDivider(_ model: GridDivider, key: DividerEdgeKey) -> GridDividerView {
         let view = GridDividerView(model: model)
         view.isHidden = true
         view.onMove = { [weak self] divider, position in
@@ -588,7 +711,7 @@ final class GridView: CutoutView {
             self?.emit(.dividerReset(path: divider.path, index: divider.index))
         }
         addSubview(view)
-        dividers[model.id] = view
+        dividers[key] = view
         return view
     }
 
@@ -628,7 +751,7 @@ final class GridView: CutoutView {
             guard let pane = panes[paneId] else { continue }
             let body = pane.bodySize(for: pane.targetFrame.size)
             if let terminal = terminals[session] {
-                if moved.contains(session), pane.flight == nil, terminal.isDisplayed {
+                if moved.contains(session), !pane.isMoving(), terminal.isDisplayed {
                     terminal.fit(to: body)
                 }
                 continue
@@ -636,10 +759,21 @@ final class GridView: CutoutView {
             guard pane.placed, body.width >= 1, body.height >= 1,
                   let backing = gridSessions.claim(session)
             else { continue }
+            // Its surface's first size report is Ghostty's default, not the
+            // pane's: hold reports until the real one (`firstSizeKnown`).
+            gridSessions.awaitFirstSize(session)
             let terminal = GridTerminal(
-                sessionId: session, session: backing, controller: controller, size: body)
+                sessionId: session, session: backing,
+                controller: surfaceController(forLimit: TerminalScrollback.limitBytes), size: body,
+                controllerSource: { [weak self] limit in self?.surfaceController(forLimit: limit) }
+            )
             terminals[session] = terminal
+            gridSessions.noteLimit(session, terminal.limit)
+            wire(terminal)
             terminal.host(in: pane.bodyView)
+            // Hosted in a window, Ghostty has built its surface by now, or
+            // refused it (contract 9).
+            terminal.checkSurface()
         }
         for view in panes.values {
             view.hasNativeBody = activeTerminal(of: view) != nil
@@ -656,6 +790,12 @@ final class GridView: CutoutView {
         for (id, terminal) in terminals where wantedSessions[id] == nil {
             let pane = terminal.view.superview.flatMap(enclosingPane(of:))
             if let pane, pane.superview != nil, pane.fadingOut { continue }
+            if let search = terminal.search {
+                emit(.searchResult(sessionId: id, query: search.query, total: 0, index: -1))
+            }
+            gridSessions.watchOutput(id, false)
+            pane?.setFileDragHover(false)
+            keyboard.terminalGone(id)
             terminals.removeValue(forKey: id)?.tearDown()
             gridSessions.release(id)
             claimedSessions.remove(id)
@@ -665,6 +805,7 @@ final class GridView: CutoutView {
             gridSessions.release(id)
             claimedSessions.remove(id)
         }
+        pruneControllers()
     }
 
     /// Sessions with a live terminal (inspection for tests).
@@ -696,7 +837,7 @@ final class GridView: CutoutView {
             let wasDisplayed = terminal.isDisplayed
             terminal.setDisplayed(displayed)
             terminal.setMasked(pane.mock)
-            if displayed, !wasDisplayed, pane.flight == nil {
+            if displayed, !wasDisplayed, !pane.isMoving() {
                 // Whatever moved while it was hidden is final now.
                 terminal.fit(to: pane.bodySize(for: pane.targetFrame.size))
             }
@@ -720,11 +861,14 @@ final class GridView: CutoutView {
         let key = FocusKey(pane: focused, session: session)
         guard key != focusKey else { return }
         focusKey = key
+        // Web UI over this terminal holds the keyboard (`blur`) until it
+        // gives it back; the focus moving to any other terminal ends that.
+        let mayTake = keyboard.focusChanged(pane: key.pane, session: key.session)
         // A tab label being edited keeps the keyboard; it hands it back
         // itself when it closes.
         if isRenaming { return }
         if let session, let terminal = terminals[session], terminal.isDisplayed {
-            window?.makeFirstResponder(terminal.view)
+            if mayTake { window?.makeFirstResponder(terminal.view) }
         } else if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) {
             window?.makeFirstResponder(webView())
         }
@@ -770,11 +914,15 @@ final class GridView: CutoutView {
         // The rename field handles its own clicks (caret, selection).
         if isInRenameEditor(hit) { return false }
         guard let pane = enclosingPane(of: hit) else { return false }
+        // A press in a pane takes the keyboard back from web UI (`blur`).
+        keyboard.pointerDown()
         emit(.focus(pane: pane.paneId, tab: pane.model.activeTab?.id))
         let inHeader = hit.isDescendant(of: pane.headerView)
         let onControl = inHeader && isControl(hit)
         let inBody = hit.isDescendant(of: pane.bodyView)
-        if event.type == .leftMouseDown, event.clickCount == 2, (inHeader && !onControl) || inBody {
+        if event.type == .leftMouseDown, event.clickCount == 2, (inHeader && !onControl) || inBody,
+           !pane.model.spotlight
+        {
             emit(.paneMaximizeToggle(pane: pane.paneId))
             return true
         }
@@ -808,7 +956,7 @@ final class GridView: CutoutView {
         return false
     }
 
-    private func enclosingPane(of view: NSView) -> GridPaneView? {
+    func enclosingPane(of view: NSView) -> GridPaneView? {
         var current: NSView? = view
         while let candidate = current, candidate !== self {
             if let pane = candidate as? GridPaneView { return pane }
@@ -818,7 +966,7 @@ final class GridView: CutoutView {
     }
 
     /// An event's location in window CSS px (top-left of the content).
-    private func windowCSSPoint(_ event: NSEvent) -> CGPoint {
+    func windowCSSPoint(_ event: NSEvent) -> CGPoint {
         guard let content = window?.contentView else { return .zero }
         let point = content.convert(event.locationInWindow, from: nil)
         return CGPoint(x: point.x, y: content.isFlipped ? point.y : content.bounds.height - point.y)
@@ -829,12 +977,28 @@ final class GridView: CutoutView {
     /// The view of a pane in the latest snapshot.
     func paneView(_ id: String) -> GridPaneView? { panes[id] }
 
-    /// The view of a divider in the latest snapshot.
-    func dividerView(_ id: String) -> GridDividerView? { dividers[id] }
+    /// The handle that represents this split in the latest snapshot.
+    func dividerView(_ id: String) -> GridDividerView? {
+        dividers.values.first { $0.model.id == id && $0.representsSplit }
+    }
+
+    /// Views on the grid besides its panes, dividers, the slot cover, a
+    /// detached tab's stand-in and the floating tab: none (inspection for
+    /// tests — a drag draws no guides or grip pills).
+    var dragExtras: [NSView] {
+        subviews.filter { view in
+            !(view is GridPaneView) && !(view is GridDividerView) && !(view is TabGhostView)
+                && view !== slotCover
+        }
+    }
 
     // MARK: - Teardown
 
     func tearDown() {
+        searchRefresh?.cancel()
+        searchRefresh = nil
+        for timer in landingTimers.values { timer.cancel() }
+        landingTimers.removeAll()
         press = nil
         drag = nil
         pendingDrop?.fallback.cancel()
@@ -847,10 +1011,17 @@ final class GridView: CutoutView {
         landingView?.removeFromSuperview()
         landingView = nil
         for (id, terminal) in terminals {
+            // An open search is answered as over, as when one terminal goes.
+            if let search = terminal.search {
+                emit(.searchResult(sessionId: id, query: search.query, total: 0, index: -1))
+            }
             terminal.tearDown()
+            gridSessions.watchOutput(id, false)
             gridSessions.remove(id)
         }
+        keyboard = KeyboardHandoff()
         terminals.removeAll()
+        deepControllers.removeAll()
         removeFromSuperview()
     }
 }

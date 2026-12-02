@@ -1,13 +1,14 @@
 /**
- * §2 / §9 — one worktree "vertical tab" in the sidebar accordion.
+ * §2 / §9 — one worktree in the sidebar's session tree.
  *
- * The header IS the worktree's general info (sigil · name · branch · dirty ·
- * ahead/behind · LOC · terminal counts) and doubles as the accordion toggle;
- * the main worktree is pinned first and tagged as the local *base* repo. When
- * the tab is open it expands its own Changes / History / Files detail directly
- * beneath the header — entangled with the worktree, not floating as a general
- * handle — inside ONE focused `Scrollable` (no nested `max-h-64` momentum) that
- * fills the remaining sidebar height.
+ * The header is one compact line of the worktree's general info — where it
+ * came from and its branch (`dev → feat/x`), its pull request, a diffstat bar
+ * and ahead/behind — and selects the worktree; the main worktree is pinned
+ * first and shows its branch alone. Its sessions are listed directly
+ * beneath it (`SessionRows`). When the worktree is open, its Changes / History
+ * / Files / GitHub detail renders into the sidebar's detail section (through
+ * `detailMount`) inside one scroll viewport; this component still owns
+ * that detail's state and modals, so they stay entangled with the worktree.
  *
  * Reconstructed from the retired `worktree-row.tsx` + `worktree-switcher-row.tsx`:
  *   • retains the live `worktree-status-changed` stream while mounted, so even
@@ -19,10 +20,8 @@
 import {
   Component,
   For,
-  Match,
   Show,
   Suspense,
-  Switch,
   createEffect,
   createMemo,
   createSignal,
@@ -30,6 +29,7 @@ import {
   onCleanup,
   onMount,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 
 import {
   EMPTY_WORKTREE_STATUS,
@@ -38,7 +38,6 @@ import {
   worktreeStatusByPath,
   type Worktree,
 } from "../../stores/worktreeStore";
-import type { PullRequest } from "../../lib/githubTypes";
 import {
   envDotsForProject,
   prForPath,
@@ -46,19 +45,16 @@ import {
   retainPrStream,
 } from "../../stores/githubStore";
 import { gateBlocker, gateForPath } from "../../stores/reviewGateStore";
-import { bucketDotClass } from "../../lib/githubAttention";
+import { prChipLabel, prNumberClass, prSummaryLines } from "../../lib/prChip";
 import { createCountUp } from "../../lib/createCountUp";
-import {
-  AlertCircleIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  GitMergeIcon,
-  LoaderIcon,
-} from "../icons";
-import { Scrollable } from "../ui/scrollable";
+import { GitMergeIcon, LoaderIcon, PlusIcon } from "../icons";
+import { Hint } from "../ui/hint";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "../ui/tooltip";
-import { countHarnessesForPaths } from "./harness-counter";
+import { DeployMarks } from "./deploy-marks";
+import { DiffBar } from "./diff-bar";
+import { TrashGlyph } from "./glyphs";
 import { MainBranchPicker } from "./main-branch-picker";
+import { SessionRows } from "./session-rows";
 import { WorktreeDetail } from "./worktree-detail";
 import type { DiffTarget, ExpandedTabId, WorktreeTabProps } from "./types";
 
@@ -68,27 +64,6 @@ const DiffViewerModal = lazy(() =>
 const FileEditorModal = lazy(() =>
   import("../file-editor-modal").then((m) => ({ default: m.FileEditorModal })),
 );
-
-/**
- * Suffix after the PR number. Empty when the dot already says everything
- * (green, nothing to report) so a quiet row stays quiet; a run in flight shows
- * `done/total`, failures show the count, a draft says so.
- */
-function prChipLabel(pr: PullRequest): string {
-  if (pr.isDraft) return "draft";
-  if (pr.reviewDecision === "CHANGES_REQUESTED") return "\u2717";
-  const s = pr.checksSummary;
-  if (s.fail > 0) return `\u2717${s.fail}`;
-  if (s.pending > 0) return `${s.pass + s.skipped}/${s.total}`;
-  return "";
-}
-
-/** The chip's dot is the only thing carrying a semantic colour. */
-function prDotClass(pr: PullRequest): string {
-  if (pr.isDraft) return "bg-foreground-dim";
-  if (pr.reviewDecision === "CHANGES_REQUESTED") return "bg-destructive";
-  return bucketDotClass(pr.rollup);
-}
 
 /**
  * Resolve the "sprouted from" base label for additional worktrees. Prefers the
@@ -112,9 +87,7 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   // Abs path of the file most recently opened in the editor (Files active-file
   // highlight); local to this tab so each worktree tracks its own.
   const [activeEditorPath, setActiveEditorPath] = createSignal<string | null>(null);
-  const [branchPickerAnchor, setBranchPickerAnchor] = createSignal<{ x: number; y: number } | null>(
-    null,
-  );
+  const [branchesOpen, setBranchesOpen] = createSignal(false);
 
   // Which detail tab the next open should land on (the PR chip deep-links to
   // `github`), plus a handle on the mounted detail's tab selector so a chip
@@ -138,10 +111,33 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
     return !gate || gate.status === "running" ? "reviewing" : "gate \u2717";
   });
 
+  /** Deployments made from this worktree's branch. */
+  const branchEnvs = createMemo(() => {
+    const branch = props.worktree.branch;
+    return branch ? envDotsForProject(props.projectSlug).filter((env) => env.ref === branch) : [];
+  });
+
+  /** The gate's objection in words, for the PR chip's tooltip. */
+  const gateText = createMemo(() => {
+    const pr = pullRequest();
+    return pr ? gateBlocker(pr, gateForPath(props.worktree.path)) : null;
+  });
+
   const status = createMemo(
     () => worktreeStatusByPath()[props.worktree.path] ?? EMPTY_WORKTREE_STATUS,
   );
   const statusPending = createMemo(() => worktreeStatusByPath()[props.worktree.path] === undefined);
+
+  /** Ahead/behind counts spelled out against the branch they are measured from. */
+  const syncHint = createMemo(() => {
+    const s = status();
+    const against = s.upstream ?? "its upstream";
+    const n = (count: number) => `${count} commit${count === 1 ? "" : "s"}`;
+    const parts: string[] = [];
+    if (s.ahead > 0) parts.push(`${n(s.ahead)} ahead of ${against}`);
+    if (s.behind > 0) parts.push(`${n(s.behind)} behind ${against}`);
+    return parts.join(" \u00b7 ");
+  });
 
   // Tween the live diffstat so its +N / -M count up/down as files change in
   // this worktree, instead of snapping. The stream is already live (the retain
@@ -168,51 +164,20 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
     });
   });
 
-  const harnessCounts = createMemo(() => countHarnessesForPaths(new Set([props.worktree.path])));
-
-  // The monogram tile doubles as the worktree's live harness indicator. A
-  // *waiting* harness (needs you) outranks a *running* one, which outranks the
-  // initial git-status load; with none of those it shows the project sigil.
-  type TileState = "await" | "running" | "loading" | "idle";
-  const tileState = createMemo<TileState>(() => {
-    const { active, waiting } = harnessCounts();
-    if (waiting > 0) return "await";
-    if (active > 0) return "running";
-    if (statusPending()) return "loading";
-    return "idle";
-  });
-  const tileStyle = createMemo(() => {
-    switch (tileState()) {
-      case "await":
-        return {
-          "background-color": "color-mix(in oklab, var(--warning) 18%, var(--surface-sunken))",
-          color: "var(--warning)",
-        };
-      case "running":
-        return {
-          "background-color": "color-mix(in oklab, var(--success) 18%, var(--surface-sunken))",
-          color: "var(--success)",
-        };
-      default:
-        return {
-          "background-color": props.projectColor
-            ? `color-mix(in oklab, ${props.projectColor} 16%, var(--surface-sunken))`
-            : "var(--surface-sunken)",
-          color: props.projectColor ?? "var(--foreground-subtle)",
-        };
-    }
-  });
-
-  const worktreeName = createMemo(() => {
+  // The row names the worktree by its branch; the folder only stands in for a
+  // detached HEAD and otherwise lives in the tooltip.
+  const folderName = createMemo(() => {
     const parts = props.worktree.path.split("/");
     return parts[parts.length - 1] ?? props.worktree.path;
   });
+  const rowTitle = createMemo(() =>
+    props.isMain
+      ? `${folderName()} \u2014 the project's main repo. Click to switch branch`
+      : folderName(),
+  );
 
   const baseLabel = createMemo(() =>
     props.isMain ? null : resolveBaseBranchLabel(props.worktree, props.mainBranchFallback),
-  );
-  const deleteTitle = createMemo(() =>
-    props.isMain ? "Unlink project from raum" : "Delete worktree",
   );
 
   /** Ask for a detail view by dispatching the same window event Spotlight and
@@ -258,299 +223,235 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
       ? ({ kind: "commit", hash: target.hash, shortHash: target.shortHash } as const)
       : ({ kind: "worktree", staged: target.staged } as const);
 
-  const openBranchPicker = (el: HTMLElement) => {
-    const r = el.getBoundingClientRect();
-    setBranchPickerAnchor({ x: r.left, y: r.bottom + 4 });
+  /** A worktree row opens (or collapses) its detail. The main row is the
+   *  project's repo itself, so its click also unfolds the local branches to
+   *  switch to; once its detail is open, further clicks only fold that list. */
+  const onHeaderClick = () => {
+    if (!props.isMain) {
+      props.onToggle();
+      return;
+    }
+    if (!props.isOpen) props.onToggle();
+    setBranchesOpen(!branchesOpen());
   };
+
+  const detail = () => (
+    <div
+      class="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+      role="group"
+      aria-label="Worktree detail content"
+      tabIndex={0}
+    >
+      <WorktreeDetail
+        worktree={props.worktree}
+        projectSlug={props.projectSlug}
+        status={status()}
+        statusPending={statusPending()}
+        onOpenDiff={setDiffTarget}
+        onOpenEditor={openEditor}
+        activeEditorPath={activeEditorPath()}
+        isMain={props.isMain}
+        initialTab={initialTab()}
+        onReady={(select) => (selectDetailTab = select)}
+      />
+    </div>
+  );
 
   return (
     <li
-      class="group/wt relative flex select-none flex-col"
-      classList={{ "min-h-0 flex-1": props.isOpen, "shrink-0": !props.isOpen }}
+      class="group/wt diff-bar-host relative flex select-none flex-col"
+      classList={{
+        "min-h-0 flex-1": props.isOpen && !props.detailMount,
+        "shrink-0": !props.isOpen || !!props.detailMount,
+      }}
     >
-      {/* ---- Header — accordion toggle + worktree identity/state ---- */}
-      <button
-        type="button"
-        class="flex w-full shrink-0 items-center gap-1.5 rounded px-1.5 py-1.5 text-left transition-[background-color,box-shadow] duration-150 hover:bg-hover"
-        classList={{
-          "bg-surface-raised shadow-[0_6px_18px_-8px_rgba(0,0,0,0.7)]": props.isActive,
-          "bg-card/40": props.isMain && !props.isActive,
-        }}
-        aria-current={props.isActive ? "true" : undefined}
-        aria-expanded={props.isOpen}
-        onClick={() => props.onToggle()}
+      {/* ---- Header — one line; the name selects the worktree and opens its
+          detail, the PR chip and the hover actions are its siblings. ---- */}
+      <div
+        // A heading, not a selection: the open worktree is told apart by weight
+        // and brightness alone, so the one filled row in the tree is always the
+        // focused session.
+        class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg pr-1.5 transition-colors duration-150 hover:bg-hover"
       >
-        {/* Disclosure caret */}
-        <span class="flex size-3 shrink-0 items-center justify-center text-foreground-dim">
-          <Show when={props.isOpen} fallback={<ChevronRightIcon class="size-3" />}>
-            <ChevronDownIcon class="size-3" />
-          </Show>
-        </span>
-
-        {/* Monogram tile — the project sigil as a solid anchor, and the
-            worktree's live harness indicator: it swaps the sigil for a running
-            spinner (active) or a pulsing await glyph (waiting) and tints to
-            match. Uncommitted changes are conveyed by the +/- diff column. */}
-        <span
-          class="relative flex size-7 shrink-0 items-center justify-center rounded-lg font-mono text-sm font-semibold leading-none"
-          style={tileStyle()}
-          aria-hidden="true"
+        <button
+          type="button"
+          class="focus-ring flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg pl-2 text-left font-mono text-xs"
+          classList={{
+            "font-semibold text-foreground": props.isActive || props.isOpen,
+            "font-medium text-foreground-subtle": !props.isActive && !props.isOpen,
+          }}
+          title={rowTitle()}
+          aria-current={props.isActive ? "true" : undefined}
+          aria-expanded={props.isMain ? branchesOpen() : props.isOpen}
+          // The branch list folds on a click elsewhere; this row is not elsewhere.
+          data-branch-picker={props.isMain ? "" : undefined}
+          onClick={onHeaderClick}
         >
-          <Switch fallback={props.projectSigil ?? "·"}>
-            <Match when={tileState() === "await"}>
-              <AlertCircleIcon class="size-4 animate-pulse text-warning" />
-            </Match>
-            <Match when={tileState() === "running"}>
-              <LoaderIcon class="size-4 animate-spin text-success" />
-            </Match>
-            <Match when={tileState() === "loading"}>
-              <LoaderIcon class="size-3.5 animate-spin text-foreground-dim" />
-            </Match>
-          </Switch>
-        </span>
-
-        {/* 2-line content */}
-        <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-          {/* Line 1 — name (+ base tag) */}
-          <span class="flex w-full items-center gap-1.5">
-            <span
-              class="truncate font-mono text-xs font-medium"
-              classList={{
-                "text-foreground": props.isActive || props.isOpen,
-                "text-muted-foreground": !props.isActive && !props.isOpen,
-              }}
-            >
-              {worktreeName()}
-            </span>
-            <Show when={props.isMain}>
-              <span
-                class="shrink-0 rounded bg-surface-sunken px-1 py-px font-mono text-[8px] uppercase tracking-wide text-foreground-dim"
-                title="The project's main repo — your local base branch"
-              >
-                base
-              </span>
-            </Show>
-          </span>
-
-          {/* Line 2 — branch (+ base→) + ahead/behind + LOC */}
-          <span class="flex w-full items-center justify-between gap-2">
-            <span class="flex min-w-0 items-center gap-1 font-mono text-[10px] text-foreground-subtle">
-              <span class="text-foreground-dim" aria-hidden="true">
-                ⎇
-              </span>
-              <Show when={baseLabel()}>
-                {(base) => (
-                  <>
-                    <span class="truncate text-foreground-dim">{base()}</span>
-                    <span class="shrink-0 text-foreground-dim" aria-hidden="true">
-                      →
-                    </span>
-                  </>
-                )}
-              </Show>
-              <Show
-                when={props.isMain && props.worktree.branch}
-                fallback={<span class="truncate">{props.worktree.branch ?? "(detached)"}</span>}
-              >
-                {/* Main-worktree branch is a switch affordance. A `role=button`
-                    span (not a nested <button>) keeps the markup valid inside the
-                    header button while still opening the picker. */}
-                <span
-                  role="button"
-                  tabindex="0"
-                  class="group/branch focus-ring flex min-w-0 cursor-pointer items-center gap-0.5 truncate rounded px-1 -mx-1 hover:bg-hover hover:text-foreground"
-                  title="Switch branch"
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    openBranchPicker(ev.currentTarget);
-                  }}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter" || ev.key === " ") {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                      openBranchPicker(ev.currentTarget);
-                    }
-                  }}
-                >
-                  <span class="truncate">{props.worktree.branch}</span>
-                  <span
-                    class="shrink-0 text-foreground-dim opacity-60 transition-opacity group-hover/branch:opacity-100"
-                    aria-hidden="true"
-                  >
-                    ▾
-                  </span>
+          <Show when={baseLabel()}>
+            {(base) => (
+              <>
+                <span class="max-w-[35%] shrink-0 truncate font-normal text-foreground-dim">
+                  {base()}
                 </span>
-              </Show>
-              {/* Base row only: one dot per deployment environment, newest
-                  first. The dot is the only coloured thing here. */}
-              <Show when={props.isMain}>
-                <span class="flex shrink-0 items-center gap-0.5">
-                  <For each={envDotsForProject(props.projectSlug)}>
-                    {(env) => (
+                <span class="shrink-0 font-normal text-foreground-dim" aria-hidden="true">
+                  →
+                </span>
+              </>
+            )}
+          </Show>
+          <span class="truncate">{props.worktree.branch ?? folderName()}</span>
+          <Show when={statusPending()}>
+            <LoaderIcon class="size-3 shrink-0 animate-spin text-foreground-dim" />
+          </Show>
+          {/* Pipelines of this branch only: one mark per environment deployed
+              from it. The project's full set is on its tab in the top bar. */}
+          <Show when={branchEnvs().length > 0}>
+            <DeployMarks envs={branchEnvs()} />
+          </Show>
+        </button>
+
+        {/* Pull request: number, what blocks it (nothing when green), and the
+            review gate while it objects. Opens the GitHub view. */}
+        <Show when={pullRequest()}>
+          {(pr) => (
+            <Tooltip>
+              <TooltipTrigger
+                as="button"
+                type="button"
+                class="focus-ring flex h-[18px] shrink-0 items-center gap-1 rounded-[5px] border border-border px-1.5 font-mono text-[10px] text-foreground-subtle transition-colors duration-150 hover:bg-hover hover:text-foreground"
+                aria-label={`Pull request #${pr().number}: open its GitHub view`}
+                onClick={() => requestDetailTab("github")}
+              >
+                <span class={prNumberClass(pr())}>#{pr().number}</span>
+                <Show when={prChipLabel(pr())}>
+                  {(label) => <span class="text-foreground-dim">{label()}</span>}
+                </Show>
+                <Show when={gateChip()}>
+                  {(label) => <span class="text-foreground-dim">{label()}</span>}
+                </Show>
+              </TooltipTrigger>
+              <TooltipPortal>
+                <TooltipContent class="flex flex-col gap-0.5 text-left">
+                  <For each={prSummaryLines(pr(), gateText())}>
+                    {(line, i) => (
                       <span
-                        class={`size-1.5 rounded-full ${bucketDotClass(env.bucket)}`}
-                        title={`${env.environment} \u00b7 ${env.ageLabel}`}
-                      />
+                        classList={{ "font-medium": i() === 0, "text-muted-foreground": i() > 0 }}
+                      >
+                        {line}
+                      </span>
                     )}
                   </For>
-                </span>
-              </Show>
-            </span>
-            <Show when={status().ahead > 0 || status().behind > 0}>
-              <span class="flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-foreground-subtle">
-                <Show when={status().ahead > 0}>
-                  <span>↑{status().ahead}</span>
-                </Show>
-                <Show when={status().behind > 0}>
-                  <span>↓{status().behind}</span>
-                </Show>
-              </span>
-            </Show>
-            <Show when={pullRequest()}>
-              {(pr) => (
-                <span
-                  role="button"
-                  tabindex="0"
-                  class="focus-ring flex shrink-0 items-center gap-1 rounded px-0.5 -mx-0.5 font-mono text-[10px] text-foreground-subtle hover:text-foreground"
-                  title={`#${pr().number} ${pr().title}`}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    requestDetailTab("github");
-                  }}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter" || ev.key === " ") {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                      requestDetailTab("github");
-                    }
-                  }}
-                >
-                  <span class={`size-1.5 shrink-0 rounded-full ${prDotClass(pr())}`} />
-                  <span>#{pr().number}</span>
-                  <Show when={prChipLabel(pr())}>
-                    {(label) => <span class="text-foreground-dim">{label()}</span>}
-                  </Show>
-                  <Show when={gateChip()}>
-                    {(label) => <span class="text-foreground-dim">{label()}</span>}
-                  </Show>
-                </span>
-              )}
-            </Show>
-          </span>
-        </span>
-
-        {/* Right meta — net churn as a prominent stacked column, vertically
-            centered against the whole card. Gate on the *displayed* (animating)
-            value so a count-down to zero stays visible until the tween lands.
-            Fades on hover so the merge / delete actions take the corner. */}
-        <Show when={displayIns() > 0 || displayDel() > 0}>
-          <span class="flex shrink-0 flex-col items-end gap-px font-mono text-[13px] leading-none tabular-nums transition-opacity duration-150 group-hover/wt:opacity-0">
-            <Show when={displayIns() > 0}>
-              <span class="text-success">+{displayIns()}</span>
-            </Show>
-            <Show when={displayDel() > 0}>
-              <span class="text-destructive">-{displayDel()}</span>
-            </Show>
-          </span>
+                </TooltipContent>
+              </TooltipPortal>
+            </Tooltip>
+          )}
         </Show>
-      </button>
 
-      {/* Row-level action cluster (merge + delete/unlink) — hover-revealed,
-          top-right. Outside the header button so a click doesn't toggle the tab. */}
-      <div class="absolute right-1 top-1.5 flex items-center gap-0.5 opacity-0 transition-opacity duration-100 focus-within:opacity-100 group-hover/wt:opacity-100">
-        <Show when={!props.isMain && props.onRequestMerge}>
+        {/* Net churn as a bar; the figures take its place while the row is
+            hovered. Fed the *displayed* (animating) values so a count-down to
+            zero stays visible until the tween lands. */}
+        <DiffBar insertions={displayIns()} deletions={displayDel()} label="Uncommitted changes" />
+
+        <Show when={status().ahead > 0 || status().behind > 0}>
+          <Hint
+            label={syncHint()}
+            class="flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-foreground-subtle"
+          >
+            <Show when={status().ahead > 0}>
+              <span>↑{status().ahead}</span>
+            </Show>
+            <Show when={status().behind > 0}>
+              <span>↓{status().behind}</span>
+            </Show>
+          </Hint>
+        </Show>
+
+        {/* Main row: start a new worktree. Always there, quietly — it is the
+            only way in, so it must not hide behind a hover. */}
+        <Show when={props.onRequestCreate}>
           <Tooltip>
             <TooltipTrigger
               as="button"
               type="button"
-              class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-success active:scale-90"
-              aria-label="Merge worktree into its base branch"
-              onClick={(ev: MouseEvent) => {
-                ev.stopPropagation();
-                props.onRequestMerge?.();
-              }}
+              class="focus-ring flex size-5 shrink-0 items-center justify-center rounded-md text-foreground-dim transition-colors duration-100 hover:bg-hover hover:text-foreground"
+              aria-label="New worktree"
+              onClick={() => props.onRequestCreate?.()}
             >
-              <GitMergeIcon class="size-3" />
+              <PlusIcon class="size-3" />
             </TooltipTrigger>
             <TooltipPortal>
-              <TooltipContent>Merge into base branch</TooltipContent>
+              <TooltipContent>New worktree</TooltipContent>
             </TooltipPortal>
           </Tooltip>
         </Show>
-        <Tooltip>
-          <TooltipTrigger
-            as="button"
-            type="button"
-            class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-destructive active:scale-90"
-            aria-label={deleteTitle()}
-            onClick={(ev: MouseEvent) => {
-              ev.stopPropagation();
-              props.onRequestDelete();
-            }}
-          >
-            <Show
-              when={props.isMain}
-              fallback={
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  class="size-3"
-                  aria-hidden="true"
+
+        {/* Row-level actions (merge + delete) — additional worktrees only; they
+            take their place at the end of the line while the row is hovered or
+            holds focus. Outside the header button so a click doesn't toggle the
+            tab. */}
+        <Show when={!props.isMain}>
+          <div class="flex w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-opacity duration-100 focus-within:w-auto focus-within:opacity-100 group-hover/wt:w-auto group-hover/wt:opacity-100">
+            <Show when={props.onRequestMerge}>
+              <Tooltip>
+                <TooltipTrigger
+                  as="button"
+                  type="button"
+                  class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-success active:scale-90"
+                  aria-label="Merge worktree into its base branch"
+                  onClick={() => props.onRequestMerge?.()}
                 >
-                  <polyline points="3 6 5 6 21 6" />
-                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                  <path d="M10 11v6" />
-                  <path d="M14 11v6" />
-                  <path d="M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2" />
-                </svg>
-              }
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                class="size-3"
-                aria-hidden="true"
-              >
-                <path d="M18.84 12.25 11 20.09a5.5 5.5 0 0 1-7.78-7.78l1.41-1.41" />
-                <path d="m5.16 11.75 7.84-7.84a5.5 5.5 0 0 1 7.78 7.78l-1.41 1.41" />
-                <line x1="2" y1="2" x2="22" y2="22" />
-              </svg>
+                  <GitMergeIcon class="size-3" />
+                </TooltipTrigger>
+                <TooltipPortal>
+                  <TooltipContent>Merge into base branch</TooltipContent>
+                </TooltipPortal>
+              </Tooltip>
             </Show>
-          </TooltipTrigger>
-          <TooltipPortal>
-            <TooltipContent>{deleteTitle()}</TooltipContent>
-          </TooltipPortal>
-        </Tooltip>
+            <Show when={props.onRequestDelete}>
+              <Tooltip>
+                <TooltipTrigger
+                  as="button"
+                  type="button"
+                  class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-destructive active:scale-90"
+                  aria-label="Delete worktree"
+                  onClick={() => props.onRequestDelete?.()}
+                >
+                  <TrashGlyph class="size-3" />
+                </TooltipTrigger>
+                <TooltipPortal>
+                  <TooltipContent>Delete worktree</TooltipContent>
+                </TooltipPortal>
+              </Tooltip>
+            </Show>
+          </div>
+        </Show>
       </div>
 
-      {/* ---- Expanded detail — Changes / History / Files in ONE focused scroll ---- */}
+      {/* Main worktree: its local branches, unfolded from the branch name. */}
+      <Show when={props.isMain && branchesOpen()}>
+        <MainBranchPicker projectSlug={props.projectSlug} onClose={() => setBranchesOpen(false)} />
+      </Show>
+
+      {/* ---- Sessions of this worktree, nested under its row ---- */}
+      <SessionRows projectSlug={props.projectSlug} worktreePath={props.worktree.path} />
+
+      {/* ---- Detail — Changes / History / Files / GitHub in ONE focused scroll.
+          Rendered into the sidebar's detail section when the owner provides a
+          mount; inline beneath the header otherwise. ---- */}
       <Show when={props.isOpen}>
-        <div class="mt-0.5 flex min-h-0 flex-1 flex-col">
-          <Scrollable axis="y" class="min-h-0 flex-1">
-            <WorktreeDetail
-              worktree={props.worktree}
-              projectSlug={props.projectSlug}
-              status={status()}
-              statusPending={statusPending()}
-              onOpenDiff={setDiffTarget}
-              onOpenEditor={openEditor}
-              activeEditorPath={activeEditorPath()}
-              isMain={props.isMain}
-              initialTab={initialTab()}
-              onReady={(select) => (selectDetailTab = select)}
-            />
-          </Scrollable>
-        </div>
+        <Show
+          when={props.detailMount}
+          fallback={<div class="mt-0.5 flex min-h-0 flex-1 flex-col">{detail()}</div>}
+        >
+          {(mount) => (
+            <Portal
+              mount={mount()}
+              ref={(el: HTMLDivElement) => (el.className = "flex min-h-0 flex-1 flex-col")}
+            >
+              {detail()}
+            </Portal>
+          )}
+        </Show>
       </Show>
 
       {/* Diff viewer — opened from Changes / History / Files rows. */}
@@ -573,17 +474,6 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
         <Suspense>
           <FileEditorModal open={true} path={editorPath()} onClose={() => setEditorPath(null)} />
         </Suspense>
-      </Show>
-
-      {/* Main-worktree branch picker — click the branch badge on line 2. */}
-      <Show when={props.isMain && branchPickerAnchor()}>
-        {(anchor) => (
-          <MainBranchPicker
-            projectSlug={props.projectSlug}
-            anchor={anchor()}
-            onClose={() => setBranchPickerAnchor(null)}
-          />
-        )}
       </Show>
     </li>
   );

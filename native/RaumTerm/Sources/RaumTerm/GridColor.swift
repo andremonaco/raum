@@ -4,8 +4,8 @@ import Foundation
 /// An sRGB color with straight (not premultiplied) alpha, components 0…1.
 ///
 /// Parses the CSS color strings the web side can send and reproduces the
-/// `color-mix(in oklab, …)` arithmetic the web chrome's CSS uses, so derived
-/// colors (hover chips, the inverted header's text) match the web exactly.
+/// `color-mix(in oklab, …)` arithmetic `styles.css` uses, so derived colors
+/// (the theme's fallbacks, the review-link header tints) match the web's.
 struct RGBA: Equatable, CustomStringConvertible {
     var r: Double
     var g: Double

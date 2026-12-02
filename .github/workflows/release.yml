@@ -3,14 +3,33 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: >-
+          Dry run: build, sign, notarize and verify both macOS bundles from the
+          selected branch and keep the DMGs as workflow artifacts. Tags,
+          uploads and publishes nothing.
+        type: boolean
+        default: false
 
+# Read-only by default. Only the jobs that write (release-plz's tag and draft
+# release, the asset upload, the publish step) get write access, and none of
+# them builds anything.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  # The Xcode the build jobs select. Keep in step with ci.yml.
+  XCODE_VERSION: "26.6"
+  # Task (taskfile.dev), pinned by version and by the checksum of its macOS
+  # arm64 release archive: it runs in the job that holds the signing
+  # secrets. Keep in step with ci.yml.
+  TASK_VERSION: "3.45.4"
+  TASK_SHA256: 14ae69f7f161532ea1e187a176de9c963b4431b1b6a60a7fdaa40c1ea8b64b26
 
 jobs:
   # Fires on every push to main, but only does real work when the
@@ -26,7 +45,12 @@ jobs:
   # git history directly and opens the bump PR from there.
   release:
     name: release-plz tag + GH release
+    # A dry run never tags or creates a release.
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
       released: ${{ steps.release-plz.outputs.releases_created }}
       releases: ${{ steps.release-plz.outputs.releases }}
@@ -43,11 +67,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # Builds, signs and notarizes one macOS bundle and verifies it (including
+  # loading the bundled native library). It hands the verified assets to the
+  # `upload` job as workflow artifacts and writes nothing itself: its token
+  # is read-only and is not left in .git/config, because this job runs a lot
+  # of fetched build code (Zig, Ghostty's and its dependencies' build.zig,
+  # bun lifecycle scripts, cargo build scripts). A dry run keeps the DMGs as
+  # artifacts instead.
   build:
     name: build (${{ matrix.target.name }})
     needs: release
-    if: ${{ needs.release.outputs.released == 'true' }}
+    # `!cancelled()`: in a dry run the release job is skipped, which would
+    # otherwise skip this job too.
+    if: ${{ !cancelled() && (inputs.dry_run || needs.release.outputs.released == 'true') }}
     runs-on: ${{ matrix.target.os }}
+    permissions:
+      contents: read
+    # Ghostty, the Swift library, the app and two notarization waits; a hang
+    # should not hold the runner for the 6 h default.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -58,12 +96,17 @@ jobs:
           # plus the Rust x86_64-apple-darwin toolchain produces an Intel
           # binary on an arm64 host without any Rosetta dance, and keeps
           # working past the Intel runner retirement.
-          - { name: macos-arm64, os: macos-latest, triple: aarch64-apple-darwin, args: "--target aarch64-apple-darwin" }
-          - { name: macos-x86_64, os: macos-latest, triple: x86_64-apple-darwin, args: "--target x86_64-apple-darwin" }
-          - { name: linux-x86_64, os: ubuntu-latest, triple: x86_64-unknown-linux-gnu, args: "" }
+          #
+          # Both run on the macOS 26 image, not macos-latest: the native
+          # terminal library (Swift package, swift-tools-version 6.2) needs
+          # Xcode 26 or newer. `native_arch` is the architecture that library
+          # is built for (Swift's names).
+          - { name: macos-arm64, os: macos-26, triple: aarch64-apple-darwin, native_arch: arm64, args: "--target aarch64-apple-darwin" }
+          - { name: macos-x86_64, os: macos-26, triple: x86_64-apple-darwin, native_arch: x86_64, args: "--target x86_64-apple-darwin" }
     steps:
       - name: resolve raum release tag
         id: tag
+        if: ${{ !inputs.dry_run }}
         env:
           RELEASES: ${{ needs.release.outputs.releases }}
         run: |
@@ -78,29 +121,96 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # Check out the commit release-plz tagged, not the branch HEAD,
-          # so the bundler sees the version strings that were released.
-          ref: ${{ steps.tag.outputs.tag }}
+          # so the bundler sees the version strings that were released. A
+          # dry run has no tag and builds the commit it was started on.
+          ref: ${{ steps.tag.outputs.tag || github.sha }}
+          # No token in .git/config while the build code below runs.
+          persist-credentials: false
+      # Pinned rather than the image default, so an image update cannot
+      # change the toolchain that builds the native library (and links the
+      # app) between releases. Xcode_<version>.app must exist on the macos-26
+      # image (actions/runner-images, images/macos/macos-26-arm64-Readme.md);
+      # once GitHub removes it, this step fails instead of switching
+      # toolchains silently.
+      - name: select Xcode
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+          swift --version
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target.triple }}
       - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
-      - name: install linux deps
-        if: startsWith(matrix.target.os, 'ubuntu')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            tmux libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-            patchelf libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
       - name: install frontend
         working-directory: frontend
         run: bun install --frozen-lockfile
+      # Native terminal library. `task native:stage` builds
+      # native/RaumTerm for this target's architecture, copies the dylib and
+      # its two resource bundles to native/RaumTerm/.build/bundle and writes
+      # a Tauri config overlay there. Passed to `tauri build --config`, the
+      # overlay puts the dylib in Contents/Frameworks (bundle.macOS.frameworks,
+      # which Tauri signs with the app identity before the app itself) and
+      # the resource bundles in Contents/Resources (bundle.macOS.files, sealed
+      # by the app's signature). It must run before tauri-action: tauri-build
+      # checks the framework path during the cargo build. Same task as
+      # `task build` locally and the CI `native` job.
+      #
+      # This cache: SwiftPM's dependency state only (the MSDisplayLink
+      # checkout). Ghostty is built from source below, not cached.
+      - name: cache SwiftPM dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            native/RaumTerm/.build/checkouts
+            native/RaumTerm/.build/repositories
+            native/RaumTerm/.build/workspace-state.json
+          key: spm-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-${{ hashFiles('native/RaumTerm/Package.swift', 'native/RaumTerm/Package.resolved') }}
+          restore-keys: |
+            spm-${{ runner.os }}-${{ runner.arch }}-xcode${{ env.XCODE_VERSION }}-
+      - name: install Task
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/task.tar.gz" \
+            "https://github.com/go-task/task/releases/download/v${TASK_VERSION}/task_darwin_arm64.tar.gz"
+          echo "${TASK_SHA256}  $RUNNER_TEMP/task.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/task"
+          tar -xzf "$RUNNER_TEMP/task.tar.gz" -C "$RUNNER_TEMP/task" task
+          echo "$RUNNER_TEMP/task" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/task/task" --version
+      # Ghostty, built from the source pinned in native/ghostty/pins.env by
+      # the pinned, sha256-checked Zig (`task native:zig`, `task
+      # native:ghostty`): the GhosttyKit.xcframework that native:stage links
+      # into libRaumTerm.dylib. Built here, in the job that signs, every
+      # time — deliberately not restored from ci.yml's cache — so what ships
+      # is always built from source by this run. Same steps as ci.yml.
+      - name: build Ghostty from source
+        run: |
+          set -euo pipefail
+          task native:zig
+          # Ghostty's shaders need Xcode's Metal Toolchain component; the
+          # image normally has it (see ci.yml).
+          xcrun -sdk macosx metal --version >/dev/null 2>&1 \
+            || xcodebuild -downloadComponent MetalToolchain
+          task native:ghostty
+          cat native/ghostty/.build/libghostty-spm/.raum-build-info
+      - name: build + stage native terminal library
+        id: native
+        env:
+          NATIVE_ARCH: ${{ matrix.target.native_arch }}
+        run: |
+          set -euo pipefail
+          task native:stage NATIVE_ARCH="$NATIVE_ARCH"
+          # Fail before the long bundle build if the staged library does not
+          # load (the x86_64 one runs under Rosetta).
+          task native:load NATIVE_ARCH="$NATIVE_ARCH"
+          echo "tauri_args=--config $GITHUB_WORKSPACE/native/RaumTerm/.build/bundle/tauri.native.conf.json" >> "$GITHUB_OUTPUT"
       # Decode the App Store Connect API private key (.p8) from the
       # base64-encoded secret to a file on disk so notarytool can read
       # it. Tauri's APPLE_API_KEY_PATH expects a filesystem path, not
       # the key contents, hence this two-step dance.
       - name: write App Store Connect API key
-        if: startsWith(matrix.target.os, 'macos')
         env:
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
         run: |
@@ -109,13 +219,16 @@ jobs:
           printf '%s' "$APPLE_API_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/private_keys/AuthKey.p8"
           chmod 600 "$RUNNER_TEMP/private_keys/AuthKey.p8"
           echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/private_keys/AuthKey.p8" >> "$GITHUB_ENV"
+      # Build, sign and notarize only. Without `tagName` or `releaseId`
+      # tauri-action uploads nothing: it would otherwise upload straight
+      # after the build, before the steps below could check the bundle. They
+      # verify it, notarize the DMG and then upload, with tauri-action's
+      # asset names.
       - uses: tauri-apps/tauri-action@v0.6.2
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # macOS Developer ID signing + notarization via the App Store
           # Connect API key path. APPLE_API_KEY_PATH is set by the
-          # preceding decode step (macOS-only). Linux runs see empty
-          # APPLE_* and tauri-action skips the codesign step.
+          # preceding decode step.
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -126,15 +239,74 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          # release-plz already created a draft GitHub Release for this
-          # tag; tauri-action detects it by tag and uploads bundles to it.
-          tagName: ${{ steps.tag.outputs.tag }}
-          releaseName: "raum ${{ steps.tag.outputs.tag }}"
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.target.args }}
+          # `--target <triple>` plus `--config <native overlay>`; after `--`,
+          # `tauri build` passes `--locked` on to cargo, as CI builds.
+          args: ${{ matrix.target.args }} ${{ steps.native.outputs.tauri_args }} -- --locked
           projectPath: src-tauri
-          updaterJsonPreferNsis: false
+
+      # Fail the job before anything is uploaded (and with it
+      # publish-release, which needs every build) if the .app is missing the
+      # native library or its resource bundles, if the bundled library does
+      # not load, or if they did not end up signed with the app. A missing
+      # GhosttyKit_GhosttyTerminal.bundle would crash the app on its first
+      # native terminal (its Bundle.module traps), so this is not optional.
+      - name: verify native library in raum.app
+        env:
+          TRIPLE: ${{ matrix.target.triple }}
+          NATIVE_ARCH: ${{ matrix.target.native_arch }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          app="target/${TRIPLE}/release/bundle/macos/raum.app"
+          lib="$app/Contents/Frameworks/libRaumTerm.dylib"
+          test -f "$lib" || { echo "::error::$lib is missing" >&2; exit 1; }
+          lipo "$lib" -verify_arch "$NATIVE_ARCH" \
+            || { echo "::error::$lib is $(lipo -archs "$lib"), not $NATIVE_ARCH" >&2; exit 1; }
+          bash native/ghostty/check-no-libintl.sh "$lib"
+          for bundle in RaumTerm_RaumTerm GhosttyKit_GhosttyTerminal; do
+            test -d "$app/Contents/Resources/$bundle.bundle" \
+              || { echo "::error::$bundle.bundle is missing from Contents/Resources" >&2; exit 1; }
+          done
+          # Tauri's build hook extends the staged native notices with the
+          # locked Rust crates and bundled webview assets before signing.
+          notices="$app/Contents/Resources/THIRD-PARTY-NOTICES"
+          test -s "$notices" \
+            || { echo "::error::Contents/Resources/THIRD-PARTY-NOTICES is missing or empty" >&2; exit 1; }
+          cmp -s "$notices" native/RaumTerm/.build/bundle/THIRD-PARTY-NOTICES \
+            || { echo "::error::raum.app's THIRD-PARTY-NOTICES differs from the staged file" >&2; exit 1; }
+          grep -Fxq "Rust crates ($TRIPLE)" "$notices" \
+            && grep -Fxq 'Frontend packages and assets' "$notices" \
+            && grep -Fq 'JetBrains Mono webfonts — OFL-1.1' "$notices" \
+            || { echo "::error::THIRD-PARTY-NOTICES is missing Rust or frontend notices" >&2; exit 1; }
+          python3 -I -B - "$notices" native/ghostty/.build/libghostty-spm/THIRD-PARTY-NOTICES.json native/ghostty/licenses <<'PY'
+          import json, os, sys
+          text = open(sys.argv[1], encoding="utf-8").read()
+          missing = [c["title"] for c in json.load(open(sys.argv[2]))["components"]
+                     if c["shipped"] and f". {c['title']}\n" not in text]
+          for name in sorted(os.listdir(sys.argv[3])):
+              body = open(os.path.join(sys.argv[3], name), encoding="utf-8").read().strip()
+              if body not in text:
+                  missing.append(f"native/ghostty/licenses/{name}")
+          if missing:
+              sys.exit("::error::THIRD-PARTY-NOTICES lacks: " + ", ".join(missing))
+          print(f"THIRD-PARTY-NOTICES: {len(text)} bytes, complete")
+          PY
+          # The signed library the app ships, loaded in a separate process
+          # (the x86_64 one under Rosetta).
+          task native:load LIB="$GITHUB_WORKSPACE/$lib" NATIVE_ARCH="$NATIVE_ARCH" \
+            || { echo "::error::the bundled libRaumTerm.dylib does not load" >&2; exit 1; }
+          if [ -z "${APPLE_TEAM_ID:-}" ]; then
+            echo "::warning::APPLE_TEAM_ID not set — the app is unsigned; skipping signature checks"
+            exit 0
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv --verbose=2 "$lib" 2> "$RUNNER_TEMP/libsig.txt"
+          cat "$RUNNER_TEMP/libsig.txt"
+          grep -q "^TeamIdentifier=${APPLE_TEAM_ID}\$" "$RUNNER_TEMP/libsig.txt" \
+            || { echo "::error::libRaumTerm.dylib is not signed by team $APPLE_TEAM_ID" >&2; exit 1; }
+          grep -q "^Timestamp=" "$RUNNER_TEMP/libsig.txt" \
+            || { echo "::error::libRaumTerm.dylib's signature has no secure timestamp" >&2; exit 1; }
+          spctl --assess --type execute --verbose=2 "$app"
 
       # tauri-action notarizes and staples the inner .app, but leaves
       # the DMG wrapper signed-only. macOS Sequoia's Gatekeeper validates
@@ -146,17 +318,14 @@ jobs:
       # --cask` strips the quarantine xattr before copying the .app —
       # but direct DMG downloads from the GH release hit the wall.
       #
-      # Fix: submit the DMG to notarytool, staple the resulting ticket,
-      # and re-upload over the asset tauri-action already attached to
-      # the draft release.
+      # Fix: submit the DMG to notarytool and staple the resulting ticket,
+      # before it is uploaded (next step). A dry run notarizes too, so that
+      # path is exercised before release day.
       - name: notarize + staple DMG
-        if: startsWith(matrix.target.os, 'macos')
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          TAG: ${{ steps.tag.outputs.tag }}
           TRIPLE: ${{ matrix.target.triple }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # tauri-action runs `cargo tauri build` from `projectPath` but
@@ -184,24 +353,78 @@ jobs:
             xcrun stapler validate "$dmg"
             spctl -a -vvv -t install "$dmg"
             echo "::endgroup::"
-            echo "re-uploading stapled $(basename "$dmg") to $TAG"
-            gh release upload "$TAG" "$dmg" \
-              --repo "$GITHUB_REPOSITORY" --clobber
           done
 
-  # Flip the GH Release from draft to published once every platform
-  # bundle has uploaded successfully. release-plz creates the release
-  # as a draft so the build matrix has a window to attach artefacts
-  # without a publicly-visible "Latest release, 0 downloads" state;
-  # this job is what removes the draft flag once the bundles exist.
-  # `fail-fast: false` on the build matrix means a single-target
-  # failure lets the other bundles through — the `needs: build` here
-  # enforces that ALL targets must succeed before we flip to public.
-  publish-release:
-    name: publish GH release
+      # Everything above passed: hand the bundle to the `upload` job under
+      # the names tauri-action used to give them. The DMG keeps the
+      # bundler's name (raum_<version>_aarch64.dmg, raum_<version>_x64.dmg;
+      # the Homebrew cask expects these); the updater archive and its
+      # signature get the architecture (raum_aarch64.app.tar.gz,
+      # raum_x64.app.tar.gz), which publish-release maps into latest.json.
+      # No per-job latest.json: publish-release writes the only one.
+      - name: collect the release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          TRIPLE: ${{ matrix.target.triple }}
+        run: |
+          set -euo pipefail
+          bundle="target/${TRIPLE}/release/bundle"
+          case "$TRIPLE" in
+            aarch64-apple-darwin) arch=aarch64 ;;
+            x86_64-apple-darwin) arch=x64 ;;
+            *) echo "::error::no asset name for $TRIPLE" >&2; exit 1 ;;
+          esac
+          shopt -s nullglob
+          dmgs=( "$bundle"/dmg/*.dmg )
+          if [ ${#dmgs[@]} -ne 1 ]; then
+            echo "::error::expected one DMG in $bundle/dmg, found ${#dmgs[@]}" >&2
+            exit 1
+          fi
+          assets="$RUNNER_TEMP/assets"
+          mkdir -p "$assets"
+          cp "${dmgs[0]}" "$assets/"
+          cp "$bundle/macos/raum.app.tar.gz" "$assets/raum_${arch}.app.tar.gz"
+          cp "$bundle/macos/raum.app.tar.gz.sig" "$assets/raum_${arch}.app.tar.gz.sig"
+          sums="$(cd "$assets" && shasum -a 256 -- *)"
+          printf '%s\n' "$sums" > "$assets/SHA256SUMS-${arch}"
+          printf '%s\n' "$sums"
+          echo "ASSETS_DIR=$assets" >> "$GITHUB_ENV"
+
+      - name: hand the assets to the upload job
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: raum-release-${{ matrix.target.name }}
+          path: ${{ env.ASSETS_DIR }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: keep the dry-run DMG
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: raum-dry-run-${{ matrix.target.name }}
+          path: target/${{ matrix.target.triple }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+      # The App Store Connect key is only needed by tauri-action and the DMG
+      # notarization above. Remove it whatever happened.
+      - name: remove the App Store Connect key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/private_keys"
+
+  # The only job that writes release assets. It builds and runs nothing from
+  # the repository: it takes the artifacts the build jobs verified, checks
+  # them against the checksums those jobs recorded, and attaches them to the
+  # draft release release-plz created, authenticating explicitly.
+  upload:
+    name: upload to the draft release
     needs: [release, build]
     if: ${{ needs.release.outputs.released == 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: resolve raum release tag
         id: tag
@@ -215,18 +438,69 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      # Rebuild latest.json from scratch, ONCE, after the whole matrix.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: raum-release-*
+          path: assets
+          merge-multiple: true
+      - name: attach to the draft release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd assets
+          for sums in SHA256SUMS-*; do sha256sum -c "$sums"; done
+          shopt -s nullglob
+          files=( *.dmg *.app.tar.gz *.app.tar.gz.sig )
+          if [ ${#files[@]} -ne 6 ]; then
+            echo "::error::expected 6 assets (2 DMGs, 2 updater archives, 2 signatures), found ${#files[@]}: ${files[*]}" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+
+  # Flip the GH Release from draft to published once every platform
+  # bundle has uploaded successfully. release-plz creates the release
+  # as a draft so the build matrix has a window to attach artefacts
+  # without a publicly-visible "Latest release, 0 downloads" state;
+  # this job is what removes the draft flag once the bundles exist.
+  # `fail-fast: false` on the build matrix means a single-target
+  # failure lets the other bundles through — `upload` needs the whole
+  # matrix and this job needs `upload`, so ALL targets must succeed before
+  # we flip to public.
+  publish-release:
+    name: publish GH release
+    needs: [release, upload]
+    if: ${{ needs.release.outputs.released == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: resolve raum release tag
+        id: tag
+        env:
+          RELEASES: ${{ needs.release.outputs.releases }}
+        run: |
+          set -euo pipefail
+          tag=$(echo "$RELEASES" | jq -r '.[] | select(.package_name == "raum") | .tag')
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "no release entry for package 'raum' in outputs" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # Build latest.json ONCE, after the whole matrix.
       #
-      # Each matrix build job uploads its own latest.json and tauri-action's
-      # per-job merge races under concurrency (last writer wins) — which has
-      # silently dropped platforms from the published manifest (v0.1.11 shipped
-      # darwin-x86_64 only, so the in-app updater failed for Apple-Silicon and
-      # Linux users with "None of the fallback platforms ... were found").
-      # Reassemble it here from the signature assets already attached to the
-      # draft release, then clobber the racy one. The bundles + .sig files are
-      # already correct; only the manifest was wrong. Draft releases require the
-      # token-authed API download path, which gh uses.
-      - name: rebuild complete latest.json (defeats the matrix upload race)
+      # The matrix build jobs used to upload their own latest.json through
+      # tauri-action, whose per-job merge raced under concurrency (last
+      # writer wins) — which silently dropped platforms from the published
+      # manifest (v0.1.11 shipped darwin-x86_64 only, so the in-app updater
+      # failed for Apple-Silicon users with "None of the fallback platforms
+      # ... were found"). The build jobs now upload only bundles and .sig
+      # files; this step assembles the manifest from the signature assets
+      # attached to the draft release (--clobber still replaces a stray one).
+      # Draft releases require the token-authed API download path, which gh
+      # uses.
+      - name: write latest.json from the uploaded signatures
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -242,11 +516,8 @@ jobs:
           for sig in "$work"/*.sig; do
             bundle="$(basename "$sig" .sig)"   # e.g. raum_aarch64.app.tar.gz
             case "$bundle" in
-              *.deb) continue ;;                                    # not an updater target
               *aarch64.app.tar.gz)                key="darwin-aarch64" ;;
               *x64.app.tar.gz|*x86_64.app.tar.gz) key="darwin-x86_64" ;;
-              *aarch64.AppImage)                  key="linux-aarch64" ;;
-              *.AppImage)                         key="linux-x86_64" ;;
               *) echo "::warning::unmapped updater artifact '$bundle' — skipping"; continue ;;
             esac
             # Emit both the bare key and the `-app` alias the app's updater prefers.
@@ -259,7 +530,7 @@ jobs:
             seen[$key]=1
           done
           # Never publish a manifest missing a platform the matrix builds.
-          for need in darwin-aarch64 darwin-x86_64 linux-x86_64; do
+          for need in darwin-aarch64 darwin-x86_64; do
             if [ -z "${seen[$need]:-}" ]; then
               echo "::error::latest.json would ship without '$need' — aborting publish" >&2
               exit 1
@@ -288,9 +559,12 @@ jobs:
   # is a clean no-op so forks don't fail CI.
   bump-homebrew:
     name: bump homebrew cask
-    needs: [release, build, publish-release]
+    needs: [release, upload, publish-release]
     if: ${{ needs.release.outputs.released == 'true' }}
     runs-on: ubuntu-latest
+    # Reads the published release; the tap is written with its own token.
+    permissions:
+      contents: read
     steps:
       - name: resolve raum release tag
         id: tag
@@ -330,6 +604,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.tag.outputs.tag }}
+          persist-credentials: false
 
       - name: checkout tap
         if: steps.gate.outputs.run == 'true'

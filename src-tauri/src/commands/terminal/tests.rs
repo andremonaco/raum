@@ -59,12 +59,10 @@ mod ghost_tests {
     fn ghost_is_not_returned_by_get_bridge() {
         let mut reg = TerminalRegistry::default();
         reg.upsert_ghost(ghost("raum-a", Some("acme")));
-        // Ghosts intentionally lack a PTY bridge — `get_bridge`
-        // returns None so `terminal_send_keys` / `terminal_resize`
-        // short-circuit with `"not-found"` until reattach promotes
-        // the ghost.
+        // Ghosts intentionally lack a bridge — `get_bridge` returns
+        // None so `terminal_send_keys` / `resize_session` short-circuit
+        // with `"not-found"` until reattach promotes the ghost.
         assert!(reg.get_bridge("raum-a").is_none());
-        assert!(reg.get_bridge_and_size("raum-a").is_none());
     }
 
     #[test]
@@ -187,8 +185,8 @@ mod misc_tests {
 
     #[test]
     fn abort_input_ignores_escape_sequences_while_waiting() {
-        // DECSET 1004 focus in/out reports — sent by xterm.js on every pane
-        // focus change; must never tear down a parked permission request.
+        // DECSET 1004 focus in/out reports — sent by a terminal on every
+        // pane focus change; must never tear down a parked permission request.
         assert!(!contains_abort_input("\x1b[I", Some(AgentState::Waiting)));
         assert!(!contains_abort_input("\x1b[O", Some(AgentState::Waiting)));
         // Arrow / SS3 keys navigate the harness's own prompt.
@@ -343,63 +341,69 @@ mod paste_payload_tests {
     }
 
     #[test]
-    fn shell_mode_posix_quotes_with_trailing_space() {
+    fn shell_mode_escapes_with_trailing_space() {
         let paths = vec!["/tmp/hello world.md".to_string()];
         let got = format_paste_payload(&paths, "shell");
-        assert_eq!(got, "'/tmp/hello world.md' ");
+        assert_eq!(got, r"/tmp/hello\ world.md ");
     }
 
     #[test]
     fn shell_mode_escapes_embedded_single_quotes() {
         let paths = vec!["/tmp/it's.md".to_string()];
         let got = format_paste_payload(&paths, "shell");
-        assert_eq!(got, "'/tmp/it'\\''s.md' ");
+        assert_eq!(got, r"/tmp/it\'s.md ");
     }
 
     #[test]
     fn unknown_mode_falls_through_to_shell_semantics() {
         let paths = vec!["/tmp/a.txt".to_string()];
         let got = format_paste_payload(&paths, "wat");
-        assert_eq!(got, "'/tmp/a.txt' ");
+        assert_eq!(got, "/tmp/a.txt ");
     }
 }
 
 mod reconnect_result_tests {
     use super::super::entry::ReconnectResult;
 
-    // The frontend (Agent B) keys the recover-overlay-instead-of-fresh-spawn
-    // decision off `recoverable: true` on an `unavailable` ReconnectResult
-    // (Contract 3). Lock the wire shape so an accidental rename/removal of the
-    // field is caught at the boundary.
+    // The frontend keeps a pane on its session behind the Recover overlay,
+    // and never spawns afresh, when `historyStatus` is `unavailable`
+    // (`terminal-pane.tsx`). Lock the wire shape at the boundary.
     #[test]
-    fn unavailable_recoverable_serializes_recoverable_true() {
+    fn unavailable_recoverable_serializes_its_status_and_message() {
         let result = ReconnectResult::unavailable_recoverable("raum-a", "stale resume id");
         let json = serde_json::to_value(&result).expect("serialize ReconnectResult");
-        assert_eq!(json["historyStatus"], "unavailable");
-        assert_eq!(json["recoverable"], true);
-        assert_eq!(json["message"], "stale resume id");
-        assert_eq!(json["sessionId"], "raum-a");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "sessionId": "raum-a",
+                "historyStatus": "unavailable",
+                "message": "stale resume id",
+            })
+        );
     }
 
-    // The plain `unavailable` (and the happy-path live-bridge) variants must
-    // NOT carry `recoverable: true`, and the field is skipped when false to
-    // keep the common-case shape stable.
+    /// tmux did not answer (review 9, A3): its own status, never "exited".
     #[test]
-    fn plain_unavailable_omits_recoverable_flag() {
-        let result = ReconnectResult::unavailable("raum-a", "binary missing");
+    fn a_tmux_timeout_has_its_own_status() {
+        let result = ReconnectResult::tmux_timeout("raum-a", "tmux did not answer");
         let json = serde_json::to_value(&result).expect("serialize ReconnectResult");
-        assert_eq!(json["historyStatus"], "unavailable");
-        assert!(
-            json.get("recoverable").is_none(),
-            "recoverable must be omitted when false, got {json:?}"
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "sessionId": "raum-a",
+                "historyStatus": "tmux-timeout",
+                "message": "tmux did not answer",
+            })
         );
     }
 
     #[test]
-    fn live_bridge_omits_recoverable_flag() {
+    fn live_bridge_carries_no_message() {
         let result = ReconnectResult::live_bridge("raum-a");
         let json = serde_json::to_value(&result).expect("serialize ReconnectResult");
-        assert_eq!(json["historyStatus"], "live-bridge");
-        assert!(json.get("recoverable").is_none());
+        assert_eq!(
+            json,
+            serde_json::json!({ "sessionId": "raum-a", "historyStatus": "live-bridge" })
+        );
     }
 }

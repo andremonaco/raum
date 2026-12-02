@@ -14,11 +14,9 @@
 //!
 //! A handful of tests fiddle with `$HOME`/`$RAUM_EVENT_SOCK` — those run
 //! under `#[serial]` so they cannot race each other. Scripts-based tests
-//! are gated on `cfg(unix)` + presence of `socat`/`nc`/`python3` in
-//! `$PATH`; when none is available the test is skipped (see the hook
-//! script's fallback chain in `raum-hooks/src/scripts.rs`).
-
-#![cfg(unix)]
+//! are gated on the presence of `socat`/`nc`/`python3` in `$PATH`; when
+//! none is available the test is skipped (see the hook script's fallback
+//! chain in `raum-core/src/harness/hook_script.rs`).
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -42,8 +40,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-// 30s rather than a tighter bound so slow CI runners (Linux ARM, cold
-// subprocess spawns, python3 startup in the hook-script fallback chain)
+// 30s rather than a tighter bound so slow CI runners (cold subprocess
+// spawns, python3 startup in the hook script)
 // don't trip these tests on timing alone — locally the full suite
 // finishes in ~1s, so timeouts only trigger on real hangs.
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);

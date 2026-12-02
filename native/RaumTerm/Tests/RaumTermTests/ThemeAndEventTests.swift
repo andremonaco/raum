@@ -62,42 +62,78 @@ final class ThemeAndEventTests: XCTestCase {
         assertColor(foreground.mixed(with: background, weight: 0), 0, 0, 0)
     }
 
-    func testPaletteFallbacks() {
+    func testPaletteFallbacks() throws {
         var spec = GridThemeSpec()
         spec.colors = [
-            "canvas": "#0e0e10", "pane": "#131316", "border": "#26262b",
+            "canvas": "#0e0e10", "pane": "#131316",
             "headerText": "#e6e6e6", "headerTextMuted": "#8b8b96",
-            "tabHover": "#19191d", "stateErrored": "#ef4444", "dividerIdle": "not a color",
+            "tabHover": "#19191d", "danger": "not a color",
         ]
         spec.numbers = ["radius": 12, "headerHeight": 33]
         let palette = GridPalette(spec)
-        XCTAssertEqual(palette.header, RGBA(css: "#131316"), "header falls back to pane")
-        XCTAssertEqual(palette.headerBorder, RGBA(css: "#26262b"), "headerBorder falls back to border")
-        XCTAssertEqual(palette.headerFocused, RGBA(css: "#e6e6e6"), "headerFocused falls back to headerText")
-        XCTAssertEqual(palette.headerTextFocused, RGBA(css: "#0e0e10"), "falls back to canvas")
-        XCTAssertEqual(palette.tabIdle, RGBA(css: "#19191d"), "tabIdle falls back to tabHover")
-        XCTAssertEqual(palette.danger, RGBA(css: "#ef4444"), "danger falls back to stateErrored")
-        XCTAssertEqual(palette.dividerIdle, RGBA(css: "#8b8b96"), "unparsable falls back too")
-        XCTAssertEqual(palette.tabActiveFocused, RGBA(css: "#0e0e10")?.withAlpha(0.2))
-        XCTAssertEqual(palette.headerDimOpacity, 0.62)
+        let canvas = try XCTUnwrap(RGBA(css: "#0e0e10"))
+        let text = try XCTUnwrap(RGBA(css: "#e6e6e6"))
+        // `--pane-border` (11 %) and `--pane-border-focus` (24 %) over the canvas.
+        XCTAssertEqual(palette.border, text.withAlpha(0.11).over(canvas))
+        XCTAssertEqual(palette.borderFocused, text.withAlpha(0.24).over(canvas))
+        XCTAssertEqual(palette.danger, RGBA(0.94, 0.36, 0.33), "unparsable falls back to the default")
+        XCTAssertEqual(palette.headerDimOpacity, 0.6)
         XCTAssertEqual(palette.radius, 12)
         XCTAssertEqual(palette.headerHeight, 33)
         XCTAssertEqual(palette.chromeFontFamily, "JetBrains Mono")
-        XCTAssertEqual(palette.chromeFontSize, 10)
-        let expectedMuted = palette.headerTextFocused.mixed(with: palette.headerFocused, weight: 0.58)
-        XCTAssertEqual(palette.headerTextMutedFocused, expectedMuted)
+        XCTAssertEqual(palette.chromeFontSize, 11, "`text-[11px]`")
+        // The sheet: header tints mix into the pane fill.
+        XCTAssertEqual(palette.headerReviewLinked, text.mixed(with: palette.pane, weight: 0.03))
     }
 
-    func testOlderThemeKeySpellingsStillWork() {
+    func testNewDesignTokensAndTheirFallbacks() throws {
+        // Without the contract 6 keys: `raum-default-dark`'s values.
+        let defaults = GridPalette(GridThemeSpec())
+        XCTAssertEqual(defaults.paneShadow, [
+            OuterShadow(color: RGBA(0, 0, 0, 0.5), y: 1, blur: 2),
+            OuterShadow(color: RGBA(0, 0, 0, 0.6), y: 6, blur: 14, spread: -8),
+        ])
+        XCTAssertEqual(defaults.paneShadowFocused, [
+            OuterShadow(color: RGBA(0, 0, 0, 0.5), y: 2, blur: 4),
+            OuterShadow(color: RGBA(0, 0, 0, 0.75), y: 12, blur: 24, spread: -10),
+        ])
+        XCTAssertEqual(defaults.paneShadowLift.count, 2)
+        XCTAssertEqual(defaults.motion, PaneMotion.standard)
+        XCTAssertEqual(defaults.motion.move, 0.24)
+        XCTAssertEqual(defaults.motion.zoom, 0.32)
+        XCTAssertEqual(defaults.motion.ease, CubicBezier(0.32, 0.72, 0, 1))
+        // `--app-canvas: color-mix(in oklab, var(--background) 68%, #000)`.
+        XCTAssertEqual(defaults.canvas, RGBA(0x14 / 255.0, 0x14 / 255.0, 0x18 / 255.0).mixed(with: .black, weight: 0.68))
+
+        // With them, as computed styles spell them (light theme values).
         var spec = GridThemeSpec()
-        spec.colors = ["headerFocusedText": "#101010", "divider": "#202020", "headerTextMuted": "#999999"]
+        spec.colors = [
+            "paneShadow": "rgba(0, 0, 0, 0.06) 0px 1px 2px 0px, rgba(0, 0, 0, 0.12) 0px 4px 12px -6px",
+            "paneShadowFocused": "none",
+            "paneShadowLift": "garbage",
+        ]
         let palette = GridPalette(spec)
-        XCTAssertEqual(palette.headerTextFocused, RGBA(css: "#101010"))
-        XCTAssertEqual(palette.dividerIdle, RGBA(css: "#202020"))
-        spec.colors["headerTextFocused"] = "#303030"
-        spec.colors["dividerIdle"] = "#404040"
-        XCTAssertEqual(GridPalette(spec).headerTextFocused, RGBA(css: "#303030"), "current name wins")
-        XCTAssertEqual(GridPalette(spec).dividerIdle, RGBA(css: "#404040"))
+        XCTAssertEqual(palette.paneShadow, [
+            OuterShadow(color: RGBA(0, 0, 0, 0.06), y: 1, blur: 2),
+            OuterShadow(color: RGBA(0, 0, 0, 0.12), y: 4, blur: 12, spread: -6),
+        ])
+        XCTAssertEqual(palette.paneShadowFocused, [], "`none` is no shadow")
+        XCTAssertEqual(palette.paneShadowLift, defaults.paneShadowLift, "unreadable falls back")
+    }
+
+    func testBoxShadowParsing() throws {
+        XCTAssertEqual(OuterShadow.parseList("0 1px 2px rgb(0 0 0 / 0.5)"),
+                       [OuterShadow(color: RGBA(0, 0, 0, 0.5), y: 1, blur: 2)])
+        XCTAssertEqual(OuterShadow.parseList("rgba(1, 2, 3, 0.5) 3px -4px 5px 6px"),
+                       [OuterShadow(color: RGBA(1 / 255, 2 / 255, 3 / 255, 0.5), x: 3, y: -4, blur: 5, spread: 6)])
+        XCTAssertEqual(OuterShadow.parseList("inset 0 0 0 2px #fff, 0 0 0 1px #000"),
+                       [OuterShadow(color: .black, blur: 0, spread: 1)], "inset shadows are rings")
+        XCTAssertEqual(OuterShadow.parseList("none"), [])
+        XCTAssertEqual(OuterShadow.parseList("0 1px"), [OuterShadow(color: .black, y: 1, blur: 0)],
+                       "offsets alone are a shadow")
+        XCTAssertNil(OuterShadow.parseList("1px red"), "one length is not")
+        XCTAssertNil(OuterShadow.parseList("0 1px 2px var(--x)"))
+        XCTAssertNil(OuterShadow.parseList(""))
     }
 
     func testTabColorsFollowTheWebRules() {
@@ -105,42 +141,42 @@ final class ThemeAndEventTests: XCTestCase {
         spec.colors = [
             "headerText": "#ffffff", "headerTextMuted": "#999999", "tabActive": "#333333",
             "tabIdle": "#222222", "tabHover": "#2a2a2a", "stateWaiting": "#eab308",
-            "stateCompleted": "#22c55e", "tabTextFocused": "#444444", "headerTextFocused": "#141418",
-            "tabIdleFocused": "#dddddd", "tabHoverFocused": "#cccccc", "tabActiveFocused": "#bbbbbb",
+            "stateCompleted": "#22c55e",
         ]
         let palette = GridPalette(spec)
 
-        let idle = TabColors.resolve(palette, isActive: false, state: .idle, unread: false, focusedHeader: false)
+        let idle = TabColors.resolve(palette, isActive: false, state: .idle, unread: false)
         XCTAssertEqual(idle.background, palette.tabIdle)
         XCTAssertEqual(idle.hoverBackground, palette.tabHover)
         XCTAssertEqual(idle.text, palette.headerTextMuted)
         XCTAssertEqual(idle.hoverText, palette.headerText)
 
-        let active = TabColors.resolve(palette, isActive: true, state: .working, unread: false, focusedHeader: false)
+        let active = TabColors.resolve(palette, isActive: true, state: .working, unread: false)
         XCTAssertEqual(active.background, palette.tabActive)
         XCTAssertEqual(active.text, palette.headerText)
 
-        let waiting = TabColors.resolve(palette, isActive: false, state: .waiting, unread: false, focusedHeader: false)
+        let waiting = TabColors.resolve(palette, isActive: false, state: .waiting, unread: false)
         XCTAssertEqual(waiting.background, palette.stateWaiting.withAlpha(0.15))
         XCTAssertEqual(waiting.hoverBackground, palette.stateWaiting.withAlpha(0.25))
         XCTAssertEqual(waiting.text, palette.stateWaiting)
+        XCTAssertEqual(waiting.hoverText, palette.stateWaiting, "state tones do not brighten")
 
-        let done = TabColors.resolve(palette, isActive: true, state: .completed, unread: true, focusedHeader: false)
+        let done = TabColors.resolve(palette, isActive: true, state: .completed, unread: true)
         XCTAssertEqual(done.text, palette.stateCompleted)
-        let seen = TabColors.resolve(palette, isActive: true, state: .completed, unread: false, focusedHeader: false)
+        let seen = TabColors.resolve(palette, isActive: true, state: .completed, unread: false)
         XCTAssertEqual(seen.text, palette.headerText)
 
-        // Inverted header: one text color for inactive tabs, inverted chips.
-        let focusedIdle = TabColors.resolve(palette, isActive: false, state: .idle, unread: false, focusedHeader: true)
-        XCTAssertEqual(focusedIdle.background, palette.tabIdleFocused)
-        XCTAssertEqual(focusedIdle.hoverBackground, palette.tabHoverFocused)
-        XCTAssertEqual(focusedIdle.text, palette.tabTextFocused)
-        let focusedWaiting = TabColors.resolve(palette, isActive: false, state: .waiting, unread: false, focusedHeader: true)
-        XCTAssertEqual(focusedWaiting.background, palette.stateWaiting.withAlpha(0.15))
-        XCTAssertEqual(focusedWaiting.text, palette.tabTextFocused)
-        let focusedActive = TabColors.resolve(palette, isActive: true, state: .waiting, unread: false, focusedHeader: true)
-        XCTAssertEqual(focusedActive.background, palette.tabActiveFocused)
-        XCTAssertEqual(focusedActive.text, palette.headerTextFocused)
+        // A pane's only tab is a plain title: no chip, the same text tones.
+        let solo = TabColors.resolve(palette, isActive: true, state: .waiting, unread: false, solo: true)
+        XCTAssertEqual(solo.background, .clear)
+        XCTAssertEqual(solo.hoverBackground, .clear)
+        XCTAssertEqual(solo.text, palette.stateWaiting)
+        let plainSolo = TabColors.resolve(palette, isActive: true, state: .idle, unread: false, solo: true)
+        XCTAssertEqual(plainSolo.text, palette.headerText)
+
+        // No focus inversion any more: buttons look the same on every header.
+        XCTAssertEqual(ButtonColors.resolve(palette, danger: false).hoverBackground, palette.tabIdle)
+        XCTAssertEqual(ButtonColors.resolve(palette, danger: true).hoverGlyph, palette.danger)
     }
 
     func testCubicBezier() {
@@ -160,22 +196,6 @@ final class ThemeAndEventTests: XCTestCase {
         }
         // CSS `ease` (0.25, 0.1, 0.25, 1) at 50 % time is ≈ 0.8024.
         XCTAssertEqual(CubicBezier(0.25, 0.1, 0.25, 1).value(at: 0.5), 0.8024, accuracy: 1e-3)
-    }
-
-    func testPaneFlightInterpolatesAlongTheCurve() {
-        let flight = PaneFlight(
-            id: 1,
-            from: CGRect(x: 0, y: 0, width: 100, height: 100),
-            to: CGRect(x: 100, y: 0, width: 200, height: 100),
-            start: 10, duration: 0.2, curve: CubicBezier(0, 0, 1, 1)
-        )
-        XCTAssertEqual(flight.frame(at: 9), flight.from)
-        let halfway = flight.frame(at: 10.1)
-        XCTAssertEqual(halfway.minX, 50, accuracy: 1e-6)
-        XCTAssertEqual(halfway.minY, 0, accuracy: 1e-6)
-        XCTAssertEqual(halfway.width, 150, accuracy: 1e-6)
-        XCTAssertEqual(halfway.height, 100, accuracy: 1e-6)
-        XCTAssertEqual(flight.frame(at: 11), flight.to)
     }
 
     private func decode(_ event: GridEvent) throws -> [String: Any] {
@@ -314,8 +334,12 @@ final class ThemeAndEventTests: XCTestCase {
         XCTAssertEqual(palette.projectAccent, RGBA(css: "#e6e6e6"), "falls back to the foreground")
         spec.colors["projectAccent"] = "#ff8800"
         XCTAssertEqual(GridPalette(spec).projectAccent, RGBA(css: "#ff8800"))
-        // The review-linked header: 5 % foreground over the canvas.
+        // The review-linked header: 3 % foreground mixed into the sheet
+        // (`color-mix(in oklab, var(--foreground) 3%, var(--terminal-bg))`).
+        spec.colors["pane"] = "#131316"
         let linked = GridPalette(spec).headerReviewLinked
-        XCTAssertEqual(linked, RGBA(css: "#e6e6e6")?.withAlpha(0.05).over(RGBA(css: "#0e0e10")!))
+        XCTAssertEqual(linked, RGBA(css: "#e6e6e6")?.mixed(with: RGBA(css: "#131316")!, weight: 0.03))
+        XCTAssertEqual(GridPalette(spec).headerReviewHovered,
+                       RGBA(css: "#e6e6e6")?.mixed(with: RGBA(css: "#131316")!, weight: 0.07))
     }
 }

@@ -174,7 +174,13 @@ function DoppelMark(props: { class: string; depth?: number; startAt?: number }) 
   );
 }
 
-function DoppelCard() {
+/** An app handle listed in Doppel's card. */
+export interface DoppelAction {
+  label: string;
+  onSelect: () => void;
+}
+
+function DoppelCard(props: { actions: DoppelAction[]; onAction: (action: DoppelAction) => void }) {
   const [pings, setPings] = createSignal(0);
   const mood = () => (waitingCount() > 0 ? "waiting" : activeCount() > 0 ? "working" : "quiet");
   const status = () => {
@@ -220,6 +226,21 @@ function DoppelCard() {
           Ping
         </Button>
       </div>
+      <Show when={props.actions.length > 0}>
+        <div class="flex flex-col border-t border-border-subtle p-1">
+          <For each={props.actions}>
+            {(action) => (
+              <button
+                type="button"
+                class="focus-ring rounded-md px-2 py-1.5 text-left text-xs text-foreground-subtle hover:bg-hover hover:text-foreground"
+                onClick={() => props.onAction(action)}
+              >
+                {action.label}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
       <span class="sr-only" role="status">
         {pings() > 0 ? "Doppel responded." : ""}
       </span>
@@ -227,19 +248,26 @@ function DoppelCard() {
   );
 }
 
-export function Doppel() {
+export function Doppel(props: { actions?: DoppelAction[] }) {
+  const [open, setOpen] = createSignal(false);
   return (
-    <Popover placement="bottom-end" gutter={8}>
+    <Popover placement="bottom-end" gutter={8} open={open()} onOpenChange={setOpen}>
       <PopoverTrigger
         type="button"
         aria-label="Doppel"
         title="Doppel"
         class="focus-ring grid size-7 shrink-0 place-items-center rounded-md text-foreground-subtle hover:bg-hover hover:text-foreground data-[expanded]:bg-selected data-[expanded]:text-foreground"
       >
-        <DoppelMark class="pointer-events-none w-6" />
+        <DoppelMark class="pointer-events-none w-5" />
       </PopoverTrigger>
       <PopoverPortal>
-        <DoppelCard />
+        <DoppelCard
+          actions={props.actions ?? []}
+          onAction={(action) => {
+            setOpen(false);
+            action.onSelect();
+          }}
+        />
       </PopoverPortal>
     </Popover>
   );

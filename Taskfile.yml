@@ -2,6 +2,36 @@ version: '3'
 
 silent: true
 
+vars:
+  # The native terminal grid: the Swift package `native/RaumTerm`,
+  # built into `libRaumTerm.dylib` (see native/README.md). Its build output
+  # stays in the package's own `.build`, never in cargo's target dirs.
+  #
+  # `--build-system swiftbuild` is required, not a preference: Swift Build's
+  # generated `Bundle.module` looks for a resource bundle in the app's
+  # Contents/Resources first, which is where a release puts them. The older
+  # "native" build system's accessor looks in the .app's root (which code
+  # signing does not allow) and then in the build machine's `.build`, and
+  # traps when neither exists — the bundled app would crash on its first
+  # Ghostty terminal.
+  #
+  # `--force-resolved-versions`: every build uses exactly the dependency
+  # versions in the committed `native/RaumTerm/Package.resolved` and fails
+  # when that file is missing or no longer matches Package.swift, instead of
+  # resolving afresh. After changing the package's dependencies, rewrite it
+  # with `swift package resolve --package-path native/RaumTerm` (or `update`)
+  # and commit it.
+  #
+  # `--disable-keychain`: the dependencies are public. Otherwise SwiftPM asks
+  # the keychain for github.com credentials when it fetches one, and where
+  # the keychain cannot answer (a headless or sandboxed shell: "Failed to
+  # find credentials … status -128") the build completes but exits 1.
+  NATIVE_SWIFT_FLAGS: --build-system swiftbuild --package-path native/RaumTerm --force-resolved-versions --disable-keychain
+  # Where `native:stage` puts the library, its resource bundles and the Tauri
+  # config overlay that bundles them (`task build`, release.yml).
+  NATIVE_STAGE_DIR: '{{.ROOT_DIR}}/native/RaumTerm/.build/bundle'
+  NATIVE_TAURI_CONFIG: '{{.ROOT_DIR}}/native/RaumTerm/.build/bundle/tauri.native.conf.json'
+
 tasks:
 
   # ---------------------------------------------------------------------------
@@ -9,7 +39,7 @@ tasks:
   # ---------------------------------------------------------------------------
 
   dev:
-    desc: Run the app in dev mode with hot reload
+    desc: Run the app in dev mode with hot reload (builds the native terminal library first)
     dir: src-tauri
     # RAUM_INSTANCE=dev isolates the dev build from a release install: its own
     # ~/.config/raum-dev tree (config, state/sessions.toml, event socket) and
@@ -17,12 +47,43 @@ tasks:
     # prod app's live agents. Run both at once freely.
     env:
       RAUM_INSTANCE: dev
-    cmd: cargo tauri dev --config tauri.dev.conf.json
+    cmds:
+      # The dev app loads the library from the package's build output.
+      - task: native:build
+      - cargo tauri dev --config tauri.dev.conf.json
 
   build:
-    desc: Build a release package (.app / .deb / .AppImage)
+    desc: 'Build a release bundle (.app / .dmg) carrying the native terminal library (NATIVE_ARCH=arm64|x86_64, default: this Mac, builds library and app for that architecture)'
     dir: src-tauri
-    cmd: cargo tauri build
+    cmds:
+      - task: native:stage
+      - task: native:load
+      # The overlay adds the staged library to `bundle.macOS.frameworks` and
+      # its resource bundles to `bundle.macOS.files`. It is not in
+      # tauri.conf.json because tauri-build checks every `frameworks` dylib on
+      # every cargo build (check, clippy, test, rust-analyzer), which
+      # would then fail whenever the Swift library has not been built.
+      - cmd: |
+          set -eu
+          arch="{{default "" .NATIVE_ARCH}}"
+          host="$(uname -m)"
+          [ -n "$arch" ] || arch="$host"
+          set -- --config "{{.NATIVE_TAURI_CONFIG}}"
+          # A library staged for another architecture needs the app built for
+          # it too: a host binary could not load it, and the bundle would
+          # mix architectures. (native:stage has already checked $arch.)
+          if [ "$arch" != "$host" ]; then
+            case "$arch" in
+              arm64) triple=aarch64-apple-darwin ;;
+              *) triple=x86_64-apple-darwin ;;
+            esac
+            if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx "$triple"; then
+              echo "build: NATIVE_ARCH=$arch needs the Rust target $triple: rustup target add $triple" >&2
+              exit 1
+            fi
+            set -- "$@" --target "$triple"
+          fi
+          cargo tauri build "$@"
 
   install:
     desc: Install frontend dependencies and fetch fonts (run after fresh clone)
@@ -132,10 +193,11 @@ tasks:
     cmd: cargo test --workspace --locked
 
   test:all:
-    desc: Run frontend and Rust tests
+    desc: Run frontend and Rust tests, and the native library's Swift tests
     cmds:
       - task: test
       - task: test:rust
+      - task: native:test
 
   # ---------------------------------------------------------------------------
   # Formatting
@@ -154,6 +216,209 @@ tasks:
       - cargo fmt --all --check
       - cd frontend && bunx oxfmt --check .
       - taplo format --check
+
+  # ---------------------------------------------------------------------------
+  # Native terminal library
+  #
+  # Needs Xcode 26 or newer (the package declares swift-tools-version 6.2)
+  # with its Metal Toolchain component, and the pinned Zig (`task
+  # native:zig`). Ghostty is built from its pinned source, never downloaded
+  # prebuilt: `native:build`, `native:test` and `native:stage` run
+  # `native:ghostty` first, which does nothing while its build is current
+  # (native/ghostty/, native/README.md "Ghostty, built from source").
+  # Not covered by `fmt` / `check:all`: swift-format ships with Xcode, but the
+  # package does not follow its style yet (adopting it is a one-time reformat
+  # plus a committed `.swift-format`).
+  # ---------------------------------------------------------------------------
+
+  native:zig:
+    desc: Install the pinned Zig that builds Ghostty (native/ghostty/pins.env, checksum-verified) into native/ghostty/.build/zig
+    cmd: bash "{{.ROOT_DIR}}/native/ghostty/zig.sh"
+
+  native:ghostty:
+    desc: Build Ghostty from its pinned source (GhosttyKit.xcframework, macOS arm64 + x86_64) into native/ghostty/.build/libghostty-spm; does nothing when that build is current
+    cmd: bash "{{.ROOT_DIR}}/native/ghostty/build.sh"
+
+  native:build:
+    desc: Build the native terminal library (libRaumTerm.dylib, release)
+    cmds:
+      - task: native:ghostty
+      - swift build -c release {{.NATIVE_SWIFT_FLAGS}}
+
+  native:test:
+    desc: Run the native terminal library's Swift tests
+    cmds:
+      - task: native:ghostty
+      - swift test {{.NATIVE_SWIFT_FLAGS}}
+
+  native:stage:
+    desc: 'Build the native library in release and stage it for bundling in native/RaumTerm/.build/bundle (NATIVE_ARCH=arm64|x86_64, default: this Mac)'
+    cmds:
+      - task: native:ghostty
+      - cmd: |
+          set -eu
+          arch="{{default "" .NATIVE_ARCH}}"
+          host="$(uname -m)"
+          [ -n "$arch" ] || arch="$host"
+          case "$arch" in
+            arm64 | x86_64) ;;
+            *) echo "native:stage: NATIVE_ARCH must be arm64 or x86_64, not '$arch'" >&2; exit 1 ;;
+          esac
+          # What ships links the Ghostty built from source (native:ghostty).
+          # A pinned remote libghostty-spm would bring back its prebuilt
+          # binary, which its manifest downloads.
+          if grep -q '"identity" : "libghostty-spm"' "{{.ROOT_DIR}}/native/RaumTerm/Package.resolved"; then
+            echo "native:stage: native/RaumTerm/Package.resolved pins a remote libghostty-spm, whose manifest downloads a prebuilt Ghostty; depend on ../ghostty/.build/libghostty-spm (task native:ghostty) instead" >&2
+            exit 1
+          fi
+          set -- -c release {{.NATIVE_SWIFT_FLAGS}}
+          # Cross-arch only when asked (release.yml's x86_64 app); a host
+          # build reuses the dev build's output. Swift Build names the same
+          # product directory for every architecture, so a cross build gets
+          # its own scratch directory: it must never replace the host library
+          # that `task dev` and debug builds load from .build/out.
+          [ "$arch" = "$host" ] || set -- "$@" --arch "$arch" --scratch-path "{{.ROOT_DIR}}/native/RaumTerm/.build/cross-$arch"
+          swift build "$@"
+          bin="$(swift build "$@" --show-bin-path)"
+          stage="{{.NATIVE_STAGE_DIR}}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "$bin/libRaumTerm.dylib" "$stage/"
+          # The package's resource bundles: the chrome font (RaumTerm) and
+          # Ghostty's shell integration + terminfo (GhosttyTerminal).
+          for bundle in RaumTerm_RaumTerm GhosttyKit_GhosttyTerminal; do
+            cp -R "$bin/$bundle.bundle" "$stage/"
+          done
+          if ! lipo "$stage/libRaumTerm.dylib" -verify_arch "$arch"; then
+            echo "native:stage: the built library is $(lipo -archs "$stage/libRaumTerm.dylib"), not $arch" >&2
+            exit 1
+          fi
+          bash "{{.ROOT_DIR}}/native/ghostty/check-no-libintl.sh" "$stage/libRaumTerm.dylib"
+          # Swift Build's resource accessor (see NATIVE_SWIFT_FLAGS above);
+          # the native build system's would trap inside raum.app.
+          if ! strings -a "$stage/libRaumTerm.dylib" | grep -q 'unable to find bundle named GhosttyKit_GhosttyTerminal'; then
+            echo "native:stage: libRaumTerm.dylib was not built by Swift Build; its Bundle.module would not find its resource bundles in raum.app" >&2
+            exit 1
+          fi
+          # ...and the order that accessor searches in, read from the source
+          # Swift Build generated for it: the app's Contents/Resources
+          # (`Bundle.main.resourceURL`) must come first, or the bundled app
+          # traps on its first Ghostty terminal. A Swift version that changes
+          # the order fails here instead of in the released app.
+          out="$(dirname "$(dirname "$bin")")"
+          list="$stage/.accessors"
+          find "$out/Intermediates.noindex" -name resource_bundle_accessor.swift -path '*GhosttyTerminal*' -path '*/Release/*' > "$list" 2>/dev/null || true
+          if [ ! -s "$list" ]; then
+            echo "native:stage: found no generated resource accessor for GhosttyTerminal under $out/Intermediates.noindex, so cannot check that Bundle.module looks in Contents/Resources first" >&2
+            exit 1
+          fi
+          while IFS= read -r accessor; do
+            first="$(grep -v '^[[:space:]]*//' "$accessor" | grep -o -E 'Bundle\.main\.resourceURL|Bundle\(for:|Bundle\.main\.bundleURL' | head -n 1)"
+            if [ "$first" != "Bundle.main.resourceURL" ]; then
+              echo "native:stage: $accessor looks in '${first:-?}' before the app's Contents/Resources; raum.app would trap on its first Ghostty terminal" >&2
+              exit 1
+            fi
+          done < "$list"
+          rm -f "$list"
+          # Third-party notices for what the library and its bundles carry:
+          # Ghostty's part from native:ghostty, plus the Swift packages this
+          # build checked out (each at its Package.resolved revision) and the
+          # fonts in the bundles (native/ghostty/notices.py). Fails on
+          # anything without a licence entry.
+          python3 -I -B "{{.ROOT_DIR}}/native/ghostty/notices.py" app \
+            --ghostty-json "{{.ROOT_DIR}}/native/ghostty/.build/libghostty-spm/THIRD-PARTY-NOTICES.json" \
+            --resolved "{{.ROOT_DIR}}/native/RaumTerm/Package.resolved" \
+            --checkouts "$(dirname "$out")/checkouts" \
+            --bundle "$stage/RaumTerm_RaumTerm.bundle" --bundle "$stage/GhosttyKit_GhosttyTerminal.bundle" \
+            --out "$stage/THIRD-PARTY-NOTICES.native"
+          cp "$stage/THIRD-PARTY-NOTICES.native" "$stage/THIRD-PARTY-NOTICES"
+          case "$arch" in
+            arm64) triple=aarch64-apple-darwin ;;
+            x86_64) triple=x86_64-apple-darwin ;;
+          esac
+          # Merged over tauri.conf.json by `cargo tauri build --config`:
+          # the dylib goes to Contents/Frameworks (Tauri signs it before the
+          # app), the resource bundles and the notices to Contents/Resources
+          # (where Bundle.module looks first).
+          cat > "$stage/tauri.native.conf.json" <<EOF
+          {
+            "build": {
+              "beforeBuildCommand": {
+                "script": "sh scripts/build-app-frontend.sh $triple",
+                "cwd": "{{.ROOT_DIR}}"
+              }
+            },
+            "bundle": {
+              "macOS": {
+                "frameworks": ["$stage/libRaumTerm.dylib"],
+                "files": {
+                  "Resources/RaumTerm_RaumTerm.bundle": "$stage/RaumTerm_RaumTerm.bundle",
+                  "Resources/GhosttyKit_GhosttyTerminal.bundle": "$stage/GhosttyKit_GhosttyTerminal.bundle",
+                  "Resources/THIRD-PARTY-NOTICES": "$stage/THIRD-PARTY-NOTICES"
+                }
+              }
+            }
+          }
+          EOF
+          echo "native:stage: $arch library and bundle config staged in $stage"
+
+  native:load:
+    desc: 'Load a built libRaumTerm.dylib in a fresh process, resolve the grid functions and call one (LIB=path, default: the staged library; NATIVE_ARCH=arm64|x86_64, default: this Mac; x86_64 on Apple silicon runs under Rosetta)'
+    cmds:
+      - cmd: |
+          set -eu
+          lib="{{default "" .LIB}}"
+          [ -n "$lib" ] || lib="{{.NATIVE_STAGE_DIR}}/libRaumTerm.dylib"
+          arch="{{default "" .NATIVE_ARCH}}"
+          [ -n "$arch" ] || arch="$(uname -m)"
+          case "$arch" in
+            arm64 | x86_64) ;;
+            *) echo "native:load: NATIVE_ARCH must be arm64 or x86_64, not '$arch'" >&2; exit 1 ;;
+          esac
+          test -f "$lib" || { echo "native:load: $lib does not exist" >&2; exit 1; }
+          # A tiny C program, built for the library's architecture: dlopen
+          # (every dependency resolved, the code signature checked), the
+          # functions native_term.rs requires, and one call into the Swift
+          # code (with no session, `raum_grid_feed` returns at once).
+          dir="{{.ROOT_DIR}}/native/RaumTerm/.build/load-check"
+          mkdir -p "$dir"
+          cat > "$dir/load.c" <<'EOF'
+          #include <dlfcn.h>
+          #include <stdint.h>
+          #include <stdio.h>
+
+          static const char *const required[] = {
+              "raum_grid_create", "raum_grid_apply", "raum_grid_feed",
+              "raum_grid_set_overlays", "raum_grid_destroy",
+              "raum_grid_search", "raum_grid_perform",
+              "raum_grid_seed_begin", "raum_grid_seed_end",
+          };
+
+          int main(int argc, char **argv) {
+              if (argc != 2) return 2;
+              void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+              if (!lib) {
+                  fprintf(stderr, "dlopen: %s\n", dlerror());
+                  return 1;
+              }
+              for (size_t i = 0; i < sizeof required / sizeof *required; i++) {
+                  if (!dlsym(lib, required[i])) {
+                      fprintf(stderr, "missing symbol %s\n", required[i]);
+                      return 1;
+                  }
+              }
+              void (*feed)(const char *, const uint8_t *, intptr_t) =
+                  (void (*)(const char *, const uint8_t *, intptr_t))dlsym(lib, "raum_grid_feed");
+              feed(NULL, NULL, 0);
+              printf("loaded %s\n", argv[1]);
+              return 0;
+          }
+          EOF
+          cc -arch "$arch" -o "$dir/load-$arch" "$dir/load.c"
+          if ! arch "-$arch" "$dir/load-$arch" "$lib"; then
+            echo "native:load: $lib ($arch) does not load" >&2
+            exit 1
+          fi
 
   # ---------------------------------------------------------------------------
   # Build helpers

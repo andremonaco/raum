@@ -1,8 +1,9 @@
-//! Repo-wide deployments and releases for the active project.
+//! Repo-wide deployments, releases and open pull requests for the active
+//! project.
 //!
-//! Neither stream is branch-scoped, so unlike the PR service this runs exactly
-//! two tasks total — not two per worktree — and only for the project the user
-//! currently has open. Activating a project starts them; switching away or
+//! No stream is branch-scoped, so unlike the PR service this runs exactly
+//! three tasks total — not three per worktree — and only for the project the
+//! user currently has open. Activating a project starts them; switching away or
 //! passing `None` stops them. That is the same rule the `.git` watcher and the
 //! working-tree watcher follow: a backgrounded repo costs nothing.
 //!
@@ -14,8 +15,12 @@
 //! Deployment states map onto the same pass/fail/pending/skipped buckets as PR
 //! checks, so one glyph set serves both.
 //!
-//! Both tasks emit only on diff, pause while the window is unfocused, and poll
-//! hot (10 s) only while something is actually in flight.
+//! Every task emits only on diff, pauses while the window is unfocused, and
+//! polls hot (10 s) only while something is actually in flight. A task
+//! resolves its repository once and again only after a change in `gh`'s login
+//! state (or while it has none); a focus wake within
+//! [`pace::FOCUS_FRESHNESS`] of the last good read is skipped; a failure backs
+//! off exponentially; a rate limit pauses it with every other poller.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -25,10 +30,12 @@ use std::time::Duration;
 
 use tauri::{Emitter, Manager};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::gh::{self, Remote};
-use super::search::{PR_LIST_FIELDS, finish as summarise_prs};
+use super::pace::{self, Trigger};
+use super::search::{PR_LIST_FIELDS, finish as summarise_prs, worktree_entries};
 use super::types::{
     CheckBucket, DeploymentEnv, DeploymentTransitionPayload, DeploymentsChangedPayload,
     DeploymentsResponse, PrsChangedPayload, PullRequestSummary, RawDeployment, RawPr, RawRelease,
@@ -53,9 +60,6 @@ const TICK_PRS: Duration = Duration::from_secs(60);
 /// How many open PRs the list fetches. Enough for the sidebar; Spotlight
 /// search covers the long tail.
 const PRS_LIMIT: &str = "30";
-
-/// A call failed — back off without going all the way to idle.
-const TICK_ERROR: Duration = Duration::from_secs(60);
 
 /// How many environments the section shows before the branch-match rule is the
 /// only way in. Repos that deploy a preview per pull request otherwise push
@@ -86,9 +90,9 @@ struct Active {
     deployments: tauri::async_runtime::JoinHandle<()>,
     releases: tauri::async_runtime::JoinHandle<()>,
     prs: tauri::async_runtime::JoinHandle<()>,
-    deployments_tx: mpsc::UnboundedSender<()>,
-    releases_tx: mpsc::UnboundedSender<()>,
-    prs_tx: mpsc::UnboundedSender<()>,
+    deployments_tx: mpsc::UnboundedSender<Trigger>,
+    releases_tx: mpsc::UnboundedSender<Trigger>,
+    prs_tx: mpsc::UnboundedSender<Trigger>,
 }
 
 impl Active {
@@ -98,10 +102,10 @@ impl Active {
         self.prs.abort();
     }
 
-    fn nudge_all(&self) {
-        let _ = self.deployments_tx.send(());
-        let _ = self.releases_tx.send(());
-        let _ = self.prs_tx.send(());
+    fn wake_all(&self, trigger: Trigger) {
+        let _ = self.deployments_tx.send(trigger);
+        let _ = self.releases_tx.send(trigger);
+        let _ = self.prs_tx.send(trigger);
     }
 }
 
@@ -138,8 +142,9 @@ impl GithubRepoService {
     }
 
     /// Point the repo tasks at `slug`, or stop them with `None`. Re-passing the
-    /// already-active slug just triggers a refresh, so the frontend can push
-    /// the current project on focus to self-heal.
+    /// already-active slug counts as a focus wake (skipped while the last read
+    /// is fresh), so the frontend can push the current project on focus to
+    /// self-heal.
     pub fn set_active(&self, slug: Option<String>) {
         let Ok(mut active) = self.inner.active.lock() else {
             warn!("github_repo: active mutex poisoned");
@@ -147,7 +152,7 @@ impl GithubRepoService {
         };
         match (&*active, &slug) {
             (Some(cur), Some(next)) if &cur.slug == next => {
-                cur.nudge_all();
+                cur.wake_all(Trigger::Focus);
                 return;
             }
             _ => {}
@@ -187,20 +192,8 @@ impl GithubRepoService {
         });
     }
 
-    /// Manual refresh. Ignored when `slug` is not the active project — a
-    /// background repo has no tasks to nudge.
-    pub fn trigger(&self, slug: &str) {
-        let Ok(active) = self.inner.active.lock() else {
-            return;
-        };
-        if let Some(cur) = active.as_ref()
-            && cur.slug == slug
-        {
-            cur.nudge_all();
-        }
-    }
-
-    /// Record main-window focus; gaining it refreshes both streams.
+    /// Record main-window focus; gaining it refreshes every stream whose last
+    /// read is not fresh.
     pub fn set_focused(&self, focused: bool) {
         self.inner.focused.store(focused, Ordering::Relaxed);
         if !focused {
@@ -210,7 +203,7 @@ impl GithubRepoService {
             return;
         };
         if let Some(cur) = active.as_ref() {
-            cur.nudge_all();
+            cur.wake_all(Trigger::Focus);
         }
     }
 }
@@ -224,16 +217,17 @@ enum RepoStream {
     PullRequests,
 }
 
-/// Resolve `slug` to its root path and GitHub remote. `None` when the project
-/// is gone from the config, has no GitHub `origin`, or `gh` is not logged into
-/// that host — in every case the section stays empty rather than guessing.
+/// Resolve `slug` to its root path and `origin` remote. `None` when the
+/// project is gone from the config or has no GitHub-shaped `origin` — the
+/// section stays empty rather than guessing. Whether `gh` may talk to that
+/// host is asked separately, before every read.
 async fn repo_context(app: &tauri::AppHandle, slug: &str) -> Option<RepoContext> {
     let root = {
         let state = app.try_state::<AppHandleState>()?;
         let store = state.config_store.lock().ok()?;
         store.read_project(slug).ok().flatten()?.root_path
     };
-    let remote = gh::resolve(&root.to_string_lossy()).await?;
+    let remote = gh::origin_remote(&root.to_string_lossy()).await?;
     Some(RepoContext {
         slug: slug.to_string(),
         root,
@@ -244,37 +238,73 @@ async fn repo_context(app: &tauri::AppHandle, slug: &str) -> Option<RepoContext>
 fn spawn_repo_task(
     inner: Arc<ServiceInner>,
     slug: String,
-    mut trigger_rx: mpsc::UnboundedReceiver<()>,
+    mut trigger_rx: mpsc::UnboundedReceiver<Trigger>,
     stream: RepoStream,
 ) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         let mut envs: Option<Vec<DeploymentEnv>> = None;
         let mut releases: Option<Vec<Release>> = None;
         let mut prs: Option<Vec<PullRequestSummary>> = None;
+        // Resolved once; again only while unresolved or after a login change.
+        let mut ctx: Option<RepoContext> = None;
+        let mut auth = gh::auth_changes();
+        let mut failures: u32 = 0;
+        let mut last_ok: Option<Instant> = None;
 
         loop {
-            let tick = match repo_context(&inner.app, &slug).await {
-                Some(ctx) => match stream {
-                    RepoStream::Deployments => refresh_deployments(&inner, &ctx, &mut envs).await,
-                    RepoStream::Releases => refresh_releases(&inner, &ctx, &mut releases).await,
-                    RepoStream::PullRequests => refresh_prs(&inner, &ctx, &mut prs).await,
-                },
-                // Not a GitHub repo raum may query: idle, but stay alive so a
-                // later `gh auth login` is picked up.
-                None => TICK_RELEASES,
+            let tick = if let Some(left) = gh::paused_for() {
+                // Rate limited: hold off with every other poller.
+                left
+            } else {
+                if ctx.is_none() {
+                    ctx = repo_context(&inner.app, &slug).await;
+                }
+                match &ctx {
+                    Some(ctx) if gh::authorised(&ctx.remote).await => {
+                        let read = match stream {
+                            RepoStream::Deployments => {
+                                refresh_deployments(&inner, ctx, &mut envs).await
+                            }
+                            RepoStream::Releases => {
+                                refresh_releases(&inner, ctx, &mut releases).await
+                            }
+                            RepoStream::PullRequests => refresh_prs(&inner, ctx, &mut prs).await,
+                        };
+                        if let Some(tick) = read {
+                            failures = 0;
+                            last_ok = Some(Instant::now());
+                            tick
+                        } else {
+                            failures = failures.saturating_add(1);
+                            pace::error_backoff(failures)
+                        }
+                    }
+                    // Not a GitHub repo raum may query: idle, but stay alive so a
+                    // later `gh auth login` is picked up.
+                    _ => TICK_RELEASES,
+                }
             };
 
+            let mut deadline = Instant::now() + pace::jitter(tick);
             loop {
                 tokio::select! {
-                    maybe = trigger_rx.recv() => {
-                        if maybe.is_none() { return }
+                    maybe = trigger_rx.recv() => match maybe {
+                        None => return,
+                        // Read moments ago: nothing new to show.
+                        Some(Trigger::Focus)
+                            if pace::focus_is_fresh(last_ok.map(|t| t.elapsed())) => {}
+                        Some(_) => break,
+                    },
+                    changed = auth.changed() => if changed.is_ok() {
+                        ctx = None;
                         break;
-                    }
-                    () = tokio::time::sleep(tick) => {
+                    },
+                    () = tokio::time::sleep_until(deadline) => {
                         if inner.focused.load(Ordering::Relaxed) {
                             break;
                         }
                         // Backgrounded: keep sleeping, spawn nothing.
+                        deadline = Instant::now() + pace::jitter(tick);
                     }
                 }
             }
@@ -283,17 +313,18 @@ fn spawn_repo_task(
 }
 
 /// One GraphQL round trip → the environment list, emitted on diff, plus a
-/// transition event for every environment that just left `pending`.
+/// transition event for every environment that just left `pending`. Returns
+/// the next tick, or `None` when the read failed.
 async fn refresh_deployments(
     inner: &Arc<ServiceInner>,
     ctx: &RepoContext,
     cached: &mut Option<Vec<DeploymentEnv>>,
-) -> Duration {
+) -> Option<Duration> {
     let fresh = match fetch_deployments(ctx).await {
         Ok(envs) => envs,
         Err(e) => {
             warn!(slug = %ctx.slug, error = %e, "github_repo: deployments failed");
-            return TICK_ERROR;
+            return None;
         }
     };
     if cached.as_ref() != Some(&fresh) {
@@ -320,11 +351,11 @@ async fn refresh_deployments(
     }
     let hot = fresh.iter().any(|e| e.bucket == CheckBucket::Pending);
     *cached = Some(fresh);
-    if hot {
+    Some(if hot {
         TICK_DEPLOY_HOT
     } else {
         TICK_DEPLOY_SETTLED
-    }
+    })
 }
 
 async fn fetch_deployments(ctx: &RepoContext) -> Result<Vec<DeploymentEnv>, String> {
@@ -333,6 +364,8 @@ async fn fetch_deployments(ctx: &RepoContext) -> Result<Vec<DeploymentEnv>, Stri
         &[
             "api",
             "graphql",
+            "--hostname",
+            &ctx.remote.host,
             "-f",
             &format!("owner={}", ctx.remote.owner),
             "-f",
@@ -350,7 +383,7 @@ async fn fetch_deployments(ctx: &RepoContext) -> Result<Vec<DeploymentEnv>, Stri
         .nodes;
     let mut envs = newest_per_environment(nodes);
     if envs.len() > MAX_ENVS {
-        envs = cap_environments(envs, &checked_out_branches(&ctx.root));
+        envs = cap_environments(envs, &checked_out_branches(&ctx.root).await);
     }
     Ok(envs)
 }
@@ -398,10 +431,12 @@ pub(super) fn cap_environments(
 
 /// Branches checked out in any of the project's worktrees — the rows the user
 /// is most likely to care about.
-fn checked_out_branches(root: &std::path::Path) -> HashSet<String> {
-    raum_hydration::worktree_list(root)
-        .map(|entries| entries.into_iter().filter_map(|e| e.branch).collect())
-        .unwrap_or_default()
+async fn checked_out_branches(root: &std::path::Path) -> HashSet<String> {
+    worktree_entries(root)
+        .await
+        .into_iter()
+        .filter_map(|e| e.branch)
+        .collect()
 }
 
 /// Environments that were pending last tick and are not any more — a deploy
@@ -425,7 +460,7 @@ async fn refresh_releases(
     inner: &Arc<ServiceInner>,
     ctx: &RepoContext,
     cached: &mut Option<Vec<Release>>,
-) -> Duration {
+) -> Option<Duration> {
     let raw: Result<Option<Vec<RawRelease>>, String> = gh::json(
         &ctx.root,
         &[
@@ -442,7 +477,7 @@ async fn refresh_releases(
         Ok(raw) => raw.unwrap_or_default(),
         Err(e) => {
             warn!(slug = %ctx.slug, error = %e, "github_repo: releases failed");
-            return TICK_ERROR;
+            return None;
         }
     };
     let fresh: Vec<Release> = raw
@@ -459,7 +494,7 @@ async fn refresh_releases(
         }
     }
     *cached = Some(fresh);
-    TICK_RELEASES
+    Some(TICK_RELEASES)
 }
 
 /// Every open PR of the repo, emitted on diff. Rows carry the worktree path
@@ -468,7 +503,7 @@ async fn refresh_prs(
     inner: &Arc<ServiceInner>,
     ctx: &RepoContext,
     cached: &mut Option<Vec<PullRequestSummary>>,
-) -> Duration {
+) -> Option<Duration> {
     let raw: Result<Option<Vec<RawPr>>, String> = gh::json(
         &ctx.root,
         &[
@@ -487,10 +522,10 @@ async fn refresh_prs(
         Ok(raw) => raw.unwrap_or_default(),
         Err(e) => {
             warn!(slug = %ctx.slug, error = %e, "github_repo: pr list failed");
-            return TICK_ERROR;
+            return None;
         }
     };
-    let fresh = summarise_prs(raw, &ctx.root);
+    let fresh = summarise_prs(raw, &ctx.root).await;
     if cached.as_ref() != Some(&fresh) {
         let payload = PrsChangedPayload {
             slug: ctx.slug.clone(),
@@ -501,7 +536,7 @@ async fn refresh_prs(
         }
     }
     *cached = Some(fresh);
-    TICK_PRS
+    Some(TICK_PRS)
 }
 
 fn service_handle(state: &AppHandleState) -> Option<GithubRepoService> {
@@ -521,18 +556,6 @@ pub fn github_repo_subscribe(
 ) -> Result<(), String> {
     if let Some(svc) = service_handle(&state) {
         svc.set_active(slug);
-    }
-    Ok(())
-}
-
-/// Manual refresh of every repo stream.
-#[tauri::command]
-pub fn github_repo_refresh(
-    state: tauri::State<'_, AppHandleState>,
-    slug: String,
-) -> Result<(), String> {
-    if let Some(svc) = service_handle(&state) {
-        svc.trigger(&slug);
     }
     Ok(())
 }

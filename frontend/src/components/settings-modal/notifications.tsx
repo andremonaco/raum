@@ -29,7 +29,7 @@ import {
 
 import { PermissionBadge, StatusPill, ToggleRow } from "./shared";
 import { BADGE_MODE_OPTIONS, CUSTOM_SOUND_VALUE, HARNESS_ENTRIES } from "./constants";
-import type { NotifConfig, NotifOsInfo, SystemSound } from "./types";
+import type { NotifConfig, SystemSound } from "./types";
 import { isBadgeMode, notificationReadinessLabel, pathsReady } from "./utils";
 
 /**
@@ -183,18 +183,8 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
     };
   });
 
-  // Platform detection controls whether the Dock badge subsection is
-  // rendered. Tauri's `set_badge_count` only reliably hits the macOS dock;
-  // on Linux it targets the Unity launcher protocol, which GNOME Shell —
-  // the dominant DE — does not implement. Rather than surface a toggle
-  // that silently no-ops, we hide the subsection entirely off-macOS.
-  const [osInfo] = createResource<NotifOsInfo>(() =>
-    invoke<NotifOsInfo>("os_info").catch(() => ({ family: "other" as const })),
-  );
-  const isMacos = () => osInfo()?.family === "macos";
-
-  // OS-bundled sounds for the dropdown. Empty on platforms with no known
-  // sound directory; the UI degrades to "None" + "Custom path…".
+  // OS-bundled sounds for the dropdown. Empty when the system sound
+  // directory cannot be read; the UI degrades to "None" + "Custom path…".
   const [systemSounds] = createResource<SystemSound[]>(async () => {
     try {
       return await invoke<SystemSound[]>("notifications_list_system_sounds");
@@ -345,7 +335,7 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
               class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
               onClick={handleOpenOsSettings}
               disabled={saving()}
-              title="Open macOS / Linux notification settings"
+              title="Open macOS notification settings"
             >
               Open Settings
             </button>
@@ -398,72 +388,70 @@ export const NotificationsSection: Component<{ active: boolean; open: boolean }>
           </div>
         </div>
 
-        {/* Dock badge — macOS only. */}
-        <Show when={isMacos()}>
-          <div class="mt-1.5 flex flex-col gap-2 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
-            <div class="flex items-start justify-between gap-3">
-              <div class="min-w-0 flex-1">
-                <p class="text-[13px] text-foreground">Dock badge</p>
-                <p class="text-xs text-muted-foreground">
-                  Show a count on the raum dock icon. Independent of banners — leave this on for a
-                  silent "glance" signal.
-                </p>
-              </div>
-              <DockBadgePreview
-                mode={seeded() ? localBadgeMode() : (config()?.badge_mode ?? "all_unread")}
-              />
+        {/* Dock badge. */}
+        <div class="mt-1.5 flex flex-col gap-2 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0 flex-1">
+              <p class="text-[13px] text-foreground">Dock badge</p>
+              <p class="text-xs text-muted-foreground">
+                Show a count on the raum dock icon. Independent of banners — leave this on for a
+                silent "glance" signal.
+              </p>
             </div>
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                as="button"
-                type="button"
-                disabled={saving()}
-                class="flex flex-1 items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
-              >
-                <span class="truncate">
-                  {BADGE_MODE_OPTIONS.find((o) => o.value === localBadgeMode())?.label ??
-                    "All unread"}
-                </span>
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  class="size-3.5 shrink-0 text-muted-foreground"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                >
-                  <polyline points="6 9 12 15 18 9" />
-                </svg>
-              </DropdownMenuTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuContent class="min-w-[var(--kb-popper-anchor-width)]">
-                  <For each={BADGE_MODE_OPTIONS}>
-                    {(opt) => (
-                      <DropdownMenuItem
-                        class="text-[13px]"
-                        onSelect={() => void handleBadgeModeSelect(opt.value)}
-                      >
-                        <CheckIcon
-                          class={cx(
-                            "size-3.5",
-                            localBadgeMode() === opt.value ? "opacity-100" : "opacity-0",
-                          )}
-                        />
-                        <span class="flex flex-col">
-                          <span>{opt.label}</span>
-                          <span class="text-xs text-muted-foreground">{opt.description}</span>
-                        </span>
-                      </DropdownMenuItem>
-                    )}
-                  </For>
-                </DropdownMenuContent>
-              </DropdownMenuPortal>
-            </DropdownMenu>
+            <DockBadgePreview
+              mode={seeded() ? localBadgeMode() : (config()?.badge_mode ?? "all_unread")}
+            />
           </div>
-        </Show>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              as="button"
+              type="button"
+              disabled={saving()}
+              class="flex flex-1 items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
+            >
+              <span class="truncate">
+                {BADGE_MODE_OPTIONS.find((o) => o.value === localBadgeMode())?.label ??
+                  "All unread"}
+              </span>
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                class="size-3.5 shrink-0 text-muted-foreground"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </DropdownMenuTrigger>
+            <DropdownMenuPortal>
+              <DropdownMenuContent class="min-w-[var(--kb-popper-anchor-width)]">
+                <For each={BADGE_MODE_OPTIONS}>
+                  {(opt) => (
+                    <DropdownMenuItem
+                      class="text-[13px]"
+                      onSelect={() => void handleBadgeModeSelect(opt.value)}
+                    >
+                      <CheckIcon
+                        class={cx(
+                          "size-3.5",
+                          localBadgeMode() === opt.value ? "opacity-100" : "opacity-0",
+                        )}
+                      />
+                      <span class="flex flex-col">
+                        <span>{opt.label}</span>
+                        <span class="text-xs text-muted-foreground">{opt.description}</span>
+                      </span>
+                    </DropdownMenuItem>
+                  )}
+                </For>
+              </DropdownMenuContent>
+            </DropdownMenuPortal>
+          </DropdownMenu>
+        </div>
       </div>
 
       {/* When to notify — event filters. Only meaningful while banners

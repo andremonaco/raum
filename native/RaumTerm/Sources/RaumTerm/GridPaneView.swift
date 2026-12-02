@@ -3,92 +3,74 @@ import AppKit
 /// How a pane is drawn besides its model.
 struct PaneChrome: Equatable {
     var focused: Bool
-    /// Some drawn pane is focused, so unfocused headers dim.
+    /// Some drawn pane is focused, so the unfocused ones recede.
     var anyFocused: Bool
     var maximized: Bool
-    /// A pane drag is in flight (`.dnd-active`): the focused header's
-    /// inversion and the review-link tints give way to the neutral look.
+    /// A pane drag is in flight: the review-link tints give
+    /// way to the neutral look.
     var dragActive = false
+    /// A review-linked pane is hovered: every linked header brightens.
+    var reviewHover = false
 }
 
-/// The rectangle a pane is moving through, so an interrupting snapshot can
-/// start its motion from what is on screen.
-struct PaneFlight {
-    var id: Int
-    var from: CGRect
-    var to: CGRect
-    var start: CFTimeInterval
-    var duration: CFTimeInterval
-    var curve: CubicBezier
-
-    func frame(at time: CFTimeInterval) -> CGRect {
-        guard duration > 0 else { return to }
-        let progress = min(max((time - start) / duration, 0), 1)
-        return GridGeometry.interpolate(from, to, curve.value(at: progress))
-    }
-}
-
-/// One pane of the grid (`.leaf-frame`): drop shadow, rounded clip holding
-/// the header and the body, 1 px border, and the focus / unread rings; and
-/// the wave 2 states: the unread glow, the lifted look of a dragged pane, and
-/// the file-drop and review-link highlights; and wave 3's drag looks: the
-/// mock card that stands in for a dragged pane's body, the snapped look of
-/// a dragged pane in its landing slot, and the shrink of every other pane
-/// while a drag is on (`.dnd-active`).
+/// One pane of the grid (`.leaf-frame`), in `dev`'s design: one flat sheet of
+/// `--terminal-bg` (header and body alike) inside a 1 px hairline edge and a
+/// soft drop shadow, floating on the app canvas. Focus is elevation (a firmer
+/// edge, a deeper shadow); unfocused panes recede to 60 % while some pane is
+/// focused. Its edge wears one look at a time (`PaneElevation`: resting,
+/// focused, unread, file drop, the drag looks, the maximize lift), and looks
+/// cross-fade.
 ///
 /// The body is transparent and click-through when the active tab's body is
 /// web; it is filled and hosts the tab's Ghostty terminal when it is native.
+///
+/// Every property that moves has one owner: the frame (and everything the
+/// pane lays out) `move` / `follow`, through additive animations
+/// (`GridMotionLayers.swift`); the transform `updateTransform`
+/// (`raum.transform`, sampled from the scale and frame tracks so a scaled
+/// pane that resizes stays centered); the opacity `fade` (`raum.fade`).
 @MainActor
 final class GridPaneView: GridBaseView {
     let paneId: String
     private(set) var model: GridPane
     private(set) var chrome = PaneChrome(focused: false, anyFocused: false, maximized: false)
-    private var palette: GridPalette?
+    private(set) var palette: GridPalette?
 
-    private let shadowView = ShadowView(frame: .zero)
+    /// Two look slots that cross-fade: shadows below the sheet, rings above.
+    private let shadowSlots = [OuterShadowView(frame: .zero), OuterShadowView(frame: .zero)]
+    private let ringSlots = [RingSetView(frame: .zero), RingSetView(frame: .zero)]
+    private var lookSlot = 0
+    /// The look the edge wears.
+    private(set) var elevation: PaneElevation?
+    private var look: PaneLook?
+
     private let clipView = GridBaseView(frame: .zero)
     let headerView = HeaderView(frame: .zero)
     let bodyView = GridBaseView(frame: .zero)
-    private let emptyLabel = LabelView(frame: .zero)
     private let borderView = PassiveView(frame: .zero)
-    private let focusRing = PassiveView(frame: .zero)
-    private let unreadInner = PassiveView(frame: .zero)
-    private let unreadOuter = PassiveView(frame: .zero)
-    /// `0 0 18px -4px` success glow of an unread pane, pulsing.
-    private let unreadGlow = OuterShadowView(frame: .zero)
-    /// The deep shadow and accent rings of a dragged pane (`.pane-dragging`).
-    private let liftShadow = OuterShadowView(frame: .zero)
-    private let liftRingOuter = PassiveView(frame: .zero)
-    private let liftRingInner = PassiveView(frame: .zero)
-    /// A dragged pane snapped into its landing slot (`.is-edge-snapped`):
-    /// `0 0 0 1px foreground/28%, 0 14px 32px -18px rgba(0,0,0,.6)`.
-    private let snapShadow = OuterShadowView(frame: .zero)
-    private let snapRing = PassiveView(frame: .zero)
-    /// Every other pane while a drag is on (`.dnd-active .leaf-frame`):
-    /// `0 0 0 1px rgba(113,113,122,.5), 0 10px 24px -12px rgba(0,0,0,.7)`.
-    private let shrinkShadow = OuterShadowView(frame: .zero)
-    private let shrinkRing = PassiveView(frame: .zero)
-    /// `.file-drop-target`: inner 3 px outline, accent ring, shadow and glow,
-    /// and the dimmed body.
-    private let dropShadow = OuterShadowView(frame: .zero)
-    private let dropRingOuter = PassiveView(frame: .zero)
-    private let dropRingInner = PassiveView(frame: .zero)
+    /// Files over the pane: the dimmed body (`brightness(.46)`).
     private let bodyDim = PassiveView(frame: .zero)
-    /// `.pane-review-linked .terminal-chrome-body`: 3 % foreground.
+    /// A review-linked pane's body tint: 3 % foreground.
     private let bodyTint = PassiveView(frame: .zero)
-    /// The mock card of a dragged pane (`.pane-drag-body`): the harness icon
+    /// The mock card of a dragged pane: the harness logo
     /// on the terminal background, over the whole body.
     private let dragBody = PassiveView(frame: .zero)
     private let dragBodyIcon = KindIconView(frame: .zero)
+    /// The canvas over the header and a native body of an unfocused pane.
+    private let headerVeil = PassiveView(frame: .zero)
+    private let bodyVeil = PassiveView(frame: .zero)
 
     /// Whether the pane is drawn in the latest snapshot.
     var shown = false
     /// Not drawn any more, but still on screen while it fades out.
     var fadingOut = false
-    /// Where the pane is going, in grid coordinates (bottom-left origin).
+    /// Where the pane belongs, in grid coordinates (bottom-left origin): its
+    /// slot. A dragged pane is elsewhere meanwhile.
     var targetFrame: CGRect = .zero
-    /// The current motion, if any.
-    var flight: PaneFlight?
+    /// The frame in motion (`move`, `follow`).
+    private(set) var motion = MotionTrack()
+    /// The scale in motion (drag lift and shrink, recede, entrance).
+    private(set) var scale = ScaleTrack()
     /// The active tab's body is a live native terminal.
     var hasNativeBody = false {
         didSet {
@@ -98,211 +80,155 @@ final class GridPaneView: GridBaseView {
             }
         }
     }
-    /// Picked up by a pane drag: scaled a hair, deeper shadow, accent rings.
+
+    /// Picked up by a pane drag: scaled a hair, deep shadow, accent rings.
     private(set) var lifted = false
-    /// Sitting in its landing slot while the drag goes on: a quiet ring and
-    /// a soft shadow instead of the lift.
+    /// Sitting in its landing slot while the drag goes on: the drag-time
+    /// shrink, a quiet ring and a soft shadow instead of the lift.
     private(set) var snapped = false
     /// Another pane is being dragged: scaled to `dndShrink` with a quiet ring.
     private(set) var shrunk = false
+    /// Covered by a maximized pane (or rising back from under it): sunk to
+    /// the motion's `recedeScale`.
+    private(set) var receded = false
+    /// Flying to or from the whole grid: `--pane-shadow-lift`.
+    private(set) var zooming = false
     /// The body is the mock card: the pane is being dragged (or its drop is
     /// not settled yet). Its terminal is covered and keeps its size.
     private(set) var mock = false
-    /// The size the drag scale was last centered on.
-    private var scaleSize: CGSize = .zero
+    /// Receded while some other pane is focused.
+    private(set) var dimmed = false
+    /// Files from Finder are dragged over the native body (contract 7): the
+    /// pane looks like the web's file-drop target until they leave.
+    private(set) var fileDragHover = false
+
+    /// The web's `file-drop` highlight, or files over the native body.
+    private var isFileDropTarget: Bool { fileDragHover }
 
     /// `--dnd-pane-shrink`: every pane but the dragged one during a drag, and
     /// the dragged one once it sits in its landing slot.
     static let dndShrink: CGFloat = 0.965
-    /// `.pane-dragging`: the lifted pane under the pointer.
+    /// The lifted pane under the pointer.
     static let liftScale: CGFloat = 1.02
 
     /// The scale the drag looks give the pane (1 when none applies).
     var dragScale: CGFloat {
         if lifted { return GridPaneView.liftScale }
-        return snapped || shrunk ? GridPaneView.dndShrink : 1
+        return snapped || shrunk ? (palette?.motion.shrinkScale ?? GridPaneView.dndShrink) : 1
+    }
+
+    /// The scale the pane settles to.
+    var restingScale: CGFloat {
+        dragScale * (receded ? (palette?.motion.recedeScale ?? PaneMotion.defaultRecedeScale) : 1)
     }
 
     init(model: GridPane) {
         paneId = model.id
         self.model = model
         super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
         clipView.layer?.masksToBounds = true
-        if #available(macOS 14.0, *) { clipView.clipsToBounds = true }
+        clipView.clipsToBounds = true
         bodyView.layer?.masksToBounds = true
-        if #available(macOS 14.0, *) { bodyView.clipsToBounds = true }
-        emptyLabel.alignment = .center
-        emptyLabel.isHidden = true
-        for ring in [focusRing, unreadInner, unreadOuter, liftRingOuter, liftRingInner,
-                     dropRingOuter, dropRingInner, bodyDim, bodyTint, dragBody, snapRing, shrinkRing]
-        {
-            ring.isHidden = true
+        bodyView.clipsToBounds = true
+        for view in [bodyDim, bodyTint, dragBody, headerVeil, bodyVeil] {
+            view.isHidden = true
         }
-        for effect in [unreadGlow, liftShadow, dropShadow, snapShadow, shrinkShadow] {
-            effect.isHidden = true
-            effect.alphaValue = 0
+        for slot in 0 ..< 2 {
+            shadowSlots[slot].isHidden = true
+            shadowSlots[slot].alphaValue = 0
+            ringSlots[slot].isHidden = true
+            ringSlots[slot].alphaValue = 0
         }
-        liftRingOuter.alphaValue = 0
-        liftRingInner.alphaValue = 0
-        snapRing.alphaValue = 0
-        shrinkRing.alphaValue = 0
+        headerVeil.alphaValue = 0
+        bodyVeil.alphaValue = 0
         dragBodyIcon.alphaValue = 0.42
         dragBody.addSubview(dragBodyIcon)
-        addSubview(shrinkShadow)
-        addSubview(liftShadow)
-        addSubview(snapShadow)
-        addSubview(dropShadow)
-        addSubview(unreadGlow)
-        addSubview(shadowView)
+        for slot in shadowSlots { addSubview(slot) }
         addSubview(clipView)
         clipView.addSubview(bodyView)
         clipView.addSubview(bodyTint)
         clipView.addSubview(bodyDim)
         clipView.addSubview(dragBody)
         clipView.addSubview(headerView)
-        bodyView.addSubview(emptyLabel)
+        clipView.addSubview(headerVeil)
+        clipView.addSubview(bodyVeil)
         addSubview(borderView)
-        addSubview(focusRing)
-        addSubview(unreadOuter)
-        addSubview(unreadInner)
-        addSubview(dropRingInner)
-        addSubview(dropRingOuter)
-        addSubview(liftRingOuter)
-        addSubview(liftRingInner)
-        addSubview(snapRing)
-        addSubview(shrinkRing)
+        for slot in ringSlots { addSubview(slot) }
     }
 
     // MARK: Model
 
-    func configure(model: GridPane, chrome: PaneChrome, palette: GridPalette, font: NSFont, emptyFont: NSFont) {
+    func configure(model: GridPane, chrome: PaneChrome, palette: GridPalette, font: NSFont) {
         self.model = model
+        // VoiceOver names the pane by its active tab, else its harness.
+        let title = model.activeTab?.label ?? ""
+        setAccessibilityLabel(title.isEmpty ? TabView.untitled(model.kind) : title)
         let chromeChanged = chrome != self.chrome
+        let first = self.palette == nil
         self.chrome = chrome
         self.palette = palette
+        let animate = placed && !first
 
         let reviewLinked = model.highlight == .reviewLink && !chrome.dragActive
-        let headerFocused = chrome.focused && !chrome.dragActive
         headerView.configure(
             pane: model,
             state: HeaderState(
-                focused: headerFocused, maximized: chrome.maximized,
-                reviewTint: reviewLinked && !headerFocused
+                focused: chrome.focused, maximized: chrome.maximized,
+                reviewTint: reviewLinked, reviewHover: reviewLinked && chrome.reviewHover
             ),
             palette: palette,
             font: font
         )
-        // Unfocused headers dim while some pane is focused (180 ms ease-out).
-        let headerAlpha: CGFloat = chrome.anyFocused && !chrome.focused ? palette.headerDimOpacity : 1
-        if headerView.alphaValue != headerAlpha {
-            if placed, chromeChanged {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.18
-                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    headerView.animator().alphaValue = headerAlpha
-                }
-            } else {
-                headerView.alphaValue = headerAlpha
-            }
-        }
 
-        let radius = chrome.maximized ? 0 : palette.radius
-        shadowView.isHidden = chrome.maximized
-        shadowView.layer?.cornerRadius = radius
-        borderView.isHidden = chrome.maximized
+        // The sheet: one radius for frame and maximized pane alike. The
+        // terminal body rounds its bottom corners like `.terminal-surface-body`.
+        let radius = CGFloat(palette.radius)
         borderView.layer?.borderWidth = 1
-        borderView.layer?.borderColor = palette.border.cgColor
         borderView.layer?.cornerRadius = radius
         clipView.layer?.cornerRadius = max(0, radius - 1)
+        for view in [bodyView, bodyVeil, bodyDim] {
+            view.layer?.cornerRadius = radius
+            view.layer?.maskedCorners = bottomCorners(of: view)
+        }
+        // Focus firms up the edge (`border-color 180ms ease-out`).
+        let edge = (chrome.focused ? palette.borderFocused : palette.border).cgColor
+        if borderView.layer?.borderColor != edge {
+            let fadeEdge = palette.motion.border
+            animateLayer(borderView.layer, "borderColor", to: edge,
+                         duration: animate && chromeChanged ? fadeEdge.duration : 0,
+                         timing: MotionLayers.timingFunction(fadeEdge.curve))
+        }
 
-        // The green unread ring wins over the focus ring; neither shows maximized.
-        let activeTab = model.activeTab
-        let unread = activeTab.map {
-            $0.unread && ($0.agentState == .completed || $0.agentState == .errored)
-        } ?? false
-        let showsUnread = unread && !chrome.maximized
-        let showsFocus = chrome.focused && !showsUnread && !chrome.maximized
-        focusRing.isHidden = !showsFocus
-        focusRing.layer?.borderWidth = 1
-        focusRing.layer?.borderColor = palette.borderFocused.cgColor
-        focusRing.layer?.cornerRadius = max(0, radius - 1)
-        unreadInner.isHidden = !showsUnread
-        unreadInner.layer?.borderWidth = 2
-        unreadInner.layer?.borderColor = palette.stateCompleted.cgColor
-        unreadInner.layer?.cornerRadius = max(0, radius - 1)
-        unreadOuter.isHidden = !showsUnread
-        unreadOuter.layer?.borderWidth = 1
-        unreadOuter.layer?.borderColor = palette.stateCompleted.withAlpha(0.55).cgColor
-        unreadOuter.layer?.cornerRadius = radius + 1
-        setRingPulse(unreadInner, on: showsUnread)
-        setRingPulse(unreadOuter, on: showsUnread)
-        // `0 0 18px -4px success/60%`, pulsing 14 px / 50 % ↔ 22 px / 75 %.
-        unreadGlow.setShadows([OuterShadow(color: palette.stateCompleted.withAlpha(0.5), blur: 14, spread: -4)])
-        unreadGlow.setVisible(showsUnread, animated: false)
-        unreadGlow.setPulse(showsUnread
-            ? [OuterShadow(color: palette.stateCompleted.withAlpha(0.75), blur: 22, spread: -4)]
-            : nil)
+        // Unfocused panes recede while some pane is focused: the canvas over
+        // header and native body (`opacity 180ms ease-out`).
+        for veil in [headerVeil, bodyVeil] {
+            veil.layer?.backgroundColor = palette.canvas.withAlpha(1).cgColor
+        }
+        setDimmed(chrome.anyFocused && !chrome.focused, animated: animate && chromeChanged)
 
-        // File drop: above the rest, outlined, glowing, its body dimmed.
-        let fileDrop = model.highlight == .fileDrop && !chrome.maximized
-        dropRingInner.isHidden = !fileDrop
-        dropRingInner.layer?.borderWidth = 3
-        dropRingInner.layer?.borderColor = palette.headerText.withAlpha(0.92).cgColor
-        dropRingInner.layer?.cornerRadius = radius
-        dropRingOuter.isHidden = !fileDrop
-        dropRingOuter.layer?.borderWidth = 1
-        dropRingOuter.layer?.borderColor = palette.projectAccent.withAlpha(0.55).cgColor
-        dropRingOuter.layer?.cornerRadius = radius + 1
-        dropShadow.setShadows([
-            OuterShadow(color: RGBA(0, 0, 0, 0.78), y: 24, blur: 58, spread: -18),
-            OuterShadow(color: palette.projectAccent.withAlpha(0.70), blur: 34, spread: -12),
-        ])
-        dropShadow.setVisible(fileDrop, animated: false)
-        // `blur(4px) brightness(.46)`: the brightness part, over any body.
-        bodyDim.isHidden = !fileDrop
+        // File drop dims the body; a review link tints it 3 %.
+        bodyDim.isHidden = !isFileDropTarget
         bodyDim.layer?.backgroundColor = RGBA(0, 0, 0, 0.54).cgColor
-
-        // Review link: a quiet 3 % tint over the body.
         bodyTint.isHidden = !reviewLinked
         bodyTint.layer?.backgroundColor = palette.headerText.withAlpha(0.03).cgColor
 
-        // Lifted (`.pane-dragging`): `0 0 0 1px accent/.55, 0 0 0 3px
-        // accent/.1, 0 30px 60px -15px rgba(0,0,0,.75), 0 12px 30px -6px
-        // accent/.22`.
-        liftShadow.setShadows([
-            OuterShadow(color: RGBA(0, 0, 0, 0.75), y: 30, blur: 60, spread: -15),
-            OuterShadow(color: palette.accent.withAlpha(0.22), y: 12, blur: 30, spread: -6),
-        ])
-        liftRingOuter.layer?.borderWidth = 3
-        liftRingOuter.layer?.borderColor = palette.accent.withAlpha(0.10).cgColor
-        liftRingOuter.layer?.cornerRadius = radius + 3
-        liftRingInner.layer?.borderWidth = 1
-        liftRingInner.layer?.borderColor = palette.accent.withAlpha(0.55).cgColor
-        liftRingInner.layer?.cornerRadius = radius + 1
-        snapShadow.setShadows([OuterShadow(color: RGBA(0, 0, 0, 0.6), y: 14, blur: 32, spread: -18)])
-        snapRing.layer?.borderWidth = 1
-        snapRing.layer?.borderColor = palette.headerText.withAlpha(0.28).cgColor
-        snapRing.layer?.cornerRadius = radius + 1
-        // The web hard-codes these two (zinc-500 at half alpha, and black), as
-        // it does the other drag shadows; they are not theme tokens.
-        shrinkShadow.setShadows([OuterShadow(color: RGBA(0, 0, 0, 0.7), y: 10, blur: 24, spread: -12)])
-        shrinkRing.layer?.borderWidth = 1
-        shrinkRing.layer?.borderColor = RGBA(113 / 255, 113 / 255, 122 / 255, 0.5).cgColor
-        shrinkRing.layer?.cornerRadius = radius + 1
-        // `background: var(--terminal-bg)`, which the snapshot sends as `pane`.
+        // `background: var(--terminal-bg)`, the snapshot's `pane`; the logo
+        // keeps its brand colours (42 %).
         dragBody.layer?.backgroundColor = palette.pane.cgColor
         dragBodyIcon.image = GridGlyphs.kindIcon(model.kind, color: palette.headerText)
-
-        emptyLabel.isHidden = model.kind != "empty"
-        emptyLabel.text = "empty"
-        emptyLabel.font = emptyFont
-        emptyLabel.color = palette.headerTextMuted.withAlpha(0.45 / 0.65)
+        dragBodyIcon.viewBox = GridGlyphs.viewBox(model.kind)
         applyBodyFill()
+        updateElevation(animated: animate)
     }
 
     private func applyBodyFill() {
         let fill = hasNativeBody ? (palette?.pane ?? .clear) : .clear
         bodyView.layer?.backgroundColor = fill.cgColor
+        // A web body recedes on its own (the web dims it); a mock card does
+        // not recede at all.
+        bodyVeil.isHidden = !dimmed || !hasNativeBody || mock
     }
 
     /// The pane's active tab when its body is native and spawned.
@@ -311,45 +237,210 @@ final class GridPaneView: GridBaseView {
         return tab.sessionId
     }
 
-    // MARK: Geometry
+    /// Whether the active tab's turn ended unacknowledged.
+    private var unread: Bool {
+        guard let tab = model.activeTab else { return false }
+        return tab.unread && (tab.agentState == .completed || tab.agentState == .errored)
+    }
 
-    /// Lift the pane off the grid for a drag, or set it back down. The scale
-    /// eases (`--motion-ease`); shadow and rings fade like the web's
-    /// `box-shadow 220ms ease`. `size` is the size the pane is lifted at,
-    /// when its frame is still changing (see `setLiftScale`).
-    func setLifted(_ value: Bool, animated: Bool, size: CGSize? = nil) {
+    /// Show (or stop showing) the file-drop look for files dragged over the
+    /// native body.
+    func setFileDragHover(_ over: Bool) {
+        guard over != fileDragHover else { return }
+        fileDragHover = over
+        bodyDim.isHidden = !isFileDropTarget
+        updateElevation(animated: placed)
+    }
+
+    // MARK: Edge
+
+    /// Wear the look the pane's state calls for; a new state cross-fades
+    /// (`box-shadow 240ms ease`). The look not shown is hidden, so nothing
+    /// of it (an accent ring, a glow) can linger at the pane's edge.
+    private func updateElevation(animated: Bool) {
+        guard let palette else { return }
+        let next = PaneElevation.resolve(
+            focused: chrome.focused, unread: unread, fileDrop: isFileDropTarget,
+            shrunk: shrunk, lifted: lifted, snapped: snapped, zooming: zooming
+        )
+        let nextLook = PaneLook.of(next, palette: palette)
+        guard next != elevation || nextLook != look else { return }
+        let shadowFade = palette.motion.shadow
+        let crossFade = animated && elevation != nil && next != elevation && shadowFade.duration > 0
+        elevation = next
+        look = nextLook
+        let radius = CGFloat(palette.radius)
+        guard crossFade else {
+            configureSlot(lookSlot, nextLook, radius: radius)
+            for view in [shadowSlots[lookSlot], ringSlots[lookSlot]] as [NSView] {
+                view.isHidden = false
+                fade(view, to: 1, duration: 0)
+            }
+            retireSlot(1 - lookSlot, duration: 0)
+            return
+        }
+        let old = lookSlot
+        lookSlot = 1 - old
+        configureSlot(lookSlot, nextLook, radius: radius)
+        let curve = MotionLayers.timingFunction(shadowFade.curve)
+        for view in [shadowSlots[lookSlot], ringSlots[lookSlot]] as [NSView] {
+            view.isHidden = false
+            fade(view, to: 1, duration: shadowFade.duration, timing: curve)
+        }
+        retireSlot(old, duration: shadowFade.duration, timing: curve)
+    }
+
+    private func configureSlot(_ slot: Int, _ look: PaneLook, radius: CGFloat) {
+        let shadow = shadowSlots[slot]
+        shadow.setPulse(nil)
+        shadow.setShadows(look.shadows)
+        shadow.layout(frameSize: bounds.size, radius: radius)
+        shadow.setPulse(look.pulse)
+        ringSlots[slot].configure(rings: look.rings, paneRadius: radius)
+        ringSlots[slot].layout(paneSize: bounds.size)
+    }
+
+    /// Fade a slot out and hide it, its pulses stopped.
+    private func retireSlot(_ slot: Int, duration: Double, timing: CAMediaTimingFunction = cssEase) {
+        let shadow = shadowSlots[slot]
+        let rings = ringSlots[slot]
+        for view in [shadow, rings] as [NSView] {
+            fade(view, to: 0, duration: duration, timing: timing) { [weak self] in
+                guard let self, self.lookSlot != slot else { return }
+                view.isHidden = true
+                shadow.setPulse(nil)
+                rings.stopPulses()
+            }
+        }
+    }
+
+    /// The shown look's ring frames and radii in pane coordinates
+    /// (inspection for tests).
+    var shownRings: (frames: [CGRect], radii: [CGFloat], rings: [PaneRing]) {
+        let slot = ringSlots[lookSlot]
+        return (slot.ringFrames, slot.ringRadii, slot.rings)
+    }
+
+    /// Whether the shown look's shadows and rings move with the pane's
+    /// frame motion (inspection for tests).
+    var shownLookRidesMotion: Bool {
+        shadowSlots[lookSlot].isReshaping && ringSlots[lookSlot].ringsMove
+    }
+
+    /// Views of the look not shown that are still visible (inspection for
+    /// tests: none once a cross-fade is over).
+    var visibleRetiredLook: Bool {
+        let other = 1 - lookSlot
+        return !shadowSlots[other].isHidden || !ringSlots[other].isHidden
+    }
+
+    // MARK: States
+
+    /// Recede (an unfocused pane while some pane is focused) or come back.
+    private func setDimmed(_ value: Bool, animated: Bool) {
+        let header: CGFloat = value ? CGFloat(1 - (palette?.headerDimOpacity ?? 0.6)) : 0
+        let body: CGFloat = value ? CGFloat(1 - (palette?.bodyDimOpacity ?? 0.6)) : 0
+        guard value != dimmed || headerVeil.alphaValue != header || bodyVeil.alphaValue != body else { return }
+        dimmed = value
+        headerVeil.isHidden = false
+        if value { applyBodyFill() }
+        let dim = palette?.motion.dim ?? PaneMotion.dimTiming
+        for (veil, alpha) in [(headerVeil, header), (bodyVeil, body)] {
+            fade(veil, to: alpha, duration: animated ? dim.duration : 0,
+                 timing: MotionLayers.timingFunction(dim.curve)) { [weak self] in
+                guard let self, !self.dimmed else { return }
+                veil.isHidden = true
+            }
+        }
+    }
+
+    /// How far the header recedes: the canvas veil's opacity (inspection for
+    /// tests; the web's 60 % opacity is a 40 % veil).
+    var dimVeilAlpha: CGFloat { headerVeil.isHidden ? 0 : headerVeil.alphaValue }
+
+    /// Lift the pane off the grid for a drag, or set it back down, scaling
+    /// on `timing` (nil: at once).
+    func setLifted(_ value: Bool, timing: MotionTiming?) {
         guard value != lifted else { return }
         lifted = value
-        applyScale(duration: animated ? 0.16 : 0, size: size)
-        liftShadow.setVisible(value, animated: animated)
-        fadeRings([liftRingOuter, liftRingInner], visible: value, animated: animated)
+        settleScale(timing: timing)
+        updateElevation(animated: timing != nil)
     }
 
-    /// Show or drop the snapped look (`.is-edge-snapped`): the drag-time
-    /// shrink every other pane wears, so the pane reads at its slot's size
-    /// next to them. With `pop`, it pops in from 95 % of that over 200 ms
-    /// (`edge-snap-pop`).
-    func setSnapped(_ value: Bool, animated: Bool, pop: Bool = false) {
-        let changed = value != snapped
+    /// Sit in the landing slot or leave it. The scale
+    /// moves on `timing` — the same motion that carries the pane into or
+    /// out of the slot, so it arrives at its landing size in one motion.
+    func setSnapped(_ value: Bool, timing: MotionTiming?) {
+        guard value != snapped else { return }
         snapped = value
-        if pop {
-            applyScale(duration: 0.2, from: dragScale * 0.95)
-        } else if changed {
-            applyScale(duration: animated ? 0.22 : 0)
-        }
-        guard changed else { return }
-        snapShadow.setVisible(value, animated: animated)
-        fadeRings([snapRing], visible: value, animated: animated)
+        settleScale(timing: timing)
+        updateElevation(animated: timing != nil)
     }
 
-    /// Shrink for another pane's drag, or come back (`transform 220ms
-    /// var(--motion-ease)`, `box-shadow 220ms ease`).
-    func setShrunk(_ value: Bool, animated: Bool) {
+    /// Put on the drag look (lifted, snapped) without moving the scale yet.
+    /// A look that goes on before a frame move has its shadows and rings
+    /// ride that move instead of jumping to its end size; `settleDragScale`
+    /// after the move then puts the scale on the move's own clock and curve.
+    func setDragLook(lifted: Bool, snapped: Bool, animated: Bool) {
+        guard lifted != self.lifted || snapped != self.snapped else { return }
+        self.lifted = lifted
+        self.snapped = snapped
+        updateElevation(animated: animated)
+    }
+
+    /// The scale to the drag look's, riding the frame motion just started.
+    func settleDragScale(timing: MotionTiming?) {
+        settleScale(timing: timing)
+    }
+
+    /// Shrink for another pane's drag, or come back
+    /// (`transform var(--pane-move) var(--pane-ease)`).
+    func setShrunk(_ value: Bool, timing: MotionTiming?) {
         guard value != shrunk else { return }
         shrunk = value
-        applyScale(duration: animated ? 0.22 : 0)
-        shrinkShadow.setVisible(value, animated: animated)
-        fadeRings([shrinkRing], visible: value, animated: animated)
+        settleScale(timing: timing)
+        updateElevation(animated: timing != nil)
+    }
+
+    /// Sink under a maximized pane, or rise back.
+    func setReceded(_ value: Bool, timing: MotionTiming?) {
+        guard value != receded else { return }
+        receded = value
+        settleScale(timing: timing)
+    }
+
+    /// Fly with the maximize lift (`--pane-shadow-lift`), or land.
+    func setZooming(_ value: Bool, animated: Bool) {
+        guard value != zooming else { return }
+        zooming = value
+        updateElevation(animated: animated)
+    }
+
+    /// Play the entrance (`pane-enter`): from the motion's `enterScale` and
+    /// `enterOpacity` (.96, transparent).
+    func enter(motion pane: PaneMotion, now: CFTimeInterval = CACurrentMediaTime()) {
+        scale.start(from: restingScale * pane.enterScale, at: now, timing: pane.enterTiming)
+        updateTransform(now: now)
+        fade(self, to: 1, from: pane.enterOpacity, duration: pane.enter.duration,
+             timing: MotionLayers.timingFunction(pane.enter.curve))
+    }
+
+    /// Scale to `restingScale`. When the frame has just started a motion of
+    /// the same length (a snap into the landing slot, a glide back to the
+    /// pointer), the scale rides exactly that motion — same start, same
+    /// curve — so size and scale arrive together.
+    private func settleScale(timing: MotionTiming?, now: CFTimeInterval = CACurrentMediaTime()) {
+        var used = timing
+        var exact = false
+        if let timing, let frameMotion = motion.residuals.last,
+           abs(frameMotion.start - now) < 0.05, frameMotion.timing.duration == timing.duration
+        {
+            used = frameMotion.timing
+            exact = true
+        }
+        scale.retarget(to: restingScale, at: exact ? motion.residuals.last!.start : now,
+                       timing: placed ? used : nil, exact: exact)
+        updateTransform(now: now)
     }
 
     /// Show the mock card instead of the body, or the body again.
@@ -357,94 +448,220 @@ final class GridPaneView: GridBaseView {
         guard value != mock else { return }
         mock = value
         updateDragBody()
-    }
-
-    /// Scale to `dragScale`, about the center of a pane of `size` (default:
-    /// its current size).
-    private func applyScale(
-        duration: Double,
-        from: CGFloat? = nil,
-        size: CGSize? = nil,
-        timing: CAMediaTimingFunction? = nil
-    ) {
-        let size = size ?? bounds.size
-        scaleSize = size
-        setLiftScale(self, dragScale, duration: duration, from: from, size: size, timing: timing)
-    }
-
-    private func fadeRings(_ rings: [NSView], visible: Bool, animated: Bool) {
-        for ring in rings {
-            ring.isHidden = false
-            if animated {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.22
-                    ring.animator().alphaValue = visible ? 1 : 0
-                }
-            } else {
-                ring.alphaValue = visible ? 1 : 0
-            }
-        }
+        applyBodyFill()
     }
 
     private func updateDragBody() {
         dragBody.isHidden = !mock
     }
 
-    /// The body's size for a pane frame of `size`.
-    func bodySize(for size: CGSize) -> CGSize {
-        GridGeometry.bodyRect(frameSize: size, headerHeight: palette?.headerHeight ?? 33).size
+    // MARK: Geometry
+
+    /// Go to `frame` (grid coordinates). With `timing`, from wherever the
+    /// pane is drawn now, retargeting any motion in flight instead of
+    /// restarting it; without, at once. Everything the pane lays out moves
+    /// with it on the same clock.
+    func move(to frame: CGRect, timing: MotionTiming?, now: CFTimeInterval = CACurrentMediaTime()) {
+        let animate = placed && (timing?.duration ?? 0) > 0
+        let before = animate ? MotionLayers.capture(self) : [:]
+        // The track decides the curve (a retarget of a moving pane continues
+        // its velocity); everything the pane lays out moves on it.
+        let residual = motion.retarget(to: frame, at: now, timing: animate ? timing : nil)
+        if !animate {
+            MotionLayers.stop(self)
+            removeBodyStill()
+        }
+        if self.frame != frame { self.frame = frame }
+        layoutContents(size: frame.size, timing: residual?.timing, start: now)
+        if let residual { MotionLayers.animate(root: self, from: before, timing: residual.timing, start: now) }
+        placed = true
+        updateTransform(now: now)
     }
 
-    /// Lay out every child for a pane frame of `size`. With `animated`, inside
-    /// an animation group, the children move with the frame.
-    func layoutContents(size: CGSize, animated: Bool) {
+    /// Follow the pointer to `frame`: the model jumps there, and a motion
+    /// still settling (a glide back from the landing slot) keeps settling
+    /// around it, so the pane catches up with the pointer without a restart.
+    func follow(to frame: CGRect) {
+        guard placed, frame.size == self.frame.size else {
+            move(to: frame, timing: nil)
+            return
+        }
+        motion.shift(to: frame)
+        if self.frame.origin != frame.origin { setFrameOrigin(frame.origin) }
+    }
+
+    /// Jump to the end of every motion: frame and scale where they are
+    /// going, nothing left to animate.
+    func finishMotion(now: CFTimeInterval = CACurrentMediaTime()) {
+        motion.stop()
+        MotionLayers.stop(self)
+        removeBodyStill()
+        scale.retarget(to: scale.target, at: now, timing: nil)
+        updateTransform(now: now)
+    }
+
+    /// Whether the pane is still moving at `time`.
+    func isMoving(at time: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        motion.isMoving(at: time)
+    }
+
+    /// Where the pane is drawn at `time`, in grid coordinates: its frame in
+    /// motion, scaled about its center as its transform draws it. While
+    /// nothing moves and the scale is 1, its frame.
+    func drawnFrame(at time: CFTimeInterval = CACurrentMediaTime()) -> CGRect {
+        let frame = motion.frame(at: time)
+        let shrink = 1 - scale.value(at: time)
+        return frame.insetBy(dx: frame.width * shrink / 2, dy: frame.height * shrink / 2)
+    }
+
+    // MARK: Body in motion
+
+    /// The still of the terminal's old picture, fading out over the body
+    /// while the pane's size moves (`dissolveBody`).
+    private var bodyStill: CALayer?
+    static let stillFadeKey = "raum.still"
+    /// The still fades over this share of the motion, at most `stillFadeMax`:
+    /// the curve leaves fast, so by then the frame is nearly its final size.
+    static let stillFadeShare = 0.55
+    static let stillFadeMax = 0.18
+
+    /// Dissolve the terminal's old picture into its new one while the pane's
+    /// size moves. The terminal is already fitted to the size the pane is
+    /// going to (one refit, one repaint); `still`, the picture from before
+    /// the refit, lies over it in the same place and fades out. Both stay at
+    /// their natural size, pinned to the body's top-left and clipped by it —
+    /// text is never scaled — so what the two layouts share holds still and
+    /// the rest changes softly, instead of the whole body being replaced in
+    /// one frame.
+    func dissolveBody(from still: CALayer, now: CFTimeInterval = CACurrentMediaTime()) {
+        removeBodyStill()
+        guard motion.isMoving(at: now), let host = bodyView.layer else { return }
+        still.zPosition = 1
+        still.opacity = 0
+        host.addSublayer(still)
+        bodyStill = still
+        let duration = min(GridPaneView.stillFadeMax, (motion.end - now) * GridPaneView.stillFadeShare)
+        let fadeOut = CABasicAnimation(keyPath: "opacity")
+        fadeOut.fromValue = 1
+        fadeOut.toValue = 0
+        fadeOut.duration = duration
+        fadeOut.beginTime = now
+        fadeOut.fillMode = .backwards
+        fadeOut.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        still.add(fadeOut, forKey: GridPaneView.stillFadeKey)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02) { [weak self, weak still] in
+            MainActor.assumeIsolated {
+                guard let self, let still, self.bodyStill === still else { return }
+                self.removeBodyStill()
+            }
+        }
+    }
+
+    private func removeBodyStill() {
+        bodyStill?.removeFromSuperlayer()
+        bodyStill = nil
+    }
+
+    /// Whether the old picture is still over the body (inspection for tests).
+    var showsBodyStill: Bool { bodyStill != nil }
+
+    /// The pane's transform: its scale about its center as drawn at every
+    /// instant, sampled from the scale and frame motions.
+    private func updateTransform(now: CFTimeInterval) {
+        guard let layer else { return }
+        if scale.isIdentity(at: now) {
+            layer.removeAnimation(forKey: "raum.transform")
+            return
+        }
+        let samples = TransformSamples.samples(scale: scale, motion: motion, now: now)
+        var values = samples.map { NSValue(caTransform3D: transform($0.value)) }
+        var times = samples.map(\.time)
+        if values.count == 1 {
+            values.append(values[0])
+            times.append(now + 0.001)
+        }
+        let span = max(times.last! - now, 0.001)
+        let animation = CAKeyframeAnimation(keyPath: "transform")
+        animation.values = values
+        animation.keyTimes = times.map { NSNumber(value: ($0 - now) / span) }
+        animation.calculationMode = .linear
+        animation.duration = span
+        animation.beginTime = now
+        animation.fillMode = .both
+        animation.isRemovedOnCompletion = false
+        layer.add(animation, forKey: "raum.transform")
+    }
+
+    private func transform(_ scale: CenteredScale) -> CATransform3D {
+        var matrix = CATransform3DMakeScale(scale.scale, scale.scale, 1)
+        matrix.m41 = scale.tx
+        matrix.m42 = scale.ty
+        return matrix
+    }
+
+    /// The terminal body's size for a pane frame of `size`.
+    func bodySize(for size: CGSize) -> CGSize {
+        GridGeometry.bodyRect(
+            frameSize: size, headerHeight: palette?.headerHeight ?? 33, inset: palette?.bodyInset ?? 2
+        ).size
+    }
+
+    /// A layer's bottom corners, whichever way its geometry is flipped.
+    private func bottomCorners(of view: NSView) -> CACornerMask {
+        (view.layer?.contentsAreFlipped() ?? true)
+            ? [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            : [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+    }
+
+    /// Lay out every child for a pane frame of `size`, at once. A motion
+    /// (`move`) animates the change; the shadow paths take `timing`.
+    func layoutContents(size: CGSize, timing: MotionTiming? = nil, start: CFTimeInterval = 0) {
         let headerHeight = palette?.headerHeight ?? 33
         let full = CGRect(origin: .zero, size: size)
         let clip = GridGeometry.clipRect(frameSize: size)
         let header = GridGeometry.relative(
             GridGeometry.headerRect(frameSize: size, headerHeight: headerHeight), to: clip)
+        // The terminal's body (`.terminal-surface-body`, `bodyInset` from the
+        // edge), and the chrome's body under the header (the mock card and
+        // the review tint), 1 pt in.
         let body = GridGeometry.relative(
+            GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight, inset: palette?.bodyInset ?? 2),
+            to: clip)
+        let chromeBody = GridGeometry.relative(
             GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight), to: clip)
+        let radius = CGFloat(palette?.radius ?? 12)
 
-        let radius = chrome.maximized ? 0 : CGFloat(palette?.radius ?? 12)
         let effects = full.insetBy(dx: -OuterShadowView.margin, dy: -OuterShadowView.margin)
-        for effect in [liftShadow, snapShadow, shrinkShadow, dropShadow, unreadGlow] {
-            place(effect, effects, animated: animated)
-            effect.layout(frameSize: size, radius: radius, animated: animated)
+        for slot in shadowSlots {
+            place(slot, effects, animated: false)
+            slot.layout(frameSize: size, radius: radius, timing: timing, start: start)
         }
-        place(shadowView, full, animated: animated)
-        place(clipView, clip, animated: animated)
-        place(headerView, header, animated: animated)
-        headerView.layoutContents(size: header.size, animated: animated)
-        place(bodyView, body, animated: animated)
-        place(bodyTint, body, animated: animated)
-        place(bodyDim, body, animated: animated)
-        place(dragBody, body, animated: animated)
-        let iconSide: CGFloat = 30
-        place(dragBodyIcon, CGRect(
-            x: (body.width - iconSide) / 2, y: (body.height - iconSide) / 2,
-            width: iconSide, height: iconSide
-        ), animated: animated)
-        place(emptyLabel, CGRect(origin: .zero, size: body.size), animated: animated)
-        place(borderView, full, animated: animated)
-        place(focusRing, full.insetBy(dx: 1, dy: 1), animated: animated)
-        place(unreadInner, full.insetBy(dx: 1, dy: 1), animated: animated)
-        place(unreadOuter, full.insetBy(dx: -1, dy: -1), animated: animated)
-        place(dropRingInner, full, animated: animated)
-        place(dropRingOuter, full.insetBy(dx: -1, dy: -1), animated: animated)
-        place(liftRingInner, full.insetBy(dx: -1, dy: -1), animated: animated)
-        place(liftRingOuter, full.insetBy(dx: -3, dy: -3), animated: animated)
-        place(snapRing, full.insetBy(dx: -1, dy: -1), animated: animated)
-        place(shrinkRing, full.insetBy(dx: -1, dy: -1), animated: animated)
-        // A scale is centered on the pane: when its size changes, the center
-        // moves with it, on the same curve as the frame.
-        if dragScale != 1, size != scaleSize {
-            let context = NSAnimationContext.current
-            applyScale(
-                duration: animated ? context.duration : 0, size: size,
-                timing: animated ? context.timingFunction : nil)
+        place(clipView, clip, animated: false)
+        place(headerView, header, animated: false)
+        headerView.layoutContents(size: header.size, animated: false)
+        place(headerVeil, header, animated: false)
+        place(bodyView, body, animated: false)
+        place(bodyVeil, body, animated: false)
+        place(bodyTint, chromeBody, animated: false)
+        place(bodyDim, body, animated: false)
+        place(dragBody, chromeBody, animated: false)
+        place(dragBodyIcon, DragCardLayout.iconBox(body: chromeBody.size), animated: false)
+        place(borderView, full, animated: false)
+        for slot in ringSlots {
+            place(slot, full, animated: false)
+            slot.layout(paneSize: size)
         }
     }
+
+    /// The harness logo's frame on the mock card, in pane coordinates
+    /// (inspection for tests).
+    var dragGlyphFrame: CGRect {
+        let box = convert(dragBodyIcon.bounds, from: dragBodyIcon)
+        return GlyphFit.aspectFit(dragBodyIcon.viewBox, in: box)
+    }
+
+    /// The body's frame in pane coordinates (inspection for tests).
+    var bodyFrameInPane: CGRect { convert(bodyView.bounds, from: bodyView) }
 
     // MARK: Pointer
 
@@ -456,30 +673,5 @@ final class GridPaneView: GridBaseView {
         if hit.isDescendant(of: headerView) { return hit }
         if hasNativeBody, hit.isDescendant(of: bodyView), !hit.isHidden { return hit }
         return nil
-    }
-}
-
-/// The pane's drop shadow (`0 1px 2px rgb(0 0 0 / .45)`). Core Animation
-/// derives the shadow from this layer's own 1 px black ring, which the pane's
-/// opaque border covers; the shadow then follows an animating frame by itself.
-@MainActor
-final class ShadowView: PassiveView {
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        guard let layer else { return }
-        layer.borderWidth = 1
-        layer.borderColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-        layer.shadowColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-        layer.shadowOpacity = 0.45
-        layer.shadowRadius = 1
-        layer.shadowOffset = CGSize(width: 0, height: -1)
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        // "Down" depends on whether this layer's geometry ends up flipped.
-        if let layer {
-            layer.shadowOffset = CGSize(width: 0, height: layer.contentsAreFlipped() ? 1 : -1)
-        }
     }
 }

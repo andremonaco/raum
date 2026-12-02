@@ -13,7 +13,9 @@ use raum_core::agent_state::{
 };
 use raum_core::harness::setup::{SetupContext, which_cached};
 use raum_core::harness::traits::SessionSpec;
-use raum_core::harness::{Reliability, decode_payload};
+use raum_core::harness::{
+    NotificationKind, Reliability, classify_notification_event, decode_payload,
+};
 use raum_core::paths;
 use raum_hooks::HookEvent;
 use serde::Serialize;
@@ -26,7 +28,6 @@ use super::persistence::{
     persist_last_prompt, persist_last_state, seed_session_activity_for_persisted_state,
 };
 use super::registry::AgentEventBus;
-use super::spawn::emit_missing_binary_notification;
 use crate::commands::harness_runtime::{SessionRuntime, harness_wire_name, spawn_channel_task};
 use crate::state::AppHandleState;
 
@@ -131,8 +132,25 @@ pub async fn drive_event_socket<R: Runtime>(
         if ev.event == raum_hooks::WORKTREE_CREATED_EVENT {
             let decoded = decode_payload(&ev.payload);
             let path = decoded.get("path").and_then(serde_json::Value::as_str);
-            if let Some((session_id, path)) = ev.session_id.as_deref().zip(path) {
+            // `follow` is absent from a CLI older than the flag: it only sent
+            // the event when the pane was to follow.
+            let follow = decoded
+                .get("follow")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if let Some((session_id, path)) = ev.session_id.as_deref().zip(path).filter(|_| follow)
+            {
                 crate::commands::terminal::on_worktree_created(&app, session_id, path).await;
+            }
+            // An agent creating worktrees is the common case: this is where a
+            // project that still needs a setup script gets one written, and
+            // the new worktree gets it run.
+            if let Some(slug) = decoded.get("project").and_then(serde_json::Value::as_str) {
+                crate::commands::worktree_setup::maybe_start(
+                    &app,
+                    slug,
+                    path.map(std::path::PathBuf::from),
+                );
             }
             continue;
         }
@@ -157,10 +175,7 @@ pub async fn drive_event_socket<R: Runtime>(
         // Short-circuit BEFORE the registry block — this is load-bearing:
         // in `silence_only` mode `on_hook_event` treats *any* event name as
         // activity and would promote the machine to Working regardless of
-        // the classifier's `PermissionExpired => None`. Also before the
-        // `last_hook_at` diagnostic stamp: this event is raum's own, and
-        // recording it would make the Harness Health panel report a live
-        // hook pipeline using an event no harness ever emits. Here we (a)
+        // the classifier's `PermissionExpired => None`. Here we (a)
         // re-arm output-based recovery so the machine can leave `Waiting`
         // once the user answers in the harness's own TUI and output flows,
         // and (b) tell the frontend to drop the stale pending-permission
@@ -194,19 +209,6 @@ pub async fn drive_event_socket<R: Runtime>(
                 ev.session_id.as_deref(),
                 request_id,
             );
-        }
-        // Diagnostic surface: record "we received a hook from X at T"
-        // so the Harness Health panel can tell the user whether the
-        // pipeline is dead or merely quiet. (After the PermissionExpired
-        // short-circuit — only genuine harness traffic counts.)
-        if let Ok(mut slot) = state.last_hook_at.lock() {
-            *slot = Some(crate::state::LastHook {
-                at_unix: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
-                harness: ev.harness.clone(),
-                event: ev.event.clone(),
-            });
         }
         // Try to capture the harness's *own* session id from the
         // payload of *every* hook event, not just UserPromptSubmit.
@@ -378,6 +380,32 @@ pub async fn drive_event_socket<R: Runtime>(
             let _ = bus.prompt_tx.send(update);
         }
 
+        // Commands the agent's final reply asks its user to run. A new prompt
+        // makes the last suggestion stale; a turn end brings the next one.
+        if routable && let Some(session_id) = ev.session_id.as_deref() {
+            if ev.event == "UserPromptSubmit" {
+                state.suggested_commands.clear(session_id);
+            } else if ev.request_id.is_none()
+                // (a request id marks a permission answered mid-turn, which
+                // OpenCode reports as a turn end too)
+                && classify_notification_event(
+                kind,
+                &ev.event,
+                ev.source.as_deref(),
+                &ev.payload,
+            ) == Some(NotificationKind::TurnEnd)
+            {
+                let decoded = decode_payload(&ev.payload);
+                // A subagent's turn end is not the reply its user reads.
+                if decoded
+                    .get("agent_id")
+                    .is_none_or(serde_json::Value::is_null)
+                {
+                    super::suggest::on_turn_end(&app, session_id, kind, &decoded);
+                }
+            }
+        }
+
         // Surface permission-needed events to the webview. Some harnesses
         // provide a replyable `request_id`; others are observation-only and
         // should still produce a focus-the-pane notification.
@@ -462,10 +490,20 @@ pub fn ensure_bridge_running<R: Runtime>(app: &AppHandle<R>, bus: &AgentEventBus
     let _ = SPAWNED.set(());
 }
 
+/// What the fast launch preflight found: whether the harness binary is on
+/// `$PATH`, and whether the session must start on the silence heuristic
+/// because raum's hooks are not (yet) installed for it.
+#[derive(Debug)]
+pub struct LaunchPreflight {
+    pub binary_missing: bool,
+    pub binary: String,
+    pub hook_fallback: bool,
+}
+
 /// Fast spawn-time preflight for `terminal_spawn`.
 ///
-/// This intentionally avoids version probing, `git worktree list`, setup-plan
-/// writes, and selftests. Those are useful health checks, but they should not
+/// This intentionally avoids `git worktree list`, setup-plan writes, and
+/// selftests. Those are useful health checks, but they should not
 /// sit between the user's click and the harness process starting. We still
 /// verify the binary exists and do a cheap on-disk scan so sessions with hooks
 /// missing can start in silence-fallback mode until the background refresh
@@ -479,7 +517,7 @@ pub async fn prepare_harness_launch_fast_async<R: Runtime>(
     harness: AgentKind,
     project_slug: Option<String>,
     project_dir: PathBuf,
-) -> Result<super::spawn::AgentSpawnReport, String> {
+) -> Result<LaunchPreflight, String> {
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let state: tauri::State<'_, AppHandleState> = app.state();
@@ -495,7 +533,7 @@ pub fn prepare_harness_launch_fast<R: Runtime>(
     harness: AgentKind,
     project_slug: Option<&str>,
     project_dir: PathBuf,
-) -> Result<super::spawn::AgentSpawnReport, String> {
+) -> Result<LaunchPreflight, String> {
     ensure_bridge_running(app, &state.agent_events);
 
     let adapter = {
@@ -514,15 +552,10 @@ pub fn prepare_harness_launch_fast<R: Runtime>(
             harness = ?harness,
             "prepare_harness_launch_fast: binary missing on PATH"
         );
-        emit_missing_binary_notification(app, adapter.binary_path(), harness);
-        return Ok(super::spawn::AgentSpawnReport {
-            session_id: String::new(),
+        return Ok(LaunchPreflight {
             binary_missing: true,
             binary: adapter.binary_path().to_string(),
-            version_ok: None,
-            version_raw: None,
             hook_fallback: false,
-            supports_native_events: adapter.supports_native_events(),
         });
     }
 
@@ -546,14 +579,10 @@ pub fn prepare_harness_launch_fast<R: Runtime>(
         hook_fallback = !scan.raum_hooks_installed;
     }
 
-    Ok(super::spawn::AgentSpawnReport {
-        session_id: String::new(),
+    Ok(LaunchPreflight {
         binary_missing: false,
         binary: adapter.binary_path().to_string(),
-        version_ok: None,
-        version_raw: None,
         hook_fallback,
-        supports_native_events: adapter.supports_native_events(),
     })
 }
 

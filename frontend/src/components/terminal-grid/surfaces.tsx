@@ -1,30 +1,12 @@
-import {
-  Component,
-  For,
-  Show,
-  createEffect,
-  createMemo,
-  createSignal,
-  on,
-  onCleanup,
-} from "solid-js";
-import { invoke } from "@tauri-apps/api/core";
+import { Component, For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 
 import { type Rect } from "../../lib/layoutTree";
-import { dropTargetPaneId } from "../../lib/fileDrop";
-import { dragState } from "../../lib/paneDnD";
 import { enteringPaneIds } from "../../lib/paneMotion";
 import {
   sameSurfaceDescriptor,
   type TerminalSurfaceDescriptor,
 } from "../../lib/terminalSurfaceProjection";
-import { flushTerminalSnapshotNow } from "../../lib/terminalSnapshotPersistence";
-import {
-  claimPaneFocus,
-  isNativeBodySession,
-  nativeGridActive,
-  setSessionParked,
-} from "../../lib/nativeGrid";
+import { claimPaneFocus, isNativeBodySession, setSessionParked } from "../../lib/nativeGrid";
 import {
   LAYOUT_UNIT,
   focusedPaneId,
@@ -34,48 +16,29 @@ import {
   setTabSessionId,
   toggleMaximize,
 } from "../../stores/runtimeLayoutStore";
-import { agentStore, isAcknowledgedReactive } from "../../stores/agentStore";
 import { TerminalPane } from "../terminal-pane";
 import { AutoLabelBinder } from "./auto-label-binder";
 import { consumeReviewSpawn } from "./review-spawn";
+import { consumeRunSpawn, consumeRunSpawnFailure } from "../../lib/suggestedCommands";
 import { rectStyle, requestTerminalKill } from "./utils";
 
 /**
- * How long an agent pane may stay hidden before its terminal is parked.
+ * How long a pane may stay hidden before it is parked: its tab goes out to the
+ * native grid with `nativeBody: false`, so the grid destroys the native
+ * terminal, scrollback and all, and the backend drops the session's output
+ * instead of routing it. The bridge keeps running (activity, snapshots and
+ * `output-activity` still see every chunk), and tmux remains the source of
+ * truth: shown again, the session is routed again and the backend seeds the
+ * recreated terminal from tmux (`native_term.rs`). The pane's `TerminalPane`
+ * stays mounted throughout, so nothing reattaches. Agent and shell panes
+ * alike.
  *
- * Every pane used to keep a live xterm for the whole session: its buffers, its
- * DOM, and — because output kept streaming to it — a parser run over every
- * frame of an agent nobody was looking at. With a few dozen panes that was most
- * of the webview's memory and CPU. Parking drops the terminal entirely and has
- * the backend stop shipping the pane's output (`terminal_park`); tmux remains
- * the source of truth, and showing the pane again mounts a fresh terminal that
- * reattaches exactly like it does after an app restart.
- *
- * Long enough that flipping between a couple of views stays instant (no
- * reattach), short enough that a backgrounded project stops costing anything.
- *
- * With the native grid (`lib/nativeGrid.ts`) a parked session's native
- * terminal goes too: its tab is sent with `nativeBody: false`, the grid
- * destroys the terminal and the backend stops routing the output to it.
+ * Long enough that flipping between a couple of views keeps the terminal (no
+ * re-seed), short enough that a backgrounded project stops costing anything.
  */
 export const PARK_HIDDEN_AFTER_MS = 30_000;
 
-/**
- * Longest a pane coming back from parking waits for the native grid to draw
- * its session again before it mounts its web terminal anyway — normally one
- * snapshot round trip. See `awaitingNative` in `TerminalSurfaceHost`.
- */
-const NATIVE_RETURN_TIMEOUT_MS = 1_000;
-
-/**
- * Shell panes are never parked: their scrollback lives in xterm, cross-pane
- * search reads it from there, and an idle shell costs next to nothing.
- */
-function isParkableKind(kind: string): boolean {
-  return kind !== "shell";
-}
-
-// ---- TerminalSurfaceLayer: one terminal per tab/session, parked when hidden --
+// ---- TerminalSurfaceLayer: one pane per tab/session, parked when hidden ------
 
 export const TerminalSurfaceLayer: Component<{ surfaces: TerminalSurfaceDescriptor[] }> = (
   props,
@@ -140,43 +103,14 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
   const isActive = createMemo(
     () => visible() && isActiveTab() && focusedPaneId() === props.surface.cellId,
   );
-  // True when this surface owns the pane currently being dragged. The
-  // `.surface-dragging-source` CSS rule then translates it with the same
-  // `--drag-dx`/`--drag-dy` the chrome uses, so the live terminal rides
-  // alongside its chrome card while the rest of the grid reflows underneath.
-  const isDragSource = createMemo(
-    () => !!props.surface.cellId && props.surface.cellId === dragState()?.sourceId,
-  );
-  // Mirror the chrome's edge-snap dock so the live terminal pixels click into
-  // the landing slot alongside their card.
-  const isEdgeSnappedSource = createMemo(() => {
-    if (!isDragSource()) return false;
-    const s = dragState();
-    return !!s && s.armed && s.zone !== null && s.targetId !== null;
-  });
-  const fileDropActive = createMemo(
-    () => props.surface.kind !== "shell" && dropTargetPaneId() === props.surface.key,
-  );
-  // Mirrors `LeafFrame`'s `pane-unread-completed` so the green ring is
-  // robust to states where the chrome layer is translated/hidden (drag,
-  // maximize animation). The CSS rule targets `.leaf-frame.pane-unread-completed`
-  // which both chrome and surface frames share via their `.leaf-frame` class.
-  const isUnreadCompleted = createMemo(() => {
-    const sid = props.surface.sessionId;
-    if (!sid) return false;
-    const state = agentStore.sessions[sid]?.state;
-    if (state !== "completed" && state !== "errored") return false;
-    return !isAcknowledgedReactive(sid);
-  });
-  // Mirrors LeafFrame's `.pane-max-anim-target` so the surface stays painted
-  // while every other surface is hidden during a maximize/restore — without
-  // the mirror the chrome would animate alone and the live xterm pixels
-  // would either snap or be covered by sibling chrome above the layer.
+  // The pane being maximized or restored (`.pane-max-anim-target`) stays
+  // painted while the other surfaces recede, so its overlays move with the
+  // native pane.
   const isMaxAnimTarget = createMemo(
     () => !!props.surface.cellId && maxAnimTargetId() === props.surface.cellId,
   );
   // Layout motion gate. A surface glides to a new rect (in lockstep with its
-  // chrome frame — `.surface-motion` in styles.css) only once it has been on
+  // native frame — `.surface-motion` in styles.css) only once it has been on
   // screen for a painted frame. One that is just now being shown (tab switch,
   // project switch, spotlight) still carries the rect it was parked at, and
   // must land on its new one directly rather than fly across the grid.
@@ -201,103 +135,26 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     () => !!props.surface.cellId && enteringPaneIds().has(props.surface.cellId),
   );
   // A hidden host is taken out of layout entirely: under `visibility: hidden`
-  // it would still lay out and its terminal would still draw. Two transitions
-  // keep their presentation until the gesture ends, because both animate a
-  // surface the projection has already stopped calling visible: the drag
-  // source (it rides `--drag-dx/dy` and must stay painted under the cursor)
-  // and the maximize animation target. Siblings of a maximized pane are
-  // unaffected — the projector keeps them `visible` and CSS covers them by
-  // z-index, so they never reach this branch.
-  const hiddenByDisplay = createMemo(() => !visible() && !isDragSource() && !isMaxAnimTarget());
-  // Parking — see `PARK_HIDDEN_AFTER_MS`. `parked` only ever turns true after
-  // the backend confirmed it stopped delivering this session's output; a pane
-  // without a live bridge (never spawned, still attaching, dead) keeps its
-  // terminal and is asked again later.
+  // it would still lay out. The maximize animation target keeps its
+  // presentation until the animation ends, because it animates a surface the
+  // projection has already stopped calling visible. Siblings of a maximized
+  // pane are unaffected — the projector keeps them `visible` and CSS covers
+  // them by z-index, so they never reach this branch.
+  const hiddenByDisplay = createMemo(() => !visible() && !isMaxAnimTarget());
+  // Parking — see `PARK_HIDDEN_AFTER_MS`. The deadline runs while the pane
+  // is hidden with a session; showing it ends the parking.
   const [parked, setParked] = createSignal(false);
-  const mustStayMounted = createMemo(() => visible() || isDragSource() || isMaxAnimTarget());
-  let parkTimer: ReturnType<typeof setTimeout> | null = null;
-  const clearParkTimer = (): void => {
-    if (parkTimer !== null) clearTimeout(parkTimer);
-    parkTimer = null;
-  };
-  const armParkTimer = (): void => {
-    clearParkTimer();
-    parkTimer = setTimeout(() => {
-      parkTimer = null;
-      const sessionId = props.surface.sessionId;
-      if (mustStayMounted() || parked()) return;
-      if (!sessionId) {
-        armParkTimer();
-        return;
-      }
-      void invoke<boolean>("terminal_park", { sessionId })
-        .catch(() => false)
-        .then((accepted) => {
-          // Shown again (or re-pointed at another session) while the request
-          // was in flight: the mounted terminal stays, and its next reattach
-          // un-parks the backend side.
-          if (mustStayMounted() || props.surface.sessionId !== sessionId) return;
-          if (!accepted) {
-            armParkTimer();
-            return;
-          }
-          // Last look at the buffer before it goes away (inline-mode harnesses
-          // keep real scrollback in xterm; reattach replays this under tmux's
-          // live screen, the same as after an app restart).
-          flushTerminalSnapshotNow(sessionId);
-          setParked(true);
-        });
-    }, PARK_HIDDEN_AFTER_MS);
-  };
-  // Coming back from parking while the native grid runs. The session returns
-  // as a native body and the grid recreates its terminal, blank. The web
-  // terminal mounts only once the grid routes the session again: its
-  // reattach builds a new bridge whose first chunk is tmux's exact repaint
-  // of the screen, and that must land in the new native terminal, not in the
-  // hidden web one. On top of that the native terminal's first size report
-  // nudges tmux so the program repaints (`native_term.rs`). The timeout keeps
-  // a grid that never routes the session from holding the web terminal back.
-  const [awaitingNative, setAwaitingNative] = createSignal(false);
-  let nativeReturnTimer: ReturnType<typeof setTimeout> | null = null;
-  const stopAwaitingNative = (): void => {
-    if (nativeReturnTimer !== null) clearTimeout(nativeReturnTimer);
-    nativeReturnTimer = null;
-    setAwaitingNative(false);
-  };
+  const mustStayDrawn = createMemo(() => visible() || isMaxAnimTarget());
   createEffect(() => {
-    if (awaitingNative() && isNativeBodySession(props.surface.sessionId)) stopAwaitingNative();
+    if (mustStayDrawn()) {
+      setParked(false);
+      return;
+    }
+    if (!props.surface.sessionId) return;
+    const timer = setTimeout(() => setParked(true), PARK_HIDDEN_AFTER_MS);
+    onCleanup(() => clearTimeout(timer));
   });
-  onCleanup(() => {
-    if (nativeReturnTimer !== null) clearTimeout(nativeReturnTimer);
-  });
-
-  createEffect(
-    on(mustStayMounted, (stay) => {
-      clearParkTimer();
-      if (stay) {
-        const sessionId = props.surface.sessionId;
-        if (
-          parked() &&
-          nativeGridActive() &&
-          isParkableKind(props.surface.kind) &&
-          sessionId &&
-          !isNativeBodySession(sessionId)
-        ) {
-          setAwaitingNative(true);
-          if (nativeReturnTimer !== null) clearTimeout(nativeReturnTimer);
-          nativeReturnTimer = setTimeout(stopAwaitingNative, NATIVE_RETURN_TIMEOUT_MS);
-        }
-        setParked(false);
-        return;
-      }
-      if (isParkableKind(props.surface.kind) && !parked()) armParkTimer();
-    }),
-  );
-  onCleanup(clearParkTimer);
-
-  // Parking releases the native terminal as well (`nativeBody: false`). By
-  // the time `parked` turns true the backend has stopped delivering output
-  // to the webview, so once the grid lets go nothing draws this session.
+  // Parking releases the native terminal (`nativeBody: false`).
   createEffect(() => {
     const sessionId = props.surface.sessionId;
     if (!parked() || !sessionId) return;
@@ -305,8 +162,8 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     onCleanup(() => setSessionParked(sessionId, false));
   });
 
-  // The native grid (`lib/nativeGrid.ts`) draws this session's terminal: its
-  // web terminal gets no output, so CSS keeps its stale pixels hidden.
+  // The native grid (`lib/nativeGrid.ts`) draws this session's terminal: the
+  // pane paints no sheet of its own under it (styles.css).
   const nativeBody = createMemo(() => isNativeBodySession(props.surface.sessionId));
 
   const style = createMemo<Record<string, string>>(() => {
@@ -316,9 +173,7 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     const style: Record<string, string> = {
       ...rectStyle(r),
       visibility: visible() ? "visible" : "hidden",
-      // Ghost surface must pass pointer events through so destination panes
-      // remain hit-testable during the drag.
-      "pointer-events": visible() && !isDragSource() ? "auto" : "none",
+      "pointer-events": visible() ? "auto" : "none",
     };
     // Dropped from the object (not set to `block`) when it no longer applies:
     // Solid removes keys that leave the style object, and the frame's own CSS
@@ -337,11 +192,14 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
     claimPaneFocus({ cellId, tabId, sessionId, projectSlug });
   }
 
+  // A double-click on the pane's body toggles maximize, as one on a native
+  // body does. Only the bare body counts: the pane's web overlays (find box,
+  // exit overlay, menu, jump button) sit beside it.
   function onSurfaceDoubleClick(e: MouseEvent): void {
     const { cellId } = props.surface;
     if (!cellId) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("input")) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target?.closest("[data-terminal-host]")) return;
     e.stopPropagation();
     e.preventDefault();
     toggleMaximize(cellId);
@@ -362,16 +220,10 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
         "pane-max-anim-target": isMaxAnimTarget(),
         "pane-entering": isEntering(),
         "surface-motion": motionReady(),
-        "surface-dragging-source": isDragSource(),
-        "is-edge-snapped": isEdgeSnappedSource(),
-        "pane-unread-completed": isUnreadCompleted(),
-        "file-drop-target": fileDropActive(),
       }}
-      data-surface-key={props.surface.key}
       data-pane-id={props.surface.key}
       data-cell-id={props.surface.cellId}
       data-session-id={props.surface.sessionId ?? ""}
-      data-dragging={isDragSource() ? "true" : "false"}
       style={style()}
       onFocusIn={claimFocus}
       onClick={claimFocus}
@@ -388,35 +240,39 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
         />
       </Show>
       <div class="terminal-surface-body" data-native-term={nativeBody() ? "1" : undefined}>
-        <Show when={!parked() && !awaitingNative()}>
-          <TerminalPane
-            surfaceKey={props.surface.key}
-            kind={props.surface.kind}
-            sessionId={props.surface.sessionId}
-            projectSlug={props.surface.projectSlug}
-            worktreeId={props.surface.worktreeId}
-            cellId={props.surface.cellId}
-            tabId={props.surface.tabId}
-            borderColor="transparent"
-            visible={visible()}
-            active={isActive()}
-            initialPrompt={props.surface.initialPrompt}
-            modelOverride={props.surface.modelOverride}
-            recoverableAfterReboot={props.surface.recoverableAfterReboot}
-            onSpawned={(sessionId) => {
-              if (props.surface.cellId && props.surface.tabId) {
-                setTabSessionId(props.surface.cellId, props.surface.tabId, sessionId);
-                // Cross-harness review: if this tab was created as a reviewer
-                // pane, link the new session to the reviewed one and clear the
-                // pending fields so re-spawn paths don't re-link.
-                consumeReviewSpawn(props.surface.cellId, props.surface.tabId, sessionId);
-              }
-            }}
-            onRequestClose={() => {
-              closeSurface();
-            }}
-          />
-        </Show>
+        <TerminalPane
+          surfaceKey={props.surface.key}
+          kind={props.surface.kind}
+          sessionId={props.surface.sessionId}
+          projectSlug={props.surface.projectSlug}
+          worktreeId={props.surface.worktreeId}
+          cellId={props.surface.cellId}
+          tabId={props.surface.tabId}
+          visible={visible()}
+          active={isActive()}
+          initialPrompt={props.surface.initialPrompt}
+          modelOverride={props.surface.modelOverride}
+          initialRun={props.surface.initialRun}
+          onSpawnError={(error) =>
+            consumeRunSpawnFailure(props.surface.cellId, props.surface.tabId, error)
+          }
+          recoverableAfterReboot={props.surface.recoverableAfterReboot}
+          onSpawned={(sessionId) => {
+            if (props.surface.cellId && props.surface.tabId) {
+              setTabSessionId(props.surface.cellId, props.surface.tabId, sessionId);
+              // Cross-harness review: if this tab was created as a reviewer
+              // pane, link the new session to the reviewed one and clear the
+              // pending fields so re-spawn paths don't re-link.
+              consumeReviewSpawn(props.surface.cellId, props.surface.tabId, sessionId);
+              // Run suggested commands: a shell opened to run an agent's
+              // commands becomes that agent's runner.
+              consumeRunSpawn(props.surface.cellId, props.surface.tabId, sessionId);
+            }
+          }}
+          onRequestClose={() => {
+            closeSurface();
+          }}
+        />
       </div>
     </div>
   );

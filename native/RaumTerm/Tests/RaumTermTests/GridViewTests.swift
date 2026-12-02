@@ -29,7 +29,6 @@ final class GridViewTests: XCTestCase {
 
     private func snapshot(maximized: String? = nil, focused: String? = nil, panes: [GridPane]? = nil) -> GridSnapshot {
         GridSnapshot(
-            generation: 1,
             bounds: CSSRect(x: 0, y: 100, width: 800, height: 600),
             gap: 6,
             maximized: maximized,
@@ -64,13 +63,18 @@ final class GridViewTests: XCTestCase {
         XCTAssertEqual(b.frame, CGRect(x: 403, y: 3, width: 394, height: 594))
         XCTAssertFalse(a.isHidden)
         XCTAssertEqual(a.alphaValue, 1)
-        // Body: 1 px in from the sides and bottom, header height from the top.
+        // Header: the 32 pt strip inside the 1 pt border. Body: `bodyInset`
+        // (2) in from the sides and bottom, header height from the top
+        // (relative to the clip, which is 1 pt in).
         XCTAssertEqual(a.headerView.frame, CGRect(x: 0, y: 0, width: 392, height: 32))
-        XCTAssertEqual(a.bodyView.frame, CGRect(x: 0, y: 32, width: 392, height: 560))
-        let divider = try XCTUnwrap(grid.dividerView("0/1"))
-        // 4970…5030 units of 800 pt = 397.6…402.4, snapped to 2x pixels.
-        XCTAssertEqual(divider.frame, CGRect(x: 397.5, y: 0, width: 5, height: 600))
-        XCTAssertFalse(divider.isHidden)
+        XCTAssertEqual(a.bodyView.frame, CGRect(x: 1, y: 32, width: 390, height: 559))
+        let leftEdge = try XCTUnwrap(grid.dividers[.init(divider: "0/1", pane: "a")])
+        let rightEdge = try XCTUnwrap(grid.dividers[.init(divider: "0/1", pane: "b")])
+        XCTAssertEqual(leftEdge.frame.maxX, a.frame.maxX)
+        XCTAssertEqual(rightEdge.frame.minX, b.frame.minX)
+        XCTAssertFalse(leftEdge.isHidden)
+        XCTAssertFalse(rightEdge.isHidden)
+        XCTAssertEqual(grid.dividers.values.filter { $0.isAccessibilityElement() }.count, 1)
     }
 
     func testMaximizedPaneFillsTheGridAndHidesTheRest() throws {
@@ -78,7 +82,8 @@ final class GridViewTests: XCTestCase {
         grid.apply(snapshot(maximized: "b"))
         let a = try XCTUnwrap(grid.paneView("a"))
         let b = try XCTUnwrap(grid.paneView("b"))
-        XCTAssertEqual(b.frame, CGRect(x: 0, y: 0, width: 800, height: 600))
+        // The whole grid, still a card inset by half the gap.
+        XCTAssertEqual(b.frame, CGRect(x: 3, y: 3, width: 794, height: 594))
         XCTAssertTrue(a.isHidden)
         XCTAssertTrue(try XCTUnwrap(grid.dividerView("0/1")).isHidden)
         // The maximized pane is in front.
@@ -119,8 +124,37 @@ final class GridViewTests: XCTestCase {
         let header = grid.hitTest(hostPoint(inPane: 200, 16))
         XCTAssertNotNil(header)
         XCTAssertTrue(header?.isDescendant(of: a.headerView) ?? false, "header takes the pointer")
-        // The gutter between the panes is the divider's; the outer gutter is the web's.
+        // Both gutters belong to the web.
+        XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: 400, y: 300), to: host)))
         XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: 1, y: 300), to: host)))
+    }
+
+    func testNestedSplitsCanBeGrabbedAtEachAdjacentPaneEdge() {
+        var nested = snapshot()
+        nested.dividers[0].rect.x += 0.4 // The pane rectangles are rounded to whole layout units.
+        nested.panes[1].rect.h = 5000
+        nested.panes.append(GridPane(
+            id: "c", rect: LayoutRect(x: 5000, y: 5000, w: 5000, h: 5000), kind: "shell"))
+        nested.dividers.append(GridDivider(
+            id: "rows", orientation: .horizontal,
+            rect: LayoutRect(x: 5000, y: 4970, w: 5000, h: 60), path: [1]))
+        grid.apply(nested)
+
+        func hit(_ x: CGFloat, _ y: CGFloat) -> GridDividerView? {
+            grid.hitTest(grid.convert(CGPoint(x: x, y: y), to: host)) as? GridDividerView
+        }
+        XCTAssertEqual(hit(396, 300)?.model.id, "0/1")
+        XCTAssertEqual(hit(404, 450)?.model.id, "0/1")
+        XCTAssertEqual(hit(404, 150)?.model.id, "0/1")
+        XCTAssertEqual(hit(600, 304)?.model.id, "rows")
+        XCTAssertEqual(hit(600, 296)?.model.id, "rows")
+        XCTAssertNil(hit(400, 450), "vertical gutter")
+        XCTAssertNil(hit(600, 300), "horizontal gutter")
+        XCTAssertNil(hit(200, 300), "the row split ends at the left pane")
+        XCTAssertNil(hit(404, 300), "the column handles end at their pane corners")
+        XCTAssertEqual(grid.dividers.count, 5)
+        grid.setDividersDimmed(true, animated: false)
+        XCTAssertNil(hit(396, 300), "the resize handle steps aside during a pane drag")
     }
 
     func testCutoutsLetTheWebTakeTheHeader() throws {
@@ -152,22 +186,41 @@ final class GridViewTests: XCTestCase {
 
     func testDividerDragAndResetEmitEvents() throws {
         grid.apply(snapshot())
-        let divider = try XCTUnwrap(grid.dividerView("0/1"))
-        divider.onMove(divider.model, 6000)
-        divider.onReset(divider.model)
-        XCTAssertEqual(events.map { $0["type"] as? String }, ["divider-move", "divider-reset"])
-        XCTAssertEqual(events[0]["position"] as? Double, 6000)
-        XCTAssertEqual(events[0]["path"] as? [Int], [0])
+        func mouse(_ type: NSEvent.EventType, x: CGFloat, clicks: Int = 1) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: CGPoint(x: x, y: 400), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1))
+        }
+        for x: CGFloat in [396, 404] {
+            events.removeAll()
+            let divider = try XCTUnwrap(grid.hitTest(CGPoint(x: x, y: 400)) as? GridDividerView)
+            divider.mouseDown(with: try mouse(.leftMouseDown, x: x))
+            divider.mouseDragged(with: try mouse(.leftMouseDragged, x: x + 80))
+            divider.mouseUp(with: try mouse(.leftMouseUp, x: x + 80))
+            divider.mouseDown(with: try mouse(.leftMouseDown, x: x, clicks: 2))
+            XCTAssertEqual(events.map { $0["type"] as? String }, ["divider-move", "divider-reset"])
+            XCTAssertEqual(events[0]["position"] as? Double, 6000)
+            XCTAssertEqual(events[0]["path"] as? [Int], [0])
+        }
     }
 
-    func testFocusedPaneDimsTheOthersHeaders() throws {
+    func testFocusedPaneMakesTheOthersRecede() throws {
         grid.apply(snapshot(focused: "b"))
         let a = try XCTUnwrap(grid.paneView("a"))
         let b = try XCTUnwrap(grid.paneView("b"))
-        XCTAssertEqual(b.headerView.alphaValue, 1)
-        XCTAssertEqual(a.headerView.alphaValue, 0.62, accuracy: 1e-6)
+        XCTAssertEqual(b.dimVeilAlpha, 0)
+        // 60 % opacity over the canvas is a 40 % canvas veil.
+        XCTAssertEqual(a.dimVeilAlpha, 0.4, accuracy: 1e-6)
+        XCTAssertTrue(a.dimmed)
+        // Focus is elevation, not colour: the focused pane wears its shadow.
+        XCTAssertEqual(b.elevation, .focused)
+        XCTAssertEqual(a.elevation, .rest)
+        XCTAssertEqual(b.headerView.controlsOpacity, 1, "controls at full strength when focused")
+        XCTAssertEqual(a.headerView.controlsOpacity, 0.45, accuracy: 1e-6, "controls at rest")
         grid.apply(snapshot(focused: nil))
-        XCTAssertEqual(a.headerView.alphaValue, 1, "no focused pane: nothing dims")
+        XCTAssertEqual(a.dimVeilAlpha, 0, "no focused pane: nothing recedes")
+        XCTAssertFalse(a.dimmed)
+        XCTAssertEqual(b.elevation, .rest)
     }
 
     func testChromeFontResolves() {

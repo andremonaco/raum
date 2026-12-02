@@ -19,16 +19,14 @@ pub const NESTED_PATH_PATTERN: &str = "{repo-root}/.raum/{branch-slug}";
 /// don't read as "whatever the default happens to be".
 pub const SIBLING_GROUP_PATH_PATTERN: &str = DEFAULT_PATH_PATTERN;
 pub const DEFAULT_MULTIPLEXER: &str = "tmux";
-pub const DEFAULT_COALESCE_INTERVAL_MS: u64 = 12;
-pub const DEFAULT_COALESCE_BYTES: usize = 16 * 1024;
 /// Silence fallback threshold. Applied to every live session as the
 /// backstop for `Working -> Idle` when a deterministic turn-end signal
 /// is missed. The value is deliberately generous so a silent think
 /// doesn't get flipped to Idle too early.
 pub const DEFAULT_SILENCE_THRESHOLD_MS: u64 = 10_000;
-pub const DEFAULT_DEBOUNCE_MS: u64 = 500;
-pub const XTERM_SCROLLBACK_LINES: u32 = 100_000;
-pub const QUICKFIRE_HISTORY_LIMIT: usize = 100;
+/// tmux `history-limit` of every raum session: the deepest history a native
+/// terminal can load back from tmux (contract 8).
+pub const TMUX_HISTORY_LIMIT: u32 = 100_000;
 
 /// User-global `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,7 +39,6 @@ pub struct Config {
     // Nested tables follow.
     #[serde(rename = "worktreeConfig")]
     pub worktree_config: WorktreeConfig,
-    pub rendering: RenderingConfig,
     pub appearance: AppearanceConfig,
     pub notifications: NotificationsConfig,
     pub sidebar: SidebarConfig,
@@ -66,7 +63,6 @@ impl Default for Config {
             onboarded: false,
             multiplexer: DEFAULT_MULTIPLEXER.to_string(),
             worktree_config: WorktreeConfig::default(),
-            rendering: RenderingConfig::default(),
             appearance: AppearanceConfig::default(),
             notifications: NotificationsConfig::default(),
             sidebar: SidebarConfig::default(),
@@ -527,15 +523,8 @@ impl WorktreeConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RenderingConfig {
-    pub webgl_on_linux: bool,
-}
-
-/// Cosmetic / chrome-only preferences. Kept separate from `RenderingConfig`
-/// (which gates GPU paths) because these knobs are purely visual and don't
-/// affect terminal rendering correctness.
+/// Cosmetic / chrome-only preferences: purely visual knobs that don't affect
+/// terminal rendering correctness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceConfig {
@@ -549,10 +538,6 @@ pub struct AppearanceConfig {
     /// without hijacking the curated picker selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_theme_path: Option<PathBuf>,
-    /// Fade the first and last user prompt over each agent pane as a
-    /// glanceable banner. Hides on any mouse movement. Default: on.
-    #[serde(default = "default_show_prompt_overlay")]
-    pub show_prompt_overlay: bool,
 }
 pub const DEFAULT_THEME_ID: &str = "raum-default-dark";
 
@@ -560,16 +545,11 @@ fn default_theme_id() -> String {
     DEFAULT_THEME_ID.to_string()
 }
 
-fn default_show_prompt_overlay() -> bool {
-    true
-}
-
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             theme_id: DEFAULT_THEME_ID.to_string(),
             custom_theme_path: None,
-            show_prompt_overlay: true,
         }
     }
 }
@@ -849,11 +829,40 @@ impl Default for ProjectConfig {
     }
 }
 
+/// How a new worktree gets the files git does not check out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HydrationMode {
+    /// raum carries every gitignored path of the project root over, as a
+    /// copy-on-write clone. `copy`, `symlink` and `exclude` adjust single paths.
+    #[default]
+    Auto,
+    /// Only the paths listed in `copy` and `symlink` are carried over.
+    Manual,
+}
+
+impl HydrationMode {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+    fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HydrationManifest {
+    /// Persisted only when `manual`, so files written before the mode existed
+    /// round-trip unchanged.
+    #[serde(skip_serializing_if = "HydrationMode::is_auto")]
+    pub mode: HydrationMode,
+    /// Copied into the worktree. In `auto` mode: copied even when a built-in
+    /// rule would leave the path out.
     pub copy: Vec<String>,
+    /// Symlinked back to the project root (wins over `copy`).
     pub symlink: Vec<String>,
+    /// `auto` mode only: gitignored paths to leave out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -959,13 +968,6 @@ pub struct TrackedSession {
     pub harness_session_id: Option<String>,
 }
 
-/// `state/quickfire-history.toml` — bounded ring of recent quick-fire commands.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct QuickfireHistory {
-    pub entries: Vec<String>,
-}
-
 /// `state/active-layout.toml` — snapshot of the runtime grid including live
 /// session bindings. Written on every debounced change by the frontend; read
 /// at startup to rehydrate the grid without user action.
@@ -1034,20 +1036,6 @@ pub struct ActiveLayoutTab {
     pub project_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
-}
-
-impl QuickfireHistory {
-    /// Push a new entry to the front, dedupe, and truncate to `QUICKFIRE_HISTORY_LIMIT`.
-    pub fn push(&mut self, command: String) {
-        if command.trim().is_empty() {
-            return;
-        }
-        self.entries.retain(|e| e != &command);
-        self.entries.insert(0, command);
-        if self.entries.len() > QUICKFIRE_HISTORY_LIMIT {
-            self.entries.truncate(QUICKFIRE_HISTORY_LIMIT);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1233,6 +1221,7 @@ mod tests {
             hydration: HydrationManifest {
                 copy: vec![".env".into()],
                 symlink: vec!["node_modules".into()],
+                ..HydrationManifest::default()
             },
             agent_defaults: AgentDefaults {
                 default: Some(AgentKind::Codex),
@@ -1277,6 +1266,7 @@ mod tests {
             hydration: Some(HydrationManifest {
                 copy: vec![".env".into()],
                 symlink: vec!["node_modules".into()],
+                ..HydrationManifest::default()
             }),
             worktree: Some(WorktreeConfig {
                 path_pattern: "{parent-dir}/wt/{branch-slug}".into(),
@@ -1314,7 +1304,6 @@ mod tests {
         let cfg = AppearanceConfig {
             theme_id: "dracula".into(),
             custom_theme_path: Some(PathBuf::from("/tmp/custom-theme.json")),
-            show_prompt_overlay: false,
         };
         roundtrip(cfg);
     }
@@ -1327,7 +1316,6 @@ mod tests {
         let parsed: AppearanceConfig = toml::from_str(raw).expect("parse");
         assert_eq!(parsed.theme_id, DEFAULT_THEME_ID);
         assert!(parsed.custom_theme_path.is_none());
-        assert!(parsed.show_prompt_overlay);
     }
 
     #[test]
@@ -1437,20 +1425,6 @@ mod tests {
     }
 
     #[test]
-    fn quickfire_history_push_dedupes_and_bounds() {
-        let mut h = QuickfireHistory::default();
-        h.push("ls -la".into());
-        h.push("git status".into());
-        h.push("ls -la".into()); // dedupe to front
-        assert_eq!(h.entries, vec!["ls -la".to_string(), "git status".into()]);
-
-        for i in 0..(QUICKFIRE_HISTORY_LIMIT + 10) {
-            h.push(format!("cmd {i}"));
-        }
-        assert_eq!(h.entries.len(), QUICKFIRE_HISTORY_LIMIT);
-    }
-
-    #[test]
     fn path_strategy_default_is_nested() {
         assert_eq!(PathStrategy::default(), PathStrategy::Nested);
     }
@@ -1553,12 +1527,5 @@ branchPrefixMode = "none"
         cfg.normalize();
         // The pattern matches the SiblingGroup constant, so normalize re-classifies.
         assert_eq!(cfg.path_strategy, PathStrategy::SiblingGroup);
-    }
-
-    #[test]
-    fn quickfire_history_ignores_empty() {
-        let mut h = QuickfireHistory::default();
-        h.push("   ".into());
-        assert!(h.entries.is_empty());
     }
 }

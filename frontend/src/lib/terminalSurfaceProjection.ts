@@ -1,5 +1,6 @@
 import type { AgentKind } from "./agentKind";
 import type { Rect } from "./layoutTree";
+import type { ShellRunRequest } from "./suggestedCommands";
 import type { PaneContent, RuntimeCell } from "../stores/runtimeLayoutStore";
 import type { TerminalRecord } from "../stores/terminalStore";
 
@@ -29,6 +30,8 @@ export interface TerminalSurfaceDescriptor {
   /** Cross-harness review: forwarded into the next `terminal_spawn` as
    *  `model_override`. Set by the pre-spawn picker; cleared once consumed. */
   modelOverride?: { model: string; effort?: string };
+  /** A managed run to launch with this shell pane. */
+  initialRun?: ShellRunRequest;
   /** Mirrors `TerminalRecord.recoverable_after_reboot` for the surface's
    *  session. Drives `<TerminalPane>`'s auto-fire of `terminal_respawn_dead`
    *  on first mount when the previous tmux server died across a reboot. */
@@ -61,6 +64,7 @@ export function sameSurfaceDescriptor(
     a.visible === b.visible &&
     a.maximized === b.maximized &&
     a.initialPrompt === b.initialPrompt &&
+    a.initialRun?.runId === b.initialRun?.runId &&
     a.recoverableAfterReboot === b.recoverableAfterReboot &&
     sameRect(a.rect, b.rect) &&
     sameModelOverride(a.modelOverride, b.modelOverride)
@@ -86,7 +90,7 @@ export interface ProjectTerminalSurfacesArgs {
   cells: readonly RuntimeCell[];
   /** Panes that are registered (in `runtimeLayoutStore.panes`) but not in
    *  the BSP `tree` — minimized harnesses living in the dock. They produce
-   *  invisible, no-rect surfaces so xterm stays mounted across the
+   *  invisible, no-rect surfaces so their pane stays mounted across the
    *  in-tree → off-tree transition. */
   offTreePanes?: readonly PaneContent[];
   activeRectMap: ReadonlyMap<string, Rect>;
@@ -97,28 +101,12 @@ export interface ProjectTerminalSurfacesArgs {
   terminalById: Readonly<Record<string, TerminalRecord | undefined>>;
   maximizedPaneId: string | null;
   /**
-   * Speculative cell rects from the live drag preview tree. When present and
-   * the cell is not the drag source, takes precedence over `activeRectMap` so
-   * sibling terminals reflow in lockstep with their chrome during a drag.
-   * Cross-project mode still wins (`projectedRectMap` is consulted first).
+   * Speculative cell rects from the drag preview tree. When present, takes
+   * precedence over `activeRectMap` so the surfaces reflow in lockstep with
+   * the native grid's previewed landing. Cross-project mode still wins
+   * (`projectedRectMap` is consulted first).
    */
   previewRectMap?: ReadonlyMap<string, Rect> | null;
-  /**
-   * Cell id of the pane currently being dragged. Excluded from preview-rect
-   * routing so its surface stays anchored to the committed slot — the
-   * `.surface-dragging-source` CSS class then ghost-translates it to follow
-   * the cursor (matching the chrome's existing `--drag-dx`/`--drag-dy`
-   * transform).
-   */
-  dragSourceId?: string | null;
-  /**
-   * Once the drag latches an edge/root zone (dwell armed), route the SOURCE to
-   * its preview rect too — so the dragged pane (chrome + this surface) settles
-   * into the exact slot it will occupy, rather than being faked by a separate
-   * placeholder. The chrome's `.is-edge-snapped` rule drops its cursor
-   * transform so both layers sit at that slot.
-   */
-  routeDragSource?: boolean;
 }
 
 function isAgentKind(kind: RuntimeCell["kind"]): kind is AgentKind {
@@ -164,14 +152,8 @@ export function projectTerminalSurfaces(
   for (const cell of args.cells) {
     if (!isAgentKind(cell.kind)) continue;
     const committedRect = args.activeRectMap.get(cell.id) ?? null;
-    // Sibling cells reflow to their preview rect; the drag source stays
-    // anchored to its committed rect (CSS ghost-translate moves it visually) —
-    // UNLESS the drag has latched (`routeDragSource`), in which case the source
-    // also routes to its slot so the dragged pane settles into place.
-    const previewRect =
-      args.previewRectMap && (cell.id !== args.dragSourceId || args.routeDragSource)
-        ? (args.previewRectMap.get(cell.id) ?? null)
-        : null;
+    // A drag preview routes every cell to its previewed rect.
+    const previewRect = args.previewRectMap?.get(cell.id) ?? null;
     const activeRect = previewRect ?? committedRect;
     // Siblings of a maximized pane stay rendered at their committed rects so
     // the maximize/restore animation can grow/shrink the maximized pane over
@@ -213,6 +195,7 @@ export function projectTerminalSurfaces(
           maximized,
           initialPrompt: tab.initialPrompt,
           modelOverride: tab.modelOverride,
+          initialRun: tab.pendingRun,
           recoverableAfterReboot: sessionId
             ? !!args.terminalById[sessionId]?.recoverable_after_reboot
             : false,
@@ -223,9 +206,9 @@ export function projectTerminalSurfaces(
   }
 
   // Off-tree minimized panes: emit invisible/no-rect descriptors keyed on
-  // `tab.id` so the xterm component stays mounted across the in-tree →
-  // off-tree transition (preserves scrollback). The surface layer hides
-  // them via `visible: false` (no positioning, `display: none`).
+  // `tab.id` so the pane stays mounted across the in-tree → off-tree
+  // transition (parking keeps it mounted too). The surface layer hides them via
+  // `visible: false` (no positioning, `display: none`).
   for (const pane of args.offTreePanes ?? []) {
     if (!isPaneAgentKind(pane.kind)) continue;
     for (const tab of pane.tabs) {

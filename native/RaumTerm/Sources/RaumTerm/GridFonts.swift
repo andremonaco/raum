@@ -9,6 +9,7 @@ import CoreText
 enum GridFonts {
     private static var cache: [String: NSFont] = [:]
     private static var registeredBundledFonts = false
+    private static var reportedMissingBundle = false
 
     static func font(family: String, size: CGFloat) -> NSFont {
         let key = "\(family)@\(size)"
@@ -34,7 +35,15 @@ enum GridFonts {
     /// Registers the bundled fonts once. False when none could be found.
     private static func registerBundledFonts() -> Bool {
         if registeredBundledFonts { return true }
-        guard let bundle = resourceBundle() else { return false }
+        guard let bundle = resourceBundle() else {
+            // A damaged install: the chrome falls back to the system font.
+            if !reportedMissingBundle {
+                reportedMissingBundle = true
+                NSLog("%@", "RaumTerm: error: the chrome font bundle RaumTerm_RaumTerm.bundle is missing; "
+                    + "the grid's chrome uses the system monospaced font")
+            }
+            return false
+        }
         let urls = ["woff2", "ttf", "otf"].flatMap {
             bundle.urls(forResourcesWithExtension: $0, subdirectory: nil) ?? []
         }
@@ -64,7 +73,6 @@ enum GridFonts {
         if let resources = Bundle.main.resourceURL {
             candidates.append(resources.appendingPathComponent(name))
         }
-        candidates.append(Bundle.main.bundleURL.appendingPathComponent(name))
         for url in candidates where FileManager.default.fileExists(atPath: url.path) {
             if let bundle = Bundle(url: url) { return bundle }
         }

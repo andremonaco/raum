@@ -1,7 +1,6 @@
 import AppKit
 
-// Small helpers shared by the per-pane terminals (`PaneTerminals.swift`) and
-// the native grid (`Grid*.swift`).
+// Small helpers shared across the native grid (`Grid*.swift`).
 
 /// Run `body` on the main thread: inline when already there (so input keeps
 /// its order and latency), otherwise on the next main-queue turn.
@@ -30,11 +29,11 @@ func webFrame(in host: NSView, x: Double, y: Double, width: Double, height: Doub
 /// How long a terminal's rectangle must hold still before its grid is refitted.
 let settleDelay: TimeInterval = 0.12
 
-/// Web overlays as the C callers pass them: `holeCount` rectangles of four
-/// doubles (x, y, width, height) where an opaque web element covers the view,
-/// and `veilCount` entries of eight doubles (x, y, width, height, red, green,
-/// blue, alpha; colors 0–1) where a translucent one does. CSS pixels from the
-/// view's top-left.
+/// Web overlays as `raum_grid_set_overlays` receives them: `holeCount`
+/// rectangles of four doubles (x, y, width, height) where an opaque web
+/// element covers the grid, and `veilCount` entries of eight doubles (x, y,
+/// width, height, red, green, blue, alpha; colors 0–1) where a translucent
+/// one does. CSS pixels from the top-left of the grid's bounds.
 struct WebOverlays {
     var holes: [NSRect] = []
     var veils: [(rect: NSRect, color: CGColor)] = []

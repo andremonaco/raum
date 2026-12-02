@@ -86,8 +86,6 @@ export function isBroadcastMember(sessionId: string): boolean {
 
 /** Reactive accessor for the armed state — for the top-row toggle's pressed UI. */
 export const broadcastActive: Accessor<boolean> = active;
-/** Reactive accessor for the current scope — for the scope picker. */
-export const broadcastScope: Accessor<BroadcastScope> = scope;
 
 export function setBroadcastActive(next: boolean): void {
   setActive(next);
@@ -101,45 +99,10 @@ export function setBroadcastScope(next: BroadcastScope): void {
   setScope(next);
 }
 
-/** Add a single session to the explicit ("manual") member set. */
-export function addBroadcastMember(sessionId: string): void {
-  if (!sessionId) return;
-  setManualIds((prev) => {
-    if (prev.has(sessionId)) return prev;
-    const next = new Set(prev);
-    next.add(sessionId);
-    return next;
-  });
-}
-
-/** Remove a single session from the explicit ("manual") member set. */
-export function removeBroadcastMember(sessionId: string): void {
-  setManualIds((prev) => {
-    if (!prev.has(sessionId)) return prev;
-    const next = new Set(prev);
-    next.delete(sessionId);
-    return next;
-  });
-}
-
-/** Toggle a session in/out of the explicit member set. */
-export function toggleBroadcastMember(sessionId: string): void {
-  if (!sessionId) return;
-  setManualIds((prev) => {
-    const next = new Set(prev);
-    if (next.has(sessionId)) next.delete(sessionId);
-    else next.add(sessionId);
-    return next;
-  });
-}
-
 /** Replace the explicit member set wholesale (e.g. from a multi-select). */
 export function setBroadcastMembers(ids: Iterable<string>): void {
   setManualIds(new Set(ids));
 }
-
-/** Reactive accessor over the explicit member set — for the scope picker UI. */
-export const broadcastManualIds: Accessor<ReadonlySet<string>> = manualIds;
 
 /** Test-only reset. */
 export function __resetBroadcastStoreForTests(): void {

@@ -69,7 +69,6 @@ final class DragPreviewTests: XCTestCase {
         reviewable: Bool = false
     ) -> GridSnapshot {
         GridSnapshot(
-            generation: 1,
             bounds: CSSRect(x: 0, y: 100, width: 800, height: 600),
             gap: 6,
             animate: GridAnimation(durationMs: 160),
@@ -136,7 +135,7 @@ final class DragPreviewTests: XCTestCase {
         XCTAssertTrue(a.snapped)
         XCTAssertEqual(frame("b"), bPreviewFrame)
         XCTAssertEqual(frame("c"), cPreviewFrame)
-        XCTAssertTrue(grid.anchorViews.isEmpty)
+        XCTAssertTrue(grid.dragExtras.isEmpty)
         XCTAssertNotEqual(grid.realSnapshot?.panes[0].rect, aLanding, "the real layout is kept")
 
         // Moving within the landing leaves it where it is.
@@ -155,13 +154,30 @@ final class DragPreviewTests: XCTestCase {
         XCTAssertNotNil(grid.pendingDrop)
 
         // The answer: the same rects, for real.
-        let flight = a.flight?.id
+        let residuals = a.motion.residuals
         grid.apply(snapshot(a: aLanding, b: bPreview, c: cPreview))
         XCTAssertNil(grid.pendingDrop)
         XCTAssertEqual(a.frame, aLandingFrame)
-        XCTAssertEqual(a.flight?.id, flight, "no new motion")
+        XCTAssertEqual(a.motion.residuals, residuals, "no new motion")
         XCTAssertEqual(frame("b"), bPreviewFrame)
         XCTAssertEqual(frame("c"), cPreviewFrame)
+    }
+
+    /// The snapped look goes on before the card moves into its slot, and
+    /// the lifted look before it glides back: their shadows and rings ride
+    /// the card's motion instead of jumping to the end size at once.
+    func testTheLookRidesTheCardIntoItsSlotAndBack() throws {
+        dragAOntoBsBottomEdge()
+        grid.apply(preview)
+        let a = try XCTUnwrap(grid.paneView("a"))
+        XCTAssertTrue(a.snapped)
+        XCTAssertEqual(a.elevation, .snapped)
+        XCTAssertTrue(a.shownLookRidesMotion, "the snapped look moves with the card")
+        grid.pressMoved(to: CGPoint(x: 200, y: 140), time: t0 + 0.3)
+        grid.dwellElapsed(at: t0 + 0.45)
+        XCTAssertTrue(a.lifted)
+        XCTAssertEqual(a.elevation, .lifted)
+        XCTAssertTrue(a.shownLookRidesMotion, "the lifted look moves with the glide back")
     }
 
     func testAPreviewOfTheSlotItCameFromStillSnapsItThere() throws {
@@ -186,14 +202,18 @@ final class DragPreviewTests: XCTestCase {
         grid.dwellElapsed(at: t0 + 0.2)
         grid.apply(snapshot(drag: GridDragPreview(source: "a")))
         XCTAssertEqual(a.frame, aFrame)
-        // Past the 120 pt root exit band: lets go and glides to the pointer…
+        // Past the 120 pt root exit band: once the grace is over, lets go
+        // and glides to the pointer…
         grid.pressMoved(to: CGPoint(x: 200, y: 300), time: t0 + 0.3)
+        XCTAssertEqual(types, ["drag-hover"], "a graze does not let go")
+        XCTAssertEqual(a.frame, aFrame)
+        grid.dwellElapsed(at: t0 + 0.45)
         XCTAssertEqual(types, ["drag-hover", "drag-hover"])
         XCTAssertNotEqual(a.frame, aFrame)
         grid.apply(snapshot())
         // …and comes straight back.
-        grid.pressMoved(to: CGPoint(x: 30, y: 300), time: t0 + 0.35)
-        grid.dwellElapsed(at: t0 + 0.6)
+        grid.pressMoved(to: CGPoint(x: 30, y: 300), time: t0 + 0.5)
+        grid.dwellElapsed(at: t0 + 0.7)
         XCTAssertEqual(types, ["drag-hover", "drag-hover", "drag-hover"])
         grid.apply(snapshot(drag: GridDragPreview(source: "a")))
         XCTAssertEqual(a.frame, aFrame)
@@ -212,6 +232,7 @@ final class DragPreviewTests: XCTestCase {
         XCTAssertEqual(frame("a"), aLandingFrame, "and its answer moves nothing")
         // Let go: no more repeats.
         grid.pressMoved(to: CGPoint(x: 200, y: 140), time: t0 + 0.3)
+        grid.dwellElapsed(at: t0 + 0.45)
         grid.keepAlive(DropTarget(pane: "b", zone: .bottom))
         XCTAssertEqual(types, ["drag-hover", "drag-hover", "drag-hover"])
         XCTAssertTrue(events[2]["zone"] is NSNull)
@@ -236,6 +257,9 @@ final class DragPreviewTests: XCTestCase {
         // b's bottom edge in the preview, but a's own slot in the real layout,
         // which is what the drag tests against: no landing.
         grid.pressMoved(to: CGPoint(x: 200, y: 140), time: t0 + 0.3)
+        XCTAssertEqual(types, ["drag-hover"], "the preview holds through the grace")
+        XCTAssertEqual(a.frame, aLandingFrame)
+        grid.dwellElapsed(at: t0 + 0.45)
         XCTAssertEqual(types, ["drag-hover", "drag-hover"])
         XCTAssertTrue(events[1]["target"] is NSNull)
         XCTAssertTrue(events[1]["zone"] is NSNull)
@@ -244,7 +268,7 @@ final class DragPreviewTests: XCTestCase {
         XCTAssertTrue(a.lifted)
         // Back under the pointer, at its own size: +0 right, +121 down.
         XCTAssertEqual(a.frame, CGRect(x: 3, y: -118, width: 394, height: 594))
-        XCTAssertEqual(grid.anchorViews.count, 6, "the guides are back: two seams and four edges")
+        XCTAssertTrue(grid.dragExtras.isEmpty, "no grip pills")
 
         grid.apply(snapshot())
         XCTAssertEqual(frame("b"), bFrame)
@@ -285,7 +309,7 @@ final class DragPreviewTests: XCTestCase {
         XCTAssertEqual(types, ["drag-hover"])
         grid.hoverUnanswered(DropTarget(pane: "b", zone: .bottom))
         XCTAssertEqual(grid.drag?.refused, true)
-        XCTAssertEqual(grid.anchorViews.count, 6, "the guides come back")
+        XCTAssertTrue(grid.dragExtras.isEmpty, "no grip pills")
         grid.pressEnded(at: CGPoint(x: 600, y: 290), time: t0 + 0.8)
         XCTAssertEqual(types, ["drag-hover", "drag-end"])
         XCTAssertEqual(events[1]["committed"] as? Bool, false)
@@ -310,6 +334,7 @@ final class DragPreviewTests: XCTestCase {
         dragAOntoBsBottomEdge()
         grid.apply(preview)
         grid.pressMoved(to: CGPoint(x: 200, y: 140), time: t0 + 0.3)
+        grid.dwellElapsed(at: t0 + 0.45)
         XCTAssertEqual(frame("b"), bPreviewFrame, "waiting for the web")
         // No answer within the timeout.
         grid.restoreIfPreviewing()
@@ -412,6 +437,7 @@ final class DragPreviewTests: XCTestCase {
         grid.apply(snapshot(drag: GridDragPreview(source: "b", landing: landing)))
         XCTAssertNotNil(grid.landingView)
         grid.pressMoved(to: CGPoint(x: 200, y: 300), time: t0 + 0.3)
+        grid.dwellElapsed(at: t0 + 0.45)
         XCTAssertEqual(types, ["drag-hover", "drag-hover"])
         XCTAssertTrue(events[1]["zone"] is NSNull)
         XCTAssertNil(grid.landingView)

@@ -1,13 +1,18 @@
 /**
- * Dock — orphan selection.
+ * Dock — orphan selection and the orphan chip.
  *
  * Orphan selection: the pure `selectOrphanRecords` helper is exercised
  * directly so we don't have to render Solid or mock the
- * runtimeLayoutStore. Chip rendering itself is covered by the release
- * smoke test.
+ * runtimeLayoutStore. The chip of an exited session is rendered once.
  */
 
-import { describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@solidjs/testing-library";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
+
+import { invoke } from "@tauri-apps/api/core";
+import { __resetTerminalStoreForTests, setTerminals } from "../stores/terminalStore";
 
 import type { RuntimeCell } from "../stores/runtimeLayoutStore";
 import type { TerminalRecord } from "../stores/terminalStore";
@@ -37,12 +42,13 @@ function makeRecord(overrides: Partial<TerminalRecord> & { session_id: string })
 }
 
 describe("selectOrphanRecords", () => {
-  it("returns empty when no project is active", async () => {
+  it("shows only sessions of no project when no project is active", async () => {
     const { selectOrphanRecords } = await import("./dock");
     const byId = {
       "s-1": makeRecord({ session_id: "s-1" }),
+      loose: makeRecord({ session_id: "loose", project_slug: null }),
     };
-    expect(selectOrphanRecords(undefined, [], byId)).toEqual([]);
+    expect(selectOrphanRecords(undefined, [], byId).map((r) => r.session_id)).toEqual(["loose"]);
   });
 
   it("excludes sessions that are already mounted in a cell", async () => {
@@ -81,18 +87,25 @@ describe("selectOrphanRecords", () => {
     expect(got.map((r) => r.session_id)).toEqual(["orphan"]);
   });
 
-  it("scopes orphans to the active project", async () => {
+  it("scopes orphans to the active project, and shows those of no project in every one", async () => {
     const { selectOrphanRecords } = await import("./dock");
+    // The boot reconciler adopts a live session that lost its row with no
+    // project: it must be reachable (and closable) from whichever project is
+    // open.
     const byId = {
-      a: makeRecord({ session_id: "a", project_slug: "alpha" }),
-      b: makeRecord({ session_id: "b", project_slug: "beta" }),
-      c: makeRecord({ session_id: "c", project_slug: null }),
+      a: makeRecord({ session_id: "a", project_slug: "alpha", created_unix: 2 }),
+      b: makeRecord({ session_id: "b", project_slug: "beta", created_unix: 2 }),
+      c: makeRecord({ session_id: "c", project_slug: null, created_unix: 1 }),
     };
-    expect(selectOrphanRecords("alpha", [], byId).map((r) => r.session_id)).toEqual(["a"]);
-    expect(selectOrphanRecords("beta", [], byId).map((r) => r.session_id)).toEqual(["b"]);
+    expect(selectOrphanRecords("alpha", [], byId).map((r) => r.session_id)).toEqual(["a", "c"]);
+    expect(selectOrphanRecords("beta", [], byId).map((r) => r.session_id)).toEqual(["b", "c"]);
+    // Once placed back in the grid it is no orphan any more.
+    expect(selectOrphanRecords("alpha", [], byId, new Set(["c"])).map((r) => r.session_id)).toEqual(
+      ["a"],
+    );
   });
 
-  it("filters out dead and closing sessions, then sorts alive project sessions by created_unix desc", async () => {
+  it("filters out closing sessions, then sorts project sessions by created_unix desc", async () => {
     const { selectOrphanRecords } = await import("./dock");
     const byId = {
       "live-old": makeRecord({ session_id: "live-old", created_unix: 100 }),
@@ -102,6 +115,90 @@ describe("selectOrphanRecords", () => {
       closing: makeRecord({ session_id: "closing", created_unix: 500 }),
     };
     const got = selectOrphanRecords("alpha", [], byId, new Set(), new Set(["closing"]));
-    expect(got.map((r) => r.session_id)).toEqual(["shell", "live-new", "live-old"]);
+    expect(got.map((r) => r.session_id)).toEqual(["shell", "live-new", "dead", "live-old"]);
+  });
+
+  it("lists a dead adopted session of no project in every project's dock, until it is placed", async () => {
+    const { selectOrphanRecords } = await import("./dock");
+    // The reconciler adopts a tmux session whose program exited as `dead`,
+    // with no project: its tmux session is still there, so it must stay
+    // visible and closable wherever the user is.
+    const byId = {
+      zombie: makeRecord({ session_id: "zombie", project_slug: null, dead: true }),
+    };
+    for (const slug of ["alpha", "beta", undefined]) {
+      expect(selectOrphanRecords(slug, [], byId).map((r) => r.session_id)).toEqual(["zombie"]);
+    }
+    expect(selectOrphanRecords("alpha", [], byId, new Set(["zombie"]))).toEqual([]);
+    expect(selectOrphanRecords("alpha", [], byId, new Set(), new Set(["zombie"]))).toEqual([]);
+  });
+  it("lists a session of a project raum does not know in every project's dock", async () => {
+    const { selectOrphanRecords } = await import("./dock");
+    const byId = {
+      stray: makeRecord({ session_id: "stray", project_slug: "removed" }),
+      own: makeRecord({ session_id: "own", project_slug: "beta" }),
+    };
+    const known = new Set(["alpha", "beta"]);
+    expect(
+      selectOrphanRecords("alpha", [], byId, new Set(), new Set(), known).map((r) => r.session_id),
+    ).toEqual(["stray"]);
+    expect(
+      selectOrphanRecords("beta", [], byId, new Set(), new Set(), known)
+        .map((r) => r.session_id)
+        .sort(),
+    ).toEqual(["own", "stray"]);
+    // Before the project list has loaded, every project counts as known.
+    expect(selectOrphanRecords("alpha", [], byId).map((r) => r.session_id)).toEqual([]);
+  });
+});
+
+describe("the chip of an exited orphan", () => {
+  afterEach(() => {
+    cleanup();
+    __resetTerminalStoreForTests();
+    vi.mocked(invoke).mockClear();
+  });
+
+  it("says it exited and closes with × and a confirm", async () => {
+    const { Dock } = await import("./dock");
+    setTerminals([
+      {
+        session_id: "raum-zombie-123456",
+        project_slug: null,
+        worktree_id: null,
+        kind: "claude-code",
+        created_unix: 1,
+        dead: true,
+      },
+    ]);
+    render(() => <Dock minimizedPanes={[]} onRestore={() => {}} />);
+
+    expect(screen.getByText("exited")).toBeInTheDocument();
+    const close = screen.getByLabelText(/^Close /);
+    fireEvent.click(close);
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("terminal_kill", expect.anything());
+    fireEvent.click(screen.getByLabelText(/^Confirm kill /));
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("terminal_kill", {
+      sessionId: "raum-zombie-123456",
+    });
+  });
+
+  it("says a reboot ghost whose conversation resumes is resumable", async () => {
+    const { Dock } = await import("./dock");
+    setTerminals([
+      {
+        session_id: "claude-code-ghost",
+        project_slug: null,
+        worktree_id: null,
+        kind: "claude-code",
+        created_unix: 1,
+        dead: true,
+        recoverable_after_reboot: true,
+      },
+    ]);
+    render(() => <Dock minimizedPanes={[]} onRestore={() => {}} />);
+
+    expect(screen.getByText("resumable")).toBeInTheDocument();
+    expect(screen.queryByText("exited")).toBeNull();
   });
 });

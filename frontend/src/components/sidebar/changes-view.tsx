@@ -202,20 +202,20 @@ export const ChangesView: Component<ChangesViewProps> = (props) => {
       <div class="flex h-8 w-full items-stretch">
         <button
           type="button"
-          class="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-l-md bg-selected text-[11px] font-medium text-foreground transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:bg-surface-sunken disabled:text-foreground-dim"
+          class="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-l-lg bg-primary text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:bg-surface-sunken disabled:text-foreground-dim"
           title={`Commit & push with ${kindDisplayLabel(commitHarness())} (${commitTierLabel(commitHarness())}) — logical, file-whole commits, then push`}
           aria-label="Commit and push changes with an agent"
           disabled={!hasChanges() || installed().length === 0}
           onClick={() => commitWith(commitHarness(), true)}
         >
-          <Dynamic component={HARNESS_ICONS[commitHarness()]} class="size-3.5 shrink-0" />
+          <Dynamic component={HARNESS_ICONS[commitHarness()]} mono class="size-3.5 shrink-0" />
           <span class="truncate">Commit & push</span>
         </button>
         <DropdownMenu placement="bottom-end">
           <DropdownMenuTrigger
             as="button"
             type="button"
-            class="flex w-6 shrink-0 items-center justify-center rounded-r-md border-l border-border/50 bg-selected text-foreground transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:bg-surface-sunken disabled:text-foreground-dim"
+            class="flex w-6 shrink-0 items-center justify-center rounded-r-lg border-l border-primary-foreground/20 bg-primary text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:border-border/50 disabled:bg-surface-sunken disabled:text-foreground-dim"
             aria-label="More commit options"
             disabled={!hasChanges() || installed().length === 0}
           >
@@ -319,7 +319,7 @@ export const ChangesView: Component<ChangesViewProps> = (props) => {
                         >
                           <button
                             type="button"
-                            class="flex size-5 shrink-0 items-center justify-center rounded text-destructive/80 opacity-0 hover:bg-hover hover:text-destructive focus-visible:opacity-100 group-hover/file:opacity-100"
+                            class="flex size-5 shrink-0 items-center justify-center rounded text-destructive/80 -outline-offset-2 hover:bg-hover hover:text-destructive"
                             onClick={() => void unstageFile(change.path)}
                             title="Unstage file"
                             aria-label="Unstage file"
@@ -400,7 +400,7 @@ export const ChangesView: Component<ChangesViewProps> = (props) => {
                           {/* Inline stage (+) — so staging is one click from the row. */}
                           <button
                             type="button"
-                            class="flex size-5 shrink-0 items-center justify-center rounded text-success/80 opacity-0 hover:bg-hover hover:text-success focus-visible:opacity-100 group-hover/file:opacity-100"
+                            class="flex size-5 shrink-0 items-center justify-center rounded text-success/80 -outline-offset-2 hover:bg-hover hover:text-success"
                             onClick={() => void stageFile(change.path)}
                             title="Stage file"
                             aria-label="Stage file"
@@ -410,7 +410,7 @@ export const ChangesView: Component<ChangesViewProps> = (props) => {
                           {/* Inline discard (trash) — not context-menu-only. */}
                           <button
                             type="button"
-                            class="flex size-5 shrink-0 items-center justify-center rounded text-destructive/80 opacity-0 hover:bg-hover hover:text-destructive focus-visible:opacity-100 group-hover/file:opacity-100"
+                            class="flex size-5 shrink-0 items-center justify-center rounded text-destructive/80 -outline-offset-2 hover:bg-hover hover:text-destructive"
                             onClick={() => setDiscardTarget({ kind: "file", file: change.path })}
                             title="Discard changes"
                             aria-label="Discard changes"

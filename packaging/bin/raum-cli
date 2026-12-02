@@ -13,9 +13,6 @@
 # exception: they are short-lived, never open a window, and exist to be read by
 # the caller, so they run in the foreground with their output and exit code
 # intact. Keep the list in sync with HEADLESS_SUBCOMMANDS in src-tauri/src/cli.rs.
-#
-# Linux .deb users already get the GUI binary on PATH as `raum`; this wrapper is
-# macOS-only.
 
 # Resolve symlinks to find this script's real location (BSD readlink has no -f).
 src="$0"

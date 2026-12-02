@@ -17,19 +17,17 @@
 //! shared state: it maps a harness session id to the pane running it.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::config::TrackedSession;
-use raum_core::review::{
-    append_opencode_prompt, read_conversation_from_disk, read_opencode_conversation,
-    submit_opencode_tui_prompt,
-};
+use raum_core::review::{read_conversation_from_disk, read_opencode_conversation};
 use raum_core::session_ref::{
     SessionRef, Window, compose_message, kind_label, reference_text, render_markdown,
 };
 use raum_core::store::ConfigStore;
 use raum_tmux::TmuxManager;
+
+use crate::prompt_delivery::{self, Channel};
 
 const HELP: &str = "raum session — read and message other agent sessions by reference
 
@@ -60,19 +58,6 @@ OPTIONS:
 
 /// Messages printed by `show` when neither `--last` nor `--all` is given.
 const DEFAULT_SHOW_LAST: usize = 40;
-
-/// How long to wait for a pasted message to show up in the target's prompt
-/// box before giving up (and *not* pressing Enter).
-const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2500);
-
-/// Interval between screen captures while waiting for that confirmation.
-const PASTE_CONFIRM_POLL: Duration = Duration::from_millis(100);
-
-/// Pause between seeing the paste on screen and pressing Enter. Harness TUIs
-/// process a bracketed paste asynchronously; an Enter that arrives while the
-/// paste is still being ingested is folded into it as a newline instead of
-/// submitting.
-const PASTE_SETTLE: Duration = Duration::from_millis(250);
 
 /// Entry point for the `session` subcommand. `args` is everything after the
 /// `session` token. Returns the process exit code.
@@ -246,14 +231,15 @@ fn send(args: &[String]) -> Result<(), CliError> {
         .as_deref()
         .and_then(|pane| rows.iter().find(|r| r.session_id == pane))
         .and_then(reference_of);
-    let tag = delivery_tag();
+    let tag = prompt_delivery::delivery_tag();
     let message = compose_message(sender.as_ref(), &tag, &text);
     let channel = match (target.kind, target.opencode_port) {
         (AgentKind::OpenCode, Some(port)) => Channel::OpenCodeHttp(port),
         _ => Channel::TmuxPaste,
     };
 
-    deliver(&tmux, &target.session_id, &message, &tag, channel)?;
+    prompt_delivery::deliver(&tmux, &target.session_id, &message, &tag, channel)
+        .map_err(CliError::failed)?;
     println!(
         "Delivered to the {} session {reference}. Its reply will not appear here — it arrives as \
          a new prompt in this session if the other agent answers with `raum session send`, or \
@@ -316,236 +302,6 @@ fn check_send_target<'a>(
         )));
     }
     Ok(target)
-}
-
-/// A short token unique to one delivery, e.g. `raum-msg-3fa91c`.
-fn delivery_tag() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    format!(
-        "raum-msg-{:06x}",
-        (nanos ^ std::process::id().rotate_left(12)) & 0x00ff_ffff
-    )
-}
-
-/// How a message is put into, and submitted from, the target's prompt box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Channel {
-    /// Bracketed paste through tmux, then the Enter key.
-    TmuxPaste,
-    /// OpenCode's own TUI endpoints on the pane's pinned port.
-    OpenCodeHttp(u16),
-}
-
-/// Put `message` into the pane's prompt box and submit it — but only when the
-/// pane's visible screen shows that doing so is safe.
-///
-/// Submitting is the dangerous half, and `sessions.toml` cannot vouch for it:
-/// the recorded state lags the pane, and it knows nothing of the other modals
-/// a TUI may show (an update offer, a trust dialog, a picker), where Enter
-/// *confirms the highlighted choice*. Nor does it know whether the user has a
-/// half-typed draft in the box, which a submit would send along. So the screen
-/// decides, in three steps:
-///
-/// 1. Before inserting: refuse if the screen looks like a dialog.
-/// 2. After inserting: wait until the message is seen on screen. A modal
-///    ignores inserted text, so its appearance is the positive signal that a
-///    prompt box has focus.
-/// 3. Refuse if anything else shares the prompt box with the message, and take
-///    the message back out so the user's draft is as they left it.
-fn deliver(
-    tmux: &TmuxManager,
-    pane: &str,
-    message: &str,
-    tag: &str,
-    channel: Channel,
-) -> Result<(), CliError> {
-    let before = visible_screen(tmux, pane)?;
-    if screen_shows_dialog(&before) {
-        return Err(CliError::failed(
-            "the session is showing a dialog or menu that is waiting for an answer. Nothing was \
-             sent; try again once it is back at its prompt",
-        ));
-    }
-
-    match channel {
-        Channel::TmuxPaste => {
-            let buffer = format!("raum-session-send-{}", std::process::id());
-            tmux.paste_into_pane(pane, &buffer, message.as_bytes(), true)
-                .map_err(|e| CliError::failed(format!("tmux paste failed: {e}")))?;
-        }
-        Channel::OpenCodeHttp(port) => {
-            block_on(append_opencode_prompt("http://127.0.0.1", port, message))?;
-        }
-    }
-
-    let deadline = std::time::Instant::now() + PASTE_CONFIRM_TIMEOUT;
-    loop {
-        std::thread::sleep(PASTE_CONFIRM_POLL);
-        let screen = visible_screen(tmux, pane)?;
-        match inspect_insert(&before, &screen, tag) {
-            Insert::Alone => break,
-            Insert::NextToOtherText { removable } => {
-                let removed = removable && retract(tmux, pane, message, tag);
-                return Err(CliError::failed(if removed {
-                    "the session's prompt box already holds text its user has not sent. The \
-                     message was not delivered and that draft is untouched; try again later"
-                } else {
-                    "the session's prompt box already holds text its user has not sent. The \
-                     message was not submitted, but it could not be taken back out and now sits \
-                     unsent next to that draft — tell the user"
-                }));
-            }
-            Insert::NotSeen if std::time::Instant::now() >= deadline => {
-                // A partly visible message (too tall for the screen) cannot be
-                // vouched for either; take it back rather than leave it.
-                if screen.contains(tag) {
-                    retract(tmux, pane, message, tag);
-                    return Err(CliError::failed(
-                        "the message did not fit on the session's screen, so its delivery could \
-                         not be verified. Nothing was submitted; send a shorter message",
-                    ));
-                }
-                return Err(CliError::failed(
-                    "the session did not take the message into its prompt box — it is probably \
-                     showing a dialog or menu. Nothing was submitted; try again later",
-                ));
-            }
-            Insert::NotSeen => {}
-        }
-    }
-
-    std::thread::sleep(PASTE_SETTLE);
-    match channel {
-        Channel::TmuxPaste => tmux
-            .send_command(pane, "")
-            .map_err(|e| CliError::failed(format!("tmux send-keys failed: {e}"))),
-        Channel::OpenCodeHttp(port) => {
-            block_on(submit_opencode_tui_prompt("http://127.0.0.1", port))
-        }
-    }
-}
-
-/// What the pane shows right now (no scrollback), as plain text.
-fn visible_screen(tmux: &TmuxManager, pane: &str) -> Result<String, CliError> {
-    tmux.capture_visible_text(pane)
-        .map_err(|e| CliError::failed(format!("tmux capture failed: {e}")))
-}
-
-/// Delete a just-inserted message again by backspacing over it. The cursor
-/// sits right after the insert, so `message`'s length in characters removes
-/// exactly it, whether the user's draft is before or after. Returns whether
-/// the message is verifiably gone.
-fn retract(tmux: &TmuxManager, pane: &str, message: &str, tag: &str) -> bool {
-    if tmux.send_backspaces(pane, message.chars().count()).is_err() {
-        return false;
-    }
-    std::thread::sleep(PASTE_SETTLE);
-    visible_screen(tmux, pane).is_ok_and(|screen| !screen.contains(tag))
-}
-
-/// Lines from the bottom of the screen searched for a dialog. Harness dialogs
-/// are drawn at the bottom; looking only there keeps a numbered list in the
-/// conversation above from reading as one.
-const DIALOG_SCAN_LINES: usize = 16;
-
-/// Whether the visible screen looks like a modal that is waiting for a choice.
-///
-/// Two shapes cover the dialogs Claude Code, Codex and OpenCode draw: a
-/// numbered option with the selection glyph on it (`❯ 1. Yes`,
-/// `› 1. Update now`), and the key-hint footer of a confirm dialog.
-fn screen_shows_dialog(screen: &str) -> bool {
-    const HINTS: &[&str] = &[
-        "enter to confirm",
-        "enter confirm",
-        "enter to continue",
-        "enter continue",
-        "enter to select",
-        "esc to cancel",
-        "esc skip",
-    ];
-    let lines: Vec<&str> = screen.lines().collect();
-    lines
-        .iter()
-        .skip(lines.len().saturating_sub(DIALOG_SCAN_LINES))
-        .any(|line| {
-            let lower = line.to_lowercase();
-            if HINTS.iter().any(|hint| lower.contains(hint)) {
-                return true;
-            }
-            // "<glyph> <digit>." — the highlighted entry of a numbered menu.
-            let mut rest = line.trim_start().chars();
-            if !matches!(rest.next(), Some('❯' | '›' | '>' | '▶' | '→')) {
-                return false;
-            }
-            let rest = rest.as_str().trim_start();
-            let digits = rest.chars().take_while(char::is_ascii_digit).count();
-            digits > 0 && rest[digits..].starts_with('.')
-        })
-}
-
-/// What the screen says about a just-inserted message.
-#[derive(Debug, PartialEq, Eq)]
-enum Insert {
-    /// Not (fully) visible yet.
-    NotSeen,
-    /// Visible, with nothing else in the prompt box.
-    Alone,
-    /// Visible, but sharing the prompt box with text that was already there.
-    /// `removable` is false when the harness collapsed the insert into a
-    /// placeholder, whose length in keystrokes is unknown.
-    NextToOtherText { removable: bool },
-}
-
-/// Decide from the visible screen whether the message landed in a prompt box,
-/// and whether it is alone there.
-///
-/// Inline, the message is bracketed by `[<tag> …` and `[/<tag>]`; anything
-/// with letters or digits before the first or after the second, on their
-/// lines, is the user's draft. A long message may instead be collapsed into a
-/// placeholder — `[Pasted text #1 +12 lines]` (Claude Code),
-/// `[Pasted Content 2048 chars]` (Codex) — which is judged the same way.
-fn inspect_insert(before: &str, after: &str, tag: &str) -> Insert {
-    fn has_word_chars(text: &str) -> bool {
-        text.chars().any(char::is_alphanumeric)
-    }
-    fn placeholders(screen: &str) -> usize {
-        screen.to_ascii_lowercase().matches("[pasted ").count()
-    }
-
-    let open = format!("[{tag} ");
-    let close = format!("[/{tag}]");
-    let open_line = after.lines().find(|line| line.contains(&open));
-    let close_line = after.lines().rev().find(|line| line.contains(&close));
-    if let (Some(open_line), Some(close_line)) = (open_line, close_line) {
-        let lead = open_line.split(&open).next().unwrap_or_default();
-        let trail = close_line.rsplit(&close).next().unwrap_or_default();
-        return if has_word_chars(lead) || has_word_chars(trail) {
-            Insert::NextToOtherText { removable: true }
-        } else {
-            Insert::Alone
-        };
-    }
-
-    if placeholders(after) > placeholders(before) {
-        let Some(line) = after
-            .lines()
-            .rev()
-            .find(|line| line.to_ascii_lowercase().contains("[pasted "))
-        else {
-            return Insert::NotSeen;
-        };
-        let at = line.to_ascii_lowercase().rfind("[pasted ").unwrap_or(0);
-        let lead = &line[..at];
-        let trail = line[at..].split_once(']').map_or("", |(_, rest)| rest);
-        return if has_word_chars(lead) || has_word_chars(trail) {
-            Insert::NextToOtherText { removable: false }
-        } else {
-            Insert::Alone
-        };
-    }
-    Insert::NotSeen
 }
 
 // ---- ref / list ------------------------------------------------------------
@@ -855,124 +611,6 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(text, "what does -h do --help");
-    }
-
-    const TAG: &str = "raum-msg-3fa91c";
-
-    fn inserted(prefix: &str, suffix: &str) -> String {
-        format!(
-            "earlier output\n{prefix}[{TAG} Message from another agent session…]\nare tests green?\n[/{TAG}]{suffix}\n"
-        )
-    }
-
-    #[test]
-    fn an_insert_alone_in_the_prompt_box_is_accepted() {
-        // Prompt glyphs and box drawing are not a draft.
-        assert_eq!(
-            inspect_insert("❯ ", &inserted("❯ ", ""), TAG),
-            Insert::Alone
-        );
-        assert_eq!(
-            inspect_insert("", &inserted("│ › ", " │"), TAG),
-            Insert::Alone
-        );
-        assert_eq!(inspect_insert("", &inserted("", ""), TAG), Insert::Alone);
-    }
-
-    #[test]
-    fn an_insert_next_to_a_draft_is_refused() {
-        // The user had typed "rm the old migration and" and not sent it.
-        assert_eq!(
-            inspect_insert("", &inserted("❯ rm the old migration and", ""), TAG),
-            Insert::NextToOtherText { removable: true }
-        );
-        // Cursor was at the start of the draft: it now follows the message.
-        assert_eq!(
-            inspect_insert("", &inserted("❯ ", "rm the old migration and"), TAG),
-            Insert::NextToOtherText { removable: true }
-        );
-    }
-
-    #[test]
-    fn an_insert_is_not_seen_until_both_ends_are_on_screen() {
-        let menu = "Update available\n› 1. Update now\n  2. Skip";
-        // A modal ignores the paste: the screen does not change.
-        assert_eq!(inspect_insert(menu, menu, TAG), Insert::NotSeen);
-        // Only the head rendered so far (or the tail scrolled out of view).
-        let head_only = format!("❯ [{TAG} Message from another agent session…]\nare tests");
-        assert_eq!(inspect_insert("❯ ", &head_only, TAG), Insert::NotSeen);
-        // An earlier delivery's tag is not this one.
-        let earlier = "❯ [raum-msg-000001 Message…]\nhi\n[/raum-msg-000001]";
-        assert_eq!(inspect_insert(earlier, earlier, TAG), Insert::NotSeen);
-    }
-
-    #[test]
-    fn a_collapsed_paste_is_judged_by_its_placeholder() {
-        assert_eq!(
-            inspect_insert("❯ ", "❯ [Pasted text #1 +12 lines]", TAG),
-            Insert::Alone
-        );
-        assert_eq!(
-            inspect_insert("› ", "› [Pasted Content 2048 chars]", TAG),
-            Insert::Alone
-        );
-        // Placeholder sharing the box with a draft: refused, and not something
-        // a known number of backspaces removes.
-        assert_eq!(
-            inspect_insert("❯ fix the", "❯ fix the [Pasted text #1 +12 lines]", TAG),
-            Insert::NextToOtherText { removable: false }
-        );
-        // A placeholder that was already on screen is not evidence of this
-        // paste.
-        let stale = "[Pasted text #1 +3 lines]\n› 1. Yes\n  2. No";
-        assert_eq!(inspect_insert(stale, stale, TAG), Insert::NotSeen);
-    }
-
-    #[test]
-    fn dialogs_are_recognised_at_the_bottom_of_the_screen() {
-        for dialog in [
-            // Codex update offer (the one that bit during development).
-            "  Update available · 0.166.0 → 0.172.0\n› 1. Update now (runs `npm install`)\n  2. Skip\n  enter continue · esc skip",
-            // Codex hook trust.
-            "  Hooks need review\n› 1. Review hooks\n  2. Trust all and continue",
-            // Claude Code permission prompt.
-            " Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently",
-            " Bash command\n   rm -rf build\n Esc to cancel · Tab to amend",
-        ] {
-            assert!(screen_shows_dialog(dialog), "missed: {dialog}");
-        }
-    }
-
-    #[test]
-    fn ordinary_screens_are_not_dialogs() {
-        for screen in [
-            "⏺ pong\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)",
-            "› Ask Codex to do anything\n  ⏎ send   ⌃J newline",
-            "✻ Working… (esc to interrupt)\n❯ ",
-            // A numbered list in the reply, without a selection glyph on it.
-            "Steps:\n  1. Build\n  2. Test\n❯ ",
-            "",
-        ] {
-            assert!(!screen_shows_dialog(screen), "false positive: {screen}");
-        }
-        // A menu far up the screen is conversation history, not a live dialog.
-        let scrolled = format!(
-            "❯ 1. Yes\n{}❯ ",
-            "output line\n".repeat(DIALOG_SCAN_LINES + 2)
-        );
-        assert!(!screen_shows_dialog(&scrolled));
-    }
-
-    #[test]
-    fn delivery_tags_have_a_fixed_recognisable_shape() {
-        let tag = delivery_tag();
-        assert!(tag.starts_with("raum-msg-"), "{tag}");
-        assert_eq!(tag.len(), "raum-msg-".len() + 6);
-        assert!(
-            tag["raum-msg-".len()..]
-                .chars()
-                .all(|c| c.is_ascii_hexdigit())
-        );
     }
 
     #[test]

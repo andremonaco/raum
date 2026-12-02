@@ -19,8 +19,8 @@ use tracing::{debug, info, warn};
 
 use crate::agent::{AgentKind, AgentState};
 use crate::config::{
-    ActiveLayoutState, Config, EffectiveProjectConfig, Keybindings, ProjectConfig,
-    QuickfireHistory, RaumToml, SessionState, TrackedSession,
+    ActiveLayoutState, Config, EffectiveProjectConfig, Keybindings, ProjectConfig, RaumToml,
+    SessionState, TrackedSession,
 };
 use crate::paths;
 
@@ -639,20 +639,6 @@ impl ConfigStore {
         self.write_sessions(&st)
     }
 
-    // ---- state/quickfire-history.toml --------------------------------------
-
-    pub fn read_quickfire_history(&self) -> Result<QuickfireHistory, StoreError> {
-        read_toml_or_default(&self.root.join("state").join("quickfire-history.toml"))
-    }
-
-    pub fn write_quickfire_history(&self, hist: &QuickfireHistory) -> Result<(), StoreError> {
-        ensure_dir_0700(&self.root.join("state"))?;
-        write_toml(
-            &self.root.join("state").join("quickfire-history.toml"),
-            hist,
-        )
-    }
-
     // ---- state/active-layout.toml ------------------------------------------
 
     pub fn read_active_layout(&self) -> Result<ActiveLayoutState, StoreError> {
@@ -966,18 +952,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn ensure_dir_0700(path: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path)?;
     let perms = std::fs::Permissions::from_mode(0o700);
     std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_dir_0700(path: &Path) -> Result<(), StoreError> {
-    std::fs::create_dir_all(path)?;
     Ok(())
 }
 
@@ -1710,20 +1689,57 @@ created_at_unix_ms = 1
         assert_eq!(store.read_sessions().unwrap().sessions.len(), 1);
     }
 
+    /// Keys raum no longer reads (`[rendering] webgl_on_linux`,
+    /// `appearance.show_prompt_overlay`) must not break an existing user's
+    /// `config.toml`: it loads with the user's other settings intact, nothing
+    /// is quarantined, and a write keeps every setting raum still reads.
     #[test]
-    fn quickfire_history_round_trip() {
+    fn config_with_retired_keys_loads_and_saves_without_quarantine() {
         let dir = tempdir().unwrap();
         let store = ConfigStore::new(dir.path());
         store.ensure_layout().unwrap();
-        let mut hist = QuickfireHistory::default();
-        hist.push("ls".into());
-        hist.push("git status".into());
-        store.write_quickfire_history(&hist).unwrap();
-        let back = store.read_quickfire_history().unwrap();
-        assert_eq!(
-            back.entries,
-            vec!["git status".to_string(), "ls".to_string()]
-        );
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "onboarded = true\n\
+             \n\
+             [rendering]\n\
+             webgl_on_linux = true\n\
+             \n\
+             [appearance]\n\
+             theme_id = \"dracula\"\n\
+             show_prompt_overlay = false\n\
+             \n\
+             [sidebar]\n\
+             width_px = 420\n",
+        )
+        .unwrap();
+
+        let mut cfg = store.read_config().expect("retired keys must load");
+        assert!(cfg.onboarded);
+        assert_eq!(cfg.appearance.theme_id, "dracula");
+        assert_eq!(cfg.sidebar.width_px, 420);
+
+        cfg.sidebar.width_px = 480;
+        store
+            .write_config(&cfg)
+            .expect("a config with retired keys saves");
+        let back = store.read_config().expect("the saved config loads again");
+        assert!(back.onboarded);
+        assert_eq!(back.appearance.theme_id, "dracula");
+        assert_eq!(back.sidebar.width_px, 480);
+        // The dropped appearance key is gone; the unknown `[rendering]` table
+        // is carried along untouched, like any key a newer raum might write.
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw.contains("show_prompt_overlay"), "{raw}");
+        assert!(raw.contains("webgl_on_linux = true"), "{raw}");
+
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .count();
+        assert_eq!(quarantined, 0, "nothing may be quarantined");
     }
 
     #[test]
@@ -1867,6 +1883,7 @@ created_at_unix_ms = 1
             hydration: crate::config::HydrationManifest {
                 copy: vec![".env".into()],
                 symlink: vec![],
+                ..crate::config::HydrationManifest::default()
             },
             worktree: crate::config::WorktreeConfig {
                 path_pattern: "project-pattern/{branch-slug}".into(),
@@ -1917,6 +1934,7 @@ created_at_unix_ms = 1
             hydration: Some(crate::config::HydrationManifest {
                 copy: vec![".overridden".into()],
                 symlink: vec!["node_modules".into()],
+                ..crate::config::HydrationManifest::default()
             }),
             ..RaumToml::default()
         };

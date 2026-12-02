@@ -8,8 +8,9 @@
  *   • one per minimized pane — harness icon, a live state badge, the output
  *     snippet captured at minimize-time, and a relative timestamp. Click
  *     restores the pane into the grid.
- *   • one per orphaned session of the active project (live tmux session with
- *     no pane), so it stays reachable until restored or killed.
+ *   • one per orphaned session of the active project, or of no project (a
+ *     tmux session with no pane, its program running or exited), so it stays
+ *     reachable until restored or killed.
  */
 
 import { Component, For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
@@ -23,11 +24,12 @@ import {
   minimizedPaneIds,
   runtimeLayoutStore,
   setFocusedPaneId,
+  placedSessionIds,
 } from "../stores/runtimeLayoutStore";
 import type { PaneContent, RuntimeCell } from "../stores/runtimeLayoutStore";
 import { agentStore } from "../stores/agentStore";
 import type { AgentState, Reliability } from "../stores/agentStore";
-import { activeProjectSlug } from "../stores/projectStore";
+import { activeProjectSlug, projectBySlug, projectStore } from "../stores/projectStore";
 import {
   clearTerminalClosing,
   closingTerminalIds,
@@ -113,12 +115,22 @@ export interface DockProps {
 /**
  * Pure derivation of orphan terminal sessions for a given project. An "orphan"
  * is a backend-known tmux session that:
- *   • belongs to the active project
- *   • is **alive** (not flagged `dead` by the rehydrate path)
+ *   • belongs to the active project, or to no project at all — the boot
+ *     reconciler adopts a `raum-*` session that lost its `sessions.toml` row
+ *     without one, and such a session shows in every project's dock (as its
+ *     pane, once restored, shows in every project's grid), so it is always
+ *     reachable and closable. A session of a project raum does not know (a
+ *     removed project, a hand-edited config; `knownProjectSlugs`, once the
+ *     project list has loaded) counts as one of no project
  *   • is **not** owned by any persisted layout tab or live layout terminal
+ *   • is not being closed
  *
- * Dead sessions are excluded: dead-pane recovery still happens via the
- * in-pane Recover overlay if the pane is mounted.
+ * A `dead` session (its program exited, the tmux session still there) is an
+ * orphan like any other: every live tmux session must stay visible and
+ * closable. Its chip says it exited, or that it can be resumed when it is a
+ * reboot ghost whose harness resumes its conversation
+ * (`recoverable_after_reboot`); placing it shows the pane's exit overlay
+ * (Recover / Relaunch / Close) or resumes it.
  *
  * Pulled out of the component so unit tests exercise it without rendering.
  */
@@ -128,8 +140,8 @@ export function selectOrphanRecords(
   byId: Readonly<Record<string, TerminalRecord>>,
   mountedLayoutSessionIds: ReadonlySet<string> = new Set(),
   closingSessionIds: ReadonlySet<string> = new Set(),
+  knownProjectSlugs?: ReadonlySet<string>,
 ): TerminalRecord[] {
-  if (!slug) return [];
   const inLayout = new Set<string>(mountedLayoutSessionIds);
   for (const c of cells) {
     for (const t of c.tabs) {
@@ -138,8 +150,11 @@ export function selectOrphanRecords(
   }
   const out: TerminalRecord[] = [];
   for (const r of Object.values(byId)) {
-    if (r.dead) continue;
-    if (r.project_slug !== slug) continue;
+    const ownProject =
+      r.project_slug && (!knownProjectSlugs || knownProjectSlugs.has(r.project_slug))
+        ? r.project_slug
+        : null;
+    if (ownProject && ownProject !== slug) continue;
     if (inLayout.has(r.session_id)) continue;
     if (closingSessionIds.has(r.session_id)) continue;
     out.push(r);
@@ -174,8 +189,9 @@ export const Dock: Component<DockProps> = (props) => {
     );
   });
 
-  // Orphan terminal sessions for the active project. A live tmux session that fell out of the layout should always
-  // stay reachable until the user restores or kills it.
+  // Orphan terminal sessions for the active project, and those of no project.
+  // A tmux session that fell out of the layout should always stay reachable
+  // until the user restores or kills it.
   const orphanRecords = createMemo<TerminalRecord[]>(() => {
     const slug = activeProjectSlug();
     const mountedLayoutSessionIds = new Set<string>();
@@ -183,12 +199,19 @@ export const Dock: Component<DockProps> = (props) => {
       if (terminal.paneId.startsWith("orphan:")) continue;
       if (terminal.sessionId) mountedLayoutSessionIds.add(terminal.sessionId);
     }
+    // A layout pane whose surface is not mounted (a minimized pane that left
+    // the tree, say) is not in the registry while its session stays in the
+    // layout. The registry alone would then call that session an orphan and
+    // show a second, "Recovered" chip next to the pane's own. Every session
+    // bound to a tab of a layout pane has a home, mounted or not.
+    for (const sessionId of placedSessionIds()) mountedLayoutSessionIds.add(sessionId);
     return selectOrphanRecords(
       slug,
       runtimeLayoutStore.cells,
       terminalStore.byId,
       mountedLayoutSessionIds,
       closingTerminalIds(),
+      projectStore.loaded ? new Set(projectBySlug().keys()) : undefined,
     );
   });
 
@@ -316,19 +339,21 @@ const DockChip: Component<DockChipProps> = (props) => {
 
 // ── OrphanChip ───────────────────────────────────────────────────────────────
 //
-// Renders an alive project session that exists on the tmux socket but
-// isn't mounted in any cell of the current runtime layout. Two affordances:
+// Renders a session (of the active project, or of none) that exists on the
+// tmux socket but isn't mounted in any cell of the current runtime layout.
+// Two affordances:
 //
 //   • Click body  → recover into the grid via `adoptOrphanSession`.
 //                   `<TerminalPane>` reattaches via `terminal_reattach` on
-//                   mount.
+//                   mount (a dead session's pane then shows its exit
+//                   overlay, a reboot ghost resumes its harness).
 //   • Click ×     → permanently kill the session via `terminal_kill`. The
 //                   backend's `terminal-session-removed` event flows
 //                   through `subscribeTerminalEvents` and the chip drops
 //                   on its own — no local optimistic state.
 //
-// Dead sessions are filtered out upstream (`selectOrphanRecords`), so this
-// component never has to handle the `dead` branch.
+// A dead session (its program exited) says so on the chip instead of a state:
+// "resumable" for a reboot ghost that placing resumes, else "exited".
 
 function shortSessionId(id: string): string {
   // Session ids look like `claude-code-1714235692-12`. Trim to a 6-char
@@ -356,6 +381,9 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
 
   const state = () => agentStore.sessions[props.record.session_id]?.state ?? null;
   const reliability = () => agentStore.sessions[props.record.session_id]?.reliability ?? null;
+  const exited = (): boolean => props.record.dead === true;
+  const deadLabel = (): string =>
+    props.record.recoverable_after_reboot === true ? "resumable" : "exited";
 
   const onAdopt = (): void => {
     const {
@@ -449,7 +477,12 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
           title="Restore to grid"
         >
           <Icon />
-          <DockStateIndicator state={state()} reliability={reliability()} />
+          <Show
+            when={exited()}
+            fallback={<DockStateIndicator state={state()} reliability={reliability()} />}
+          >
+            <span class="shrink-0 text-[9px] text-foreground-dim">{deadLabel()}</span>
+          </Show>
           <span class="min-w-0 truncate text-[10px]">{orphanLabel(props.record)}</span>
         </button>
         <Show
@@ -485,7 +518,11 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
             <span class="min-w-0 flex-1 truncate font-medium">
               {orphanLabel(props.record)} — recovered, not in grid
             </span>
-            <DockStateLabel state={state()} />
+            <Show when={exited()} fallback={<DockStateLabel state={state()} />}>
+              <span class="ml-auto text-[9px] uppercase tracking-wide text-foreground-subtle">
+                {deadLabel()}
+              </span>
+            </Show>
           </div>
           <p class="text-[9px] text-foreground-dim">
             Click to restore into the grid; × then confirm to kill

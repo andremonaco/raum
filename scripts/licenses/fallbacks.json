@@ -1,0 +1,40 @@
+{
+  "cargo": {
+    "alloc-stdlib-LICENSE.txt": ["alloc-stdlib@0.3.0"],
+    "MIT.txt": ["block@0.1.6", "malloc_buf@0.0.6"],
+    "objc2-LICENSE.md": [
+      "block2@0.6.2",
+      "dispatch2@0.3.1",
+      "objc2@0.6.4",
+      "objc2-app-kit@0.3.2",
+      "objc2-cloud-kit@0.3.2",
+      "objc2-core-data@0.3.2",
+      "objc2-core-foundation@0.3.2",
+      "objc2-core-graphics@0.3.2",
+      "objc2-core-image@0.3.2",
+      "objc2-core-location@0.3.2",
+      "objc2-core-text@0.3.2",
+      "objc2-core-video@0.3.2",
+      "objc2-encode@4.1.0",
+      "objc2-exception-helper@0.1.1",
+      "objc2-foundation@0.3.2",
+      "objc2-osa-kit@0.3.2",
+      "objc2-quartz-core@0.3.2",
+      "objc2-user-notifications@0.3.2",
+      "objc2-web-kit@0.3.2"
+    ]
+  },
+  "npm": {
+    "OverlayScrollbars-LICENSE.txt": ["overlayscrollbars@2.15.1", "overlayscrollbars-solid@0.5.6"],
+    "vscode-icons-LICENSE.txt": ["@iconify-json/vscode-icons@1.2.45"],
+    "uiw-LICENSE.txt": [
+      "@uiw/codemirror-theme-dracula@4.25.9",
+      "@uiw/codemirror-theme-github@4.25.9",
+      "@uiw/codemirror-theme-monokai@4.25.9",
+      "@uiw/codemirror-theme-nord@4.25.9",
+      "@uiw/codemirror-theme-solarized@4.25.9",
+      "@uiw/codemirror-theme-tokyo-night@4.25.9",
+      "@uiw/codemirror-themes@4.25.9"
+    ]
+  }
+}

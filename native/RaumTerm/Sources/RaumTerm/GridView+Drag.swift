@@ -1,25 +1,31 @@
 import AppKit
 
 // Drag and drop of panes and tabs (`native/PLAN.md`, "Native drag
-// behaviour" of waves 2 and 3), the native counterpart of
-// `frontend/src/lib/paneDnD.ts` and the tab-strip drag in `pane-header.tsx`.
+// behaviour" of waves 2 and 3). The grid is the only drag there is: the web
+// grid's pane and tab drags are gone.
 //
 // A left press on a header is tracked by the header's views and forwarded
 // here in grid points (top-left origin). Past a 4 px threshold it becomes a
 // drag of the whole pane (from the header's empty area, or a tab of a
 // one-tab pane) or of one tab.
 //
-// A pane lifts and follows the pointer as a mock card (its frame and header,
-// the harness icon for a body; the terminal underneath keeps its size), and
-// every other pane shrinks a hair (`.dnd-active`); grip anchors mark every
-// seam. When the pointer settles on a landing (`DragHover`: the web's
-// zones, hysteresis and dwell, hit-tested against the real layout), the grid
-// sends `drag-hover`. The web answers with a preview snapshot (`drag` set) in
-// which every pane sits where the drop would put it: the other panes move
-// there, and the dragged card snaps into its own landing slot at its final
-// size while the button is still down. Leaving the
-// landing lets go (`drag-hover` with `zone: null`): the pane follows the
-// pointer again and the web restores the layout.
+// A pane lifts and floats with the pointer as a mock card (its frame and
+// header, the harness logo for a body; the terminal underneath keeps its
+// size), and every other pane shrinks a hair. When the pointer settles on
+// a landing (`DragHover`: the zones, hysteresis and dwell of
+// `GridDropZones.swift`, hit-tested against the real layout, plus a minimum hold and a
+// leave grace so previews never flap), the grid sends `drag-hover`. The web
+// answers with a preview snapshot (`drag` set) in which every pane sits
+// where the drop would put it: the other panes move there, and the dragged
+// card glides into its own landing slot, arriving at its landing size and
+// scale in that one motion, while the button is still down. Leaving the
+// landing lets go (`drag-hover` with `zone: null`): the pane glides back
+// under the pointer and the web restores the layout.
+//
+// Every motion here retargets (`GridPaneView.move`): a pane whose
+// destination changes mid-flight bends toward the new one instead of
+// starting over, and a card gliding back to the pointer keeps catching up
+// with it while it moves.
 //
 // A tab floats with the pointer: along its strip it reorders, with its
 // neighbours sliding aside; over another pane's header it inserts there;
@@ -76,7 +82,7 @@ struct GridDrag {
     /// A tab drag: the tab's index in its strip, and where it would go.
     var tabIndex = 0
     var tabMode: TabDropMode?
-    /// The landing under the pointer, with the web's hysteresis and dwell.
+    /// The landing under the pointer, with hysteresis and dwell.
     var hover = DragHover()
     /// The landing a `drag-hover` announced and has not taken back.
     var announced: DropTarget?
@@ -86,6 +92,8 @@ struct GridDrag {
     /// `announced` got no preview in time, or the web dropped it: it does not
     /// snap, and the release does not commit it.
     var refused = false
+    /// A preview arrived since `announced` was announced.
+    var answered = false
     /// Some `drag-hover` was sent, so a `drag-end` closes the drag.
     var hoverSent = false
 
@@ -147,11 +155,11 @@ enum SnapshotRole: Equatable {
 extension GridView {
     static let dragThreshold: CGFloat = 4
     /// A tab stays in its strip while the pointer is this close above or
-    /// below it (`DETACH_PX` in `pane-header.tsx`).
+    /// below it.
     static let detachMargin: CGFloat = 24
-    /// The settle, snap and cancel motion (`--motion-ease`, 160 ms, as the
-    /// web's reflow and FLIP).
-    nonisolated static let settleDuration = 0.16
+    /// Tab strips making room, the floating tab settling and the slot cover
+    /// (`--pane-ease`, as a drag preview's reflow).
+    nonisolated static let settleDuration = PaneMotion.dragReflowDuration
     /// How long the grid waits for the snapshot that answers a drop, a
     /// `drag-hover`, or the end of a preview, before it stops waiting.
     static let answerTimeout = 0.6
@@ -197,7 +205,8 @@ extension GridView {
         guard dx * dx + dy * dy >= GridView.dragThreshold * GridView.dragThreshold else { return }
         self.press = nil
         guard let snapshot, let model = snapshot.panes.first(where: { $0.id == press.pane }),
-              model.draggable, let view = panes[press.pane], view.shown, !view.isHidden, !isRenaming
+              model.draggable, !model.spotlight, let view = panes[press.pane], view.shown, !view.isHidden,
+              !isRenaming
         else { return }
         // A drop still waiting for its snapshot is settled first.
         resolvePendingDrop(bySnapshot: false)
@@ -221,9 +230,8 @@ extension GridView {
             return true
         }
         guard drag != nil else { return false }
-        // The release lands where the pointer is now, as the web runs its
-        // state machine once more on pointerup (no event for it: the drag
-        // ends right here).
+        // The release lands where the pointer is now: the landing is decided
+        // once more (no event for it: the drag ends right here).
         updateDrag(point, at: time, releasing: true)
         guard let drag else {
             // Cancelled by that last move (its pane went away).
@@ -371,6 +379,7 @@ extension GridView {
         guard var drag else { return }
         drag.announced = target
         drag.refused = false
+        drag.answered = false
         drag.hoverSent = true
         self.drag = drag
         ignoresPreviews = false
@@ -378,8 +387,6 @@ extension GridView {
         restoreTimer = nil
         emit(.dragHover(
             kind: drag.hoverKind, source: drag.pane, tab: drag.tabId, target: target.pane, zone: target.zone))
-        // The web's guides give way once a landing arms.
-        hideAnchors(animated: true)
         hoverTimer?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated { self?.hoverUnanswered(target) }
@@ -412,10 +419,13 @@ extension GridView {
     /// not snap, and the release does not commit it.
     func hoverUnanswered(_ target: DropTarget) {
         hoverTimer = nil
-        guard var drag, drag.announced == target, !drag.snapped else { return }
+        guard var drag, drag.announced == target, !drag.answered else { return }
+        let wasSnapped = drag.snapped
         drag.refused = true
+        drag.snapped = false
         self.drag = drag
-        showDragAnchors()
+        // Still in the slot of an earlier landing: back to the pointer.
+        if wasSnapped { unsnap() }
         restoreIfPreviewing()
     }
 
@@ -433,7 +443,6 @@ extension GridView {
         keepAliveTimer = nil
         emit(.dragHover(kind: drag.hoverKind, source: drag.pane, tab: drag.tabId, target: nil, zone: nil))
         if wasSnapped { unsnap() }
-        showDragAnchors()
         scheduleRestore()
     }
 
@@ -503,12 +512,7 @@ extension GridView {
         }
         if pendingDrop != nil { resolvePendingDrop(bySnapshot: true) }
         updateShrink()
-        if dividersDimmed {
-            for view in dividers.values {
-                view.layer?.removeAnimation(forKey: "opacity")
-                view.alphaValue = 0
-            }
-        }
+        if dividersDimmed { setDividersDimmed(true, animated: false, force: true) }
         restackNow()
     }
 
@@ -523,17 +527,31 @@ extension GridView {
         let first = !drag.snapped
         drag.snapped = true
         drag.refused = false
+        drag.answered = true
         self.drag = drag
-        hideAnchors(animated: true)
         switch drag.kind {
         case .pane:
             guard first, let view = panes[drag.pane] else { return }
-            view.setLifted(false, animated: true)
-            view.setSnapped(true, animated: true, pop: true)
+            // Into the slot in one motion: the frame (moved by `apply`) and
+            // the scale (lift to the drag-time shrink) on the same clock, so
+            // the card arrives at its landing size without a pop.
+            let timing = snapshot?.animate.map(MotionTiming.init) ?? paneMotion.dragTiming
+            view.setLifted(false, timing: timing)
+            view.setSnapped(true, timing: timing)
             hideSlotCover(animated: true)
         case let .tab(tab):
             showLanding(tab: tab)
         }
+    }
+
+    /// The dragged pane is about to move into the landing slot of the first
+    /// preview: lift off and the snapped look now, before `movePane`, so the
+    /// look's shadows and rings are laid out at the card's size and ride its
+    /// motion instead of jumping to the slot's size (`previewArrived` then
+    /// finds them on).
+    func putOnSnapLook(_ view: GridPaneView) {
+        guard let drag, drag.kind == .pane, drag.pane == view.paneId, !drag.snapped else { return }
+        view.setDragLook(lifted: false, snapped: true, animated: true)
     }
 
     /// The real layout arrived mid-drag. If a preview was showing, the web
@@ -551,7 +569,6 @@ extension GridView {
         if drag.kind == .pane, let slot = realSlot(drag.pane) {
             showSlotCover(slot, animated: true)
         }
-        showDragAnchors()
         updateDrag(drag.pointer, at: CACurrentMediaTime())
     }
 
@@ -562,10 +579,14 @@ extension GridView {
         switch drag.kind {
         case .pane:
             guard let view = panes[drag.pane] else { return }
-            view.setSnapped(false, animated: true)
-            view.setLifted(true, animated: true, size: drag.origin.size)
+            // Back under the pointer at its own size, lifting on the way;
+            // pointer moves meanwhile bend the glide (`follow`).
+            // The look first, so it rides the glide (see `putOnSnapLook`).
+            let timing = paneMotion.dragTiming
             if let slot = realSlot(drag.pane) { view.targetFrame = slot }
-            glide(view, to: followFrame(drag))
+            view.setDragLook(lifted: true, snapped: false, animated: true)
+            movePane(view, to: followFrame(drag), timing: timing)
+            view.settleDragScale(timing: timing)
         case .tab:
             hideLanding(animated: true)
         }
@@ -588,7 +609,10 @@ extension GridView {
         restoreTimer = nil
         guard let current = snapshot, current.drag != nil, drag?.snapped != true else { return }
         var restored = withRealGeometry(current)
-        restored.animate = GridAnimation(durationMs: GridView.settleDuration * 1000)
+        let motion = paneMotion
+        restored.animate = GridAnimation(durationMs: motion.move * 1000, easing: [
+            motion.ease.x1, motion.ease.y1, motion.ease.x2, motion.ease.y2,
+        ])
         apply(restored)
     }
 
@@ -666,16 +690,15 @@ extension GridView {
     // MARK: - Pane drag
 
     private func beginPaneDrag(_ view: GridPaneView, start: CGPoint) {
-        cancelFrameAnimations(view)
-        view.flight = nil
+        // Picked up where its model is: a motion still settling keeps
+        // settling while the pane follows the pointer.
         drag = GridDrag(kind: .pane, pane: view.paneId, start: start, origin: view.frame)
         showSlotCover(view.targetFrame)
         view.setMock(true)
         refreshTerminalDisplay()
-        view.setLifted(true, animated: true)
+        view.setLifted(true, timing: paneMotion.dragTiming)
         updateShrink()
         setDividersDimmed(true, animated: true)
-        showDragAnchors()
         refreshChrome()
         restackNow()
         NSCursor.closedHand.set()
@@ -692,32 +715,16 @@ extension GridView {
     }
 
     /// Keep a lifted pane under the pointer. While it is still gliding back
-    /// from its landing slot, the glide aims at the pointer instead.
+    /// from its landing slot, the glide keeps settling around the moving
+    /// pointer (`GridPaneView.follow`): no restart, no speed-up.
     private func follow(_ view: GridPaneView) {
         guard let drag else { return }
-        let frame = followFrame(drag)
-        if let flight = view.flight {
-            let remaining = flight.start + flight.duration - CACurrentMediaTime()
-            if remaining > 0.01 {
-                glide(view, to: frame, duration: remaining)
-                return
-            }
-            cancelFrameAnimations(view)
-            view.flight = nil
-        }
-        if view.frame.size != frame.size {
-            view.frame = frame
-            view.layoutContents(size: frame.size, animated: false)
-            settleTerminal(view)
-        } else {
-            view.setFrameOrigin(frame.origin)
-        }
+        view.follow(to: followFrame(drag))
     }
 
     /// Committed: the pane stays where it is (when snapped, that is already
     /// its landing slot), and the snapshot that answers the drop settles it.
     private func paneDropped(_ drag: GridDrag) {
-        hideAnchors(animated: true)
         refreshChrome()
         guard let view = panes[drag.pane] else {
             hideSlotCover(animated: true)
@@ -725,33 +732,36 @@ extension GridView {
             return
         }
         let slot = realSlot(drag.pane) ?? view.targetFrame
+        let timing = paneMotion.moveTiming
         if drag.snapped {
-            view.setSnapped(false, animated: true)
+            view.setSnapped(false, timing: timing)
         } else {
-            view.setLifted(false, animated: true)
+            view.setLifted(false, timing: timing)
             view.targetFrame = view.frame
         }
         schedulePendingDrop(.pane(id: drag.pane, slot: slot))
     }
 
     private func cancelPaneDrag(_ drag: GridDrag) {
-        hideAnchors(animated: true)
         refreshChrome()
         if drag.hoverSent { expectRestore() }
         // The terminal comes back as it was: same size, no refit.
         panes[drag.pane]?.setMock(false)
         refreshTerminalDisplay()
         guard let view = panes[drag.pane], view.shown, !view.isHidden else {
-            panes[drag.pane]?.setLifted(false, animated: false)
-            panes[drag.pane]?.setSnapped(false, animated: false)
+            panes[drag.pane]?.setLifted(false, timing: nil)
+            panes[drag.pane]?.setSnapped(false, timing: nil)
             hideSlotCover(animated: false)
             setDividersDimmed(false, animated: false)
             restackNow()
             return
         }
-        view.setLifted(false, animated: true)
-        view.setSnapped(false, animated: true)
+        // Home in one motion, frame and scale on the same clock; the look
+        // goes on first so it rides the motion (see `putOnSnapLook`).
+        let timing = paneMotion.moveTiming
+        view.setDragLook(lifted: false, snapped: false, animated: true)
         returnPane(view, to: realSlot(drag.pane) ?? view.targetFrame)
+        view.settleDragScale(timing: timing)
         restackNow()
     }
 
@@ -766,52 +776,9 @@ extension GridView {
     /// Animate a dragged pane back into `slot`.
     private func returnPane(_ view: GridPaneView, to slot: CGRect) {
         view.targetFrame = slot
-        glide(view, to: slot)
+        movePane(view, to: slot, timing: paneMotion.moveTiming)
         setDividersDimmed(false, animated: true)
         hideSlotCover(animated: true)
-    }
-
-    /// Move `view` from what is on screen to `target` over `duration` with
-    /// the settle curve, refitting its terminal once: before a grow, on
-    /// landing after a shrink. A later glide or snapshot takes over from
-    /// wherever it is.
-    func glide(_ view: GridPaneView, to target: CGRect, duration: Double = GridView.settleDuration) {
-        let now = CACurrentMediaTime()
-        let current = view.flight?.frame(at: now) ?? view.frame
-        if view.flight != nil {
-            cancelFrameAnimations(view)
-            place(view, current, animated: false)
-            view.layoutContents(size: current.size, animated: false)
-        }
-        guard current != target else {
-            view.flight = nil
-            settleTerminal(view)
-            return
-        }
-        flightCounter += 1
-        let id = flightCounter
-        let easing = GridAnimation.defaultEasing
-        view.flight = PaneFlight(
-            id: id, from: current, to: target, start: now, duration: duration, curve: CubicBezier(easing))
-        if let terminal = fittableTerminal(of: view) {
-            let from = view.bodySize(for: current.size)
-            let to = view.bodySize(for: target.size)
-            if to.width >= from.width, to.height >= from.height, terminal.view.frame.size != to {
-                terminal.fit(to: to)
-            }
-        }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = motionEase
-            place(view, target, animated: true)
-            view.layoutContents(size: target.size, animated: true)
-        }, completionHandler: { [weak self, weak view] in
-            MainActor.assumeIsolated {
-                guard let self, let view, view.flight?.id == id else { return }
-                view.flight = nil
-                self.settleTerminal(view)
-            }
-        })
     }
 
     /// Fit the pane's terminal to its body if it is not already.
@@ -828,9 +795,8 @@ extension GridView {
               let index = model.tabs.firstIndex(where: { $0.id == tab })
         else { return }
         let palette = GridPalette(snapshot.theme)
-        let focused = snapshot.effectiveFocused == view.paneId
-        let ghost = TabGhostView(
-            tab: tabView, fill: focused ? palette.headerFocused : palette.header, palette: palette)
+        // On the sheet's own fill, as the header it came from.
+        let ghost = TabGhostView(tab: tabView, fill: palette.pane, palette: palette)
         let frame = convert(tabView.bounds, from: tabView)
         ghost.frame = CGRect(origin: snapped(frame.origin), size: frame.size)
         addSubview(ghost)
@@ -843,6 +809,18 @@ extension GridView {
         view.headerView.setStripDrag(.reorder(tab, gap: index), animated: false)
         restackNow()
         NSCursor.closedHand.set()
+    }
+
+    /// Run `body` in an animation group on the strip motion.
+    private func stripMotion(_ body: () -> Void, completion: (@MainActor () -> Void)? = nil) {
+        let motion = paneMotion
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = GridView.settleDuration
+            context.timingFunction = MotionLayers.timingFunction(motion.ease)
+            body()
+        }, completionHandler: {
+            MainActor.assumeIsolated { completion?() }
+        })
     }
 
     /// Lay the strips out for where the tab would go: a gap in its own strip,
@@ -859,21 +837,17 @@ extension GridView {
             strips[source] = .away(tab)
         }
         let views = panes
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = GridView.settleDuration
-            context.timingFunction = motionEase
+        stripMotion {
             for (id, view) in views {
                 view.headerView.setStripDrag(strips[id], animated: true)
             }
         }
-        showDragAnchors()
         updateShrink()
     }
 
     /// A tab drag that previewed ends without a detach: the web drops the
     /// preview, and the stand-in goes.
     private func endTabPreview(_ drag: GridDrag) {
-        hideAnchors(animated: true)
         hideLanding(animated: true)
         guard drag.hoverSent else { return }
         emit(.dragEnd(committed: false))
@@ -881,7 +855,6 @@ extension GridView {
     }
 
     private func tabDropped(_ tab: String, landed: Bool) {
-        hideAnchors(animated: true)
         if !landed { hideLanding(animated: true) }
         schedulePendingDrop(.tab(id: tab, landed: landed))
     }
@@ -898,9 +871,9 @@ extension GridView {
     }
 
     /// Show (or move) the stand-in for a detached tab's pane at its landing:
-    /// the pane frame with the tab in its header and the harness icon as its
-    /// body (`.pane-drag-body`), popping in where the pane will appear. The
-    /// floating tab fades out meanwhile.
+    /// the pane frame with the tab in its header and the harness logo as its
+    /// body, fading in where the pane will appear at the
+    /// drag-time shrink. The floating tab fades out meanwhile.
     private func showLanding(tab: String) {
         guard let drag, let snap = snapshot, let target = drag.announced, let source = panes[drag.pane],
               var tabModel = source.model.tabs.first(where: { $0.id == tab }),
@@ -913,31 +886,26 @@ extension GridView {
             activeTabId: tab, tabs: [tabModel])
         let palette = GridPalette(snap.theme)
         let font = GridFonts.font(family: palette.chromeFontFamily, size: palette.chromeFontSize)
-        let emptyFont = GridFonts.font(family: palette.chromeFontFamily, size: 12)
         let chrome = PaneChrome(focused: false, anyFocused: false, maximized: false, dragActive: true)
+        let timing = snap.animate.map(MotionTiming.init) ?? palette.motion.dragTiming
         if let view = landingView {
-            view.configure(model: model, chrome: chrome, palette: palette, font: font, emptyFont: emptyFont)
+            view.configure(model: model, chrome: chrome, palette: palette, font: font)
             if view.targetFrame != frame {
                 view.targetFrame = frame
-                glide(view, to: frame)
+                movePane(view, to: frame, timing: timing)
             }
         } else {
             let view = GridPaneView(model: model)
             view.alphaValue = 0
             addSubview(view)
             landingView = view
-            view.configure(model: model, chrome: chrome, palette: palette, font: font, emptyFont: emptyFont)
-            place(view, frame, animated: false)
-            view.layoutContents(size: frame.size, animated: false)
+            view.configure(model: model, chrome: chrome, palette: palette, font: font)
+            view.move(to: frame, timing: nil)
             view.targetFrame = frame
             view.setMock(true)
-            view.setSnapped(true, animated: false, pop: true)
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = motionEase
-                view.animator().alphaValue = 1
-                tabGhost?.animator().alphaValue = 0
-            }
+            view.setSnapped(true, timing: nil)
+            fade(view, to: 1, from: 0, duration: timing.duration, timing: cssEaseOut)
+            if let ghost = tabGhost { fade(ghost, to: 0, duration: timing.duration, timing: cssEaseOut) }
         }
         restackNow()
     }
@@ -946,22 +914,18 @@ extension GridView {
     func hideLanding(animated: Bool) {
         let ghost = tabGhost
         guard let view = landingView else {
-            ghost?.alphaValue = 1
+            if let ghost { fade(ghost, to: 1, duration: 0) }
             return
         }
         landingView = nil
         guard animated else {
             view.removeFromSuperview()
-            ghost?.alphaValue = 1
+            if let ghost { fade(ghost, to: 1, duration: 0) }
             return
         }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.12
-            view.animator().alphaValue = 0
-            ghost?.animator().alphaValue = 1
-        }, completionHandler: {
-            MainActor.assumeIsolated { view.removeFromSuperview() }
-        })
+        let duration = PaneMotion.dragReflowDuration
+        fade(view, to: 0, duration: duration, timing: cssEaseOut) { view.removeFromSuperview() }
+        if let ghost { fade(ghost, to: 1, duration: duration, timing: cssEaseOut) }
     }
 
     /// Before a snapshot answering a tab drop is laid out: the strip that
@@ -991,29 +955,24 @@ extension GridView {
             }
         }
         let views = panes
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = GridView.settleDuration
-            context.timingFunction = motionEase
+        if let ghost {
+            fade(ghost, to: landing == nil ? 0 : 1, duration: GridView.settleDuration, timing: cssEaseOut)
+        }
+        stripMotion({
             for view in views.values {
                 // The landing slot stays empty until the floating tab is in it.
                 let strip: TabStripDrag? = landing?.pane === view ? .reorder(tab, gap: nil) : nil
                 view.headerView.setStripDrag(strip, animated: true)
             }
-            guard let ghost else { return }
-            if let landing {
-                ghost.animator().alphaValue = 1
+            if let ghost, let landing {
                 ghost.animator().frame = self.convert(landing.tab.bounds, from: landing.tab)
-            } else {
-                ghost.animator().alphaValue = 0
             }
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                ghost?.removeFromSuperview()
-                guard let self, let header = landing?.pane.headerView,
-                      header.stripDrag == .reorder(tab, gap: nil), self.drag == nil
-                else { return }
-                header.setStripDrag(nil, animated: false)
-            }
+        }, completion: { [weak self] in
+            ghost?.removeFromSuperview()
+            guard let self, let header = landing?.pane.headerView,
+                  header.stripDrag == .reorder(tab, gap: nil), self.drag == nil
+            else { return }
+            header.setStripDrag(nil, animated: false)
         })
     }
 
@@ -1043,7 +1002,7 @@ extension GridView {
                 // back where it came from at the size it has.)
                 view.setMock(false)
                 refreshTerminalDisplay()
-                if bySnapshot, view.flight == nil { settleTerminal(view) }
+                if bySnapshot, !view.isMoving() { settleTerminal(view) }
             }
             if !bySnapshot {
                 restoreIfPreviewing()
@@ -1087,8 +1046,8 @@ extension GridView {
 
     // MARK: - Drag chrome
 
-    /// Whether the web's `.dnd-active` look is on: a pane is dragged, or a
-    /// tab is off the strips (on the web it has become a pane drag by then).
+    /// Whether the drag look is on: a pane is dragged, or a tab is off the
+    /// strips (it is dragged like a pane by then).
     var dndActive: Bool {
         guard let drag else { return false }
         switch drag.tabMode {
@@ -1098,15 +1057,17 @@ extension GridView {
     }
 
     /// While `dndActive`, every drawn pane but the dragged one shrinks to
-    /// 96.5 % with a quiet ring (`.dnd-active .leaf-frame`), and grows back
-    /// when it ends; both over 220 ms. The web is told (`drag-active`) so its
-    /// surfaces under web bodies shrink with their frames.
+    /// 96.5 % (`--dnd-pane-shrink`) with a quiet ring, and grows back when it
+    /// ends (`--pane-move`, `--pane-ease`). The web is told (`drag-active`):
+    /// it times its answers by it and shrinks what it draws under
+    /// see-through bodies with their frames.
     func updateShrink() {
         let active = dndActive
         let source = draggedPaneId
+        let timing = paneMotion.shrink
         for (id, view) in panes {
             let drawn = view.shown && !view.isHidden
-            view.setShrunk(active && drawn && id != source, animated: drawn && view.placed)
+            view.setShrunk(active && drawn && id != source, timing: drawn && view.placed ? timing : nil)
         }
         if active, announcedLook == nil, let drag {
             let look = (kind: drag.hoverKind, source: drag.pane, tab: drag.tabId)
@@ -1118,63 +1079,8 @@ extension GridView {
         }
     }
 
-    /// Grip pills on every seam and outer edge (`<DropZoneGuides>`), while
-    /// the drag has no landing engaged (the web hides them once one arms).
-    private func showDragAnchors() {
-        guard let drag, drag.announced == nil || drag.refused else {
-            hideAnchors(animated: true)
-            return
-        }
-        switch drag.tabMode {
-        case .reorder?, .insert?:
-            hideAnchors(animated: true)
-        default:
-            showAnchors()
-        }
-    }
-
-    /// Grip pills on every seam and outer edge of the real layout.
-    func showAnchors() {
-        guard let real = realSnapshot ?? snapshot, real.dropTargets, real.effectiveMaximized == nil else {
-            hideAnchors(animated: false)
-            return
-        }
-        let anchors = DropAnchors.compute(dividers: real.dividers, gridSize: bounds.size)
-        let frames = anchors.map { GridGeometry.flip($0.rect, height: bounds.height) }
-        // Unchanged: leave them (and their reveal) alone.
-        if frames == anchorViews.map(\.frame) { return }
-        hideAnchors(animated: false)
-        let palette = GridPalette(real.theme)
-        for (anchor, frame) in zip(anchors, frames) {
-            let view = DropAnchorView(frame: frame)
-            addSubview(view)
-            // After joining the hierarchy, so its shadow knows which way is down.
-            view.configure(anchor: anchor, palette: palette)
-            view.reveal()
-            anchorViews.append(view)
-        }
-        restackNow()
-    }
-
-    func hideAnchors(animated: Bool) {
-        let views = anchorViews
-        anchorViews = []
-        guard animated, !views.isEmpty else {
-            for view in views { view.removeFromSuperview() }
-            return
-        }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.12
-            for view in views { view.animator().alphaValue = 0 }
-        }, completionHandler: {
-            MainActor.assumeIsolated {
-                for view in views { view.removeFromSuperview() }
-            }
-        })
-    }
-
     /// The canvas over a dragged pane's empty slot, so what the webview has
-    /// under the pane (its idle terminal) does not show while it is away.
+    /// under the pane (a web body) does not show while it is away.
     /// Gone while the pane sits in a preview (other panes fill the slot).
     private func showSlotCover(_ slot: CGRect, animated: Bool = false) {
         guard let snapshot else { return }
@@ -1191,54 +1097,29 @@ extension GridView {
         cover.layer?.backgroundColor = palette.canvas.cgColor
         cover.layer?.cornerRadius = palette.radius
         cover.frame = slot
-        if animated, !showing {
-            if cover.isHidden {
-                cover.alphaValue = 0
-                cover.isHidden = false
-            }
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = GridView.settleDuration
-                cover.animator().alphaValue = 1
-            }
-        } else if !showing {
-            cover.layer?.removeAllAnimations()
+        if !showing {
             cover.isHidden = false
-            cover.alphaValue = 1
+            fade(cover, to: 1, duration: animated ? GridView.settleDuration : 0, timing: cssEaseOut)
         }
         restackNow()
     }
 
     private func hideSlotCover(animated: Bool) {
-        guard let cover = slotCover, !cover.isHidden else { return }
-        guard animated else {
+        guard let cover = slotCover, !cover.isHidden, cover.alphaValue > 0 else { return }
+        fade(cover, to: 0, duration: animated ? GridView.settleDuration : 0, timing: cssEaseOut) {
             cover.isHidden = true
-            return
         }
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = GridView.settleDuration
-            cover.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.drag == nil, self.pendingDrop == nil else { return }
-                self.slotCover?.isHidden = true
-            }
-        })
     }
 
-    /// Dividers step aside while a pane is dragged: their grip sits where
-    /// the drop handles do (`.dnd-active .pane-divider`).
-    private func setDividersDimmed(_ dimmed: Bool, animated: Bool) {
-        guard dimmed != dividersDimmed else { return }
+    /// Dividers step aside while a pane is dragged. A divider under
+    /// the pointer forgets it, so it never comes back lit.
+    func setDividersDimmed(_ dimmed: Bool, animated: Bool, force: Bool = false) {
+        guard dimmed != dividersDimmed || force else { return }
         dividersDimmed = dimmed
         let target: CGFloat = dimmed ? 0 : 1
-        let views = dividers.values.filter(\.shown)
-        guard animated else {
-            for view in views { view.alphaValue = target }
-            return
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.15
-            for view in views { view.animator().alphaValue = target }
+        for view in dividers.values where view.shown {
+            if dimmed { view.resetHover() }
+            fade(view, to: target, duration: animated ? 0.15 : 0, timing: cssEaseOut)
         }
     }
 

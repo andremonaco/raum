@@ -2,11 +2,13 @@
  * §8 — Top row navigation.
  *
  * Layout (left → right):
- *   [raum brand] [project tabs… +] [search] [working · awaiting · completed]
+ *   [sidebar toggle] [raum brand] [companion] [recent project tabs · stack of
+ *   the rest · +]                       [settings · shortcuts] [spawn harness]
  *
- * The working / awaiting / completed counters on the right double as
- * cross-project view toggles: clicking one paints every matching pane across
- * projects; clicking again returns to the active project's grid.
+ * A project tab carries its project's status: counts of sessions that need
+ * the user, and for the active project its diffstat bar, a square per deployment
+ * environment and its pull requests' numbers (`project-status.tsx`). Every piece explains itself on hover.
+ * Search has no field here — ⌘F opens the spotlight with its own input.
  */
 
 import {
@@ -22,7 +24,6 @@ import {
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "solid-sonner";
 import {
   activeProjectSlug,
@@ -35,6 +36,7 @@ import {
   type ProjectListItem,
 } from "../stores/projectStore";
 import { otherProjects, visibleProjects } from "../stores/projectVisibility";
+import { recentProjects, stackedProjects } from "../stores/projectRecents";
 import { clearPendingAddProject, openProjectFromCli, pendingAddProjectPath } from "../lib/cliOpen";
 import { markStart } from "../lib/perf";
 import {
@@ -63,7 +65,6 @@ import { PROJECT_COLOR_PALETTE } from "../lib/projectColors";
 import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/projectSigils";
 import { toggleSidebarHidden } from "../lib/sidebarVisibility";
 import { setPreviewOnboarding } from "../lib/devOnboardingPreview";
-import { closeSpotlight, setTopBarQuery, spotlightOpen } from "../lib/spotlightState";
 import { AddProjectModal } from "./add-project-modal";
 import { Doppel } from "./doppel";
 import { KeymapSettingsModal } from "./keymap-settings-modal";
@@ -90,18 +91,12 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { CloseGlyph } from "./terminal-grid/glyphs";
+import { Hint } from "./ui/hint";
 import { Scrollable } from "./ui/scrollable";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "./ui/tooltip";
+import { HARNESS_ICONS, PlusIcon, RaumMark } from "./icons";
+import { ProjectDeployMarks, ProjectDiffBar, ProjectPulls } from "./project-status";
 import {
-  GitBranchIcon,
-  HARNESS_ICONS,
-  KeyboardIcon,
-  PlusIcon,
-  RaumLogo,
-  SearchIcon,
-} from "./icons";
-import {
-  branchForProject,
   subscribeWorktreeBranchEvents,
   subscribeWorktreeStatusEvents,
 } from "../stores/worktreeStore";
@@ -147,11 +142,6 @@ async function handleCliOpen(path: string): Promise<void> {
   }
 }
 
-// On macOS decorum sets TitleBarStyle::Overlay — native traffic lights, drag,
-// and zoom animation are all handled by the OS. On Linux/Windows we use our
-// own buttons and startDragging().
-const isMacOS = /Mac/.test(navigator.platform);
-
 type SpawnKind = "shell" | "claude-code" | "codex" | "opencode";
 interface SpawnDef {
   kind: SpawnKind;
@@ -196,13 +186,11 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [hexInput, setHexInput] = createSignal("");
 
-  const branch = createMemo(() => branchForProject(props.project.slug, props.project.rootPath));
-
-  // Per-project attention counts driving the small status dots on the
-  // project tab. `waiting` mirrors the cross-project "needs input"
-  // counter; `unreadCompleted` mirrors the pane-level green
-  // unread-completed chrome — both clear automatically as the user
-  // focuses panes inside the project.
+  // Per-project attention counts driving the tab's two count badges (one
+  // corner mark in compact mode). `waiting` mirrors the cross-project "needs
+  // input" counter; `unreadCompleted` mirrors the pane-level green
+  // unread-completed chrome — both clear automatically as the user focuses
+  // panes inside the project.
   const waitingForProject = createMemo(() => harnessCountsForProject(props.project.slug).waiting);
   const unreadCompletedForProj = createMemo(() => unreadCompletedForProject(props.project.slug));
   const attentionTooltip = () => {
@@ -349,7 +337,7 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
 
             <button
               type="button"
-              class="flex items-center gap-1.5 pl-0.5 pr-3 text-xs transition-colors rounded-r-md"
+              class="flex items-center pl-0.5 pr-2 text-xs transition-colors"
               classList={{
                 "text-foreground font-medium": props.active,
                 "text-muted-foreground group-hover:text-foreground": !props.active,
@@ -363,33 +351,36 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
               }}
             >
               <span class="truncate">{props.project.name || props.project.slug}</span>
-              <Show when={waitingForProject() > 0 || unreadCompletedForProj() > 0}>
-                <span
-                  class="inline-flex shrink-0 items-center gap-1"
-                  aria-label={attentionTooltip()}
-                  title={attentionTooltip()}
-                >
-                  <Show when={waitingForProject() > 0}>
-                    <span class="inline-block h-1.5 w-1.5 rounded-full bg-warning animate-pulse" />
-                  </Show>
-                  <Show when={unreadCompletedForProj() > 0}>
-                    <span class="inline-block h-1.5 w-1.5 rounded-full bg-success" />
-                  </Show>
-                </span>
-              </Show>
-              <Show when={branch()}>
-                <span
-                  class="inline-flex items-center gap-0.5 rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] transition-colors"
-                  classList={{
-                    "text-foreground": props.active,
-                    "text-muted-foreground group-hover:text-foreground": !props.active,
-                  }}
-                >
-                  <GitBranchIcon class="size-2.5" />
-                  <span class="max-w-[12ch] truncate">{branch()}</span>
-                </span>
-              </Show>
             </button>
+
+            {/* The project's status, each piece explained by its tooltip.
+                Siblings of the name button, not children: the marks are
+                buttons of their own. Sessions that need the user are counts
+                (never marks — marks are pipelines); diffstat, deployments and
+                pull requests stream for the active project only. */}
+            <span class="flex items-center gap-2 pr-2.5">
+              <Show when={waitingForProject() > 0}>
+                <Hint
+                  label={`${waitingForProject()} session${waitingForProject() === 1 ? " is" : "s are"} waiting for your input`}
+                  class="rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+                >
+                  {waitingForProject()}
+                </Hint>
+              </Show>
+              <Show when={unreadCompletedForProj() > 0}>
+                <Hint
+                  label={`${unreadCompletedForProj()} session${unreadCompletedForProj() === 1 ? " has" : "s have"} finished and not been looked at yet`}
+                  class="rounded-[4px] bg-success/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-success"
+                >
+                  {unreadCompletedForProj()}
+                </Hint>
+              </Show>
+              <Show when={props.active}>
+                <ProjectDiffBar projectSlug={props.project.slug} />
+                <ProjectDeployMarks projectSlug={props.project.slug} />
+                <ProjectPulls projectSlug={props.project.slug} />
+              </Show>
+            </span>
 
             {/* Hover-reveal shelve button. Non-destructive: hides the tab and
                 moves the project to the "+" → "Other projects" list; any
@@ -436,13 +427,13 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
             <Show when={waitingForProject() > 0}>
               <span
                 aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-warning animate-pulse group-hover:hidden"
+                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-warning animate-pulse group-hover:hidden"
               />
             </Show>
             <Show when={waitingForProject() === 0 && unreadCompletedForProj() > 0}>
               <span
                 aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-success group-hover:hidden"
+                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-success group-hover:hidden"
               />
             </Show>
           </TooltipTrigger>
@@ -467,7 +458,7 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
           type="button"
           aria-label={`Hide ${props.project.name || props.project.slug}`}
           data-testid={`hide-project-${props.project.slug}`}
-          class="absolute right-0 top-0 z-10 hidden h-3.5 w-3.5 items-center justify-center rounded-full bg-popover text-muted-foreground shadow-sm ring-1 ring-border hover:bg-hover hover:text-foreground group-hover:flex"
+          class="absolute right-0 top-0 z-10 hidden h-3.5 w-3.5 items-center justify-center rounded-[4px] bg-popover text-muted-foreground shadow-sm ring-1 ring-border hover:bg-hover hover:text-foreground group-hover:flex"
           onClick={(e) => {
             e.stopPropagation();
             props.onHide();
@@ -564,24 +555,6 @@ export const TopRow: Component = () => {
   // Remember tabs' natural full-mode width so we can evaluate whether full mode
   // would still fit even while we're currently rendering in compact mode.
   let lastFullTabsWidth = 0;
-
-  // Top-bar search input — controlled so we can clear it when the spotlight closes.
-  const [topBarSearchValue, setTopBarSearchValue] = createSignal("");
-  let topBarInputEl: HTMLInputElement | undefined;
-  let topBarBlurTimer: ReturnType<typeof setTimeout> | null = null;
-
-  // Clear and blur the top-bar input whenever the spotlight closes (e.g. user
-  // hits Esc, activates a result, or toggles via ⌘F).
-  createEffect(() => {
-    if (!spotlightOpen()) {
-      setTopBarSearchValue("");
-      topBarInputEl?.blur();
-    }
-  });
-
-  onCleanup(() => {
-    if (topBarBlurTimer !== null) clearTimeout(topBarBlurTimer);
-  });
 
   onMount(() => {
     let unlistenProject: UnlistenFn | undefined;
@@ -781,20 +754,21 @@ export const TopRow: Component = () => {
     // Estimates per-tab width from the actual project name length: sigil (28)
     // + padding/gap (~44) + name text at monospace ~8px/char + branch badge (~48).
     let total = 0;
-    const shown = visibleProjects();
+    const shown = recentProjects();
     for (const p of shown) {
       const nameLen = (p.name || p.slug).length;
       total += 28 + 44 + nameLen * 8 + 48;
     }
-    // inter-tab gap-0.5 (2px) + trailing "+" add-project button (~28px)
-    return total + Math.max(0, shown.length - 1) * 2 + 28;
+    // inter-tab gap-0.5 (2px) + the stack button (~72px, when there is one)
+    // + trailing "+" add-project button (~28px)
+    return total + Math.max(0, shown.length - 1) * 2 + (stackedProjects().length > 0 ? 72 : 0) + 28;
   };
 
   const evaluateCompact = () => {
     if (!headerRef || !leftSectionRef || !rightSectionRef || !tabsScrollRef) {
       return;
     }
-    const tabCount = visibleProjects().length;
+    const tabCount = recentProjects().length;
     if (tabCount === 0) return;
     const headerWidth = headerRef.clientWidth;
     const leftWidth = leftSectionRef.scrollWidth;
@@ -830,7 +804,8 @@ export const TopRow: Component = () => {
   // Re-evaluate when the visible tab set changes — ResizeObserver won't fire
   // since the center section's width doesn't change with tab count.
   createEffect(() => {
-    void visibleProjects().length;
+    void recentProjects();
+    void stackedProjects().length;
     if (typeof requestAnimationFrame !== "undefined") {
       requestAnimationFrame(evaluateCompact);
     } else {
@@ -899,6 +874,35 @@ export const TopRow: Component = () => {
       for (const fn of unregs) fn();
     });
   });
+
+  // A project picked with the pointer, from a tab or from the stack menu.
+  function selectProject(slug: string): void {
+    markStart("project-switch:active");
+    const clickedAt = performance.now();
+    batch(() => {
+      setSelectedFilter("active");
+      // Scope omitted on purpose: a tab click restores the project's last
+      // worktree selection rather than resetting it to All Worktrees.
+      activateView({ projectSlug: slug, crossProjectMode: null, source: "mouse" });
+    });
+    // Click → first frame painted with the new project, into the daily log
+    // next to the `webgl-install` lines.
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        const ms = Math.round(performance.now() - clickedAt);
+        void invoke("webview_wake_report", { phase: "project-switch-paint", ms }).catch(() => {});
+      }),
+    );
+  }
+
+  // Attention among the stacked projects, so nothing waits unseen behind the
+  // stack button. Waiting outranks finished, as on a compact tab.
+  const stackWaiting = createMemo(() =>
+    stackedProjects().some((p) => harnessCountsForProject(p.slug).waiting > 0),
+  );
+  const stackUnread = createMemo(() =>
+    stackedProjects().some((p) => unreadCompletedForProject(p.slug) > 0),
+  );
 
   function cycleTab(dir: 1 | -1): () => void {
     return () => {
@@ -973,76 +977,17 @@ export const TopRow: Component = () => {
         ref={(el) => (headerRef = el)}
         class="grid h-10 shrink-0 select-none grid-cols-[auto_1fr_auto] items-center gap-2 bg-canvas px-3 text-sm"
       >
-        {/* LEFT — window controls + brand + spawn icons */}
+        {/* LEFT — brand mark, then the sidebar toggle (above the sidebar it
+            opens). The left inset clears the native
+            traffic lights: the window uses TitleBarStyle::Overlay (set in
+            lib.rs), so the OS draws them and handles drag and zoom. */}
         <div
           data-tauri-drag-region
           ref={(el) => (leftSectionRef = el)}
-          class={`flex items-center gap-1.5 justify-self-start${isMacOS ? " pl-[72px]" : ""}`}
+          class="flex items-center gap-1.5 justify-self-start pl-[72px]"
         >
-          <Show when={!isMacOS}>
-            <div class="group mr-1.5 flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="Close window"
-                class="size-3 focus-visible:outline-none"
-                onClick={() => void getCurrentWindow().close()}
-              >
-                <svg viewBox="0 0 85.4 85.4" class="size-full" xmlns="http://www.w3.org/2000/svg">
-                  <circle cx="42.7" cy="42.7" r="42.7" fill="#e24b41" />
-                  <circle cx="42.7" cy="42.7" r="39.1" fill="#ed6a5f" />
-                  <g
-                    class="opacity-0 transition-opacity group-hover:opacity-100"
-                    fill="#460804"
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                  >
-                    <path d="m22.5 57.8 35.3-35.3c1.4-1.4 3.6-1.4 5 0l.1.1c1.4 1.4 1.4 3.6 0 5l-35.3 35.3c-1.4 1.4-3.6 1.4-5 0l-.1-.1c-1.3-1.4-1.3-3.6 0-5z" />
-                    <path d="m27.6 22.5 35.3 35.3c1.4 1.4 1.4 3.6 0 5l-.1.1c-1.4 1.4-3.6 1.4-5 0l-35.3-35.3c-1.4-1.4-1.4-3.6 0-5l.1-.1c1.4-1.3 3.6-1.3 5 0z" />
-                  </g>
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                aria-label="Minimize window"
-                class="size-3 focus-visible:outline-none"
-                onClick={() => void getCurrentWindow().minimize()}
-              >
-                <svg viewBox="0 0 85.4 85.4" class="size-full" xmlns="http://www.w3.org/2000/svg">
-                  <circle cx="42.7" cy="42.7" r="42.7" fill="#e1a73e" />
-                  <circle cx="42.7" cy="42.7" r="39.1" fill="#f6be50" />
-                  <path
-                    class="opacity-0 transition-opacity group-hover:opacity-100"
-                    d="m17.8 39.1h49.9c1.9 0 3.5 1.6 3.5 3.5v.1c0 1.9-1.6 3.5-3.5 3.5h-49.9c-1.9 0-3.5-1.6-3.5-3.5v-.1c0-1.9 1.5-3.5 3.5-3.5z"
-                    fill="#90591d"
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                aria-label="Maximize window"
-                class="size-3 focus-visible:outline-none"
-                onClick={() => void getCurrentWindow().toggleMaximize()}
-              >
-                <svg viewBox="0 0 85.4 85.4" class="size-full" xmlns="http://www.w3.org/2000/svg">
-                  <circle cx="42.7" cy="42.7" r="42.7" fill="#2dac2f" />
-                  <circle cx="42.7" cy="42.7" r="39.1" fill="#61c555" />
-                  <path
-                    class="opacity-0 transition-opacity group-hover:opacity-100"
-                    d="m54.2 20.8h-26.7c-3.6 0-6.5 2.9-6.5 6.5v26.7zm-23.2 43.7h26.8c3.6 0 6.5-2.9 6.5-6.5v-26.8z"
-                    fill="#2a6218"
-                    fill-rule="evenodd"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-              </button>
-            </div>
-          </Show>
-          <RaumLogo
-            class="mr-1 size-5 shrink-0 cursor-default"
+          <RaumMark
+            class="size-4 shrink-0 cursor-default text-foreground-subtle"
             onContextMenu={(e) => {
               // Right-click the brand logo to open the WebView devtools.
               // Global contextmenu suppressor still owns regular right-clicks
@@ -1056,34 +1001,6 @@ export const TopRow: Component = () => {
               });
             }}
           />
-          <button
-            type="button"
-            aria-label="Open settings"
-            class="focus-ring rounded-sm p-1 text-foreground-subtle hover:bg-hover hover:text-foreground"
-            onClick={() => openAppSettings()}
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              class="size-3.5"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            aria-label="Edit keyboard shortcuts"
-            class="focus-ring rounded-sm p-1 text-foreground-subtle hover:bg-hover hover:text-foreground"
-            onClick={() => setKeymapSettingsOpen(true)}
-          >
-            <KeyboardIcon class="size-3.5" />
-          </button>
           <button
             type="button"
             aria-label="Toggle sidebar"
@@ -1104,74 +1021,15 @@ export const TopRow: Component = () => {
               <path d="M9 3v18" />
             </svg>
           </button>
-          <Show when={import.meta.env.DEV}>
-            <Tooltip>
-              <TooltipTrigger
-                as="button"
-                type="button"
-                aria-label="Replay onboarding wizard (dev only)"
-                class="focus-ring rounded-sm p-1 text-foreground-subtle hover:bg-hover hover:text-foreground"
-                onClick={() => setPreviewOnboarding(true)}
-                data-testid="dev-replay-onboarding"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  class="size-3.5"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M3 12a9 9 0 1 0 3-6.7" />
-                  <path d="M3 4v5h5" />
-                </svg>
-              </TooltipTrigger>
-              <TooltipPortal>
-                <TooltipContent>Replay onboarding (dev)</TooltipContent>
-              </TooltipPortal>
-            </Tooltip>
-          </Show>
-          <div aria-hidden="true" class="mx-1 h-4 w-px shrink-0 bg-border" />
-          <For each={SPAWN_DEFS}>
-            {(def) => {
-              const Icon = HARNESS_ICONS[def.kind];
-              return (
-                <Tooltip>
-                  <TooltipTrigger
-                    as={Button}
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    class="h-7 w-7 text-muted-foreground hover:text-foreground"
-                    onClick={() => void spawn(def.kind)}
-                    aria-label={`Spawn ${def.label}`}
-                    data-testid={`spawn-${def.kind}`}
-                  >
-                    <Icon class="size-3.5" />
-                  </TooltipTrigger>
-                  <TooltipPortal>
-                    <TooltipContent>
-                      Spawn {def.label}
-                      <Show when={keymap.accelerator(def.action)}>
-                        <span class="ml-1 opacity-70">
-                          ({prettifyAccel(keymap.accelerator(def.action))})
-                        </span>
-                      </Show>
-                    </TooltipContent>
-                  </TooltipPortal>
-                </Tooltip>
-              );
-            }}
-          </For>
+          <div aria-hidden="true" class="ml-1 h-4 w-px shrink-0 bg-border" />
         </div>
 
-        {/* CENTER — project tabs (scrollable). The inner flex wrapper +
+        {/* CENTER — project tabs (scrollable), packed to the left so they
+            follow the sidebar toggle. The inner flex wrapper +
             `min-w-0` lets the tabs column shrink below its natural content
             width, at which point the `Scrollable` host caps at `max-w-full`
             and scrolls inside. */}
-        <div data-tauri-drag-region class="flex min-w-0 items-center justify-center">
+        <div data-tauri-drag-region class="flex min-w-0 items-center justify-start">
           <Scrollable axis="x" class="max-w-full" hideScrollbar>
             <nav
               data-tauri-drag-region
@@ -1180,43 +1038,85 @@ export const TopRow: Component = () => {
               aria-label="Projects"
               data-testid="project-tabs"
             >
-              <For each={visibleProjects()}>
+              <For each={recentProjects()}>
                 {(project) => (
                   <ProjectTab
                     project={project}
                     active={activeProjectSlug() === project.slug}
                     compact={compactTabs()}
-                    onSelect={() => {
-                      markStart("project-switch:active");
-                      const clickedAt = performance.now();
-                      batch(() => {
-                        setSelectedFilter("active");
-                        // Scope omitted on purpose: a tab click restores the
-                        // project's last worktree selection rather than
-                        // resetting it to All Worktrees.
-                        activateView({
-                          projectSlug: project.slug,
-                          crossProjectMode: null,
-                          source: "mouse",
-                        });
-                      });
-                      // Click → first frame painted with the new project, into
-                      // the daily log next to the `webgl-install` lines.
-                      requestAnimationFrame(() =>
-                        requestAnimationFrame(() => {
-                          const ms = Math.round(performance.now() - clickedAt);
-                          void invoke("webview_wake_report", {
-                            phase: "project-switch-paint",
-                            ms,
-                          }).catch(() => {});
-                        }),
-                      );
-                    }}
+                    onSelect={() => selectProject(project.slug)}
                     onRemove={() => setConfirmRemove(project)}
                     onHide={() => void setProjectHidden(project.slug, true)}
                   />
                 )}
               </For>
+              {/* The stack: every visible project without a tab. Picking one
+                  gives it the tab that was used longest ago. */}
+              <Show when={stackedProjects().length > 0}>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    as="button"
+                    type="button"
+                    class="focus-ring relative ml-1 flex h-7 shrink-0 items-center rounded-md pl-1 pr-2 text-muted-foreground transition-colors duration-150 hover:bg-hover hover:text-foreground data-[expanded]:bg-hover"
+                    aria-label={`${stackedProjects().length} more projects`}
+                    data-testid="project-stack"
+                  >
+                    <For each={stackedProjects().slice(0, 3)}>
+                      {(project, i) => (
+                        <span
+                          class="flex size-5 items-center justify-center rounded-[5px] bg-surface-raised font-mono text-[11px] leading-none ring-[1.5px] ring-canvas"
+                          classList={{ "-ml-1.5": i() > 0 }}
+                          style={{ color: project.color }}
+                          aria-hidden="true"
+                        >
+                          {project.sigil}
+                        </span>
+                      )}
+                    </For>
+                    <span class="ml-1.5 text-[10px] tabular-nums">{stackedProjects().length}</span>
+                    <Show when={stackWaiting()}>
+                      <span
+                        aria-hidden="true"
+                        class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-[2px] bg-warning"
+                      />
+                    </Show>
+                    <Show when={!stackWaiting() && stackUnread()}>
+                      <span
+                        aria-hidden="true"
+                        class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-success"
+                      />
+                    </Show>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuPortal>
+                    <DropdownMenuContent class="min-w-56">
+                      <For each={stackedProjects()}>
+                        {(project) => (
+                          <DropdownMenuItem
+                            onSelect={() => selectProject(project.slug)}
+                            data-testid={`project-stack-item-${project.slug}`}
+                          >
+                            <span
+                              class="w-4 text-center font-mono"
+                              style={{ color: project.color }}
+                            >
+                              {project.sigil}
+                            </span>
+                            <span class="min-w-0 flex-1 truncate">
+                              {project.name || project.slug}
+                            </span>
+                            <Show when={harnessCountsForProject(project.slug).waiting > 0}>
+                              <span class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-[2px] bg-warning" />
+                            </Show>
+                            <Show when={unreadCompletedForProject(project.slug) > 0}>
+                              <span class="h-1.5 w-1.5 shrink-0 rounded-[2px] bg-success" />
+                            </Show>
+                          </DropdownMenuItem>
+                        )}
+                      </For>
+                    </DropdownMenuContent>
+                  </DropdownMenuPortal>
+                </DropdownMenu>
+              </Show>
               <DropdownMenu>
                 <DropdownMenuTrigger
                   as={Button}
@@ -1258,45 +1158,12 @@ export const TopRow: Component = () => {
           </Scrollable>
         </div>
 
-        {/* RIGHT — search, broadcast status, and companion */}
+        {/* RIGHT — broadcast status, Doppel (app handles), spawn icons */}
         <div
           data-tauri-drag-region
           ref={(el) => (rightSectionRef = el)}
-          class="flex items-center gap-2 justify-self-end"
+          class="flex items-center gap-1.5 justify-self-end"
         >
-          {/* Separate the center filter nav from the search input so their
-              adjacent clock/search icons don't visually merge. */}
-          <div aria-hidden="true" class="h-4 w-px bg-border" />
-          {/* Inline search affordance — clicking or typing opens the spotlight */}
-          <div class="flex items-center gap-1.5 h-7 rounded-md bg-selected px-2 cursor-text transition-colors">
-            <SearchIcon class="size-3 shrink-0 text-muted-foreground/40" />
-            <input
-              ref={(el) => (topBarInputEl = el)}
-              type="text"
-              placeholder="type or press ⌘F"
-              data-testid="search-input-affordance"
-              class="w-36 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/40 focus:outline-none"
-              value={topBarSearchValue()}
-              onInput={(e) => {
-                const v = e.currentTarget.value;
-                setTopBarSearchValue(v);
-                setTopBarQuery(v);
-              }}
-              onBlur={() => {
-                topBarBlurTimer = setTimeout(() => {
-                  topBarBlurTimer = null;
-                  closeSpotlight();
-                }, 150);
-              }}
-              onFocus={() => {
-                if (topBarBlurTimer !== null) {
-                  clearTimeout(topBarBlurTimer);
-                  topBarBlurTimer = null;
-                }
-              }}
-            />
-          </div>
-
           {/* Synchronize input (broadcast) is toggled from the keymap; the
               chip only exists while it is ON so mirrored keystrokes are never
               invisible. Click turns it off. */}
@@ -1312,7 +1179,49 @@ export const TopRow: Component = () => {
               <span class="tabular-nums">{broadcastMemberIds().length}</span>
             </button>
           </Show>
-          <Doppel />
+          {/* Doppel holds the app's own handles: settings, shortcuts, and in
+              dev the onboarding replay. */}
+          <Doppel
+            actions={[
+              { label: "Settings", onSelect: () => openAppSettings() },
+              { label: "Keyboard shortcuts", onSelect: () => setKeymapSettingsOpen(true) },
+              ...(import.meta.env.DEV
+                ? [{ label: "Replay onboarding (dev)", onSelect: () => setPreviewOnboarding(true) }]
+                : []),
+            ]}
+          />
+          <div aria-hidden="true" class="mx-1 h-4 w-px shrink-0 bg-border" />
+          <For each={SPAWN_DEFS}>
+            {(def) => {
+              const Icon = HARNESS_ICONS[def.kind];
+              return (
+                <Tooltip>
+                  <TooltipTrigger
+                    as={Button}
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    class="h-7 w-7 text-muted-foreground hover:text-foreground"
+                    onClick={() => void spawn(def.kind)}
+                    aria-label={`Spawn ${def.label}`}
+                    data-testid={`spawn-${def.kind}`}
+                  >
+                    <Icon mono class="size-3.5" />
+                  </TooltipTrigger>
+                  <TooltipPortal>
+                    <TooltipContent>
+                      Spawn {def.label}
+                      <Show when={keymap.accelerator(def.action)}>
+                        <span class="ml-1 opacity-70">
+                          ({prettifyAccel(keymap.accelerator(def.action))})
+                        </span>
+                      </Show>
+                    </TooltipContent>
+                  </TooltipPortal>
+                </Tooltip>
+              );
+            }}
+          </For>
         </div>
       </header>
 

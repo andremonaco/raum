@@ -27,8 +27,6 @@ cva = "cva"
 clippy = "clippy"
 rustfmt = "rustfmt"
 taplo = "taplo"
-# Homebrew / macOS version symbols
-sur = "sur"
 
 [files]
 extend-exclude = [
@@ -38,11 +36,9 @@ extend-exclude = [
     "frontend/.vite/**",
     "frontend/coverage/**",
     "frontend/bun.lock",
-    "frontend/package-lock.json",
     "Cargo.lock",
     "*.svg",
     "*.png",
-    "*.ico",
     "*.icns",
     "frontend/src/lib/vscode-icons-subset.json",
     # Curated VSCode themes copied verbatim from `tm-themes`. Theme JSON

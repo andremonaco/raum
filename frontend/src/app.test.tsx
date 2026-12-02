@@ -1,13 +1,8 @@
-import { render, screen } from "@solidjs/testing-library";
 import { describe, it, expect } from "vitest";
-import App, { countRecoveredSessions } from "./app";
+import { countRecoveredSessions } from "./app";
 
-describe("App shell", () => {
-  it("mounts without crashing", () => {
-    render(() => <App />);
-    expect(screen.getByRole("banner")).toBeInTheDocument();
-  });
-});
+// The app shell itself mounts only once the native library loaded:
+// `components/native-library-error.test.tsx`.
 
 describe("countRecoveredSessions", () => {
   it("counts live sessions not placed into the hydrated layout", () => {
@@ -20,10 +15,10 @@ describe("countRecoveredSessions", () => {
     expect(countRecoveredSessions(placed, live)).toBe(2);
   });
 
-  it("ignores dead sessions — those route through the in-pane Recover overlay", () => {
+  it("counts dead sessions too, as the dock lists them", () => {
     const placed = new Set<string>();
     const live = [{ session_id: "alive" }, { session_id: "ghost", dead: true }];
-    expect(countRecoveredSessions(placed, live)).toBe(1);
+    expect(countRecoveredSessions(placed, live)).toBe(2);
   });
 
   it("returns 0 when every live session is already in the grid", () => {

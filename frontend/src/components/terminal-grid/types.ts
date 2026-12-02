@@ -1,5 +1,5 @@
 import { type AgentKind } from "../../lib/agentKind";
-import { type CellKind, type CellTab } from "../../stores/runtimeLayoutStore";
+import { type CellKind } from "../../stores/runtimeLayoutStore";
 
 // ---- cross-harness review -------------------------------------------------
 
@@ -36,15 +36,4 @@ export interface ReviewTetherPosition {
   reviewerCellId: string;
   reviewedCellId: string;
   key: string;
-}
-
-// ---- PaneHeader -----------------------------------------------------------
-
-export interface PaneHeaderProps {
-  cellId: string;
-  kind: string;
-  title: string | undefined;
-  tabs: CellTab[];
-  activeTabId: string;
-  isMaximized: boolean;
 }

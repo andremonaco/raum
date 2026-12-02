@@ -102,7 +102,6 @@ pub struct SessionRuntime {
     pub replier: Option<Arc<dyn PermissionReplier>>,
     /// Keep join-handles out of the public surface; hold them so
     /// abort-on-drop semantics fire when the registry entry is removed.
-    #[allow(dead_code)]
     pub channel_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
