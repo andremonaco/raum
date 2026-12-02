@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   DOPPEL_BODY_STROKE,
   DOPPEL_GROUND,
+  DOPPEL_LENS_RADIUS,
+  DOPPEL_LENS_STROKE,
   DOPPEL_LOOP_SECONDS,
   DOPPEL_MOOD_LOOP,
   DOPPEL_PING_SECONDS,
@@ -16,7 +18,24 @@ import {
   doppelReactionPose,
 } from "./doppelRig";
 
-const MOODS: DoppelMood[] = ["idle", "thinking", "attention", "asleep"];
+const MOODS: DoppelMood[] = [
+  "idle",
+  "thinking",
+  "attention",
+  "asleep",
+  "reading",
+  "searching",
+  "watching",
+];
+/** Moods that hold still between their movements (not `thinking`, which
+ *  always moves, nor `asleep`, which never does). */
+const HOLDING: DoppelMood[] = ["idle", "attention", "reading", "searching", "watching"];
+
+/** Samples of a mood over one loop. */
+const loopOf = (mood: DoppelMood, steps = 400) =>
+  Array.from({ length: steps }, (_, i) =>
+    doppelMoodPose(mood, (i / steps) * DOPPEL_MOOD_LOOP[mood]),
+  );
 
 /** Every number in a pose, rounded, so two poses compare as values. */
 const numbers = (pose: DoppelPose) =>
@@ -123,7 +142,7 @@ describe("doppelMoodPose", () => {
   });
 
   it("holds exactly still between its blinks and glances", () => {
-    for (const mood of ["idle", "attention"] as const) {
+    for (const mood of HOLDING) {
       const loop = DOPPEL_MOOD_LOOP[mood];
       let stillSpans = 0;
       for (let t = 0; t < loop; t += 0.05) {
@@ -149,6 +168,68 @@ describe("doppelMoodPose", () => {
         expect(doppelMoodPose(mood, t).hat.y, `${mood} at ${t}s`).toBeLessThan(DOPPEL_GROUND);
       }
     }
+  });
+
+  it("reads with its glasses on, word by word and line by line", () => {
+    const poses = loopOf("reading");
+    for (const pose of poses) expect(pose.prop).toMatchObject({ kind: "glasses", opacity: 1 });
+    // Along a line, then down to the next: the eyes cover both directions.
+    const dx = poses.map((p) => p.eyes.dx);
+    const dy = poses.map((p) => p.eyes.dy);
+    expect(Math.max(...dx) - Math.min(...dx)).toBeGreaterThan(2.5);
+    expect(new Set(dy.map((y) => y.toFixed(1))).size).toBeGreaterThanOrEqual(3);
+    // It reads left to right: within a line the eyes only ever hop rightwards.
+    for (let i = 1; i < poses.length; i++) {
+      if (poses[i]!.eyes.dy === poses[i - 1]!.eyes.dy) {
+        expect(poses[i]!.eyes.dx).toBeGreaterThanOrEqual(poses[i - 1]!.eyes.dx - 1e-9);
+      }
+    }
+    // Without motion it still wears them.
+    expect(doppelMoodRest("reading").prop.kind).toBe("glasses");
+  });
+
+  it("searches with a magnifier held up in its free arm, leaning in", () => {
+    const idle = doppelMoodRest("idle");
+    for (const pose of loopOf("searching")) {
+      expect(pose.prop).toMatchObject({ kind: "magnifier", opacity: 1 });
+      // The upper-left arm is raised, and the lens sits beyond its tip.
+      const [, arm] = pose.limbs;
+      expect(arm.y).toBeLessThan(idle.limbs[1].y);
+      expect(pose.prop.lens.y).toBeLessThan(arm.y);
+      expect(pose.prop.lens.x).toBeLessThan(arm.x);
+      expect(pose.frame.lean).toBeLessThan(0);
+      // Looking into it.
+      expect(pose.eyes.dx).toBeLessThan(-1.5);
+      expect(pose.eyes.dy).toBeLessThan(-1);
+      // Inside the cropped mark's view box (5 11 90 90), lens ring included.
+      const ring = DOPPEL_LENS_RADIUS + DOPPEL_LENS_STROKE / 2;
+      expect(pose.prop.lens.x - ring).toBeGreaterThan(5);
+      expect(pose.prop.lens.y - ring).toBeGreaterThan(11);
+    }
+    // It moves the glass from spot to spot.
+    const ys = loopOf("searching").map((p) => p.prop.lens.y);
+    expect(Math.max(...ys) - Math.min(...ys)).toBeGreaterThan(3);
+    expect(doppelMoodRest("searching").prop.kind).toBe("magnifier");
+  });
+
+  it("watches with a slow scan from one side to the other, empty-handed", () => {
+    const poses = loopOf("watching");
+    expect(Math.min(...poses.map((p) => p.eyes.dx))).toBeLessThan(-2);
+    expect(Math.max(...poses.map((p) => p.eyes.dx))).toBeGreaterThan(2);
+    // The scan itself is slow: the eyes take seconds to cross.
+    const crossing = poses.filter((p) => Math.abs(p.eyes.dx) < 2 && p.eyes.dx !== 0).length;
+    expect((crossing / poses.length) * DOPPEL_MOOD_LOOP.watching).toBeGreaterThan(1.5);
+    expect(doppelMoodRest("watching").eyes.dx).not.toBe(0);
+  });
+
+  it("carries a prop only while reading or searching", () => {
+    for (const mood of ["idle", "thinking", "attention", "asleep", "watching"] as const) {
+      expect(doppelMoodRest(mood).prop, mood).toMatchObject({ kind: "none", opacity: 0 });
+    }
+    // The lens always follows the free arm, so a magnifier put away goes with it.
+    const idle = doppelMoodRest("idle");
+    expect(idle.prop.lens.x).toBeLessThan(idle.limbs[1].x);
+    expect(idle.prop.lens.y).toBeLessThan(idle.limbs[1].y);
   });
 });
 
@@ -177,6 +258,19 @@ describe("doppelReactionPose", () => {
   it("plays the whole cap trick from the ping as the routine", () => {
     expect(doppelReactionPose("routine", 1).body).toBe(doppelPose(DOPPEL_PING_SECONDS + 1).body);
   });
+
+  it("sends an agent off: the free arm points out to the side, then settles", () => {
+    const rest = doppelMoodPose("idle", 0);
+    const pointing = doppelReactionPose("send", 0.6);
+    const [, arm] = pointing.limbs;
+    // Out to the left, about level with the body centre.
+    expect(arm.x).toBeLessThan(rest.limbs[1].x - 5);
+    expect(Math.abs(arm.y - pointing.center.y)).toBeLessThan(6);
+    expect(pointing.eyes.dx).toBeLessThan(-2);
+    const done = doppelReactionPose("send", DOPPEL_REACTION_SECONDS.send);
+    expect(done.body).toBe(rest.body);
+    expect(numbers(done)).toBe(numbers(rest));
+  });
 });
 
 describe("doppelBlend", () => {
@@ -191,5 +285,26 @@ describe("doppelBlend", () => {
     expect(mid.hat.rot).toBeCloseTo((a.hat.rot + b.hat.rot) / 2, 6);
     // The transform string follows the blended frame.
     expect(mid.body).toContain(`rotate(${mid.frame.lean.toFixed(2)}`);
+  });
+
+  it("fades a prop in and out, and puts one away before taking out the next", () => {
+    const idle = doppelMoodRest("idle");
+    const reading = doppelMoodRest("reading");
+    const searching = doppelMoodRest("searching");
+    expect(doppelBlend(idle, reading, 0.25).prop).toMatchObject({ kind: "glasses", opacity: 0.25 });
+    expect(doppelBlend(reading, idle, 0.25).prop).toMatchObject({ kind: "glasses", opacity: 0.75 });
+    expect(doppelBlend(reading, searching, 0.25).prop).toMatchObject({
+      kind: "glasses",
+      opacity: 0.5,
+    });
+    expect(doppelBlend(reading, searching, 0.5).prop.opacity).toBe(0);
+    expect(doppelBlend(reading, searching, 0.75).prop).toMatchObject({
+      kind: "magnifier",
+      opacity: 0.5,
+    });
+    // The lens travels with the arm while it fades.
+    const mid = doppelBlend(searching, idle, 0.5).prop.lens;
+    expect(mid.x).toBeCloseTo((searching.prop.lens.x + idle.prop.lens.x) / 2, 6);
+    expect(mid.rot).toBeCloseTo((searching.prop.lens.rot + idle.prop.lens.rot) / 2, 6);
   });
 });

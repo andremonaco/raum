@@ -25,7 +25,11 @@ import {
   openDoppelInbox,
   setDoppelBriefing,
 } from "../lib/doppel";
-import { doppelItem as item, doppelViewFixture as view } from "../lib/doppel.testkit";
+import {
+  doppelActivityFixture as activity,
+  doppelItem as item,
+  doppelViewFixture as view,
+} from "../lib/doppel.testkit";
 import { setSidebarHidden, sidebarHidden } from "../lib/sidebarVisibility";
 import { type ProjectListItem, setActiveProjectSlug, setProjects } from "../stores/projectStore";
 
@@ -99,6 +103,33 @@ describe("<Doppel> the face", () => {
     );
   });
 
+  it("wears what Doppel is doing, unless something new is waiting", () => {
+    __setDoppelViewForTests(view({ activity: [activity("studying")] }));
+    render(() => <Doppel />);
+    expect(trigger().dataset.presence).toBe("thinking");
+    expect(mood(trigger())).toBe("reading");
+    __setDoppelViewForTests(view({ activity: [activity("scouting", { detail: "tokio" })] }));
+    expect(mood(trigger())).toBe("searching");
+    expect(trigger().getAttribute("aria-label")).toBe("Doppel: researching tokio…");
+    __setDoppelViewForTests(view({ activity: [activity("probing")] }));
+    expect(mood(trigger())).toBe("watching");
+    __setDoppelViewForTests(view({ activity: [activity("answering")] }));
+    expect(mood(trigger())).toBe("thinking");
+    // Something new wins in the top row, so the count reads.
+    __setDoppelViewForTests(view({ unseen: 1, activity: [activity("studying")] }));
+    expect(mood(trigger())).toBe("attention");
+    expect(screen.getByTestId("doppel-unseen").textContent).toBe("1");
+  });
+
+  it("shows work in another project too", () => {
+    __setDoppelViewForTests(view());
+    __setDoppelViewForTests(view({ projectSlug: "q", activity: [activity("ideas")] }));
+    render(() => <Doppel />);
+    expect(mood(trigger())).toBe("searching");
+    // The line is about the active project.
+    expect(trigger().getAttribute("aria-label")).toBe("Doppel: all quiet");
+  });
+
   it("speaks for every visible project, not hidden ones", () => {
     setProjects([{ ...PROJECT }, { ...OTHER, hidden: true }]);
     __setDoppelViewForTests(view());
@@ -138,6 +169,58 @@ describe("<Doppel> the glance", () => {
     );
     // No fake ping: the face only reacts to what Doppel does.
     expect(within(glance).queryByText("Ping")).toBeNull();
+  });
+
+  it("shows what Doppel is doing under the figure, even with something new waiting", async () => {
+    __setDoppelViewForTests(
+      view({
+        unseen: 1,
+        items: [item({ title: "Fix the red CI" })],
+        activity: [
+          activity("studying", { detail: "reading 31 chats", startedAtMs: Date.now() - 12_000 }),
+        ],
+      }),
+    );
+    render(() => <Doppel />);
+    expect(mood(trigger())).toBe("attention");
+    await fireEvent.click(trigger());
+    const glance = await screen.findByTestId("doppel-glance");
+    expect(mood(glance)).toBe("reading");
+    // Elapsed from when it started (a slow run may tick once more).
+    expect(within(glance).getByTestId("doppel-activity").textContent).toMatch(
+      /^studying the project — reading 31 chats… · 1[23]s$/,
+    );
+    // Said once: the status line leaves it out.
+    expect(within(glance).getByTestId("doppel-status").textContent).toBe("Fix the red CI");
+    expect(trigger().getAttribute("aria-label")).toBe(
+      "Doppel: Fix the red CI · studying the project — reading 31 chats… (1 new)",
+    );
+  });
+
+  it("names the project when the work is in another one, and is quiet when there is none", async () => {
+    __setDoppelViewForTests(view());
+    __setDoppelViewForTests(
+      view({
+        projectSlug: "q",
+        activity: [activity("researching", { itemId: "x", startedAtMs: 0 })],
+      }),
+    );
+    render(() => <Doppel />);
+    await fireEvent.click(trigger());
+    const glance = await screen.findByTestId("doppel-glance");
+    expect(mood(glance)).toBe("searching");
+    // No start time known (an older backend): no elapsed time either.
+    expect(within(glance).getByTestId("doppel-activity").textContent).toBe(
+      "Other · investigating…",
+    );
+    closeDoppelInbox();
+    cleanup();
+    __resetDoppelForTests();
+    __setDoppelViewForTests(view());
+    render(() => <Doppel />);
+    await fireEvent.click(trigger());
+    await screen.findByTestId("doppel-glance");
+    expect(screen.queryByTestId("doppel-activity")).toBeNull();
   });
 
   it("leads with the single most important open card and its one action", async () => {

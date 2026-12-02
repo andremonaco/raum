@@ -9,6 +9,10 @@
  * redraws while something moves; between blinks it sleeps on a timer. With
  * `prefers-reduced-motion` it shows each mood as one still pose and skips
  * reactions. `still` forces that for marks too small to see motion on.
+ *
+ * Props are drawn the way the eyes are, never in colour: reading glasses in
+ * the face's sunken tone over the eyes, a magnifier stroked in the figure's
+ * own colour (and extruded with it) in the upper-left arm.
  */
 
 import {
@@ -29,9 +33,15 @@ import {
   DOPPEL_GROUND,
   DOPPEL_HAT_PATH,
   DOPPEL_HAT_STROKE,
+  DOPPEL_LENS_HANDLE,
+  DOPPEL_LENS_HANDLE_STROKE,
+  DOPPEL_LENS_RADIUS,
+  DOPPEL_LENS_STROKE,
   DOPPEL_REACTION_SECONDS,
   type DoppelMood,
   type DoppelPose,
+  type DoppelProp,
+  type DoppelPropKind,
   type DoppelReaction,
   doppelBlend,
   doppelMoodPose,
@@ -44,6 +54,13 @@ import { doppelReaction } from "../lib/doppel";
 
 const EYES = [40.6, 51.4] as const;
 const EYE_Y = 69;
+/** Reading glasses: a round rim around each eye, a bridge and two short
+ *  temples, all inside the body's silhouette so the sunken tone shows. */
+const GLASSES_RIM = 4.4;
+const GLASSES_STROKE = 1.5;
+const GLASSES_FRAME = "M45 68Q46 67.1 47 68M36.2 68.4L33.4 67.6M55.8 68.4L58.6 67.6";
+/** How far above the eyes the glasses start as they fade in. */
+const GLASSES_DROP = 4;
 /** How long a change of mood or the start and end of a reaction take to ease in. */
 const BLEND_MS = 280;
 
@@ -66,6 +83,17 @@ const hatTransform = (hat: DoppelPose["hat"]) =>
 const eyeTransform = (eyes: DoppelPose["eyes"], x: number) =>
   `translate(${(x + eyes.dx).toFixed(2)} ${(EYE_Y + eyes.dy).toFixed(2)}) ` +
   `scale(${eyes.size.toFixed(3)} ${(eyes.size * eyes.open).toFixed(3)})`;
+
+/** How much of `kind` shows in a pose: none unless it is the prop it holds. */
+const propOpacity = (prop: DoppelProp, kind: DoppelPropKind) =>
+  prop.kind === kind ? prop.opacity : 0;
+
+const lensTransform = (lens: DoppelProp["lens"]) =>
+  `translate(${lens.x.toFixed(2)} ${lens.y.toFixed(2)}) rotate(${lens.rot.toFixed(2)})`;
+
+/** The glasses come down onto the eyes as they fade in. */
+const glassesTransform = (shown: number) =>
+  `translate(0 ${(-(1 - shown) * GLASSES_DROP).toFixed(2)})`;
 
 const easeInOut = (u: number) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);
 
@@ -110,6 +138,8 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
   const eyes: SVGGElement[] = [];
   let bodyShadow: SVGEllipseElement | undefined;
   let hatShadow: SVGEllipseElement | undefined;
+  let glasses: SVGGElement | undefined;
+  let magnifier: SVGGElement | undefined;
 
   const apply = (pose: DoppelPose) => {
     if (!hat || !body || !face) return;
@@ -121,6 +151,13 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
       limbs[i]?.setAttribute("y2", tip.y.toFixed(2));
     });
     EYES.forEach((x, i) => eyes[i]?.setAttribute("transform", eyeTransform(pose.eyes, x)));
+    if (glasses && magnifier) {
+      const shown = propOpacity(pose.prop, "glasses");
+      glasses.setAttribute("opacity", shown.toFixed(3));
+      glasses.setAttribute("transform", glassesTransform(shown));
+      magnifier.setAttribute("opacity", propOpacity(pose.prop, "magnifier").toFixed(3));
+      magnifier.setAttribute("transform", lensTransform(pose.prop.lens));
+    }
     if (bodyShadow && hatShadow) {
       // Each shadow narrows and fades as its owner leaves the ground.
       bodyShadow.setAttribute("cx", pose.bodyShadow.x.toFixed(2));
@@ -267,6 +304,22 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
           >
             <path d={DOPPEL_HAT_PATH} />
           </g>
+          {/* The magnifier, before the body for the same reason: the arm tip
+              covers the end of its handle. */}
+          <g
+            ref={(el) => (magnifier = el)}
+            transform={lensTransform(first.prop.lens)}
+            opacity={propOpacity(first.prop, "magnifier")}
+          >
+            <circle r={DOPPEL_LENS_RADIUS} stroke-width={DOPPEL_LENS_STROKE} />
+            <line
+              x1={DOPPEL_LENS_HANDLE[0]}
+              y1={0}
+              x2={DOPPEL_LENS_HANDLE[1]}
+              y2={0}
+              stroke-width={DOPPEL_LENS_HANDLE_STROKE}
+            />
+          </g>
           <g ref={(el) => (body = el)} transform={first.body} stroke-width={DOPPEL_BODY_STROKE}>
             <For each={first.limbs}>
               {(tip, i) => (
@@ -322,6 +375,26 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
             </g>
           )}
         </For>
+        <g
+          ref={(el) => (glasses = el)}
+          opacity={propOpacity(first.prop, "glasses")}
+          transform={glassesTransform(propOpacity(first.prop, "glasses"))}
+          stroke="var(--surface-sunken)"
+          stroke-width={GLASSES_STROKE}
+        >
+          <For each={EYES}>
+            {(x) => (
+              <circle
+                cx={x}
+                cy={EYE_Y}
+                r={GLASSES_RIM}
+                fill="var(--surface-sunken)"
+                fill-opacity=".28"
+              />
+            )}
+          </For>
+          <path d={GLASSES_FRAME} />
+        </g>
       </g>
     </svg>
   );

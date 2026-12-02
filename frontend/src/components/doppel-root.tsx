@@ -6,8 +6,9 @@
  *     (the face speaks for all of them),
  *   • the `open-doppel` shortcut (opens the inbox with the cursor in the
  *     message box),
- *   • the face's reactions: it perks up when something urgent arrives and
- *     cheers when something was handled,
+ *   • the face's reactions: it perks up when something urgent arrives,
+ *     cheers when something was handled, and points an agent off when a fix
+ *     starts,
  *   • the arrival toast. It carries the card: the most pressing new item,
  *     its project and the one action the card recommends, plus "Open".
  *     Only risks and what sits in review, ship and operate interrupt;
@@ -395,11 +396,14 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
 export const DoppelRoot: Component = () => {
   onMount(() => void ensureDoppelListener());
 
-  // A fix Doppel started on its own runs in the background: say so once.
+  // Every fix the backend starts sends an agent off: the face points it on
+  // its way. One Doppel started on its own runs in the background, unasked:
+  // say so once.
   onMount(() => {
     let unlisten: (() => void) | undefined;
     let gone = false;
     void listenDoppelFixStarted((started) => {
+      doppelReact("send");
       if (!started.auto) return;
       void refreshDoppel(started.projectSlug).then(() =>
         toast(() => <DoppelFixToast started={started} toastId={FIX_TOAST_ID} />, {

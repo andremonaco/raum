@@ -2,18 +2,22 @@
  * Doppel's face: the x² in the top row, and the one way in.
  *
  * It speaks for every project Doppel watches. Its mood is Doppel's real
- * state: asleep when off or paused, looking around while a look runs, perked
- * up while something is new for you, calm when all is clear; it perks when
- * something urgent arrives and cheers when something was handled
- * (`doppelReact`). Next to it, the number of new things, the one coloured
- * mark Doppel puts in the chrome.
+ * state: asleep when off or paused, perked up while something is new for
+ * you, calm when all is clear, and while it works the posture of what it is
+ * doing (reading glasses while it studies a project, a magnifier while it
+ * researches, a slow scan while it checks the watches, looking around for a
+ * look). Something new wins here, so the count reads. It perks when
+ * something urgent arrives, cheers when something was handled and points an
+ * agent off when it starts a fix (`doppelReact`). Next to it, the number of
+ * new things, the one coloured mark Doppel puts in the chrome.
  *
- * Clicking it opens the glance: one status line, the single most important
- * open card with its one recommended action, the last "while you were away"
- * briefing, and "Open inbox". The inbox (`doppel-inbox.tsx`) opens in the
- * same popover, from there, from the `open-doppel` shortcut or from a toast.
- * The always-on parts (listener, shortcut, toasts, briefing, first look) live
- * in `DoppelRoot`.
+ * Clicking it opens the glance: the figure doing what Doppel is doing (even
+ * with something new waiting) with that said under it, one status line, the
+ * single most important open card with its one recommended action, the last
+ * "while you were away" briefing, and "Open inbox". The inbox
+ * (`doppel-inbox.tsx`) opens in the same popover, from there, from the
+ * `open-doppel` shortcut or from a toast. The always-on parts (listener,
+ * shortcut, toasts, briefing, first look) live in `DoppelRoot`.
  */
 
 import { Description, Title } from "@kobalte/core/popover";
@@ -32,11 +36,13 @@ import {
 
 import {
   DOPPEL_KIND_LABEL,
+  type DoppelActivityAt,
   type DoppelPresence,
   type DoppelView,
   closeDoppelInbox,
   doppelActionStarted,
   doppelActions,
+  doppelActivityPhrase,
   doppelBriefing,
   doppelBriefingSummary,
   doppelConsentRequests,
@@ -61,6 +67,7 @@ import {
   DOPPEL_TEXT_BUTTON,
   DoppelActionButton,
   DoppelBriefingView,
+  DoppelElapsed,
   DoppelIntro,
   DoppelPreviewTag,
 } from "./doppel-parts";
@@ -106,15 +113,19 @@ const DoppelOff: Component = () => (
 );
 
 /**
- * The glance: what Doppel would say if you asked "anything?". The status
- * line, the one card that matters most with its one recommended action (the
- * same action the inbox and toasts run), the last briefing, and the inbox.
+ * The glance: what Doppel would say if you asked "anything?". What it is
+ * doing right now, under the figure doing it; the status line (`line`, which
+ * then leaves that out); the one card that matters most with its one
+ * recommended action (the same action the inbox and toasts run); the last
+ * briefing; and the inbox.
  */
 export const DoppelGlance: Component<{
   watched: Watched[];
   activeSlug: string | undefined;
   presence: DoppelPresence;
   line: string;
+  /** The one thing Doppel is doing across projects, if anything. */
+  activity?: DoppelActivityAt | null;
 }> = (p) => {
   const [now, setNow] = createSignal(Date.now());
   const [hint, setHint] = createSignal<string | null>(null);
@@ -161,14 +172,44 @@ export const DoppelGlance: Component<{
     openDoppelInbox({
       scope: top() && top()!.view.projectSlug !== p.activeSlug ? "all" : "project",
     });
+  // Work in another project is said with that project's name.
+  const activityProject = () => {
+    const slug = p.activity?.projectSlug;
+    return slug && slug !== p.activeSlug && p.watched.length > 1
+      ? p.watched.find((w) => w.project.slug === slug)?.project.name
+      : undefined;
+  };
 
   return (
     <div class="w-72 max-w-[calc(100vw-16px)]" data-testid="doppel-glance">
-      <div
-        class="grid h-24 place-items-center overflow-hidden border-b border-border-subtle bg-canvas text-foreground"
-        aria-hidden="true"
-      >
-        <DoppelFigure class="w-[5.5rem]" depth={4} stage mood={doppelMood(p.presence)} reacts />
+      <div class="border-b border-border-subtle bg-canvas">
+        <div
+          class="grid h-24 place-items-center overflow-hidden text-foreground"
+          aria-hidden="true"
+        >
+          <DoppelFigure
+            class="w-[5.5rem]"
+            depth={4}
+            stage
+            mood={doppelMood(p.presence, p.activity ?? null, { activityFirst: true })}
+            reacts
+          />
+        </div>
+        <Show when={p.activity}>
+          {(a) => (
+            <p
+              class="-mt-1 truncate px-3 pb-1.5 text-center font-mono text-[10px] leading-snug text-muted-foreground"
+              data-testid="doppel-activity"
+            >
+              <Show when={activityProject()}>{(name) => <>{name()} · </>}</Show>
+              {doppelActivityPhrase(a())}
+              <Show when={a().startedAtMs > 0}>
+                {" · "}
+                <DoppelElapsed since={a().startedAtMs} />
+              </Show>
+            </p>
+          )}
+        </Show>
       </div>
 
       <div class="space-y-2 p-3">
@@ -348,6 +389,19 @@ export const Doppel: Component = () => {
   });
   const presence = (): DoppelPresence => overview()?.presence ?? "idle";
   const line = () => overview()?.line ?? "nothing to watch yet";
+  const activity = () => overview()?.activity ?? null;
+  // The glance says what Doppel is doing under its figure, so its status
+  // line leaves that out. Only worked out while the glance is showing.
+  const glanceLine = () => {
+    const list = watched();
+    return list.length > 0
+      ? doppelOverview(
+          list.map((w) => w.view),
+          activeProjectSlug(),
+          { activityApart: true },
+        ).line
+      : line();
+  };
   const unseen = () => overview()?.unseen ?? 0;
   // The count is said once: the status line often says it already.
   const label = () => {
@@ -383,7 +437,11 @@ export const Doppel: Component = () => {
         data-testid="doppel-trigger"
         data-presence={presence()}
       >
-        <DoppelFigure class="pointer-events-none size-5" mood={doppelMood(presence())} reacts />
+        <DoppelFigure
+          class="pointer-events-none size-5"
+          mood={doppelMood(presence(), activity())}
+          reacts
+        />
         <Show when={unseen() > 0}>
           <span
             class="font-mono text-[10px] leading-none tabular-nums text-info"
@@ -407,7 +465,8 @@ export const Doppel: Component = () => {
                 watched={watched()}
                 activeSlug={activeProjectSlug()}
                 presence={presence()}
-                line={line()}
+                line={glanceLine()}
+                activity={activity()}
               />
             }
           >

@@ -3,10 +3,12 @@
  * ("Open inbox"), the `open-doppel` shortcut or a toast:
  *
  *   Inbox  — pinned at the top, what needs you: the last "while you were
- *            away" briefing, requests (a health check Doppel would like to
- *            run) and cards (what nobody is handling, each with its evidence
- *            and labelled actions). Below it, in its own scroll region, the
- *            conversation, and the message box.
+ *            away" briefing, what Doppel set going ("Working for you": the
+ *            sessions it started and the investigations under way), requests
+ *            (a health check Doppel would like to run) and cards (what nobody
+ *            is handling, each with its evidence and labelled actions). Below
+ *            it, in its own scroll region, the conversation, and the message
+ *            box.
  *   Setup  — what it watches, your standing instructions, what it knows
  *            about the project, and what it may do on its own.
  *
@@ -39,6 +41,7 @@ import {
   type DoppelAction,
   type DoppelAutonomy,
   type DoppelDependabotMerge,
+  type DoppelDispatch,
   type DoppelItem,
   type DoppelProbe,
   type DoppelScope,
@@ -52,14 +55,22 @@ import {
   dismissDoppelItem,
   doppelActionStarted,
   doppelActions,
+  doppelActivity,
+  doppelActivityPhrase,
   doppelAge,
   doppelBriefing,
   doppelBriefingSummary,
   doppelClosedLabel,
   doppelConsentRequests,
+  doppelDispatchLine,
+  doppelDispatches,
   doppelDraft,
   doppelEvidenceUrl,
+  doppelFactGroups,
   doppelFooter,
+  doppelGettingToKnow,
+  doppelHydration,
+  doppelHydrationLine,
   doppelInline,
   doppelLaunchPrompt,
   doppelPresence,
@@ -113,6 +124,7 @@ import {
   DOPPEL_TEXT_BUTTON as TEXT_BUTTON,
   DoppelActionButton,
   DoppelBriefingView,
+  DoppelElapsed,
   DoppelFace,
   DoppelIntro,
   DoppelPreviewTag,
@@ -127,6 +139,8 @@ import {
 
 /** How long "Dismissed · Undo" stays in a card's place. */
 const UNDO_MS = 8_000;
+/** Facts a topic shows in "What it knows" before "show N more". */
+const FACTS_SHOWN = 3;
 
 const ICON_BUTTON =
   "flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-ring";
@@ -618,6 +632,98 @@ const ProbeRequest: Component<{
   </li>
 );
 
+/** One thing Doppel set going, in "Working for you": the harness it runs on
+ *  (the row's one coloured mark), what it is for, where it runs and where it
+ *  is at, and the way to watch it — or, for a headless investigation, how
+ *  long it has been at it. */
+const WorkingRow: Component<{
+  dispatch: DoppelDispatch;
+  view: DoppelView;
+  tag?: string;
+  onHint: (hint: string | null) => void;
+}> = (p) => {
+  const line = () => doppelDispatchLine(p.dispatch);
+  const session = () => p.dispatch.kind === "session";
+  // Investigations run on the stronger agent.
+  const harness = () =>
+    (session() ? p.dispatch.item?.claimedHarness : undefined) ??
+    p.view.strongHarness ??
+    p.view.harness ??
+    undefined;
+  const live = () => !session() || p.dispatch.item?.status === "claimed";
+  const pr = () => p.dispatch.item?.pr;
+  const show = () => {
+    const item = p.dispatch.item;
+    if (item && showDoppelSession(p.view.projectSlug, item)) return;
+    const where = item?.fixWorktree ? ` It worked in ${item.fixWorktree}.` : "";
+    p.onHint(`That session is no longer running.${where}`);
+  };
+  return (
+    <li
+      class="flex items-start gap-1 rounded px-1 py-1 hover:bg-hover"
+      data-testid="doppel-working-row"
+      data-kind={p.dispatch.kind}
+    >
+      <span class="flex size-4 shrink-0 items-center justify-center">
+        <Show when={harness()} keyed>
+          {(h) => <Dynamic component={HARNESS_ICONS[h]} class="size-3" />}
+        </Show>
+      </span>
+      <div class="min-w-0 flex-1">
+        <p class="truncate text-[11px] leading-4 text-foreground" title={line().title}>
+          {line().title}
+        </p>
+        <p class="flex min-w-0 items-center gap-1 font-mono text-[9px] text-muted-foreground">
+          <Show when={live()}>
+            <LoaderIcon class="size-2.5 shrink-0 motion-safe:animate-spin" />
+          </Show>
+          <span class="min-w-0 truncate" title={p.dispatch.item?.fixWorktree}>
+            <Show when={p.tag}>{p.tag} · </Show>
+            {[line().where, pr() ? null : line().state].filter(Boolean).join(" · ")}
+            <Show when={pr()}>
+              {(open) => (
+                <>
+                  {line().where ? " · " : ""}
+                  <button
+                    type="button"
+                    class="underline decoration-dotted underline-offset-2 hover:text-foreground focus-ring"
+                    title={`Open ${open().url}`}
+                    onClick={() => void openUrl(open().url).catch(() => undefined)}
+                  >
+                    {line().state}
+                  </button>
+                </>
+              )}
+            </Show>
+            <Show when={p.dispatch.auto}> · on its own</Show>
+          </span>
+        </p>
+      </div>
+      <Show
+        when={session()}
+        fallback={
+          <Show when={p.dispatch.startedAtMs > 0}>
+            <DoppelElapsed
+              since={p.dispatch.startedAtMs}
+              class="shrink-0 font-mono text-[9px] leading-4 tabular-nums text-muted-foreground"
+              testId="doppel-working-elapsed"
+            />
+          </Show>
+        }
+      >
+        <button
+          type="button"
+          class={QUIET_BUTTON}
+          title="Bring the session doing this into the grid"
+          onClick={show}
+        >
+          Show the session
+        </button>
+      </Show>
+    </li>
+  );
+};
+
 const AUTONOMY: { value: DoppelAutonomy; label: string }[] = [
   { value: "auto", label: "on its own" },
   { value: "ask", label: "when I click" },
@@ -634,6 +740,16 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
   const v = () => p.view;
   const slug = () => v().projectSlug;
   const k = () => v().knowledge;
+  const hydration = () => doppelHydration(k());
+  const factGroups = createMemo(() => doppelFactGroups(k().facts));
+  // Topics whose every fact is shown; the rest show their first few.
+  const [openTopics, setOpenTopics] = createSignal<ReadonlySet<string>>(new Set());
+  const toggleTopic = (topic: string) =>
+    setOpenTopics((cur) => {
+      const next = new Set(cur);
+      if (!next.delete(topic)) next.add(topic);
+      return next;
+    });
   const set = (patch: Partial<DoppelSettings>) => void configureDoppel(v(), patch);
 
   const mutedHere = (watch: string) => v().rules.find((r) => r.watch === watch);
@@ -849,92 +965,113 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
 
       <section data-testid="doppel-knowledge">
         <h3 class={SECTION_LABEL}>What it knows about this project</h3>
-        <Show
-          when={k().facts.length + k().probes.length > 0}
-          fallback={
-            <p class="mt-1 text-[10px] text-muted-foreground">
-              {k().lastStudyMs > 0
-                ? "It found nothing about how this project is deployed."
-                : "It has not studied this project yet."}
-            </p>
-          }
+        <p
+          class="mt-1 text-[10px] text-muted-foreground"
+          data-testid="doppel-hydration"
+          data-state={hydration().state}
         >
-          <ul class="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
-            <For each={k().facts}>
-              {(f) => (
-                <li class="flex items-start gap-1" data-testid="doppel-fact">
-                  <span class="min-w-0 flex-1 break-words">{f.text}</span>
+          {doppelHydrationLine(k(), now())}
+        </p>
+        <For each={factGroups()}>
+          {(group) => {
+            const open = () => openTopics().has(group.topic);
+            // Folding away a single fact saves nothing.
+            const folds = () => group.facts.length > FACTS_SHOWN + 1;
+            const shownFacts = () =>
+              folds() && !open() ? group.facts.slice(0, FACTS_SHOWN) : group.facts;
+            return (
+              <div class="mt-1.5" data-testid="doppel-fact-group" data-topic={group.topic}>
+                <h4 class={SECTION_LABEL}>{group.label}</h4>
+                <ul class="mt-0.5 space-y-0.5 text-[10px] text-muted-foreground">
+                  <For each={shownFacts()}>
+                    {(f) => (
+                      <li class="flex items-start gap-1" data-testid="doppel-fact">
+                        <span class="min-w-0 flex-1 break-words">{f.text}</span>
+                        <button
+                          type="button"
+                          class={QUIET_BUTTON}
+                          aria-label={`Forget: ${f.text}`}
+                          onClick={() => void forgetDoppelKnowledge(slug(), f.id)}
+                        >
+                          forget
+                        </button>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+                <Show when={folds()}>
                   <button
                     type="button"
-                    class={QUIET_BUTTON}
-                    aria-label={`Forget: ${f.text}`}
-                    onClick={() => void forgetDoppelKnowledge(slug(), f.id)}
+                    class={`mt-0.5 ${QUIET_BUTTON}`}
+                    aria-expanded={open()}
+                    data-testid="doppel-fact-more"
+                    onClick={() => toggleTopic(group.topic)}
                   >
-                    forget
+                    {open() ? "show fewer" : `show ${group.facts.length - FACTS_SHOWN} more`}
                   </button>
+                </Show>
+              </div>
+            );
+          }}
+        </For>
+        <Show when={k().probes.length > 0}>
+          <h4 class={`mt-2 ${SECTION_LABEL}`}>Health checks</h4>
+          <ul class="mt-1 space-y-1 text-[10px] text-muted-foreground">
+            <For each={k().probes}>
+              {(probe) => (
+                <li data-testid="doppel-probe" data-status={probe.status}>
+                  <div class="flex items-start gap-1">
+                    <button
+                      type="button"
+                      class="min-w-0 flex-1 text-left focus-ring"
+                      aria-expanded={shown() === probe.id}
+                      onClick={() => setShown((cur) => (cur === probe.id ? null : probe.id))}
+                    >
+                      <span class="block break-all font-mono text-[10px] text-foreground">
+                        {probe.command}
+                      </span>
+                      <span class="block">
+                        {probe.purpose}
+                        {probe.status === "proposed" && " · waiting for your answer"}
+                        {probe.status === "denied" && " · you said no"}
+                        {probe.status === "allowed" &&
+                          (probe.lastRunMs > 0
+                            ? probe.lastExit === 0
+                              ? " · last run fine"
+                              : ` · last run failed (exit ${probe.lastExit ?? "?"})`
+                            : " · runs soon")}
+                      </span>
+                    </button>
+                    <Show when={probe.status !== "allowed"}>
+                      <button
+                        type="button"
+                        class={TEXT_BUTTON}
+                        aria-label={`Allow health check: ${probe.command}`}
+                        onClick={() => void setDoppelProbe(slug(), probe.id, "allowed")}
+                      >
+                        Allow
+                      </button>
+                    </Show>
+                    <Show when={probe.status === "allowed"}>
+                      <button
+                        type="button"
+                        class={QUIET_BUTTON}
+                        aria-label={`Do not run: ${probe.command}`}
+                        onClick={() => void setDoppelProbe(slug(), probe.id, "denied")}
+                      >
+                        stop
+                      </button>
+                    </Show>
+                  </div>
+                  <Show when={shown() === probe.id && probe.lastOutput}>
+                    <pre class="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-sunken px-1 py-0.5 font-mono text-[9px]">
+                      {probe.lastOutput}
+                    </pre>
+                  </Show>
                 </li>
               )}
             </For>
           </ul>
-          <Show when={k().probes.length > 0}>
-            <h4 class={`mt-2 ${SECTION_LABEL}`}>Health checks</h4>
-            <ul class="mt-1 space-y-1 text-[10px] text-muted-foreground">
-              <For each={k().probes}>
-                {(probe) => (
-                  <li data-testid="doppel-probe" data-status={probe.status}>
-                    <div class="flex items-start gap-1">
-                      <button
-                        type="button"
-                        class="min-w-0 flex-1 text-left focus-ring"
-                        aria-expanded={shown() === probe.id}
-                        onClick={() => setShown((cur) => (cur === probe.id ? null : probe.id))}
-                      >
-                        <span class="block break-all font-mono text-[10px] text-foreground">
-                          {probe.command}
-                        </span>
-                        <span class="block">
-                          {probe.purpose}
-                          {probe.status === "proposed" && " · waiting for your answer"}
-                          {probe.status === "denied" && " · you said no"}
-                          {probe.status === "allowed" &&
-                            (probe.lastRunMs > 0
-                              ? probe.lastExit === 0
-                                ? " · last run fine"
-                                : ` · last run failed (exit ${probe.lastExit ?? "?"})`
-                              : " · runs soon")}
-                        </span>
-                      </button>
-                      <Show when={probe.status !== "allowed"}>
-                        <button
-                          type="button"
-                          class={TEXT_BUTTON}
-                          aria-label={`Allow health check: ${probe.command}`}
-                          onClick={() => void setDoppelProbe(slug(), probe.id, "allowed")}
-                        >
-                          Allow
-                        </button>
-                      </Show>
-                      <Show when={probe.status === "allowed"}>
-                        <button
-                          type="button"
-                          class={QUIET_BUTTON}
-                          aria-label={`Do not run: ${probe.command}`}
-                          onClick={() => void setDoppelProbe(slug(), probe.id, "denied")}
-                        >
-                          stop
-                        </button>
-                      </Show>
-                    </div>
-                    <Show when={shown() === probe.id && probe.lastOutput}>
-                      <pre class="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-surface-sunken px-1 py-0.5 font-mono text-[9px]">
-                        {probe.lastOutput}
-                      </pre>
-                    </Show>
-                  </li>
-                )}
-              </For>
-            </ul>
-          </Show>
         </Show>
         <div class="mt-1 flex gap-1">
           <input
@@ -961,8 +1098,8 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
           <button
             type="button"
             class={QUIET_BUTTON}
-            disabled={v().running}
-            title="Reads which commands were run in this project's sessions and its infrastructure files again"
+            disabled={v().running || hydration().state === "running"}
+            title="Reads this project's docs, the past chats of every harness and its infrastructure files again. Secret files are skipped and credentials removed, so nothing secret reaches the model."
             onClick={() =>
               void studyWithDoppel(slug()).then((skip) =>
                 p.onHint(skip ? doppelSkipLabel(skip) : null),
@@ -1182,6 +1319,13 @@ export const DoppelPanel: Component<{
   const consents = createMemo(() =>
     sources().flatMap((s) => doppelConsentRequests(s.view).map((source) => ({ source, ...s }))),
   );
+  // What Doppel set going: sessions it started, investigations under way.
+  const working = createMemo(() =>
+    sources().flatMap((s) => doppelDispatches(s.view).map((dispatch) => ({ dispatch, ...s }))),
+  );
+  /** What Doppel is doing for this project right now, as the thread says it. */
+  const busy = createMemo(() => doppelActivity(v()));
+  const gettingToKnow = createMemo(() => doppelGettingToKnow(v()));
   const stageCount = (s: DoppelStage) => cards().filter((c) => doppelStage(c.item) === s).length;
   const thread = createMemo(() =>
     sources()
@@ -1355,7 +1499,7 @@ export const DoppelPanel: Component<{
       data-testid="doppel-panel"
     >
       <header class="flex shrink-0 items-center gap-1.5 border-b border-border-subtle px-2 py-1.5">
-        <DoppelFace presence={doppelPresence(v())} />
+        <DoppelFace presence={doppelPresence(v())} activity={busy()} />
         <span class="text-[11px] text-foreground">Doppel</span>
         <DoppelPreviewTag />
         <span class="min-w-0 flex-1 truncate text-[10px] text-muted-foreground">
@@ -1511,6 +1655,24 @@ export const DoppelPanel: Component<{
             )}
           </For>
           <DoppelIntro slug={slug()} />
+          {/* What Doppel set going, above what waits for you. */}
+          <Show when={!stage() && working().length > 0}>
+            <section class="mb-1" data-testid="doppel-working">
+              <h3 class={`px-1 ${SECTION_LABEL}`}>Working for you</h3>
+              <ul>
+                <For each={working()}>
+                  {(w) => (
+                    <WorkingRow
+                      dispatch={w.dispatch}
+                      view={w.view}
+                      tag={scope() === "all" ? w.project.name : undefined}
+                      onHint={setHint}
+                    />
+                  )}
+                </For>
+              </ul>
+            </section>
+          </Show>
           <Show
             when={shown().length + requests().length + consents().length > 0}
             fallback={
@@ -1524,6 +1686,18 @@ export const DoppelPanel: Component<{
                 data-testid="doppel-empty"
               >
                 <Show when={!stage()} fallback={`Nothing open in ${stage()}.`}>
+                  {/* Still getting to know the project, or waiting to. */}
+                  <Show when={gettingToKnow()}>
+                    {(line) => (
+                      <span
+                        class="block"
+                        data-testid="doppel-getting-to-know"
+                        data-state={doppelHydration(v().knowledge).state}
+                      >
+                        {line()}
+                      </span>
+                    )}
+                  </Show>
                   {/* What "nothing" covers, and what Doppel could not see. */}
                   <span class="block" data-testid="doppel-receipt">
                     {receipt().line}
@@ -1709,10 +1883,15 @@ export const DoppelPanel: Component<{
                   </li>
                 )}
               </For>
-              <Show when={sending() || v().running}>
-                <li class="flex items-center gap-1 text-[10px] text-muted-foreground">
+              <Show when={sending() || busy()}>
+                <li
+                  class="flex items-center gap-1 text-[10px] text-muted-foreground"
+                  data-testid="doppel-thread-busy"
+                >
                   <LoaderIcon class="size-2.5 motion-safe:animate-spin" />
-                  {sending() ? "answering — this takes a few seconds…" : "checking…"}
+                  {sending() || !busy()
+                    ? "answering — this takes a few seconds…"
+                    : doppelActivityPhrase(busy()!)}
                 </li>
               </Show>
             </ol>

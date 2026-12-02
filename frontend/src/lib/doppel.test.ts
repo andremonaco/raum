@@ -72,9 +72,26 @@ import {
   openDoppelForProject,
   setDoppelSourceConsent,
   setDoppelSourceMuted,
+  type DoppelActivity,
+  doppelActivities,
+  doppelActivity,
+  doppelActivityMood,
+  doppelDispatchLine,
+  doppelDispatches,
+  doppelElapsed,
+  type DoppelFact,
+  doppelFactGroups,
+  doppelGettingToKnow,
+  doppelHydrationLine,
 } from "./doppel";
 import { setActiveProjectSlug } from "../stores/projectStore";
-import { NOW, doppelItem as item, doppelViewFixture as view } from "./doppel.testkit";
+import {
+  NOW,
+  doppelActivityFixture as activity,
+  doppelHydrationFixture as hydration,
+  doppelItem as item,
+  doppelViewFixture as view,
+} from "./doppel.testkit";
 
 const spawns = (): { detail: Record<string, unknown>[]; stop: () => void } => {
   const detail: Record<string, unknown>[] = [];
@@ -262,8 +279,183 @@ describe("presence and status", () => {
     expect(doppelStatusLine(view({ items: [item()] }))).toBe("1 open");
     expect(doppelStatusLine(view({ unseen: 3 }))).toBe("3 new");
     expect(doppelStatusLine(view({ running: true }))).toBe("checking…");
-    expect(doppelStatusLine(view({ researching: [""] }))).toBe("investigating…");
+    // An older backend's `researching`: a card's id, or "" for ideas.
+    expect(doppelStatusLine(view({ researching: ["ab12cd"] }))).toBe("investigating…");
+    expect(doppelStatusLine(view({ researching: [""] }))).toBe("looking for ideas…");
     expect(doppelStatusLine(view({ unseen: 2, running: true }))).toBe("2 new · checking…");
+  });
+
+  it("names what it is doing, with how far along it is", () => {
+    const busy = (...activity: DoppelActivity[]) => doppelStatusLine(view({ activity }));
+    expect(busy(activity("studying", { detail: "reading 31 chats" }))).toBe(
+      "studying the project — reading 31 chats…",
+    );
+    expect(busy(activity("scouting", { detail: "tokio" }))).toBe("researching tokio…");
+    expect(busy(activity("starting_fix", { itemId: "ab12cd" }))).toBe("starting a fix…");
+    expect(busy(activity("reflecting"))).toBe("thinking over how its reports landed…");
+    expect(busy(activity("probing"))).toBe("running health checks…");
+    expect(busy(activity("probing", { detail: "fly status" }))).toBe("running fly status…");
+    expect(busy(activity("merging", { detail: "#123" }))).toBe("merging dependency update #123…");
+    // The most telling one is said when several run at once.
+    expect(busy(activity("watching"), activity("answering"), activity("scouting"))).toBe(
+      "answering…",
+    );
+    // The activity list wins over the older flags once the backend sends it.
+    expect(doppelStatusLine(view({ running: true, activity: [activity("studying")] }))).toBe(
+      "studying the project…",
+    );
+  });
+});
+
+describe("what Doppel is doing", () => {
+  it("picks one activity by importance, the longest-running among equals", () => {
+    const pick = (...list: DoppelActivity[]) => doppelActivity(view({ activity: list }))?.kind;
+    expect(pick()).toBeUndefined();
+    expect(pick(activity("watching"), activity("starting_fix"), activity("studying"))).toBe(
+      "starting_fix",
+    );
+    expect(pick(activity("looking"), activity("studying"), activity("ideas"))).toBe("studying");
+    expect(pick(activity("answering"), activity("ideas"))).toBe("ideas");
+    expect(pick(activity("scouting"), activity("looking"))).toBe("looking");
+    expect(pick(activity("merging"), activity("reflecting"))).toBe("reflecting");
+    const older = activity("researching", { itemId: "old", startedAtMs: NOW - 5000 });
+    const newer = activity("ideas", { startedAtMs: NOW });
+    expect(doppelActivity(view({ activity: [newer, older] }))).toBe(older);
+  });
+
+  it("falls back to the older flags while the backend sends no activity", () => {
+    expect(doppelActivity(view())).toBeNull();
+    expect(doppelActivity(view({ activity: undefined, running: true }))?.kind).toBe("looking");
+    expect(doppelActivities(view({ researching: ["ab12cd", ""] }))).toEqual([
+      { kind: "researching", itemId: "ab12cd", auto: false, startedAtMs: 0 },
+      { kind: "ideas", auto: false, startedAtMs: 0 },
+    ]);
+    // Any work counts as busy for the face, not only a look.
+    expect(doppelPresence(view({ activity: [activity("watching")] }))).toBe("thinking");
+  });
+
+  it("says how long something has been running", () => {
+    expect(doppelElapsed(NOW - 12_400, NOW)).toBe("12s");
+    expect(doppelElapsed(NOW - 3 * 60_000, NOW)).toBe("3m");
+    expect(doppelElapsed(NOW - 2 * 3600_000, NOW)).toBe("2h");
+    expect(doppelElapsed(NOW + 500, NOW)).toBe("0s");
+  });
+
+  it("wears what it is doing: glasses, a magnifier, a scan, looking around", () => {
+    expect(doppelActivityMood("studying")).toBe("reading");
+    for (const kind of ["researching", "ideas", "scouting"] as const) {
+      expect(doppelActivityMood(kind), kind).toBe("searching");
+    }
+    for (const kind of ["watching", "probing", "merging"] as const) {
+      expect(doppelActivityMood(kind), kind).toBe("watching");
+    }
+    for (const kind of ["looking", "answering", "reflecting", "starting_fix"] as const) {
+      expect(doppelActivityMood(kind), kind).toBe("thinking");
+    }
+  });
+
+  it("lets something new win in the top row, the activity where you asked", () => {
+    const studying = activity("studying");
+    expect(doppelMood("thinking", studying)).toBe("reading");
+    expect(doppelMood("attention", studying)).toBe("attention");
+    expect(doppelMood("attention", studying, { activityFirst: true })).toBe("reading");
+    expect(doppelMood("attention", null, { activityFirst: true })).toBe("attention");
+    // Off is off, whatever was still running.
+    expect(doppelMood("off", studying, { activityFirst: true })).toBe("asleep");
+  });
+
+  it("carries the most important activity across projects into the overview", () => {
+    const here = view({ projectSlug: "a", activity: [activity("looking")] });
+    const there = view({ projectSlug: "b", activity: [activity("studying")] });
+    const off = view({ projectSlug: "c", enabled: false, activity: [activity("starting_fix")] });
+    const overview = doppelOverview([here, there, off], "a");
+    expect(overview.activity).toMatchObject({ kind: "studying", projectSlug: "b" });
+    expect(overview.presence).toBe("thinking");
+    expect(overview.line).toBe("checking…");
+    // Among equals the active project's comes first.
+    const alsoHere = view({ projectSlug: "a", activity: [activity("studying")] });
+    expect(doppelOverview([there, alsoHere], "a").activity?.projectSlug).toBe("a");
+    // Said on a line of its own, the status line leaves it out — but only
+    // when it is the active project's, which is the one the line is about.
+    expect(doppelOverview([alsoHere], "a", { activityApart: true }).line).toBe("all quiet");
+    expect(doppelOverview([here, there], "a", { activityApart: true }).line).toBe("checking…");
+  });
+
+  it("lists what it set going: sessions it started and investigations under way", () => {
+    const v = view({
+      items: [
+        item({
+          id: "work11",
+          title: "Working",
+          status: "claimed",
+          claimedBy: "s1",
+          dispatched: true,
+          dispatchedAtMs: NOW - 1000,
+          fixBranch: "doppel/work",
+          dispatchAuto: true,
+        }),
+        item({
+          id: "land11",
+          title: "Landed",
+          status: "landed",
+          claimedBy: "s2",
+          dispatched: true,
+          dispatchedAtMs: NOW - 9000,
+        }),
+        item({ id: "mine11", title: "Mine", status: "claimed", claimedBy: "s3" }),
+        item({ id: "open11", title: "Being investigated" }),
+      ],
+      closed: [
+        item({
+          id: "pr1111",
+          title: "Opened a PR",
+          status: "done",
+          claimedBy: "s4",
+          dispatched: true,
+          dispatchedAtMs: NOW - 5000,
+          pr: { number: 7, url: "https://x/7", state: "open", checks: "green" },
+        }),
+        item({
+          id: "merged",
+          status: "done",
+          claimedBy: "s5",
+          dispatched: true,
+          pr: { number: 8, url: "https://x/8", state: "merged", checks: "green" },
+        }),
+      ],
+      activity: [
+        activity("researching", { itemId: "open11", auto: true, startedAtMs: NOW - 2000 }),
+        activity("ideas", { startedAtMs: NOW - 500 }),
+        activity("looking"),
+      ],
+    });
+    const list = doppelDispatches(v);
+    // Running first (newest first), then what waits on a result.
+    expect(list.map((d) => d.item?.id ?? d.activity?.kind)).toEqual([
+      "ideas",
+      "work11",
+      "open11",
+      "pr1111",
+      "land11",
+    ]);
+    expect(list.map((d) => d.auto)).toEqual([false, true, true, false, false]);
+    expect(list.map(doppelDispatchLine)).toEqual([
+      { title: "Ideas for this project", where: "investigating", state: null },
+      { title: "Working", where: "doppel/work", state: "working" },
+      { title: "Being investigated", where: "investigating", state: null },
+      { title: "Opened a PR", where: null, state: "PR #7" },
+      { title: "Landed", where: null, state: "finished — checking the result" },
+    ]);
+    // An older backend's investigations are listed too.
+    expect(doppelDispatches(view({ researching: [""] }))).toEqual([
+      {
+        kind: "research",
+        activity: { kind: "ideas", auto: false, startedAtMs: 0 },
+        item: undefined,
+        auto: false,
+        startedAtMs: 0,
+      },
+    ]);
   });
 });
 
@@ -272,11 +464,17 @@ describe("one Doppel for every project", () => {
     const here = view({ projectSlug: "a" });
     const busy = view({ projectSlug: "b", running: true });
     const news = view({ projectSlug: "c", unseen: 2 });
-    expect(doppelOverview([here], "a")).toEqual({ presence: "idle", line: "all quiet", unseen: 0 });
+    expect(doppelOverview([here], "a")).toEqual({
+      presence: "idle",
+      line: "all quiet",
+      unseen: 0,
+      activity: null,
+    });
     expect(doppelOverview([here, news], "a")).toEqual({
       presence: "attention",
       line: "all quiet · 2 new in other projects",
       unseen: 2,
+      activity: null,
     });
     // News anywhere wins over work anywhere.
     expect(doppelOverview([here, news, busy], "a").presence).toBe("attention");
@@ -742,6 +940,117 @@ describe("doppelReceipt", () => {
       line: "All clear · checked pull requests, CI and issues 10m ago",
       blind: "Could not see: audits (cargo audit is not installed)",
     });
+  });
+});
+
+describe("getting to know the project", () => {
+  const line = (h: ReturnType<typeof hydration> | undefined) =>
+    doppelHydrationLine({ hydration: h }, NOW);
+
+  it("says in one sentence where it is, for every state", () => {
+    expect(line(hydration("pending"))).toBe("It has not studied this project yet.");
+    expect(line(hydration("waiting", { reason: "the plan is nearly used." }))).toBe(
+      "Waiting to study this project — the plan is nearly used.",
+    );
+    expect(line(hydration("waiting"))).toBe("Waiting to study this project.");
+    expect(line(hydration("running", { phase: "docs" }))).toBe(
+      "Studying this project — reading its docs…",
+    );
+    expect(line(hydration("running", { phase: "chats" }))).toBe(
+      "Studying this project — reading its chats…",
+    );
+    expect(line(hydration("running", { phase: "infra" }))).toBe(
+      "Studying this project — looking at where it runs…",
+    );
+    expect(line(hydration("running"))).toBe("Studying this project…");
+    expect(
+      line(
+        hydration("done", {
+          startedAtMs: NOW - 3 * 3_600_000,
+          finishedAtMs: NOW - 2 * 3_600_000,
+          sessionsRead: 31,
+          docsRead: 4,
+        }),
+      ),
+    ).toBe("Studied 2h ago · 31 chats · 4 docs");
+    expect(line(hydration("failed", { reason: "no harness is installed" }))).toBe(
+      "Could not study this project — no harness is installed. It will try again.",
+    );
+    expect(line(hydration("failed"))).toBe("Could not study this project. It will try again.");
+  });
+
+  it("says when it last studied, how much it read, and what it could not", () => {
+    expect(
+      line(hydration("done", { finishedAtMs: NOW - 20_000, sessionsRead: 1, docsRead: 1 })),
+    ).toBe("Studied just now · 1 chat · 1 doc");
+    expect(
+      line(
+        hydration("done", {
+          finishedAtMs: NOW - 3 * 86_400_000,
+          sessionsRead: 0,
+          docsRead: 2,
+          reason: "OpenCode sessions could not be read",
+        }),
+      ),
+    ).toBe("Studied 3d ago · 0 chats · 2 docs · OpenCode sessions could not be read");
+  });
+
+  it("reads an older backend that does not say as not studied yet", () => {
+    expect(line(undefined)).toBe("It has not studied this project yet.");
+    expect(
+      doppelGettingToKnow(view({ knowledge: { facts: [], probes: [], lastStudyMs: 0 } })),
+    ).toBe(null);
+  });
+
+  it("tells the empty inbox what it is reading, or why it waits", () => {
+    const at = (h: ReturnType<typeof hydration>, over: Parameters<typeof view>[0] = {}) =>
+      doppelGettingToKnow(
+        view({ knowledge: { facts: [], probes: [], lastStudyMs: 0, hydration: h }, ...over }),
+      );
+    expect(at(hydration("pending"))).toBe(null);
+    expect(at(hydration("done", { finishedAtMs: NOW }))).toBe(null);
+    expect(at(hydration("failed"))).toBe(null);
+    expect(at(hydration("running", { phase: "chats" }))).toBe(
+      "Getting to know this project — reading its chats…",
+    );
+    expect(at(hydration("running"))).toBe("Getting to know this project…");
+    expect(at(hydration("waiting", { reason: "no harness is installed" }))).toBe(
+      "Waiting to get to know this project — no harness is installed.",
+    );
+    // Before the backend says so, the studying activity tells.
+    expect(
+      at(hydration("pending"), {
+        activity: [activity("studying", { detail: "reading 31 chats" })],
+      }),
+    ).toBe("Getting to know this project — reading 31 chats…");
+    expect(at(hydration("pending"), { activity: [activity("looking")] })).toBe(null);
+  });
+
+  it("groups what it knows by topic, in a fixed order, other topics and notes last", () => {
+    const fact = (id: string, topic: string): DoppelFact => ({ id, topic, text: id, atMs: 1 });
+    const groups = doppelFactGroups([
+      fact("n1", "note"),
+      fact("d1", "deploy"),
+      fact("c1", "ci"),
+      fact("p1", "purpose"),
+      fact("d2", "Deploy"),
+      fact("x1", ""),
+      fact("v1", "variable"),
+      fact("s1", "state"),
+      fact("h1", "history"),
+      fact("o1", "on_call"),
+    ]);
+    expect(groups.map((g) => [g.label, g.facts.map((f) => f.id)])).toEqual([
+      ["What it is", ["p1"]],
+      ["Where things stand", ["s1"]],
+      ["History", ["h1"]],
+      ["Deployment", ["d1", "d2"]],
+      ["Variables it needs", ["v1"]],
+      ["Ci", ["c1"]],
+      ["On call", ["o1"]],
+      ["Notes", ["n1", "x1"]],
+    ]);
+    expect(doppelFactGroups([])).toEqual([]);
   });
 });
 

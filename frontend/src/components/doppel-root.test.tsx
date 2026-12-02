@@ -540,6 +540,20 @@ describe("<DoppelRoot> fixes Doppel starts on its own", () => {
     auto,
   });
 
+  it("points the agent on its way, clicked or on its own", async () => {
+    __setDoppelViewForTests(view({ items: [item()] }));
+    render(() => <DoppelRoot />);
+    await waitFor(() => expect(listeners.has("doppel-fix-started")).toBe(true));
+    expect(doppelReaction()).toBeNull();
+    listeners.get("doppel-fix-started")!({ payload: started(false) });
+    expect(doppelReaction()?.kind).toBe("send");
+    const first = doppelReaction();
+    listeners.get("doppel-fix-started")!({ payload: started(true) });
+    // A fresh reaction each time, so the second plays too.
+    expect(doppelReaction()).not.toBe(first);
+    expect(doppelReaction()?.kind).toBe("send");
+  });
+
   it("says so once, with the way to watch it; a clicked fix needs no toast", async () => {
     __setDoppelViewForTests(
       view({ items: [item({ status: "claimed", claimedBy: "raum-codex-7" })] }),

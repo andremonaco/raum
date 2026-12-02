@@ -1,17 +1,19 @@
 /**
  * Pieces every Doppel surface shares, so the inbox, the glance, the toasts
  * and onboarding never disagree: a card's action button (what it does, what
- * it costs, running it), the small face, the "Preview" tag, the one-time
- * introduction, and the "while you were away" briefing.
+ * it costs, running it), the small face, how long something has been
+ * running, the "Preview" tag, the one-time introduction, and the "while you
+ * were away" briefing.
  */
 
-import { type Component, For, Show, createSignal } from "solid-js";
+import { type Component, For, Show, createSignal, onCleanup } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import {
   DOPPEL_ACTION_COST,
   DOPPEL_ACTION_LABEL,
   type DoppelAction,
+  type DoppelActivity,
   type DoppelBriefing,
   type DoppelItem,
   type DoppelPresence,
@@ -22,6 +24,7 @@ import {
   doppelBriefingLines,
   doppelBriefingOpen,
   doppelBriefingWins,
+  doppelElapsed,
   doppelIntroRead,
   doppelMood,
   doppelView,
@@ -150,10 +153,15 @@ export function doppelLiveAction(
 /**
  * The small face that stands where a status dot would: one still pose per
  * presence (asleep when off or paused, looking up while it thinks, perked up
- * when something is new). Off is also dimmer, so it never relies on the
- * pose alone.
+ * when something is new), or, given `activity`, the pose of what Doppel is
+ * doing — that wins over something new here, since the status line next to
+ * it says both. Off is also dimmer, so it never relies on the pose alone.
  */
-export const DoppelFace: Component<{ presence: DoppelPresence; class?: string }> = (p) => (
+export const DoppelFace: Component<{
+  presence: DoppelPresence;
+  activity?: Pick<DoppelActivity, "kind"> | null;
+  class?: string;
+}> = (p) => (
   <span
     class="inline-flex shrink-0"
     classList={{
@@ -164,9 +172,25 @@ export const DoppelFace: Component<{ presence: DoppelPresence; class?: string }>
     data-presence={p.presence}
     aria-hidden="true"
   >
-    <DoppelFigure class={p.class ?? "size-3.5"} mood={doppelMood(p.presence)} still />
+    <DoppelFigure
+      class={p.class ?? "size-3.5"}
+      mood={doppelMood(p.presence, p.activity ?? null, { activityFirst: true })}
+      still
+    />
   </span>
 );
+
+/** How long something has been running, counting up every second. */
+export const DoppelElapsed: Component<{ since: number; class?: string; testId?: string }> = (p) => {
+  const [now, setNow] = createSignal(Date.now());
+  const timer = setInterval(() => setNow(Date.now()), 1000);
+  onCleanup(() => clearInterval(timer));
+  return (
+    <span class={p.class} data-testid={p.testId}>
+      {doppelElapsed(p.since, now())}
+    </span>
+  );
+};
 
 export const DoppelPreviewTag: Component = () => (
   <span

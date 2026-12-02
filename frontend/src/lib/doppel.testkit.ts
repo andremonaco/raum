@@ -1,7 +1,30 @@
 /** Fixtures shared by the Doppel unit tests. */
-import type { DoppelItem, DoppelView } from "./doppel";
+import type {
+  DoppelActivity,
+  DoppelActivityKind,
+  DoppelHydration,
+  DoppelItem,
+  DoppelView,
+} from "./doppel";
 
 export const NOW = 1_800_000_000_000;
+
+export const doppelHydrationFixture = (
+  state: DoppelHydration["state"] = "pending",
+  over: Partial<DoppelHydration> = {},
+): DoppelHydration => ({
+  state,
+  startedAtMs: 0,
+  finishedAtMs: 0,
+  sessionsRead: 0,
+  docsRead: 0,
+  ...over,
+});
+
+export const doppelActivityFixture = (
+  kind: DoppelActivityKind,
+  over: Partial<DoppelActivity> = {},
+): DoppelActivity => ({ kind, auto: false, startedAtMs: NOW, ...over });
 
 export const doppelItem = (over: Partial<DoppelItem> = {}): DoppelItem => ({
   id: "ab12cd",
@@ -21,6 +44,7 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
   enabled: true,
   paused: false,
   running: false,
+  activity: [],
   tempo: "active",
   planUsedPercent: null,
   backingOff: false,
@@ -47,7 +71,12 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
   tokensToday: 0,
   strongTokensToday: 0,
   dispatchedTokensToday: 0,
-  knowledge: { facts: [], probes: [], lastStudyMs: 0 },
+  knowledge: {
+    facts: [],
+    probes: [],
+    lastStudyMs: 0,
+    hydration: doppelHydrationFixture(),
+  },
   checkedAtMs: {},
   blind: {},
   lessons: [],

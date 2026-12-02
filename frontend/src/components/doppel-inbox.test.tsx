@@ -23,7 +23,12 @@ import {
   setDoppelBriefing,
   setDoppelDraft,
 } from "../lib/doppel";
-import { doppelItem as item, doppelViewFixture as view } from "../lib/doppel.testkit";
+import {
+  doppelActivityFixture as activity,
+  doppelHydrationFixture as hydration,
+  doppelItem as item,
+  doppelViewFixture as view,
+} from "../lib/doppel.testkit";
 import type { DoppelProjectConfig, DoppelSource } from "../lib/doppel";
 import type { ProjectListItem } from "../stores/projectStore";
 
@@ -342,6 +347,37 @@ describe("<DoppelPanel> inbox", () => {
       "Nothing yet — first check after the next heartbeat",
     );
     expect(screen.getByTestId("doppel-footer").textContent).toContain("claude-haiku-5-5");
+  });
+
+  it("says it is getting to know the project while it studies it, or why it waits", () => {
+    const knowing = (h: ReturnType<typeof hydration>, over: Parameters<typeof view>[0] = {}) =>
+      view({ knowledge: { facts: [], probes: [], lastStudyMs: 0, hydration: h }, ...over });
+    panel(knowing(hydration("running", { phase: "docs" })));
+    const line = screen.getByTestId("doppel-getting-to-know");
+    expect(line.textContent).toBe("Getting to know this project — reading its docs…");
+    expect(line.getAttribute("data-state")).toBe("running");
+    // What an empty inbox covers is still said under it.
+    expect(screen.getByTestId("doppel-receipt").textContent).toBe(
+      "Nothing yet — first check after the next heartbeat",
+    );
+    cleanup();
+    panel(knowing(hydration("waiting", { reason: "the plan is nearly used" })));
+    expect(screen.getByTestId("doppel-getting-to-know").textContent).toBe(
+      "Waiting to get to know this project — the plan is nearly used.",
+    );
+    cleanup();
+    panel(
+      knowing(hydration("pending"), {
+        running: true,
+        activity: [activity("studying", { detail: "reading 31 chats" })],
+      }),
+    );
+    expect(screen.getByTestId("doppel-getting-to-know").textContent).toBe(
+      "Getting to know this project — reading 31 chats…",
+    );
+    cleanup();
+    panel(knowing(hydration("done", { finishedAtMs: Date.now(), sessionsRead: 3 })));
+    expect(screen.queryByTestId("doppel-getting-to-know")).toBeNull();
   });
 
   it("labels cards by state and offers actions only on open ones", () => {
@@ -1077,6 +1113,108 @@ describe("<DoppelPanel> setup", () => {
     expect(called("doppel_study")).toEqual([{ projectSlug: "p" }]);
   });
 
+  it("says where it is in getting to know the project, and studies it once at a time", async () => {
+    const knowing = (h: ReturnType<typeof hydration>) =>
+      view({ knowledge: { facts: [], probes: [], lastStudyMs: 0, hydration: h } });
+    await setup(
+      knowing(
+        hydration("done", {
+          finishedAtMs: Date.now() - 2 * 3_600_000,
+          sessionsRead: 31,
+          docsRead: 4,
+        }),
+      ),
+    );
+    const line = screen.getByTestId("doppel-hydration");
+    expect(line.textContent).toBe("Studied 2h ago · 31 chats · 4 docs");
+    expect(line.getAttribute("data-state")).toBe("done");
+    const again = screen.getByText("study the project again") as HTMLButtonElement;
+    expect(again.disabled).toBe(false);
+    expect(again.title).toContain("docs, the past chats of every harness");
+    expect(again.title).toContain("nothing secret");
+
+    cleanup();
+    await setup(knowing(hydration("running", { phase: "chats" })));
+    expect(screen.getByTestId("doppel-hydration").textContent).toBe(
+      "Studying this project — reading its chats…",
+    );
+    expect((screen.getByText("study the project again") as HTMLButtonElement).disabled).toBe(true);
+
+    cleanup();
+    await setup(knowing(hydration("failed", { reason: "the harness timed out" })));
+    const failed = screen.getByTestId("doppel-hydration");
+    expect(failed.textContent).toBe(
+      "Could not study this project — the harness timed out. It will try again.",
+    );
+    // A failure is said, not coloured.
+    expect(failed.className).toContain("text-muted-foreground");
+    expect(failed.getAttribute("data-state")).toBe("failed");
+  });
+
+  it("groups what it knows by topic and folds long groups", async () => {
+    const fact = (id: string, topic: string) => ({ id, topic, text: `${topic} ${id}`, atMs: 1 });
+    await setup(
+      view({
+        knowledge: {
+          facts: [
+            fact("c1", "command"),
+            fact("n1", "note"),
+            fact("d1", "deploy"),
+            fact("s1", "stack"),
+            fact("c2", "command"),
+            fact("x1", "ci"),
+            fact("s2", "stack"),
+            fact("c3", "command"),
+            fact("s3", "stack"),
+            fact("p1", "purpose"),
+            fact("c4", "command"),
+            fact("s4", "stack"),
+            fact("c5", "command"),
+          ],
+          probes: [],
+          lastStudyMs: 0,
+          hydration: hydration("done", { finishedAtMs: Date.now() }),
+        },
+      }),
+    );
+    const groups = screen.getAllByTestId("doppel-fact-group");
+    expect(groups.map((g) => g.querySelector("h4")!.textContent)).toEqual([
+      "What it is",
+      "Stack",
+      "Commands",
+      "Deployment",
+      "Ci",
+      "Notes",
+    ]);
+    const facts = (g: HTMLElement) =>
+      within(g)
+        .getAllByTestId("doppel-fact")
+        .map((li) => li.querySelector("span")!.textContent);
+    // One fact too many is not worth a fold.
+    expect(facts(groups[1]!)).toEqual(["stack s1", "stack s2", "stack s3", "stack s4"]);
+    expect(within(groups[1]!).queryByTestId("doppel-fact-more")).toBeNull();
+
+    const commands = groups[2]!;
+    expect(facts(commands)).toEqual(["command c1", "command c2", "command c3"]);
+    const more = within(commands).getByTestId("doppel-fact-more");
+    expect(more.textContent).toBe("show 2 more");
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    await fireEvent.click(more);
+    expect(facts(commands)).toEqual([
+      "command c1",
+      "command c2",
+      "command c3",
+      "command c4",
+      "command c5",
+    ]);
+    expect(more.textContent).toBe("show fewer");
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    await fireEvent.click(screen.getByLabelText("Forget: command c5"));
+    expect(called("doppel_knowledge_forget")).toEqual([{ projectSlug: "p", id: "c5" }]);
+    await fireEvent.click(more);
+    expect(facts(commands)).toHaveLength(3);
+  });
+
   it("changes what Doppel may do, and says it applies everywhere", async () => {
     await setup();
     const settings = screen.getByTestId("doppel-settings");
@@ -1332,6 +1470,160 @@ describe("<DoppelPanel> setup: sources and project settings", () => {
     const el = await setup(view({ projectConfig: projectConfig({ local: false, repo: false }) }));
     expect(within(el).queryByTestId("doppel-project-settings")).toBeNull();
     expect(within(el).queryByTestId("doppel-setting-note")).toBeNull();
+  });
+});
+
+describe("<DoppelPanel> working for you", () => {
+  const fixing = item({
+    id: "fix111",
+    title: "Fix the retry path",
+    status: "claimed",
+    claimedBy: "raum-codex-1",
+    claimedHarness: "codex",
+    dispatched: true,
+    dispatchAuto: true,
+    dispatchedAtMs: Date.now() - 60_000,
+    fixBranch: "doppel/retry-1a2b",
+    fixWorktree: "/wt/retry",
+  });
+  const landed = item({
+    id: "land11",
+    title: "Bump the lockfile",
+    status: "landed",
+    claimedBy: "raum-claude-2",
+    dispatched: true,
+    dispatchedAtMs: Date.now() - 120_000,
+  });
+  const withPr = item({
+    id: "pr1111",
+    title: "Pin the action versions",
+    status: "done",
+    claimedBy: "raum-claude-3",
+    dispatched: true,
+    dispatchedAtMs: Date.now() - 180_000,
+    pr: { number: 42, url: "https://github.com/o/r/pull/42", state: "open", checks: "pending" },
+  });
+
+  it("is not there while Doppel has nothing under way", () => {
+    panel(view({ items: [item(), item({ id: "bbbbbb", status: "claimed", claimedBy: "s" })] }));
+    expect(screen.queryByTestId("doppel-working")).toBeNull();
+  });
+
+  it("lists the sessions it started and the investigations under way, above the cards", async () => {
+    panel(
+      view({
+        items: [fixing, landed, item({ id: "open11", title: "Is the cache safe?", kind: "risk" })],
+        closed: [withPr],
+        activity: [
+          activity("researching", {
+            itemId: "open11",
+            auto: true,
+            startedAtMs: Date.now() - 5_000,
+          }),
+          activity("ideas", { startedAtMs: Date.now() - 1_000 }),
+          activity("looking"),
+        ],
+      }),
+    );
+    const block = screen.getByTestId("doppel-working");
+    expect(block.textContent).toContain("Working for you");
+    // Above the cards.
+    const firstCard = screen.getAllByTestId("doppel-item")[0]!;
+    expect(
+      block.compareDocumentPosition(firstCard) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const rows = within(block).getAllByTestId("doppel-working-row");
+    // What is running first, newest first; then what waits on a result.
+    const text = rows.map((r) => r.textContent);
+    expect(text[0]).toMatch(/^Ideas for this projectinvestigating[12]s$/);
+    expect(text[1]).toMatch(/^Is the cache safe\?investigating · on its own[56]s$/);
+    expect(text[2]).toBe(
+      "Fix the retry pathdoppel/retry-1a2b · working · on its ownShow the session",
+    );
+    expect(text[3]).toBe("Bump the lockfilefinished — checking the resultShow the session");
+    expect(text[4]).toBe("Pin the action versionsPR #42Show the session");
+    // Each row leads with the harness it runs on.
+    for (const row of rows) expect(row.querySelector("svg")).toBeTruthy();
+    // A headless investigation has no session to show, only how long it has run.
+    expect(rows.map((r) => r.dataset.kind)).toEqual([
+      "research",
+      "research",
+      "session",
+      "session",
+      "session",
+    ]);
+    expect(within(rows[0]!).queryByText("Show the session")).toBeNull();
+    expect(within(rows[0]!).getByTestId("doppel-working-elapsed")).toBeTruthy();
+    // The pull request opens.
+    await fireEvent.click(within(rows[4]!).getByText("PR #42"));
+    expect(openUrl).toHaveBeenCalledWith("https://github.com/o/r/pull/42");
+  });
+
+  it("brings the session forward, and says where it worked once it is gone", async () => {
+    panel(view({ items: [fixing] }));
+    const row = screen.getByTestId("doppel-working-row");
+    await fireEvent.click(within(row).getByText("Show the session"));
+    expect(screen.getByTestId("doppel-hint").textContent).toContain(
+      "That session is no longer running. It worked in /wt/retry.",
+    );
+  });
+
+  it("names the project in the all-projects scope, and steps aside for a stage filter", async () => {
+    panel(view({ items: [item()] }), {
+      initialScope: "all",
+      others: [{ view: view({ projectSlug: "q", items: [fixing] }), project: OTHER }],
+    });
+    expect(screen.getByTestId("doppel-working-row").textContent).toContain(
+      "Other · doppel/retry-1a2b · working",
+    );
+    await fireEvent.click(
+      screen.getByTestId("doppel-lifecycle").querySelector('[data-stage="build"]')!,
+    );
+    expect(screen.queryByTestId("doppel-working")).toBeNull();
+  });
+
+  it("says in the thread what Doppel is doing, and wears it in the header", () => {
+    const thread = [{ seq: 1, atMs: 1, role: "doppel" as const, text: "hello" }];
+    panel(
+      view({
+        unseen: 1,
+        thread,
+        activity: [activity("studying", { detail: "reading 31 chats" })],
+      }),
+    );
+    expect(screen.getByTestId("doppel-thread-busy").textContent).toBe(
+      "studying the project — reading 31 chats…",
+    );
+    // The header's face shows the work even with something new waiting.
+    expect(
+      screen
+        .getByTestId("doppel-face")
+        .querySelector('[data-testid="doppel-figure"]')!
+        .getAttribute("data-mood"),
+    ).toBe("reading");
+    cleanup();
+    // An older backend only says a look runs.
+    panel(view({ thread, running: true }));
+    expect(screen.getByTestId("doppel-thread-busy").textContent).toBe("checking…");
+    cleanup();
+    panel(view({ thread }));
+    expect(screen.queryByTestId("doppel-thread-busy")).toBeNull();
+  });
+
+  it("keeps saying it is answering while a message is on its way", async () => {
+    let answer: () => void = () => {};
+    invoke.mockImplementation(async (cmd: unknown) =>
+      cmd === "doppel_send" ? new Promise<void>((r) => (answer = r)) : null,
+    );
+    panel(view({ thread: [{ seq: 1, atMs: 1, role: "doppel", text: "hello" }] }));
+    const box = screen.getByLabelText("Message Doppel");
+    await fireEvent.input(box, { target: { value: "why?" } });
+    await fireEvent.keyDown(box, { key: "Enter" });
+    expect(screen.getByTestId("doppel-thread-busy").textContent).toBe(
+      "answering — this takes a few seconds…",
+    );
+    answer();
+    await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
   });
 });
 
