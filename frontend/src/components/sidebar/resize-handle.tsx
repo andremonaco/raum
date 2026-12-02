@@ -7,12 +7,11 @@
  * once on drag-end (via `onCommit`).
  */
 
-import { Component, createSignal, onCleanup } from "solid-js";
+import { Component, onCleanup } from "solid-js";
 import { SIDEBAR_MAX_PX, SIDEBAR_MIN_PX } from "./constants";
 import type { ResizeHandleProps } from "./types";
 
 export const ResizeHandle: Component<ResizeHandleProps> = (handleProps) => {
-  const [isDragging, setIsDragging] = createSignal(false);
   let drag: { pointerId: number; startX: number; startWidth: number; width: number } | null = null;
   let frame: number | null = null;
 
@@ -25,7 +24,6 @@ export const ResizeHandle: Component<ResizeHandleProps> = (handleProps) => {
     const width = handleProps.getWidth();
     drag = { pointerId: ev.pointerId, startX: ev.clientX, startWidth: width, width };
     handleProps.onDragChange(true);
-    setIsDragging(true);
   };
 
   const onPointerMove = (ev: PointerEvent) => {
@@ -45,7 +43,6 @@ export const ResizeHandle: Component<ResizeHandleProps> = (handleProps) => {
     frame = null;
     handleProps.onChange(width);
     handleProps.onDragChange(false);
-    setIsDragging(false);
     if (commit) handleProps.onCommit(width);
   };
 
@@ -80,8 +77,7 @@ export const ResizeHandle: Component<ResizeHandleProps> = (handleProps) => {
       aria-valuenow={handleProps.getWidth()}
       title="Resize sidebar"
       tabIndex={0}
-      class="sidebar-resize-handle"
-      classList={{ "is-resizing": isDragging() }}
+      class="sidebar-resize-handle focus-ring"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}

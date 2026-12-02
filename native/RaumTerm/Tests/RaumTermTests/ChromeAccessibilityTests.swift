@@ -124,7 +124,10 @@ final class ChromeAccessibilityTests: XCTestCase {
     func testActiveSessionReadoutsAreAccessibleAndFollowTheSnapshot() throws {
         var snap = snapshot()
         let attribution = "Started by Doppel for: Update docs"
-        let usage = GridPaneUsage(text: "ctx 90%", tooltip: "context 90%", warning: true)
+        let usage = GridPaneUsage(
+            context: .init(percent: 90, tooltip: "Context window: 90% used", warning: true),
+            consumption: .init(percent: nil, tooltip: "Session usage: 12k tokens")
+        )
         snap.panes[1].doppelAttribution = attribution
         snap.panes[1].usage = usage
         grid.apply(snap)
@@ -132,15 +135,28 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(header.doppelMark.text, "x²")
         XCTAssertEqual(header.doppelMark.toolTip, attribution)
         XCTAssertTrue(header.doppelMark.isAccessibilityElement())
-        XCTAssertEqual(header.usageLabel.text, usage.text)
-        XCTAssertEqual(header.usageLabel.accessibilityLabel(), usage.tooltip)
-        XCTAssertEqual(header.usageLabel.color, GridPalette(snap.theme).stateWaiting)
-        XCTAssertLessThanOrEqual(header.usageLabel.frame.maxX, header.doppelMark.frame.minX)
+        XCTAssertEqual(header.contextRing.toolTip, usage.context.tooltip)
+        XCTAssertEqual(header.contextRing.accessibilityLabel(), usage.context.tooltip)
+        XCTAssertEqual(header.contextRing.color, GridPalette(snap.theme).stateWaiting)
+        XCTAssertEqual(header.usageMeter.toolTip, usage.consumption.tooltip)
+        XCTAssertEqual(header.usageMeter.accessibilityLabel(), usage.consumption.tooltip)
+        XCTAssertTrue(header.contextRing.isAccessibilityElement())
+        XCTAssertTrue(header.usageMeter.isAccessibilityElement())
+        XCTAssertLessThanOrEqual(header.contextRing.frame.maxX, header.usageMeter.frame.minX)
+        XCTAssertLessThanOrEqual(header.usageMeter.frame.maxX, header.doppelMark.frame.minX)
+        for indicator in [header.contextRing, header.usageMeter] {
+            let point = CGPoint(x: indicator.bounds.midX, y: indicator.bounds.midY)
+            XCTAssertTrue(
+                grid.hitTest(indicator.convert(point, to: host)) === indicator,
+                "The pointer reaches each indicator's own tooltip"
+            )
+        }
 
         snap.panes[1].spotlight = true
         grid.apply(snap)
         XCTAssertTrue(header.doppelMark.isHidden)
-        XCTAssertTrue(header.usageLabel.isHidden)
+        XCTAssertTrue(header.contextRing.isHidden)
+        XCTAssertTrue(header.usageMeter.isHidden)
     }
 
     func testPanesAreGroupsNamedByTheirActiveTab() throws {

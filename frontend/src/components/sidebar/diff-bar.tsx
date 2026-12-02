@@ -1,14 +1,14 @@
 /**
  * Monochrome diffstat bar: one bright segment for insertions, one dim segment
- * for deletions, split in proportion. The numbers replace the bar while it —
- * or an ancestor carrying `diff-bar-host` — is hovered (see `.diff-bar` in
- * `styles.css`), so a quiet row stays a shape until someone asks for figures.
+ * for deletions, split in proportion. By default, hovering or focusing the
+ * host can reveal the numbers inline. The tooltip always gives the counts.
  *
  * Renders nothing when there is no churn.
  */
 
 import { Component, Show, createMemo } from "solid-js";
 
+import { GitBranchIcon } from "../icons/git-branch";
 import { Hint } from "../ui/hint";
 
 /** Narrowest a non-empty segment may get, so a 1-line change stays visible. */
@@ -38,17 +38,32 @@ export const DiffBar: Component<{
   width?: number;
   /** What the churn is of, for the tooltip: "Uncommitted changes". */
   label: string;
+  /** Keep the bar visible and show exact counts in a compact tooltip. */
+  tooltipOnly?: boolean;
   class?: string;
 }> = (props) => {
   const segments = createMemo(() =>
     diffBarSegments(props.insertions, props.deletions, (props.width ?? 28) - 2),
   );
-  const figures = () => `+${props.insertions} −${props.deletions}`;
+  const details = () => `${props.label}: ${props.insertions} added, ${props.deletions} removed`;
   return (
     <Show when={props.insertions > 0 || props.deletions > 0}>
       <Hint
-        label={`${props.label}: ${props.insertions} added, ${props.deletions} removed`}
-        class={`diff-bar font-mono text-[10px] tabular-nums text-foreground-subtle ${props.class ?? ""}`}
+        label={
+          <Show when={props.tooltipOnly} fallback={details()}>
+            <span class="sr-only">{details()}</span>
+            <span
+              class="inline-flex items-center gap-1.5 whitespace-nowrap font-mono tabular-nums"
+              aria-hidden="true"
+            >
+              <GitBranchIcon class="size-3 shrink-0 text-muted-foreground" />
+              <span>
+                +{props.insertions} −{props.deletions}
+              </span>
+            </span>
+          </Show>
+        }
+        class={`diff-bar ${props.tooltipOnly ? "" : "diff-bar-reveal"} font-mono text-[10px] tabular-nums text-foreground-subtle ${props.class ?? ""}`}
       >
         <span class="diff-bar-track" aria-hidden="true">
           <Show when={segments().ins > 0}>
@@ -58,7 +73,11 @@ export const DiffBar: Component<{
             <i class="bg-foreground/30" style={{ width: `${segments().del}px` }} />
           </Show>
         </span>
-        <span class="diff-bar-nums">{figures()}</span>
+        <Show when={!props.tooltipOnly}>
+          <span class="diff-bar-nums">
+            +{props.insertions} −{props.deletions}
+          </span>
+        </Show>
       </Hint>
     </Show>
   );

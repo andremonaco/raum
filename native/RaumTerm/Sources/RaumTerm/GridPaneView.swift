@@ -47,6 +47,7 @@ final class GridPaneView: GridBaseView {
     private let clipView = GridBaseView(frame: .zero)
     let headerView = HeaderView(frame: .zero)
     let bodyView = GridBaseView(frame: .zero)
+    let scrollToBottomButton = GlyphButton(glyph: .scrollToBottom, cornerRadius: 6)
     private let borderView = PassiveView(frame: .zero)
     /// Files over the pane: the dimmed body (`brightness(.46)`).
     private let bodyDim = PassiveView(frame: .zero)
@@ -149,6 +150,11 @@ final class GridPaneView: GridBaseView {
         addSubview(clipView)
         clipView.addSubview(bodyView)
         clipView.addSubview(bodyTint)
+        scrollToBottomButton.name = "Scroll to bottom"
+        scrollToBottomButton.glyphSize = 14
+        scrollToBottomButton.layer?.borderWidth = 1
+        scrollToBottomButton.isHidden = true
+        clipView.addSubview(scrollToBottomButton)
         clipView.addSubview(bodyDim)
         clipView.addSubview(dragBody)
         clipView.addSubview(headerView)
@@ -213,6 +219,15 @@ final class GridPaneView: GridBaseView {
         bodyDim.layer?.backgroundColor = RGBA(0, 0, 0, 0.54).cgColor
         bodyTint.isHidden = !reviewLinked
         bodyTint.layer?.backgroundColor = palette.headerText.withAlpha(0.03).cgColor
+
+        scrollToBottomButton.colors = ButtonColors(
+            glyph: palette.headerTextMuted,
+            hoverGlyph: palette.headerText,
+            hoverBackground: palette.tabActive.over(palette.pane),
+            background: palette.tabIdle.over(palette.pane)
+        )
+        scrollToBottomButton.layer?.borderColor = palette.headerText.withAlpha(0.14).cgColor
+        scrollToBottomButton.transitionDuration = palette.motion.controls.duration
 
         // `background: var(--terminal-bg)`, the snapshot's `pane`; the logo
         // keeps its brand colours (42 %).
@@ -641,6 +656,13 @@ final class GridPaneView: GridBaseView {
         headerView.layoutContents(size: header.size, animated: false)
         place(headerVeil, header, animated: false)
         place(bodyView, body, animated: false)
+        let buttonSize: CGFloat = 28
+        let buttonInset: CGFloat = 10
+        let buttonFrame = CGRect(
+            x: body.maxX - buttonSize - buttonInset, y: body.maxY - buttonSize - buttonInset,
+            width: buttonSize, height: buttonSize
+        )
+        place(scrollToBottomButton, body.contains(buttonFrame) ? buttonFrame : .zero, animated: false)
         place(bodyVeil, body, animated: false)
         place(bodyTint, chromeBody, animated: false)
         place(bodyDim, body, animated: false)
@@ -671,6 +693,7 @@ final class GridPaneView: GridBaseView {
         guard shown, !isHidden, alphaValue > 0.5 else { return nil }
         guard let hit = super.hitTest(point) else { return nil }
         if hit.isDescendant(of: headerView) { return hit }
+        if hit === scrollToBottomButton { return hasNativeBody && !mock ? hit : nil }
         if hasNativeBody, hit.isDescendant(of: bodyView), !hit.isHidden { return hit }
         return nil
     }

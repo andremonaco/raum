@@ -1,17 +1,12 @@
 import AppKit
 
-/// A resize handle along one pane edge. Its grip lights on hover or drag.
+/// A resize handle along one pane edge, indicated by the resize cursor.
 /// Dragging reports the split's new position; double-click equalizes it.
 /// One handle per split represents it as a splitter in VoiceOver.
 @MainActor
 final class GridDividerView: GridBaseView {
     private(set) var model: GridDivider
-    private let grip = CALayer()
-    private var palette: GridPalette?
-    private var side: DividerEdgeSide = .leading
     private(set) var representsSplit = false
-    private var hovered = false
-    private var dragging = false
     /// Where a drag began: pointer in window coordinates, divider rect then.
     private var dragStart: (pointer: CGPoint, rect: LayoutRect)?
     var shown = false
@@ -25,22 +20,16 @@ final class GridDividerView: GridBaseView {
         self.model = model
         super.init(frame: .zero)
         setAccessibilityRole(.splitter)
-        grip.cornerRadius = 0.75
-        grip.shadowOffset = .zero
-        layer?.addSublayer(grip)
         addTrackingArea(NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect],
             owner: self
         ))
     }
 
-    func configure(model: GridDivider, side: DividerEdgeSide, representsSplit: Bool, palette: GridPalette) {
+    func configure(model: GridDivider, representsSplit: Bool) {
         self.model = model
-        self.side = side
         self.representsSplit = representsSplit
-        self.palette = palette
-        updateGrip(animated: false)
     }
 
     // MARK: Accessibility
@@ -76,34 +65,8 @@ final class GridDividerView: GridBaseView {
         return true
     }
 
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        updateGrip(animated: false)
-    }
-
     private var cursor: NSCursor {
         model.orientation == .vertical ? .resizeLeftRight : .resizeUpDown
-    }
-
-    private func updateGrip(animated: Bool) {
-        guard let palette else { return }
-        let lit = hovered || dragging
-        let color: RGBA = dragging
-            ? palette.accent.withAlpha(0.95)
-            : palette.accent.withAlpha(hovered ? 0.7 : 0)
-        CATransaction.begin()
-        if animated {
-            CATransaction.setAnimationDuration(0.22)
-            CATransaction.setAnimationTimingFunction(motionEase)
-        } else {
-            CATransaction.setDisableActions(true)
-        }
-        grip.frame = DividerGrip.rect(in: bounds.size, orientation: model.orientation, side: side, expanded: lit)
-        grip.backgroundColor = color.cgColor
-        grip.shadowColor = palette.accent.cgColor
-        grip.shadowOpacity = lit ? (dragging ? 0.6 : 0.45) : 0
-        grip.shadowRadius = dragging ? 5 : 3
-        CATransaction.commit()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -114,33 +77,13 @@ final class GridDividerView: GridBaseView {
         if isInteractive { cursor.set() }
     }
 
-    /// Forget the pointer: a divider hidden or stepped aside under it never
-    /// hears it leave, and must not come back lit.
-    func resetHover() {
-        guard hovered || dragging else { return }
-        hovered = false
-        dragging = false
+    func cancelResize() {
         dragStart = nil
-        updateGrip(animated: false)
     }
 
     override func viewDidHide() {
         super.viewDidHide()
-        resetHover()
-    }
-
-    /// Whether the grip is lit (inspection for tests).
-    var isLit: Bool { hovered || dragging }
-
-    override func mouseEntered(with _: NSEvent) {
-        guard isInteractive else { return }
-        hovered = true
-        updateGrip(animated: true)
-    }
-
-    override func mouseExited(with _: NSEvent) {
-        hovered = false
-        updateGrip(animated: true)
+        cancelResize()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -150,9 +93,7 @@ final class GridDividerView: GridBaseView {
             return
         }
         dragStart = (event.locationInWindow, model.rect)
-        dragging = true
         cursor.set()
-        updateGrip(animated: true)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -170,8 +111,6 @@ final class GridDividerView: GridBaseView {
     }
 
     override func mouseUp(with _: NSEvent) {
-        dragStart = nil
-        dragging = false
-        updateGrip(animated: true)
+        cancelResize()
     }
 }

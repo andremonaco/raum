@@ -90,7 +90,7 @@ enum GridGlyphs {
     // MARK: Chrome glyphs
 
     enum Chrome {
-        case plus, minus, maximize, restore, close, review
+        case plus, minus, maximize, restore, close, review, scrollToBottom
     }
 
     /// Strokes `glyph` (authored in a 12×12 viewBox, y down) into `rect` of a
@@ -123,6 +123,12 @@ enum GridGlyphs {
         case .close:
             path.move(to: point(3, 3)); path.line(to: point(9, 9))
             path.move(to: point(9, 3)); path.line(to: point(3, 9))
+            path.lineCapStyle = .round
+        case .scrollToBottom:
+            path.move(to: point(6, 1)); path.line(to: point(6, 7.5))
+            path.move(to: point(3, 4.5)); path.line(to: point(6, 7.5)); path.line(to: point(9, 4.5))
+            path.move(to: point(2.5, 11)); path.line(to: point(9.5, 11))
+            path.lineJoinStyle = .round
             path.lineCapStyle = .round
         case .review:
             // The lids: two arcs meeting at the corners of the eye.

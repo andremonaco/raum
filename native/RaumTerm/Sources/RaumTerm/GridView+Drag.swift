@@ -1111,14 +1111,13 @@ extension GridView {
         }
     }
 
-    /// Dividers step aside while a pane is dragged. A divider under
-    /// the pointer forgets it, so it never comes back lit.
+    /// Divider hit areas step aside while a pane is dragged.
     func setDividersDimmed(_ dimmed: Bool, animated: Bool, force: Bool = false) {
         guard dimmed != dividersDimmed || force else { return }
         dividersDimmed = dimmed
         let target: CGFloat = dimmed ? 0 : 1
         for view in dividers.values where view.shown {
-            if dimmed { view.resetHover() }
+            if dimmed { view.cancelResize() }
             fade(view, to: target, duration: animated ? 0.15 : 0, timing: cssEaseOut)
         }
     }

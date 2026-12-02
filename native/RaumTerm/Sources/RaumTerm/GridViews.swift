@@ -88,8 +88,7 @@ func animateLayer(
     layer.add(animation, forKey: "raum.\(keyPath)")
 }
 
-/// `--motion-ease`, the app's curve for hover chips, used for the divider
-/// grip (pane motion uses `--pane-ease`, `PaneMotion`).
+/// `--motion-ease`, the app's curve for hover chips.
 let motionEase = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
 
 // MARK: - Label
@@ -153,10 +152,100 @@ final class LabelView: PassiveView {
     }
 }
 
+// MARK: - Usage indicators
+
+@MainActor
+final class UsageIndicatorView: GridBaseView {
+    enum Style {
+        case ring, meter
+    }
+
+    static let width: CGFloat = 18
+    private let style: Style
+    private var indicator: GridPaneUsage.Indicator?
+    private(set) var color: RGBA = .white
+
+    init(_ style: Style) {
+        self.style = style
+        super.init(frame: .zero)
+        isHidden = true
+        setAccessibilityRole(.staticText)
+    }
+
+    func configure(_ indicator: GridPaneUsage.Indicator?, palette: GridPalette) {
+        let color = indicator?.warning == true ? palette.stateWaiting : palette.headerTextMuted
+        guard indicator != self.indicator || color != self.color else { return }
+        self.indicator = indicator
+        self.color = color
+        toolTip = indicator?.tooltip
+        setAccessibilityLabel(indicator?.tooltip)
+        needsDisplay = true
+    }
+
+    // AppKit needs each indicator in the hit test to find its tooltip.
+    // Clicks, drags and scrolling still belong to the header.
+    override func mouseDown(with event: NSEvent) { superview?.mouseDown(with: event) }
+    override func mouseDragged(with event: NSEvent) { superview?.mouseDragged(with: event) }
+    override func mouseUp(with event: NSEvent) { superview?.mouseUp(with: event) }
+    override func rightMouseDown(with event: NSEvent) { superview?.rightMouseDown(with: event) }
+    override func scrollWheel(with event: NSEvent) { superview?.scrollWheel(with: event) }
+
+    override func draw(_: NSRect) {
+        guard let indicator, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let progress = indicator.percent.map { CGFloat(min(max($0 / 100, 0), 1)) }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let track = color.withAlpha(0.35).cgColor
+        switch style {
+        case .ring:
+            let radius: CGFloat = 5
+            ctx.setLineWidth(1.5)
+            ctx.setLineCap(.round)
+            ctx.setStrokeColor(track)
+            ctx.strokeEllipse(in: CGRect(
+                x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2
+            ))
+            if let progress, progress > 0 {
+                ctx.setStrokeColor(color.cgColor)
+                ctx.addArc(center: center, radius: radius, startAngle: -.pi / 2,
+                           endAngle: -.pi / 2 + 2 * .pi * progress, clockwise: false)
+                ctx.strokePath()
+            } else if progress == nil {
+                ctx.setFillColor(color.cgColor)
+                ctx.fill(CGRect(x: center.x - 2, y: center.y - 0.5, width: 4, height: 1))
+            }
+        case .meter:
+            ctx.setFillColor(color.cgColor)
+            if let progress {
+                let bar = CGRect(x: center.x - 6, y: center.y - 1.5, width: 12, height: 3)
+                ctx.addPath(CGPath(
+                    roundedRect: bar, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil
+                ))
+                ctx.clip()
+                ctx.setFillColor(track)
+                ctx.fill(bar)
+                if progress > 0 {
+                    ctx.setFillColor(color.cgColor)
+                    ctx.fill(CGRect(
+                        x: bar.minX, y: bar.minY, width: max(1.5, bar.width * progress), height: bar.height
+                    ))
+                }
+            } else {
+                // A chart glyph for token and dollar totals without a plan denominator.
+                let bars: [(offset: CGFloat, height: CGFloat)] = [(-4, 4), (0, 7), (4, 10)]
+                for (offset, height) in bars {
+                    let bar = CGRect(
+                        x: center.x + offset - 1, y: center.y + 5 - height, width: 2, height: height
+                    )
+                    ctx.fill(bar)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Glyph button
 
-/// A header button (the `+`, minimize, maximize, close, review, a tab's
-/// close): a rounded hover chip behind a stroked glyph. Its `name` is its
+/// A chrome button with a rounded chip behind a stroked glyph. Its `name` is its
 /// tooltip and its accessibility label; VoiceOver presses it like a click.
 @MainActor
 final class GlyphButton: GridBaseView {
@@ -200,7 +289,7 @@ final class GlyphButton: GridBaseView {
     }
 
     private func refresh(animated: Bool) {
-        let background = hovered ? colors.hoverBackground : .clear
+        let background = hovered ? colors.hoverBackground : colors.background
         animateLayer(layer, "backgroundColor", to: background.cgColor,
                      duration: animated ? transitionDuration : 0, timing: motionEase)
         needsDisplay = true
@@ -218,7 +307,7 @@ final class GlyphButton: GridBaseView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // The header owns the context menu, not its buttons.
+        // The surrounding chrome owns the context menu.
         superview?.rightMouseDown(with: event)
     }
 

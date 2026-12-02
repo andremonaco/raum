@@ -12,7 +12,11 @@ extension GridView {
     func wire(_ terminal: GridTerminal) {
         let session = terminal.sessionId
         terminal.onScrollChange = { [weak self] up in
-            self?.emit(.scrollState(sessionId: session, scrolledUp: up))
+            guard let self else { return }
+            if let pane = paneView(forSession: session), pane.nativeSessionId == session {
+                refreshScrollToBottom(in: pane)
+            }
+            emit(.scrollState(sessionId: session, scrolledUp: up))
         }
         terminal.view.onContextMenu = { [weak self] event in
             self?.terminalContextMenu(session: session, event: event)
@@ -141,6 +145,12 @@ extension GridView {
     /// The tab of `pane` that shows `session`, else its active tab.
     private func tab(of pane: GridPaneView, session: String) -> String? {
         pane.model.tabs.first { $0.sessionId == session }?.id ?? pane.model.activeTab?.id
+    }
+
+    func refreshScrollToBottom(in pane: GridPaneView) {
+        let terminal = activeTerminal(of: pane)
+        pane.scrollToBottomButton.isHidden =
+            pane.mock || terminal?.isDisplayed != true || terminal?.scroll.scrolledUp != true
     }
 
     // MARK: Search (`raum_grid_search`)

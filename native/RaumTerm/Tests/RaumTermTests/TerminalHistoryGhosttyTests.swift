@@ -349,8 +349,11 @@ final class TerminalHistoryGhosttyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(terminal.viewport?.total ?? 0, 2300)
         XCTAssertTrue(events("history-request").isEmpty)
 
-        // Output still reaches it, the scrollbar is the new surface's.
-        terminal.view.performBindingAction("scroll_to_bottom")
+        // The pane's control scrolls the replacement surface to the bottom.
+        let button = try XCTUnwrap(grid.paneView("p")?.scrollToBottomButton)
+        XCTAssertFalse(button.isHidden)
+        XCTAssertTrue(button.accessibilityPerformPress())
+        wait("the jump to the bottom") { button.isHidden && reports.contains { $0.atBottom } }
         feed("after\r\n")
         settle(terminal)
         XCTAssertTrue(try XCTUnwrap(terminal.session.readViewportText()).contains("after"))

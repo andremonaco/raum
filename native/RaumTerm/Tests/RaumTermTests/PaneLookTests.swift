@@ -170,23 +170,4 @@ final class PaneLookTests: XCTestCase {
         XCTAssertEqual(a.elevation, .focused)
         XCTAssertTrue(a.shownRings.rings.isEmpty, "no ring at rest")
     }
-
-    func testADividerHiddenUnderThePointerDoesNotComeBackLit() throws {
-        grid.apply(snapshot())
-        let divider = try XCTUnwrap(grid.dividerView("0/1"))
-        let enter = try XCTUnwrap(NSEvent.enterExitEvent(
-            with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
-            context: nil, eventNumber: 0, trackingNumber: 0, userData: nil))
-        divider.mouseEntered(with: enter)
-        XCTAssertTrue(divider.isLit)
-        // A pane drag starts while the pointer rests on the divider: it steps
-        // aside and never hears the pointer leave.
-        grid.pressBegan(pane: "a", tab: nil, at: CGPoint(x: 200, y: 19))
-        grid.pressMoved(to: CGPoint(x: 300, y: 300))
-        XCTAssertFalse(divider.isLit)
-        grid.cancelDrag()
-        settle(0.3)
-        XCTAssertFalse(divider.isLit)
-        XCTAssertEqual(divider.alphaValue, 1)
-    }
 }

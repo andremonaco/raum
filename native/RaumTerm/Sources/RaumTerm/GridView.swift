@@ -540,6 +540,11 @@ final class GridView: CutoutView {
         let id = model.id
         view.isHidden = true
         view.alphaValue = 0
+        view.scrollToBottomButton.onPress = { [weak self, weak view] in
+            guard let self, let session = view?.nativeSessionId else { return }
+            perform(session: session, action: TerminalAction.scrollToBottom.rawValue)
+            perform(session: session, action: "focus")
+        }
         view.headerView.actions = HeaderActions(
             selectTab: { [weak self] tab in self?.emitChrome(.tabSelect(pane: id, tab: tab), pane: id) },
             closeTab: { [weak self] tab in self?.emitChrome(.tabClose(pane: id, tab: tab), pane: id) },
@@ -666,10 +671,10 @@ final class GridView: CutoutView {
                 let key = DividerEdgeKey(divider: model.id, pane: pane.id)
                 guard seen.insert(key).inserted else { continue }
                 let view = dividers[key] ?? makeDivider(model, key: key)
-                view.configure(model: model, side: edge.side, representsSplit: representsSplit, palette: palette)
+                view.configure(model: model, representsSplit: representsSplit)
                 representsSplit = false
                 view.gridSize = size
-                let target = GridGeometry.flip(edge.frame, height: size.height)
+                let target = GridGeometry.flip(edge, height: size.height)
                 placeDivider(view, at: target, showing: showing, timing: timing, now: now)
             }
         }
@@ -687,7 +692,7 @@ final class GridView: CutoutView {
         defer { view.targetFrame = target }
         if !showing {
             view.isHidden = true
-            view.resetHover()
+            view.cancelResize()
         } else if !wasShown {
             MotionLayers.stop(view)
             place(view, target, animated: false)
@@ -842,6 +847,7 @@ final class GridView: CutoutView {
                 terminal.fit(to: pane.bodySize(for: pane.targetFrame.size))
             }
         }
+        for pane in panes.values { refreshScrollToBottom(in: pane) }
     }
 
     /// Whether `view` is (inside) one of the grid's terminals.

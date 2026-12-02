@@ -744,7 +744,10 @@ describe("collectGridPanes", () => {
   });
 
   it("projects only the active harness session's usage and Doppel attribution", () => {
-    const usage = { text: "ctx 90%", tooltip: "context 90%", warning: true };
+    const usage = {
+      context: { percent: 90, tooltip: "Context window: 90% used", warning: true },
+      consumption: { tooltip: "Session usage: 12k tokens" },
+    };
     const args = collectArgs({
       surfaces: [surface("t1", { visible: false }), surface("t2")],
       panes: {
@@ -3290,5 +3293,33 @@ describe("findGridOverlays", () => {
       holes: [0, 10, 21, 26],
       veils: [],
     });
+  });
+
+  it("keeps a dialog cut out when a portaled dropdown disables its pointer events", () => {
+    const root = el(document.body);
+    const scrim = el(document.body, "", { backgroundColor: "rgba(0, 0, 0, 0.7)" });
+    at(scrim, 0, 0, 300, 200);
+    const dialog = el(document.body, "", {
+      pointerEvents: "none",
+      backgroundColor: "rgb(24, 24, 32)",
+    });
+    dialog.setAttribute("role", "dialog");
+    at(dialog, 50, 20, 200, 150);
+    const menu = el(document.body, "", { backgroundColor: "rgb(30, 30, 40)" });
+    menu.setAttribute("role", "menu");
+    at(menu, 130, 100, 120, 80);
+
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => (x >= 130 && x < 250 && y >= 100 && y < 180 ? menu : scrim),
+    });
+
+    expect(findGridOverlays(root, AREA)).toEqual({
+      holes: [130, 100, 121, 81, 50, 20, 201, 151],
+      veils: [0, 0, 301, 201, 0, 0, 0, 0.7],
+    });
+
+    dialog.style.opacity = "0";
+    expect(findGridOverlays(root, AREA).holes).toEqual([130, 100, 121, 81]);
   });
 });

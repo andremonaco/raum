@@ -172,11 +172,12 @@ struct TabColors: Equatable {
     }
 }
 
-/// Colors of a header button (`+`, minimize, maximize, close). Pure.
+/// Colors of a pane button. Pure.
 struct ButtonColors: Equatable {
     var glyph: RGBA
     var hoverGlyph: RGBA
     var hoverBackground: RGBA
+    var background: RGBA = .clear
 
     static func resolve(_ palette: GridPalette, danger: Bool) -> ButtonColors {
         if danger {

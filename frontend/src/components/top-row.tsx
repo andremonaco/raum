@@ -180,7 +180,7 @@ interface ProjectTabProps {
   onHide: () => void;
 }
 
-const ProjectTab: Component<ProjectTabProps> = (props) => {
+export const ProjectTab: Component<ProjectTabProps> = (props) => {
   const [menuOpen, setMenuOpen] = createSignal(false);
   const [swatchOpen, setSwatchOpen] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -382,21 +382,21 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
               </Show>
             </span>
 
-            {/* Hover-reveal shelve button. Non-destructive: hides the tab and
-                moves the project to the "+" → "Other projects" list; any
-                running sessions keep going. */}
-            <button
-              type="button"
-              aria-label={`Hide ${props.project.name || props.project.slug}`}
-              data-testid={`hide-project-${props.project.slug}`}
-              class="mr-1 hidden shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground group-hover:flex"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.onHide();
-              }}
-            >
-              <CloseGlyph />
-            </button>
+            {/* Shelve the project in "Other projects" while its sessions keep running. */}
+            <Show when={props.active}>
+              <button
+                type="button"
+                aria-label={`Hide ${props.project.name || props.project.slug}`}
+                data-testid={`hide-project-${props.project.slug}`}
+                class="mr-1 flex shrink-0 items-center self-center rounded-sm p-0.5 text-muted-foreground hover:bg-hover hover:text-foreground"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onHide();
+                }}
+              >
+                <CloseGlyph />
+              </button>
+            </Show>
           </>
         }
       >
@@ -424,16 +424,16 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
             {/* Waiting takes precedence — it represents a harness blocked on
                 the user; unread completed is the gentler nudge. Only one
                 dot in compact mode so the sigil stays legible. */}
-            <Show when={waitingForProject() > 0}>
+            <Show when={waitingForProject() > 0 || unreadCompletedForProj() > 0}>
               <span
                 aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-warning animate-pulse group-hover:hidden"
-              />
-            </Show>
-            <Show when={waitingForProject() === 0 && unreadCompletedForProj() > 0}>
-              <span
-                aria-hidden="true"
-                class="pointer-events-none absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-[2px] bg-success group-hover:hidden"
+                class="pointer-events-none absolute right-0.5 h-1.5 w-1.5 rounded-[2px]"
+                classList={{
+                  "bottom-0.5": props.active,
+                  "top-0.5": !props.active,
+                  "bg-warning animate-pulse": waitingForProject() > 0,
+                  "bg-success": waitingForProject() === 0,
+                }}
               />
             </Show>
           </TooltipTrigger>
@@ -448,17 +448,14 @@ const ProjectTab: Component<ProjectTabProps> = (props) => {
         </Tooltip>
       </Show>
 
-      {/* Compact mode: hover-reveal shelve X in the corner — mirrors the
-          expanded tab's hide button. It swaps in where the attention dot sits
-          (the dot is `group-hover:hidden`), so the 28 px tab never shows both.
-          Sibling of the trigger (not nested — can't nest buttons) and absolutely
-          positioned within the `relative` wrapper. */}
-      <Show when={props.compact}>
+      {/* The close button occupies the upper corner on compact tabs. The
+          selected tab keeps its attention dot in the lower corner. */}
+      <Show when={props.compact && props.active}>
         <button
           type="button"
           aria-label={`Hide ${props.project.name || props.project.slug}`}
           data-testid={`hide-project-${props.project.slug}`}
-          class="absolute right-0 top-0 z-10 hidden h-3.5 w-3.5 items-center justify-center rounded-[4px] bg-popover text-muted-foreground shadow-sm ring-1 ring-border hover:bg-hover hover:text-foreground group-hover:flex"
+          class="absolute right-0 top-0 z-10 flex h-3.5 w-3.5 items-center justify-center rounded-[4px] bg-popover text-muted-foreground shadow-sm ring-1 ring-border hover:bg-hover hover:text-foreground"
           onClick={(e) => {
             e.stopPropagation();
             props.onHide();

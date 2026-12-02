@@ -799,7 +799,7 @@ export const GRID_TOKENS = {
   // Colors.
   reviewLinkHeader: "--pane-review-link-header",
   reviewLinkHeaderHover: "--pane-review-link-header-hover",
-  /** `r g b` channels of the divider's hover filament. */
+  /** `r g b` channels of the pane and tab drag accent. */
   accent: "--accent-split",
 } as const;
 
@@ -1769,7 +1769,9 @@ export interface ScanArea {
  * visible.
  *
  * Found by hit-testing points spaced across the grid and the center of each
- * tooltip's overlap with it. Surface frames, pane overlay frames and each
+ * tooltip's overlap with it. Opaque window dialogs also contribute their
+ * bounds when a nested menu makes the dialog unavailable to hit-testing.
+ * Surface frames, pane overlay frames and each
  * pane's empty terminal place are part of the grid's structure and should
  * leave the native grid visible. A point counts
  * as covered only when the element there, or an ancestor short of that
@@ -1886,6 +1888,34 @@ export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
   for (const tooltip of document.querySelectorAll('[data-slot="tooltip-content"]')) {
     const rect = intersection(tooltip);
     if (rect) probe(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  }
+
+  // Kobalte sets the parent dialog's pointer-events to none while a modal
+  // menu is open. The dialog still paints and needs its own cutout; otherwise
+  // the native backdrop tints it and can cover everything outside the menu.
+  for (const dialog of document.querySelectorAll('[role="dialog"], [role="alertdialog"]')) {
+    if (root.contains(dialog) || solids.has(dialog) || !intersection(dialog)) continue;
+    const style = styleOf(dialog);
+    if (
+      style.pointerEvents !== "none" ||
+      style.visibility !== "visible" ||
+      !paintOf(dialog, style)?.opaque
+    ) {
+      continue;
+    }
+
+    let opacity = 1;
+    const chain: Element[] = [];
+    for (
+      let el: Element | null = dialog;
+      el && el !== document.documentElement;
+      el = el.parentElement
+    ) {
+      chain.push(el);
+      opacity *= Number(styleOf(el).opacity) || 0;
+    }
+    if (opacity < 0.999 && chain.some(isSettling)) result.settling = true;
+    if (opacity >= 0.05) solids.add(dialog);
   }
 
   const clip = (el: Element): [number, number, number, number] | null => {

@@ -359,7 +359,7 @@ body,
      hovered: opaque mixes (the header paints the pane fill itself). */
   --pane-review-link-header: color-mix(in oklab, var(--foreground) 3%, var(--terminal-bg));
   --pane-review-link-header-hover: color-mix(in oklab, var(--foreground) 7%, var(--terminal-bg));
-  /* Hover and drag light a pane divider or the sidebar's edge in this. */
+  /* Accent for lifted panes and tabs during a drag. */
   --accent-split: 56 189 248; /* sky-400 */
 }
 
@@ -1087,7 +1087,7 @@ body,
 /* ── Sidebar resize handle ─────────────────────────────────────────── */
 /* The terminal grid's border and pane inset each contribute half a pane gap.
  * Cover the gutter through the pane's outer pixel, which passes through to
- * the webview. Keep the grip to the left of the native frame so it can show. */
+ * the webview. */
 
 .sidebar-resize-handle {
   position: absolute;
@@ -1096,36 +1096,6 @@ body,
   width: calc(var(--pane-gap) + 5px);
   cursor: col-resize;
   touch-action: none;
-}
-.sidebar-resize-handle::before {
-  content: "";
-  position: absolute;
-  left: calc(var(--pane-gap) + 2.5px);
-  width: 1.5px;
-  top: calc(50% - 14px);
-  bottom: calc(50% - 14px);
-  transform: translateX(-0.75px);
-  background-color: color-mix(in oklab, var(--foreground) 25%, transparent);
-  border-radius: 999px;
-  pointer-events: none;
-  transition:
-    background-color 180ms ease-out,
-    top 220ms cubic-bezier(0.2, 0.9, 0.25, 1),
-    bottom 220ms cubic-bezier(0.2, 0.9, 0.25, 1),
-    filter 180ms ease-out;
-}
-.sidebar-resize-handle:hover::before,
-.sidebar-resize-handle:focus-visible::before {
-  top: 6%;
-  bottom: 6%;
-  background-color: rgba(var(--accent-split), 0.7);
-  filter: drop-shadow(0 0 6px rgba(var(--accent-split), 0.45));
-}
-.sidebar-resize-handle.is-resizing::before {
-  top: 6%;
-  bottom: 6%;
-  background-color: rgba(var(--accent-split), 0.95);
-  filter: drop-shadow(0 0 10px rgba(var(--accent-split), 0.6));
 }
 
 /* ── Hydration skeleton ────────────────────────────────────────────── */
@@ -1227,8 +1197,8 @@ body,
   border-radius: 1.5px;
 }
 
-/* Monochrome diffstat bar (`sidebar/diff-bar.tsx`). The figures replace the
-   bar while it, or a `diff-bar-host` ancestor, is hovered or holds focus. */
+/* Monochrome diffstat bar (`sidebar/diff-bar.tsx`). Bars with inline figures
+   reveal them on hover or when their host has focus. */
 .diff-bar {
   display: inline-flex;
   flex-shrink: 0;
@@ -1247,14 +1217,14 @@ body,
   display: none;
   white-space: nowrap;
 }
-.diff-bar:hover > .diff-bar-track,
-.diff-bar-host:hover .diff-bar-track,
-.diff-bar-host:focus-within .diff-bar-track {
+.diff-bar-reveal:hover > .diff-bar-track,
+.diff-bar-host:hover .diff-bar-reveal > .diff-bar-track,
+.diff-bar-host:focus-within .diff-bar-reveal > .diff-bar-track {
   display: none;
 }
-.diff-bar:hover > .diff-bar-nums,
-.diff-bar-host:hover .diff-bar-nums,
-.diff-bar-host:focus-within .diff-bar-nums {
+.diff-bar-reveal:hover > .diff-bar-nums,
+.diff-bar-host:hover .diff-bar-reveal > .diff-bar-nums,
+.diff-bar-host:focus-within .diff-bar-reveal > .diff-bar-nums {
   display: inline;
 }
 

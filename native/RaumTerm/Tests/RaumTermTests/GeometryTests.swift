@@ -207,17 +207,4 @@ final class GeometryTests: XCTestCase {
         XCTAssertLessThanOrEqual(narrow.plus.maxX, narrow.strip.width)
         XCTAssertGreaterThan(narrow.tabs[0].width, 0)
     }
-
-    func testDividerGripBloomsAlongThePaneBorder() {
-        let size = CGSize(width: 6, height: 1000)
-        let rest = DividerGrip.rect(in: size, orientation: .vertical, side: .leading, expanded: false)
-        XCTAssertEqual(rest, CGRect(x: 0, y: 486, width: 1.5, height: 28))
-        let lit = DividerGrip.rect(in: size, orientation: .vertical, side: .trailing, expanded: true)
-        XCTAssertEqual(lit.maxX, size.width)
-        XCTAssertEqual(lit.minY, 60, accuracy: 1e-9)
-        XCTAssertEqual(lit.height, 880, accuracy: 1e-9)
-        let horizontal = DividerGrip.rect(
-            in: CGSize(width: 1000, height: 6), orientation: .horizontal, side: .trailing, expanded: false)
-        XCTAssertEqual(horizontal, CGRect(x: 486, y: 4.5, width: 28, height: 1.5))
-    }
 }

@@ -79,21 +79,15 @@ enum GridGeometry {
     static func dividerEdge(
         _ divider: GridDivider, pane: LayoutRect, frame: CGRect,
         gridSize: CGSize, radius: CGFloat, scale: CGFloat
-    ) -> (frame: CGRect, side: DividerEdgeSide)? {
+    ) -> CGRect? {
         let vertical = divider.orientation == .vertical
         let near = vertical ? pane.x : pane.y
         let far = near + (vertical ? pane.w : pane.h)
         // The web rounds the pane's origin and size to whole layout units,
         // then rounds the divider's rectangle to hundredths for the snapshot.
         let tolerance = 1.01
-        let side: DividerEdgeSide
-        if abs(near - divider.position) <= tolerance {
-            side = .leading
-        } else if abs(far - divider.position) <= tolerance {
-            side = .trailing
-        } else {
-            return nil
-        }
+        let leading = abs(near - divider.position) <= tolerance
+        guard leading || abs(far - divider.position) <= tolerance else { return nil }
 
         let span = project(divider.rect, onto: gridSize)
         let length = vertical ? frame.height : frame.width
@@ -105,15 +99,15 @@ enum GridGeometry {
         let thickness = min(6, (vertical ? frame.width : frame.height) / 2)
         guard end > start, thickness > 0 else { return nil }
         let across = if vertical {
-            side == .leading ? frame.minX : frame.maxX - thickness
+            leading ? frame.minX : frame.maxX - thickness
         } else {
-            side == .leading ? frame.minY : frame.maxY - thickness
+            leading ? frame.minY : frame.maxY - thickness
         }
         let edge = vertical
             ? CGRect(x: across, y: start, width: thickness, height: end - start)
             : CGRect(x: start, y: across, width: end - start, height: thickness)
         let snapped = snap(edge, scale: scale)
-        return snapped.isEmpty ? nil : (snapped, side)
+        return snapped.isEmpty ? nil : snapped
     }
 
     /// Top-left ↔ bottom-left origin inside a container of `height`.
@@ -240,12 +234,11 @@ struct HeaderLayout: Equatable {
             clusterStart -= buttonSize + clusterGap
             doppel = CGRect(x: clusterStart, y: centered(tabHeight), width: buttonSize, height: tabHeight)
         }
-        let maxUsage = max(0, clusterStart - minStripWidth - clusterPadding - clusterGap)
-        let availableUsage = min(usageWidth, maxUsage, 256)
+        let maxUsage = clusterStart - minStripWidth - clusterPadding - clusterGap
         var usage: CGRect?
-        if availableUsage >= 24 || (availableUsage > 0 && availableUsage == usageWidth) {
-            clusterStart -= availableUsage + clusterGap
-            usage = CGRect(x: clusterStart, y: centered(tabHeight), width: availableUsage, height: tabHeight)
+        if usageWidth > 0, usageWidth <= maxUsage {
+            clusterStart -= usageWidth + clusterGap
+            usage = CGRect(x: clusterStart, y: centered(tabHeight), width: usageWidth, height: tabHeight)
         }
         clusterStart -= clusterPadding
 
@@ -361,45 +354,5 @@ struct TabLayout: Equatable {
         if showsClose { parts.append(closeSize) }
         let gaps = CGFloat(max(0, parts.count - 1)) * gap
         return (2 * padding + parts.reduce(0, +) + gaps).rounded(.up)
-    }
-}
-
-// MARK: - Divider grip
-
-enum DividerEdgeSide {
-    /// The pane's left or top edge, in the grid's top-left coordinates.
-    case leading
-    /// The pane's right or bottom edge.
-    case trailing
-}
-
-enum DividerGrip {
-    /// The grip line inside a divider's hit area: a
-    /// 1.5 px line, 6 %…94 % of the divider's length when hovered or dragged.
-    /// At rest it is invisible and 28 px long, centered: where the hover line
-    /// grows from.
-    static func rect(
-        in size: CGSize, orientation: DividerOrientation, side: DividerEdgeSide, expanded: Bool
-    ) -> CGRect {
-        switch orientation {
-        case .vertical:
-            let thickness = min(1.5, size.width)
-            let length = expanded ? size.height * 0.88 : min(28, size.height)
-            return CGRect(
-                x: side == .leading ? 0 : size.width - thickness,
-                y: (size.height - length) / 2,
-                width: thickness,
-                height: length
-            )
-        case .horizontal:
-            let thickness = min(1.5, size.height)
-            let length = expanded ? size.width * 0.88 : min(28, size.width)
-            return CGRect(
-                x: (size.width - length) / 2,
-                y: side == .leading ? 0 : size.height - thickness,
-                width: length,
-                height: thickness
-            )
-        }
     }
 }

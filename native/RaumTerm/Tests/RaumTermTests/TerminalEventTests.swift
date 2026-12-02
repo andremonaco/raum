@@ -159,17 +159,24 @@ final class TerminalEventTests: XCTestCase {
     func testScrollStateIsReportedOnChangeAndResetWhenTheTerminalGoes() throws {
         grid.apply(snapshot())
         let terminal = try XCTUnwrap(grid.terminal(for: "s-codex"))
+        let button = try XCTUnwrap(grid.paneView("cx")?.scrollToBottomButton)
         terminal.scrollbarChanged(TerminalScrollbar(total: 500, offset: 460, len: 40))
         XCTAssertTrue(events("scroll-state").isEmpty, "at the bottom")
+        XCTAssertTrue(button.isHidden)
         terminal.scrollbarChanged(TerminalScrollbar(total: 500, offset: 100, len: 40))
         terminal.scrollbarChanged(TerminalScrollbar(total: 500, offset: 50, len: 40))
         XCTAssertEqual(events("scroll-state").count, 1)
         XCTAssertEqual(events("scroll-state").last?["sessionId"] as? String, "s-codex")
         XCTAssertEqual(events("scroll-state").last?["scrolledUp"] as? Bool, true)
+        XCTAssertFalse(button.isHidden)
+        XCTAssertEqual(button.accessibilityLabel(), "Scroll to bottom")
+        let point = button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: host)
+        XCTAssertTrue(grid.hitTest(point) === button)
         // Parked: the terminal goes, and with it the scrolled-up viewport.
         grid.apply(snapshot(native: false))
         XCTAssertEqual(events("scroll-state").count, 2)
         XCTAssertEqual(events("scroll-state").last?["scrolledUp"] as? Bool, false)
+        XCTAssertTrue(button.isHidden)
     }
 
     func testARightClickOnTheBodyReportsTheBodyMenu() throws {

@@ -153,9 +153,14 @@ enum PaneHighlight: String, Equatable {
 }
 
 struct GridPaneUsage: Equatable, Decodable {
-    var text: String
-    var tooltip: String
-    var warning: Bool
+    struct Indicator: Equatable, Decodable {
+        var percent: Double?
+        var tooltip: String
+        var warning: Bool?
+    }
+
+    var context: Indicator
+    var consumption: Indicator
 }
 
 struct GridPane: Equatable, Decodable {

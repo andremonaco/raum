@@ -349,7 +349,8 @@ final class HeaderView: GridBaseView {
     private let plusButton = GlyphButton(glyph: .plus, cornerRadius: 6)
     private let dot = PassiveView(frame: .zero)
     let doppelMark = LabelView(frame: .zero)
-    let usageLabel = LabelView(frame: .zero)
+    let contextRing = UsageIndicatorView(.ring)
+    let usageMeter = UsageIndicatorView(.meter)
     let reviewButton = GlyphButton(glyph: .review, cornerRadius: 4)
     private let minimizeButton = GlyphButton(glyph: .minus, cornerRadius: 4)
     private let maximizeButton = GlyphButton(glyph: .maximize, cornerRadius: 4)
@@ -357,6 +358,7 @@ final class HeaderView: GridBaseView {
     private var tabViews: [TabView] = []
     private var showsDot = false
     private var showsReview = false
+    private var showsUsage = false
     private var scrollOffset: CGFloat = 0
     private var fill: RGBA = .clear
     private var focused = false
@@ -391,11 +393,11 @@ final class HeaderView: GridBaseView {
         dot.setAccessibilityRole(.staticText)
         dot.setAccessibilityLabel(HeaderView.completedDotName)
         addSubview(dot)
-        for label in [doppelMark, usageLabel] {
-            label.isHidden = true
-            label.setAccessibilityRole(.staticText)
-            addSubview(label)
-        }
+        doppelMark.isHidden = true
+        doppelMark.setAccessibilityRole(.staticText)
+        addSubview(doppelMark)
+        addSubview(contextRing)
+        addSubview(usageMeter)
         reviewButton.name = "Review this session"
         minimizeButton.name = "Minimize to dock"
         maximizeButton.name = "Maximize"
@@ -474,11 +476,9 @@ final class HeaderView: GridBaseView {
         doppelMark.setAccessibilityLabel(attribution)
 
         let usage = readOnly ? nil : pane.usage
-        usageLabel.text = usage?.text ?? ""
-        usageLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        usageLabel.color = usage?.warning == true ? palette.stateWaiting : palette.headerTextMuted
-        usageLabel.toolTip = usage?.tooltip
-        usageLabel.setAccessibilityLabel(usage?.tooltip)
+        showsUsage = usage != nil
+        contextRing.configure(usage?.context, palette: palette)
+        usageMeter.configure(usage?.consumption, palette: palette)
 
         showsReview = pane.reviewable && !readOnly
         reviewButton.isHidden = !showsReview
@@ -594,7 +594,8 @@ final class HeaderView: GridBaseView {
         let solo = tabViews.count == 1 && count == 1 ? tabViews[0].contentWidth : nil
         return HeaderLayout.compute(
             size: size, tabCount: count, showsDot: showsDot, showsReview: showsReview, soloWidth: solo,
-            showsDoppel: !doppelMark.text.isEmpty, usageWidth: usageLabel.textWidth
+            showsDoppel: !doppelMark.text.isEmpty,
+            usageWidth: showsUsage ? UsageIndicatorView.width * 2 : 0
         )
         .snapped(scale: window?.backingScaleFactor ?? 2)
     }
@@ -650,9 +651,17 @@ final class HeaderView: GridBaseView {
         doppelMark.isHidden = layout.doppel == nil
         doppelMark.setAccessibilityElement(layout.doppel != nil)
         if let rect = layout.doppel { place(doppelMark, rect, animated: animated) }
-        usageLabel.isHidden = layout.usage == nil
-        usageLabel.setAccessibilityElement(layout.usage != nil)
-        if let rect = layout.usage { place(usageLabel, rect, animated: animated) }
+        for (index, indicator) in [contextRing, usageMeter].enumerated() {
+            indicator.isHidden = layout.usage == nil
+            indicator.setAccessibilityElement(layout.usage != nil)
+            if let rect = layout.usage {
+                let width = UsageIndicatorView.width
+                let frame = CGRect(
+                    x: rect.minX + CGFloat(index) * width, y: rect.minY, width: width, height: rect.height
+                )
+                place(indicator, frame, animated: animated)
+            }
+        }
         if let rect = layout.review { place(reviewButton, rect, animated: animated) }
         place(minimizeButton, layout.minimize, animated: animated)
         place(maximizeButton, layout.maximize, animated: animated)
