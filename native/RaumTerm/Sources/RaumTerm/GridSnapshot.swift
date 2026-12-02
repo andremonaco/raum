@@ -152,6 +152,12 @@ enum PaneHighlight: String, Equatable {
     case reviewLink = "review-link"
 }
 
+struct GridPaneUsage: Equatable, Decodable {
+    var text: String
+    var tooltip: String
+    var warning: Bool
+}
+
 struct GridPane: Equatable, Decodable {
     var id: String
     var rect: LayoutRect
@@ -166,6 +172,8 @@ struct GridPane: Equatable, Decodable {
     var highlight: PaneHighlight?
     /// The header shows the review button (contract 5).
     var reviewable: Bool
+    var doppelAttribution: String?
+    var usage: GridPaneUsage?
     /// The pane just joined the layout (`enteringPaneIds` in `paneMotion.ts`,
     /// contract 6): it plays the entrance when it appears.
     var entering: Bool
@@ -186,7 +194,9 @@ struct GridPane: Equatable, Decodable {
         highlight: PaneHighlight? = nil,
         reviewable: Bool = false,
         entering: Bool = false,
-        spotlight: Bool = false
+        spotlight: Bool = false,
+        doppelAttribution: String? = nil,
+        usage: GridPaneUsage? = nil
     ) {
         self.id = id
         self.rect = rect
@@ -199,6 +209,8 @@ struct GridPane: Equatable, Decodable {
         self.reviewable = reviewable
         self.entering = entering
         self.spotlight = spotlight
+        self.doppelAttribution = doppelAttribution
+        self.usage = usage
     }
 
     init(from decoder: Decoder) throws {
@@ -218,6 +230,8 @@ struct GridPane: Equatable, Decodable {
         reviewable = c.lenient(Bool.self, .reviewable) ?? false
         entering = c.lenient(Bool.self, .entering) ?? false
         spotlight = c.lenient(Bool.self, .spotlight) ?? false
+        doppelAttribution = c.lenient(String.self, .doppelAttribution)
+        usage = c.lenient(GridPaneUsage.self, .usage)
     }
 
     /// The active tab, or the first one when `activeTabId` names none.
@@ -227,6 +241,7 @@ struct GridPane: Equatable, Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case id, rect, kind, visible, activeTabId, tabs, draggable, highlight, reviewable, entering, spotlight
+        case doppelAttribution, usage
     }
 }
 

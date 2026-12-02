@@ -172,6 +172,8 @@ struct HeaderLayout: Equatable {
     /// Width of the strip's content; wider than `strip` when tabs overflow.
     var contentWidth: CGFloat
     var dot: CGRect?
+    var doppel: CGRect?
+    var usage: CGRect?
     /// The review button, right before minimize; nil when not shown.
     var review: CGRect?
     var minimize: CGRect
@@ -202,7 +204,9 @@ struct HeaderLayout: Equatable {
         tabCount: Int,
         showsDot: Bool,
         showsReview: Bool = false,
-        soloWidth: CGFloat? = nil
+        soloWidth: CGFloat? = nil,
+        showsDoppel: Bool = false,
+        usageWidth: CGFloat = 0
     ) -> HeaderLayout {
         let contentHeight = max(0, size.height)
         func centered(_ height: CGFloat) -> CGFloat { (contentHeight - height) / 2 }
@@ -228,6 +232,20 @@ struct HeaderLayout: Equatable {
             let dotX = clusterStart - clusterGap - dotMargin - dotSize
             dot = CGRect(x: dotX, y: centered(dotSize), width: dotSize, height: dotSize)
             clusterStart = dotX
+        }
+        // Preserve room for the first tab and the new-tab button in a narrow split.
+        let minStripWidth = stripPadding + plusSize + stripGap + tabMinWidth / 2
+        var doppel: CGRect?
+        if showsDoppel, clusterStart - minStripWidth >= buttonSize + clusterGap {
+            clusterStart -= buttonSize + clusterGap
+            doppel = CGRect(x: clusterStart, y: centered(tabHeight), width: buttonSize, height: tabHeight)
+        }
+        let maxUsage = max(0, clusterStart - minStripWidth - clusterPadding - clusterGap)
+        let availableUsage = min(usageWidth, maxUsage, 256)
+        var usage: CGRect?
+        if availableUsage >= 24 || (availableUsage > 0 && availableUsage == usageWidth) {
+            clusterStart -= availableUsage + clusterGap
+            usage = CGRect(x: clusterStart, y: centered(tabHeight), width: availableUsage, height: tabHeight)
         }
         clusterStart -= clusterPadding
 
@@ -258,6 +276,8 @@ struct HeaderLayout: Equatable {
             plus: plus,
             contentWidth: plus.maxX,
             dot: dot,
+            doppel: doppel,
+            usage: usage,
             review: review,
             minimize: minimize,
             maximize: maximize,
@@ -277,6 +297,8 @@ extension HeaderLayout {
         copy.plus = snap(plus)
         copy.contentWidth = copy.plus.maxX
         copy.dot = dot.map(snap)
+        copy.doppel = doppel.map(snap)
+        copy.usage = usage.map(snap)
         copy.review = review.map(snap)
         copy.minimize = snap(minimize)
         copy.maximize = snap(maximize)

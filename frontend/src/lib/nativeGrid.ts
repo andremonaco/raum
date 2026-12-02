@@ -76,6 +76,9 @@ import {
   type PaneContent,
 } from "../stores/runtimeLayoutStore";
 import { markOutput, terminalStore } from "../stores/terminalStore";
+import { initUsage, usageReport } from "../stores/usageStore";
+import { doppelAttribution, doppelItemForSession } from "./doppel";
+import { paneUsage, type PaneUsage } from "./paneUsage";
 import { kindDisplayLabel, type AgentKind } from "./agentKind";
 import { pasteDroppedPaths } from "./fileDrop";
 import { WINDOW_RESIZE_ACTIVE_CLASS } from "./gridResizeClass";
@@ -211,6 +214,9 @@ export interface GridPane {
   highlight?: GridHighlight;
   /** Contract 5: the header shows the review button. Absent when false. */
   reviewable?: boolean;
+  /** Readouts for the active session in the project view. */
+  doppelAttribution?: string;
+  usage?: PaneUsage;
   /** Contract 6: the pane just joined the grid and plays `motion.enter`.
    *  Present only while it does, and only on a shown pane. */
   entering?: boolean;
@@ -310,6 +316,9 @@ export interface GridPaneInput {
   draggable?: boolean;
   highlight?: GridHighlight | null;
   reviewable?: boolean;
+  /** Readouts for the active session in the project view. */
+  doppelAttribution?: string;
+  usage?: PaneUsage;
   entering?: boolean;
   spotlight?: boolean;
 }
@@ -384,6 +393,10 @@ export function buildGridSnapshot(input: GridSnapshotInput): GridSnapshot {
     };
     if (visible && pane.highlight) out.highlight = pane.highlight;
     if (pane.reviewable === true) out.reviewable = true;
+    if (visible && pane.spotlight !== true) {
+      if (pane.doppelAttribution) out.doppelAttribution = pane.doppelAttribution;
+      if (pane.usage) out.usage = pane.usage;
+    }
     if (visible && pane.entering === true) out.entering = true;
     if (pane.spotlight === true) out.spotlight = true;
     if (pane.cellId !== undefined) out.cellId = pane.cellId;
@@ -454,6 +467,8 @@ export interface CollectGridPanesArgs {
   projectName?: (slug: string) => string | undefined;
   /** Whether the session is in a cross-harness review link. */
   reviewLinked?: (sessionId: string) => boolean;
+  doppelAttribution?: (sessionId: string) => string | undefined;
+  sessionUsage?: (sessionId: string) => PaneUsage | undefined;
   /** Panes playing their entrance (`paneMotion.ts` `enteringPaneIds`). */
   entering?: ReadonlySet<string>;
 }
@@ -554,6 +569,11 @@ export function collectGridPanes(args: CollectGridPanesArgs): GridPaneInput[] {
       return out;
     });
     const activeSession = tabs.find((tab) => tab.id === activeTabId)?.sessionId ?? null;
+    const sessionInProjectView = shown && !args.crossProject && kind !== "shell" && activeSession;
+    const attribution = sessionInProjectView
+      ? args.doppelAttribution?.(sessionInProjectView)
+      : undefined;
+    const usage = sessionInProjectView ? args.sessionUsage?.(sessionInProjectView) : undefined;
     const highlight: GridHighlight | null =
       !args.crossProject && activeSession !== null && args.reviewLinked?.(activeSession)
         ? "review-link"
@@ -569,6 +589,8 @@ export function collectGridPanes(args: CollectGridPanesArgs): GridPaneInput[] {
       draggable: interactive,
       highlight,
       reviewable: interactive && kind !== "shell" && activeSession !== null,
+      ...(attribution ? { doppelAttribution: attribution } : {}),
+      ...(usage ? { usage } : {}),
       // A layout pane's entrance (`paneMotion.ts`).
       entering: cellId !== undefined && args.entering?.has(cellId) === true,
       ...(args.crossProject ? { spotlight: true } : {}),
@@ -3278,9 +3300,15 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         formatPromptPreview(terminalStore.byId[sessionId]?.lastPrompt?.text),
       projectName: (slug) => projectBySlug().get(slug)?.name,
       reviewLinked: (sessionId) => isReviewLinked(sessionId),
+      doppelAttribution: (sessionId) => {
+        const match = doppelItemForSession(sessionId);
+        return match ? doppelAttribution(match.item) : undefined;
+      },
+      sessionUsage: (sessionId) => paneUsage(usageReport(), sessionId),
       // The entrance only where the web plays one (not under reduced motion).
       entering: theme().motion.enter ? enteringPaneIds() : undefined,
     });
+    if (panes.some((pane) => pane.visible && pane.reviewable)) void initUsage();
     for (const pane of panes) {
       if (pane.visible && pane.rect) lastRects.set(pane.id, pane.rect);
     }

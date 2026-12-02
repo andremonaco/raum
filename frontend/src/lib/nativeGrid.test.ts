@@ -743,6 +743,38 @@ describe("collectGridPanes", () => {
     ]);
   });
 
+  it("projects only the active harness session's usage and Doppel attribution", () => {
+    const usage = { text: "ctx 90%", tooltip: "context 90%", warning: true };
+    const args = collectArgs({
+      surfaces: [surface("t1", { visible: false }), surface("t2")],
+      panes: {
+        "cell-1": {
+          id: "cell-1",
+          kind: "codex",
+          activeTabId: "t2",
+          tabs: [
+            { id: "t1", sessionId: "raum-t1" },
+            { id: "t2", sessionId: "raum-t2" },
+          ],
+        },
+      },
+      doppelAttribution: (sessionId) => `Started by Doppel for: ${sessionId}`,
+      sessionUsage: (sessionId) => (sessionId === "raum-t2" ? usage : undefined),
+    });
+    const snapshot = (overrides: Partial<CollectGridPanesArgs> = {}) =>
+      buildGridSnapshot(input({ panes: collectGridPanes({ ...args, ...overrides }) }));
+
+    expect(snapshot().panes[0]).toMatchObject({
+      activeTabId: "t2",
+      doppelAttribution: "Started by Doppel for: raum-t2",
+      usage,
+    });
+    expect(snapshot({ crossProject: true }).panes[0].usage).toBeUndefined();
+    expect(snapshot({ crossProject: true }).panes[0].doppelAttribution).toBeUndefined();
+    const hidden = args.surfaces.map((surface) => ({ ...surface, visible: false, rect: null }));
+    expect(snapshot({ surfaces: hidden }).panes[0].usage).toBeUndefined();
+  });
+
   it("marks the spotlight's panes read-only, their tooltips naming the project", () => {
     const args = collectArgs({
       surfaces: [surface("t1", { projectSlug: "beta" })],
