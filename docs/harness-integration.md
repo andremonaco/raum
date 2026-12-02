@@ -125,7 +125,9 @@ The screen mode takes effect when the Codex process is next started or resumed.
    payload as `argv[1]`; the script forwards it to
    `$RAUM_EVENT_SOCK` tagged `source: "notify"`. The current managed
    mapping treats this as a turn-end signal (`agent-turn-complete`) and
-   ignores unknown notify payloads.
+   ignores unknown notify payloads. A completion must match the pane's
+   Codex thread. When the pane has no thread ID yet, raum checks the
+   reported thread's rollout for an interactive CLI session.
 3. **OSC 9 scrape**. Codex's TUI emits `\x1b]9;<payload>\x07` on
    approval / turn-complete when `tui.notifications` is enabled; raum
    parses those escapes out of the live PTY byte stream of the attached
@@ -208,12 +210,14 @@ claimed.**
   retired (`permission-expired`) and the session leaves `waiting`
   (`→ working` if a turn is visibly running, `→ idle` if the input box is at
   rest).
+- Codex draws a working timer or spinner while raum has the session as
+  `idle` or `completed` → `working`.
 - A reading that matches no rule, or that shows dialog-like text no rule
   recognises, is *uncertain* and changes nothing.
 
-Readings are driven by output, not by a free-running poll: a waiting pane is
-read when it draws, a working pane once its output has been quiet for 500 ms.
-Idle panes are never read, and a batch of panes costs one tmux invocation.
+Output schedules readings of waiting panes and of Codex panes marked
+`idle` or `completed`. A working pane is read once its output has been
+quiet for 500 ms. Each batch costs one tmux invocation.
 
 The rules are data, one file per harness
 (`crates/raum-core/src/harness/screen_rules/*.toml`, grammar in
@@ -279,8 +283,9 @@ raum://codex/01a230b6-… (Codex session in raum — read it with `raum session 
 
 The reference is built on the harness's own session id (`<harness>` is
 `claude-code`, `codex` or `opencode`), not on raum's pane id, so it stays valid
-when the pane is re-created and after it is closed. The id is recorded on the
-session's first prompt; before that there is nothing to copy.
+when the pane is re-created and after it is closed. raum records the id when
+the harness reports it. Codex panes using the notification fallback get an
+id when the first turn finishes.
 
 **Paste.** Paste the line into any other harness pane. The agent resolves it
 with the headless `raum session` CLI (the `raum` skill installed into each

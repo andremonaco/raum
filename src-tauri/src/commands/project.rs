@@ -31,7 +31,7 @@ use raum_core::config::{
 };
 use raum_core::project::project_with_defaults;
 use raum_core::sigil::{is_valid_sigil, resolve_sigil};
-use raum_core::store::ConfigStore;
+use raum_core::store::{ConfigStore, merge_project_with_raum_toml};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -120,6 +120,8 @@ pub struct EffectiveProjectDto {
     pub root_path: String,
     pub in_repo_settings: bool,
     pub has_raum_toml: bool,
+    pub hydration_from_repository: bool,
+    pub worktree_from_repository: bool,
     pub hydration: HydrationManifest,
     pub worktree: WorktreeConfigDto,
     pub agent_defaults: AgentDefaults,
@@ -153,8 +155,8 @@ impl From<WorktreeHooks> for WorktreeHooksDto {
     }
 }
 
-impl From<EffectiveProjectConfig> for EffectiveProjectDto {
-    fn from(eff: EffectiveProjectConfig) -> Self {
+impl EffectiveProjectDto {
+    fn new(eff: EffectiveProjectConfig, repository: Option<&raum_core::config::RaumToml>) -> Self {
         Self {
             slug: eff.slug,
             name: eff.name,
@@ -163,6 +165,8 @@ impl From<EffectiveProjectConfig> for EffectiveProjectDto {
             root_path: eff.root_path.to_string_lossy().into_owned(),
             in_repo_settings: eff.in_repo_settings,
             has_raum_toml: eff.has_raum_toml,
+            hydration_from_repository: repository.is_some_and(|config| config.hydration.is_some()),
+            worktree_from_repository: repository.is_some_and(|config| config.worktree.is_some()),
             hydration: eff.hydration,
             worktree: WorktreeConfigDto {
                 path_strategy: eff.worktree.path_strategy,
@@ -611,15 +615,25 @@ pub fn project_config_effective(
     let config = store
         .read_config()
         .map_err(|e| format!("read_config: {e}"))?;
-    let maybe = store
-        .effective_project(&slug)
-        .map_err(|e| format!("effective_project: {e}"))?;
-    Ok(maybe.map(|mut eff| {
-        // The worktree path is configured globally (Settings → Worktrees), so
-        // surface the global path rather than the stale per-project value.
-        eff.worktree.apply_global_path(&config.worktree_config);
-        EffectiveProjectDto::from(eff)
-    }))
+    let Some(project) = store
+        .read_project(&slug)
+        .map_err(|e| format!("read_project: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let repository = store
+        .read_raum_toml(&project.root_path)
+        .map_err(|e| format!("read_raum_toml: {e}"))?;
+    let mut effective = merge_project_with_raum_toml(&project, repository.as_ref());
+    // The worktree path is configured globally (Settings → Worktrees), so
+    // surface the global path rather than the stale per-project value.
+    effective
+        .worktree
+        .apply_global_path(&config.worktree_config);
+    Ok(Some(EffectiveProjectDto::new(
+        effective,
+        repository.as_ref(),
+    )))
 }
 
 // ---- gitignore tree ---------------------------------------------------------

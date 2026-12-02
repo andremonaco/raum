@@ -5,7 +5,7 @@ import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-import { ToggleRow } from "./shared";
+import { SettingsPanel, ToggleRow } from "./shared";
 import { BREW_UPGRADE_COMMAND, LATEST_RELEASE_URL, releasePageUrl } from "./constants";
 import type { InstallFlavor, UpdatePhase } from "./types";
 import { copyToClipboard } from "./utils";
@@ -198,222 +198,209 @@ export const UpdatesSection: Component = () => {
   };
 
   return (
-    <div class="flex flex-col gap-8">
+    <div class="settings-page-content">
       {/* Current version */}
-      <div class="flex flex-col gap-3">
-        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Installed</h4>
-        <div class="flex items-center justify-between rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
+      <SettingsPanel title="Installed">
+        <div class="settings-row">
           <div class="min-w-0 flex-1">
-            <p class="text-[13px] text-foreground">Current version</p>
-            <p class="text-xs text-muted-foreground">The version of raum you're running.</p>
+            <p class="settings-row-title font-medium">raum</p>
           </div>
           <code class="shrink-0 rounded bg-background px-2 py-0.5 font-mono text-[13px] text-foreground">
             {currentVersion() ?? "…"}
           </code>
         </div>
-      </div>
+      </SettingsPanel>
 
-      {/* Check + install */}
-      <div class="flex flex-col gap-3">
-        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Updates</h4>
-        <div class="flex flex-col gap-2 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
-          <div class="flex items-center justify-between gap-3">
-            <div class="min-w-0 flex-1">
-              <Show when={phase().kind === "idle" || phase().kind === "checking"}>
-                <p class="text-[13px] text-foreground">
-                  {phase().kind === "checking"
-                    ? "Contacting GitHub Releases…"
-                    : "Check for a newer build."}
-                </p>
-                <p class="text-xs text-muted-foreground">
-                  Every update is verified before it's installed, so you only get genuine releases.
-                </p>
-              </Show>
-              <Show when={phase().kind === "up-to-date"}>
-                <p class="text-[13px] text-success">raum is up to date.</p>
-                <p class="text-xs text-muted-foreground">
-                  You're running the latest published release.
-                </p>
-              </Show>
-              <Show when={phase().kind === "available"}>
-                {(() => {
-                  const p = phase();
-                  if (p.kind !== "available") return null;
-                  return (
-                    <>
-                      <p class="text-[13px] text-foreground">
-                        Update available:{" "}
-                        <span class="font-mono text-warning">{p.update.version}</span>
-                      </p>
-                      <p class="text-xs text-muted-foreground">
-                        {canSelfUpdate()
-                          ? `Released ${
-                              p.update.date ?? "recently"
-                            }. Click "Install" to download and relaunch.`
-                          : "You installed raum with Homebrew, so updates go through brew. Run the command below in your terminal to upgrade."}
-                      </p>
-                      <Show when={!canSelfUpdate()}>
-                        <div class="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-2 py-1">
-                          <code class="min-w-0 flex-1 truncate font-mono text-[13px] text-foreground">
-                            {BREW_UPGRADE_COMMAND}
-                          </code>
-                          <button
-                            type="button"
-                            class="shrink-0 rounded-xl border border-border-subtle bg-card/40 px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
-                            onClick={() => void copyBrewCommand()}
-                            title={brewCopied() ? "Copied to clipboard" : "Copy to clipboard"}
-                          >
-                            {brewCopied() ? "Copied" : "Copy"}
-                          </button>
-                        </div>
-                      </Show>
-                    </>
-                  );
-                })()}
-              </Show>
-              <Show when={phase().kind === "downloading"}>
-                {(() => {
-                  const p = phase();
-                  if (p.kind !== "downloading") return null;
-                  const pct = progressPct();
-                  return (
-                    <>
-                      <p class="text-[13px] text-foreground">
-                        Downloading {p.update.version}
-                        {pct !== null ? ` — ${pct}%` : "…"}
-                      </p>
-                      <div class="mt-1 h-1 w-full overflow-hidden rounded bg-background">
-                        <div
-                          class="h-full bg-primary transition-[width]"
-                          style={{
-                            width: pct !== null ? `${pct}%` : "30%",
-                          }}
-                        />
+      <SettingsPanel title="Software update">
+        <div class="settings-row flex-wrap!">
+          <div class="min-w-0 flex-1">
+            <Show when={phase().kind === "idle" || phase().kind === "checking"}>
+              <p class="text-[13px] text-foreground">
+                {phase().kind === "checking"
+                  ? "Contacting GitHub Releases…"
+                  : "Check for a newer build."}
+              </p>
+              <p class="settings-description">
+                Every update is verified before it's installed, so you only get genuine releases.
+              </p>
+            </Show>
+            <Show when={phase().kind === "up-to-date"}>
+              <p class="text-[13px] text-success">raum is up to date.</p>
+              <p class="settings-description">You're running the latest published release.</p>
+            </Show>
+            <Show when={phase().kind === "available"}>
+              {(() => {
+                const p = phase();
+                if (p.kind !== "available") return null;
+                return (
+                  <>
+                    <p class="text-[13px] text-foreground">
+                      Update available:{" "}
+                      <span class="font-mono text-warning">{p.update.version}</span>
+                    </p>
+                    <p class="settings-description">
+                      {canSelfUpdate()
+                        ? `Released ${
+                            p.update.date ?? "recently"
+                          }. Click "Install" to download and relaunch.`
+                        : "You installed raum with Homebrew, so updates go through brew. Run the command below in your terminal to upgrade."}
+                    </p>
+                    <Show when={!canSelfUpdate()}>
+                      <div class="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-2 py-1">
+                        <code class="min-w-0 flex-1 truncate font-mono text-[13px] text-foreground">
+                          {BREW_UPGRADE_COMMAND}
+                        </code>
+                        <button
+                          type="button"
+                          class="settings-control shrink-0 hover:bg-hover"
+                          onClick={() => void copyBrewCommand()}
+                          title={brewCopied() ? "Copied to clipboard" : "Copy to clipboard"}
+                        >
+                          {brewCopied() ? "Copied" : "Copy"}
+                        </button>
                       </div>
-                    </>
-                  );
-                })()}
-              </Show>
-              <Show when={phase().kind === "installed"}>
-                {(() => {
-                  const p = phase();
-                  if (p.kind !== "installed") return null;
-                  return (
-                    <>
-                      <p class="text-[13px] text-success">
-                        Installed {p.version} — ready to relaunch.
-                      </p>
-                      <p class="text-xs text-muted-foreground">
-                        Your terminals and running agents will come back exactly where they left
-                        off.
-                      </p>
-                    </>
-                  );
-                })()}
-              </Show>
-              <Show when={phase().kind === "error"}>
-                {(() => {
-                  const p = phase();
-                  if (p.kind !== "error") return null;
-                  return (
-                    <>
-                      <p class="text-[13px] text-destructive">Update failed</p>
-                      <p class="text-xs text-muted-foreground" title={p.message}>
-                        {p.message}
-                      </p>
-                    </>
-                  );
-                })()}
-              </Show>
-            </div>
-            <div class="flex shrink-0 items-center gap-1.5">
-              <Show when={phase().kind === "available"}>
-                {(() => {
-                  const p = phase();
-                  if (p.kind !== "available") return null;
-                  if (canSelfUpdate()) {
-                    return (
-                      <button
-                        type="button"
-                        class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20 disabled:pointer-events-none disabled:opacity-45"
-                        onClick={() => void runInstall()}
-                        disabled={isBusy()}
-                      >
-                        Install
-                      </button>
-                    );
-                  }
+                    </Show>
+                  </>
+                );
+              })()}
+            </Show>
+            <Show when={phase().kind === "downloading"}>
+              {(() => {
+                const p = phase();
+                if (p.kind !== "downloading") return null;
+                const pct = progressPct();
+                return (
+                  <>
+                    <p class="text-[13px] text-foreground">
+                      Downloading {p.update.version}
+                      {pct !== null ? ` — ${pct}%` : "…"}
+                    </p>
+                    <div class="mt-1 h-1 w-full overflow-hidden rounded bg-background">
+                      <div
+                        class="h-full bg-primary transition-[width]"
+                        style={{
+                          width: pct !== null ? `${pct}%` : "30%",
+                        }}
+                      />
+                    </div>
+                  </>
+                );
+              })()}
+            </Show>
+            <Show when={phase().kind === "installed"}>
+              {(() => {
+                const p = phase();
+                if (p.kind !== "installed") return null;
+                return (
+                  <>
+                    <p class="text-[13px] text-success">
+                      Installed {p.version} — ready to relaunch.
+                    </p>
+                    <p class="settings-description">
+                      Your terminals and running agents will come back exactly where they left off.
+                    </p>
+                  </>
+                );
+              })()}
+            </Show>
+            <Show when={phase().kind === "error"}>
+              {(() => {
+                const p = phase();
+                if (p.kind !== "error") return null;
+                return (
+                  <>
+                    <p class="text-[13px] text-destructive">Update failed</p>
+                    <p class="settings-description" title={p.message}>
+                      {p.message}
+                    </p>
+                  </>
+                );
+              })()}
+            </Show>
+          </div>
+          <div class="flex max-w-full flex-wrap items-center gap-1.5">
+            <Show when={phase().kind === "available"}>
+              {(() => {
+                const p = phase();
+                if (p.kind !== "available") return null;
+                if (canSelfUpdate()) {
                   return (
                     <button
                       type="button"
-                      class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20"
-                      onClick={() => void openReleasePage(p.update.version)}
+                      class="settings-control border-warning/40! text-warning! hover:bg-warning/10 disabled:pointer-events-none disabled:opacity-45"
+                      onClick={() => void runInstall()}
+                      disabled={isBusy()}
                     >
-                      View release
+                      Install
                     </button>
                   );
-                })()}
-              </Show>
-              <Show when={phase().kind === "installed"}>
-                <button
-                  type="button"
-                  class="rounded-md border border-success/40 bg-success/10 px-2 py-0.5 text-xs text-success transition-colors hover:bg-success/20 disabled:pointer-events-none disabled:opacity-45"
-                  onClick={() => void runRelaunch()}
-                  disabled={relaunching()}
-                >
-                  {relaunching() ? "Relaunching…" : "Relaunch now"}
-                </button>
-              </Show>
-              {/* Error-state escape hatches: the in-app updater can fail
+                }
+                return (
+                  <button
+                    type="button"
+                    class="settings-control border-warning/40! text-warning! hover:bg-warning/10"
+                    onClick={() => void openReleasePage(p.update.version)}
+                  >
+                    View release
+                  </button>
+                );
+              })()}
+            </Show>
+            <Show when={phase().kind === "installed"}>
+              <button
+                type="button"
+                class="settings-control border-success/40! text-success! hover:bg-success/10 disabled:pointer-events-none disabled:opacity-45"
+                onClick={() => void runRelaunch()}
+                disabled={relaunching()}
+              >
+                {relaunching() ? "Relaunching…" : "Relaunch now"}
+              </button>
+            </Show>
+            {/* Error-state escape hatches: the in-app updater can fail
                   for reqwest reasons we have no way to recover from in
                   this binary, so always offer a direct path to the signed
                   bundles, plus a copy-able `brew upgrade` command for
                   cask installs. */}
-              <Show when={phase().kind === "error"}>
-                <Show when={installFlavor() === "homebrew"}>
-                  <button
-                    type="button"
-                    class="rounded-md border border-warning/40 bg-warning/10 px-2 py-0.5 text-xs text-warning transition-colors hover:bg-warning/20"
-                    onClick={() => void copyBrewCommand()}
-                    title={BREW_UPGRADE_COMMAND}
-                  >
-                    {brewCopied() ? "Copied" : "Copy brew upgrade"}
-                  </button>
-                </Show>
+            <Show when={phase().kind === "error"}>
+              <Show when={installFlavor() === "homebrew"}>
                 <button
                   type="button"
-                  class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
-                  onClick={() => void openLatestRelease()}
+                  class="settings-control border-warning/40! text-warning! hover:bg-warning/10"
+                  onClick={() => void copyBrewCommand()}
+                  title={BREW_UPGRADE_COMMAND}
                 >
-                  View latest release
+                  {brewCopied() ? "Copied" : "Copy brew upgrade"}
                 </button>
               </Show>
               <button
                 type="button"
-                class="rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
-                onClick={() => void runCheck()}
-                disabled={isBusy() || relaunching()}
+                class="settings-control hover:bg-hover"
+                onClick={() => void openLatestRelease()}
               >
-                {primaryLabel()}
+                View latest release
               </button>
-            </div>
+            </Show>
+            <button
+              type="button"
+              class="settings-control hover:bg-hover disabled:pointer-events-none disabled:opacity-50"
+              onClick={() => void runCheck()}
+              disabled={isBusy() || relaunching()}
+            >
+              {primaryLabel()}
+            </button>
           </div>
         </div>
-      </div>
+      </SettingsPanel>
 
-      {/* Preference */}
-      <div class="flex flex-col gap-3">
-        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Behaviour</h4>
-        <div class="flex flex-col gap-1">
-          <ToggleRow
-            label="Check for updates on launch"
-            description="Quietly checks for new versions a few seconds after raum opens."
-            checked={prefSeeded() ? checkOnLaunch() : true}
-            onChange={(v) => void handlePrefToggle(v)}
-            disabled={prefSaving() || !prefSeeded()}
-          />
-        </div>
-      </div>
+      <SettingsPanel title="Behaviour">
+        <ToggleRow
+          label="Check for updates on launch"
+          description="Quietly checks for new versions a few seconds after raum opens."
+          checked={prefSeeded() ? checkOnLaunch() : true}
+          onChange={(v) => void handlePrefToggle(v)}
+          disabled={prefSaving() || !prefSeeded()}
+        />
+      </SettingsPanel>
     </div>
   );
 };

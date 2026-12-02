@@ -516,8 +516,9 @@ the rest of that directory is still cloned.
 same path appears in both, `symlink` wins.
 
 Paths are relative to the project root and must not escape it. The create
-dialog shows the resolved plan before the worktree is made; Project settings →
-Hydration switches the mode and sets a path to Copy, Symlink or Skip.
+dialog shows the resolved plan before the worktree is made. In Project settings,
+open **Worktrees → Path rules** to switch modes or add a Copy, Symlink or Skip
+rule. If `.raum.toml` defines hydration, that file controls the rules.
 
 ## Worktree setup script
 
@@ -531,7 +532,8 @@ still needs — today: Python virtual environments — raum has an agent write a
    net, also when a worktree is created — from the app, or by an agent running
    `raum worktree create` in a raum pane. Only if you have no
    `postCreate` script of your own and no earlier run has settled the
-   question. Any time from Project settings → Setup script.
+   question. You can also request one from **Project settings → Worktrees →
+   Environment setup**.
 2. **How.** raum uses the project's default harness when it is Claude Code or
    Codex and is installed. It falls back to the first installed harness from
    those two. The agent runs unattended with read-only project access and
@@ -551,7 +553,8 @@ leaves out something that is not on that list — a project started from scratch
 gets its first virtual environment, or a second one appears in a new service —
 the agent is asked again and the script is replaced. A change that leaves the
 same paths behind (switching from Poetry to uv, say) is not noticed; use
-Project settings → Setup script → "Have an agent rewrite it".
+**Project settings → Worktrees → Environment setup → View script** and choose
+**Have an agent rewrite it**.
 
 **A script never overrides you.** If you have your own `postCreate` script, or
 have edited the script in use by hand, a new one is stored as a proposal:
@@ -559,8 +562,8 @@ Project settings shows it, **Approve** puts it in use, **Discard** throws it
 away.
 
 The script is written by an agent and runs with your user's permissions for
-every new worktree. Project settings shows it at any time; it is an ordinary
-file you can edit, and clearing Post-create stops using it.
+every new worktree. **View script** shows its path and contents. To stop using
+it, clear **Post-create** under **Custom hooks** and save.
 
 The files live next to the project's `project.toml`
 (`~/.config/raum/projects/<slug>/`): `worktree-setup.sh` (in use),

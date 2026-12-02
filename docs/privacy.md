@@ -39,11 +39,12 @@ block in `tauri.conf.json` before building from source.
 - **Project / worktree / layout config** lives under `~/.config/raum/`
   (XDG-aware), created with `0700` permissions.
 - **Logs** rotate daily into `~/.config/raum/logs/` with 3-day retention.
-- **Harness usage** (the sidebar's usage readout) is computed by reading
-  the harnesses' own files on this machine — Claude Code transcripts under
-  `~/.claude/projects`, Codex rollouts under `~/.codex/sessions`, and
-  OpenCode's `~/.local/share/opencode/opencode.db` (opened read-only), and
-  the plan fields of `~/.claude.json` (never e-mail or names). For exact
+- **Harness usage** in the sidebar and pane headers reads local harness
+  files. These include Claude Code transcripts under `~/.claude/projects`,
+  Codex rollouts under `~/.codex/sessions`, OpenCode's usage database
+  `~/.local/share/opencode/opencode.db` (opened read-only) and model catalog
+  `~/.cache/opencode/models.json`, and the plan fields of `~/.claude.json`.
+  The account reader skips e-mail and names. For exact
   plan limits raum runs the harness binaries themselves, like it runs `git`
   and `gh`: a tiny headless `claude -p` (a real, ~700-token model call made
   by Claude Code with your login) and `codex app-server`'s rate-limit read.

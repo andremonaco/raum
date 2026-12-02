@@ -307,6 +307,7 @@ pub fn run() {
             commands::github::review_gate_log,
             // Doppel — background observer + per-project gap ledger.
             commands::doppel::doppel_get,
+            commands::doppel::doppel_get_preferences,
             commands::doppel::doppel_set_enabled,
             commands::doppel::doppel_set_harness,
             commands::doppel::doppel_set_model,

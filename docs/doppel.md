@@ -32,11 +32,10 @@ never ride along in a request about another.
 Doppel is **on by default**. It runs your own harnesses, so it spends their
 quota; onboarding says so in its own step (what it does, what it costs, what
 waits for a click, and a switch to turn it off), and if you never went
-through that step the popover says it once. Turn it off from the
-inbox menu ("Turn Doppel off everywhere") or with `[doppel] enabled = false` in
-`config.toml`, or pause it for a single project. It only runs while raum is
-open. What costs real money or changes anything stays behind a click by
-default: fixes, probes of your infrastructure and merging.
+through that step the popover says it once. Use **Settings → Doppel** to
+turn it off everywhere, or pause it for a single project from the inbox
+menu. Doppel only runs while raum is open. Fixes, health checks and merging
+wait for your approval by default.
 
 ## Tempo: effort follows how you work
 
@@ -408,7 +407,7 @@ and then decides whether that is worth an item in the *operate* stage.
 A probe is a command learned from chat logs, so it is treated as untrusted:
 
 - **You allow each one** (default). "Run read-only probes" can be set to *on
-  its own* or *never* under "What it may do".
+  its own* or *never* in **Settings → Doppel**.
 - **Only known operations CLIs with read-only verbs.** `get`, `status`,
   `list`, `ps` and the like; `aws` only `describe-*` / `list-*`; `gh api`
   only as a GET; `curl` only one http(s) URL with a short list of flags.
@@ -807,7 +806,7 @@ prompt. These are token counts only, without a price.
 
 ## What it may do on its own
 
-Set in the thread's *What it may do* fold, or in `config.toml`:
+Set these defaults in **Settings → Doppel** or in `config.toml`.
 
 | Capability                         | Default        | Options |
 | ---------------------------------- | -------------- | ------- |
@@ -846,6 +845,10 @@ Doppel cannot classify are left for you. At most three merges per heartbeat,
 each logged in the thread.
 
 ## Configuration
+
+**Settings → Doppel** has the global switch, desktop notifications, check
+interval, permissions and usage limits. Open it from the app's Settings
+or from the Doppel inbox. Advanced settings are available in `config.toml`.
 
 ```toml
 [doppel]
@@ -920,14 +923,14 @@ and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
 watches and routines (which wait for your consent). It cannot raise any of
 them above what your own files say, and it cannot pick harnesses or models
 (`harness`, `[doppel.<harness>]`, `[doppel.strong]`) — those spend your
-money. In Setup, a setting a project file decided says so next to its
-control ("In this project: never · set by the repository"), and what the
-repository asked for and was not allowed is listed plainly. A value
+money. Under **Set for this project** in the inbox's Setup tab, Doppel
+shows overrides and which file set them, along with any overrides the
+repository requested and could not apply. A value
 of the wrong type is ignored with a warning in the log; the rest of the file
 still applies.
 
-`daily_run_cap`, `daily_scout_cap` and `plan_ceiling_percent` are shared by
-all projects and only set in `config.toml`.
+`daily_run_cap`, `daily_scout_cap` and `plan_ceiling_percent` apply across
+all projects. Change them in **Settings → Doppel** or in `config.toml`.
 
 ## Where it lives
 

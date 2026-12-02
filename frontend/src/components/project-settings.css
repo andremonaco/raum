@@ -1,0 +1,68 @@
+.project-settings-window .settings-rail {
+  width: 184px;
+}
+
+.project-settings-header-name {
+  display: none;
+}
+
+.project-settings-disclosure > summary {
+  display: flex;
+  list-style: none;
+  cursor: pointer;
+}
+
+.project-settings-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.project-settings-disclosure > summary::after {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  margin-right: 3px;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  color: var(--muted-foreground);
+  content: "";
+  transform: rotate(45deg);
+}
+
+.project-settings-disclosure[open] > summary::after {
+  transform: rotate(135deg);
+}
+
+.project-settings-disclosure > summary:hover {
+  background: var(--hover);
+}
+
+.project-settings-window [aria-pressed="true"] {
+  outline: 1px solid var(--foreground);
+  outline-offset: 2px;
+}
+
+.project-settings-appearance-controls > * + * {
+  border-top: 1px solid var(--border-subtle);
+}
+
+@media (min-width: 760px) {
+  .project-settings-appearance-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .project-settings-appearance-controls > * + * {
+    border-top: 0;
+    border-left: 1px solid var(--border-subtle);
+  }
+}
+
+@media (max-width: 660px) {
+  .project-settings-header-name {
+    display: block;
+  }
+
+  .project-settings-disclosure > summary {
+    flex-wrap: nowrap;
+  }
+}

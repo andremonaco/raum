@@ -64,9 +64,9 @@ built, bundled and signed.
    derives a slug from the folder name and writes
    `~/.config/raum/projects/<slug>/project.toml`. If the repo already
    contains a committed `.raum.toml`, raum turns on **in-repo settings**
-   for hydration + worktree overrides. Project settings (click the active
-   top-row tab) also expose optional **setup hooks** — pre- and post-create
-   executables that run around `git worktree add` (see
+   for hydration + worktree overrides. Click the active top-row tab to open
+   Project settings. Under **Worktrees → Custom hooks**, you can configure
+   executables to run before or after worktree creation (see
    [Worktree lifecycle hooks](./config.md#worktree-lifecycle-hooks)).
 4. Step 3 picks the default harness (Shell / Claude Code / Codex / OpenCode)
    that `⌘⌥A` will spawn.

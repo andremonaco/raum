@@ -15,7 +15,7 @@ import {
   type ThemeCatalogEntry,
 } from "~/lib/theme/themeController";
 
-import { CheckIcon } from "../icons";
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon } from "../icons";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -24,6 +24,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
+import { SettingsPanel } from "./shared";
 
 /**
  * Curated VSCode theme picker. Drives `lib/theme/themeController` —
@@ -47,6 +48,7 @@ const ThemePickerSection: Component = () => {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [showAttribution, setShowAttribution] = createSignal(false);
+  const [terminal, setTerminal] = createSignal(getCurrentTheme()?.terminal);
 
   // The controller fires after every successful theme apply (boot,
   // catalog pick, or custom load). Mirror its state into local signals so
@@ -55,6 +57,7 @@ const ThemePickerSection: Component = () => {
   const unsubscribe = subscribeThemeChange((next) => {
     setSelectedId(next.id);
     setSelectedLabel(next.label);
+    setTerminal(next.terminal);
     setError(null);
   });
   onCleanup(() => unsubscribe());
@@ -123,40 +126,41 @@ const ThemePickerSection: Component = () => {
   const triggerLabel = (): string => (isCustom() ? `Custom: ${selectedLabel()}` : selectedLabel());
 
   return (
-    <div class="flex flex-col gap-3">
-      <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Theme</h4>
-      <div class="flex flex-col gap-3.5 rounded-xl border border-border-subtle bg-card/40 px-4 py-4">
-        <p class="text-xs leading-relaxed text-muted-foreground">
-          Built on the VSCode theme JSON format — the same shape used by Dracula, Tokyo Night,
-          GitHub, Catppuccin, and friends. Switching retints chrome, terminals, and the file editor
-          without remounting anything.
-        </p>
-
-        <div class="flex items-center gap-1.5">
+    <SettingsPanel title="Theme">
+      <div class="settings-list">
+        <div class="px-3.5 py-3">
+          <pre
+            aria-label="Sample terminal output"
+            class="overflow-x-auto rounded-md border border-border bg-terminal-bg px-3 py-3 font-mono text-xs leading-relaxed text-terminal-fg"
+          >
+            <span style={{ color: terminal()?.cyan ?? "var(--info)" }}>~/raum $</span> git status
+            --short --branch{"\n"}
+            <span style={{ color: terminal()?.cyan ?? "var(--info)" }}>## main...origin/main</span>
+            {"\n"}
+            <span style={{ color: terminal()?.red ?? "var(--destructive)" }}> M</span>
+            {"  frontend/src/app.tsx\n"}
+            <span style={{ color: terminal()?.green ?? "var(--success)" }}>A </span>
+            {"  docs/settings.md"}
+          </pre>
+        </div>
+        <div class="settings-row">
+          <div class="min-w-0">
+            <p class="settings-row-title font-medium">Color theme</p>
+            <p class="settings-description">Preview a theme before applying it.</p>
+          </div>
           <DropdownMenu onOpenChange={onDropdownOpenChange}>
             <DropdownMenuTrigger
               as="button"
               type="button"
               disabled={busy()}
-              class="flex flex-1 items-center justify-between gap-2 h-9 rounded-lg border border-border bg-background px-3 text-[13px] text-foreground transition-colors hover:bg-accent focus:border-ring focus:outline-none disabled:pointer-events-none disabled:opacity-50"
+              aria-label={`Color theme: ${triggerLabel()}`}
+              class="settings-control flex w-56 max-w-full items-center justify-between gap-2 text-left hover:bg-hover"
             >
               <span class="truncate">{triggerLabel()}</span>
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                class="size-3.5 shrink-0 text-muted-foreground"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <polyline points="6 9 12 15 18 9" />
-              </svg>
+              <ChevronDownIcon class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             </DropdownMenuTrigger>
             <DropdownMenuPortal>
-              <DropdownMenuContent class="max-h-[320px] min-w-[var(--kb-popper-anchor-width)] overflow-y-auto">
+              <DropdownMenuContent class="settings-menu max-h-[320px] min-w-[var(--kb-popper-anchor-width)] overflow-y-auto">
                 <div class="px-2 py-1 text-[11px] uppercase tracking-wider text-muted-foreground/70">
                   Dark
                 </div>
@@ -211,18 +215,26 @@ const ThemePickerSection: Component = () => {
         </div>
 
         <Show when={error()}>
-          <p class="text-xs text-destructive">{error()}</p>
+          <p role="alert" class="px-3.5 py-2 text-xs text-destructive">
+            {error()}
+          </p>
         </Show>
 
         <button
           type="button"
           onClick={() => setShowAttribution((v) => !v)}
-          class="flex items-center gap-1 self-start text-xs text-muted-foreground/70 transition-colors hover:text-foreground"
+          aria-expanded={showAttribution()}
+          class="settings-row settings-toggle w-full justify-start! rounded-b-lg text-left text-xs text-muted-foreground hover:bg-hover hover:text-foreground"
         >
-          <span>{showAttribution() ? "Hide" : "Show"} attributions</span>
+          <ChevronRightIcon
+            class="size-3.5 shrink-0 transition-transform"
+            classList={{ "rotate-90": showAttribution() }}
+            aria-hidden="true"
+          />
+          {showAttribution() ? "Hide" : "Show"} attributions
         </button>
         <Show when={showAttribution()}>
-          <div class="rounded-md border border-border/70 bg-background/40 px-2 py-1.5 text-xs leading-snug text-muted-foreground">
+          <div class="settings-description px-3.5 py-3">
             <p class="mb-1">
               Curated themes are sourced from{" "}
               <code class="font-mono text-muted-foreground/90">tm-themes</code> (Shiki). Each theme
@@ -232,7 +244,7 @@ const ThemePickerSection: Component = () => {
               </code>{" "}
               for full attributions.
             </p>
-            <ul class="grid grid-cols-2 gap-x-3 gap-y-0.5">
+            <ul class="grid gap-x-3 gap-y-0.5 sm:grid-cols-2">
               <For each={THEME_CATALOG.filter((e) => e.sourceVersion !== "local")}>
                 {(e) => (
                   <li class="truncate">
@@ -244,14 +256,8 @@ const ThemePickerSection: Component = () => {
           </div>
         </Show>
       </div>
-    </div>
+    </SettingsPanel>
   );
 };
 
-export const AppearanceSection: Component = () => {
-  return (
-    <div class="flex flex-col gap-8">
-      <ThemePickerSection />
-    </div>
-  );
-};
+export const AppearanceSection: Component = ThemePickerSection;

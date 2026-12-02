@@ -1215,25 +1215,19 @@ describe("<DoppelPanel> setup", () => {
     expect(facts(commands)).toHaveLength(3);
   });
 
-  it("changes what Doppel may do, and says it applies everywhere", async () => {
-    await setup();
-    const settings = screen.getByTestId("doppel-settings");
-    expect(settings.textContent).toContain("applies to all projects");
-    const group = (name: RegExp) => within(settings).getByRole("radiogroup", { name });
-    const checked = (g: HTMLElement) =>
-      within(g)
-        .getAllByRole("radio")
-        .find((r) => r.getAttribute("aria-checked") === "true")!.textContent;
-    expect(checked(group(/health checks it proposes/))).toBe("after I allow each");
-    expect(checked(group(/Merge Dependabot/))).toBe("never");
-
-    await fireEvent.click(within(group(/Merge Dependabot/)).getByText("patch"));
-    expect(called("doppel_configure")[0]).toMatchObject({
-      settings: { autoMergeDependabot: "patch", research: "auto", fix: "ask", observe: "ask" },
-    });
-    // Clicking the choice that is already selected changes nothing.
-    await fireEvent.click(within(group(/Merge Dependabot/)).getByText("never"));
-    expect(called("doppel_configure")).toHaveLength(1);
+  it("opens the Doppel section of app Settings from Setup", async () => {
+    const el = await setup();
+    const link = within(el).getByRole("button", { name: "Doppel settings" });
+    const navigate = vi.fn();
+    window.addEventListener("raum:open-settings", navigate);
+    try {
+      await fireEvent.click(link);
+      expect(navigate).toHaveBeenCalledWith(
+        expect.objectContaining({ detail: { section: "doppel" } }),
+      );
+    } finally {
+      window.removeEventListener("raum:open-settings", navigate);
+    }
   });
 });
 
@@ -1426,7 +1420,7 @@ describe("<DoppelPanel> setup: sources and project settings", () => {
     expect(el.querySelector('[data-watch="pull_requests"]')).toBeNull();
   });
 
-  it("says next to a setting when this project's files decided it", async () => {
+  it("shows each effective project override and its source", async () => {
     const el = await setup(
       view({
         projectConfig: projectConfig({
@@ -1438,12 +1432,13 @@ describe("<DoppelPanel> setup: sources and project settings", () => {
         }),
       }),
     );
-    const notes = within(el)
-      .getAllByTestId("doppel-setting-note")
+    const section = within(el).getByTestId("doppel-project-settings");
+    const notes = within(section)
+      .getAllByRole("listitem")
       .map((n) => n.textContent);
     expect(notes).toEqual([
-      "In this project: never · set by the repository",
-      "In this project: every 60 min · set by this project",
+      "Fixing in a worktree · never · set by the repository",
+      "Checking connected services · every 60 min · set by this project",
     ]);
   });
 
@@ -1463,8 +1458,6 @@ describe("<DoppelPanel> setup: sources and project settings", () => {
     const section = within(el).getByTestId("doppel-project-settings");
     expect(section.textContent).toContain("Cards open at most · set by this project");
     expect(section.textContent).toContain("Extra instructions · set by the repository");
-    // Shown at its control instead.
-    expect(section.textContent).not.toContain("Fixing in a worktree");
     expect(within(section).getByTestId("doppel-ignored").textContent).toContain(
       "investigate more freely",
     );
@@ -1475,7 +1468,6 @@ describe("<DoppelPanel> setup: sources and project settings", () => {
   it("has no project section when no project file says anything", async () => {
     const el = await setup(view({ projectConfig: projectConfig({ local: false, repo: false }) }));
     expect(within(el).queryByTestId("doppel-project-settings")).toBeNull();
-    expect(within(el).queryByTestId("doppel-setting-note")).toBeNull();
   });
 });
 

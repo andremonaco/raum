@@ -7,11 +7,10 @@ import { Show, createSignal } from "solid-js";
  * contracts 7 and 9). The native grid draws the session's terminal; the pane
  * runs the session lifecycle (spawn / reattach / recovery / relaunch, sending
  * the size its box holds, never resizing tmux from the web), the lifecycle
- * overlays, and the find box, in-pane menu and jump-to-bottom button that
- * drive the native terminal.
+ * overlays, and the find box and in-pane menu that drive the native terminal.
  *
  * The Tauri bridge is mocked and the host box is stubbed. The native grid's
- * state (search results, scroll state) is signals the tests set; its commands
+ * state (search results, surface failures) is signals the tests set; its commands
  * are recorded like invokes.
  */
 
@@ -22,7 +21,6 @@ const h = vi.hoisted(() => {
   const grid = {
     setSearchResult: (_id: string, _result: { total: number; index: number } | null): void =>
       undefined,
-    setScrolledUp: (_id: string, _up: boolean): void => undefined,
     setSurfaceFailure: (_id: string, _failure: { reason: string } | null): void => undefined,
   };
   const state = {
@@ -148,22 +146,13 @@ vi.mock("../lib/nativeGrid", async () => {
   const [results, setResults] = signal<
     ReadonlyMap<string, { total: number; index: number } | null>
   >(new Map());
-  const [scrolled, setScrolled] = signal<ReadonlySet<string>>(new Set());
   const [surfaces, setSurfaces] = signal<ReadonlyMap<string, { reason: string } | null>>(new Map());
   h.grid.setSurfaceFailure = (id, failure) => setSurfaces((prev) => new Map(prev).set(id, failure));
   h.grid.setSearchResult = (id, result) => setResults((prev) => new Map(prev).set(id, result));
-  h.grid.setScrolledUp = (id, up) =>
-    setScrolled((prev) => {
-      const next = new Set(prev);
-      if (up) next.add(id);
-      else next.delete(id);
-      return next;
-    });
   return {
     NATIVE_PANE_CONTEXT_MENU_EVENT: "raum:native-pane-context-menu",
     nativeSearchResult: (id: string | null | undefined) =>
       id ? (results().get(id) ?? null) : null,
-    nativeScrolledUp: (id: string | null | undefined) => !!id && scrolled().has(id),
     nativeSurfaceFailure: (id: string | null | undefined) =>
       id ? (surfaces().get(id) ?? null) : null,
     nativeGridSearch: (sessionId: string, query: string, direction: number) => {
@@ -275,7 +264,6 @@ describe("TerminalPane", () => {
     h.hostBox.width = 800;
     h.hostBox.height = 480;
     h.grid.setSearchResult("sess-a", null);
-    h.grid.setScrolledUp("sess-a", false);
     h.grid.setSurfaceFailure("sess-a", null);
     __clearRegistryForTests();
     resetTerminalFontSize();
@@ -1491,23 +1479,5 @@ describe("TerminalPane", () => {
       __resetTabMenuForTests();
       __resetRuntimeLayoutForTests();
     }
-  });
-
-  // ---- jump to bottom (contract 7) ----------------------------------------------
-
-  it("shows the jump-to-bottom button while the native terminal is scrolled up", async () => {
-    const { queryByLabelText, getByLabelText } = renderPane();
-    await settle();
-    expect(queryByLabelText("Scroll to bottom")).toBeNull();
-
-    h.grid.setScrolledUp("sess-a", true);
-    await settle(0);
-    h.invokes.length = 0;
-    fireEvent.click(getByLabelText("Scroll to bottom"));
-    expect(performed()).toEqual(["scroll-to-bottom", "focus"]);
-
-    h.grid.setScrolledUp("sess-a", false);
-    await settle(0);
-    expect(queryByLabelText("Scroll to bottom")).toBeNull();
   });
 });

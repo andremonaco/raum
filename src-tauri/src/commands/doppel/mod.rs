@@ -39,8 +39,8 @@ const CLOSED_VISIBLE_MS: u64 = 2 * DAY_MS;
 /// Thread messages sent to the webview.
 const THREAD_VISIBLE: usize = 80;
 
-/// The knobs the thread's settings fold edits.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// The global and project behaviour shown in the inbox.
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoppelSettings {
     pub research: Autonomy,
@@ -49,6 +49,20 @@ pub struct DoppelSettings {
     pub auto_merge_dependabot: DependabotMerge,
     pub heartbeat_minutes: u32,
     pub ideas_days: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DoppelPreferencesPatch {
+    research: Option<Autonomy>,
+    fix: Option<Autonomy>,
+    observe: Option<Autonomy>,
+    auto_merge_dependabot: Option<DependabotMerge>,
+    heartbeat_minutes: Option<u32>,
+    daily_run_cap: Option<u32>,
+    daily_strong_cap: Option<u32>,
+    daily_scout_cap: Option<u32>,
+    plan_ceiling_percent: Option<u32>,
+    banners: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,7 +150,7 @@ pub struct DoppelView {
     /// is in `checked_at_ms` / `blind`, keyed by the same id.
     pub sources: Vec<SourceView>,
     /// The Doppel settings in force for this project and which file set
-    /// them (`settings` above are the global ones the settings fold edits).
+    /// them (`settings` above are the global defaults).
     pub project_config: ProjectDoppel,
 }
 
@@ -165,14 +179,12 @@ pub struct FixPlan {
     pub model: Option<ModelOverride>,
 }
 
-fn doppel_config(state: &AppHandleState) -> DoppelConfig {
-    state
-        .config_store
-        .lock()
-        .ok()
-        .and_then(|s| s.read_config().ok())
-        .map(|c| c.doppel)
-        .unwrap_or_default()
+fn doppel_config(state: &AppHandleState) -> Result<DoppelConfig, String> {
+    let store = state.config_store.lock().map_err(|e| e.to_string())?;
+    store
+        .read_config()
+        .map(|cfg| cfg.doppel)
+        .map_err(|e| e.to_string())
 }
 
 /// The Doppel settings in force for `slug`.
@@ -234,8 +246,7 @@ fn update_config(state: &AppHandleState, f: impl FnOnce(&mut DoppelConfig)) -> R
 }
 
 fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> DoppelView {
-    // What the settings fold edits, and what is in force for this project.
-    let global = doppel_config(state);
+    let global = doppel_config(state).unwrap_or_default();
     let (cfg, overlay) = project_doppel_config(state, slug);
     let default = project_default(state, slug);
     let harness = service::resolve_observer_harness(&cfg, default);
@@ -498,6 +509,11 @@ pub fn doppel_get(
     project_slug: String,
 ) -> DoppelView {
     build_view(&state, &svc, &project_slug)
+}
+
+#[tauri::command(async)]
+pub fn doppel_get_preferences(state: State<'_, AppHandleState>) -> Result<DoppelConfig, String> {
+    doppel_config(&state)
 }
 
 /// Flip the global switch. Turning it on starts getting to know every
@@ -970,26 +986,32 @@ pub fn doppel_dispatch_failed<R: Runtime>(
     notify(&app, &project_slug);
 }
 
-/// Change autonomy, heartbeat and the stronger agent in one call.
+/// Update only the preferences the user edited in Settings.
 #[tauri::command(async)]
 pub fn doppel_configure<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppHandleState>,
-    settings: DoppelSettings,
-    strong_harness: Option<AgentKind>,
-    strong_model: Option<String>,
+    patch: DoppelPreferencesPatch,
 ) -> Result<(), String> {
     update_config(&state, |cfg| {
-        cfg.research = settings.research;
-        cfg.fix = settings.fix;
-        cfg.observe = settings.observe;
-        cfg.auto_merge_dependabot = settings.auto_merge_dependabot;
-        cfg.heartbeat_minutes = settings.heartbeat_minutes.min(24 * 60);
-        cfg.ideas_days = settings.ideas_days.min(90);
-        cfg.strong.harness = strong_harness.filter(|k| harness_for(*k).is_some());
-        cfg.strong.model = strong_model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
+        cfg.research = patch.research.unwrap_or(cfg.research);
+        cfg.fix = patch.fix.unwrap_or(cfg.fix);
+        cfg.observe = patch.observe.unwrap_or(cfg.observe);
+        cfg.auto_merge_dependabot = patch
+            .auto_merge_dependabot
+            .unwrap_or(cfg.auto_merge_dependabot);
+        cfg.heartbeat_minutes = patch
+            .heartbeat_minutes
+            .map_or(cfg.heartbeat_minutes, |v| v.min(24 * 60));
+        cfg.daily_run_cap = patch.daily_run_cap.map_or(cfg.daily_run_cap, |v| {
+            v.min(u32::MAX / Tempo::Active.weight())
+        });
+        cfg.daily_strong_cap = patch.daily_strong_cap.unwrap_or(cfg.daily_strong_cap);
+        cfg.daily_scout_cap = patch.daily_scout_cap.unwrap_or(cfg.daily_scout_cap);
+        cfg.plan_ceiling_percent = patch
+            .plan_ceiling_percent
+            .map_or(cfg.plan_ceiling_percent, |v| v.min(100));
+        cfg.banners = patch.banners.unwrap_or(cfg.banners);
     })?;
     notify(&app, "");
     Ok(())

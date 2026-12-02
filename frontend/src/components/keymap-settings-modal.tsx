@@ -19,6 +19,7 @@ import {
   type Component,
 } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { Dialog } from "@kobalte/core/dialog";
 
 import {
   acceleratorFromEvent,
@@ -27,6 +28,7 @@ import {
   type KeymapEntry,
 } from "../lib/keymapContext";
 import { KeyboardIcon, SearchIcon } from "./icons";
+import { SettingsCloseIcon, SettingsPanel } from "./settings-modal/shared";
 import { Kbd, KbdGroup } from "./ui/kbd";
 import { Badge } from "./ui/badge";
 import { Scrollable } from "./ui/scrollable";
@@ -130,19 +132,7 @@ export const KeymapSettingsModal: Component<KeymapSettingsModalProps> = (props) 
   const [filter, setFilter] = createSignal("");
   const [editingAction, setEditingAction] = createSignal<string | null>(null);
   const [rowError, setRowError] = createSignal<{ action: string; message: string } | null>(null);
-
-  // Close on Escape (idle rows) — while a row is capturing, Escape cancels
-  // the capture instead (see beginCapture).
-  function onGlobalKeydown(e: KeyboardEvent): void {
-    if (!props.open) return;
-    if (editingAction() !== null) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      props.onClose();
-    }
-  }
-  window.addEventListener("keydown", onGlobalKeydown, { capture: true });
-  onCleanup(() => window.removeEventListener("keydown", onGlobalKeydown, { capture: true }));
+  let filterInput: HTMLInputElement | undefined;
 
   // Reset UI state each time the modal (re)opens.
   createEffect(() => {
@@ -205,6 +195,7 @@ export const KeymapSettingsModal: Component<KeymapSettingsModalProps> = (props) 
       keymap.replaceEntries(next);
       setEditingAction(null);
       setRowError(null);
+      if (props.open) filterInput?.focus();
     } catch (e) {
       setRowError({ action, message: String(e) });
     }
@@ -215,6 +206,7 @@ export const KeymapSettingsModal: Component<KeymapSettingsModalProps> = (props) 
       const next = await invoke<KeymapEntry[]>("keymap_clear_override", { action });
       keymap.replaceEntries(next);
       setRowError(null);
+      if (props.open) filterInput?.focus();
     } catch (e) {
       setRowError({ action, message: String(e) });
     }
@@ -225,94 +217,94 @@ export const KeymapSettingsModal: Component<KeymapSettingsModalProps> = (props) 
   // -------------------------------------------------------------------------
 
   return (
-    <Show when={props.open}>
-      <div
-        class="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] bg-scrim"
-        onClick={() => props.onClose()}
-      >
-        <div
-          class="floating-surface animate-in fade-in zoom-in-95 duration-150 w-full max-w-[720px] mx-4 flex max-h-[76vh] flex-col overflow-hidden rounded-2xl border border-border bg-popover"
-          onClick={(e) => e.stopPropagation()}
+    <Dialog open={props.open} onOpenChange={(open) => !open && props.onClose()}>
+      <Dialog.Portal>
+        <Dialog.Overlay class="fixed inset-0 z-50 bg-scrim-strong" />
+        <Dialog.Content
+          class="settings-window floating-surface fixed top-1/2 left-1/2 z-50 flex h-[min(650px,calc(100dvh-24px))] w-[min(740px,calc(100vw-24px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border"
+          onOpenAutoFocus={(e) => {
+            if (!filterInput) return;
+            e.preventDefault();
+            filterInput.focus();
+          }}
+          onEscapeKeyDown={(e) => {
+            if (editingAction() === null) return;
+            e.preventDefault();
+            setEditingAction(null);
+          }}
         >
-          {/* Header */}
-          <div class="flex items-center gap-3 border-b border-white/5 px-4 py-3.5">
-            <KeyboardIcon class="size-4 shrink-0 text-muted-foreground/70" />
-            <span class="text-sm font-medium text-foreground">Keyboard shortcuts</span>
-            <div class="ml-auto flex items-center gap-2">
-              <div class="flex items-center gap-2 rounded-md border border-border bg-muted/30 px-2 py-1">
-                <SearchIcon class="size-3.5 shrink-0 text-muted-foreground/60" />
-                <input
-                  type="text"
-                  class="w-40 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground/50 focus:outline-none"
-                  placeholder="Filter actions…"
-                  value={filter()}
-                  onInput={(e) => setFilter(e.currentTarget.value)}
-                />
-              </div>
-            </div>
+          <div class="settings-header">
+            <KeyboardIcon class="size-4 shrink-0 text-muted-foreground" />
+            <Dialog.Title class="settings-header-title">Keyboard shortcuts</Dialog.Title>
+            <Dialog.CloseButton
+              class="focus-ring ml-auto grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
+              aria-label="Close keyboard shortcuts"
+            >
+              <SettingsCloseIcon />
+            </Dialog.CloseButton>
           </div>
+
+          <label class="relative m-4 mb-0 flex shrink-0 items-center">
+            <SearchIcon class="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
+            <input
+              ref={(node) => (filterInput = node)}
+              type="search"
+              class="settings-control w-full pl-8!"
+              aria-label="Filter keyboard shortcuts"
+              placeholder="Filter actions…"
+              value={filter()}
+              onInput={(e) => setFilter(e.currentTarget.value)}
+            />
+          </label>
 
           {/* Body */}
           <Scrollable class="min-h-0 flex-1">
-            <Show
-              when={groupedRows().length > 0}
-              fallback={
-                <p class="px-4 py-6 text-center text-xs text-muted-foreground/60">
-                  No actions match "{filter()}".
-                </p>
-              }
-            >
-              <For each={groupedRows()}>
-                {(group) => (
-                  <>
-                    <div class="flex items-center gap-2 px-4 pb-1 pt-3">
-                      <span class="text-[10px] uppercase tracking-widest text-muted-foreground/50">
-                        {group.category}
-                      </span>
-                      <span class="text-[10px] text-muted-foreground/40">{group.rows.length}</span>
-                    </div>
-                    <For each={group.rows}>
-                      {(row) => (
-                        <ShortcutRow
-                          row={row}
-                          isEditing={editingAction() === row.action}
-                          conflictLookup={acceleratorLookup}
-                          errorMessage={
-                            rowError()?.action === row.action ? rowError()!.message : null
-                          }
-                          onStartEdit={() => {
-                            setEditingAction(row.action);
-                            setRowError(null);
-                          }}
-                          onCancelEdit={() => setEditingAction(null)}
-                          onCapture={(accel) => void saveOverride(row.action, accel)}
-                          onReset={() => void clearOverride(row.action)}
-                        />
-                      )}
-                    </For>
-                  </>
-                )}
-              </For>
-            </Show>
+            <div class="settings-page-content p-4">
+              <Show
+                when={groupedRows().length > 0}
+                fallback={
+                  <p class="px-4 py-6 text-center text-xs text-muted-foreground/60">
+                    No actions match "{filter()}".
+                  </p>
+                }
+              >
+                <For each={groupedRows()}>
+                  {(group) => (
+                    <SettingsPanel title={group.category}>
+                      <div class="settings-list">
+                        <For each={group.rows}>
+                          {(row) => (
+                            <ShortcutRow
+                              row={row}
+                              isEditing={editingAction() === row.action}
+                              conflictLookup={acceleratorLookup}
+                              errorMessage={
+                                rowError()?.action === row.action ? rowError()!.message : null
+                              }
+                              onStartEdit={() => {
+                                setEditingAction(row.action);
+                                setRowError(null);
+                              }}
+                              onCancelEdit={() => setEditingAction(null)}
+                              onCapture={(accel) => void saveOverride(row.action, accel)}
+                              onReset={() => void clearOverride(row.action)}
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </SettingsPanel>
+                  )}
+                </For>
+              </Show>
+            </div>
           </Scrollable>
 
-          {/* Footer */}
-          <div class="flex items-center justify-between border-t border-white/5 px-4 py-2 text-[11px] text-muted-foreground/70">
-            <span>
-              Overrides are saved to{" "}
-              <code class="font-mono text-foreground/80">~/.config/raum/keybindings.toml</code>.
-            </span>
-            <button
-              type="button"
-              class="rounded px-2 py-1 hover:bg-white/5 hover:text-foreground"
-              onClick={() => props.onClose()}
-            >
-              Close
-            </button>
+          <div class="border-t border-border-subtle px-4 py-2.5 text-[11px] text-muted-foreground">
+            Overrides are saved to <code>~/.config/raum/keybindings.toml</code>.
           </div>
-        </div>
-      </div>
-    </Show>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog>
   );
 };
 
@@ -367,23 +359,21 @@ const ShortcutRow: Component<{
   });
 
   return (
-    <div class="group flex flex-col gap-0.5 px-4 py-2 hover:bg-white/[0.03]">
-      <div class="flex items-center gap-3">
+    <div class="flex flex-col gap-0.5 px-3.5 py-2.5 hover:bg-hover">
+      <div class="flex flex-wrap items-center gap-3">
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2">
-            <span class="truncate text-xs text-foreground/90">{props.row.description}</span>
+            <span class="settings-row-title">{props.row.description}</span>
             <Show when={props.row.overridden}>
-              <Badge class="shrink-0 bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground/70">
+              <Badge class="shrink-0 bg-hover px-1.5 py-0.5 text-[9px] font-medium text-muted-foreground">
                 custom
               </Badge>
             </Show>
           </div>
-          <div class="mt-0.5 font-mono text-[10px] text-muted-foreground/50">
-            {props.row.action}
-          </div>
+          <div class="mt-0.5 text-[11px] text-muted-foreground">{props.row.action}</div>
         </div>
 
-        <div class="flex shrink-0 items-center gap-2">
+        <div class="ml-auto flex flex-wrap items-center gap-2">
           <Show
             when={props.isEditing}
             fallback={<AcceleratorTokens accelerator={props.row.effective} />}
@@ -393,17 +383,17 @@ const ShortcutRow: Component<{
             </span>
           </Show>
 
+          <button
+            type="button"
+            class="focus-ring rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-hover hover:text-foreground"
+            onClick={() => (props.isEditing ? props.onCancelEdit() : props.onStartEdit())}
+          >
+            {props.isEditing ? "Cancel" : "Edit"}
+          </button>
           <Show when={!props.isEditing}>
             <button
               type="button"
-              class="rounded px-2 py-0.5 text-[10px] text-muted-foreground/70 hover:bg-white/5 hover:text-foreground"
-              onClick={() => props.onStartEdit()}
-            >
-              Edit
-            </button>
-            <button
-              type="button"
-              class="rounded px-2 py-0.5 text-[10px] text-muted-foreground/70 hover:bg-white/5 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
+              class="focus-ring rounded px-2 py-1 text-[11px] text-muted-foreground hover:bg-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent"
               disabled={!props.row.overridden}
               onClick={() => props.onReset()}
               title={

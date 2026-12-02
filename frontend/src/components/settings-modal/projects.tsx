@@ -18,7 +18,7 @@ import {
   setAutoHideInactiveEnabled,
 } from "~/lib/projectsPrefs";
 
-import { ToggleRow } from "./shared";
+import { SettingsPanel, ToggleRow } from "./shared";
 
 export const ProjectsSection: Component = () => {
   const [saving, setSaving] = createSignal(false);
@@ -56,26 +56,22 @@ export const ProjectsSection: Component = () => {
   };
 
   return (
-    <div class="flex flex-col gap-8">
-      <div class="flex flex-col gap-3">
-        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Project tabs</h4>
+    <SettingsPanel title="Project tabs">
+      <div class="settings-list">
         <ToggleRow
           label="Auto-hide inactive projects"
-          description="Collapse a project's tab into 'Other projects' when none of its harnesses have been used (a prompt sent) in a while. The active project, and any project waiting on you, always stay visible. Projects with no live session already auto-suspend regardless of this."
+          description="Move a project's tab into Other projects when its harnesses haven't received a prompt within the time below. The active project and projects waiting for your input stay visible."
           checked={autoHideInactiveEnabled()}
           onChange={(v) => void onToggle(v)}
           disabled={saving()}
         />
-        <label
-          class="flex items-center gap-3 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5"
-          classList={{ "opacity-50": !autoHideInactiveEnabled() }}
-        >
-          <span class="min-w-0 flex-1 text-[13px] text-foreground">Hide after</span>
+        <label class="settings-row" classList={{ "opacity-50": !autoHideInactiveEnabled() }}>
+          <span class="settings-row-title flex-1">Hide after</span>
           <input
             type="number"
             min="1"
             step="1"
-            class="w-16 rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground focus:border-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+            class="settings-control w-16"
             value={autoHideInactiveDays()}
             disabled={saving() || !autoHideInactiveEnabled()}
             onChange={(e) => void onDays(Number.parseInt(e.currentTarget.value, 10) || 1)}
@@ -83,6 +79,6 @@ export const ProjectsSection: Component = () => {
           <span class="text-xs text-muted-foreground">days of inactivity</span>
         </label>
       </div>
-    </div>
+    </SettingsPanel>
   );
 };

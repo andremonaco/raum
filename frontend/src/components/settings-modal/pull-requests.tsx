@@ -31,7 +31,7 @@ import {
 import { ghUsable } from "../../stores/githubStore";
 import { refreshReviewGates } from "../../stores/reviewGateStore";
 
-import { ToggleRow } from "./shared";
+import { SettingsPanel, ToggleRow } from "./shared";
 
 const HARNESSES: { id: ReviewerHarness; label: string; invocation: string }[] = [
   { id: "claude-code", label: "Claude Code", invocation: "claude -p" },
@@ -44,11 +44,8 @@ const ROLES: { id: GateRole; label: string; description: string }[] = [
   { id: "review", label: "Review", description: "Read-only second opinion. Changes nothing." },
 ];
 
-const INPUT =
-  "w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground placeholder:text-muted-foreground/40 focus:border-ring focus:outline-none disabled:opacity-50";
-
-const SELECT =
-  "shrink-0 rounded-md border border-border bg-background px-2.5 py-1.5 text-[13px] text-foreground focus:border-ring focus:outline-none disabled:opacity-50";
+const INPUT = "settings-control w-full placeholder:text-muted-foreground";
+const SELECT = "settings-control max-w-full shrink-0";
 
 /** A reviewer id nobody else in `taken` uses: `reviewer`, `reviewer-2`, … */
 export function freshReviewerId(taken: readonly string[]): string {
@@ -80,8 +77,8 @@ const ReviewerCard: Component<{
   const invocation = () =>
     HARNESSES.find((h) => h.id === props.reviewer.harness)?.invocation ?? "headless run";
   return (
-    <div class="flex flex-col gap-2 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
-      <div class="flex items-center gap-2">
+    <div class="flex min-w-0 flex-col gap-2.5 px-3.5 py-3">
+      <div class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[auto_minmax(0,1fr)_auto_auto_auto]">
         <span class="w-4 shrink-0 font-mono text-xs text-muted-foreground">{props.index + 1}</span>
         <input
           type="text"
@@ -103,7 +100,7 @@ const ReviewerCard: Component<{
           <For each={ROLES}>{(r) => <option value={r.id}>{r.label}</option>}</For>
         </select>
         <select
-          class={SELECT}
+          class={`${SELECT} col-start-2 sm:col-start-auto`}
           aria-label="Harness"
           value={props.reviewer.harness ?? ""}
           disabled={props.disabled}
@@ -159,10 +156,10 @@ const ReviewerCard: Component<{
           />
         </div>
       </Show>
-      <div class="flex items-center justify-end gap-1 text-xs text-muted-foreground">
+      <div class="flex flex-wrap items-center justify-end gap-1 text-xs text-muted-foreground">
         <button
           type="button"
-          class="mr-auto rounded px-1.5 py-0.5 hover:bg-accent/50 hover:text-foreground"
+          class="mr-auto focus-ring rounded px-1.5 py-1 hover:bg-hover hover:text-foreground"
           aria-expanded={customize()}
           onClick={() => setToggled(!customize())}
         >
@@ -170,7 +167,7 @@ const ReviewerCard: Component<{
         </button>
         <button
           type="button"
-          class="rounded px-1.5 py-0.5 hover:bg-accent/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+          class="focus-ring rounded px-1.5 py-1 hover:bg-hover hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           disabled={props.disabled || props.index === 0}
           onClick={() => props.onMove(-1)}
         >
@@ -178,7 +175,7 @@ const ReviewerCard: Component<{
         </button>
         <button
           type="button"
-          class="rounded px-1.5 py-0.5 hover:bg-accent/50 hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+          class="focus-ring rounded px-1.5 py-1 hover:bg-hover hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
           disabled={props.disabled || props.index === props.count - 1}
           onClick={() => props.onMove(1)}
         >
@@ -186,7 +183,7 @@ const ReviewerCard: Component<{
         </button>
         <button
           type="button"
-          class="rounded px-1.5 py-0.5 hover:bg-destructive/10 hover:text-destructive disabled:pointer-events-none disabled:opacity-40"
+          class="focus-ring rounded px-1.5 py-1 hover:bg-destructive/10 hover:text-destructive disabled:pointer-events-none disabled:opacity-40"
           disabled={props.disabled}
           onClick={() => props.onRemove()}
         >
@@ -272,108 +269,112 @@ export const PullRequestsSection: Component = () => {
   }
 
   return (
-    <div class="flex flex-col gap-8">
+    <div class="settings-page-content">
       <Show when={!ghUsable()}>
-        <div class="rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5 text-xs text-muted-foreground">
+        <div class="settings-panel settings-description px-3.5 py-3">
           The review gate needs the GitHub integration. Install the <code>gh</code> CLI, run{" "}
           <code class="rounded bg-muted px-1 py-px font-mono">gh auth login</code>, then re-check
           under Harnesses → Prerequisites.
         </div>
       </Show>
 
-      <div class="flex flex-col gap-3">
-        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Review gate</h4>
-        <p class="text-xs text-muted-foreground">
-          When a worktree's branch gets a pull request, raum reviews it in the background with the
-          reviewers below, one after the other. The pull request can be merged only after they have
-          all passed. Progress shows in the worktree's GitHub tab.
-        </p>
-        <ToggleRow
-          label="Review every pull request before it can merge"
-          description="Starts automatically when a pull request is opened. Pull requests that are already open when you switch this on are exempt."
-          checked={gate()?.enabled ?? false}
-          disabled={disabled()}
-          onChange={(enabled) => update({ enabled })}
-        />
-        <ToggleRow
-          label="Review again when new commits are pushed"
-          description="A verdict covers the commits it saw. Fixes a reviewer pushes itself do not count as new."
-          checked={gate()?.rerun_on_push ?? true}
-          disabled={disabled()}
-          onChange={(rerun_on_push) => update({ rerun_on_push })}
-        />
-        <ToggleRow
-          label="Report the verdict to GitHub"
-          description="Posts a raum/review-gate commit status, so it shows in gh pr checks and can be required by branch protection."
-          checked={gate()?.publish_status ?? true}
-          disabled={disabled()}
-          onChange={(publish_status) => update({ publish_status })}
-        />
-        <label class="flex items-center justify-between gap-3 rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
-          <div class="min-w-0 flex-1">
-            <p class="text-[13px] text-foreground">Time limit per reviewer</p>
-            <p class="text-xs text-muted-foreground">
-              A reviewer still running after this many minutes is stopped and the gate fails.
-            </p>
-          </div>
-          <input
-            type="number"
-            min="1"
-            max="1440"
-            class="w-16 rounded-md border border-border bg-background px-2.5 py-1.5 text-right font-mono text-[13px] text-foreground focus:border-ring focus:outline-none disabled:opacity-50"
-            value={gate()?.timeout_minutes ?? 30}
-            disabled={disabled()}
-            onChange={(e) => {
-              const minutes = Number.parseInt(e.currentTarget.value, 10);
-              if (Number.isFinite(minutes)) update({ timeout_minutes: minutes });
-            }}
-          />
-        </label>
-      </div>
-
-      <div class="flex flex-col gap-3">
-        <h4 class="text-[13px] font-semibold tracking-tight text-foreground">Reviewers</h4>
-        <p class="text-xs text-muted-foreground">
-          A reviewer is a role, run without a terminal on any agent harness you have installed —
-          raum brings the instructions and the permissions. Pin a harness, or replace the
-          instructions and flags, under Customize. In custom instructions{" "}
-          <code class="rounded bg-muted px-1 py-px font-mono">
-            {"{number} {title} {url} {branch} {base}"}
-          </code>{" "}
-          are filled in.
-        </p>
-        {/* <Index>, not <For>: every keystroke replaces the reviewer object,
-            and a keyed list would rebuild the card and drop the caret. */}
-        <Index each={gate()?.reviewers ?? []}>
-          {(reviewer, index) => (
-            <ReviewerCard
-              reviewer={reviewer()}
-              index={index}
-              count={gate()?.reviewers.length ?? 0}
-              disabled={disabled()}
-              onChange={(patch, commit) => updateReviewer(index, patch, commit)}
-              onCommit={commitDraft}
-              onMove={(delta) => moveReviewer(index, delta)}
-              onRemove={() =>
-                update({ reviewers: (gate()?.reviewers ?? []).filter((_, i) => i !== index) })
-              }
-            />
-          )}
-        </Index>
-        <Show when={(gate()?.reviewers.length ?? 0) === 0}>
-          <p class="rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-            No reviewers. Without one the gate reviews nothing and blocks nothing.
+      <SettingsPanel title="Review gate">
+        <div class="settings-list">
+          <p class="settings-description px-3.5 py-3">
+            When a worktree's branch gets a pull request, raum reviews it in the background with the
+            reviewers below, one after the other. The pull request can be merged only after they
+            have all passed. Progress shows in the worktree's GitHub tab.
           </p>
-        </Show>
-        <button
-          type="button"
-          class="self-start rounded-xl border border-border-subtle bg-card/40 px-2 py-1 text-[13px] text-foreground hover:bg-accent/50 disabled:pointer-events-none disabled:opacity-50"
-          disabled={disabled()}
-          onClick={addReviewer}
-        >
-          Add reviewer
-        </button>
-      </div>
+          <ToggleRow
+            label="Review every pull request before it can merge"
+            description="Starts automatically when a pull request is opened. Pull requests that are already open when you switch this on are exempt."
+            checked={gate()?.enabled ?? false}
+            disabled={disabled()}
+            onChange={(enabled) => update({ enabled })}
+          />
+          <ToggleRow
+            label="Review again when new commits are pushed"
+            description="A verdict covers the commits it saw. Fixes a reviewer pushes itself do not count as new."
+            checked={gate()?.rerun_on_push ?? true}
+            disabled={disabled()}
+            onChange={(rerun_on_push) => update({ rerun_on_push })}
+          />
+          <ToggleRow
+            label="Report the verdict to GitHub"
+            description="Posts a raum/review-gate commit status, so it shows in gh pr checks and can be required by branch protection."
+            checked={gate()?.publish_status ?? true}
+            disabled={disabled()}
+            onChange={(publish_status) => update({ publish_status })}
+          />
+          <label class="settings-row">
+            <div class="min-w-0 flex-1">
+              <p class="text-[13px] text-foreground">Time limit per reviewer</p>
+              <p class="text-xs text-muted-foreground">
+                A reviewer still running after this many minutes is stopped and the gate fails.
+              </p>
+            </div>
+            <input
+              type="number"
+              min="1"
+              max="1440"
+              class="settings-control w-16 shrink-0"
+              value={gate()?.timeout_minutes ?? 30}
+              disabled={disabled()}
+              onChange={(e) => {
+                const minutes = Number.parseInt(e.currentTarget.value, 10);
+                if (Number.isFinite(minutes)) update({ timeout_minutes: minutes });
+              }}
+            />
+          </label>
+        </div>
+      </SettingsPanel>
+
+      <SettingsPanel title="Reviewers">
+        <div class="settings-list">
+          <p class="settings-description px-3.5 py-3">
+            A reviewer is a role, run without a terminal on any agent harness you have installed —
+            raum brings the instructions and the permissions. Pin a harness, or replace the
+            instructions and flags, under Customize. In custom instructions{" "}
+            <code class="rounded bg-muted px-1 py-px font-mono">
+              {"{number} {title} {url} {branch} {base}"}
+            </code>{" "}
+            are filled in.
+          </p>
+          {/* <Index>, not <For>: every keystroke replaces the reviewer object,
+            and a keyed list would rebuild the card and drop the caret. */}
+          <Index each={gate()?.reviewers ?? []}>
+            {(reviewer, index) => (
+              <ReviewerCard
+                reviewer={reviewer()}
+                index={index}
+                count={gate()?.reviewers.length ?? 0}
+                disabled={disabled()}
+                onChange={(patch, commit) => updateReviewer(index, patch, commit)}
+                onCommit={commitDraft}
+                onMove={(delta) => moveReviewer(index, delta)}
+                onRemove={() =>
+                  update({ reviewers: (gate()?.reviewers ?? []).filter((_, i) => i !== index) })
+                }
+              />
+            )}
+          </Index>
+          <Show when={(gate()?.reviewers.length ?? 0) === 0}>
+            <p class="settings-description px-3.5 py-3">
+              No reviewers. Without one the gate reviews nothing and blocks nothing.
+            </p>
+          </Show>
+          <div class="px-3.5 py-3">
+            <button
+              type="button"
+              class="settings-control hover:bg-hover"
+              disabled={disabled()}
+              onClick={addReviewer}
+            >
+              Add reviewer
+            </button>
+          </div>
+        </div>
+      </SettingsPanel>
 
       <Show when={saveError()}>
         <div class="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">

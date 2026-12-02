@@ -1,5 +1,4 @@
 import { Component, For, Show, createEffect, createResource, createSignal, on } from "solid-js";
-import { Dynamic } from "solid-js/web";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 
@@ -19,7 +18,13 @@ import {
 } from "../../stores/harnessStatusStore";
 import { activeProjectSlug, projectStore } from "../../stores/projectStore";
 
-import { CheckIcon, HARNESS_ICONS, LoaderIcon, type HarnessIconKind } from "../icons";
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  HARNESS_ICONS,
+  LoaderIcon,
+  type HarnessIconKind,
+} from "../icons";
 import { kindDisplayLabel } from "../../lib/agentKind";
 import {
   COMMIT_DEFAULT_TIER,
@@ -42,7 +47,7 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 
-import { StatusPill } from "./shared";
+import { SettingsPanel, StatusPill, ToggleRow } from "./shared";
 import { HARNESS_ENTRIES, INSTALL_COMMANDS } from "./constants";
 import { copyToClipboard, pathsReady } from "./utils";
 
@@ -190,9 +195,7 @@ const RevealPathRow: Component<{ entry: ConfigPathEntry }> = (props) => {
   };
   return (
     <div class="flex items-center gap-2 text-xs">
-      <span class="shrink-0 text-[11px] uppercase tracking-wider text-muted-foreground/60">
-        {props.entry.label}
-      </span>
+      <span class="shrink-0 text-[11px] text-muted-foreground">{props.entry.label}</span>
       <button
         type="button"
         class="focus-ring group inline-flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-transparent bg-background/40 px-1.5 py-0.5 text-left text-muted-foreground transition-colors hover:border-border hover:text-foreground"
@@ -281,18 +284,16 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
   };
 
   return (
-    <div class="flex flex-col gap-1.5 border-t border-border/50 px-3 py-2">
+    <div class="flex flex-col gap-1.5 border-t border-border-subtle px-3.5 py-2.5">
       <div class="flex items-center gap-2">
-        <span class="text-[11px] uppercase tracking-wider text-muted-foreground/60">
-          Notifications
-        </span>
+        <span class="text-[11px] text-muted-foreground">Notifications</span>
         <span class="ml-auto">
           <Show when={scan()} fallback={<StatusPill tone="muted">Scanning…</StatusPill>}>
             <Show
               when={ready()}
               fallback={
                 <StatusPill tone={installed() ? "warn" : "error"}>
-                  {installed() ? "Notifications not ready" : "Notifications not ready"}
+                  Notifications not ready
                 </StatusPill>
               }
             >
@@ -368,7 +369,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
         <Show when={(scan()?.configPaths.length ?? 0) > 0 || !installed()}>
           <button
             type="button"
-            class="focus-ring rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+            class="settings-control hover:bg-hover"
             onClick={() => void onInstall()}
             disabled={installing() || !canInstall() || !scan()}
             title={disabledReason() ?? undefined}
@@ -378,7 +379,7 @@ const HarnessNotificationStatus: Component<{ kind: HarnessIconKind }> = (props) 
         </Show>
         <button
           type="button"
-          class="focus-ring rounded-md border border-border px-2 py-0.5 text-xs text-muted-foreground hover:bg-hover hover:text-foreground"
+          class="settings-control hover:bg-hover"
           onClick={() => {
             void runHarnessSelftest(props.kind, {
               projectSlug: activeSlug() ?? null,
@@ -425,17 +426,6 @@ const GithubCliRow: Component<{ active: boolean }> = (props) => {
 
   const signedIn = () => (status()?.hosts.length ?? 0) > 0;
 
-  const summary = () => {
-    const s = status();
-    if (!s?.installed) {
-      return "Enables PR status, deployments, releases and merge inside raum. Optional.";
-    }
-    if (!signedIn()) {
-      return "Not logged in. Run gh auth login in any pane, then click Re-check.";
-    }
-    return `Logged in to ${s.hosts.join(", ")}. Enables PR status, checks, deployments, releases and merge. Requests are made by gh with your token.`;
-  };
-
   const openInstallDocs = async () => {
     try {
       await openUrl("https://cli.github.com");
@@ -445,12 +435,14 @@ const GithubCliRow: Component<{ active: boolean }> = (props) => {
   };
 
   return (
-    <div class="rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
-      <div class="flex items-baseline justify-between gap-3">
-        <p class="text-[13px] text-foreground">
+    <div class="px-3.5 py-3">
+      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <p class="settings-row-title font-medium">
           GitHub CLI
           <Show when={status()?.version}>
-            {(v) => <span class="text-muted-foreground"> · gh {v()}</span>}
+            {(v) => (
+              <code class="ml-2 text-[11px] font-normal text-muted-foreground">gh {v()}</code>
+            )}
           </Show>
         </p>
         <Show
@@ -463,28 +455,38 @@ const GithubCliRow: Component<{ active: boolean }> = (props) => {
               fallback={
                 <button
                   type="button"
-                  class="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent"
+                  class="shrink-0 settings-control hover:bg-hover"
                   onClick={() => void openInstallDocs()}
                 >
                   Install ↗
                 </button>
               }
             >
-              <span class={cx("text-xs", signedIn() ? "text-success" : "text-warning")}>
-                {signedIn() ? "✓ active" : "○ sign in"}
-              </span>
+              <StatusPill tone={signedIn() ? "ok" : "warn"}>
+                {signedIn() ? "Connected" : "Sign-in required"}
+              </StatusPill>
             </Show>
           )}
         </Show>
       </div>
-      <p class="mt-0.5 text-xs text-muted-foreground">{summary()}</p>
+      <p class="settings-description mt-1">
+        <Show
+          when={status()?.installed && !signedIn()}
+          fallback="The GitHub CLI provides pull request status, checks, deployments, releases, and merge actions in raum."
+        >
+          Run <code>gh auth login</code> in a terminal, then recheck the connection.
+        </Show>
+      </p>
+      <Show when={signedIn()}>
+        <p class="settings-description mt-0.5">Signed in to {status()?.hosts.join(", ")}.</p>
+      </Show>
       <Show when={status()?.error}>
         {(err) => <p class="mt-0.5 text-xs text-foreground-dim">{err()}</p>}
       </Show>
       <Show when={status()?.installed && !signedIn()}>
         <button
           type="button"
-          class="mt-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
+          class="mt-1.5 settings-control hover:bg-hover"
           onClick={() => void refetch()}
           disabled={status.loading}
         >
@@ -519,9 +521,9 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
       // Optimistic local update so the toggle reflects immediately;
       // `config_get` will be refetched on the next section mount.
       mutateConfig((prev) => ({
-        ...(prev ?? {}),
+        ...prev,
         "claude-code": {
-          ...(prev?.["claude-code"] ?? {}),
+          ...prev?.["claude-code"],
           fullscreen: enabled,
         },
       }));
@@ -623,23 +625,6 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
       setSavingCommit(false);
     }
   };
-  const commitChoice = (kind: CommitHarness | null, label: string) => (
-    <button
-      type="button"
-      disabled={savingCommit() || commitHarnessPreference() === undefined}
-      class={cx(
-        "flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors disabled:pointer-events-none disabled:opacity-50",
-        commitHarnessPreference() === kind
-          ? "border-primary/60 bg-primary/10 text-foreground"
-          : "border-border bg-card/30 text-muted-foreground hover:bg-accent/50",
-      )}
-      onClick={() => void pickCommitHarness(kind)}
-    >
-      <Show when={kind}>{(k) => <Dynamic component={HARNESS_ICONS[k()]} class="size-3.5" />}</Show>
-      <span>{label}</span>
-    </button>
-  );
-
   // Per-harness model + effort for the commit agent. Models come from the
   // same discovery the review picker uses; the first entry is raum's
   // built-in cheap tier (clears the override).
@@ -667,267 +652,289 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
   };
   const commitModelRow = (kind: CommitHarness) => {
     const Icon = HARNESS_ICONS[kind];
+    const harnessLabel = kindDisplayLabel(kind);
     const pinned = () => commitConfig()?.[kind] ?? null;
     const tier = () => commitTier(kind);
     const def = COMMIT_DEFAULT_TIER[kind];
     const models = () => commitModels()?.[kind] ?? [];
     const efforts = () => models().find((m) => m.id === tier()?.model)?.supportedEfforts ?? [];
+    const currentEffort = () => tier()?.effort ?? "";
     return (
-      <div class="flex flex-wrap items-center gap-2 border-t border-border/50 py-1.5 text-xs">
-        <span class="flex w-20 items-center gap-1.5 text-foreground">
-          <Icon class="size-3.5" />
-          {kindDisplayLabel(kind)}
-        </span>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            as="button"
-            type="button"
-            disabled={savingCommit() || commitModels.loading}
-            class="flex min-w-36 items-center justify-between gap-2 rounded-md border border-border bg-background px-2.5 py-1.5 text-left text-foreground hover:bg-accent disabled:opacity-50"
-            aria-label={`Commit model for ${kindDisplayLabel(kind)}`}
-          >
-            <span class="truncate">
-              {tier()?.model ?? "Harness default"}
-              <Show when={!pinned()}>
-                <span class="text-muted-foreground"> (default)</span>
+      <tr class="[&>*]:border-t [&>*]:border-border-subtle">
+        <th scope="row" class="py-2.5 pr-1 pl-3.5 text-left text-[13px] font-medium">
+          <span class="flex items-center gap-1.5">
+            <Icon class="size-3.5 shrink-0" />
+            {harnessLabel}
+          </span>
+        </th>
+        <td class="py-2.5 pr-2.5">
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              as="button"
+              type="button"
+              disabled={savingCommit() || commitModels.loading}
+              class="settings-control flex w-full items-center justify-between gap-2 text-left"
+              aria-label={`Commit model for ${harnessLabel}`}
+            >
+              <span class="flex min-w-0 items-center gap-2">
+                <span class="truncate" title={tier()?.model}>
+                  {tier()?.model ?? "Default"}
+                </span>
+                <Show when={!pinned() && def}>
+                  <span class="hidden text-[11px] text-muted-foreground sm:inline">Default</span>
+                </Show>
+              </span>
+              <ChevronDownIcon class="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </DropdownMenuTrigger>
+            <DropdownMenuPortal>
+              <DropdownMenuContent class="settings-menu max-h-72 max-w-[calc(100vw-2rem)] min-w-48 overflow-y-auto">
+                <DropdownMenuItem
+                  class="text-[13px]"
+                  onSelect={() => void pickCommitModel(kind, null)}
+                >
+                  <CheckIcon class={cx("size-3.5", pinned() ? "invisible" : "")} />
+                  {def ? `${def.model} · ${def.effort} (raum default)` : "Harness default"}
+                </DropdownMenuItem>
+                <Show when={models().length > 0}>
+                  <DropdownMenuSeparator />
+                </Show>
+                <For each={models()}>
+                  {(m) => (
+                    <DropdownMenuItem
+                      class="text-[13px]"
+                      onSelect={() =>
+                        void pickCommitModel(kind, {
+                          model: m.id,
+                          effort: m.supportedEfforts.includes("low")
+                            ? "low"
+                            : (m.defaultEffort ?? m.supportedEfforts[0]),
+                        })
+                      }
+                    >
+                      <CheckIcon
+                        class={cx("size-3.5", pinned()?.model === m.id ? "" : "invisible")}
+                      />
+                      {m.label}
+                    </DropdownMenuItem>
+                  )}
+                </For>
+              </DropdownMenuContent>
+            </DropdownMenuPortal>
+          </DropdownMenu>
+        </td>
+        <td class="py-2.5 pr-3.5">
+          <Show when={efforts().length > 0} fallback={<span class="text-muted-foreground">—</span>}>
+            <select
+              class="settings-control w-full"
+              aria-label={`Commit model effort for ${harnessLabel}`}
+              disabled={savingCommit()}
+              onChange={async (e) => {
+                const select = e.currentTarget;
+                const model = tier()?.model;
+                if (model) await pickCommitModel(kind, { model, effort: select.value });
+                select.value = currentEffort();
+              }}
+            >
+              <Show when={!efforts().includes(currentEffort())}>
+                <option value={currentEffort()} selected disabled>
+                  {currentEffort() || "Default"}
+                </option>
               </Show>
-            </span>
-            <span aria-hidden="true">▾</span>
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent class="max-h-72 min-w-48 overflow-y-auto">
-              <DropdownMenuItem
-                class="text-[13px]"
-                onSelect={() => void pickCommitModel(kind, null)}
-              >
-                <CheckIcon class={cx("size-3.5", pinned() ? "invisible" : "")} />
-                {def ? `${def.model} · ${def.effort} (raum default)` : "Harness default"}
-              </DropdownMenuItem>
-              <Show when={models().length > 0}>
-                <DropdownMenuSeparator />
-              </Show>
-              <For each={models()}>
-                {(m) => (
-                  <DropdownMenuItem
-                    class="text-[13px]"
-                    onSelect={() =>
-                      void pickCommitModel(kind, {
-                        model: m.id,
-                        effort: m.supportedEfforts.includes("low")
-                          ? "low"
-                          : (m.defaultEffort ?? m.supportedEfforts[0]),
-                      })
-                    }
-                  >
-                    <CheckIcon
-                      class={cx("size-3.5", pinned()?.model === m.id ? "" : "invisible")}
-                    />
-                    {m.label}
-                  </DropdownMenuItem>
+              <For each={efforts()}>
+                {(effort) => (
+                  <option value={effort} selected={currentEffort() === effort}>
+                    {effort === "xhigh"
+                      ? "Extra high"
+                      : effort.charAt(0).toUpperCase() + effort.slice(1)}
+                  </option>
                 )}
               </For>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenu>
-        <Show when={efforts().length > 0}>
-          <div class="flex overflow-hidden rounded-md border border-border" role="radiogroup">
-            <For each={efforts()}>
-              {(effort) => (
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={tier()?.effort === effort}
-                  disabled={savingCommit()}
-                  class={cx(
-                    "px-1.5 py-1 transition-colors disabled:opacity-50",
-                    tier()?.effort === effort
-                      ? "bg-primary/15 text-foreground"
-                      : "text-muted-foreground hover:bg-accent/50",
-                  )}
-                  onClick={() => {
-                    const t = tier();
-                    if (t) void pickCommitModel(kind, { model: t.model, effort });
-                  }}
-                >
-                  {effort}
-                </button>
-              )}
-            </For>
-          </div>
-        </Show>
-      </div>
+            </select>
+          </Show>
+        </td>
+      </tr>
     );
   };
 
   return (
-    <div class="flex flex-col gap-3">
-      <div class="rounded-xl border border-border-subtle bg-card/40 px-4 py-3.5">
-        <p class="text-[13px] text-foreground">Commit &amp; push agent</p>
-        <p class="mb-2 text-xs text-muted-foreground">
-          Harness the sidebar "Commit &amp; push" button spawns, and the model it runs per harness.
-          A <code>--model</code> in that harness's extra flags takes precedence.
+    <div class="settings-page-content">
+      <SettingsPanel title="Commit & push agent">
+        <label class="settings-row gap-y-2">
+          <span>
+            <span class="settings-row-title block font-medium">Preferred harness</span>
+            <span class="settings-description mt-0.5 block">
+              Used by Commit &amp; push in the sidebar.
+            </span>
+          </span>
+          <select
+            class="settings-control w-full sm:w-auto"
+            aria-label="Preferred commit harness"
+            value={commitHarnessPreference() ?? ""}
+            disabled={savingCommit() || commitHarnessPreference() === undefined}
+            onChange={async (e) => {
+              const select = e.currentTarget;
+              await pickCommitHarness((select.value || null) as CommitHarness | null);
+              select.value = commitHarnessPreference() ?? "";
+            }}
+          >
+            <option value="">Automatic (first installed)</option>
+            <For each={COMMIT_HARNESSES}>
+              {(kind) => <option value={kind}>{kindDisplayLabel(kind)}</option>}
+            </For>
+          </select>
+        </label>
+        <table class="w-full table-fixed border-t border-border-subtle text-left">
+          <thead class="text-xs text-muted-foreground">
+            <tr>
+              <th scope="col" class="w-[32%] py-2 pl-3.5 font-medium sm:w-1/4">
+                Harness
+              </th>
+              <th scope="col" class="py-2 font-medium">
+                Model
+              </th>
+              <th scope="col" class="w-[29%] py-2 pr-3.5 font-medium sm:w-1/4">
+                Effort
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={COMMIT_HARNESSES}>{commitModelRow}</For>
+          </tbody>
+        </table>
+        <p class="settings-description border-t border-border-subtle px-3.5 py-2.5">
+          A <code>--model</code> flag in the harness’s extra flags overrides the model selected
+          here.
         </p>
-        <div class="mb-2 flex flex-wrap gap-1.5">
-          {commitChoice(null, "Auto (first installed)")}
-          <For each={[...COMMIT_HARNESSES]}>{(k) => commitChoice(k, kindDisplayLabel(k))}</For>
-        </div>
-        <For each={[...COMMIT_HARNESSES]}>{commitModelRow}</For>
-      </div>
-      <div class="flex items-start justify-between gap-3">
-        <p class="text-xs text-muted-foreground">
-          Detected harnesses and the extra flags raum passes when launching them.
-        </p>
-        <button
-          type="button"
-          class="shrink-0 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground transition-colors hover:bg-accent disabled:pointer-events-none disabled:opacity-50"
-          onClick={handleRefresh}
-          disabled={refreshing() || harnessReport.loading}
-        >
-          {refreshing() || harnessReport.loading ? "Checking…" : "Recheck"}
-        </button>
-      </div>
-      <div class="flex flex-col gap-2">
-        <For each={HARNESS_ENTRIES}>
-          {(entry) => {
-            const Icon = HARNESS_ICONS[entry.id];
-            const status = () => statusFor(entry.id);
-            return (
-              <div class="overflow-hidden rounded-xl border border-border-subtle bg-card/40">
-                {/* Header row */}
-                <div class="flex items-start gap-2.5 border-b border-border/50 px-3 py-2.5">
-                  <div class="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-background">
-                    <Icon class="size-3.5 text-foreground" />
-                  </div>
-                  <div class="min-w-0 flex-1">
-                    <p class="text-[13px] font-medium text-foreground">{entry.label}</p>
-                    <p class="text-xs text-muted-foreground">
-                      {entry.binary} · {entry.description}
-                    </p>
-                  </div>
-                  <div class="shrink-0 pt-0.5">
-                    <HarnessStatusBadge status={status()} loading={harnessReport.loading} />
-                  </div>
-                </div>
+      </SettingsPanel>
 
-                {/* Status details */}
-                <div class="flex flex-col gap-1 border-b border-border/50 px-3 py-2">
-                  {/* Version line */}
-                  <div class="flex items-baseline justify-between gap-3">
-                    <span class="text-[11px] uppercase tracking-wider text-muted-foreground/60">
-                      Version
-                    </span>
-                    <Show
-                      when={status()}
-                      fallback={<span class="text-xs text-muted-foreground">—</span>}
-                    >
-                      {(s) => (
-                        <Show
-                          when={s().found}
-                          fallback={<span class="text-xs text-muted-foreground">—</span>}
-                        >
-                          <span
-                            class="truncate font-mono text-xs text-foreground"
-                            title={s().raw ?? undefined}
+      <SettingsPanel title="Prerequisites">
+        <GithubCliRow active={props.active} />
+      </SettingsPanel>
+
+      <SettingsPanel title="Harness status and flags">
+        <div class="settings-row flex-wrap!">
+          <p class="settings-description">Detected executables and their launch flags.</p>
+          <button
+            type="button"
+            class="shrink-0 settings-control hover:bg-hover"
+            onClick={handleRefresh}
+            disabled={refreshing() || harnessReport.loading}
+          >
+            {refreshing() || harnessReport.loading ? "Checking…" : "Recheck"}
+          </button>
+        </div>
+        <div class="settings-list border-t border-border-subtle">
+          <For each={HARNESS_ENTRIES}>
+            {(entry) => {
+              const Icon = HARNESS_ICONS[entry.id];
+              const status = () => statusFor(entry.id);
+              return (
+                <div class="min-w-0">
+                  {/* Header row */}
+                  <div class="flex items-start gap-2.5 border-b border-border-subtle bg-hover px-3.5 py-2.5">
+                    <div class="flex size-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-background">
+                      <Icon class="size-3.5 text-foreground" />
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <p class="text-[13px] font-medium text-foreground">{entry.label}</p>
+                      <p class="text-xs text-muted-foreground">
+                        {entry.binary} · {entry.description}
+                      </p>
+                    </div>
+                    <div class="shrink-0 pt-0.5">
+                      <HarnessStatusBadge status={status()} loading={harnessReport.loading} />
+                    </div>
+                  </div>
+
+                  {/* Status details */}
+                  <div class="flex flex-col gap-1 px-3.5 pt-2.5">
+                    {/* Version line */}
+                    <div class="flex items-baseline justify-between gap-3">
+                      <span class="text-[11px] text-muted-foreground">Version</span>
+                      <Show
+                        when={status()}
+                        fallback={<span class="text-xs text-muted-foreground">—</span>}
+                      >
+                        {(s) => (
+                          <Show
+                            when={s().found}
+                            fallback={<span class="text-xs text-muted-foreground">—</span>}
                           >
-                            {s().version ?? s().raw ?? "unknown"}
+                            <span
+                              class="truncate font-mono text-xs text-foreground"
+                              title={s().raw ?? undefined}
+                            >
+                              {s().version ?? s().raw ?? "unknown"}
+                            </span>
+                          </Show>
+                        )}
+                      </Show>
+                    </div>
+
+                    {/* Resolved path line (only when found) */}
+                    <Show when={status()?.found && status()?.resolvedPath}>
+                      {(path) => (
+                        <div class="flex items-baseline justify-between gap-3">
+                          <span class="shrink-0 text-[11px] text-muted-foreground">Path</span>
+                          <span
+                            class="min-w-0 truncate text-right font-mono text-xs text-muted-foreground"
+                            title={path()}
+                          >
+                            {path()}
                           </span>
-                        </Show>
+                        </div>
                       )}
+                    </Show>
+
+                    {/* Install action when missing (only for harnesses we can install) */}
+                    <Show when={status() && !status()!.found && INSTALL_COMMANDS[entry.id]}>
+                      <InstallPanel kind={entry.id} docsUrl={status()?.installHint ?? null} />
                     </Show>
                   </div>
 
-                  {/* Resolved path line (only when found) */}
-                  <Show when={status()?.found && status()?.resolvedPath}>
-                    {(path) => (
-                      <div class="flex items-baseline justify-between gap-3">
-                        <span class="shrink-0 text-[11px] uppercase tracking-wider text-muted-foreground/60">
-                          Path
-                        </span>
-                        <span
-                          class="min-w-0 truncate text-right font-mono text-xs text-muted-foreground"
-                          title={path()}
-                        >
-                          {path()}
-                        </span>
-                      </div>
-                    )}
-                  </Show>
+                  {/* Flags input */}
+                  <label class="block px-3.5 py-2.5">
+                    <span class="mb-1 block text-[11px] text-muted-foreground">Extra flags</span>
+                    <input
+                      type="text"
+                      placeholder={entry.placeholder}
+                      class="settings-control w-full placeholder:text-muted-foreground"
+                      value={seeded() ? (localFlags()[entry.id] ?? "") : ""}
+                      onInput={(e) => handleInput(entry.id, e.currentTarget.value)}
+                      onBlur={() => handleBlur(entry.id)}
+                    />
+                  </label>
 
-                  {/* Install action when missing (only for harnesses we can install) */}
-                  <Show when={status() && !status()!.found && INSTALL_COMMANDS[entry.id]}>
-                    <InstallPanel kind={entry.id} docsUrl={status()?.installHint ?? null} />
-                  </Show>
-                </div>
-
-                {/* Flags input */}
-                <div class="px-3 py-2">
-                  <p class="mb-1 text-[11px] uppercase tracking-wider text-muted-foreground/60">
-                    Extra flags
-                  </p>
-                  <input
-                    type="text"
-                    placeholder={entry.placeholder}
-                    class="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-[13px] text-foreground placeholder:text-muted-foreground/40 focus:border-ring focus:outline-none"
-                    value={seeded() ? (localFlags()[entry.id] ?? "") : ""}
-                    onInput={(e) => handleInput(entry.id, e.currentTarget.value)}
-                    onBlur={() => handleBlur(entry.id)}
-                  />
-                </div>
-
-                {/* Claude-only: fullscreen-mode toggle. Defaulting to
+                  {/* Claude-only: fullscreen-mode toggle. Defaulting to
                     fullscreen avoids Ink's hard-wrap-into-scrollback
                     corruption on resize/restart by routing Claude into
                     its alt-screen TUI via CLAUDE_CODE_NO_FLICKER=1.
                     Disabling reverts to legacy inline scrollback, where
                     raum falls back to disk-backed snapshot replay on
                     reattach. */}
-                <Show when={entry.id === "claude-code"}>
-                  <div class="border-t border-border/50 px-3 py-2">
-                    <div class="flex items-start justify-between gap-3">
-                      <div class="min-w-0 flex-1">
-                        <p class="text-xs font-medium text-foreground">Fullscreen rendering</p>
-                        <p class="text-xs text-muted-foreground">
-                          Claude paints the alt-screen instead of inline. Recommended — eliminates
-                          resize and restart corruption from Ink's hard-wrapped output.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={claudeFullscreen()}
+                  <Show when={entry.id === "claude-code"}>
+                    <div class="border-t border-border-subtle">
+                      <ToggleRow
+                        label="Fullscreen rendering"
+                        description="Use Claude's alternate screen to avoid line wrapping issues when resizing or restarting."
+                        checked={claudeFullscreen()}
                         disabled={savingFullscreen() || config.loading}
-                        class={cx(
-                          "relative inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-border transition-colors",
-                          "disabled:cursor-not-allowed disabled:opacity-50",
-                          claudeFullscreen() ? "bg-success/40" : "bg-muted/40",
-                        )}
-                        onClick={() => void handleClaudeFullscreenToggle(!claudeFullscreen())}
-                      >
-                        <span
-                          class={cx(
-                            "inline-block h-3 w-3 transform rounded-full bg-foreground transition-transform",
-                            claudeFullscreen() ? "translate-x-3" : "translate-x-0.5",
-                          )}
-                        />
-                      </button>
+                        onChange={(enabled) => void handleClaudeFullscreenToggle(enabled)}
+                      />
                     </div>
-                  </div>
-                </Show>
+                  </Show>
 
-                {/* Per-harness notification install status. Shell has no
+                  {/* Per-harness notification install status. Shell has no
                     hook/event surface, so skip the row there. */}
-                <Show when={entry.id !== "shell"}>
-                  <HarnessNotificationStatus kind={entry.id} />
-                </Show>
-              </div>
-            );
-          }}
-        </For>
-      </div>
-      <div class="flex flex-col gap-1.5">
-        <p class="text-[11px] uppercase tracking-wider text-muted-foreground/60">Prerequisites</p>
-        <GithubCliRow active={props.active} />
-      </div>
+                  <Show when={entry.id !== "shell"}>
+                    <HarnessNotificationStatus kind={entry.id} />
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </SettingsPanel>
     </div>
   );
 };

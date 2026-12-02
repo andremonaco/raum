@@ -4,9 +4,13 @@ import type { Section } from "./types";
 // Nav sections
 // ---------------------------------------------------------------------------
 
-export const SECTIONS: Section[] = [
+const GROUP_LABELS = ["Interface", "Workflow", "Activity", "App"] as const;
+type GroupLabel = (typeof GROUP_LABELS)[number];
+
+export const SECTIONS: (Section & { group: GroupLabel })[] = [
   {
     id: "appearance",
+    group: "Interface",
     label: "Appearance",
     description: "Theme for the app chrome, terminals and the file editor.",
     icon: () => (
@@ -28,6 +32,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "projects",
+    group: "Interface",
     label: "Projects",
     description: "How project tabs behave in the top bar.",
     icon: () => (
@@ -50,6 +55,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "terminals",
+    group: "Interface",
     label: "Terminals",
     description: "Lifecycle of terminals and harness panes.",
     icon: () => (
@@ -72,6 +78,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "notifications",
+    group: "Interface",
     label: "Notifications",
     description: "When raum gets your attention, and how.",
     icon: () => (
@@ -92,6 +99,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "harnesses",
+    group: "Workflow",
     label: "Harnesses",
     description: "The agent CLIs raum launches, and the flags they start with.",
     icon: () => (
@@ -113,6 +121,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "worktrees",
+    group: "Workflow",
     label: "Worktrees",
     description: "Where new git worktrees are created.",
     icon: () => (
@@ -137,8 +146,9 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "usage",
+    group: "Activity",
     label: "Usage",
-    description: "Budgets and warnings for each harness's plan and spend.",
+    description: "Sidebar display, usage tracking, and harness budgets.",
     icon: () => (
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -158,6 +168,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: "pull-requests",
+    group: "Workflow",
     label: "Pull requests",
     description: "The review gate every pull request passes before merge.",
     icon: () => (
@@ -182,7 +193,19 @@ export const SECTIONS: Section[] = [
     ),
   },
   {
+    id: "doppel",
+    group: "Activity",
+    label: "Doppel",
+    description: "Defaults for what Doppel can do and how much harness quota it can use.",
+    icon: () => (
+      <span class="size-4 shrink-0 text-center font-mono leading-4" aria-hidden="true">
+        x²
+      </span>
+    ),
+  },
+  {
     id: "updates",
+    group: "App",
     label: "Updates",
     description: "Installed version and how raum keeps itself current.",
     icon: () => (
@@ -204,3 +227,8 @@ export const SECTIONS: Section[] = [
     ),
   },
 ];
+
+export const SECTION_GROUPS = GROUP_LABELS.map((label) => ({
+  label,
+  items: SECTIONS.filter((section) => section.group === label),
+}));

@@ -10,7 +10,7 @@
  *            it, in its own scroll region, the conversation, and the message
  *            box.
  *   Setup  — what it watches, your standing instructions, what it knows
- *            about the project, and what it may do on its own.
+ *            about the project, and its Doppel overrides.
  *
  * Chrome follows the restraint rules: mono 9–11px, neutral surfaces, at most
  * one coloured mark per row.
@@ -19,7 +19,6 @@
 import {
   Component,
   For,
-  type JSX,
   Show,
   createEffect,
   createMemo,
@@ -39,19 +38,16 @@ import {
   DOPPEL_STAGES,
   DOPPEL_WATCHES,
   type DoppelAction,
-  type DoppelAutonomy,
-  type DoppelDependabotMerge,
   type DoppelDispatch,
   type DoppelItem,
   type DoppelProbe,
   type DoppelScope,
-  type DoppelSettings,
   type DoppelStage,
   type DoppelView,
   addDoppelKnowledge,
   addDoppelRule,
   addGlobalDoppelRule,
-  configureDoppel,
+  closeDoppelInbox,
   dismissDoppelItem,
   doppelActionStarted,
   doppelActions,
@@ -93,7 +89,6 @@ import {
   runDoppelNow,
   sendToDoppel,
   setDoppelDraft,
-  setDoppelEnabled,
   setDoppelPaused,
   setDoppelProbe,
   setDoppelSourceMuted,
@@ -101,6 +96,7 @@ import {
   snoozeDoppelItem,
   studyWithDoppel,
 } from "../lib/doppel";
+import { openSettingsSection } from "../lib/settingsNav";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -130,12 +126,7 @@ import {
   DoppelPreviewTag,
   DoppelToggle as Toggle,
 } from "./doppel-parts";
-import {
-  DoppelProjectSettings,
-  DoppelSourceRequest,
-  DoppelSourceRow,
-  doppelSettingNote,
-} from "./doppel-sources";
+import { DoppelProjectSettings, DoppelSourceRequest, DoppelSourceRow } from "./doppel-sources";
 
 /** How long "Dismissed · Undo" stays in a card's place. */
 const UNDO_MS = 8_000;
@@ -157,6 +148,11 @@ const MoreGlyph: Component = () => (
   </svg>
 );
 
+function openDoppelSettings(): void {
+  closeDoppelInbox();
+  openSettingsSection("doppel");
+}
+
 /** Plain text with `code` runs. */
 const Inline: Component<{ text: string }> = (p) => (
   <For each={doppelInline(p.text)}>
@@ -167,61 +163,6 @@ const Inline: Component<{ text: string }> = (p) => (
     )}
   </For>
 );
-
-/** A small segmented choice — the panel's replacement for a native select. */
-function Choice<T extends string | number>(p: {
-  label: string;
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (value: T) => void;
-  /** Where a project file decided otherwise for this project. */
-  note?: string | null;
-}): JSX.Element {
-  return (
-    <div>
-      <ChoiceRow {...p} />
-      <Show when={p.note}>
-        {(note) => (
-          <p class="text-right text-[9px] text-foreground" data-testid="doppel-setting-note">
-            {note()}
-          </p>
-        )}
-      </Show>
-    </div>
-  );
-}
-
-function ChoiceRow<T extends string | number>(p: {
-  label: string;
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (value: T) => void;
-}): JSX.Element {
-  return (
-    <div class="flex items-center justify-between gap-2" role="radiogroup" aria-label={p.label}>
-      <span class="min-w-0 flex-1 text-[10px] text-muted-foreground">{p.label}</span>
-      <div class="flex shrink-0 rounded bg-surface-sunken p-px">
-        <For each={p.options}>
-          {(o) => (
-            <button
-              type="button"
-              role="radio"
-              aria-checked={p.value === o.value}
-              class="rounded px-1.5 py-px text-[10px] focus-ring"
-              classList={{
-                "bg-selected text-foreground": p.value === o.value,
-                "text-muted-foreground hover:text-foreground": p.value !== o.value,
-              }}
-              onClick={() => p.value !== o.value && p.onChange(o.value)}
-            >
-              {o.label}
-            </button>
-          )}
-        </For>
-      </div>
-    </div>
-  );
-}
 
 /** Leading status mark of a card — its only coloured element. */
 const StatusMark: Component<{ item: DoppelItem; investigating: boolean }> = (p) => (
@@ -724,13 +665,7 @@ const WorkingRow: Component<{
   );
 };
 
-const AUTONOMY: { value: DoppelAutonomy; label: string }[] = [
-  { value: "auto", label: "on its own" },
-  { value: "ask", label: "when I click" },
-  { value: "off", label: "never" },
-];
-
-/** Setup: what it watches, your instructions, what it knows, what it may do. */
+/** The current project's watches, instructions and knowledge. */
 const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void }> = (p) => {
   const [rule, setRule] = createSignal("");
   const [ruleEverywhere, setRuleEverywhere] = createSignal(false);
@@ -750,8 +685,6 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
       if (!next.delete(topic)) next.add(topic);
       return next;
     });
-  const set = (patch: Partial<DoppelSettings>) => void configureDoppel(v(), patch);
-
   const mutedHere = (watch: string) => v().rules.find((r) => r.watch === watch);
   const mutedEverywhere = (watch: string) => v().globalMuted.includes(watch);
   /** What the backend says about a built-in watch, when it says anything. */
@@ -785,9 +718,6 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     onCleanup(() => clearInterval(timer));
   });
-  const effective = () => v().projectConfig?.settings;
-  const autonomyWord = (a: DoppelAutonomy | undefined) =>
-    AUTONOMY.find((o) => o.value === a)?.label;
   const addRule = () => {
     const text = rule().trim();
     if (!text) return;
@@ -805,6 +735,9 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
 
   return (
     <div class="space-y-3 px-1 py-1" data-testid="doppel-setup">
+      <button type="button" class={TEXT_BUTTON} onClick={openDoppelSettings}>
+        Doppel settings
+      </button>
       <section data-testid="doppel-watches">
         <h3 class={SECTION_LABEL}>What it watches in this project</h3>
         <ul class="mt-1 space-y-1">
@@ -899,6 +832,11 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
       </section>
 
       <DoppelProjectSettings view={v()} />
+      <p class="text-[10px] text-muted-foreground">
+        Stronger model for this project:{" "}
+        {v().strongHarness ? kindDisplayLabel(v().strongHarness!) : "none"}
+        {v().strongHarness ? ` · ${v().strongModel || "its own default"}` : ""}
+      </p>
 
       <section data-testid="doppel-rules">
         <h3 class={SECTION_LABEL}>Your instructions</h3>
@@ -1145,81 +1083,6 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
             </For>
           </ul>
         </Show>
-      </section>
-
-      <section class="space-y-1.5" data-testid="doppel-settings">
-        <h3 class={SECTION_LABEL}>What it may do — applies to all projects</h3>
-        <Choice
-          label="Have a stronger model investigate something broken"
-          value={v().settings.research}
-          options={AUTONOMY}
-          onChange={(research) => set({ research })}
-          note={doppelSettingNote(v(), "research", autonomyWord(effective()?.research))}
-        />
-        <Choice
-          label="Fix something in a new worktree and open a pull request"
-          value={v().settings.fix}
-          options={AUTONOMY}
-          onChange={(fix) => set({ fix })}
-          note={doppelSettingNote(v(), "fix", autonomyWord(effective()?.fix))}
-        />
-        <Choice
-          label="Run the health checks it proposes"
-          value={v().settings.observe}
-          options={[
-            { value: "auto", label: "on its own" },
-            { value: "ask", label: "after I allow each" },
-            { value: "off", label: "never" },
-          ]}
-          onChange={(observe) => set({ observe })}
-          note={doppelSettingNote(
-            v(),
-            "observe",
-            effective()?.observe === "ask"
-              ? "after I allow each"
-              : autonomyWord(effective()?.observe),
-          )}
-        />
-        <Choice<DoppelDependabotMerge>
-          label="Merge Dependabot pull requests once every check is green"
-          value={v().settings.autoMergeDependabot}
-          options={[
-            { value: "off", label: "never" },
-            { value: "patch", label: "patch" },
-            { value: "minor", label: "patch + minor" },
-          ]}
-          onChange={(autoMergeDependabot) => set({ autoMergeDependabot })}
-          note={doppelSettingNote(
-            v(),
-            "auto_merge_dependabot",
-            { off: "never", patch: "patch", minor: "patch + minor" }[
-              effective()?.autoMergeDependabot ?? "off"
-            ],
-          )}
-        />
-        <Choice<number>
-          label="Check connected services (GitHub, health checks)"
-          value={v().settings.heartbeatMinutes}
-          options={[
-            { value: 0, label: "off" },
-            { value: 15, label: "15 min" },
-            { value: 30, label: "30 min" },
-            { value: 60, label: "hourly" },
-          ]}
-          onChange={(heartbeatMinutes) => set({ heartbeatMinutes })}
-          note={doppelSettingNote(
-            v(),
-            "heartbeat_minutes",
-            effective()?.heartbeatMinutes === 0
-              ? "off"
-              : `every ${effective()?.heartbeatMinutes} min`,
-          )}
-        />
-        <p class="text-[10px] text-muted-foreground">
-          Stronger model: {v().strongHarness ? kindDisplayLabel(v().strongHarness!) : "none"}
-          {v().strongModel ? ` · ${v().strongModel}` : " · its own default"}. Quiet projects are
-          checked less often than these settings say.
-        </p>
       </section>
     </div>
   );
@@ -1549,8 +1412,8 @@ export const DoppelPanel: Component<{
                 {v().paused ? "Resume for this project" : "Pause for this project"}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem class="text-xs" onSelect={() => void setDoppelEnabled(false)}>
-                Turn Doppel off everywhere
+              <DropdownMenuItem class="text-xs" onSelect={openDoppelSettings}>
+                Doppel settings
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenuPortal>

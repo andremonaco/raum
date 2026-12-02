@@ -43,6 +43,7 @@ export const ProjectDiffBar: Component<{ projectSlug: string }> = (props) => {
       deletions={totals().deletions}
       width={44}
       label="Uncommitted changes in all worktrees"
+      tooltipOnly
     />
   );
 };

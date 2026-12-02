@@ -309,6 +309,23 @@ export interface DoppelSettings {
   ideasDays: number;
 }
 
+/** Global preferences as stored in config.toml. */
+export interface DoppelPreferences {
+  enabled: boolean;
+  research: DoppelAutonomy;
+  fix: DoppelAutonomy;
+  observe: DoppelAutonomy;
+  auto_merge_dependabot: DoppelDependabotMerge;
+  heartbeat_minutes: number;
+  daily_run_cap: number;
+  daily_strong_cap: number;
+  daily_scout_cap: number;
+  plan_ceiling_percent: number;
+  banners: boolean;
+}
+
+export type DoppelPreferencesPatch = Partial<Omit<DoppelPreferences, "enabled">>;
+
 /** Mirror of `commands::doppel::DoppelView`. */
 export interface DoppelView {
   projectSlug: string;
@@ -841,6 +858,11 @@ export const setDoppelPresence = (focused: boolean): Promise<void> =>
 
 export const setDoppelEnabled = (enabled: boolean) => invoke("doppel_set_enabled", { enabled });
 
+export const getDoppelPreferences = () => invoke<DoppelPreferences>("doppel_get_preferences");
+
+export const configureDoppel = (patch: DoppelPreferencesPatch) =>
+  invoke<void>("doppel_configure", { patch });
+
 export const setDoppelPaused = (slug: string, paused: boolean) =>
   invoke("doppel_set_paused", { projectSlug: slug, paused });
 
@@ -948,16 +970,6 @@ export const DOPPEL_ORIGIN_LABEL: Record<DoppelOrigin, string> = {
   project: "set by this project",
   repo: "set by the repository",
 };
-
-/** Which project file decided `key` (a config key such as `fix`) for this
- *  project, when one did. */
-export function doppelOverride(
-  view: Pick<DoppelView, "projectConfig">,
-  key: string,
-): DoppelOrigin | null {
-  const found = view.projectConfig?.overridden.find((o) => o.key === key);
-  return found && found.from !== "global" ? found.from : null;
-}
 
 const IGNORED_LABEL: Record<string, string> = {
   research: "investigate more freely",
@@ -1278,14 +1290,6 @@ export async function performDoppelAction(
     case "fix":
       return fixDoppelItem(args.slug, args.item.id);
   }
-}
-
-export function configureDoppel(view: DoppelView, patch: Partial<DoppelSettings>): Promise<void> {
-  return invoke("doppel_configure", {
-    settings: { ...view.settings, ...patch },
-    strongHarness: view.strongHarness === view.harness ? null : view.strongHarness,
-    strongModel: view.strongModel || null,
-  });
 }
 
 function asSkip(e: unknown): DoppelRunSkip {

@@ -1,66 +1,36 @@
-/**
- * Project settings dialog — color + hydration rules editor.
- *
- * Opens from the top-row project tab (click an active tab). Left column is the
- * color picker; right column explains hydration and hosts the gitignored file
- * tree where users tag each path as copy / symlink / skip.
- */
-
-import { Component, For, Show, createEffect, createResource, createSignal } from "solid-js";
+import { Dialog as DialogPrimitive } from "@kobalte/core/dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { removeProject, upsertProject, type ProjectListItem } from "../stores/projectStore";
-import { clearWorktreeListCache } from "../stores/worktreeStore";
+import { For, Show, createResource, createSignal, untrack, type Component } from "solid-js";
 import { PROJECT_COLOR_PALETTE } from "../lib/projectColors";
 import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/projectSigils";
+import { removeProject, upsertProject, type ProjectListItem } from "../stores/projectStore";
+import { clearWorktreeListCache } from "../stores/worktreeStore";
+import { ProjectHydrationSettings, type ProjectHydration } from "./project-hydration-settings";
+import { SECTIONS } from "./settings-modal/nav";
+import { SettingsCloseIcon, SettingsPanel } from "./settings-modal/shared";
 import { Button } from "./ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogPortal, DialogTitle } from "./ui/dialog";
-import { Scrollable } from "./ui/scrollable";
-import {
-  HydrationFileTree,
-  HYDRATION_CHOICE_META,
-  type FileTreeNode,
-  type HydrationChoice,
-  type HydrationLeftOutReason,
-} from "./hydration-file-tree";
+import { Dialog, DialogContent, DialogPortal, DialogTitle } from "./ui/dialog";
 import { UnlinkProjectModal } from "./unlink-project-modal";
 import { WorktreeSetupSection } from "./worktree-setup-section";
-import { Dynamic } from "solid-js/web";
-
-interface WorktreeHooksDto {
-  preCreate: string | null;
-  postCreate: string | null;
-  timeoutSecs: number;
-}
-
-type PathStrategy = "sibling-group" | "nested" | "custom";
+import "./settings-modal/settings.css";
+import "./project-settings.css";
 
 interface EffectiveProjectDto {
-  slug: string;
-  name: string;
   color: string;
   sigil: string;
-  rootPath: string;
-  inRepoSettings: boolean;
-  hasRaumToml: boolean;
-  hydration: { mode: HydrationMode; copy: string[]; symlink: string[]; exclude: string[] };
+  hydration: Omit<ProjectHydration, "mode" | "exclude"> &
+    Partial<Pick<ProjectHydration, "mode" | "exclude">>;
+  hydrationFromRepository: boolean;
+  worktreeFromRepository: boolean;
   worktree: {
-    pathStrategy: PathStrategy;
+    pathStrategy: "sibling-group" | "nested" | "custom";
     pathPattern: string;
     branchPrefixMode: "none" | "username" | "custom";
     branchPrefixCustom: string | null;
-    hooks: WorktreeHooksDto;
+    hooks: { preCreate: string | null; postCreate: string | null; timeoutSecs: number };
   };
 }
-
-type HydrationMode = "auto" | "manual";
-
-/** The part of `worktree_preview_manifest` the dialog needs. */
-interface HydrationPreview {
-  leftOut: { path: string; reason: HydrationLeftOutReason }[];
-}
-
-const DEFAULT_HOOK_TIMEOUT_SECS = 300;
 
 export interface ProjectSettingsDialogProps {
   project: ProjectListItem;
@@ -68,126 +38,96 @@ export interface ProjectSettingsDialogProps {
   onClose: () => void;
 }
 
-// ---- Hydration legend ------------------------------------------------------
+const projectSections = SECTIONS.filter(
+  ({ id }) => id === "worktrees" || id === "appearance",
+).reverse();
+const projectName = (project: ProjectListItem) => project.name || project.slug;
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-interface LegendCard {
-  choice: HydrationChoice;
-  tagline: string;
-  example: string;
-}
-
-const HYDRATION_LEGEND: Record<HydrationMode, LegendCard[]> = {
-  auto: [
-    { choice: "copy", tagline: "Own copy, shares disk until changed", example: "the default" },
-    { choice: "symlink", tagline: "One folder for all worktrees", example: "a shared cache" },
-    { choice: "none", tagline: "Left out", example: "scratch files" },
-  ],
-  manual: [
-    { choice: "copy", tagline: "Duplicate per worktree", example: ".env" },
-    { choice: "symlink", tagline: "Shared across worktrees", example: "node_modules" },
-    { choice: "none", tagline: "Not present", example: "—" },
-  ],
-};
-
-const HYDRATION_MODES: { mode: HydrationMode; label: string }[] = [
-  { mode: "auto", label: "Automatic" },
-  { mode: "manual", label: "Manual" },
-];
-
-const HydrationLegend: Component<{ mode: HydrationMode }> = (props) => (
-  <div class="grid shrink-0 grid-cols-3 gap-2">
-    <For each={HYDRATION_LEGEND[props.mode]}>
-      {(card) => {
-        const meta = HYDRATION_CHOICE_META[card.choice];
-        return (
-          <div class="flex flex-col gap-1 rounded-lg bg-background px-3 py-2 ring-1 ring-white/5">
-            <span class="flex items-center gap-1.5 text-foreground">
-              <Dynamic component={meta.icon} class="h-4 w-4" />
-              <span class="text-[10px] font-semibold uppercase tracking-wide">{meta.label}</span>
-            </span>
-            <span class="text-[11px] leading-snug text-muted-foreground">{card.tagline}</span>
-            <code class="truncate font-mono text-[10px] text-muted-foreground/70">
-              {card.example}
-            </code>
-          </div>
-        );
-      }}
-    </For>
+const HookField: Component<{
+  label: string;
+  placeholder: string;
+  value: string;
+  disabled: boolean;
+  onChange: (path: string) => void;
+  onBrowse: () => void;
+}> = (props) => (
+  <div class="flex items-end gap-2">
+    <label class="flex min-w-0 flex-1 flex-col gap-1.5 text-xs">
+      <span>{props.label}</span>
+      <input
+        type="text"
+        class="settings-control w-full"
+        placeholder={props.placeholder}
+        value={props.value}
+        disabled={props.disabled}
+        onInput={(e) => props.onChange(e.currentTarget.value)}
+      />
+    </label>
+    <Show when={!props.disabled}>
+      <Button
+        type="button"
+        variant="outline"
+        aria-label={`Browse for ${props.label.toLowerCase()} script`}
+        onClick={() => props.onBrowse()}
+      >
+        Browse…
+      </Button>
+    </Show>
   </div>
 );
 
-// ---- Dialog ----------------------------------------------------------------
-
-export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (props) => {
-  const [color, setColor] = createSignal(props.project.color);
-  const [hexInput, setHexInput] = createSignal("");
-  const [sigil, setSigil] = createSignal(props.project.sigil);
-  // `""` means "reset to slug-derived"; any glyph pins that sigil.
+const ProjectSettingsForm: Component<
+  ProjectSettingsDialogProps & { effective: EffectiveProjectDto }
+> = (props) => {
+  // The keyed form is recreated when the loaded settings change.
+  const initial = untrack(() => props.effective);
+  const [section, setSection] = createSignal("worktrees");
+  const [hex, setHex] = createSignal(initial.color);
   const [sigilOverride, setSigilOverride] = createSignal<string | null>(null);
-  const [copyPaths, setCopyPaths] = createSignal<string[]>([]);
-  const [symlinkPaths, setSymlinkPaths] = createSignal<string[]>([]);
-  const [excludePaths, setExcludePaths] = createSignal<string[]>([]);
-  const [hydrationMode, setHydrationMode] = createSignal<HydrationMode>("auto");
-  const [preCreateHook, setPreCreateHook] = createSignal("");
-  const [postCreateHook, setPostCreateHook] = createSignal("");
-  const [postCreateEdited, setPostCreateEdited] = createSignal(false);
-  const editPostCreateHook = (value: string) => {
-    setPostCreateEdited(true);
-    setPostCreateHook(value);
+  const initialHydration: ProjectHydration = {
+    ...initial.hydration,
+    mode: initial.hydration.mode ?? "auto",
+    exclude: initial.hydration.exclude ?? [],
   };
-  const [hookTimeoutSecs, setHookTimeoutSecs] = createSignal(DEFAULT_HOOK_TIMEOUT_SECS);
+  const [hydration, setHydration] = createSignal(initialHydration);
+  const [preCreate, setPreCreate] = createSignal(initial.worktree.hooks.preCreate ?? "");
+  const [activePostCreate, setActivePostCreate] = createSignal(
+    initial.worktree.hooks.postCreate ?? "",
+  );
+  const [postCreateDraft, setPostCreateDraft] = createSignal<string | null>(null);
+  const [timeoutSecs, setTimeoutSecs] = createSignal(initial.worktree.hooks.timeoutSecs);
   const [saving, setSaving] = createSignal(false);
-  const [error, setError] = createSignal<string | undefined>(undefined);
+  const [error, setError] = createSignal("");
   const [unlinkOpen, setUnlinkOpen] = createSignal(false);
+  let pageScroll: HTMLDivElement | undefined;
 
-  const [effective] = createResource(
-    () => (props.open ? props.project.slug : null),
-    async (slug) => {
-      if (!slug) return null;
-      return await invoke<EffectiveProjectDto | null>("project_config_effective", { slug });
-    },
-  );
+  const hexValid = () =>
+    hex() === initial.color ||
+    /^#(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/i.test(hex().trim());
+  const color = () => (hexValid() ? hex().trim() : initial.color);
+  const derivedSigil = () => deriveSigilFromSlug(props.project.slug);
+  const sigil = () => {
+    const override = sigilOverride();
+    return override === SIGIL_RESET ? derivedSigil() : (override ?? initial.sigil);
+  };
+  const hooksChanged = () =>
+    !initial.worktreeFromRepository &&
+    (preCreate().trim() !== (initial.worktree.hooks.preCreate ?? "") ||
+      postCreateDraft() !== null ||
+      timeoutSecs() !== initial.worktree.hooks.timeoutSecs);
+  const hydrationChanged = () =>
+    !initial.hydrationFromRepository &&
+    JSON.stringify(hydration()) !== JSON.stringify(initialHydration);
+  const changed = () =>
+    color() !== initial.color || sigilOverride() !== null || hooksChanged() || hydrationChanged();
 
-  const [gitignoreTree] = createResource(
-    () => (props.open ? props.project.slug : null),
-    async (slug) => {
-      if (!slug) return [];
-      return await invoke<FileTreeNode[]>("project_list_gitignored", { slug });
-    },
-  );
+  function selectSection(id: string) {
+    setSection(id);
+    if (pageScroll) pageScroll.scrollTop = 0;
+  }
 
-  // Which gitignored paths automatic hydration leaves out by itself (other
-  // worktrees, Python virtual environments), so the tree can show them as such.
-  const [hydrationPreview] = createResource(
-    () => (props.open ? props.project.slug : null),
-    async (slug) => {
-      if (!slug) return null;
-      try {
-        return await invoke<HydrationPreview>("worktree_preview_manifest", { projectSlug: slug });
-      } catch {
-        return null;
-      }
-    },
-  );
-
-  createEffect(() => {
-    const eff = effective();
-    if (eff) {
-      setColor(eff.color);
-      setSigil(eff.sigil);
-      setSigilOverride(null);
-      setCopyPaths([...eff.hydration.copy]);
-      setSymlinkPaths([...eff.hydration.symlink]);
-      setExcludePaths([...(eff.hydration.exclude ?? [])]);
-      setHydrationMode(eff.hydration.mode ?? "auto");
-      setPreCreateHook(eff.worktree.hooks.preCreate ?? "");
-      setPostCreateHook(eff.worktree.hooks.postCreate ?? "");
-      setPostCreateEdited(false);
-      setHookTimeoutSecs(eff.worktree.hooks.timeoutSecs);
-    }
-  });
-
-  async function pickHookScript(setter: (v: string) => void) {
+  async function pickHookScript(setter: (value: string) => void) {
     try {
       const selection = await openDialog({
         multiple: false,
@@ -196,372 +136,324 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
       });
       if (typeof selection === "string") setter(selection);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     }
-  }
-
-  function pickSigil(glyph: string) {
-    if (glyph === SIGIL_RESET) {
-      setSigil(deriveSigilFromSlug(props.project.slug));
-    } else {
-      setSigil(glyph);
-    }
-    setSigilOverride(glyph);
-  }
-
-  function handleHydrationToggle(
-    path: string,
-    choice: HydrationChoice,
-    defaultChoice: HydrationChoice,
-  ) {
-    const without = (prev: string[]) => prev.filter((p) => p !== path);
-    setCopyPaths(without);
-    setSymlinkPaths(without);
-    setExcludePaths(without);
-    // Only a choice that differs from what the path gets anyway is stored.
-    if (choice === defaultChoice) return;
-    if (choice === "copy") setCopyPaths((prev) => [...prev, path]);
-    else if (choice === "symlink") setSymlinkPaths((prev) => [...prev, path]);
-    else setExcludePaths((prev) => [...prev, path]);
   }
 
   async function save() {
+    if (saving() || !changed() || !hexValid()) return;
+
     setSaving(true);
-    setError(undefined);
+    setError("");
     try {
       const override = sigilOverride();
-      const eff = effective();
-      // Preserve the effective worktree block so we don't inadvertently reset
-      // path_pattern / branch_prefix when the user only edited hooks. `project_update`
-      // performs a whole-struct replace for `worktree`.
-      const worktreePayload = eff
-        ? {
-            pathStrategy: eff.worktree.pathStrategy,
-            pathPattern: eff.worktree.pathPattern,
-            branchPrefixMode: eff.worktree.branchPrefixMode,
-            branchPrefixCustom: eff.worktree.branchPrefixCustom,
-            hooks: {
-              preCreate: preCreateHook().trim() ? preCreateHook().trim() : null,
-              postCreate: postCreateHook().trim() ? postCreateHook().trim() : null,
-              timeoutSecs: Math.max(0, Math.floor(hookTimeoutSecs())),
-            },
-          }
-        : undefined;
       const updated = await invoke<ProjectListItem>("project_update", {
         update: {
           slug: props.project.slug,
-          color: color(),
+          ...(color() !== initial.color ? { color: color() } : {}),
           ...(override !== null ? { sigil: override } : {}),
-          hydration: {
-            mode: hydrationMode(),
-            copy: copyPaths(),
-            symlink: symlinkPaths(),
-            exclude: excludePaths(),
-          },
-          ...(worktreePayload
-            ? { worktree: worktreePayload, preservePostCreateHook: !postCreateEdited() }
+          ...(hydrationChanged() ? { hydration: hydration() } : {}),
+          ...(hooksChanged()
+            ? {
+                worktree: {
+                  ...initial.worktree,
+                  hooks: {
+                    preCreate: preCreate().trim() || null,
+                    postCreate: (postCreateDraft() ?? activePostCreate()).trim() || null,
+                    timeoutSecs: timeoutSecs(),
+                  },
+                },
+                preservePostCreateHook: postCreateDraft() === null,
+              }
             : {}),
         },
       });
       upsertProject(updated);
       props.onClose();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <Dialog
-      open={props.open}
-      onOpenChange={(isOpen) => {
-        if (!isOpen) props.onClose();
-      }}
-    >
-      <DialogPortal>
-        {/*
-         * Sidecar layout: left column = color / sigil / hooks, right column =
-         * hydration file tree (full height). !flex !flex-col overrides
-         * Kobalte's base `grid` + `gap-4`; !p-0 lets the header / body /
-         * footer manage their own padding.
-         */}
-        <DialogContent class="!flex !flex-col !gap-0 !p-0 h-[min(780px,calc(100vh-2rem))] max-h-[780px] w-[min(1000px,calc(100vw-2rem))] max-w-[1000px] sm:max-w-[1000px]">
-          {/* ── Header ──────────────────────────────────────────────── */}
-          <DialogHeader class="shrink-0 border-b border-white/5 px-6 py-4">
-            <DialogTitle class="flex items-center gap-2">
-              <span
-                class="inline-flex h-4 w-4 shrink-0 select-none items-center justify-center font-mono text-[15px] leading-none tabular-nums"
-                style={{ color: color() }}
-                aria-hidden="true"
+    <>
+      <div class="settings-compact-nav shrink-0 border-b border-border-subtle px-4 py-2">
+        <select
+          aria-label="Project settings section"
+          class="settings-control w-full"
+          value={section()}
+          onChange={(e) => selectSection(e.currentTarget.value)}
+        >
+          <For each={projectSections}>
+            {(item) => <option value={item.id}>{item.label}</option>}
+          </For>
+        </select>
+      </div>
+
+      <div class="flex min-h-0 flex-1">
+        <nav
+          aria-label="Project settings sections"
+          class="settings-rail flex flex-col gap-0.5 overflow-y-auto p-2.5 py-4"
+        >
+          <div class="mb-4 min-w-0 px-2.5">
+            <p class="truncate text-[13px] font-semibold" title={projectName(props.project)}>
+              {projectName(props.project)}
+            </p>
+            <p
+              class="mt-1 truncate text-[11px] text-muted-foreground"
+              title={props.project.rootPath}
+            >
+              {props.project.rootPath}
+            </p>
+          </div>
+          <For each={projectSections}>
+            {(item) => (
+              <button
+                type="button"
+                aria-current={section() === item.id ? "page" : undefined}
+                class="settings-nav-item focus-ring"
+                onClick={() => selectSection(item.id)}
               >
-                {sigil()}
-              </span>
-              {props.project.name || props.project.slug} — settings
-            </DialogTitle>
-          </DialogHeader>
+                {item.icon()}
+                {item.label}
+              </button>
+            )}
+          </For>
+        </nav>
 
-          {/* ── Two-column body ─────────────────────────────────────── */}
-          <div class="flex min-h-0 flex-1 overflow-hidden">
-            {/* LEFT — color, sigil, setup hooks */}
-            <Scrollable class="w-[360px] shrink-0 text-sm">
-              <div class="flex flex-col gap-7 p-6">
-                <section class="flex flex-col gap-2.5">
-                  <h4 class="text-xs font-medium text-muted-foreground">Color</h4>
-                  <div class="flex flex-wrap gap-1.5">
-                    <For each={PROJECT_COLOR_PALETTE}>
-                      {(hex) => (
-                        <button
-                          type="button"
-                          class="h-5 w-5 rounded border-2 transition-colors"
-                          classList={{
-                            "border-white scale-110": color() === hex,
-                            "border-transparent hover:border-border": color() !== hex,
-                          }}
-                          style={{ background: hex }}
-                          onClick={() => setColor(hex)}
-                          aria-label={`Color ${hex}`}
-                        />
-                      )}
-                    </For>
-                  </div>
-                  <label class="flex items-center gap-1 text-[10px] text-muted-foreground">
-                    <span>Hex</span>
-                    <input
-                      type="text"
-                      class="flex-1 rounded border border-input bg-background px-1 py-0.5 font-mono text-foreground focus:border-ring focus:outline-none"
-                      placeholder="#aabbcc"
-                      value={hexInput()}
-                      onInput={(e) => setHexInput(e.currentTarget.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          const v = e.currentTarget.value.trim();
-                          if (/^#[0-9a-fA-F]{3,8}$/.test(v)) {
-                            setColor(v);
-                            setHexInput("");
-                          }
-                        }
-                      }}
-                    />
-                  </label>
-                </section>
-
-                <section class="flex flex-col gap-2.5">
-                  <h4 class="text-xs font-medium text-muted-foreground">Sigil</h4>
-                  <div class="grid grid-cols-8 gap-px">
-                    <For each={PROJECT_SIGIL_PALETTE}>
-                      {(g) => (
-                        <button
-                          type="button"
-                          class="inline-flex h-5 w-5 items-center justify-center rounded font-mono text-xs leading-none hover:bg-muted"
-                          classList={{
-                            "bg-muted ring-1 ring-border": g === sigil(),
-                          }}
-                          style={{ color: color() }}
-                          onClick={() => pickSigil(g)}
-                          aria-label={`Pick sigil ${g}`}
-                        >
-                          {g}
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                  <button
-                    type="button"
-                    class="self-start text-[10px] text-muted-foreground hover:text-foreground"
-                    onClick={() => pickSigil(SIGIL_RESET)}
-                  >
-                    ↻ Reset to derived ({deriveSigilFromSlug(props.project.slug)})
-                  </button>
-                </section>
-
-                {/* Setup script — written by an agent, approved here */}
-                <WorktreeSetupSection
-                  slug={props.project.slug}
-                  open={props.open}
-                  onApproved={(value) => {
-                    setPostCreateHook(value);
-                    setPostCreateEdited(false);
-                  }}
-                  onError={setError}
-                />
-
-                {/* Setup hooks — executable scripts run around worktree creation */}
-                <section class="flex flex-col gap-3">
-                  <h4 class="text-xs font-medium text-muted-foreground">Setup hooks</h4>
-                  <p class="text-[11px] leading-relaxed text-muted-foreground">
-                    Executables run with your user's permissions. Relative paths resolve against the
-                    project root. Scripts receive{" "}
-                    <code class="font-mono text-[10px]">$RAUM_PHASE</code>,{" "}
-                    <code class="font-mono text-[10px]">$RAUM_WORKTREE_PATH</code>,{" "}
-                    <code class="font-mono text-[10px]">$RAUM_BRANCH</code>, and project vars.
-                  </p>
-
-                  <label class="flex flex-col gap-1 text-[10px] text-muted-foreground">
-                    <span>Pre-create</span>
-                    <div class="flex items-center gap-1">
-                      <input
-                        type="text"
-                        class="flex-1 min-w-0 rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground focus:border-ring focus:outline-none"
+        <div
+          ref={(node) => (pageScroll = node)}
+          class="settings-scroll min-w-0 flex-1 overflow-y-auto"
+        >
+          <div class="settings-page" hidden={section() !== "worktrees"}>
+            <header class="mb-5">
+              <h2 class="settings-page-title">Worktrees</h2>
+              <p class="settings-description mt-1.5">
+                Choose what new worktrees inherit and how they’re set up.
+              </p>
+            </header>
+            <div class="settings-page-content">
+              <ProjectHydrationSettings
+                value={hydration()}
+                fromRepository={initial.hydrationFromRepository}
+                onChange={setHydration}
+              />
+              <SettingsPanel title="Environment setup">
+                <div class="settings-list">
+                  <WorktreeSetupSection
+                    slug={props.project.slug}
+                    open={props.open}
+                    settingsChanged={hydrationChanged() || hooksChanged()}
+                    onActive={setActivePostCreate}
+                    onApproved={(path) => {
+                      setActivePostCreate(path);
+                      setPostCreateDraft(null);
+                    }}
+                  />
+                  <details class="project-settings-disclosure">
+                    <summary class="settings-row focus-ring">
+                      <span>
+                        <span class="settings-row-title block font-semibold">Custom hooks</span>
+                        <span class="settings-description mt-0.5 block">
+                          {initial.worktreeFromRepository
+                            ? "Managed by .raum.toml."
+                            : "Run your own scripts around worktree creation."}
+                        </span>
+                      </span>
+                    </summary>
+                    <div class="flex flex-col gap-3 px-3.5 pb-3.5">
+                      <HookField
+                        label="Pre-create"
                         placeholder="scripts/pre-worktree.sh"
-                        value={preCreateHook()}
-                        onInput={(e) => setPreCreateHook(e.currentTarget.value)}
+                        value={preCreate()}
+                        disabled={initial.worktreeFromRepository}
+                        onChange={setPreCreate}
+                        onBrowse={() => void pickHookScript(setPreCreate)}
                       />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void pickHookScript(setPreCreateHook)}
-                      >
-                        …
-                      </Button>
-                    </div>
-                  </label>
-
-                  <label class="flex flex-col gap-1 text-[10px] text-muted-foreground">
-                    <span>Post-create</span>
-                    <div class="flex items-center gap-1">
-                      <input
-                        type="text"
-                        class="flex-1 min-w-0 rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground focus:border-ring focus:outline-none"
+                      <HookField
+                        label="Post-create"
                         placeholder="scripts/post-worktree.sh"
-                        value={postCreateHook()}
-                        onInput={(e) => editPostCreateHook(e.currentTarget.value)}
+                        value={postCreateDraft() ?? activePostCreate()}
+                        disabled={initial.worktreeFromRepository}
+                        onChange={setPostCreateDraft}
+                        onBrowse={() => void pickHookScript(setPostCreateDraft)}
                       />
+                      <label class="flex flex-wrap items-center gap-2 text-xs">
+                        <span>Hook timeout</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max="4294967295"
+                          step="1"
+                          class="settings-control w-22"
+                          value={timeoutSecs()}
+                          disabled={initial.worktreeFromRepository}
+                          onInput={(e) =>
+                            setTimeoutSecs(
+                              Math.min(
+                                4294967295,
+                                Math.max(0, Math.floor(e.currentTarget.valueAsNumber || 0)),
+                              ),
+                            )
+                          }
+                        />
+                        <span class="text-muted-foreground">seconds (0 for no limit)</span>
+                      </label>
+                      <p class="settings-description">
+                        Scripts run with your permissions. Relative paths resolve from the project
+                        root.
+                      </p>
+                    </div>
+                  </details>
+                </div>
+              </SettingsPanel>
+            </div>
+          </div>
+
+          <div class="settings-page" hidden={section() !== "appearance"}>
+            <header class="mb-5">
+              <h2 class="settings-page-title">Appearance</h2>
+              <p class="settings-description mt-1.5">
+                Choose how this project appears in the tab bar.
+              </p>
+            </header>
+            <div class="settings-page-content">
+              <SettingsPanel title="Project tab">
+                <div class="settings-list">
+                  <div class="settings-row">
+                    <div
+                      class="flex min-w-0 items-center gap-2 rounded-md border border-border-subtle bg-active px-2.5 py-1.5 text-xs"
+                      role="group"
+                      aria-label="Project tab preview"
+                    >
+                      <span
+                        aria-hidden="true"
+                        class="shrink-0 text-[15px]"
+                        style={{ color: color() }}
+                      >
+                        {sigil()}
+                      </span>
+                      <span class="truncate">{projectName(props.project)}</span>
+                    </div>
+                  </div>
+                  <div class="project-settings-appearance-controls">
+                    <div class="px-3.5 py-3">
+                      <h4 class="settings-row-title font-semibold">Color</h4>
+                      <div
+                        class="mt-2 grid w-fit grid-cols-5 gap-2"
+                        role="group"
+                        aria-label="Project colors"
+                      >
+                        <For each={PROJECT_COLOR_PALETTE}>
+                          {(item) => (
+                            <button
+                              type="button"
+                              class="focus-ring size-6 rounded-md border border-border-subtle"
+                              style={{ "background-color": item }}
+                              aria-label={`Color ${item}`}
+                              aria-pressed={hexValid() && color().toLowerCase() === item}
+                              onClick={() => setHex(item)}
+                            />
+                          )}
+                        </For>
+                      </div>
+                      <label class="mt-3 flex items-center gap-2 text-xs">
+                        <span>Hex</span>
+                        <input
+                          class="settings-control w-28"
+                          type="text"
+                          spellcheck={false}
+                          value={hex()}
+                          aria-invalid={!hexValid()}
+                          onInput={(e) => setHex(e.currentTarget.value)}
+                        />
+                      </label>
+                      <Show when={!hexValid()}>
+                        <p class="mt-1.5 text-xs text-destructive" role="alert">
+                          Enter a hex color such as #22d3ee.
+                        </p>
+                      </Show>
+                    </div>
+                    <div class="px-3.5 py-3">
+                      <h4 class="settings-row-title font-semibold">Sigil</h4>
+                      <div
+                        class="mt-2 grid max-w-80 grid-cols-8 gap-1"
+                        role="group"
+                        aria-label="Project sigils"
+                      >
+                        <For each={PROJECT_SIGIL_PALETTE}>
+                          {(glyph) => (
+                            <button
+                              type="button"
+                              class="focus-ring h-7 rounded-md text-xs hover:bg-hover"
+                              style={{ color: color() }}
+                              aria-label={`Pick sigil ${glyph}`}
+                              aria-pressed={glyph === sigil()}
+                              onClick={() => setSigilOverride(glyph)}
+                            >
+                              {glyph}
+                            </button>
+                          )}
+                        </For>
+                      </div>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        onClick={() => void pickHookScript(editPostCreateHook)}
+                        class="mt-2"
+                        onClick={() => setSigilOverride(SIGIL_RESET)}
                       >
-                        …
+                        Reset to derived ({derivedSigil()})
                       </Button>
                     </div>
-                  </label>
-
-                  <label class="flex items-center gap-2 text-[10px] text-muted-foreground">
-                    <span class="w-[72px] shrink-0">Timeout</span>
-                    <input
-                      type="number"
-                      min="0"
-                      step="1"
-                      class="w-20 rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground focus:border-ring focus:outline-none"
-                      value={hookTimeoutSecs()}
-                      onInput={(e) =>
-                        setHookTimeoutSecs(Number.parseInt(e.currentTarget.value, 10) || 0)
-                      }
-                    />
-                    <span>sec (0 = none)</span>
-                  </label>
-                </section>
-              </div>
-            </Scrollable>
-
-            {/* Vertical divider */}
-            <div class="w-px shrink-0 bg-white/5" />
-
-            {/* RIGHT — hydration (full height) */}
-            <div class="flex min-w-0 flex-1 flex-col gap-3 overflow-hidden p-5">
-              <div class="shrink-0">
-                <div class="flex items-center justify-between gap-3">
-                  <h4 class="text-xs font-medium text-foreground">Hydration</h4>
-                  <div
-                    class="flex rounded-md bg-background p-0.5 ring-1 ring-white/5"
-                    role="radiogroup"
-                    aria-label="Hydration mode"
-                  >
-                    <For each={HYDRATION_MODES}>
-                      {(option) => (
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={hydrationMode() === option.mode}
-                          class="rounded px-2 py-0.5 text-[11px] transition-colors"
-                          classList={{
-                            "bg-muted text-foreground": hydrationMode() === option.mode,
-                            "text-muted-foreground hover:text-foreground":
-                              hydrationMode() !== option.mode,
-                          }}
-                          onClick={() => setHydrationMode(option.mode)}
-                          data-testid={`hydration-mode-${option.mode}`}
-                        >
-                          {option.label}
-                        </button>
-                      )}
-                    </For>
                   </div>
                 </div>
-                <p class="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                  <Show
-                    when={hydrationMode() === "auto"}
-                    fallback={
-                      <>
-                        New worktrees only get tracked files. Tag gitignored paths below so
-                        essentials follow along.
-                      </>
-                    }
+              </SettingsPanel>
+
+              <SettingsPanel title="Project folder">
+                <div class="settings-row">
+                  <code class="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {props.project.rootPath}
+                  </code>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    onClick={() => setUnlinkOpen(true)}
                   >
-                    New worktrees get every gitignored path — dependencies, build output, env files
-                    — as a copy that takes no extra disk until it changes. Nothing to set up; change
-                    single paths below if you need to.
-                  </Show>
-                </p>
-              </div>
-
-              <HydrationLegend mode={hydrationMode()} />
-
-              {/* Tree fills the remaining column height */}
-              <div class="min-h-0 flex-1">
-                <Show
-                  when={!gitignoreTree.loading}
-                  fallback={<p class="py-2 text-[11px] text-muted-foreground">Loading…</p>}
-                >
-                  <HydrationFileTree
-                    nodes={gitignoreTree() ?? []}
-                    slug={props.project.slug}
-                    auto={hydrationMode() === "auto"}
-                    copyPaths={copyPaths()}
-                    symlinkPaths={symlinkPaths()}
-                    excludePaths={excludePaths()}
-                    leftOut={hydrationPreview()?.leftOut ?? []}
-                    onToggle={handleHydrationToggle}
-                    class="h-full"
-                  />
-                </Show>
-              </div>
+                    Unlink project…
+                  </Button>
+                </div>
+              </SettingsPanel>
             </div>
           </div>
+        </div>
+      </div>
 
-          {/* ── Footer ──────────────────────────────────────────────── */}
-          <div class="shrink-0 border-t border-white/5 px-6 py-4">
-            <Show when={error()}>
-              <div class="mb-3 rounded-md bg-destructive/15 p-2 text-xs text-destructive">
-                {error()}
-              </div>
-            </Show>
-            <div class="flex items-center justify-between gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                onClick={() => setUnlinkOpen(true)}
-              >
-                Unlink project…
-              </Button>
-              <div class="flex gap-2">
-                <Button type="button" variant="ghost" size="sm" onClick={() => props.onClose()}>
-                  Cancel
-                </Button>
-                <Button type="button" size="sm" disabled={saving()} onClick={() => void save()}>
-                  {saving() ? "Saving…" : "Save changes"}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </DialogContent>
-      </DialogPortal>
+      <div class="shrink-0 border-t border-border-subtle px-4 py-3">
+        <Show when={error()}>
+          <p
+            class="mb-2 max-h-24 overflow-auto rounded-md bg-destructive/10 p-2 text-xs text-destructive [overflow-wrap:anywhere]"
+            role="alert"
+          >
+            {error()}
+          </p>
+        </Show>
+        <div class="flex justify-end gap-2">
+          <Button type="button" variant="outline" disabled={saving()} onClick={props.onClose}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            disabled={saving() || !hexValid() || !changed()}
+            onClick={() => void save()}
+          >
+            {saving() ? "Saving…" : "Save changes"}
+          </Button>
+        </div>
+      </div>
       <UnlinkProjectModal
         open={unlinkOpen()}
         project={props.project}
@@ -572,6 +464,83 @@ export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (pro
           props.onClose();
         }}
       />
+    </>
+  );
+};
+
+export const ProjectSettingsDialog: Component<ProjectSettingsDialogProps> = (props) => {
+  const [effective, { refetch }] = createResource(
+    () => props.open && props.project.slug,
+    async (slug) => {
+      try {
+        const value = await invoke<EffectiveProjectDto | null>("project_config_effective", {
+          slug,
+        });
+        return value ? { value } : { error: "This project is no longer registered." };
+      } catch (e) {
+        return { error: errorText(e) };
+      }
+    },
+  );
+
+  return (
+    <Dialog open={props.open} onOpenChange={(open) => !open && props.onClose()}>
+      <DialogPortal>
+        <DialogContent
+          showCloseButton={false}
+          class="settings-window project-settings-window flex h-[min(610px,calc(100dvh-24px))] w-[min(860px,calc(100vw-24px))] max-w-none flex-col gap-0 p-0 duration-150 sm:max-w-none"
+        >
+          <div class="settings-header">
+            <span class="text-[15px]" style={{ color: props.project.color }} aria-hidden="true">
+              {props.project.sigil}
+            </span>
+            <DialogTitle class="settings-header-title">Project settings</DialogTitle>
+            <span class="project-settings-header-name min-w-0 truncate text-xs text-muted-foreground">
+              {projectName(props.project)}
+            </span>
+            <DialogPrimitive.CloseButton
+              class="focus-ring ml-auto grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
+              aria-label="Close project settings"
+            >
+              <SettingsCloseIcon />
+            </DialogPrimitive.CloseButton>
+          </div>
+          <Show
+            when={!effective.loading && effective()?.value}
+            keyed
+            fallback={
+              <div class="settings-page">
+                <Show
+                  when={!effective.loading && effective()?.error}
+                  fallback={
+                    <p class="settings-description" role="status">
+                      Loading project settings…
+                    </p>
+                  }
+                >
+                  {(error) => (
+                    <>
+                      <p class="settings-description" role="alert">
+                        {error()}
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        class="mt-3"
+                        onClick={() => void refetch()}
+                      >
+                        Retry
+                      </Button>
+                    </>
+                  )}
+                </Show>
+              </div>
+            }
+          >
+            {(value) => <ProjectSettingsForm {...props} effective={value} />}
+          </Show>
+        </DialogContent>
+      </DialogPortal>
     </Dialog>
   );
 };

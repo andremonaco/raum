@@ -11,7 +11,7 @@
  *     self-heal, a shell's relaunch, bridge-loss recovery and exit handling;
  *   - the web overlays over the native body: the waking cover, the exit and
  *     "connection lost" overlays, the reconnecting badge, errors, the
- *     "Copied" flash and the jump-to-bottom button;
+ *     "Copied" flash;
  *   - what the user does to the terminal from the web (contract 7): the find
  *     box drives its search, the in-pane menu (opened by its right-click)
  *     runs its actions, the font-zoom chords it hands back change the size;
@@ -62,7 +62,6 @@ import {
   type NativeTerminalAction,
   nativeGridPerform,
   nativeGridSearch,
-  nativeScrolledUp,
   nativeSearchResult,
   nativeSurfaceFailure,
 } from "../lib/nativeGrid";
@@ -72,7 +71,7 @@ import {
   resetTerminalFontSize,
   terminalFontSize,
 } from "../lib/terminalFont";
-import { ChevronDownIcon, CopyIcon } from "./icons";
+import { CopyIcon } from "./icons";
 import { PaneFindOverlay, type PaneNativeSearch } from "./terminal-grid/pane-find-overlay";
 import { SuggestedCommandsCard } from "./terminal-grid/suggested-commands-card";
 import {
@@ -1469,26 +1468,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         <CopyIcon class="h-3.5 w-3.5" />
         <span>Copied</span>
       </div>
-      <Show when={nativeScrolledUp(sessionId())}>
-        <button
-          type="button"
-          onClick={() => {
-            // The native terminal reports `scroll-state` back, which hides
-            // the button.
-            performNative("scroll-to-bottom");
-            returnKeyboardToNative();
-          }}
-          class="focus-ring group absolute right-3 bottom-3 z-20 flex h-9 w-9 items-center justify-center rounded-full bg-popover text-foreground shadow-[var(--shadow-md)] transition-[transform,box-shadow,background-color] duration-200 ease-out hover:-translate-y-0.5 hover:bg-hover hover:shadow-[var(--shadow-lg),0_0_18px_-4px_color-mix(in_oklab,var(--project-accent,var(--foreground))_45%,transparent)]"
-          aria-label="Scroll to bottom"
-          title="Scroll to bottom"
-        >
-          <span
-            class="pointer-events-none absolute inset-0 rounded-full bg-[radial-gradient(circle_at_50%_20%,color-mix(in_oklab,var(--foreground)_22%,transparent),transparent_70%)]"
-            aria-hidden="true"
-          />
-          <ChevronDownIcon class="relative h-4 w-4 transition-transform duration-200 ease-out group-hover:translate-y-0.5" />
-        </button>
-      </Show>
       {errorMsg() ? (
         <div class="border-t border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
           {errorMsg()}

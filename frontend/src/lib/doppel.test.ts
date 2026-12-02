@@ -68,7 +68,6 @@ import {
   doppelBannerProject,
   doppelConsentRequests,
   doppelIgnoredLabel,
-  doppelOverride,
   openDoppelForProject,
   setDoppelSourceConsent,
   setDoppelSourceMuted,
@@ -237,27 +236,11 @@ describe("backend skips", () => {
 });
 
 describe("configureDoppel", () => {
-  it("sends the whole settings object with the patch applied", async () => {
-    await configureDoppel(view({ strongHarness: "codex", strongModel: "gpt-6.2-sol" }), {
-      autoMergeDependabot: "patch",
-    });
+  it("sends only the edited global preference", async () => {
+    await configureDoppel({ auto_merge_dependabot: "patch" });
     expect(invoke).toHaveBeenCalledWith("doppel_configure", {
-      settings: {
-        research: "auto",
-        fix: "ask",
-        observe: "ask",
-        autoMergeDependabot: "patch",
-        heartbeatMinutes: 30,
-        ideasDays: 7,
-      },
-      strongHarness: "codex",
-      strongModel: "gpt-6.2-sol",
+      patch: { auto_merge_dependabot: "patch" },
     });
-  });
-
-  it("does not pin the stronger harness when it merely follows the triage one", async () => {
-    await configureDoppel(view(), { fix: "auto" });
-    expect(invoke.mock.calls[0]?.[1]).toMatchObject({ strongHarness: null, strongModel: null });
   });
 });
 
@@ -1315,26 +1298,7 @@ describe("custom watches, routines and project settings", () => {
     expect(doppelPresence(view({ projectConfig: cfg({}) }))).toBe("idle");
   });
 
-  it("says which project file decided a setting, and what the repository was refused", () => {
-    const v = view({
-      projectConfig: {
-        enabled: true,
-        paused: false,
-        settings: view().settings,
-        local: true,
-        repo: true,
-        overridden: [
-          { key: "fix", from: "repo" },
-          { key: "research", from: "project" },
-          { key: "observe", from: "global" },
-        ],
-        ignored: ["harness"],
-      },
-    });
-    expect(doppelOverride(v, "fix")).toBe("repo");
-    expect(doppelOverride(v, "research")).toBe("project");
-    expect(doppelOverride(v, "observe")).toBeNull();
-    expect(doppelOverride(view(), "fix")).toBeNull();
+  it("labels the settings the repository could not override", () => {
     expect(doppelIgnoredLabel("research")).toBe("investigate more freely");
     expect(doppelIgnoredLabel("claude-code")).toBe("choose the Claude Code model");
     expect(doppelIgnoredLabel("watches.lint")).toContain("add the watch “lint”");

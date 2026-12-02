@@ -33,7 +33,6 @@ function renderSection(handlers: { onApproved?: (hook: string) => void } = {}) {
       slug="demo"
       open={true}
       onApproved={handlers.onApproved ?? (() => undefined)}
-      onError={() => undefined}
     />
   ));
 }
@@ -62,9 +61,13 @@ describe("<WorktreeSetupSection>", () => {
     );
     renderSection();
 
+    fireEvent.click(await screen.findByText("View script"));
     const script = await screen.findByTestId("worktree-setup-script");
+    expect(script).toBeVisible();
     expect(script.textContent).toContain("uv sync --frozen");
-    expect(screen.getByTestId("worktree-setup").textContent).toContain("Written by an agent");
+    expect(screen.getByTestId("worktree-setup").textContent).toContain(
+      "Runs after each new worktree",
+    );
     // Nothing to approve: it is already in use.
     expect(screen.queryByText("Approve")).toBeNull();
   });
@@ -99,12 +102,20 @@ describe("<WorktreeSetupSection>", () => {
 
   it("shows why a run failed and lets the user retry", async () => {
     mockInvoke.mockResolvedValue(
-      status({ state: "failed", message: "Codex finished without a script." }),
+      status({
+        state: "failed",
+        message:
+          "Codex finished without a script. Transcript: /cfg/projects/demo/worktree-setup.log",
+      }),
     );
     renderSection();
 
     const section = await screen.findByTestId("worktree-setup");
     await waitFor(() => expect(section.textContent).toContain("finished without a script"));
     expect(screen.getByText("Try again")).toBeTruthy();
+    const transcript = screen.getByText(/worktree-setup.log/);
+    expect(transcript).not.toBeVisible();
+    fireEvent.click(screen.getByText("View details"));
+    expect(transcript).toBeVisible();
   });
 });

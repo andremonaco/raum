@@ -18,11 +18,11 @@ import { type Component, For, Show, createSignal } from "solid-js";
 
 import {
   DOPPEL_ORIGIN_LABEL,
+  type DoppelSettings,
   type DoppelSource,
   type DoppelView,
   doppelAge,
   doppelIgnoredLabel,
-  doppelOverride,
   removeDoppelRule,
   removeGlobalDoppelRule,
   setDoppelSourceConsent,
@@ -314,32 +314,44 @@ const KEY_LABEL: Record<string, string> = {
   paused: "Paused here",
 };
 
-/** Keys shown next to their own control in Setup, not in this list. */
-const AT_A_CONTROL = new Set([
-  "research",
-  "fix",
-  "observe",
-  "auto_merge_dependabot",
-  "heartbeat_minutes",
-]);
+const AUTONOMY_LABEL = { auto: "on its own", ask: "when I click", off: "never" };
+
+function projectSettingValue(key: string, settings: DoppelSettings): string | undefined {
+  switch (key) {
+    case "research":
+    case "fix":
+      return AUTONOMY_LABEL[settings[key]];
+    case "observe":
+      return settings.observe === "ask" ? "after I allow each" : AUTONOMY_LABEL[settings.observe];
+    case "auto_merge_dependabot":
+      return { off: "never", patch: "patch", minor: "patch and minor" }[
+        settings.autoMergeDependabot
+      ];
+    case "heartbeat_minutes":
+      return settings.heartbeatMinutes ? `every ${settings.heartbeatMinutes} min` : "off";
+  }
+}
 
 /** What this project's files decided, and what the repository's file was
  *  not allowed to. Nothing when neither file has a `[doppel]` table. */
 export const DoppelProjectSettings: Component<{ view: DoppelView }> = (p) => {
   const cfg = () => p.view.projectConfig;
-  const listed = () =>
-    (cfg()?.overridden ?? []).filter((o) => o.from !== "global" && !AT_A_CONTROL.has(o.key));
+  const listed = () => (cfg()?.overridden ?? []).filter((o) => o.from !== "global");
   return (
     <Show when={cfg() && (listed().length > 0 || cfg()!.ignored.length > 0)}>
       <section data-testid="doppel-project-settings">
         <h3 class={DOPPEL_SECTION_LABEL}>Set for this project</h3>
         <ul class="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
           <For each={listed()}>
-            {(o) => (
-              <li data-key={o.key}>
-                {KEY_LABEL[o.key] ?? o.key.replace(/_/g, " ")} · {DOPPEL_ORIGIN_LABEL[o.from]}
-              </li>
-            )}
+            {(o) => {
+              const value = () => projectSettingValue(o.key, cfg()!.settings);
+              return (
+                <li data-key={o.key}>
+                  {KEY_LABEL[o.key] ?? o.key.replace(/_/g, " ")} · {value() ? `${value()} · ` : ""}
+                  {DOPPEL_ORIGIN_LABEL[o.from]}
+                </li>
+              );
+            }}
           </For>
         </ul>
         <Show when={cfg()!.ignored.length > 0}>
@@ -357,15 +369,3 @@ export const DoppelProjectSettings: Component<{ view: DoppelView }> = (p) => {
     </Show>
   );
 };
-
-/** Said under a setting a project file decided: what is in force here, and
- *  who set it. `null` when the global value applies. */
-export function doppelSettingNote(
-  view: DoppelView,
-  key: string,
-  effective: string | undefined,
-): string | null {
-  const from = doppelOverride(view, key);
-  if (!from) return null;
-  return `In this project: ${effective ?? "changed"} · ${DOPPEL_ORIGIN_LABEL[from]}`;
-}
