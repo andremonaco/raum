@@ -25,6 +25,7 @@ pub mod session_ref;
 pub mod terminal;
 pub mod tmux_health;
 pub mod updater;
+pub mod usage;
 pub mod webview_health;
 pub mod worktree;
 pub mod worktree_progress;

@@ -1,0 +1,104 @@
+/**
+ * Harness usage store: mirrors the backend `UsageReport` (pushed via the
+ * `usage-changed` event, pulled once on mount) and turns budget crossings
+ * into a toast. Budgets are soft — the toast says so; nothing here touches a
+ * running session.
+ */
+
+import { createSignal, untrack } from "solid-js";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { toast } from "solid-sonner";
+
+import {
+  WINDOW_LONG_LABEL,
+  budgetCrossings,
+  describeBudget,
+  usageKindLabel,
+  type BudgetCrossing,
+  type UsageConfig,
+  type UsageReport,
+} from "../lib/usage";
+
+const [report, setReport] = createSignal<UsageReport | null>(null);
+const [loading, setLoading] = createSignal(false);
+
+export const usageReport = report;
+export const usageLoading = loading;
+
+/** Local time minus UTC, as the backend expects it. */
+export function utcOffsetMinutes(): number {
+  return -new Date().getTimezoneOffset();
+}
+
+function announce(c: BudgetCrossing): void {
+  const who = usageKindLabel(c.kind);
+  const when = WINDOW_LONG_LABEL[c.window];
+  const what = describeBudget(c.status, c.totals);
+  if (c.level === "over") {
+    toast.warning(`${who} is over its budget for ${when}`, {
+      description: `${what}. raum does not stop running sessions — this is a heads-up.`,
+    });
+  } else {
+    toast(`${who} is near its budget for ${when}`, { description: what });
+  }
+}
+
+/** Swap in a new report, announcing budgets that just crossed a level. */
+export function applyUsageReport(next: UsageReport | null | undefined): void {
+  // A mocked or older backend may answer with nothing usable.
+  if (!next || !Array.isArray(next.harnesses)) return;
+  // Event callbacks are not a tracked scope; read the previous value untracked.
+  const prev = untrack(report);
+  for (const crossing of budgetCrossings(prev, next)) announce(crossing);
+  setReport(next);
+}
+
+let started = false;
+
+/** Subscribe to `usage-changed` and pull the first report. Idempotent; a
+ *  missing Tauri runtime (unit tests, storybook) leaves the store empty. */
+export async function initUsage(): Promise<void> {
+  if (started) return;
+  started = true;
+  try {
+    await listen<UsageReport>("usage-changed", (ev) => applyUsageReport(ev.payload));
+  } catch {
+    // No Tauri event bus — nothing to subscribe to.
+  }
+  setLoading(true);
+  try {
+    applyUsageReport(
+      await invoke<UsageReport>("usage_report", { utcOffsetMinutes: utcOffsetMinutes() }),
+    );
+  } catch {
+    // Backend unavailable; the readout stays hidden.
+  } finally {
+    setLoading(false);
+  }
+}
+
+export async function refreshUsage(): Promise<void> {
+  setLoading(true);
+  try {
+    applyUsageReport(
+      await invoke<UsageReport>("usage_refresh", { utcOffsetMinutes: utcOffsetMinutes() }),
+    );
+  } catch (e) {
+    console.warn("usage_refresh failed", e);
+  } finally {
+    setLoading(false);
+  }
+}
+
+/** Persist `[usage]` and adopt the re-evaluated report. */
+export async function saveUsageConfig(usage: UsageConfig): Promise<void> {
+  applyUsageReport(await invoke<UsageReport>("config_set_usage", { usage }));
+}
+
+/** Test hook. */
+export function __resetUsageStoreForTests(): void {
+  started = false;
+  setReport(null);
+  setLoading(false);
+}

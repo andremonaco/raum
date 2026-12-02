@@ -16,6 +16,7 @@ pub mod sigil;
 pub mod snapshot_store;
 pub mod store;
 pub mod suggested_commands;
+pub mod usage;
 pub mod worktree_setup;
 
 pub use harness::{ClaudeCodeAdapter, CodexAdapter, OpenCodeAdapter};

@@ -8,6 +8,7 @@ use toml::Value;
 
 use crate::agent::{AgentKind, AgentState};
 use crate::harness::launch::ModelOverride;
+use crate::usage::UsageConfig;
 
 pub const DEFAULT_PATH_PATTERN: &str = "{parent-dir}/{base-folder}-worktrees/{branch-slug}";
 /// Pattern for the `Nested` strategy — worktrees live inside the project at
@@ -51,6 +52,9 @@ pub struct Config {
     pub commit: CommitConfig,
     #[serde(skip_serializing_if = "PullRequestsConfig::is_default")]
     pub pull_requests: PullRequestsConfig,
+    /// `[usage]` — harness usage budgets and price overrides.
+    #[serde(skip_serializing_if = "UsageConfig::is_default")]
+    pub usage: UsageConfig,
     /// Catch-all for forward-compatible keys so unknown user-added settings
     /// survive a round-trip. Logged at INFO by the store when populated.
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -73,6 +77,7 @@ impl Default for Config {
             terminals: TerminalsConfig::default(),
             commit: CommitConfig::default(),
             pull_requests: PullRequestsConfig::default(),
+            usage: UsageConfig::default(),
             unknown: BTreeMap::new(),
         }
     }

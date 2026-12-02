@@ -167,8 +167,12 @@ pub(super) async fn resolve_resume_target(
         ));
     }
 
-    let command = harness_resume_command(kind, extra_flags, opencode_port, &resume_id)
-        .ok_or_else(|| format!("no provider resume command available for {kind:?}"))?;
+    let command = crate::commands::usage::claude_overlay(
+        state,
+        kind,
+        harness_resume_command(kind, extra_flags, opencode_port, &resume_id),
+    )
+    .ok_or_else(|| format!("no provider resume command available for {kind:?}"))?;
 
     Ok(ResumeTarget {
         command,
@@ -330,8 +334,12 @@ pub(super) async fn respawn_harness_pane_in_place(
         return Ok(command);
     }
     let extra_flags = resolve_harness_extra_flags(state, kind);
-    let fresh_cmd = harness_launch_command(kind, extra_flags.as_deref(), None)
-        .ok_or_else(|| "no launch command derivable for this kind".to_string())?;
+    let fresh_cmd = crate::commands::usage::claude_overlay(
+        state,
+        kind,
+        harness_launch_command(kind, extra_flags.as_deref(), None),
+    )
+    .ok_or_else(|| "no launch command derivable for this kind".to_string())?;
     let resume_target = match prefer_resume {
         ResumePreference::PreResolved(pre_resolved) => Some(pre_resolved),
         ResumePreference::ResolveResume => Some(

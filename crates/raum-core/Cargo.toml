@@ -53,6 +53,10 @@ reqwest = { version = "0.12", default-features = false, features = [
 futures-util = { version = "0.3", default-features = false }
 bytes = "1"
 sha2 = "0.10"
+memchr = "2"
+# Read-only access to OpenCode's usage data.
+# Bundled so the build does not depend on a system libsqlite3.
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"

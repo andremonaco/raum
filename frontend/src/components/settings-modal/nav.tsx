@@ -136,6 +136,27 @@ export const SECTIONS: Section[] = [
     ),
   },
   {
+    id: "usage",
+    label: "Usage",
+    description: "Budgets and warnings for each harness's plan and spend.",
+    icon: () => (
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        class="size-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.75"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        {/* A gauge: arc with a needle. */}
+        <path d="M4 17a8 8 0 1 1 16 0" />
+        <path d="M12 17l4-5" />
+      </svg>
+    ),
+  },
+  {
     id: "pull-requests",
     label: "Pull requests",
     description: "The review gate every pull request passes before merge.",

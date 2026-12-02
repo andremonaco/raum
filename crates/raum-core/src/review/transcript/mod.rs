@@ -38,6 +38,7 @@ mod tests;
 // `crate::review::transcript::clean_claude_user_text` must keep
 // resolving after the split.
 pub(crate) use claude::clean_claude_user_text;
+pub(crate) use claude::encode_cwd_for_claude;
 pub use conversation::{
     ConversationMessage, ConversationRole, read_conversation_from_disk, read_opencode_conversation,
 };

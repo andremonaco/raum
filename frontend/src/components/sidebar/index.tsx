@@ -40,6 +40,7 @@ import { useKeymapAction } from "../../lib/keymapContext";
 import { sidebarHidden } from "../../lib/sidebarVisibility";
 import { SIDEBAR_COLLAPSED_PX } from "./constants";
 import { ResizeHandle } from "./resize-handle";
+import { UsageStrip } from "./usage-strip";
 import { WorktreeAccordion } from "./worktree-accordion";
 
 // Re-exported so consumers that imported from `./components/sidebar` (e.g.
@@ -280,6 +281,9 @@ export const Sidebar: Component = () => {
             onCommit={commitWidth}
             onDragChange={setDragging}
           />
+        </Show>
+        <Show when={!collapsed()}>
+          <UsageStrip />
         </Show>
       </aside>
     </Show>

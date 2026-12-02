@@ -70,7 +70,7 @@ pub(super) fn discover_claude_session_id_by_prompt(
 /// directory like `.raum`, `.git`, or a dotfile project name silently
 /// miss — that was the symptom that made the snap overlay show
 /// "no original task" on otherwise-tracked Claude Code sessions.
-pub(super) fn encode_cwd_for_claude(cwd: &Path) -> Option<String> {
+pub(crate) fn encode_cwd_for_claude(cwd: &Path) -> Option<String> {
     let s = cwd.to_str()?;
     if s.is_empty() {
         return None;

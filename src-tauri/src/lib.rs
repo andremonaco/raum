@@ -347,6 +347,11 @@ pub fn run() {
             // Reports whether this is a Homebrew cask install, so the UI
             // offers `brew upgrade --cask raum` instead of the in-app install.
             commands::updater::updater_install_flavor,
+            // Harness usage readout + budgets (local transcript files only).
+            commands::usage::usage_report,
+            commands::usage::usage_refresh,
+            commands::usage::usage_session,
+            commands::usage::config_set_usage,
             // Devtools — opened via keyboard shortcut since the native
             // right-click "Inspect" entry is globally suppressed.
             commands::devtools::open_devtools,
@@ -432,6 +437,10 @@ pub fn run() {
             // service but focus-gated the same way; no `gh` runs until the
             // frontend subscribes.
             bootstrap_github_services(app);
+
+            // Harness usage readout. Lazy (no scan until the UI asks) and
+            // focus-gated like the GitHub services.
+            commands::usage::bootstrap(app);
 
             // §7.6 — bring up the hook-event UDS socket and bridge it into
             // the agent state machines. Failures here downgrade to the

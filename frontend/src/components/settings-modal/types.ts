@@ -12,6 +12,7 @@ export type SectionId =
   | "harnesses"
   | "worktrees"
   | "pull-requests"
+  | "usage"
   | "updates";
 
 export interface Section {

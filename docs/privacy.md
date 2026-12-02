@@ -39,6 +39,19 @@ block in `tauri.conf.json` before building from source.
 - **Project / worktree / layout config** lives under `~/.config/raum/`
   (XDG-aware), created with `0700` permissions.
 - **Logs** rotate daily into `~/.config/raum/logs/` with 3-day retention.
+- **Harness usage** (the sidebar's usage readout) is computed by reading
+  the harnesses' own files on this machine — Claude Code transcripts under
+  `~/.claude/projects`, Codex rollouts under `~/.codex/sessions`, and
+  OpenCode's `~/.local/share/opencode/opencode.db` (opened read-only), and
+  the plan fields of `~/.claude.json` (never e-mail or names). For exact
+  plan limits raum runs the harness binaries themselves, like it runs `git`
+  and `gh`: a tiny headless `claude -p` (a real, ~700-token model call made
+  by Claude Code with your login) and `codex app-server`'s rate-limit read.
+  raum opens no connection itself and never fetches prices. Turn them off
+  with `usage.claude_probe` / `usage.codex_rate_limits`, or everything with
+  `usage.enabled = false`; the opt-in status-line tap
+  (`usage.claude_statusline`) only copies JSON locally. See
+  [usage.md](usage.md).
 
 Agent harnesses (Claude Code, Codex, OpenCode) talk to their own upstream
 services over their own network paths. Those requests are originated by the
