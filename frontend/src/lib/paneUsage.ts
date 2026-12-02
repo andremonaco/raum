@@ -1,8 +1,7 @@
 /**
  * Per-chat usage in the native pane header: context fill and what this
  * session used — share of the plan window for a subscription, dollars (or
- * tokens) otherwise. One quiet mono line; the only tint is a warning when
- * the context window is nearly full. Everything else is in the tooltip.
+ * tokens) otherwise. The native grid draws a context ring and a usage meter.
  *
  * Fed by the usage report (`usage-changed`), which the backend refreshes
  * after every harness turn, so it follows the conversation without polling.
@@ -10,53 +9,70 @@
 
 import {
   chatFor,
-  chatSummary,
   costPrefix,
   formatPercent,
   formatTokens,
   formatUsd,
   type ChatUsage,
+  type BillingMode,
   type UsageReport,
 } from "./usage";
 
 /** Context fill at which the chip turns to a warning. */
 const CONTEXT_WARN_PERCENT = 85;
 
-function chatTitle(chat: ChatUsage): string {
+function usageTitle(chat: ChatUsage, mode: BillingMode | undefined): string {
   const t = chat.totals;
   const lines = [
-    `this chat${chat.model ? ` · ${chat.model}` : ""}`,
+    `Session usage${chat.model ? ` · ${chat.model}` : ""}`,
     `${formatTokens(t.freshTokens)} tokens (${formatTokens(t.totalTokens)} incl. cache reads), ${t.calls} calls`,
-    `${costPrefix(t)}${formatUsd(t.costUsd)}${t.costEstimated ? " at API list prices" : ""}`,
   ];
-  if (chat.context) {
+  if (t.costUsd > 0 || t.unpricedTokens < t.totalTokens) {
     lines.push(
-      `context ${formatPercent(chat.context.usedPercent)} of ${formatTokens(chat.context.windowTokens)}${
-        chat.context.estimated ? " (window size inferred from the model)" : ""
-      }`,
+      `${costPrefix(t)}${formatUsd(t.costUsd)}${t.costEstimated ? " at API list prices" : ""}`,
     );
   }
-  for (const [label, pct] of chat.planShare) {
-    lines.push(`≈${pct < 1 ? "<1" : Math.floor(pct)} % of the ${label} plan window (estimated)`);
+  if (mode === "subscription" || mode === "credits") {
+    for (const [label, pct] of chat.planShare) {
+      const percent = pct < 1 ? "<1%" : formatPercent(pct);
+      const window = label === "spend" ? "spend limit" : `${label} plan window`;
+      lines.push(`${percent} of the ${window} (estimated)`);
+    }
   }
   return lines.join("\n");
 }
 
-export interface PaneUsage {
-  text: string;
+interface PaneUsageIndicator {
+  percent?: number;
   tooltip: string;
-  warning: boolean;
+}
+
+export interface PaneUsage {
+  context: PaneUsageIndicator & { warning: boolean };
+  consumption: PaneUsageIndicator;
 }
 
 export function paneUsage(report: UsageReport | null, sessionId: string): PaneUsage | undefined {
   const chat = chatFor(report, sessionId);
   if (!chat) return;
+  const context = chat.context;
+  const hasConsumption = chat.totals.totalTokens > 0;
+  if (!context && !hasConsumption) return;
   const mode = report?.harnesses.find((h) => h.kind === chat.kind)?.billing.mode;
-  const text = chatSummary(chat, mode);
-  if (!text) return;
+  const share = mode === "subscription" || mode === "credits" ? chat.planShare[0] : undefined;
   return {
-    text,
-    tooltip: chatTitle(chat),
-    warning: (chat.context?.usedPercent ?? 0) >= CONTEXT_WARN_PERCENT,
+    context: {
+      percent: context?.usedPercent,
+      tooltip: context
+        ? `Context window: ${formatPercent(context.usedPercent)} used (${formatTokens(context.usedTokens)} of ${formatTokens(context.windowTokens)} tokens)${
+            context.estimated ? "\nEstimated from the model's context window" : ""
+          }`
+        : "Context window size unavailable",
+      warning: (context?.usedPercent ?? 0) >= CONTEXT_WARN_PERCENT,
+    },
+    consumption: {
+      percent: share?.[1],
+      tooltip: hasConsumption ? usageTitle(chat, mode) : "Session usage unavailable",
+    },
   };
 }

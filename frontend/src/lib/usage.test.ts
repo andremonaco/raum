@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   billingLabel,
   budgetCrossings,
-  chatSummary,
   describeBudget,
   describePlanSource,
   formatPlanPercent,
@@ -258,30 +257,6 @@ describe("plan windows", () => {
       ),
     ).toBe("measured 13:05 · claude probe");
     expect(billingLabel({ mode: "api", source: "t" })).toBe("API key");
-  });
-
-  it("summarises a chat in the unit of its billing", () => {
-    const c = {
-      harnessSessionId: "s",
-      kind: "codex" as const,
-      totals: totals({ totalTokens: 50_000, freshTokens: 12_000 }),
-      context: {
-        usedTokens: 24_528,
-        windowTokens: 475_000,
-        usedPercent: 5.16,
-        estimated: false,
-        observedAtMs: 0,
-      },
-      planShare: [["5h", 0.4]] as [string, number][],
-    };
-    expect(chatSummary(c, "subscription")).toBe("ctx 5% · ~<1% 5h");
-    expect(chatSummary(c, "credits")).toBe("ctx 5% · 12k tok");
-    expect(
-      chatSummary(
-        { ...c, totals: totals({ totalTokens: 9, costUsd: 4.1, costEstimated: true }) },
-        "api",
-      ),
-    ).toBe("ctx 5% · ≈$4.10");
   });
 });
 

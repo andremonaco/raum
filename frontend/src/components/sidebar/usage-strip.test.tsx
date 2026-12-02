@@ -3,7 +3,7 @@
  * mark at the warn / over thresholds, details on demand, and a one-off toast
  * when a budget is crossed (soft limit — nothing is stopped).
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
@@ -87,6 +87,9 @@ describe("<UsageStrip>", () => {
     // Not installed and unused this week → no row.
     expect(screen.queryByTestId("usage-row-opencode")).toBeNull();
     expect(screen.queryByText("tokens")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Usage" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Customize usage" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh usage" })).toBeNull();
   });
 
   it("stays hidden without a backend or when tracking is off", async () => {
@@ -132,17 +135,27 @@ describe("<UsageStrip>", () => {
     expect(toastWarning).toHaveBeenCalledTimes(1);
   });
 
-  it("expands into per-window details", async () => {
+  it("shows one harness at a time and switches activity periods", async () => {
     invokeMock.mockResolvedValue(OK);
     render(() => <UsageStrip />);
     await waitFor(() => expect(screen.getByTestId("usage-strip")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /usage/i, expanded: false }));
-    const claude = screen.getByTestId("usage-row-claude-code");
-    expect(claude).toHaveTextContent("tokens");
+    fireEvent.click(screen.getByRole("button", { name: /^Claude\b/, expanded: false }));
+    const claude = within(screen.getByRole("region", { name: "Claude usage details" }));
+    fireEvent.click(claude.getByRole("button", { name: "7d" }));
     // Token rows count fresh tokens (cache reads excluded).
-    expect(claude).toHaveTextContent("32M");
-    expect(claude).toHaveTextContent("raum $135");
-    expect(screen.getByTestId("usage-row-codex")).toHaveTextContent("cost as recorded");
+    expect(claude.getByText("32M")).toBeInTheDocument();
+    expect(claude.getByText("raum")).toBeInTheDocument();
+    expect(claude.getByText("$135")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Codex\b/, expanded: false }));
+    expect(screen.queryByRole("region", { name: "Claude usage details" })).toBeNull();
+    const codex = within(screen.getByRole("region", { name: "Codex usage details" }));
+    expect(codex.getByText("42%")).toBeInTheDocument();
+    fireEvent.click(codex.getByText("Data source"));
+    expect(codex.getByText("cost as recorded")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Codex\b/, expanded: true }));
+    expect(screen.queryByRole("region", { name: "Codex usage details" })).toBeNull();
   });
 
   it("shows a subscription in plan percent, marking estimates and run-out", async () => {
@@ -174,13 +187,16 @@ describe("<UsageStrip>", () => {
     expect(plan).toHaveAttribute("data-level", "over");
     expect(plan).toHaveClass("text-destructive");
 
-    fireEvent.click(screen.getByRole("button", { name: /usage/i, expanded: false }));
-    const row = screen.getByTestId("usage-row-claude-code");
-    expect(row).toHaveTextContent("plan · Max 20x");
+    fireEvent.click(screen.getByRole("button", { name: /^Claude\b/, expanded: false }));
+    const details = within(screen.getByRole("region", { name: "Claude usage details" }));
     // An extrapolated value carries "~" and says what it rests on.
-    const weekly = screen.getByTestId("usage-plan-window-seven_day");
-    expect(weekly).toHaveTextContent(/~26% · reading \d\d:\d\d \+ usage since/);
+    const weekly = details.getByTestId("usage-plan-window-seven_day");
+    expect(weekly).toHaveTextContent("~26%");
     expect(weekly).toHaveTextContent(/out ~/);
-    expect(row).toHaveTextContent("API $");
+    fireEvent.click(details.getByText("Data source"));
+    expect(details.getByText("plan · Max 20x")).toBeInTheDocument();
+    expect(details.getByText(/reading \d\d:\d\d \+ usage since/)).toBeInTheDocument();
+    fireEvent.click(details.getByRole("button", { name: "Activity" }));
+    expect(details.getByText("API cost")).toBeInTheDocument();
   });
 });

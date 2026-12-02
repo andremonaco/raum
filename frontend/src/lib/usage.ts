@@ -470,26 +470,6 @@ export function chatFor(
   return (report.chats ?? []).find((c) => c.raumSessionId === raumSessionId) ?? null;
 }
 
-/** Compact per-pane line: `ctx 69% · ~4% 7d` for a plan, `ctx 12% · ≈$4.10`
- *  otherwise. */
-export function chatSummary(chat: ChatUsage, mode: BillingMode | undefined): string {
-  const parts: string[] = [];
-  if (chat.context) {
-    parts.push(
-      `ctx ${chat.context.estimated ? "~" : ""}${formatPercent(chat.context.usedPercent)}`,
-    );
-  }
-  const share = chat.planShare[0];
-  if (mode === "subscription" && share) {
-    parts.push(`~${share[1] < 1 ? "<1%" : formatPercent(share[1])} ${share[0]}`);
-  } else if (chat.totals.costUsd >= 0.005) {
-    parts.push(`${costPrefix(chat.totals)}${formatUsd(chat.totals.costUsd)}`);
-  } else if (chat.totals.totalTokens > 0) {
-    parts.push(`${formatTokens(chat.totals.freshTokens)} tok`);
-  }
-  return parts.join(" · ");
-}
-
 /** `claude probe · 13:05 · 12 runs, 8.3k tok, $0.002 (7d)` or its error. */
 export function liveSourceLabel(s: LiveSourceStatus, nowMs: number = Date.now()): string {
   if (!s.enabled) return `${s.name} off`;

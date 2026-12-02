@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
@@ -14,11 +14,13 @@ vi.mock("solid-sonner", () => ({
 }));
 
 import { UsageSection, parseBudgetInput } from "./usage";
+import { UsageStrip } from "../sidebar/usage-strip";
 import { __resetUsageStoreForTests } from "../../stores/usageStore";
-import { report } from "../../lib/usage.fixtures";
+import { harness, planWindow, report, totals } from "../../lib/usage.fixtures";
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   __resetUsageStoreForTests();
   invokeMock.mockReset();
 });
@@ -46,6 +48,75 @@ describe("parseBudgetInput", () => {
 });
 
 describe("<UsageSection>", () => {
+  it("updates the app corner preview and sidebar, and persists the display settings", async () => {
+    localStorage.setItem(
+      "raum.usage.sidebar",
+      JSON.stringify({ hidden: ["codex"], showResetTimes: true, period: "five-hour" }),
+    );
+    __resetUsageStoreForTests();
+    const usage = report([
+      harness("claude-code", {
+        planWindows: [planWindow("7d", 42, { resetsAtMs: Date.now() + 60_000 })],
+      }),
+      harness("codex"),
+      harness("opencode", { week: totals({ totalTokens: 7_000 }) }),
+    ]);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "usage_report" || cmd === "usage_refresh") return usage;
+      return {};
+    });
+
+    render(() => (
+      <>
+        <aside aria-label="App sidebar">
+          <UsageStrip />
+        </aside>
+        <UsageSection />
+      </>
+    ));
+    const sidebar = within(screen.getByRole("complementary", { name: "App sidebar" }));
+    const preview = within(screen.getByRole("figure", { name: "Bottom-left corner preview" }));
+    const codex = screen.getByRole("checkbox", { name: "Codex" });
+
+    await sidebar.findByTestId("usage-row-claude-code");
+    expect(sidebar.queryByTestId("usage-row-codex")).toBeNull();
+    expect(preview.queryByTestId("usage-row-codex")).toBeNull();
+    expect(codex).not.toBeChecked();
+    expect(sidebar.getByTestId("usage-row-claude-code")).toHaveTextContent("Resets at");
+    expect(preview.getByTestId("usage-row-claude-code")).toHaveTextContent("Resets at");
+
+    fireEvent.click(codex);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Show reset times" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Activity period" }), {
+      target: { value: "week" },
+    });
+    expect(sidebar.getByTestId("usage-row-codex")).toBeInTheDocument();
+    expect(preview.getByTestId("usage-row-codex")).toBeInTheDocument();
+    expect(sidebar.getByTestId("usage-row-claude-code")).not.toHaveTextContent("Resets at");
+    expect(preview.getByTestId("usage-row-claude-code")).not.toHaveTextContent("Resets at");
+    expect(sidebar.getByTestId("usage-row-opencode")).toHaveTextContent("7.0k tok 7d");
+    expect(preview.getByTestId("usage-row-opencode")).toHaveTextContent("248k tok 7d");
+    expect(preview.queryByRole("button")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh usage" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("usage_refresh", expect.anything()),
+    );
+
+    for (const name of ["Claude", "Codex", "OpenCode"]) {
+      fireEvent.click(screen.getByRole("checkbox", { name }));
+    }
+    expect(sidebar.queryByRole("region", { name: "Harness usage" })).toBeNull();
+    expect(preview.queryByRole("region", { name: "Harness usage" })).toBeNull();
+
+    cleanup();
+    __resetUsageStoreForTests();
+    render(() => <UsageSection />);
+    expect(screen.getByRole("checkbox", { name: "Codex" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Show reset times" })).not.toBeChecked();
+    expect(screen.getByRole("combobox", { name: "Activity period" })).toHaveValue("week");
+  });
+
   it("loads [usage] and saves a budget without dropping other keys", async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "config_get") {

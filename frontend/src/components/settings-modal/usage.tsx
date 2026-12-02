@@ -20,9 +20,10 @@ import {
   type UsageConfig,
   type UsageKind,
 } from "~/lib/usage";
-import { saveUsageConfig } from "~/stores/usageStore";
+import { refreshUsage, saveUsageConfig, usageLoading } from "~/stores/usageStore";
 
-import { ToggleRow } from "./shared";
+import { SettingsPanel, ToggleRow } from "./shared";
+import { UsageSidebarSettings } from "./usage-sidebar";
 
 type BudgetField = keyof HarnessBudgets;
 
@@ -89,133 +90,164 @@ export const UsageSection: Component = () => {
   };
 
   return (
-    <div class="flex flex-col gap-4">
-      <div class="flex flex-col gap-2">
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Tracking</h4>
-        <ToggleRow
-          label="Track harness usage"
-          description="Read token usage from the harnesses' own files on this machine (Claude Code and Codex transcripts, OpenCode's database) and show it at the bottom of the sidebar. Nothing is sent anywhere."
-          checked={cfg().enabled}
-          onChange={(v) => void persist({ ...cfg(), enabled: v })}
-          disabled={saving()}
-        />
-        <ToggleRow
-          label="Read Claude Code plan limits"
-          description="Ask Claude Code for its exact 5-hour / weekly plan usage with a tiny headless run (Haiku, no tools, about 700 tokens — counted in the readout). Runs only while raum is focused, after Claude turns, at most once per interval below, or when you press refresh. Skipped for API-key logins."
-          checked={cfg().claude_probe}
-          onChange={(v) => void persist({ ...cfg(), claude_probe: v })}
-          disabled={saving() || !cfg().enabled}
-        />
-        <IntervalRow
-          label="Claude probe at most every"
-          value={cfg().claude_probe_minutes}
-          min={5}
-          disabled={saving() || !cfg().enabled || !cfg().claude_probe}
-          onCommit={(v) => void persist({ ...cfg(), claude_probe_minutes: v })}
-        />
-        <ToggleRow
-          label="Read Codex plan and spend limits"
-          description="Ask `codex app-server` for its rate limits (no model call): plan windows on ChatGPT plans, the spend limit and credit balance on credit-billed workspaces."
-          checked={cfg().codex_rate_limits}
-          onChange={(v) => void persist({ ...cfg(), codex_rate_limits: v })}
-          disabled={saving() || !cfg().enabled}
-        />
-        <IntervalRow
-          label="Codex read at most every"
-          value={cfg().codex_rate_limits_minutes}
-          min={1}
-          disabled={saving() || !cfg().enabled || !cfg().codex_rate_limits}
-          onCommit={(v) => void persist({ ...cfg(), codex_rate_limits_minutes: v })}
-        />
-        <ToggleRow
-          label="Claude Code status-line tap (opt-in)"
-          description="Launch Claude Code panes with `--settings` pointing at a status-line tap: exact per-chat context fill and a free plan reading after every reply. Your user-level status line is chained (project-level ones are not). Changes how Claude panes start; takes effect for panes started afterwards."
-          checked={cfg().claude_statusline}
-          onChange={(v) => void persist({ ...cfg(), claude_statusline: v })}
-          disabled={saving() || !cfg().enabled}
-        />
-        <label
-          class="flex items-center gap-3 rounded border border-border bg-card/30 px-3 py-2"
-          classList={{ "opacity-50": !cfg().enabled }}
-        >
-          <span class="min-w-0 flex-1 text-xs text-foreground">Warn at</span>
-          <input
-            type="number"
-            min="1"
-            max="100"
-            step="1"
-            class="w-16 rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground focus:border-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
-            value={cfg().warn_percent}
-            disabled={saving() || !cfg().enabled}
-            onChange={(e) => {
-              const v = Math.min(
-                100,
-                Math.max(1, Number.parseInt(e.currentTarget.value, 10) || 80),
-              );
-              if (v !== cfg().warn_percent) void persist({ ...cfg(), warn_percent: v });
-            }}
-          />
-          <span class="text-[10px] text-muted-foreground">% of a budget</span>
-        </label>
-      </div>
+    <div class="settings-page-content">
+      <UsageSidebarSettings enabled={cfg().enabled} warnPercent={cfg().warn_percent} />
 
-      <div class="flex flex-col gap-2" classList={{ "opacity-50": !cfg().enabled }}>
-        <h4 class="text-[10px] uppercase tracking-wider text-muted-foreground">Budgets</h4>
-        <p class="text-[10px] text-muted-foreground">
-          Leave a field empty for no budget. Token budgets count input, output and cache tokens and
-          accept k / m / b (e.g. <span class="font-mono">500m</span>). Budgets are soft: at 100 %
-          raum warns clearly but never stops or blocks a running session. Claude Code and Codex
-          dollars are estimates at API list prices (a subscription bills differently); OpenCode's
-          are the cost it recorded.
-        </p>
-        <For each={USAGE_KINDS}>
-          {(kind) => (
-            <div
-              class="rounded border border-border bg-card/30 px-3 py-2"
-              data-testid={`usage-budgets-${kind}`}
+      <SettingsPanel title="Tracking">
+        <div class="settings-list">
+          <ToggleRow
+            label="Track harness usage"
+            description="Read token usage from the harnesses' own files on this machine (Claude Code and Codex transcripts, OpenCode's database) and show it at the bottom of the sidebar. Nothing is sent anywhere."
+            checked={cfg().enabled}
+            onChange={(v) => void persist({ ...cfg(), enabled: v })}
+            disabled={saving()}
+          />
+          <ToggleRow
+            label="Read Claude Code plan limits"
+            description="Ask Claude Code for its exact 5-hour / weekly plan usage with a tiny headless run (Haiku, no tools, about 700 tokens — counted in the readout). Runs only while raum is focused, after Claude turns, at most once per interval below, or when you press refresh. Skipped for API-key logins."
+            checked={cfg().claude_probe}
+            onChange={(v) => void persist({ ...cfg(), claude_probe: v })}
+            disabled={saving() || !cfg().enabled}
+          />
+          <IntervalRow
+            label="Claude probe at most every"
+            value={cfg().claude_probe_minutes}
+            min={5}
+            disabled={saving() || !cfg().enabled || !cfg().claude_probe}
+            onCommit={(v) => void persist({ ...cfg(), claude_probe_minutes: v })}
+          />
+          <ToggleRow
+            label="Read Codex plan and spend limits"
+            description="Ask `codex app-server` for its rate limits (no model call): plan windows on ChatGPT plans, the spend limit and credit balance on credit-billed workspaces."
+            checked={cfg().codex_rate_limits}
+            onChange={(v) => void persist({ ...cfg(), codex_rate_limits: v })}
+            disabled={saving() || !cfg().enabled}
+          />
+          <IntervalRow
+            label="Codex read at most every"
+            value={cfg().codex_rate_limits_minutes}
+            min={1}
+            disabled={saving() || !cfg().enabled || !cfg().codex_rate_limits}
+            onCommit={(v) => void persist({ ...cfg(), codex_rate_limits_minutes: v })}
+          />
+          <ToggleRow
+            label="Claude Code status-line tap (opt-in)"
+            description="Launch Claude Code panes with `--settings` pointing at a status-line tap: exact per-chat context fill and a free plan reading after every reply. Your user-level status line is chained (project-level ones are not). Changes how Claude panes start; takes effect for panes started afterwards."
+            checked={cfg().claude_statusline}
+            onChange={(v) => void persist({ ...cfg(), claude_statusline: v })}
+            disabled={saving() || !cfg().enabled}
+          />
+          <label class="settings-row" classList={{ "opacity-50": !cfg().enabled }}>
+            <span class="settings-row-title min-w-0 flex-1">Warn at</span>
+            <input
+              type="number"
+              min="1"
+              max="100"
+              step="1"
+              class="settings-control w-16"
+              value={cfg().warn_percent}
+              disabled={saving() || !cfg().enabled}
+              onChange={(e) => {
+                const v = Math.min(
+                  100,
+                  Math.max(1, Number.parseInt(e.currentTarget.value, 10) || 80),
+                );
+                if (v !== cfg().warn_percent) void persist({ ...cfg(), warn_percent: v });
+              }}
+            />
+            <span class="settings-description">% of a budget</span>
+          </label>
+          <div class="settings-row">
+            <button
+              type="button"
+              class="settings-control"
+              disabled={saving() || !cfg().enabled || usageLoading()}
+              onClick={() => void refreshUsage()}
             >
-              <p class="mb-1.5 font-mono text-[11px] text-foreground">{usageKindLabel(kind)}</p>
-              <div class="grid grid-cols-[minmax(0,1fr)_7rem_7rem] items-center gap-x-2 gap-y-1">
-                <span />
-                <span class="text-[9px] uppercase tracking-wider text-muted-foreground">
-                  tokens
-                </span>
-                <span class="text-[9px] uppercase tracking-wider text-muted-foreground">usd</span>
-                <For each={ROWS}>
-                  {(row) => (
-                    <>
-                      <span class="text-[11px] text-muted-foreground">{row.label}</span>
-                      <BudgetInput
-                        kind="tokens"
-                        label={`${usageKindLabel(kind)} ${row.label} token budget`}
-                        value={cfg()[kind][row.tokens] ?? null}
-                        disabled={saving() || !cfg().enabled}
-                        onCommit={(v) => setBudget(kind, row.tokens, v)}
-                      />
-                      <BudgetInput
-                        kind="usd"
-                        label={`${usageKindLabel(kind)} ${row.label} USD budget`}
-                        value={cfg()[kind][row.usd] ?? null}
-                        disabled={saving() || !cfg().enabled}
-                        onCommit={(v) => setBudget(kind, row.usd, v)}
-                      />
-                    </>
-                  )}
-                </For>
-              </div>
-            </div>
-          )}
-        </For>
-        <Show when={Object.keys(cfg().prices).length > 0}>
-          <p class="text-[10px] text-muted-foreground">
-            Price overrides from config.toml:{" "}
-            <span class="font-mono">{Object.keys(cfg().prices).join(", ")}</span>
+              {usageLoading() ? "Refreshing usage…" : "Refresh usage"}
+            </button>
+          </div>
+        </div>
+      </SettingsPanel>
+
+      <SettingsPanel title="Budgets">
+        <div class="settings-list">
+          <p class="settings-description px-3.5 py-3">
+            Leave a field empty for no budget. Token budgets count input, output and cache tokens
+            and accept k / m / b (e.g. <span class="font-mono">500m</span>). Budgets are soft: at
+            100 % raum warns clearly but never stops or blocks a running session. Claude Code and
+            Codex dollars are estimates at API list prices (a subscription bills differently);
+            OpenCode's are the cost it recorded.
           </p>
-        </Show>
-        <Show when={error()}>
-          <p class="text-[10px] text-destructive">{error()}</p>
-        </Show>
-      </div>
+          <For each={USAGE_KINDS}>
+            {(kind) => (
+              <div class="px-3.5 py-3" data-testid={`usage-budgets-${kind}`}>
+                <table class="w-full table-fixed text-left">
+                  <caption class="settings-row-title mb-2 text-left font-medium">
+                    {usageKindLabel(kind)}
+                  </caption>
+                  <thead class="text-[11px] text-muted-foreground">
+                    <tr>
+                      <th scope="col" class="pb-1 font-normal">
+                        Period
+                      </th>
+                      <th scope="col" class="w-[30%] pb-1 pl-2 font-normal">
+                        Tokens
+                      </th>
+                      <th scope="col" class="w-[25%] pb-1 pl-2 font-normal">
+                        USD
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={ROWS}>
+                      {(row) => (
+                        <tr>
+                          <th
+                            scope="row"
+                            class="py-1 text-[11px] font-normal text-muted-foreground"
+                          >
+                            {row.label}
+                          </th>
+                          <td class="py-1 pl-2">
+                            <BudgetInput
+                              kind="tokens"
+                              label={`${usageKindLabel(kind)} ${row.label} token budget`}
+                              value={cfg()[kind][row.tokens] ?? null}
+                              disabled={saving() || !cfg().enabled}
+                              onCommit={(v) => setBudget(kind, row.tokens, v)}
+                            />
+                          </td>
+                          <td class="py-1 pl-2">
+                            <BudgetInput
+                              kind="usd"
+                              label={`${usageKindLabel(kind)} ${row.label} USD budget`}
+                              value={cfg()[kind][row.usd] ?? null}
+                              disabled={saving() || !cfg().enabled}
+                              onCommit={(v) => setBudget(kind, row.usd, v)}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </For>
+          <Show when={Object.keys(cfg().prices).length > 0}>
+            <p class="settings-description px-3.5 py-3">
+              Price overrides from config.toml:{" "}
+              <span class="font-mono">{Object.keys(cfg().prices).join(", ")}</span>
+            </p>
+          </Show>
+        </div>
+      </SettingsPanel>
+      <Show when={error()}>
+        <p role="alert" class="text-xs text-destructive">
+          {error()}
+        </p>
+      </Show>
     </div>
   );
 };
@@ -232,7 +264,7 @@ const BudgetInput: Component<{
     inputmode="decimal"
     aria-label={props.label}
     placeholder="—"
-    class="w-full rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground placeholder:text-foreground-dim focus:border-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+    class="settings-control w-full placeholder:text-foreground-dim"
     value={props.value ?? ""}
     disabled={props.disabled}
     onChange={(e) => {
@@ -250,17 +282,14 @@ const IntervalRow: Component<{
   disabled: boolean;
   onCommit: (v: number) => void;
 }> = (props) => (
-  <label
-    class="flex items-center gap-3 rounded border border-border bg-card/30 px-3 py-2"
-    classList={{ "opacity-50": props.disabled }}
-  >
-    <span class="min-w-0 flex-1 text-xs text-foreground">{props.label}</span>
+  <label class="settings-row" classList={{ "opacity-50": props.disabled }}>
+    <span class="settings-row-title min-w-0 flex-1">{props.label}</span>
     <input
       type="number"
       min={props.min}
       step="1"
       aria-label={props.label}
-      class="w-16 rounded border border-input bg-background px-2 py-1 font-mono text-[11px] text-foreground focus:border-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+      class="settings-control w-16"
       value={props.value}
       disabled={props.disabled}
       onChange={(e) => {
@@ -269,6 +298,6 @@ const IntervalRow: Component<{
         if (v !== props.value) props.onCommit(v);
       }}
     />
-    <span class="text-[10px] text-muted-foreground">minutes</span>
+    <span class="settings-description">minutes</span>
   </label>
 );

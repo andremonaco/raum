@@ -108,7 +108,7 @@ pub(crate) fn session_usage_in(
             let data = sources.opencode_data.as_ref()?;
             opencode::session_records(data, id)?
                 .into_iter()
-                .map(|(_, u)| u)
+                .map(|(_, u, _)| u)
                 .collect()
         }
         AgentKind::Shell => return None,

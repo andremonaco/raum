@@ -15,14 +15,18 @@ plan window or its dollars. Budgets are **soft**: at the warn threshold the
 figure turns amber, at 100 % red plus a one-off toast. raum never stops,
 pauses or blocks a running session.
 
-- **Sidebar** (bottom of the expanded sidebar): one line per harness. Click
-  for billing, the live reader's state and cost, every plan window with where
-  its number comes from, 5 h / today / 7 d tokens and cost, budgets, and the
-  week's top projects.
-- **Pane header**: `ctx 69% · ~4% 7d` (subscription) or `ctx 12% · ≈$4.10`
-  (API). The tooltip has the breakdown. It turns amber at 85 % context.
-- **Settings → Usage**: tracking switch, Claude probe and Codex reader (with
-  intervals), the opt-in status-line tap, warn threshold, per-harness budgets.
+- **Sidebar** (bottom of the expanded sidebar). Select a harness for its
+  limits, activity and data source. Activity shows tokens and cost for the
+  last 5 hours, today or the last 7 days, with top projects in the weekly view.
+- **Pane header**. The circle fills as the context window fills and turns
+  amber at 85 %. The usage meter shows the session's estimated share of a
+  plan or spend limit when available. Hover over either icon for details.
+- **Settings → Usage**. Choose which harnesses and reset times appear in the
+  sidebar and set its default activity period. The bottom-left corner preview
+  updates as you make changes, and these display preferences stay on this device.
+  The Tracking section has the refresh button, tracking switch, Claude probe
+  and Codex reader intervals, opt-in status-line tap, and warning threshold.
+  Set per-harness budgets in the Budgets section.
 
 Usage comes from the harnesses' files on this machine; exact plan limits
 come from the harness binaries themselves (a headless Claude probe, `codex
@@ -33,11 +37,11 @@ prices (see [privacy.md](privacy.md)).
 
 | Harness / billing | Plan window % | Tokens | Dollars | Context fill |
 | --- | --- | --- | --- | --- |
-| Claude Code, subscription | **measured** by the Claude probe (exact); estimated only between / without readings | measured (transcripts) | API-list-price estimate ("API $") | estimated from the transcript; exact with the opt-in tap |
+| Claude Code, subscription | **measured** by the Claude probe (exact); estimated only between / without readings | measured (transcripts) | API-list-price estimate ("API cost") | estimated from the transcript; exact with the opt-in tap |
 | Claude Code, API key | n/a (probe skipped) | measured | estimate at list prices | as above |
 | Codex, ChatGPT plan | **measured** (app-server, and `rate_limits` in rollouts) | measured | estimate | **measured** (`model_context_window`) |
 | Codex, credits workspace | **spend limit measured** (used / limit, balance) | measured | estimate | measured |
-| OpenCode | n/a | measured | **recorded by OpenCode** | — |
+| OpenCode | n/a | measured | **recorded by OpenCode** | estimated from the local model catalog |
 
 ### Exact readings, on demand
 
@@ -126,12 +130,19 @@ total is still shown in tooltips.
 
 ## Per-chat usage
 
-The native pane header shows usage for the active tab. Hover over the
-readout for token counts, costs and context details. raum matches the tab
-to its harness session using the ID from hooks or the opt-in status-line tap. Context fill comes from the session's last call
-(exact for Codex; for Claude the window size is inferred from the model
-unless the tap is on). Its numbers cover the whole session —
-sub-agents included — not just the last week. They refresh after every turn:
+The active tab in Claude Code, Codex or OpenCode gets two indicators once
+usage data is available. The context ring shows the latest call's context
+fill. Codex reports the window size, and Claude Code reports it through the
+opt-in status-line tap or uses an estimate from the model. For OpenCode,
+raum estimates the percentage using the last call's token count and the
+context window from OpenCode's local model catalog. The ring shows a dash
+when the catalog has no limit for that provider and model.
+The meter shows a bar chart icon when only token and cost totals are available.
+Hover to see whole-session totals. Claude Code totals include its subagent
+transcripts.
+raum matches the tab to its harness session using the ID from hooks, Codex's
+turn-complete notification, or the opt-in Claude Code status-line tap.
+The numbers refresh after every turn:
 the backend listens for a harness going idle and re-reads only the appended
 bytes (≈ 15 ms here). The plan share is the session's API-priced usage in the
 current window ÷ the calibration, so it is always an estimate.
@@ -143,7 +154,7 @@ current window ÷ the calibration, so it is always an estimate.
   the provider's reset times instead.
 - **Cost** marked `≈` is an estimate at public API list prices. On a
   subscription that is "what this would have cost via the API" (labelled
-  "API $"). A trailing `+` means some tokens came from a model with no known
+  "API cost"). A trailing `+` means some tokens came from a model with no known
   price.
 - **Projects**: by the harness session id raum recorded, else by the git
   repository of the session's directory (worktrees resolve to their main
@@ -155,7 +166,7 @@ current window ÷ the calibration, so it is always an estimate.
 | --- | --- |
 | Claude Code | `~/.claude/projects/<cwd>/<session>.jsonl` and `<session>/subagents/*.jsonl`; tap files; `~/.claude.json` (plan fields); `~/.claude/settings.json` (status line, API key settings) |
 | Codex | `~/.codex/sessions/<Y>/<M>/<D>/rollout-*.jsonl`, `~/.codex/archived_sessions` |
-| OpenCode | `~/.local/share/opencode/opencode.db` (read-only), legacy `storage/message` |
+| OpenCode | `~/.local/share/opencode/opencode.db` (read-only), legacy `storage/message`, `~/.cache/opencode/models.json` |
 
 `CLAUDE_CONFIG_DIR`, `~/.config/claude/projects`, `CODEX_HOME` and
 `XDG_DATA_HOME` are honoured. Transcript formats verified against real files
@@ -266,4 +277,5 @@ licensed projects and public documentation:
   user-level one is).
 - Haiku 5.5 is priced at its ≤100K-prompt tier; long-context surcharges are
   not modelled.
-- OpenCode records no plan limits and no context window size.
+- OpenCode records no plan limits. The context estimate uses the catalog's
+  default size, so a custom provider or model override can differ.

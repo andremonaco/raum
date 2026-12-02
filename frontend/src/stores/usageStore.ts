@@ -11,13 +11,16 @@ import { listen } from "@tauri-apps/api/event";
 import { toast } from "solid-sonner";
 
 import {
+  USAGE_KINDS,
   WINDOW_LONG_LABEL,
   budgetCrossings,
   describeBudget,
   usageKindLabel,
   type BudgetCrossing,
   type UsageConfig,
+  type UsageKind,
   type UsageReport,
+  type UsageWindowId,
 } from "../lib/usage";
 
 const [report, setReport] = createSignal<UsageReport | null>(null);
@@ -25,6 +28,50 @@ const [loading, setLoading] = createSignal(false);
 
 export const usageReport = report;
 export const usageLoading = loading;
+
+// Keep the device-local preferences saved by the former sidebar controls.
+const SIDEBAR_PREFS_KEY = "raum.usage.sidebar";
+const DEFAULT_SIDEBAR_PREFERENCES: UsageSidebarPreferences = {
+  hidden: [],
+  showResetTimes: true,
+  period: "five-hour",
+};
+
+export interface UsageSidebarPreferences {
+  hidden: UsageKind[];
+  showResetTimes: boolean;
+  period: UsageWindowId;
+}
+
+function readSidebarPreferences(): UsageSidebarPreferences {
+  try {
+    const raw = globalThis.localStorage?.getItem(SIDEBAR_PREFS_KEY);
+    if (!raw) return DEFAULT_SIDEBAR_PREFERENCES;
+    const saved: Partial<UsageSidebarPreferences> | null = JSON.parse(raw);
+    const hidden = saved?.hidden;
+    const period = saved?.period;
+    return {
+      hidden: Array.isArray(hidden) ? USAGE_KINDS.filter((kind) => hidden.includes(kind)) : [],
+      showResetTimes: saved?.showResetTimes !== false,
+      period: period === "today" || period === "week" ? period : "five-hour",
+    };
+  } catch {
+    return DEFAULT_SIDEBAR_PREFERENCES;
+  }
+}
+
+const [sidebarPreferences, setSidebarPreferences] = createSignal(readSidebarPreferences());
+
+export const usageSidebarPreferences = sidebarPreferences;
+
+export function updateUsageSidebarPreferences(patch: Partial<UsageSidebarPreferences>): void {
+  const next = setSidebarPreferences((current) => ({ ...current, ...patch }));
+  try {
+    globalThis.localStorage?.setItem(SIDEBAR_PREFS_KEY, JSON.stringify(next));
+  } catch {
+    // Keep the in-memory preferences when storage is unavailable.
+  }
+}
 
 /** Local time minus UTC, as the backend expects it. */
 export function utcOffsetMinutes(): number {
@@ -79,6 +126,7 @@ export async function initUsage(): Promise<void> {
 }
 
 export async function refreshUsage(): Promise<void> {
+  if (loading()) return;
   setLoading(true);
   try {
     applyUsageReport(
@@ -101,4 +149,5 @@ export function __resetUsageStoreForTests(): void {
   started = false;
   setReport(null);
   setLoading(false);
+  setSidebarPreferences(readSidebarPreferences());
 }

@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use super::claude::ClaudeParser;
 use super::codex::CodexParser;
-use super::opencode::{self, DbFilter, DbSignature, LegacyCache};
+use super::opencode::{self, DbFilter, DbSignature, LegacyCache, ModelCatalog};
 use super::time::system_time_ms;
 use super::types::{ContextFill, LimitObservation, PlanReading, Usage};
 use crate::agent::AgentKind;
@@ -361,6 +361,8 @@ pub struct UsageSources {
     pub codex_homes: Vec<PathBuf>,
     /// OpenCode data directory (holds `opencode.db` and `storage/`).
     pub opencode_data: Option<PathBuf>,
+    /// OpenCode's local provider/model catalog with default context limits.
+    pub opencode_models: Option<PathBuf>,
 }
 
 impl UsageSources {
@@ -374,11 +376,13 @@ impl UsageSources {
             ],
             codex_homes: vec![home.join(".codex")],
             opencode_data: Some(home.join(".local").join("share").join("opencode")),
+            opencode_models: Some(home.join(".cache").join("opencode").join("models.json")),
         }
     }
 
     /// Default locations plus the harnesses' own environment overrides:
-    /// `CLAUDE_CONFIG_DIR` (comma-separated), `CODEX_HOME`, `XDG_DATA_HOME`.
+    /// `CLAUDE_CONFIG_DIR` (comma-separated), `CODEX_HOME`, `XDG_DATA_HOME`,
+    /// and `XDG_CACHE_HOME`.
     #[must_use]
     pub fn discover(home: &Path) -> Self {
         let mut sources = Self::under_home(home);
@@ -399,6 +403,15 @@ impl UsageSources {
             && !dir.trim().is_empty()
         {
             sources.opencode_data = Some(PathBuf::from(dir.trim()).join("opencode"));
+        }
+        if let Ok(dir) = std::env::var("XDG_CACHE_HOME")
+            && !dir.trim().is_empty()
+        {
+            sources.opencode_models = Some(
+                PathBuf::from(dir.trim())
+                    .join("opencode")
+                    .join("models.json"),
+            );
         }
         sources
     }
@@ -518,10 +531,11 @@ struct OpenCodeState {
     db_horizon_ms: i64,
     db_records: Vec<opencode::Record>,
     legacy: LegacyCache,
+    models: ModelCatalog,
 }
 
 impl OpenCodeState {
-    fn refresh(&mut self, data_dir: &Path, horizon_ms: i64) {
+    fn refresh(&mut self, data_dir: &Path, models: Option<&Path>, horizon_ms: i64) {
         let db = data_dir.join("opencode.db");
         let sig = opencode::db_signature(&db);
         match sig {
@@ -529,7 +543,7 @@ impl OpenCodeState {
             // Unchanged database: only age records out.
             Some(sig) if self.db_signature == Some(sig) && horizon_ms >= self.db_horizon_ms => {
                 self.db_records
-                    .retain(|(_, u)| u.timestamp_ms >= horizon_ms);
+                    .retain(|(_, u, _)| u.timestamp_ms >= horizon_ms);
             }
             Some(_) => {
                 self.db_records = opencode::read_db(&db, DbFilter::Since(horizon_ms));
@@ -538,13 +552,16 @@ impl OpenCodeState {
         }
         self.db_signature = sig;
         self.legacy.refresh(&data_dir.join("storage"), horizon_ms);
+        if let Some(path) = models {
+            self.models.refresh(path);
+        }
     }
 
     fn records(&self) -> impl Iterator<Item = (&SourceMeta, &Usage)> {
         self.db_records
             .iter()
             .chain(self.legacy.records())
-            .map(|(m, u)| (m, u))
+            .map(|(m, u, _)| (m, u))
     }
 }
 
@@ -593,7 +610,10 @@ impl UsageScanner {
             &self.sources.opencode_data,
             kinds.contains(&AgentKind::OpenCode),
         ) {
-            (Some(dir), true) => self.opencode.refresh(dir, horizon_ms),
+            (Some(dir), true) => {
+                self.opencode
+                    .refresh(dir, self.sources.opencode_models.as_deref(), horizon_ms);
+            }
             _ => self.opencode = OpenCodeState::default(),
         }
     }
@@ -633,7 +653,8 @@ impl UsageScanner {
                 let records = opencode::session_records(dir, session_id)?;
                 let mut out: Option<SessionSummary> = None;
                 let mut seen = std::collections::HashSet::new();
-                for (_, u) in &records {
+                let mut latest: Option<(&Usage, Option<&str>)> = None;
+                for (_, u, provider) in &records {
                     if let Some(k) = u.dedupe_key
                         && !seen.insert(k)
                     {
@@ -642,6 +663,16 @@ impl UsageScanner {
                     let s = out.get_or_insert_with(SessionSummary::default);
                     s.add(u);
                     s.calls += 1;
+                    if u.output_tokens > 0
+                        && latest.is_none_or(|(last, _)| last.timestamp_ms < u.timestamp_ms)
+                    {
+                        latest = Some((u, provider.as_deref()));
+                    }
+                }
+                if let Some((usage, provider)) = latest
+                    && let Some(s) = &mut out
+                {
+                    s.context = self.opencode.models.context(usage, provider);
                 }
                 out
             }
@@ -752,11 +783,21 @@ mod tests {
     }
 
     #[test]
-    fn opencode_chat_totals_include_history_outside_the_rolling_report() {
+    fn opencode_chat_uses_whole_session_totals_and_latest_call_for_context() {
         use super::opencode::tests::{ASSISTANT, write_db};
 
         let home = tempfile::tempdir().unwrap();
         let sources = UsageSources::under_home(home.path());
+        let models = sources.opencode_models.as_ref().unwrap();
+        std::fs::create_dir_all(models.parent().unwrap()).unwrap();
+        std::fs::write(
+            models,
+            r#"{
+                "openai": {"models":{"gpt-5.5":{"limit":{"context":400000}}}},
+                "github-copilot": {"models":{"gpt-5.5":{"limit":{"context":200000}}}}
+            }"#,
+        )
+        .unwrap();
         let dir = sources.opencode_data.as_ref().unwrap();
         let legacy = dir.join("storage/message/ses_1");
         std::fs::create_dir_all(&legacy).unwrap();
@@ -787,6 +828,11 @@ mod tests {
                 .sum::<u64>(),
             62_970
         );
+        let context = summary.context.unwrap();
+        assert_eq!(context.window_tokens, 200_000);
+        assert_eq!(context.used_tokens, 31_485);
+        assert_eq!(context.observed_at_ms, 1_782_122_631_588);
+        assert!(context.estimated);
     }
 
     #[test]

@@ -26,15 +26,78 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::debug;
 
 use super::scan::SourceMeta;
 use super::time::system_time_ms;
-use super::types::Usage;
+use super::types::{ContextFill, Usage};
 
-/// One OpenCode record with the session / directory it belongs to.
-pub(crate) type Record = (SourceMeta, Usage);
+/// One OpenCode record with its session, directory and provider.
+pub(crate) type Record = (SourceMeta, Usage, Option<Arc<str>>);
+
+/// OpenCode's cached provider/model catalog supplies default context window
+/// sizes. Reload it only when the file changes. Local model overrides can
+/// differ, so a percentage from this cache is always an estimate.
+#[derive(Debug, Default)]
+pub(crate) struct ModelCatalog {
+    signature: Option<(u64, SystemTime)>,
+    providers: HashMap<String, CatalogProvider>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogProvider {
+    #[serde(default)]
+    models: HashMap<String, CatalogModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogModel {
+    limit: Option<CatalogLimit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogLimit {
+    context: Option<u64>,
+}
+
+impl ModelCatalog {
+    pub(crate) fn refresh(&mut self, path: &Path) {
+        let signature = std::fs::metadata(path)
+            .and_then(|m| Ok((m.len(), m.modified()?)))
+            .ok();
+        if signature == self.signature {
+            return;
+        }
+        self.providers = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        self.signature = signature;
+    }
+
+    pub(crate) fn context(&self, usage: &Usage, provider: Option<&str>) -> Option<ContextFill> {
+        let window = self
+            .providers
+            .get(provider?)?
+            .models
+            .get(usage.model.as_deref()?)?
+            .limit
+            .as_ref()?
+            .context
+            .filter(|&window| window > 0)?;
+        // Same per-message total as the OpenCode TUI, including cache and reasoning.
+        let used = usage.total_tokens();
+        Some(ContextFill {
+            used_tokens: used,
+            window_tokens: window,
+            used_percent: used as f64 / window as f64 * 100.0,
+            estimated: true,
+            observed_at_ms: usage.timestamp_ms,
+        })
+    }
+}
 
 fn u64_at(v: &Value, pointer: &str) -> u64 {
     v.pointer(pointer).map_or(0, |n| {
@@ -98,7 +161,8 @@ pub(crate) fn message_record(v: &Value, row: RowContext<'_>) -> Option<Record> {
             .map(Arc::from),
         cwd: cwd.map(Arc::from),
     };
-    Some((meta, usage))
+    let provider = v.get("providerID").and_then(Value::as_str).map(Arc::from);
+    Some((meta, usage, provider))
 }
 
 /// Which rows to pull from the database.
@@ -364,7 +428,7 @@ pub(crate) mod tests {
     #[test]
     fn maps_tokens_and_keeps_reported_cost() {
         let v: Value = serde_json::from_str(ASSISTANT).unwrap();
-        let (meta, usage) = message_record(&v, RowContext::default()).unwrap();
+        let (meta, usage, provider) = message_record(&v, RowContext::default()).unwrap();
         assert_eq!(usage.input_tokens, 644);
         assert_eq!(usage.output_tokens, 121);
         assert_eq!(usage.cache_read_tokens, 30_720);
@@ -373,6 +437,7 @@ pub(crate) mod tests {
         assert_eq!(usage.total_tokens(), 31_485);
         assert_eq!(usage.cost_usd, Some(0.02221));
         assert_eq!(usage.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(provider.as_deref(), Some("github-copilot"));
         assert_eq!(usage.timestamp_ms, 1_782_122_631_588);
         assert_eq!(meta.session_id.as_deref(), Some("ses_1"));
         assert_eq!(meta.cwd.as_deref(), Some("/Users/me/slides/.raum"));
@@ -387,7 +452,7 @@ pub(crate) mod tests {
             dir: Some("/fallback"),
             ..RowContext::default()
         };
-        let (meta, usage) = message_record(&v, row).unwrap();
+        let (meta, usage, _) = message_record(&v, row).unwrap();
         assert_eq!(usage.output_tokens, 171);
         assert_eq!(meta.cwd.as_deref(), Some("/fallback"));
         let user: Value = serde_json::from_str(USER).unwrap();
@@ -452,7 +517,7 @@ pub(crate) mod tests {
         assert!(recent[0].1.dedupe_key.is_some());
         // The same message in the legacy layout dedupes against the DB row.
         let legacy: Value = serde_json::from_str(ASSISTANT).unwrap();
-        let (_, legacy_usage) = message_record(&legacy, RowContext::default()).unwrap();
+        let (_, legacy_usage, _) = message_record(&legacy, RowContext::default()).unwrap();
         assert_eq!(legacy_usage.dedupe_key, recent[0].1.dedupe_key);
         assert_eq!(read_db(&db, DbFilter::Session("ses_2")).len(), 1);
         assert!(read_db(&db, DbFilter::Session("nope")).is_empty());
