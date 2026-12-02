@@ -36,7 +36,7 @@ pub(crate) const TMUX_TIMEOUT: &str = "tmux-timeout";
 /// was not answering is adopted (and shown) once it answers again: a few
 /// tries, further apart, until one gets an answer; after that the focus and
 /// timer passes cover it.
-fn reconcile_soon<R: Runtime>(app: &AppHandle<R>) {
+pub(super) fn reconcile_soon<R: Runtime>(app: &AppHandle<R>) {
     const RETRIES: [u64; 3] = [2, 10, 30];
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

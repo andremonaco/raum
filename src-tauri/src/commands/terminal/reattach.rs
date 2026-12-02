@@ -187,17 +187,6 @@ pub async fn terminal_reattach<R: Runtime>(
     mut args: ReattachArgs,
 ) -> Result<ReconnectResult, String> {
     crate::native_term::ensure_library()?;
-    // tmux did not confirm the last harness launch into this session: finish
-    // it on the resume path, which looks at the pane before launching —
-    // committing a launch that landed, launching into a placeholder that is
-    // still waiting — so a plain reattach leaves neither a blank pane nor a
-    // second harness.
-    if !args.resume_after_attach
-        && !matches!(args.kind, AgentKind::Shell)
-        && super::respawn::launch_unconfirmed(&args.session_id)
-    {
-        args.resume_after_attach = true;
-    }
     let lifecycle = state.session_lifecycle.lock(&args.session_id);
     let closing = || state.session_lifecycle.is_closing(&args.session_id);
     if closing() {
@@ -243,6 +232,28 @@ pub async fn terminal_reattach<R: Runtime>(
         }
         Err(e) => return Err(format!("tmux list-sessions: {e}")),
     };
+    if exists && super::background::background_launch_pending(&session_id) {
+        if closing() {
+            return Err("closed".to_string());
+        }
+        if let Err(error) = super::background::retry_background_launch(&tmux, &session_id).await {
+            return match error {
+                InPlaceError::TmuxTimeout(message) => {
+                    Ok(ReconnectResult::tmux_timeout(session_id, message))
+                }
+                InPlaceError::Failed(message) => Ok(ReconnectResult::unavailable_recoverable(
+                    session_id, message,
+                )),
+            };
+        }
+        args.resume_after_attach = false;
+    } else if !matches!(args.kind, AgentKind::Shell)
+        && super::respawn::launch_unconfirmed(&session_id)
+    {
+        // A provider resume already in progress is reconciled on the usual
+        // resume path.
+        args.resume_after_attach = true;
+    }
     // Resume target resolved exactly ONCE for the whole reattach. Threading
     // this single value through the placeholder env wiring, the harness
     // registration (`opencode_port`), and the eventual `respawn-pane`

@@ -212,6 +212,7 @@ pub fn run() {
             commands::tmux_health::tmux_version_status,
             commands::tmux_health::tmux_version_dismiss,
             commands::terminal::terminal_spawn,
+            commands::terminal::terminal_spawn_background,
             commands::terminal::terminal_reattach,
             commands::terminal::terminal_self_heal,
             commands::terminal::terminal_respawn_dead,

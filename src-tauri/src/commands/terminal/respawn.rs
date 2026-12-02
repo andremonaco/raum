@@ -12,7 +12,7 @@ use raum_core::review::{
     discover_opencode_session_id_via_cli, discover_session_id_by_prompt,
     harness_session_id_matches_cwd,
 };
-use raum_tmux::TmuxManager;
+use raum_tmux::{TmuxError, TmuxManager};
 use tauri::{AppHandle, Runtime};
 
 use crate::commands::agent::{
@@ -271,28 +271,48 @@ pub(super) async fn landed_launch(
     if !launch_unconfirmed(session_id) {
         return Ok(None);
     }
+    probe_launch(tmux, session_id, false).await
+}
+
+/// For a first launch, an exited harness may already have acted on its
+/// prompt. A retry may replace only a pane still running the placeholder.
+pub(super) async fn landed_background_launch(
+    tmux: &Arc<TmuxManager>,
+    session_id: &str,
+) -> Result<Option<String>, InPlaceError> {
+    probe_launch(tmux, session_id, true).await
+}
+
+async fn probe_launch(
+    tmux: &Arc<TmuxManager>,
+    session_id: &str,
+    accept_exited: bool,
+) -> Result<Option<String>, InPlaceError> {
     let probe = tmux.clone();
     let id = session_id.to_string();
     let pane = tokio::task::spawn_blocking(move || probe.pane_launch(&id))
         .await
         .map_err(|e| format!("spawn_blocking join: {e}"))?;
     match pane {
-        Err(e) if e.is_timeout() => Err(InPlaceError::TmuxTimeout(format!(
-            "tmux did not answer in time ({e}); the harness may be running"
-        ))),
-        Ok(pane) if !pane.dead && !pane.is_placeholder() => {
+        Ok(pane) if (accept_exited || !pane.dead) && !pane.is_placeholder() => {
             unconfirmed_launches().remove(session_id);
             tracing::info!(
                 session_id = %session_id,
-                command = %pane.start_command,
                 "respawn_harness_pane_in_place: the unconfirmed launch landed; not launching again",
             );
             Ok(Some(pane.start_command))
         }
-        _ => {
+        Ok(_) => {
             unconfirmed_launches().remove(session_id);
             Ok(None)
         }
+        Err(TmuxError::NonZero { stderr, .. }) if stderr.contains("can't find session") => {
+            unconfirmed_launches().remove(session_id);
+            Ok(None)
+        }
+        Err(error) => Err(InPlaceError::TmuxTimeout(format!(
+            "could not confirm the launch ({error}); the harness may be running"
+        ))),
     }
 }
 
@@ -659,6 +679,10 @@ mod tests {
     /// `display-message` with `reply` when there is one, and otherwise
     /// sleeps (a tmux that does not answer).
     fn fake_tmux(dir: &Path, reply: Option<&str>) -> Arc<TmuxManager> {
+        fake_tmux_with_budget(dir, reply, BUDGET)
+    }
+
+    fn fake_tmux_with_budget(dir: &Path, reply: Option<&str>, call: Duration) -> Arc<TmuxManager> {
         let log = dir.join("calls.log");
         let fake = dir.join("tmux");
         let answer = reply.map_or(String::new(), |reply| {
@@ -675,7 +699,7 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let mut tmux =
             TmuxManager::with_socket("raum-respawn-test").with_timeouts(raum_tmux::TmuxTimeouts {
-                call: BUDGET,
+                call,
                 server: BUDGET,
                 capture: BUDGET,
                 deep_capture: BUDGET,
@@ -739,6 +763,59 @@ mod tests {
         let landed = landed_launch(&tmux, id).await.expect("tmux answered");
         assert_eq!(landed.as_deref(), Some(r#""claude --resume abc""#));
         assert!(!launch_unconfirmed(id));
+        assert!(!calls(dir.path()).contains("respawn-pane"));
+    }
+
+    #[tokio::test]
+    async fn a_background_launch_reconciles_a_missing_respawn_reply() {
+        use super::super::background::launch_background;
+
+        let budget = Duration::from_secs(1);
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = fake_tmux_with_budget(dir.path(), Some(r#"0\t"claude""#), budget);
+        let id = "raum-claude-background-landed";
+        assert_eq!(launch_background(&tmux, id, "claude").await.unwrap(), None);
+        let logged = calls(dir.path());
+        assert_eq!(logged.matches("respawn-pane").count(), 1, "{logged}");
+        assert!(logged.contains("display-message"), "{logged}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = fake_tmux_with_budget(dir.path(), Some(r#"0\t"tail -f /dev/null""#), budget);
+        assert!(
+            launch_background(&tmux, "raum-claude-background-placeholder", "claude")
+                .await
+                .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = fake_tmux_with_budget(dir.path(), None, budget);
+        assert!(
+            launch_background(&tmux, "raum-claude-background-unconfirmed", "claude")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_retry_keeps_the_original_command_and_probes_first() {
+        use super::super::background::complete_background_launch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = fake_tmux(dir.path(), Some(r#"0\t"tail -f /dev/null""#));
+        let command = "claude --model original 'fix the regression'";
+        let result =
+            complete_background_launch(&tmux, "raum-claude-retry-placeholder", command).await;
+        assert!(matches!(result, Err(InPlaceError::TmuxTimeout(_))));
+        let logged = calls(dir.path());
+        assert!(logged.find("display-message").unwrap() < logged.find("respawn-pane").unwrap());
+        assert!(logged.contains(command), "{logged}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmux = fake_tmux(dir.path(), Some(r#"1\t"claude already-started""#));
+        complete_background_launch(&tmux, "raum-claude-retry-exited", command)
+            .await
+            .unwrap();
         assert!(!calls(dir.path()).contains("respawn-pane"));
     }
 
