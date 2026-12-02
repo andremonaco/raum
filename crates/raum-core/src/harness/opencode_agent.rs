@@ -55,11 +55,14 @@ impl InlineAgent {
 
     /// Also allow `tool` for inputs matching one of `allow` (OpenCode
     /// wildcards, e.g. `git log*` for the shell), except those matching one
-    /// of `deny`; every other input is denied.
+    /// of `deny`; every other input is denied. `allow = ["*"]` allows every
+    /// input but the denied ones. OpenCode's `*` also matches `/`.
     #[must_use]
     pub fn allow_matching(mut self, tool: &str, allow: &[&str], deny: &[&str]) -> Self {
         let mut rules = Map::new();
-        rules.insert("*".into(), "deny".into());
+        if !allow.contains(&"*") {
+            rules.insert("*".into(), "deny".into());
+        }
         for pattern in allow {
             rules.insert((*pattern).into(), "allow".into());
         }
@@ -147,6 +150,27 @@ mod tests {
                 ("git push --force*", "deny")
             ]
         );
+    }
+
+    /// Allowing everything but a few inputs: the catch-all allow comes first
+    /// and the denials after it (last match wins), in place of the tool's
+    /// plain `allow`.
+    #[test]
+    fn allowing_all_but_some_inputs_puts_the_denials_last() {
+        let agent = InlineAgent::new("a", "d", &["read", "grep"]).allow_matching(
+            "read",
+            &["*"],
+            &[".env", "*/.env"],
+        );
+        let keys: Vec<&str> = agent.permission.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["*", "read", "grep"]);
+        let read: Vec<(&str, &str)> = agent.permission["read"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+            .collect();
+        assert_eq!(read, [("*", "allow"), (".env", "deny"), ("*/.env", "deny")]);
     }
 
     #[test]

@@ -7,18 +7,27 @@
 //! its [`Capabilities`]. Supporting another harness is one more impl and one
 //! more line in [`HARNESSES`].
 //!
-//! Doppel's runs map onto three command shapes ([`HeadlessMode`]):
+//! Doppel's runs map onto four command shapes ([`HeadlessMode`]):
 //!
 //! | Doppel run          | Mode       | Works in        | Tools                    | Answer   |
 //! |---------------------|------------|-----------------|--------------------------|----------|
-//! | look, chat, study   | `Triage`   | project root    | read the repository      | JSON ops |
+//! | look, chat          | `Triage`   | project root    | read the repository      | JSON ops |
 //! | reflect             | `Triage`   | scratch         | (nothing to read)        | JSON ops |
+//! | hydration (study)   | `Digest`   | scratch         | none at all              | JSON ops |
 //! | dependency scout    | `Scout`    | scratch         | web only, no file tools  | JSON ops |
 //! | investigate, ideas  | `Research` | project root    | read the repository, web | prose    |
 //!
 //! Every run is read-only, enforced by the harness itself (an OS sandbox or a
 //! tool allow-list raum sets for the run), never only asked for in the
-//! prompt; see [`ReadOnly`].
+//! prompt; see [`ReadOnly`]. Where the harness can enforce it, a run that
+//! reads the project is also kept out of the credential files
+//! ([`Capabilities::denies_secret_paths`]).
+//!
+//! The pull-request review gate ([`crate::review::gate`]) runs on the same
+//! contract but is not a Doppel run: a reviewer is a [`GateRun`], its
+//! permissions follow its role ([`HeadlessHarness::gate_flags`] — a ship
+//! reviewer writes and pushes), and its transcript goes to a log the gate
+//! reads the verdict from ([`HeadlessHarness::gate_command`]).
 
 mod claude;
 mod codex;
@@ -31,13 +40,15 @@ use serde_json::Value;
 use super::headless::{HeadlessMode, HeadlessSpec, RunUsage};
 use super::model::DoppelOps;
 use crate::agent::AgentKind;
+use crate::config::GateRole;
 use crate::harness::ModelOverride;
+use crate::harness::launch::shell_single_quote;
 
 pub use claude::ClaudeCode;
 pub use codex::Codex;
-pub use opencode::OpenCode;
+pub use opencode::{OpenCode, gate_agent as opencode_gate_agent};
 
-/// Every harness Doppel can run on, in the order it prefers them when
+/// Every harness Doppel and the review gate can run on, in the order it prefers them when
 /// nothing is pinned. A new harness is one line here.
 pub static HARNESSES: &[&dyn HeadlessHarness] = &[&ClaudeCode, &Codex, &OpenCode];
 
@@ -89,6 +100,66 @@ pub trait HeadlessHarness: Sync {
     fn fix_flags(&self, _own: Option<&str>, _git_dir: Option<&str>) -> Option<String> {
         None
     }
+
+    /// The permissions an unattended review-gate reviewer of `role` needs,
+    /// as flags for [`Self::gate_command`]. Least privilege for the job:
+    /// **ship** may edit, run `git` and `gh` and reach the network to push,
+    /// but not merge and not run arbitrary commands; **review** only reads.
+    /// `{git-dir}` stands for the repository's shared git directory. A
+    /// harness that takes permissions from config selects a raum-owned agent
+    /// here and defines it in `gate_command`.
+    fn gate_flags(&self, role: GateRole) -> &'static str;
+
+    /// The `sh -c` line that runs one gate reviewer non-interactively, its
+    /// transcript on stdout. A shell string rather than a [`HeadlessSpec`]
+    /// because the user's own flags ([`GateRun::flags`]) are one.
+    fn gate_command(&self, run: &GateRun<'_>) -> String;
+}
+
+/// One review-gate reviewer, as the gate asks for it.
+#[derive(Debug, Clone, Copy)]
+pub struct GateRun<'a> {
+    pub role: GateRole,
+    /// The reviewer's instructions, placeholders filled.
+    pub prompt: &'a str,
+    /// What every reviewer is told on top: unattended, never merge, end with
+    /// the verdict line. Goes into the system prompt where the harness has
+    /// one (a custom slash-command prompt then stays a bare slash command)
+    /// and after the prompt elsewhere.
+    pub contract: &'a str,
+    /// The user's own flags, replacing [`HeadlessHarness::gate_flags`].
+    /// Spliced in unquoted: a shell string, like the flags in Settings →
+    /// Harnesses.
+    pub flags: Option<&'a str>,
+    /// The repository's shared git directory, for `{git-dir}`.
+    pub git_dir: &'a str,
+}
+
+impl GateRun<'_> {
+    /// The user's flags, when they set any.
+    pub fn custom_flags(&self) -> Option<&str> {
+        self.flags.map(str::trim).filter(|f| !f.is_empty())
+    }
+
+    /// The flags of this run on `harness`, ready to append to its command:
+    /// empty, or a leading space and the flags with `{git-dir}` filled in.
+    pub fn flags_for(&self, harness: &dyn HeadlessHarness) -> String {
+        let flags = self
+            .custom_flags()
+            .unwrap_or_else(|| harness.gate_flags(self.role))
+            .replace("{git-dir}", &shell_single_quote(self.git_dir));
+        if flags.is_empty() {
+            flags
+        } else {
+            format!(" {flags}")
+        }
+    }
+
+    /// Prompt and contract as one shell-quoted argument, for a harness
+    /// without a system-prompt flag.
+    pub fn prompt_with_contract(&self) -> String {
+        shell_single_quote(&format!("{}\n\n{}", self.prompt, self.contract))
+    }
 }
 
 /// What a harness can do for Doppel. Callers branch on these, never on the
@@ -107,6 +178,16 @@ pub struct Capabilities {
     pub read_only: ReadOnly,
     /// A look can read the repository with its own tools.
     pub reads_repo: bool,
+    /// A run that reads the project cannot read the files
+    /// [`is_secret_path`](crate::doppel::secrets::is_secret_path) names
+    /// ([`SECRET_PATH_GLOBS`](crate::doppel::secrets::SECRET_PATH_GLOBS)) —
+    /// not with any tool it has: raum hands the
+    /// harness deny rules for every tool that reads, searches or lists
+    /// files, and the harness enforces them. `false` where a look's tools
+    /// can still open them: nothing but the model's own judgement keeps it
+    /// from doing so. A digest and a scout read no files on any harness, so
+    /// this is about looks, chat, reflection and research.
+    pub denies_secret_paths: bool,
     /// A run leaves no session behind in the harness's history (raum finds
     /// a pane's transcript as "the newest session in this directory").
     pub ephemeral: bool,
@@ -148,10 +229,11 @@ pub struct RunRequest<'a> {
     pub model: Option<&'a ModelOverride>,
     pub system_prompt: &'a str,
     pub prompt: &'a str,
-    /// Where a run that reads the project works. A scout ignores it.
+    /// Where a run that reads the project works. A scout and a digest
+    /// ignore it.
     pub project_root: &'a Path,
-    /// A raum-owned directory: schema and last-message files, and a scout's
-    /// working directory.
+    /// A raum-owned directory: schema and last-message files, and the
+    /// working directory of a scout or a digest.
     pub scratch: &'a Path,
 }
 
@@ -174,9 +256,9 @@ impl RunRequest<'_> {
     /// The answer's JSON Schema as text; `None` for a prose answer.
     pub fn schema(&self) -> Option<String> {
         match self.mode {
-            HeadlessMode::Triage { schema } | HeadlessMode::Scout { schema } => {
-                Some(schema.to_string())
-            }
+            HeadlessMode::Triage { schema }
+            | HeadlessMode::Scout { schema }
+            | HeadlessMode::Digest { schema } => Some(schema.to_string()),
             HeadlessMode::Research => None,
         }
     }
@@ -187,7 +269,10 @@ impl RunRequest<'_> {
 
     /// May use the web.
     pub fn online(&self) -> bool {
-        !matches!(self.mode, HeadlessMode::Triage { .. })
+        matches!(
+            self.mode,
+            HeadlessMode::Scout { .. } | HeadlessMode::Research
+        )
     }
 
     /// A scout reads pages anyone can write. It gets no way to read the
@@ -197,11 +282,24 @@ impl RunRequest<'_> {
         matches!(self.mode, HeadlessMode::Scout { .. })
     }
 
+    /// A digest gets no tools at all: everything it may see is in its
+    /// prompt, read and redacted by raum.
+    pub fn digest(&self) -> bool {
+        matches!(self.mode, HeadlessMode::Digest { .. })
+    }
+
+    /// The run gets tools that read files in the project root.
+    pub fn reads_project(&self) -> bool {
+        !self.scout() && !self.digest()
+    }
+
+    /// The project root for a run that reads it; the empty scratch
+    /// directory for one that must not.
     pub fn workdir(&self) -> &Path {
-        if self.scout() {
-            self.scratch
-        } else {
+        if self.reads_project() {
             self.project_root
+        } else {
+            self.scratch
         }
     }
 }
@@ -261,6 +359,7 @@ fn first_line(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::doppel::prompt::ops_schema;
+    use crate::doppel::secrets::SECRET_PATH_GLOBS;
 
     /// Exhaustive on purpose: a new `AgentKind` does not compile here until
     /// someone decides whether Doppel runs on it.
@@ -290,7 +389,10 @@ mod tests {
     }
 
     /// Doppel's promise, per harness: every run shape is read-only, a scout
-    /// never sees the project, and only online shapes get the web.
+    /// and a digest never see the project, only online shapes get the web,
+    /// and a harness that claims `denies_secret_paths` denies them wherever
+    /// a run reads. Each harness's own tests check the flags that keep the
+    /// promise.
     #[test]
     fn every_harness_runs_every_shape_read_only() {
         let schema = ops_schema();
@@ -301,6 +403,7 @@ mod tests {
                 HeadlessMode::Triage { schema: &schema },
                 HeadlessMode::Scout { schema: &schema },
                 HeadlessMode::Research,
+                HeadlessMode::Digest { schema: &schema },
             ] {
                 let run = RunRequest {
                     mode,
@@ -312,12 +415,47 @@ mod tests {
                 };
                 let spec = h.spec(&run);
                 assert_eq!(spec.program, h.kind().binary_name());
-                if run.scout() {
-                    assert_eq!(spec.cwd, Path::new("/state/doppel/p"), "{:?}", h.kind());
-                    assert!(!spec.reads_repo);
-                } else {
+                assert_eq!(run.schema().is_some(), !run.research());
+                if run.reads_project() {
                     assert_eq!(spec.cwd, Path::new("/repo"));
                     assert_eq!(spec.reads_repo, caps.reads_repo);
+                    // A harness that claims to keep credential files closed
+                    // hands it every one of them, in every shape that
+                    // reads. (Each harness's own tests check the syntax.)
+                    if caps.denies_secret_paths {
+                        let handed = |file: &str| {
+                            spec.args
+                                .iter()
+                                .chain(spec.env.iter().map(|(_, v)| v))
+                                .any(|a| a.contains(file))
+                        };
+                        for glob in SECRET_PATH_GLOBS {
+                            let file = glob.trim_start_matches("**/").trim_end_matches("/**");
+                            assert!(
+                                handed(file),
+                                "{:?} {mode:?}: nothing denies {glob}",
+                                h.kind()
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(spec.cwd, Path::new("/state/doppel/p"), "{:?}", h.kind());
+                    assert!(!spec.reads_repo);
+                }
+                if run.digest() {
+                    // Nothing to read and nowhere to go: not online, and the
+                    // project root is never handed to the harness.
+                    assert!(!run.online());
+                    assert!(
+                        !spec.args.iter().any(|a| a.contains("/repo")),
+                        "{:?}",
+                        h.kind()
+                    );
+                    assert!(
+                        !spec.env.iter().any(|(_, v)| v.contains("/repo")),
+                        "{:?}",
+                        h.kind()
+                    );
                 }
             }
         }

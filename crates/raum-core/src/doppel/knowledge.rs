@@ -16,8 +16,29 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::hydrate::Hydration;
+use super::secrets::{is_opaque, redact_text};
+
 /// Facts kept per project.
-pub const MAX_FACTS: usize = 40;
+pub const MAX_FACTS: usize = 120;
+/// Facts kept per topic, so one hydration pass (or one chatty look) cannot
+/// crowd out what the others learn.
+pub const MAX_FACTS_PER_TOPIC: usize = 20;
+/// How the project is operated — what probes and looks lean on most, so
+/// shown first wherever knowledge has to be cut.
+pub const OPERATIONS_TOPICS: &[&str] = &[
+    "deploy",
+    "service",
+    "url",
+    "environment",
+    "command",
+    "variable",
+];
+/// What the project is and how work is done in it.
+pub const PROJECT_TOPICS: &[&str] = &["purpose", "stack", "convention"];
+/// What was worked on and what was left open. Time-bound: when a topic is
+/// full the oldest fact makes way, instead of the newest being refused.
+pub const HISTORY_TOPICS: &[&str] = &["state", "history"];
 /// Probes kept per project (proposed and allowed together).
 pub const MAX_PROBES: usize = 12;
 const MAX_FACT_CHARS: usize = 240;
@@ -70,8 +91,14 @@ pub struct Probe {
 pub struct Knowledge {
     pub facts: Vec<KnownFact>,
     pub probes: Vec<Probe>,
-    /// When Doppel last studied the project's chats and infra files.
+    /// When Doppel last studied the project (a hydration or its weekly
+    /// refresh); what the next refresh is timed from. Set back after a
+    /// failure, so it is retried in a day rather than a week.
     pub last_study_ms: u64,
+    /// How far getting to know the project has come. Knowledge stored
+    /// before hydration existed loads as `pending`, so every project is
+    /// hydrated once.
+    pub hydration: Hydration,
 }
 
 fn key(s: &str) -> String {
@@ -88,24 +115,42 @@ fn clip(s: &str, max: usize) -> String {
 
 impl Knowledge {
     /// Remember a fact. Returns its id; `None` for empty text, a duplicate,
-    /// or a full store.
+    /// a full topic, or a full store. A full history topic
+    /// ([`HISTORY_TOPICS`]) drops its oldest fact instead. Credentials in
+    /// the text are redacted before it is clipped, so a cut cannot leave
+    /// half a token readable.
     pub fn learn(&mut self, id: String, topic: &str, text: &str, now_ms: u64) -> Option<String> {
-        let text = clip(text, MAX_FACT_CHARS);
+        let text = clip(&redact_text(text), MAX_FACT_CHARS);
         let k = key(&text);
-        if text.is_empty()
-            || self.facts.len() >= MAX_FACTS
-            || self.facts.iter().any(|f| key(&f.text) == k)
-        {
+        if text.is_empty() || self.facts.iter().any(|f| key(&f.text) == k) {
             return None;
         }
         let topic = clip(topic, 24).to_ascii_lowercase();
+        let topic = if topic.is_empty() {
+            "note".to_string()
+        } else {
+            topic
+        };
+        let in_topic = self.facts.iter().filter(|f| f.topic == topic).count();
+        if in_topic >= MAX_FACTS_PER_TOPIC {
+            if !HISTORY_TOPICS.contains(&topic.as_str()) {
+                return None;
+            }
+            let oldest = self
+                .facts
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.topic == topic)
+                .min_by_key(|(_, f)| f.at_ms)
+                .map(|(i, _)| i)?;
+            self.facts.remove(oldest);
+        }
+        if self.facts.len() >= MAX_FACTS {
+            return None;
+        }
         self.facts.push(KnownFact {
             id: id.clone(),
-            topic: if topic.is_empty() {
-                "note".to_string()
-            } else {
-                topic
-            },
+            topic,
             text,
             at_ms: now_ms,
         });
@@ -654,7 +699,8 @@ const OPS_PROGRAMS: &[&str] = &[
 
 /// Reduce everything that was run in a project's sessions to the operations
 /// commands, most frequent first: `(command, times seen)`. Compound shell
-/// lines are split; arguments are kept (they name apps, namespaces, hosts).
+/// lines are split; arguments are kept (they name apps, namespaces, hosts),
+/// credentials among them are not.
 pub fn ops_commands(commands: &[String], limit: usize) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
     for script in commands {
@@ -687,7 +733,9 @@ pub fn ops_commands(commands: &[String], limit: usize) -> Vec<(String, usize)> {
             if program == "curl" && (part.contains("localhost") || part.contains("127.0.0.1")) {
                 continue;
             }
-            let command: String = part.chars().take(160).collect();
+            // Redact before the cut: a token cut in half no longer looks
+            // like one.
+            let command: String = redact_text(part).chars().take(160).collect();
             match counts.iter_mut().find(|(c, _)| *c == command) {
                 Some((_, n)) => *n += 1,
                 None => counts.push((command, 1)),
@@ -737,10 +785,12 @@ pub const INFRA_FILES: &[&str] = &[
     "nginx.conf",
 ];
 
-/// Make probe output safe to store and to show a model: lines that name a
+/// Make probe output safe to store and to show a model: everything
+/// [`redact_text`] replaces, and — because status output is tables and
+/// manifests rather than prose — stricter on top: lines that name a
 /// credential are dropped together with the line after them (JSON and YAML
-/// put the value on the next line), and any long opaque token — a key, a
-/// JWT, a connection string — is replaced, whatever its line says.
+/// put the value on the next line), and any long opaque word — a key, a
+/// JWT, a connection string — is replaced whole, whatever its line says.
 pub fn redact_output(output: &str) -> String {
     const NAMES: &[&str] = &[
         "secret",
@@ -755,6 +805,7 @@ pub fn redact_output(output: &str) -> String {
         "connectionstring",
         "connection_string",
     ];
+    let output = redact_text(output);
     let mut out = Vec::new();
     let mut skip_next = false;
     for line in output.lines() {
@@ -770,13 +821,7 @@ pub fn redact_output(output: &str) -> String {
             .split(' ')
             .map(|word| {
                 let core = word.trim_matches(|c: char| "\"',;:()[]{}".contains(c));
-                let opaque = core.len() >= 32
-                    && core.chars().any(|c| c.is_ascii_digit())
-                    && core.chars().any(|c| c.is_ascii_alphabetic())
-                    && core
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "+/=_-.:@%".contains(c));
-                if opaque || core.contains("://") && core.contains('@') {
+                if is_opaque(core) || core.contains("://") && core.contains('@') {
                     word.replace(core, "[redacted]")
                 } else {
                     word.to_string()
@@ -1037,6 +1082,66 @@ mod tests {
     }
 
     #[test]
+    fn a_full_topic_refuses_more_but_history_makes_way_for_the_newest() {
+        let mut k = Knowledge::default();
+        for n in 0..MAX_FACTS_PER_TOPIC {
+            let t = u64::try_from(n).unwrap();
+            assert!(
+                k.learn(format!("d{n}"), "deploy", &format!("deploy fact {n}"), t)
+                    .is_some()
+            );
+            assert!(
+                k.learn(format!("h{n}"), "history", &format!("history fact {n}"), t)
+                    .is_some()
+            );
+        }
+        // Another topic still has room.
+        assert!(
+            k.learn("s".into(), "stack", "Built with Rust", 50)
+                .is_some()
+        );
+        // How it is deployed is not pushed out by more of the same.
+        assert!(
+            k.learn("d-new".into(), "deploy", "one deploy fact too many", 60)
+                .is_none()
+        );
+        // Work history rolls: the oldest goes, the newest is kept.
+        assert!(
+            k.learn("h-new".into(), "History", "shipped the review gate", 60)
+                .is_some()
+        );
+        let history: Vec<&str> = k
+            .facts
+            .iter()
+            .filter(|f| f.topic == "history")
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(history.len(), MAX_FACTS_PER_TOPIC);
+        assert!(!history.contains(&"h0") && history.contains(&"h-new"));
+
+        // The store as a whole is capped too.
+        let mut full = Knowledge::default();
+        for n in 0..MAX_FACTS {
+            let topic = format!("t{}", n / MAX_FACTS_PER_TOPIC);
+            full.learn(format!("f{n}"), &topic, &format!("fact {n}"), 1);
+        }
+        assert_eq!(full.facts.len(), MAX_FACTS);
+        assert!(full.learn("x".into(), "other", "one more", 2).is_none());
+    }
+
+    #[test]
+    fn knowledge_from_before_hydration_loads_as_pending() {
+        use crate::doppel::hydrate::HydrationState;
+        let old: Knowledge = serde_json::from_str(
+            r#"{"facts":[{"id":"f1","topic":"deploy","text":"On Fly.io","atMs":1}],"probes":[],"lastStudyMs":5}"#,
+        )
+        .unwrap();
+        assert_eq!(old.hydration.state, HydrationState::Pending);
+        assert_eq!(old.last_study_ms, 5);
+        assert_eq!(old.facts.len(), 1);
+    }
+
+    #[test]
     fn ops_commands_keep_what_talks_to_infrastructure_by_frequency() {
         let ran: Vec<String> = [
             "git status",
@@ -1077,6 +1182,44 @@ mod tests {
     }
 
     #[test]
+    fn ops_commands_are_redacted_before_they_are_cut() {
+        let long = format!(
+            "kubectl get pods -n prod{} sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+            " -l a=b".repeat(18)
+        );
+        let ran = vec![
+            "FLY_API_TOKEN=x9k2_abc123 fly secrets set DB_PASSWORD=hunter2 -a web".to_string(),
+            long,
+        ];
+        let ops = ops_commands(&ran, 10);
+        let commands: Vec<&str> = ops.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(
+            commands.contains(
+                &"FLY_API_TOKEN=[redacted] fly secrets set DB_PASSWORD=[redacted] -a web"
+            )
+        );
+        // The key straddled the 160-character cut; cut first, its head would
+        // have been too short to recognise.
+        assert!(commands.iter().all(|c| !c.contains("sk-ant")));
+    }
+
+    #[test]
+    fn facts_are_stored_redacted() {
+        let mut k = Knowledge::default();
+        let id = k.learn(
+            "f1".into(),
+            "deploy",
+            "Deploys with `fly deploy`; CI sets FLY_API_TOKEN=x9k2_abcdef123456",
+            1,
+        );
+        assert_eq!(id.as_deref(), Some("f1"));
+        assert_eq!(
+            k.facts[0].text,
+            "Deploys with `fly deploy`; CI sets FLY_API_TOKEN=[redacted]"
+        );
+    }
+
+    #[test]
     fn redaction_drops_named_credentials_and_opaque_values() {
         let raw = concat!(
             "NAME   READY\n",
@@ -1086,8 +1229,13 @@ mod tests {
             "url postgres://app:pw@db.internal:5432/main ok\n",
             "Authorization: Bearer abc\n",
             "web-7d9f   1/1   Running   sha256:0123456789abcdef0123456789abcdef\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
+            "deployer AKIAIOSFODNN7EXAMPLE xoxb-1234567890-abcdefghij\n",
         );
         let safe = redact_output(raw);
+        // Short keys of a known shape, and a key's body under its header line.
+        assert!(!safe.contains("MIIEow") && !safe.contains("AKIA") && !safe.contains("xoxb-"));
+        assert!(safe.contains("deployer [redacted] [redacted]"));
         assert!(safe.contains("NAME   READY"));
         assert!(!safe.contains("DB_PASSWORD") && !safe.contains("hunter2"));
         assert!(!safe.contains("kJ8sd9f7"));

@@ -218,7 +218,7 @@ pub enum GateRole {
 ///   slash command or prose and may use `{number}`, `{title}`, `{url}`,
 ///   `{branch}` and `{base}`.
 /// * `flags` unset means raum's built-in permissions for that harness and
-///   role (`review::gate::default_flags`). A custom string replaces them.
+///   role (the harness contract's `gate_flags`). A custom string replaces them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GateReviewer {

@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
+use crate::commands::doppel::DoppelService;
 use crate::commands::git_watcher;
 use crate::commands::terminal::{kill_session_inner, sessions_for_project};
 use crate::commands::worktree_progress::{
@@ -181,8 +182,12 @@ impl From<EffectiveProjectConfig> for EffectiveProjectDto {
 /// No `.git` watcher is started here — watchers are scoped to the active
 /// project (see `project_set_active`), which the frontend calls right after
 /// registration if the new project becomes the selected tab.
+///
+/// Doppel starts getting to know the new project in the background (a
+/// hydration, queued behind any other); it says why if it cannot yet.
 #[tauri::command]
-pub fn project_register(
+pub fn project_register<R: Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, AppHandleState>,
     root_path: String,
     name: String,
@@ -219,6 +224,10 @@ pub fn project_register(
 
     drop(store);
 
+    if let Some(doppel) = app.try_state::<DoppelService>() {
+        doppel.hydrate_soon(&app, &project.slug);
+    }
+
     Ok(ProjectListItem::from_project(&project, has_raum_toml))
 }
 
@@ -241,6 +250,10 @@ pub async fn project_set_active<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppHandleState>();
         git_watcher::set_active_project(&app, &state, slug.as_deref());
+        // Doppel gets to know the project in front of the user first.
+        if let Some(doppel) = app.try_state::<DoppelService>() {
+            doppel.set_active_project(slug.as_deref());
+        }
     })
     .await
     .map_err(|e| format!("project_set_active join: {e}"))

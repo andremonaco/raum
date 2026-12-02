@@ -1232,6 +1232,41 @@ mod tests {
     }
 
     #[test]
+    fn hydration_progress_round_trips_with_the_knowledge() {
+        use crate::doppel::hydrate::{Hydration, HydrationPhase, HydrationState};
+        use crate::doppel::knowledge::Knowledge;
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let mut ledger = Ledger {
+            knowledge: Knowledge {
+                last_study_ms: 42,
+                hydration: Hydration {
+                    state: HydrationState::Running,
+                    phase: Some(HydrationPhase::Chats),
+                    started_at_ms: 40,
+                    finished_at_ms: 0,
+                    sessions_read: 31,
+                    docs_read: 12,
+                    reason: None,
+                },
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        ledger
+            .knowledge
+            .learn("f1".into(), "deploy", "Deployed to Fly.io", 41);
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(store.load_ledger("p"), ledger);
+
+        ledger.knowledge.hydration.state = HydrationState::Failed;
+        ledger.knowledge.hydration.phase = None;
+        ledger.knowledge.hydration.reason = Some("the harness timed out".into());
+        store.save_ledger("p", &ledger).unwrap();
+        assert_eq!(DoppelStore::new(dir.path()).load_ledger("p"), ledger);
+    }
+
+    #[test]
     fn ledger_save_writes_only_changed_rows() {
         let dir = tempfile::tempdir().unwrap();
         let store = DoppelStore::new(dir.path());

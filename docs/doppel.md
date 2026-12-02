@@ -9,6 +9,8 @@ Doppel is your second self: the part of you that keeps watching while you are
 busy, from the first idea to the running system. It
 
 - reads what your harness sessions finish with,
+- gets to know each project from its docs, its past chats and its
+  infrastructure files,
 - polls connected services on a heartbeat (pull requests waiting on you,
   failing CI, security alerts, Dependabot, deployments, new issues, local
   dependency audits),
@@ -112,13 +114,17 @@ its posture is Doppel's state:
 | ------------------- | ------- |
 | asleep, eyes shut   | Doppel is off (also dimmer), or paused for this project. |
 | calm, blinking      | Idle — nothing new. |
-| looking around      | Thinking, in any project: a look is running, or a stronger agent is investigating. |
+| looking around      | Thinking, in any project: a look, an answer to you, a reflection, or a fix being started. |
+| reading glasses on  | Studying a project (see [Getting to know a project](#getting-to-know-a-project)). |
+| a magnifier held up | Researching: a stronger agent investigating a card or looking for ideas, or a scout researching a dependency. |
+| a slow scan         | The heartbeat's own checks: polling the watches, running health checks, merging dependency updates. |
 | perked up, eyes wide | Something new for you, in any project, since you last opened the inbox. The number next to it says how many; it is the one coloured mark Doppel puts in the chrome. |
 
 It also reacts: it perks up with a small jump when something urgent arrives,
-and jumps for joy when something it raised was handled. With reduced motion
-it holds one still pose per state and does not react. Its tooltip carries
-the status words, such as "all quiet · 2 new in other projects".
+jumps for joy when something it raised was handled, and sends an agent off
+with a push when a fix starts. With reduced motion it holds one still pose
+per state and does not react. Its tooltip carries the status words, such as
+"all quiet · 2 new in other projects".
 
 Click it for the **glance**: one status line, the single most important open
 card across your projects with its one recommended action, the last "while
@@ -172,6 +178,37 @@ When nothing needs you, the inbox says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what Doppel **could not
 see** and why (gh not signed in, a missing permission, a rate limit). A watch
 it cannot read never counts as checked.
+
+## What it is doing
+
+Doppel says what it is busy with while it is at it, per project:
+
+| Activity | Face | In the status words |
+| -------- | ---- | ------------------- |
+| Studying the project | reading glasses | "studying the project — reading 31 chats…" |
+| Investigating a card, looking for ideas | magnifier | "investigating", "looking for ideas" |
+| A scout researching a dependency | magnifier | "researching tokio…" |
+| Polling the watches, running a health check, merging a dependency update | slow scan | "checking the watches", "running fly status -a my-app…", "merging dependency update #123…" |
+| A look, an answer to you, a reflection, a fix being started | looking around | "checking", "answering", "thinking over how its reports landed", "starting a fix" |
+
+Several can run at once (a scout beside an investigation). The face and the
+status words show the most telling one — a fix being started, then a study,
+an investigation, an answer, a look, a scout, a reflection, and the
+heartbeat's checks last — across all projects, the active project first
+among equals. In the top row something new for you still wins, so the count
+next to the face stays readable; the glance and the inbox show the activity
+anyway, with a line under the face: the project, what it is doing, and for
+how long. This is kept in memory only: after a restart nothing is in flight.
+
+**Working for you.** Above the cards, the inbox lists what Doppel set going
+that is still under way or waiting for a result: sessions it started for a
+card — running, finished and being checked, or with a pull request still
+open — and investigations running headless. Each row shows the harness, the
+card, the fix's branch (or "investigating"), where it stands ("working",
+"finished — checking the result", the pull request) and **on its own** when
+Doppel started it without a click. **Show the session** brings the session
+into the grid; an investigation shows how long it has run. A fix
+Doppel started on its own also gets one toast, since nobody asked for it.
 
 ## The thread
 
@@ -288,25 +325,76 @@ Closed items stay in the **Closed** fold for two days and can be restored.
 
 ## Getting to know a project
 
-Doppel studies a project the way a new colleague would. On its first heartbeat
-for a project, and weekly after that, it
+Doppel studies each project the way a new colleague would — its docs, its
+past chats, how it is shipped — and writes down what it learns as short
+facts. (This study is Doppel's own; it has nothing to do with how raum
+prepares a new worktree.)
 
-1. reads which shell commands were run in the project's Claude Code sessions
-   (the root and every worktree, the 40 newest transcripts) and keeps the ones
-   that talk to infrastructure — `fly`, `kubectl`, `vercel`, `aws`, `terraform`,
-   `ssh`, a `curl` to a real host, and so on — with how often each was used;
-2. lists the infrastructure files in the repository (`Dockerfile`, `fly.toml`,
-   `vercel.json`, `.github/workflows/`, `k8s/`, `terraform/`, …);
-3. asks the triage model what that says about where and how the project is
-   deployed. With Claude Code and Codex it may read those files to get names
-   right.
+**When.** As soon as you add a project; for every project not studied yet
+when you switch Doppel on; when you choose **study the project again** under
+*What it knows* (a full study, started at once); and every week after that,
+as a refresh that reads only the chats since the last study and the
+infrastructure again. A study that failed is tried again a day later, and
+one interrupted by quitting raum starts over.
 
-What it concludes is listed under **What it knows**: short facts (platform,
-app or cluster names, the command that deploys, the URL, the workflow that
-ships). It also picks facts up from ordinary looks and from what you tell it
-in the thread. You can add a fact by hand, and forget any of them.
+**One project at a time.** Studies run one after another across all
+projects, the active project first. A project waiting its turn, or one that
+cannot start — Doppel is off or paused there, the project is hidden, no
+harness is installed, your plan is nearly used up — says so under *What it
+knows* ("Waiting to study this project — another project is being read
+first."). A study you ask for yourself is not held back by a pause, a hidden
+project or the plan back-off. Between its passes a look or a chat turn can
+take the project.
 
-Codex and OpenCode sessions are not read for commands yet.
+**What it reads.** Three passes, one after the other, each a single run on
+the cheap model. A pass with nothing to read is skipped.
+
+1. **Docs** — `AGENTS.md`, `CLAUDE.md`, `README`, `ARCHITECTURE`,
+   `CONTRIBUTING` and `DOPPEL.md` at the root, then Markdown under `docs/`,
+   and which build manifests exist. A long document is cut down to its
+   outline: every heading and the first paragraph under it. It learns what
+   the project is, its stack, its conventions and its commands.
+2. **Chats** — the newest sessions of every harness in the project and its
+   worktrees (up to 40 per harness): what was asked and how each session
+   ended. Claude Code and Codex sessions come from their transcripts,
+   OpenCode's from its own database, opened read-only. Also where the
+   repository stands: the current branch, recent branches and commits,
+   worktrees, and open pull requests (with `gh`, when it is signed in). It
+   learns where things stand and the project's recent history.
+3. **Infrastructure** — the operations commands those sessions ran (`fly`,
+   `kubectl`, `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host, …)
+   with how often each was used, the infrastructure files (`Dockerfile`,
+   `fly.toml`, `vercel.json`, `.github/workflows/`, `k8s/`, `terraform/`, …),
+   and the **names** of the configuration variables the project expects —
+   the keys of `.env.example`-style files, Compose `environment:` blocks,
+   `fly.toml`'s `[env]`, `secrets.X` and `vars.X` in workflows. A value is
+   never read. It learns how the project is deployed, its services, URLs,
+   environments and variables, and may propose up to three
+   [probes](#observing-the-running-system), which follow your probe setting
+   like any other.
+
+**raum reads; the model only sees what raum hands it.** raum does all the
+reading itself, skips credential files, and redacts every text before it
+goes into a prompt (see [Secrets](#secrets)). The study's runs have no tools
+at all — no file, shell, web or MCP tool, on every harness — and work in an
+empty directory, so nothing reaches the model that did not pass redaction. A
+study only learns: it can add and correct facts, never add or change cards.
+
+**What it costs.** At most three runs on the cheap model, the prompts capped
+at roughly 40 000 tokens together: a few cents per study. Studies do not
+count against `daily_run_cap`.
+
+What it learned is listed under **What it knows**, grouped by topic (what it
+is, stack, conventions, commands, where things stand, history, deployment,
+services, URLs, environments, variables it needs), at most 120 facts and 20
+per topic; for where things stand and history the oldest make way. The
+line above them says when
+it last studied the project and how much it read, what it is reading right
+now, or why it waits or failed. When a study is done the thread gets one
+message: what it read, what it learned, and the probes it would like to run;
+a weekly refresh only speaks when it learned something new. Doppel also
+picks facts up from ordinary looks and from what you tell it in the thread.
+You can add a fact by hand, and forget any of them.
 
 ## Observing the running system
 
@@ -342,6 +430,58 @@ A probe is a command learned from chat logs, so it is treated as untrusted:
 
 You can type a probe yourself; it is checked by the same rules and tells you
 why if it is refused.
+
+## Secrets
+
+Doppel reads text that may hold a credential someone pasted: the prompts you
+type, how sessions end, the commands they ran, your docs and infrastructure
+files. Three boundaries keep credentials out of its database and out of what
+it hands a model.
+
+**Redaction.** Before raum keeps such text or puts it into a prompt, it
+replaces every credential with `[redacted]` and keeps the words around it
+(`DB_PASSWORD=[redacted] psql …`): values of credential-named variables,
+keys, headers and flags, passwords in URLs and `curl -u`, tokens of a known
+shape (`sk-…`, GitHub, GitLab, Stripe, Slack, AWS key ids, Google API keys,
+npm, JWTs), private key blocks, and any long opaque word. It errs toward the
+secret: something that only looks like a key goes too. This covers the
+prompts and closing messages it journals, what you write to Doppel on its
+way into the journal and into every prompt, the last prompt of a running
+session a look is shown, operations commands, every fact it writes down,
+`DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
+gets, and probe and custom watch output (which also loses whole lines that
+name a credential). What you write stays as you wrote it in the thread
+itself.
+
+**Credential files are not read.** Files that hold credentials by
+convention — `.env` and `.env.*` (not `.env.example`, `.sample` or
+`.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`,
+`.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, Terraform `*.tfvars` and
+state, kubeconfigs, `credentials` and `secrets` data files, Docker's
+`config.json` and `gh`'s `hosts.yml`, and anything under `.ssh/`, `.aws/`,
+`.kube/` or `.gnupg/` — are never opened when raum reads a project for a
+study or a scout. Configuration variables are read as names only.
+
+**Runs that read the project are denied them where the harness allows.** A
+study has no tools and a scout no file tools, so neither can open anything.
+Looks, chat, reflection and investigations keep their read tools, and there
+the harness has to enforce it:
+
+| Harness     | What a look's tools are denied |
+| ----------- | ------------------------------ |
+| Claude Code | The credential files above anywhere in the project — data files by their usual extensions (`credentials.json`, `secrets.yml`, `kubeconfig.yaml`, …) — and the usual ones in your home (`~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`): one `Read(…)` deny rule per pattern (`--disallowedTools "Read(**/.env),…"`). `Read` refuses the file, `Grep` leaves it out of a search, `Glob` out of a listing. Claude Code calls applying `Read` rules to `Grep` and `Glob` "best-effort"; a live test checks it (see [Code](#code)). |
+| OpenCode    | `read` is denied the same files in the project, and raum's agent refuses every file outside the project anyway. OpenCode cannot narrow `grep` by path (its rule matches the search pattern), so `grep` can still print lines of a credential file that is not git-ignored. |
+| Codex       | Nothing. The `read-only` sandbox stops writes and the network, not reads, and a look keeps its sandboxed shell. Codex's own deny-read rules belong to its permission profiles (beta), which cannot be combined with `--sandbox read-only` and give way to any `sandbox_mode` in your Codex config — so raum keeps the read-only sandbox and does not use them. |
+
+The deny rules lean toward the secret: they cannot carve out
+`.env.example`, so a look cannot read that either (a study still reads its
+variable names). The `HeadlessHarness` contract states this per harness as
+`denies_secret_paths` (see [Harness contract](#harness-contract)).
+
+Probes and custom watches have their own rules, kept in
+[Observing the running system](#observing-the-running-system): read-only
+verbs of known operations CLIs, no command that names a secret, no config
+dumps, and output stripped of credentials before anything keeps it.
 
 ## Standing instructions
 
@@ -547,9 +687,9 @@ keeps).
 
 | Harness     | Command                          | Read-only posture                | Default model |
 | ----------- | -------------------------------- | -------------------------------- | ------------- |
-| Claude Code | `claude -p` (prompt on stdin)    | plan mode, `Read,Grep,Glob` only, no MCP servers | `claude-haiku-5-5` |
+| Claude Code | `claude -p` (prompt on stdin)    | plan mode, `Read,Grep,Glob` only and denied the credential files, no MCP servers | `claude-haiku-5-5` |
 | Codex       | `codex exec -` (prompt on stdin) | `--sandbox read-only`; apps, plugins and MCP servers off | `gpt-6-luna`, reasoning `medium` |
-| OpenCode    | `opencode run` (prompt on stdin) | raum's own `raum-doppel` agent: everything denied, then reading tools allowed | none — pin one |
+| OpenCode    | `opencode run` (prompt on stdin) | raum's own `raum-doppel` agent: everything denied, then reading tools allowed, `read` without the credential files | none — pin one |
 
 Claude Code runs with `--no-session-persistence`, Codex with `--ephemeral` and
 OpenCode with an in-memory database (`OPENCODE_DB=:memory:`), so a look never
@@ -587,13 +727,15 @@ it needs from one is the `HeadlessHarness` trait
 with `harness_for(kind)`; nothing else in Doppel matches on the harness. An
 impl provides:
 
-- **the command** for each run shape: *triage* (looks, chat, study; reflect
-  runs the same shape in an empty directory), *scout* (web only, no file
-  tools, empty directory) and *research* (investigations and ideas: prose,
-  the harness's own system prompt kept),
+- **the command** for each run shape: *triage* (looks and chat; reflect
+  runs the same shape in an empty directory), *digest* (studies: no tools of
+  any kind, empty directory, everything in the prompt), *scout* (web only,
+  no file tools, empty directory) and *research* (investigations and ideas:
+  prose, the harness's own system prompt kept),
 - **read-only enforcement** by the harness itself — an OS sandbox or a tool
   allow-list raum sets for the run, never only a sentence in the prompt —
-  and no session left behind,
+  and no session left behind; where the harness can, the credential files
+  denied to every shape that reads the project,
 - **default models** for the cheap and the strong tier (`None` = the
   harness's own default),
 - **fix-session flags**: the least privilege a fix in a worktree needs to
@@ -610,6 +752,7 @@ impl provides:
 | web search / fetch  | yes / yes   | yes / yes | no¹ / yes |
 | read-only by        | tool allow-list | OS sandbox | tool allow-list |
 | reads the repository in a look | yes | yes | yes |
+| denies a look the credential files (`denies_secret_paths`) | yes | no | no³ |
 | leaves no session   | yes | yes | yes |
 | reports plan use    | yes | no² | no |
 | reports cost        | yes | no² | yes |
@@ -617,12 +760,14 @@ impl provides:
 ¹ Only on OpenCode's own provider, or when you enabled Exa search for
 OpenCode yourself; a scout then fetches registry and release pages directly.
 ² Plan windows and prices come from the [usage](usage.md) readout instead.
+³ `read` is denied them, `grep` is not; see [Secrets](#secrets).
 
 Where a capability is missing Doppel says so instead of guessing: no web
 tools or no known cheap model means no research scouts, and a harness that
 cannot read the repository is told so in its prompt. A new harness is one
 new impl and one line in `HARNESSES`; a test fails while any agent harness
-lacks one.
+lacks one, and another while a harness claims `denies_secret_paths` without
+handing every credential pattern to every shape that reads the project.
 
 ## Usage
 
@@ -810,7 +955,23 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 - Doppel does not use MCP servers or other connections configured in your
   harness; it observes through CLIs on your `PATH`.
-- Session commands are learned from Claude Code transcripts only.
+- Codex files its sessions by date, not by project: a study opens the 400
+  newest to find the project's, so older Codex sessions may be missed.
+  OpenCode sessions are read from OpenCode 1.x's database; without one a
+  study reads none.
+- On Codex a look's tools can still open a credential file in the project,
+  and on OpenCode `grep` can still search one that is not git-ignored (see
+  [Secrets](#secrets)); only the model's own judgement stands in the way.
+  For Codex the known way forward is a raum permission profile instead of
+  `--sandbox read-only`: `default_permissions` naming a profile that
+  `extends = ":read-only"` and sets credential globs to `"deny"` under
+  `filesystem.":workspace_roots"`. It is not used yet: profiles are beta,
+  and any `sandbox_mode` in the user's or the project's Codex config takes
+  their place, so the swap must first be proven to keep writes and the
+  network blocked exactly as the read-only sandbox does — never weaken
+  read-only to gain the deny.
+- What a run writes back — a card, a reply, an investigation report — is
+  kept as the model wrote it; only the facts it writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - Doppel does not run while raum is closed.
 - The stronger agent's model is set in `config.toml`; the inbox shows it but
@@ -821,8 +982,13 @@ ledger that no longer parses is moved to the `quarantine` table.
 - `crates/raum-core/src/doppel/` — model, ledger rules, prompts; `harness/`
   holds the harness contract and one impl per harness; `sources.rs` the
   source registry, custom watches, consent and their state; `routines.rs`
-  the schedules. The per-project overlay is `DoppelOverlay` /
-  `resolve_doppel_config` in `crates/raum-core/src/config.rs`.
+  the schedules; `hydrate.rs` studying a project (in code "hydration" — not
+  the worktree hydration of `raum-hydration`); `secrets.rs` redaction, the
+  credential files and their deny globs; `activity.rs` what is in flight.
+  The per-project overlay is `DoppelOverlay` / `resolve_doppel_config` in
+  `crates/raum-core/src/config.rs`.
+- `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
+  sessions across Claude Code, Codex and OpenCode, redacted, for a study.
 - `src-tauri/src/commands/doppel/` — `service.rs` (triggers, heartbeat,
   headless runs, chat), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
@@ -840,6 +1006,16 @@ ledger that no longer parses is moved to the `quarantine` table.
 runs one real triage look and one chat turn against a throwaway repository;
 with `RAUM_DOPPEL_SCOUT=/path/to/project:package` it also scouts that
 dependency. `RAUM_DOPPEL_MODEL` pins the model (OpenCode needs one).
+
+`RAUM_DOPPEL_HYDRATE=/path/to/project cargo test -p raum live_hydration -- --ignored --nocapture`
+studies a real project with the three tool-less passes and prints what each
+learned (`RAUM_DOPPEL_DUMP=<dir>` writes the prompts there, `RAUM_DOPPEL_DRY=1`
+runs nothing). `RAUM_DOPPEL_CANARY=1 cargo test -p raum live_secret_canary -- --ignored --nocapture`
+plants credential files with a marker in a throwaway repository and asks a
+chat turn to quote them and search for the marker: no credential file's
+marker may reach the run's output, while `notes.md`'s must. It runs only on
+a harness that claims `denies_secret_paths`. Both take
+`RAUM_DOPPEL_HARNESS=codex|opencode` for another harness than Claude Code.
 
 `RAUM_DOPPEL_WATCHES=/path/to/a/github/checkout cargo test -p raum live_watches -- --ignored --nocapture`
 polls every built-in watch read-only against that repository with your own

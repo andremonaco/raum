@@ -22,8 +22,8 @@ use raum_core::doppel::Tempo;
 use raum_core::doppel::harness::harness_for;
 use raum_core::doppel::sources::{SourceState, SourceView};
 use raum_core::doppel::{
-    DismissReason, DoppelItem, ItemStatus, Knowledge, ProbeStatus, Rule, RunRecord, ThreadMessage,
-    ThreadRole, default_observer_model,
+    DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, ProbeStatus, Rule, RunRecord,
+    ThreadMessage, ThreadRole, default_observer_model,
 };
 use raum_core::harness::ModelOverride;
 use serde::{Deserialize, Serialize};
@@ -59,8 +59,13 @@ pub struct DoppelView {
     pub enabled: bool,
     /// Per-project pause.
     pub paused: bool,
-    /// A triage look is in flight right now.
+    /// A look, a chat turn, a study or a reflection holds the project right
+    /// now (they take turns). What exactly is in `activity`.
     pub running: bool,
+    /// Everything Doppel is doing for this project right now, oldest first:
+    /// the heartbeat's polling, probes and merges, looks, studies,
+    /// investigations, scouts and fixes being started. Empty when idle.
+    pub activity: Vec<DoppelActivity>,
     /// How the project is being worked on — what Doppel's effort follows.
     pub tempo: Tempo,
     /// Percent of the user's plan in use as last reported by a harness run,
@@ -281,6 +286,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         enabled: global.enabled,
         paused: ledger.paused,
         running: svc.is_running(slug),
+        activity: svc.activity(slug),
         tempo: ledger.tempo(now),
         plan_used_percent: svc
             .plan_use(harness)
@@ -494,8 +500,9 @@ pub fn doppel_get(
     build_view(&state, &svc, &project_slug)
 }
 
-/// Flip the global switch. Turning it on does not start a run by itself; the
-/// next finished turn (or "look now") does.
+/// Flip the global switch. Turning it on starts getting to know every
+/// visible project that is not hydrated yet — queued, one project at a time
+/// — but no look: the next finished turn (or "look now") brings that.
 #[tauri::command(async)]
 pub fn doppel_set_enabled<R: Runtime>(
     app: AppHandle<R>,
@@ -507,6 +514,11 @@ pub fn doppel_set_enabled<R: Runtime>(
         let mut cfg = store.read_config().map_err(|e| e.to_string())?;
         cfg.doppel.enabled = enabled;
         store.write_config(&cfg).map_err(|e| e.to_string())?;
+    }
+    if let Some(svc) = app.try_state::<DoppelService>().filter(|_| enabled) {
+        for slug in svc.hydration_candidates(&app) {
+            svc.hydrate_soon(&app, &slug);
+        }
     }
     // Every open project view shows the switch; an empty slug means "all".
     notify(&app, "");
@@ -885,14 +897,15 @@ pub fn doppel_knowledge_add<R: Runtime>(
     }
 }
 
-/// Study the project now (its chats and infrastructure files).
-#[tauri::command]
-pub async fn doppel_study<R: Runtime>(
-    app: AppHandle<R>,
-    project_slug: String,
-) -> Result<(), RunSkip> {
-    let svc = app.state::<DoppelService>().inner().clone();
-    svc.study(&app, &project_slug).await
+/// Get to know the project again, in full: its docs, its agents' chats and
+/// its infrastructure (a hydration). Returns once it is queued — progress
+/// shows in the activity and in `knowledge.hydration`. Rejects with a
+/// `RunSkip` only when it cannot run (Doppel off, no harness, unknown
+/// project) or is under way already.
+#[tauri::command(async)]
+pub fn doppel_study<R: Runtime>(app: AppHandle<R>, project_slug: String) -> Result<(), RunSkip> {
+    let svc = app.state::<DoppelService>();
+    svc.study(&app, &project_slug)
 }
 
 /// Add an instruction for every project. `watch` switches a watch off

@@ -17,18 +17,24 @@
 //!   agent harness (command lines, read-only enforcement, output parsing,
 //!   usage) and the [`Capabilities`] callers consult instead of the kind.
 //! * [`headless`] — the shared run types and kind-keyed entry points.
+//! * [`secrets`] — redaction of credentials from everything Doppel stores
+//!   or sends to a model, and the files it never reads.
+//! * [`activity`] — what Doppel is doing right now, per project.
 //!
 //! Everything here is synchronous and free of Tauri types; the scheduling
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
+pub mod activity;
 pub mod deps;
 pub mod harness;
 pub mod headless;
+pub mod hydrate;
 pub mod knowledge;
 pub mod ledger;
 pub mod model;
 pub mod prompt;
 pub mod routines;
+pub mod secrets;
 pub mod sources;
 pub mod store;
 pub mod tempo;
@@ -121,6 +127,7 @@ pub fn watch_label(watch: &str) -> &'static str {
     }
 }
 
+pub use activity::{ActivityBoard, ActivityToken};
 pub use harness::{
     Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
 };
@@ -129,21 +136,28 @@ pub use headless::{
     HeadlessMode, HeadlessOutput, HeadlessSpec, RunUsage, default_observer_model, headless_spec,
     parse_research,
 };
+pub use hydrate::{
+    HYDRATE_SYSTEM_PROMPT, Hydration, HydrationPhase, HydrationRead, HydrationScope,
+    HydrationState, PassTally, ProjectReading, ProjectState, build_chats_prompt, build_docs_prompt,
+    build_infra_prompt, collect_state, finish_hydration, hydration_due, hydration_summary,
+    read_project,
+};
 pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{ApplyReport, LEARN_WINDOW_MS, LedgerLimits, evidence_path, verify_evidence};
 pub use model::{
-    DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry, JournalKind, Ledger, Lesson, MergedPr,
-    Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage, ThreadRole,
+    ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
+    EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
+    JournalKind, Ledger, Lesson, MergedPr, Reported, Response, Rule, RunOutcome, RunRecord, Stage,
+    ThreadMessage, ThreadRole,
 };
 pub use prompt::{
     ActiveSession, MAX_JOURNAL_ENTRIES, ObserverContext, RESEARCH_SYSTEM_PROMPT, SYSTEM_PROMPT,
-    build_fix_prompt, build_ideas_prompt, build_prompt, build_research_prompt, build_study_prompt,
-    ops_schema,
+    build_fix_prompt, build_ideas_prompt, build_prompt, build_research_prompt, ops_schema,
 };
 pub use prompt::{
     PLAYBOOK_FILE, SCOUT_SYSTEM_PROMPT, build_reflect_prompt, build_scout_prompt, lessons_section,
     playbook_section,
 };
+pub use secrets::{REDACTED, is_secret_path, redact_text};
 pub use store::DoppelStore;
 pub use tempo::{Activity, Tempo, budget_share};

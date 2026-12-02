@@ -1,17 +1,20 @@
 //! OpenCode: `opencode run`, prompt on stdin, JSON events, on a raum-owned
 //! agent ([`InlineAgent`]): everything denied, then exactly the reading
-//! (and, online, web) tools the run needs. OpenCode's built-in `plan` agent
+//! (and, online, web) tools the run needs, `read` without the credential
+//! files. OpenCode's built-in `plan` agent
 //! is not read-only — see [`crate::harness::opencode_agent`].
 
 use serde_json::Value;
 
 use super::{
-    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops, json_lines,
-    schema_contract,
+    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops,
+    json_lines, schema_contract,
 };
 use crate::agent::AgentKind;
+use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
+use crate::doppel::secrets::SECRET_PATH_GLOBS;
 use crate::harness::ModelOverride;
 use crate::harness::opencode_agent::InlineAgent;
 
@@ -36,6 +39,9 @@ impl HeadlessHarness for OpenCode {
             web_fetch: true,
             read_only: ReadOnly::ToolAllowList,
             reads_repo: true,
+            // `read` is denied the credential files, but `grep` cannot be
+            // narrowed by path: see `secret_read_patterns`.
+            denies_secret_paths: false,
             // `OPENCODE_DB=:memory:`.
             ephemeral: true,
             reports_plan_use: false,
@@ -100,7 +106,7 @@ impl HeadlessHarness for OpenCode {
             env,
             files: Vec::new(),
             last_message_file: None,
-            reads_repo: !run.scout(),
+            reads_repo: run.reads_project(),
             model: model.unwrap_or_default(),
         }
     }
@@ -148,23 +154,126 @@ impl HeadlessHarness for OpenCode {
     fn fix_flags(&self, _own: Option<&str>, _git_dir: Option<&str>) -> Option<String> {
         None
     }
+
+    /// Permissions come from config, not flags: these select the role's
+    /// raum-owned agent ([`gate_agent`]), which [`Self::gate_command`]
+    /// defines for the run.
+    fn gate_flags(&self, role: GateRole) -> &'static str {
+        match role {
+            GateRole::Ship => "--agent raum-gate-ship",
+            GateRole::Review => "--agent raum-gate-review",
+        }
+    }
+
+    /// `env <agent config> opencode run <flags> '<prompt + contract>'` with
+    /// the built-in flags. The user's own flags are their own posture and
+    /// run without raum's agent.
+    fn gate_command(&self, run: &GateRun<'_>) -> String {
+        let agent = if run.custom_flags().is_none() {
+            format!("{} ", gate_agent(run.role).shell_env())
+        } else {
+            String::new()
+        };
+        format!(
+            "{agent}opencode run{} {}",
+            run.flags_for(self),
+            run.prompt_with_contract()
+        )
+    }
 }
 
-/// The run's [`AGENT`]: reading tools unless it is a scout, the web when it
-/// is online, nothing else.
+/// The raum-owned agent of a review-gate `role`, the same permissions the
+/// other harnesses get from their `gate_flags`: everything denied, then
+///
+/// * **Ship** — read and edit files, run `git` and `gh`, never
+///   `gh pr merge`;
+/// * **Review** — read files and run `git log/diff/show/status` and
+///   `gh pr view/diff`.
+#[must_use]
+pub fn gate_agent(role: GateRole) -> InlineAgent {
+    const READ: [&str; 4] = ["read", "grep", "glob", "list"];
+    match role {
+        GateRole::Ship => InlineAgent::new(
+            "raum-gate-ship",
+            "raum review gate: ship the pull request, never merge it",
+            &[&READ[..], &["edit"]].concat(),
+        )
+        .allow_matching("bash", &["git *", "gh *"], &["gh pr merge*"]),
+        GateRole::Review => InlineAgent::new(
+            "raum-gate-review",
+            "raum review gate: read-only review",
+            &READ,
+        )
+        .allow_matching(
+            "bash",
+            &[
+                "git log*",
+                "git diff*",
+                "git show*",
+                "git status*",
+                "gh pr view*",
+                "gh pr diff*",
+            ],
+            &[],
+        ),
+    }
+}
+
+/// The run's [`AGENT`]: reading tools when it may read the project — `read`
+/// without the credential files ([`secret_read_patterns`]) — the web when it
+/// is online, nothing else. A digest gets neither, so its rules are deny-all
+/// and nothing more.
 fn agent(run: &RunRequest<'_>, system_prompt: Option<&str>) -> InlineAgent {
     let mut tools: Vec<&str> = Vec::new();
-    if !run.scout() {
+    if run.reads_project() {
         tools.extend(["read", "grep", "glob", "list"]);
     }
     if run.online() {
         tools.extend(["webfetch", "websearch"]);
     }
-    let agent = InlineAgent::new(AGENT, "raum Doppel: unattended and read-only", &tools);
+    let mut agent = InlineAgent::new(AGENT, "raum Doppel: unattended and read-only", &tools);
+    if run.reads_project() {
+        let secrets = secret_read_patterns();
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        agent = agent.allow_matching("read", &["*"], &secrets);
+    }
     match system_prompt {
         Some(prompt) => agent.with_prompt(prompt),
         None => agent,
     }
+}
+
+/// [`SECRET_PATH_GLOBS`] as OpenCode `read` patterns.
+///
+/// OpenCode matches a `read` rule against the file's path relative to the
+/// git worktree (`app/.env`; the absolute path before 1.14.45), and its `*`
+/// also matches `/`. So `**/.env` becomes `.env` (at the top) and `*/.env`
+/// (anywhere below, or absolute), a pattern that starts with `*` already
+/// matches at any depth, and a trailing `/**` becomes `/*`. The home-directory
+/// globs are left out: a file outside the project is an
+/// `external_directory` access, which the agent's deny-all refuses whatever
+/// the path.
+///
+/// Only `read` can be narrowed by path. OpenCode matches a `grep` rule
+/// against the search regex and a `glob` rule against the glob, and neither
+/// tool consults the `read` rules, so `grep` can still print the lines of a
+/// credential file ripgrep does not skip (one `.gitignore` does not list);
+/// hence [`Capabilities::denies_secret_paths`] is `false` here.
+fn secret_read_patterns() -> Vec<String> {
+    let mut out = Vec::new();
+    for glob in SECRET_PATH_GLOBS {
+        let Some(rest) = glob.strip_prefix("**/") else {
+            continue;
+        };
+        let rest = rest
+            .strip_suffix("/**")
+            .map_or_else(|| rest.to_string(), |dir| format!("{dir}/*"));
+        if !rest.starts_with('*') {
+            out.push(format!("*/{rest}"));
+        }
+        out.push(rest);
+    }
+    out
 }
 
 /// Concatenate the assistant text parts of `opencode run --format json`
@@ -207,7 +316,9 @@ mod tests {
     use crate::doppel::headless::HeadlessMode;
     use crate::doppel::prompt::ops_schema;
 
-    fn agent_permission(spec: &HeadlessSpec) -> Vec<(String, String)> {
+    /// The agent's rules in order: a tool and its action, or its
+    /// `{pattern: action}` object.
+    fn agent_permission(spec: &HeadlessSpec) -> Vec<(String, Value)> {
         let content = &spec
             .env
             .iter()
@@ -219,8 +330,44 @@ mod tests {
             .as_object()
             .unwrap()
             .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// The `{pattern: action}` rules of `tool`, in order.
+    fn tool_rules(spec: &HeadlessSpec, tool: &str) -> Vec<(String, String)> {
+        let rules = agent_permission(spec);
+        let (_, value) = rules.iter().find(|(t, _)| t == tool).expect("tool rules");
+        value
+            .as_object()
+            .expect("an object of patterns")
+            .iter()
             .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
             .collect()
+    }
+
+    /// OpenCode's wildcard match (`util/wildcard.ts`): `*` is any run of
+    /// characters, `/` included, `?` any one, the rest literal, anchored.
+    fn wildcard(pattern: &str, input: &str) -> bool {
+        let mut re = String::from("^");
+        for c in pattern.chars() {
+            match c {
+                '*' => re.push_str(".*"),
+                '?' => re.push('.'),
+                _ => re.push_str(&regex::escape(&c.to_string())),
+            }
+        }
+        re.push('$');
+        regex::Regex::new(&re).unwrap().is_match(input)
+    }
+
+    /// OpenCode's verdict on reading `path`: the last matching rule.
+    fn may_read(spec: &HeadlessSpec, path: &str) -> bool {
+        tool_rules(spec, "read")
+            .iter()
+            .rev()
+            .find(|(pattern, _)| wildcard(pattern, path))
+            .is_some_and(|(_, action)| action == "allow")
     }
 
     fn spec(mode: HeadlessMode<'_>) -> HeadlessSpec {
@@ -234,17 +381,24 @@ mod tests {
         })
     }
 
+    /// The tools the agent allows after its deny-all: allowed outright, or
+    /// allowed by default with some inputs denied.
     fn allowed(spec: &HeadlessSpec) -> Vec<String> {
         let rules = agent_permission(spec);
         assert_eq!(
             rules.first().map(|(k, v)| (k.as_str(), v.as_str())),
-            Some(("*", "deny")),
+            Some(("*", Some("deny"))),
             "deny-all first: OpenCode rules are last-match-wins"
         );
         rules
             .into_iter()
             .skip(1)
-            .inspect(|(_, action)| assert_eq!(action, "allow"))
+            .inspect(|(tool, action)| {
+                let default = action
+                    .as_str()
+                    .or_else(|| action.get("*").and_then(Value::as_str));
+                assert_eq!(default, Some("allow"), "{tool}");
+            })
             .map(|(tool, _)| tool)
             .collect()
     }
@@ -267,7 +421,17 @@ mod tests {
             allowed(&research),
             ["read", "grep", "glob", "list", "webfetch", "websearch"]
         );
-        for s in [&look, &scout, &research] {
+
+        // A digest: deny-all and nothing allowed, in the empty directory,
+        // the answer contract in the message.
+        let digest = spec(HeadlessMode::Digest { schema: &schema });
+        assert!(allowed(&digest).is_empty());
+        assert_eq!(digest.cwd, Path::new("/state/doppel/p"));
+        assert!(!digest.reads_repo);
+        assert!(digest.stdin.as_deref().unwrap().contains("JSON Schema"));
+        assert!(!digest.stdin.as_deref().unwrap().contains("web fetch"));
+
+        for s in [&look, &scout, &research, &digest] {
             for writer in [
                 "bash",
                 "edit",
@@ -278,6 +442,62 @@ mod tests {
             ] {
                 assert!(!allowed(s).iter().any(|t| t == writer), "{writer}");
             }
+        }
+    }
+
+    /// A run that reads the project may read anything but the credential
+    /// files, by OpenCode's own matching: worktree-relative paths, and the
+    /// absolute paths versions before 1.14.45 matched against.
+    #[test]
+    fn read_is_denied_the_credential_files() {
+        let schema = ops_schema();
+        for s in [
+            spec(HeadlessMode::Triage { schema: &schema }),
+            spec(HeadlessMode::Research),
+        ] {
+            let read = tool_rules(&s, "read");
+            assert_eq!(read[0], ("*".to_string(), "allow".to_string()));
+            assert!(read[1..].iter().all(|(_, action)| action == "deny"));
+            for path in [
+                ".env",
+                "app/.env",
+                ".env.production",
+                "web/.env.local",
+                "certs/server.pem",
+                "keys/id_ed25519",
+                ".npmrc",
+                "infra/prod.tfvars",
+                "terraform.tfstate",
+                "gcp/credentials.json",
+                "config/secrets.yml",
+                ".ssh/id_rsa",
+                "deploy/.kube/config",
+                ".docker/config.json",
+                "/repo/.env",
+                "/repo/app/.aws/credentials",
+            ] {
+                assert!(!may_read(&s, path), "{path} is readable");
+            }
+            for path in [
+                "README.md",
+                "src/main.rs",
+                "src/credentials.ts",
+                "crates/core/src/secrets.rs",
+                "docs/environment.md",
+                "/repo/notes.md",
+            ] {
+                assert!(may_read(&s, path), "{path} is denied");
+            }
+            // `grep` and `glob` cannot be narrowed by path (their patterns
+            // are the regex and the glob), so the capability stays off.
+            assert!(!OpenCode.capabilities().denies_secret_paths);
+        }
+        // Nothing to deny where nothing is read.
+        for s in [
+            spec(HeadlessMode::Scout { schema: &schema }),
+            spec(HeadlessMode::Digest { schema: &schema }),
+        ] {
+            assert!(!agent_permission(&s).iter().any(|(t, _)| t == "read"));
         }
     }
 

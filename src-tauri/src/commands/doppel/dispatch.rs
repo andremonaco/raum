@@ -15,7 +15,7 @@ use raum_core::agent::AgentKind;
 use raum_core::config::{Autonomy, Config, DoppelConfig};
 use raum_core::doppel::harness::harness_for;
 use raum_core::doppel::{
-    DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole, build_fix_prompt,
+    ActivityKind, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole, build_fix_prompt,
 };
 use raum_core::harness::ModelOverride;
 use serde::Serialize;
@@ -23,7 +23,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tracing::{info, warn};
 
-use super::service::{DoppelService, now_ms, resolve_strong_harness};
+use super::service::{ActivityGuard, DoppelService, now_ms, resolve_strong_harness};
 use crate::commands::worktree::{WorktreeCreateOptions, worktree_create};
 use crate::state::AppHandleState;
 
@@ -199,6 +199,7 @@ pub(super) fn mark_fix_started(
     // A new attempt: its pull request is yet to come.
     item.pr = None;
     item.fix_branch = Some(started.branch.clone());
+    item.fix_worktree = Some(started.worktree_path.clone());
     item.dispatched_at_ms = now_ms;
     item.dispatch_auto = origin == FixOrigin::Auto;
     item.fix_failed_at_ms = 0;
@@ -246,7 +247,7 @@ pub async fn dispatch_fix<R: Runtime>(
     };
     let svc = app.state::<DoppelService>().inner().clone();
     match start_fix(app, &svc, slug, item_id, origin).await {
-        Ok((started, harness)) => {
+        Ok((started, harness, activity)) => {
             svc.mutate(slug, |ledger, now| {
                 mark_fix_started(ledger, item_id, &started, harness, origin, now)
             });
@@ -260,7 +261,9 @@ pub async fn dispatch_fix<R: Runtime>(
                 }
             };
             svc.post(slug, ThreadRole::Event, &line, Some(item_id));
-            super::notify(app, slug);
+            // Ended only now that the item is claimed, so the card never
+            // reads as idle in between. Ending it tells the frontend.
+            drop(activity);
             let event = FixStartedEvent {
                 project_slug: slug,
                 item_id,
@@ -340,13 +343,16 @@ pub async fn dispatch_fix<R: Runtime>(
     }
 }
 
+/// Gates, worktree and session. Once every gate has passed, the fix shows
+/// as being started; the returned guard keeps it so until the caller has
+/// recorded the claim.
 async fn start_fix<R: Runtime>(
     app: &AppHandle<R>,
     svc: &DoppelService,
     slug: &str,
     item_id: &str,
     origin: FixOrigin,
-) -> Result<(DoppelFixStarted, AgentKind), FixError> {
+) -> Result<(DoppelFixStarted, AgentKind, ActivityGuard<R>), FixError> {
     // The settings in force for this project (its own `[doppel]` and the
     // repository's may only lower what Doppel does), and the user's own
     // harness flags.
@@ -380,6 +386,14 @@ async fn start_fix<R: Runtime>(
         }
     }
     let job = plan_fix(&ledger, item_id, harness, cfg, now).map_err(FixError::Refused)?;
+    let activity = svc.begin_activity(
+        app,
+        slug,
+        ActivityKind::StartingFix,
+        Some(item_id),
+        None,
+        origin == FixOrigin::Auto,
+    );
 
     let options = WorktreeCreateOptions {
         create_branch: true,
@@ -437,6 +451,7 @@ async fn start_fix<R: Runtime>(
             branch: created.branch,
         },
         job.harness,
+        activity,
     ))
 }
 
@@ -616,6 +631,9 @@ mod tests {
         let mut it = item("aa0001", "x");
         it.recommended = Some(EscalationMode::Fix);
         it.fix_failed_at_ms = 5;
+        // A previous attempt's worktree is replaced by the new one.
+        it.fix_branch = Some("ada/doppel/x-0000-aa0001".into());
+        it.fix_worktree = Some("/old-wt".into());
         it.pr = Some(raum_core::doppel::FixPr {
             number: 3,
             state: "closed".into(),
@@ -640,6 +658,8 @@ mod tests {
         assert!(i.dispatched && i.dispatch_auto);
         assert_eq!(i.claimed_by.as_deref(), Some("raum-codex-1"));
         assert_eq!(i.fix_branch.as_deref(), Some("ada/doppel/x-0001-aa0001"));
+        // Where to find the work once the session is gone.
+        assert_eq!(i.fix_worktree.as_deref(), Some("/wt"));
         assert_eq!((i.dispatched_at_ms, i.fix_failed_at_ms), (42, 0));
         assert_eq!((i.pr.clone(), i.recommended), (None, None));
         assert!(!mark_fix_started(

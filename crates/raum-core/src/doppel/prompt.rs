@@ -15,11 +15,12 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
-use super::knowledge::ProbeStatus;
+use super::knowledge::{Knowledge, KnownFact, ProbeStatus};
 use super::ledger::claim_marker;
 use super::model::{
     DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Response, ThreadMessage, ThreadRole,
 };
+use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
 /// Backstop on the rendered prompt (~25k tokens). Also keeps the OpenCode
@@ -190,7 +191,7 @@ what this says about what they want from you, and keep your list of lessons true
     if !said.is_empty() {
         p.push_str("\n# What they wrote to you (oldest first)\n");
         for m in said {
-            let _ = writeln!(p, "- {}", one_line(&m.text, MAX_THREAD_TEXT_CHARS));
+            let _ = writeln!(p, "- {}", thread_text(&m.text));
         }
     }
     if !prompts.is_empty() {
@@ -316,7 +317,7 @@ pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
         p.push('\n');
     }
 
-    render_knowledge(&mut p, ctx.ledger);
+    render_knowledge(&mut p, &ctx.ledger.knowledge, KNOWLEDGE_CHARS, &[]);
 
     p.push_str("# Ledger (what nobody is handling)\n");
     let live: Vec<_> = ctx
@@ -470,7 +471,7 @@ pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
                 ThreadRole::Doppel => "you",
                 ThreadRole::Event => "event",
             };
-            let _ = writeln!(p, "- {who}: {}", one_line(&m.text, MAX_THREAD_TEXT_CHARS));
+            let _ = writeln!(p, "- {who}: {}", thread_text(&m.text));
         }
     }
 
@@ -582,88 +583,69 @@ stronger agent) and say so.\n",
     p
 }
 
-/// What Doppel knows about the project and what it observes it with.
-fn render_knowledge(p: &mut String, ledger: &Ledger) {
-    let k = &ledger.knowledge;
+/// Characters of knowledge a look, a chat turn or a scout is shown. With
+/// [`super::knowledge::MAX_FACTS`] facts of up to 240 characters the whole
+/// store would not fit beside everything else a look carries.
+pub(crate) const KNOWLEDGE_CHARS: usize = 12_000;
+
+/// What Doppel knows about the project and what it observes it with,
+/// within `budget` characters. Probes come first, then the facts of
+/// `first` topics, then how the project is operated, what it is, anything
+/// else, and what was worked on last — so what is cut when the store is
+/// larger than the budget is the history, never how the project runs.
+pub(crate) fn render_knowledge(p: &mut String, k: &Knowledge, budget: usize, first: &[&str]) {
+    use super::knowledge::{HISTORY_TOPICS, OPERATIONS_TOPICS, PROJECT_TOPICS};
     if k.facts.is_empty() && k.probes.is_empty() {
         return;
     }
-    p.push_str("# What you know about this project\n");
-    for fact in &k.facts {
-        let _ = writeln!(p, "- [{}] ({}) {}", fact.id, fact.topic, fact.text);
-    }
+    let rank = |topic: &str| {
+        if first.contains(&topic) {
+            0
+        } else if OPERATIONS_TOPICS.contains(&topic) {
+            1
+        } else if PROJECT_TOPICS.contains(&topic) {
+            2
+        } else if HISTORY_TOPICS.contains(&topic) {
+            4
+        } else {
+            3
+        }
+    };
+    let mut facts: Vec<&KnownFact> = k.facts.iter().collect();
+    // Stable: within a rank, in the order they were learned.
+    facts.sort_by_key(|f| rank(&f.topic));
+
+    let mut lines: Vec<String> = Vec::with_capacity(k.probes.len() + facts.len());
     for probe in &k.probes {
         let state = match probe.status {
             ProbeStatus::Allowed => "you run it every heartbeat",
             ProbeStatus::Proposed => "proposed, waiting for the developer",
             ProbeStatus::Denied => "the developer said no — do not propose it again",
         };
-        let _ = writeln!(
-            p,
+        lines.push(format!(
             "- probe `{}` — {} ({state})",
             probe.command, probe.purpose
-        );
+        ));
+    }
+    for fact in facts {
+        lines.push(format!("- [{}] ({}) {}", fact.id, fact.topic, fact.text));
+    }
+    let header = "# What you know about this project\n";
+    let mut used = header.chars().count();
+    p.push_str(header);
+    let total = lines.len();
+    for (shown, line) in lines.into_iter().enumerate() {
+        let cost = line.chars().count() + 1;
+        // Room is kept for the line saying how much was left out.
+        if used + cost + 40 > budget {
+            let _ = writeln!(p, "- ({} more not shown)", total - shown);
+            break;
+        }
+        used += cost;
+        p.push_str(&line);
+        p.push('\n');
     }
     p.push('\n');
-}
-
-/// Brief for a study pass: Doppel learns how the project is operated from
-/// what was run in its sessions and from the infrastructure files in the
-/// repository. The answer uses the normal ops schema (`know`, `probe`).
-pub fn build_study_prompt(
-    project_name: &str,
-    project_root: &str,
-    ledger: &Ledger,
-    ops_commands: &[(String, usize)],
-    infra_files: &[String],
-    can_read_repo: bool,
-) -> String {
-    let mut p = format!(
-        "# Project\n{project_name} — {project_root}\n\n\
-You are getting to know this project so you can keep an eye on it once it is running. Work \
-out WHERE and HOW it is deployed and operated.\n\n"
-    );
-    render_knowledge(&mut p, ledger);
-    p.push_str("# Operations commands run in this project's sessions (most frequent first)\n");
-    if ops_commands.is_empty() {
-        p.push_str("(none found)\n");
-    }
-    for (command, count) in ops_commands {
-        let _ = writeln!(p, "- {count}× {command}");
-    }
-    p.push_str("\n# Infrastructure files in the repository\n");
-    if infra_files.is_empty() {
-        p.push_str("(none found)\n");
-    }
-    for file in infra_files {
-        let _ = writeln!(p, "- {file}");
-    }
-    let _ = write!(
-        p,
-        "\n# Your job\n\
-Return `reply: null` and `ops` containing only `know`, `forget` and `probe` operations.\n\
-- `know` — one durable fact per op: the platform and region, the app / service / cluster / \
-namespace names, the command that deploys, the URL it is served at, the CI workflow that \
-ships it, the services it depends on. Needs `note` (one factual sentence) and `kind` \
-(`deploy`, `command`, `service`, `url`, `environment` or `note`). At most 8. Never record \
-secrets, tokens or anything you are guessing.\n\
-- `probe` — a READ-ONLY command to run on every heartbeat to see whether the running system \
-is healthy. Needs `prompt` (the exact command — one program, concrete names taken from the \
-evidence above, no pipes, no shell syntax, nothing that writes, deploys, streams or prints \
-secrets) and `note` (what it tells you). At most 3, and only for infrastructure the evidence \
-shows this project really uses.\n\
-- `forget` — a fact listed above that the evidence contradicts. Needs `id`.\n\
-Set every field you do not use to null.{}\n\
-If the evidence does not show how this project is deployed, return {{\"reply\": null, \
-\"ops\": []}}. Do not invent infrastructure.\n",
-        if can_read_repo {
-            " You may read the listed infrastructure files with your read-only tools to get \
-names right."
-        } else {
-            ""
-        }
-    );
-    p
 }
 
 /// System prompt of a research scout.
@@ -702,7 +684,7 @@ file{} use it.\n\n# How the project uses it\n",
         p.push_str(&clip_chars(usage, 6000));
         p.push('\n');
     }
-    render_knowledge(&mut p, ledger);
+    render_knowledge(&mut p, &ledger.knowledge, KNOWLEDGE_CHARS, &[]);
     p.push_str(&lessons_section(ledger));
     let remembered: Vec<&str> = ledger
         .memory
@@ -911,6 +893,14 @@ fn clip_chars(s: &str, max: usize) -> String {
 
 fn one_line(s: &str, max: usize) -> String {
     clip_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+/// A thread message as a prompt shows it. The thread keeps what the user
+/// typed — it is what they see — so a key pasted into a chat would reach the
+/// model verbatim; it is redacted here, before it is cut, so a cut cannot
+/// leave half of it readable.
+fn thread_text(text: &str) -> String {
+    one_line(&redact_text(text), MAX_THREAD_TEXT_CHARS)
 }
 
 fn indent(s: &str) -> String {
@@ -1132,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn knowledge_and_probes_are_shown_and_the_study_prompt_lists_the_evidence() {
+    fn knowledge_and_probes_are_shown() {
         use crate::doppel::knowledge::{Knowledge, KnownFact, Probe};
         let ledger = Ledger {
             knowledge: Knowledge {
@@ -1156,7 +1146,7 @@ mod tests {
                         ..Probe::default()
                     },
                 ],
-                last_study_ms: 0,
+                ..Knowledge::default()
             },
             ..Ledger::default()
         };
@@ -1167,23 +1157,62 @@ mod tests {
         ));
         assert!(p.contains("the developer said no — do not propose it again"));
         assert!(p.contains("- `probe` — one READ-ONLY command"));
+    }
 
-        let study = build_study_prompt(
-            "raum",
-            "/repo",
-            &ledger,
-            &[("fly deploy -a raum-web".to_string(), 4)],
-            &["fly.toml".to_string(), ".github/workflows/".to_string()],
-            true,
-        );
-        assert!(study.contains("- 4× fly deploy -a raum-web"));
-        assert!(study.contains("- fly.toml\n- .github/workflows/"));
-        assert!(study.contains("Deployed to Fly.io as raum-web"));
-        assert!(study.contains("Do not invent infrastructure."));
-        // Nothing known and nothing found still renders.
-        let empty = build_study_prompt("x", "/x", &Ledger::default(), &[], &[], false);
-        assert_eq!(empty.matches("(none found)").count(), 2);
-        assert!(!empty.contains("read-only tools"));
+    #[test]
+    fn knowledge_beyond_its_budget_drops_history_before_operations() {
+        use crate::doppel::knowledge::{Knowledge, KnownFact, Probe};
+        let fact = |n: usize, topic: &str| KnownFact {
+            id: format!("f{n:05}"),
+            topic: topic.into(),
+            text: format!("{topic} fact number {n} {}", "x".repeat(150)),
+            at_ms: u64::try_from(n).unwrap(),
+        };
+        // History learned first, operations last: order of learning does
+        // not decide what survives the cut.
+        let mut facts: Vec<KnownFact> = (0..40).map(|n| fact(n, "history")).collect();
+        facts.extend((40..60).map(|n| fact(n, "stack")));
+        facts.extend((60..80).map(|n| fact(n, "deploy")));
+        let k = Knowledge {
+            facts,
+            probes: vec![Probe {
+                command: "fly status -a shop".into(),
+                purpose: "health".into(),
+                status: ProbeStatus::Allowed,
+                ..Probe::default()
+            }],
+            ..Knowledge::default()
+        };
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &[]);
+        assert!(p.chars().count() <= 8_000);
+        assert!(p.contains("fly status -a shop"));
+        assert!(p.contains("(deploy) deploy fact number 79"));
+        assert!(p.contains("(stack) stack fact number 40"));
+        assert!(!p.contains("(history)"));
+        assert!(p.contains("more not shown)"));
+
+        // A pass about history asks for its own topic first.
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &["history"]);
+        assert!(p.contains("(history) history fact number 0"));
+
+        // The largest store still leaves a look far inside its limit.
+        let full = Ledger {
+            knowledge: Knowledge {
+                facts: (0..crate::doppel::knowledge::MAX_FACTS)
+                    .map(|n| KnownFact {
+                        text: "y".repeat(240),
+                        ..fact(n, "deploy")
+                    })
+                    .collect(),
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        let mut p = String::new();
+        render_knowledge(&mut p, &full.knowledge, KNOWLEDGE_CHARS, &[]);
+        assert!(p.chars().count() <= KNOWLEDGE_CHARS);
     }
 
     #[test]
@@ -1258,6 +1287,31 @@ mod tests {
         assert!(p.contains("Needs `id` and `mode` (`research`)"));
         assert!(!p.contains("`fix` = an agent changes code"));
         assert!(p.contains("Answer them in `reply`"));
+    }
+
+    #[test]
+    fn a_key_pasted_into_the_chat_never_reaches_a_prompt() {
+        let ledger = Ledger::default();
+        let key = "sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9";
+        let thread = [ThreadMessage {
+            seq: 1,
+            role: ThreadRole::User,
+            text: format!("here is the key: {key} — deploy with it"),
+            ..ThreadMessage::default()
+        }];
+        let mut c = ctx(&ledger, &[], &[]);
+        c.thread = &thread;
+        c.chat = true;
+        let look = build_prompt(&c);
+        assert!(look.contains("- developer: here is the key: [redacted] — deploy with it"));
+        let reflect = build_reflect_prompt("raum", &ledger, &thread, &[], 0);
+        assert!(reflect.contains("- here is the key: [redacted] — deploy with it"));
+        for p in [look, reflect] {
+            assert!(!p.contains("Qw8Er7") && !p.contains("sk-ant"));
+        }
+        // Redacted before it is cut: a cut inside the key leaves none of it.
+        let long = format!("{} {key}", "x".repeat(MAX_THREAD_TEXT_CHARS - 20));
+        assert!(!thread_text(&long).contains("sk-ant"));
     }
 
     #[test]

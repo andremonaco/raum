@@ -27,6 +27,10 @@
 //!     the messages. Tight 500 ms timeouts so a stalled server doesn't
 //!     hang the snap UI. Falls back to empty if the server is unreachable.
 //!   * Shell: never has prompts.
+//!
+//! [`project_sessions`] is the project-wide counterpart: every recent
+//! session of a project across all three harnesses, digested (typed
+//! prompts, closing message, shell commands) and redacted.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,6 +43,7 @@ mod claude;
 mod codex;
 mod conversation;
 mod opencode;
+mod sessions;
 
 #[cfg(test)]
 mod tests;
@@ -53,6 +58,7 @@ pub use conversation::{
     ConversationMessage, ConversationRole, read_conversation_from_disk, read_opencode_conversation,
 };
 pub use opencode::discover_opencode_session_id_via_cli;
+pub use sessions::{SessionDigest, SessionLimits, project_sessions};
 
 /// Hard cap on how long any per-harness lookup may take. The snap overlay
 /// blocks on this — anything longer than ~500 ms feels broken.
@@ -300,21 +306,9 @@ pub fn read_last_assistant_message(
 /// root and its worktrees), newest transcripts first, from at most
 /// `max_files` transcripts. Blocking.
 ///
-/// Claude Code only: its transcripts are grouped by directory, so "this
-/// project's chats" is a directory listing. Codex rollouts are grouped by
-/// date and would need every file opened to find a project's.
+/// Claude Code only; [`project_sessions`] reads every harness.
 pub fn project_shell_commands(cwds: &[PathBuf], home_dir: &Path, max_files: usize) -> Vec<String> {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = cwds
-        .iter()
-        .filter_map(|cwd| claude::encode_cwd_for_claude(cwd))
-        .map(|encoded| home_dir.join(".claude").join("projects").join(encoded))
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flat_map(|entries| entries.flatten())
-        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files
+    sessions::claude_session_files(cwds, home_dir, 0)
         .iter()
         .take(max_files)
         .flat_map(|(_, path)| activity::claude_shell_commands(path))

@@ -12,12 +12,11 @@
 //! ([`GateRole::Ship`] or [`GateRole::Review`]), not a harness feature. raum
 //! owns the instructions ([`SHIP_PROMPT`], [`REVIEW_PROMPT`]) and passes them
 //! as the prompt itself, so nothing depends on a slash command or skill that
-//! only one harness ships. What differs per harness is confined to two small
-//! tables here: the headless entry point ([`render_gate_command`]) and the
-//! permissions an unattended run needs ([`default_flags`]). Supporting another
-//! harness means one more arm in each. A harness that takes permissions from
-//! config rather than flags (OpenCode) gets a raum-owned agent per role: its
-//! default flags select it and its entry point defines it for the run.
+//! only one harness ships. What differs per harness is not here at all: the
+//! headless entry point and the permissions an unattended run needs belong to
+//! the harness contract ([`crate::doppel::harness`], `gate_command` and
+//! `gate_flags`), the same one Doppel runs on. Supporting another harness is
+//! one more impl there and nothing here.
 //!
 //! The verdict travels in-band, for the same reason: no harness-specific
 //! structured output. Every run is told to end with one marker line,
@@ -25,25 +24,23 @@
 //! marker is not a pass: a gate that opens when the reviewer forgot to answer
 //! is not a gate.
 
-use std::fmt::Write as _;
-
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentKind;
 use crate::config::{GateReviewer, GateRole};
-use crate::harness::launch::shell_single_quote;
-use crate::harness::opencode_agent::InlineAgent;
+use crate::doppel::harness::{GateRun, HARNESSES, harness_for};
 
 /// Prefix of the line a reviewer ends its reply with.
 pub const VERDICT_MARKER: &str = "RAUM_GATE:";
 
-/// Harnesses a reviewer can run on, in the order "automatic" prefers them.
-pub const GATE_HARNESSES: [AgentKind; 3] =
-    [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode];
+/// Harnesses a reviewer can run on, in the order "automatic" prefers them:
+/// every harness with a contract.
+pub fn gate_harnesses() -> impl Iterator<Item = AgentKind> {
+    HARNESSES.iter().map(|h| h.kind())
+}
 
-/// What every reviewer is told on top of its own prompt. Sent as an appended
-/// system prompt where the harness has one (so a custom slash-command prompt
-/// stays a bare slash command) and as a prompt suffix elsewhere.
+/// What every reviewer is told on top of its own prompt
+/// ([`GateRun::contract`]).
 pub const GATE_CONTRACT: &str = "You are running unattended as raum's automated pull-request \
 review gate. Nobody can answer questions, so never ask and never wait for input. Never merge \
 the pull request and never close it. Do not keep watching CI or the pull request once your \
@@ -141,74 +138,12 @@ pub fn reviewer_prompt(reviewer: &GateReviewer) -> &str {
     }
 }
 
-/// The permissions an unattended `role` needs on `harness`, as flags for its
-/// headless entry point. Least privilege for the job:
-///
-/// * **Ship** may edit, run `git` and `gh`, and reach the network to push —
-///   but not merge, and not run arbitrary commands.
-/// * **Review** only reads.
-///
-/// OpenCode takes its permissions from config, not flags: its flags select
-/// the role's raum-owned agent ([`opencode_agent`]), which
-/// [`render_gate_command`] defines for the run.
+/// raum's built-in permissions for an unattended `role` on `harness`; empty
+/// where the gate cannot run (the shell). See
+/// [`HeadlessHarness::gate_flags`](crate::doppel::harness::HeadlessHarness::gate_flags).
 #[must_use]
 pub fn default_flags(harness: AgentKind, role: GateRole) -> &'static str {
-    match (harness, role) {
-        (AgentKind::ClaudeCode, GateRole::Ship) => {
-            "--permission-mode acceptEdits --allowedTools \"Bash(git:*),Bash(gh:*)\" \
-             --disallowedTools \"Bash(gh pr merge:*)\""
-        }
-        (AgentKind::ClaudeCode, GateRole::Review) => {
-            "--allowedTools \"Bash(git log:*),Bash(git diff:*),Bash(git show:*),\
-             Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*)\" \
-             --disallowedTools \"Edit,Write,NotebookEdit\""
-        }
-        (AgentKind::Codex, GateRole::Ship) => {
-            "--sandbox workspace-write --add-dir {git-dir} \
-             -c sandbox_workspace_write.network_access=true"
-        }
-        (AgentKind::Codex, GateRole::Review) => "--sandbox read-only",
-        (AgentKind::OpenCode, GateRole::Ship) => "--agent raum-gate-ship",
-        (AgentKind::OpenCode, GateRole::Review) => "--agent raum-gate-review",
-        (AgentKind::Shell, _) => "",
-    }
-}
-
-/// The raum-owned OpenCode agent of `role`, the same permissions the other
-/// harnesses get from [`default_flags`]: everything denied, then
-///
-/// * **Ship** — read and edit files, run `git` and `gh`, never
-///   `gh pr merge`;
-/// * **Review** — read files and run `git log/diff/show/status` and
-///   `gh pr view/diff`.
-#[must_use]
-pub fn opencode_agent(role: GateRole) -> InlineAgent {
-    const READ: [&str; 4] = ["read", "grep", "glob", "list"];
-    match role {
-        GateRole::Ship => InlineAgent::new(
-            "raum-gate-ship",
-            "raum review gate: ship the pull request, never merge it",
-            &[&READ[..], &["edit"]].concat(),
-        )
-        .allow_matching("bash", &["git *", "gh *"], &["gh pr merge*"]),
-        GateRole::Review => InlineAgent::new(
-            "raum-gate-review",
-            "raum review gate: read-only review",
-            &READ,
-        )
-        .allow_matching(
-            "bash",
-            &[
-                "git log*",
-                "git diff*",
-                "git show*",
-                "git status*",
-                "gh pr view*",
-                "gh pr diff*",
-            ],
-            &[],
-        ),
-    }
+    harness_for(harness).map_or("", |h| h.gate_flags(role))
 }
 
 /// Decide which harness each reviewer runs on. An explicit choice stands
@@ -244,15 +179,8 @@ pub fn resolve_harnesses(
 
 /// The `sh -c` command line that runs `reviewer` headless on `harness`, or
 /// `None` when there is nothing to run (disabled, or the shell "harness").
-///
-/// * Claude Code — `claude -p '<prompt>' --append-system-prompt '<contract>' <flags>`
-/// * Codex — `codex exec <flags> '<prompt + contract>'`
-/// * OpenCode — `env <agent config> opencode run <flags> '<prompt + contract>'`
-///   with the built-in flags; custom flags run without raum's agent.
-///
-/// `flags` is spliced in unquoted on purpose: it is a shell string, exactly
-/// like the per-harness flags in Settings → Harnesses. Only `{git-dir}` is
-/// substituted in it, shell-quoted.
+/// What the line looks like is the harness's business:
+/// [`HeadlessHarness::gate_command`](crate::doppel::harness::HeadlessHarness::gate_command).
 #[must_use]
 pub fn render_gate_command(
     reviewer: &GateReviewer,
@@ -263,52 +191,13 @@ pub fn render_gate_command(
         return None;
     }
     let prompt = expand_prompt(reviewer_prompt(reviewer), vars);
-    let custom = reviewer
-        .flags
-        .as_deref()
-        .map(str::trim)
-        .filter(|f| !f.is_empty());
-    let flags = custom
-        .unwrap_or_else(|| default_flags(harness, reviewer.role))
-        .replace("{git-dir}", &shell_single_quote(vars.git_dir));
-    let with_contract = || shell_single_quote(&format!("{prompt}\n\n{GATE_CONTRACT}"));
-
-    let mut cmd = String::new();
-    match harness {
-        AgentKind::ClaudeCode => {
-            let _ = write!(
-                cmd,
-                "claude -p {} --append-system-prompt {}",
-                shell_single_quote(&prompt),
-                shell_single_quote(GATE_CONTRACT)
-            );
-            if !flags.is_empty() {
-                let _ = write!(cmd, " {flags}");
-            }
-        }
-        AgentKind::Codex => {
-            cmd.push_str("codex exec");
-            if !flags.is_empty() {
-                let _ = write!(cmd, " {flags}");
-            }
-            let _ = write!(cmd, " {}", with_contract());
-        }
-        AgentKind::OpenCode => {
-            // The built-in flags select the role's agent; define it for this
-            // run. Custom flags are the user's own posture and stand alone.
-            if custom.is_none() {
-                cmd.push_str(&opencode_agent(reviewer.role).shell_env());
-                cmd.push(' ');
-            }
-            cmd.push_str("opencode run");
-            if !flags.is_empty() {
-                let _ = write!(cmd, " {flags}");
-            }
-            let _ = write!(cmd, " {}", with_contract());
-        }
-        AgentKind::Shell => return None,
-    }
-    Some(cmd)
+    Some(harness_for(harness)?.gate_command(&GateRun {
+        role: reviewer.role,
+        prompt: &prompt,
+        contract: GATE_CONTRACT,
+        flags: reviewer.flags.as_deref(),
+        git_dir: vars.git_dir,
+    }))
 }
 
 /// Read the verdict out of a reviewer's transcript: the *last* marker line
@@ -335,6 +224,8 @@ pub fn parse_verdict(output: &str) -> Option<GateVerdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doppel::harness::opencode_gate_agent as opencode_agent;
+    use crate::harness::opencode_agent::InlineAgent;
 
     fn reviewer(role: GateRole, prompt: &str, flags: Option<&str>) -> GateReviewer {
         GateReviewer {
@@ -372,7 +263,7 @@ mod tests {
         for role in [GateRole::Ship, GateRole::Review] {
             let expected = expand_prompt(reviewer_prompt(&reviewer(role, "", None)), &VARS);
             let first_line = expected.lines().next().unwrap();
-            for harness in GATE_HARNESSES {
+            for harness in gate_harnesses() {
                 let cmd = render_gate_command(&reviewer(role, "", None), harness, &VARS).unwrap();
                 assert!(cmd.contains(first_line), "{harness:?} {role:?}: {cmd}");
                 assert!(cmd.contains("RAUM_GATE: PASS"), "{harness:?} {role:?}");

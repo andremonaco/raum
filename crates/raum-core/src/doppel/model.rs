@@ -181,6 +181,10 @@ pub struct DoppelItem {
     /// prefix included) — what its pull request is recognised by.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_branch: Option<String>,
+    /// The worktree that fix was started in, so the card can point at it
+    /// after its session is gone. Set and replaced with [`Self::fix_branch`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_worktree: Option<String>,
     /// The stage the custom watch or routine this came from declared (set
     /// by raum when the card is added). Built-in watches have theirs in
     /// [`DoppelItem::stage`].
@@ -477,11 +481,63 @@ pub enum RunOutcome {
     Failed,
 }
 
+/// What Doppel is busy with. One per in-flight piece of work: the face and
+/// the inbox say it, and a run records which of them it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// The heartbeat is polling the watches and the fixes' pull requests.
+    Watching,
+    /// Running the read-only probes the user allowed.
+    Probing,
+    /// Merging green Dependabot pull requests.
+    Merging,
+    /// A triage look.
+    Looking,
+    /// A triage look answering what the user wrote in the thread.
+    Answering,
+    /// Studying how the project is built, shipped and run.
+    Studying,
+    /// Thinking over how its reports were taken.
+    Reflecting,
+    /// A stronger agent investigating one item.
+    Researching,
+    /// The slow "how could this project be better" look.
+    Ideas,
+    /// Cheap online scouts researching the project's dependencies.
+    Scouting,
+    /// A fix's worktree and session are being created.
+    StartingFix,
+}
+
+/// One thing Doppel is doing right now. Lives in memory only (see
+/// [`crate::doppel::activity::ActivityBoard`]); after a restart nothing is
+/// in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoppelActivity {
+    pub kind: ActivityKind,
+    /// The item it is about: the one being researched or fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    /// Progress in a few words: the dependency being scouted, the probe
+    /// being run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Doppel started this on its own; the user did not ask for it.
+    pub auto: bool,
+    pub started_at_ms: u64,
+}
+
 /// One observer run, kept for the transparency footer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RunRecord {
     pub at_ms: u64,
+    /// What sort of run this was. `None` on runs recorded before this was;
+    /// the flags below still tell looks, studies, scouts and research apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ActivityKind>,
     /// `true` for a stronger-tier (research) run.
     pub strong: bool,
     /// `true` for a study of the project (not a look: it must neither
@@ -686,5 +742,101 @@ mod tests {
         // A risk raised by a planning watch is still worth interrupting for.
         assert!(item(ItemKind::Risk, Some("dependencies")).toastworthy());
         assert!(!item(ItemKind::Gap, Some("sessions")).toastworthy());
+    }
+
+    #[test]
+    fn records_from_before_activities_still_load() {
+        let run: RunRecord =
+            serde_json::from_str(r#"{"atMs":5,"study":true,"model":"m","outcome":"changed"}"#)
+                .unwrap();
+        assert_eq!((run.at_ms, run.kind, run.study), (5, None, true));
+        let item: DoppelItem =
+            serde_json::from_str(r#"{"id":"ab12cd","fixBranch":"doppel/x-ab12cd"}"#).unwrap();
+        assert_eq!(item.fix_worktree, None);
+        assert_eq!(item.fix_branch.as_deref(), Some("doppel/x-ab12cd"));
+        // Nothing new is written for them either.
+        let json = serde_json::to_value(&run).unwrap();
+        assert!(json.get("kind").is_none());
+        assert!(
+            serde_json::to_value(&item)
+                .unwrap()
+                .get("fixWorktree")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn activities_serialise_as_the_frontend_reads_them() {
+        let activity = DoppelActivity {
+            kind: ActivityKind::StartingFix,
+            item_id: Some("ab12cd".into()),
+            detail: None,
+            auto: true,
+            started_at_ms: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(&activity).unwrap(),
+            serde_json::json!({
+                "kind": "starting_fix",
+                "itemId": "ab12cd",
+                "auto": true,
+                "startedAtMs": 7,
+            })
+        );
+        let names: Vec<serde_json::Value> = [
+            ActivityKind::Watching,
+            ActivityKind::Probing,
+            ActivityKind::Merging,
+            ActivityKind::Looking,
+            ActivityKind::Answering,
+            ActivityKind::Studying,
+            ActivityKind::Reflecting,
+            ActivityKind::Researching,
+            ActivityKind::Ideas,
+            ActivityKind::Scouting,
+            ActivityKind::StartingFix,
+        ]
+        .iter()
+        .map(|k| serde_json::to_value(k).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "watching",
+                "probing",
+                "merging",
+                "looking",
+                "answering",
+                "studying",
+                "reflecting",
+                "researching",
+                "ideas",
+                "scouting",
+                "starting_fix"
+            ]
+        );
+        let scouting = DoppelActivity {
+            kind: ActivityKind::Scouting,
+            item_id: None,
+            detail: Some("tokio".into()),
+            auto: true,
+            started_at_ms: 1,
+        };
+        let json = serde_json::to_value(&scouting).unwrap();
+        assert_eq!(json["detail"], "tokio");
+        assert!(json.get("itemId").is_none());
+
+        let run = RunRecord {
+            kind: Some(ActivityKind::Reflecting),
+            ..RunRecord::default()
+        };
+        assert_eq!(serde_json::to_value(&run).unwrap()["kind"], "reflecting");
+        let back: RunRecord = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+        assert_eq!(back, run);
+        let item = DoppelItem {
+            fix_worktree: Some("/wt".into()),
+            ..DoppelItem::default()
+        };
+        assert_eq!(serde_json::to_value(&item).unwrap()["fixWorktree"], "/wt");
     }
 }

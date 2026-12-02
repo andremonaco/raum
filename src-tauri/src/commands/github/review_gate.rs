@@ -38,7 +38,7 @@ use std::time::Duration;
 use raum_core::AgentKind;
 use raum_core::config::{GateReviewer, REVIEW_GATE_STATUS_CONTEXT, ReviewGateConfig};
 use raum_core::review::gate::{
-    GATE_HARNESSES, GatePromptVars, GateVerdict, parse_verdict, render_gate_command,
+    GatePromptVars, GateVerdict, gate_harnesses, parse_verdict, render_gate_command,
     resolve_harnesses,
 };
 use serde::{Deserialize, Serialize};
@@ -335,8 +335,7 @@ struct RunPlan {
 
 /// The agent harnesses on this machine, in the gate's order of preference.
 fn installed_harnesses() -> Vec<AgentKind> {
-    GATE_HARNESSES
-        .into_iter()
+    gate_harnesses()
         .filter(|kind| which::which(kind.binary_name()).is_ok())
         .collect()
 }

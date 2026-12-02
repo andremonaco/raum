@@ -16,6 +16,15 @@
 //! "No session litter" matters: raum discovers a pane's transcript as "the
 //! newest session in this directory", so a Doppel run that persisted a
 //! session in the project root would be mistaken for the user's own.
+//!
+//! A [`HeadlessMode::Digest`] run (hydration) is stricter still: no tools
+//! at all — Claude Code `--tools ""`, Codex without shell or image viewer,
+//! OpenCode's deny-all agent with nothing allowed — in an empty directory.
+//!
+//! A run that reads the project is kept out of credential files where the
+//! harness can enforce it: Claude Code denies them to `Read`, `Grep` and
+//! `Glob`; OpenCode to `read` only; Codex cannot
+//! ([`Capabilities::denies_secret_paths`](super::harness::Capabilities::denies_secret_paths)).
 
 use std::path::{Path, PathBuf};
 
@@ -72,6 +81,13 @@ pub enum HeadlessMode<'a> {
     /// harness keeps its own system prompt (ours is added) and may also
     /// search the web. Still read-only.
     Research,
+    /// Getting to know a project (hydration): like triage (JSON answer, our
+    /// system prompt) but with no tools of any kind — no files, no shell, no
+    /// web, no MCP — in an empty directory. raum reads the docs, chats and
+    /// infrastructure files itself and redacts them before they go into the
+    /// prompt, so the run can see nothing that did not pass redaction, on
+    /// every harness alike.
+    Digest { schema: &'a Value },
 }
 
 /// Build the headless command for `kind`. `None` for [`AgentKind::Shell`].

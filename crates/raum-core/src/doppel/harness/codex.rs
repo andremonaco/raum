@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::{
-    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops, has_flag,
+    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops, has_flag,
     json_lines,
 };
 use crate::agent::AgentKind;
+use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
 use crate::harness::ModelOverride;
@@ -31,6 +32,9 @@ impl HeadlessHarness for Codex {
             web_fetch: true,
             read_only: ReadOnly::Sandbox,
             reads_repo: true,
+            // The read-only sandbox stops writes and the network, not reads:
+            // a look's shell can `cat .env`.
+            denies_secret_paths: false,
             ephemeral: true,
             // `exec --json` reports tokens only; plan windows and prices
             // come from the usage readout.
@@ -56,7 +60,9 @@ impl HeadlessHarness for Codex {
     /// Read-only: the `read-only` sandbox for shell commands and patches.
     /// What the sandbox does not cover is switched off for the run:
     /// connectors (`apps`), plugins and the user's MCP servers. A scout also
-    /// loses the shell, so it cannot read the disk at all.
+    /// loses the shell, so it cannot read the disk at all; a digest loses
+    /// the shell and the image viewer (which opens any path it is given)
+    /// and is not online either, so it has nothing left to read with.
     fn spec(&self, run: &RunRequest<'_>) -> HeadlessSpec {
         let schema = run.schema();
         let schema_file = run.scratch.join("observer-schema.json");
@@ -86,8 +92,11 @@ impl HeadlessHarness for Codex {
         // `-c features.*` rather than `--disable`: an unknown name is
         // ignored instead of failing the run on another Codex version.
         let mut off = vec!["apps", "plugins"];
-        if run.scout() {
+        if !run.reads_project() {
             off.push("shell_tool");
+        }
+        if run.digest() {
+            off.push("view_image");
         }
         for feature in off {
             args.extend(["-c".to_string(), format!("features.{feature}=false")]);
@@ -123,7 +132,7 @@ impl HeadlessHarness for Codex {
                 .map(|text| vec![(schema_file, text)])
                 .unwrap_or_default(),
             last_message_file: Some(out_file),
-            reads_repo: !run.scout(),
+            reads_repo: run.reads_project(),
             model: model.unwrap_or_default(),
         }
     }
@@ -184,6 +193,28 @@ impl HeadlessHarness for Codex {
         flags.push("-c sandbox_workspace_write.network_access=true".to_string());
         Some(flags.join(" "))
     }
+
+    /// Ship: a linked worktree's git dir is outside the checkout, so without
+    /// `--add-dir` the sandbox could edit but never commit; pushing needs
+    /// the network.
+    fn gate_flags(&self, role: GateRole) -> &'static str {
+        match role {
+            GateRole::Ship => {
+                "--sandbox workspace-write --add-dir {git-dir} \
+                 -c sandbox_workspace_write.network_access=true"
+            }
+            GateRole::Review => "--sandbox read-only",
+        }
+    }
+
+    /// `codex exec <flags> '<prompt + contract>'`
+    fn gate_command(&self, run: &GateRun<'_>) -> String {
+        format!(
+            "codex exec{} {}",
+            run.flags_for(self),
+            run.prompt_with_contract()
+        )
+    }
 }
 
 /// The agent messages of `codex exec --json` output, newest last.
@@ -233,7 +264,54 @@ fn mcp_servers(config: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::doppel::headless::HeadlessMode;
+    use crate::doppel::prompt::ops_schema;
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    /// A digest is a scout without the web: no shell (even a read-only one
+    /// reads the disk), no image viewer, no `--search`, an empty directory.
+    #[test]
+    fn a_digest_has_no_shell_no_web_and_no_image_viewer() {
+        let schema = ops_schema();
+        let s = Codex.spec(&RunRequest {
+            mode: HeadlessMode::Digest { schema: &schema },
+            model: None,
+            system_prompt: "SYS",
+            prompt: "EVIDENCE",
+            project_root: Path::new("/repo"),
+            scratch: Path::new("/state/doppel/p/runs/1"),
+        });
+        assert_eq!(s.args[0], "exec");
+        assert!(!s.args.contains(&"--search".to_string()));
+        assert!(has_pair(&s.args, "--sandbox", "read-only"));
+        for off in ["shell_tool", "view_image", "apps", "plugins"] {
+            assert!(
+                has_pair(&s.args, "-c", &format!("features.{off}=false")),
+                "{off}"
+            );
+        }
+        assert!(s.args.contains(&"--output-schema".to_string()));
+        assert_eq!(s.cwd, Path::new("/state/doppel/p/runs/1"));
+        assert!(!s.reads_repo);
+
+        // A look keeps its sandboxed shell and the image viewer.
+        let look = Codex.spec(&RunRequest {
+            mode: HeadlessMode::Triage { schema: &schema },
+            model: None,
+            system_prompt: "SYS",
+            prompt: "P",
+            project_root: Path::new("/repo"),
+            scratch: Path::new("/s"),
+        });
+        assert!(!has_pair(&look.args, "-c", "features.shell_tool=false"));
+        assert!(!has_pair(&look.args, "-c", "features.view_image=false"));
+    }
 
     #[test]
     fn mcp_servers_are_read_from_the_config_and_odd_names_dropped() {
