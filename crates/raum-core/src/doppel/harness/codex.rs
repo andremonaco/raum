@@ -1,7 +1,7 @@
 //! Codex: `codex exec -`, prompt on stdin, JSONL events, final message in a
 //! file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -13,6 +13,7 @@ use crate::agent::AgentKind;
 use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
+use crate::doppel::secrets::SECRET_PATH_GLOBS;
 use crate::harness::ModelOverride;
 use crate::harness::launch::shell_single_quote;
 
@@ -32,9 +33,11 @@ impl HeadlessHarness for Codex {
             web_fetch: true,
             read_only: ReadOnly::Sandbox,
             reads_repo: true,
-            // The read-only sandbox stops writes and the network, not reads:
-            // a look's shell can `cat .env`.
-            denies_secret_paths: false,
+            // A permission profile ([`read_profile`]) denies the credential
+            // files to the sandbox, by glob: `cat .env` gets "Operation not
+            // permitted", for files created later and in the home directory
+            // too. The image viewer, which reads outside the sandbox, is off.
+            denies_secret_paths: true,
             ephemeral: true,
             // `exec --json` reports tokens only; plan windows and prices
             // come from the usage readout.
@@ -57,12 +60,13 @@ impl HeadlessHarness for Codex {
         }
     }
 
-    /// Read-only: the `read-only` sandbox for shell commands and patches.
-    /// What the sandbox does not cover is switched off for the run:
-    /// connectors (`apps`), plugins and the user's MCP servers. A scout also
-    /// loses the shell, so it cannot read the disk at all; a digest loses
-    /// the shell and the image viewer (which opens any path it is given)
-    /// and is not online either, so it has nothing left to read with.
+    /// Read-only: raum's permission profile ([`read_profile`]), which
+    /// extends `:read-only` and denies the credential files, for shell
+    /// commands and patches. What the sandbox does not cover is switched off
+    /// for the run: connectors (`apps`), plugins, the user's MCP servers and
+    /// the image viewer (it opens any path it is given, outside the
+    /// sandbox). A scout and a digest also lose the shell, so they cannot
+    /// read the disk at all.
     fn spec(&self, run: &RunRequest<'_>) -> HeadlessSpec {
         let schema = run.schema();
         let schema_file = run.scratch.join("observer-schema.json");
@@ -78,8 +82,6 @@ impl HeadlessHarness for Codex {
         }
         args.extend([
             "exec".into(),
-            "--sandbox".into(),
-            "read-only".into(),
             "--ephemeral".into(),
             "--skip-git-repo-check".into(),
             "--color".into(),
@@ -91,21 +93,32 @@ impl HeadlessHarness for Codex {
         ]);
         // `-c features.*` rather than `--disable`: an unknown name is
         // ignored instead of failing the run on another Codex version.
-        let mut off = vec!["apps", "plugins"];
+        let mut off = vec!["apps", "plugins", "view_image"];
         if !run.reads_project() {
             off.push("shell_tool");
-        }
-        if run.digest() {
-            off.push("view_image");
         }
         for feature in off {
             args.extend(["-c".to_string(), format!("features.{feature}=false")]);
         }
+        // No `--sandbox` next to it: a sandbox flag makes Codex fall back
+        // to the legacy settings and drop the profile.
+        args.extend(read_profile());
+        args.extend(["-c".to_string(), "approval_policy=\"never\"".to_string()]);
         for server in mcp_servers(&read_config()) {
             args.extend([
                 "-c".to_string(),
                 format!("mcp_servers.{server}.enabled=false"),
             ]);
+        }
+        if run.reads_project() {
+            // A trusted project's own `.codex/config.toml` adds MCP servers
+            // (their commands start with the run, outside the sandbox),
+            // hooks and rules. The run treats the project as untrusted so
+            // none of it loads. Disabling those servers by name instead
+            // would fail the run whenever the project is not trusted:
+            // `mcp_servers.x.enabled=false` without a command is an invalid
+            // server. Verified on codex-cli 0.173.0.
+            args.extend(["-c".to_string(), untrusted_projects(run.project_root)]);
         }
         if schema.is_some() {
             args.extend([
@@ -169,6 +182,25 @@ impl HeadlessHarness for Codex {
         )
     }
 
+    /// The read profile for a `gate_command` line: read-only, the credential
+    /// files denied. Replaces `--sandbox read-only` (never both: a sandbox
+    /// flag makes Codex ignore the profile).
+    fn secret_deny_flags(&self) -> Option<String> {
+        Some(
+            read_profile()
+                .iter()
+                .map(|arg| {
+                    if arg == "-c" {
+                        arg.clone()
+                    } else {
+                        shell_single_quote(arg)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
     /// The review gate's ship role: the workspace-write sandbox, asking
     /// before anything outside it.
     fn fix_flags(&self, own: Option<&str>, git_dir: Option<&str>) -> Option<String> {
@@ -196,14 +228,20 @@ impl HeadlessHarness for Codex {
 
     /// Ship: a linked worktree's git dir is outside the checkout, so without
     /// `--add-dir` the sandbox could edit but never commit; pushing needs
-    /// the network.
+    /// the network. It keeps the plain sandbox: the credential-file denies
+    /// would also take `~/.ssh`, `~/.git-credentials` and
+    /// `~/.config/gh/hosts.yml`, which `git push` and `gh` need.
+    ///
+    /// Review: the read profile ([`Self::secret_deny_flags`]) — read-only and
+    /// kept out of the credential files — instead of `--sandbox read-only`,
+    /// never both (a sandbox flag makes Codex ignore the profile).
     fn gate_flags(&self, role: GateRole) -> &'static str {
         match role {
             GateRole::Ship => {
                 "--sandbox workspace-write --add-dir {git-dir} \
                  -c sandbox_workspace_write.network_access=true"
             }
-            GateRole::Review => "--sandbox read-only",
+            GateRole::Review => REVIEW_GATE_FLAGS.as_str(),
         }
     }
 
@@ -215,6 +253,82 @@ impl HeadlessHarness for Codex {
             run.prompt_with_contract()
         )
     }
+}
+
+/// `projects={…}` marking the project root and every directory above it
+/// untrusted, as given and as resolved (Codex keys trust by the resolved
+/// repository root, which may be any of them). The override is merged into
+/// the user's `projects` table, so their other projects keep their trust.
+fn untrusted_projects(root: &Path) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let resolved = std::fs::canonicalize(root).ok();
+    for base in std::iter::once(root).chain(resolved.as_deref()) {
+        for dir in base.ancestors() {
+            if !dir.as_os_str().is_empty() && !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    let entries: Vec<String> = dirs
+        .iter()
+        .map(|dir| {
+            let key = toml::Value::String(dir.to_string_lossy().into_owned());
+            format!("{key}={{trust_level=\"untrusted\"}}")
+        })
+        .collect();
+    format!("projects={{{}}}", entries.join(","))
+}
+
+/// A read-only gate reviewer's flags: the read profile, or the plain
+/// read-only sandbox should the contract give no deny flags.
+static REVIEW_GATE_FLAGS: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| review_gate_flags(Codex.secret_deny_flags()));
+
+fn review_gate_flags(deny: Option<String>) -> String {
+    deny.unwrap_or_else(|| "--sandbox read-only".to_string())
+}
+
+/// The permission profile raum defines per run (`-c` overrides, so nothing
+/// is written to the user's config).
+const READ_PROFILE: &str = "raum_read";
+
+/// `-c` arguments defining [`READ_PROFILE`] and making it the run's
+/// permissions: everything `:read-only` allows (reading, no writes, no
+/// network), minus every [`SECRET_PATH_GLOBS`] file. Codex enforces the
+/// denies in the sandbox (Seatbelt on macOS), so they hold for any command
+/// the shell runs and for files created after the run started. Verified on
+/// codex-cli 0.173.0 (`codex sandbox -P`, `codex debug prompt-input`).
+fn read_profile() -> Vec<String> {
+    vec![
+        "-c".to_string(),
+        format!("permissions.{READ_PROFILE}.extends=\":read-only\""),
+        "-c".to_string(),
+        format!("permissions.{READ_PROFILE}.filesystem={}", secret_denies()),
+        "-c".to_string(),
+        format!("default_permissions=\"{READ_PROFILE}\""),
+    ]
+}
+
+/// The profile's `filesystem` table: `**/…` globs under
+/// `:workspace_roots` (relative to the directory the run works in), `~/…`
+/// entries as top-level keys (Codex expands `~` to the home directory).
+fn secret_denies() -> String {
+    let entry = |glob: &str| format!("{}=\"deny\"", toml::Value::String(glob.to_string()));
+    let workspace: Vec<String> = SECRET_PATH_GLOBS
+        .iter()
+        .filter(|g| g.starts_with("**/"))
+        .map(|g| entry(g))
+        .collect();
+    let home: Vec<String> = SECRET_PATH_GLOBS
+        .iter()
+        .filter(|g| g.starts_with("~/"))
+        .map(|g| entry(g))
+        .collect();
+    format!(
+        "{{\":workspace_roots\"={{{}}},{}}}",
+        workspace.join(","),
+        home.join(",")
+    )
 }
 
 /// The agent messages of `codex exec --json` output, newest last.
@@ -289,7 +403,7 @@ mod tests {
         });
         assert_eq!(s.args[0], "exec");
         assert!(!s.args.contains(&"--search".to_string()));
-        assert!(has_pair(&s.args, "--sandbox", "read-only"));
+        assert!(has_pair(&s.args, "-c", "default_permissions=\"raum_read\""));
         for off in ["shell_tool", "view_image", "apps", "plugins"] {
             assert!(
                 has_pair(&s.args, "-c", &format!("features.{off}=false")),
@@ -300,7 +414,7 @@ mod tests {
         assert_eq!(s.cwd, Path::new("/state/doppel/p/runs/1"));
         assert!(!s.reads_repo);
 
-        // A look keeps its sandboxed shell and the image viewer.
+        // A look keeps its sandboxed shell, not the image viewer.
         let look = Codex.spec(&RunRequest {
             mode: HeadlessMode::Triage { schema: &schema },
             model: None,
@@ -310,7 +424,289 @@ mod tests {
             scratch: Path::new("/s"),
         });
         assert!(!has_pair(&look.args, "-c", "features.shell_tool=false"));
-        assert!(!has_pair(&look.args, "-c", "features.view_image=false"));
+        assert!(has_pair(&look.args, "-c", "features.view_image=false"));
+    }
+
+    /// The `filesystem` value of the read profile, parsed.
+    fn profile_filesystem(args: &[String]) -> toml::Table {
+        let prefix = format!("permissions.{READ_PROFILE}.filesystem=");
+        let value = args
+            .iter()
+            .find_map(|a| a.strip_prefix(&prefix))
+            .expect("filesystem override");
+        let table: toml::Table = format!("f={value}").parse().expect("valid TOML");
+        table["f"].as_table().unwrap().clone()
+    }
+
+    /// Every run shape is read-only through the profile, never a sandbox
+    /// flag (which would make Codex drop the profile), never asks, and
+    /// denies every credential glob: `**/…` under the workspace roots,
+    /// `~/…` on their own.
+    #[test]
+    fn every_run_denies_the_credential_files_through_the_profile() {
+        let schema = ops_schema();
+        for mode in [
+            HeadlessMode::Triage { schema: &schema },
+            HeadlessMode::Scout { schema: &schema },
+            HeadlessMode::Research,
+            HeadlessMode::Digest { schema: &schema },
+        ] {
+            let s = Codex.spec(&RunRequest {
+                mode,
+                model: None,
+                system_prompt: "SYS",
+                prompt: "P",
+                project_root: Path::new("/repo"),
+                scratch: Path::new("/s"),
+            });
+            assert!(
+                !s.args.iter().any(|a| a == "--sandbox" || a == "-s"),
+                "{mode:?}"
+            );
+            assert!(has_pair(&s.args, "-c", "approval_policy=\"never\""));
+            assert!(has_pair(
+                &s.args,
+                "-c",
+                "permissions.raum_read.extends=\":read-only\""
+            ));
+            assert!(has_pair(&s.args, "-c", "default_permissions=\"raum_read\""));
+            let fs = profile_filesystem(&s.args);
+            let workspace = fs[":workspace_roots"].as_table().unwrap();
+            assert_eq!(
+                workspace.len() + fs.len() - 1,
+                SECRET_PATH_GLOBS.len(),
+                "one entry per glob"
+            );
+            for glob in SECRET_PATH_GLOBS {
+                let at = if glob.starts_with("~/") {
+                    &fs
+                } else {
+                    workspace
+                };
+                assert_eq!(at[*glob].as_str(), Some("deny"), "{glob}");
+            }
+        }
+        // The same profile for a gate line, shell-quoted.
+        let flags = Codex.secret_deny_flags().unwrap();
+        assert!(flags.starts_with("-c 'permissions.raum_read.extends="));
+        assert!(!flags.contains("--sandbox"));
+        let words = shell_words(&flags);
+        assert_eq!(words, read_profile());
+    }
+
+    /// Undo `shell_single_quote` for the test: `-c` and `'…'` words.
+    fn shell_words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut rest = line.trim();
+        while !rest.is_empty() {
+            if let Some(quoted) = rest.strip_prefix('\'') {
+                let end = quoted.find('\'').unwrap();
+                words.push(quoted[..end].to_string());
+                rest = quoted[end + 1..].trim_start();
+            } else {
+                let end = rest.find(' ').unwrap_or(rest.len());
+                words.push(rest[..end].to_string());
+                rest = rest[end..].trim_start();
+            }
+        }
+        words
+    }
+
+    /// A path matching `glob`, under `base`: `**/` at `sub/`, `*` as `x`,
+    /// a trailing `/**` as one file inside.
+    fn fixture(base: &Path, glob: &str) -> PathBuf {
+        let rel = glob
+            .strip_prefix("~/")
+            .map_or_else(|| glob.replacen("**/", "sub/", 1), str::to_string);
+        let rel = rel
+            .strip_suffix("/**")
+            .map_or(rel.clone(), |d| format!("{d}/f"));
+        base.join(rel.replace('*', "x"))
+    }
+
+    /// Live, no model and no login: the installed `codex` runs `cat` in
+    /// raum's profile on a file for every glob, in a scratch repository and
+    /// a scratch home. Each is refused; a plain file reads; nothing can be
+    /// written. Run with `cargo test -p raum-core codex_profile_live --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the codex CLI"]
+    fn codex_profile_live_denies_every_secret_glob() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, home, codex_home) = (
+            dir.path().join("repo"),
+            dir.path().join("home"),
+            dir.path().join("codex"),
+        );
+        for d in [&repo, &home, &codex_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut files = Vec::new();
+        for glob in SECRET_PATH_GLOBS {
+            let base = if glob.starts_with("~/") { &home } else { &repo };
+            let path = fixture(base, glob);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "SECRET").unwrap();
+            files.push((*glob, path));
+        }
+        std::fs::write(repo.join("plain.txt"), "ok").unwrap();
+        std::fs::write(home.join("plain.txt"), "ok").unwrap();
+        let sandbox = |cmd: &[&str]| {
+            Command::new("codex")
+                .arg("sandbox")
+                .arg("-C")
+                .arg(&repo)
+                .args(read_profile())
+                .args(["-P", READ_PROFILE, "--"])
+                .args(cmd)
+                .env("HOME", &home)
+                .env("CODEX_HOME", &codex_home)
+                .output()
+                .expect("codex runs")
+        };
+        let mut denied = 0;
+        for (glob, path) in &files {
+            let out = sandbox(&["/bin/cat", path.to_str().unwrap()]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains("Operation not permitted"),
+                "{glob}: {} read: {stderr}",
+                path.display()
+            );
+            denied += 1;
+        }
+        for plain in [repo.join("plain.txt"), home.join("plain.txt")] {
+            let out = sandbox(&["/bin/cat", plain.to_str().unwrap()]);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "ok",
+                "{}",
+                plain.display()
+            );
+        }
+        let out = sandbox(&["/usr/bin/touch", repo.join("new").to_str().unwrap()]);
+        assert!(
+            !out.status.success() && !repo.join("new").exists(),
+            "a write went through"
+        );
+        println!(
+            "codex sandbox: {denied}/{} secret fixtures denied, plain files read, writes refused",
+            SECRET_PATH_GLOBS.len()
+        );
+    }
+
+    /// Live, no model and no login: against a config that asks for
+    /// `danger-full-access`, the session a look would get (its `-c`
+    /// overrides, the user's MCP servers left out) is rendered read-only,
+    /// with every glob in its deny list and no image viewer.
+    #[test]
+    #[ignore = "needs the codex CLI"]
+    fn codex_profile_live_overrides_a_full_access_config() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, home, codex_home) = (
+            dir.path().join("repo"),
+            dir.path().join("home"),
+            dir.path().join("codex"),
+        );
+        for d in [&repo, &home, &codex_home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "sandbox_mode = \"danger-full-access\"\n",
+        )
+        .unwrap();
+        let schema = ops_schema();
+        let spec = Codex.spec(&RunRequest {
+            mode: HeadlessMode::Triage { schema: &schema },
+            model: None,
+            system_prompt: "SYS",
+            prompt: "P",
+            project_root: &repo,
+            scratch: dir.path(),
+        });
+        let overrides: Vec<&String> = spec
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-c" && !w[1].starts_with("mcp_servers."))
+            .flat_map(|w| [&w[0], &w[1]])
+            .collect();
+        assert!(overrides.iter().any(|a| a.starts_with("projects=")));
+        let out = Command::new("codex")
+            .args(["debug", "prompt-input"])
+            .args(overrides)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("CODEX_HOME", &codex_home)
+            .output()
+            .expect("codex runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rendered = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            rendered.contains("`sandbox_mode` is `read-only`"),
+            "not read-only"
+        );
+        assert!(!rendered.contains("danger-full-access"));
+        assert!(rendered.contains("Denied filesystem reads"));
+        for glob in SECRET_PATH_GLOBS {
+            assert!(
+                rendered.contains(glob.trim_start_matches('~')),
+                "{glob} not denied"
+            );
+        }
+        assert!(!rendered.contains("view_image"), "the image viewer is on");
+        println!(
+            "codex debug prompt-input: read-only over a danger-full-access config, {} globs denied, no view_image",
+            SECRET_PATH_GLOBS.len()
+        );
+    }
+
+    /// A look runs with the project untrusted, so a committed
+    /// `.codex/config.toml` cannot start MCP servers (or hooks) with it;
+    /// the override is valid TOML whatever the path holds.
+    #[test]
+    fn a_look_treats_the_project_as_untrusted() {
+        let schema = ops_schema();
+        let root = Path::new("/work/my \"repo\"");
+        let look = Codex.spec(&RunRequest {
+            mode: HeadlessMode::Triage { schema: &schema },
+            model: None,
+            system_prompt: "SYS",
+            prompt: "P",
+            project_root: root,
+            scratch: Path::new("/s"),
+        });
+        let value = look
+            .args
+            .windows(2)
+            .find(|w| w[0] == "-c" && w[1].starts_with("projects="))
+            .map(|w| w[1].clone())
+            .expect("projects override");
+        let table: toml::Table = value.parse().unwrap();
+        let projects = table["projects"].as_table().unwrap();
+        for dir in ["/work/my \"repo\"", "/work", "/"] {
+            assert_eq!(
+                projects[dir]["trust_level"].as_str(),
+                Some("untrusted"),
+                "{dir}"
+            );
+        }
+        // A digest works in raum's own directory and has nothing to load.
+        let digest = Codex.spec(&RunRequest {
+            mode: HeadlessMode::Digest { schema: &schema },
+            model: None,
+            system_prompt: "SYS",
+            prompt: "P",
+            project_root: root,
+            scratch: Path::new("/s"),
+        });
+        assert!(!digest.args.iter().any(|a| a.starts_with("projects=")));
     }
 
     #[test]
@@ -331,5 +727,25 @@ command = "x"
         assert_eq!(names, ["github-api", "node_repl"]);
         assert!(mcp_servers("not = [toml").is_empty());
         assert!(mcp_servers("").is_empty());
+    }
+
+    /// The read-only gate reviewer runs on the read profile, never with a
+    /// sandbox flag next to it (Codex would ignore the profile); the
+    /// shipping one keeps its sandbox.
+    #[test]
+    fn the_review_gate_reviewer_is_kept_out_of_credential_files() {
+        let review = Codex.gate_flags(GateRole::Review);
+        assert_eq!(Some(review.to_string()), Codex.secret_deny_flags());
+        assert!(!review.contains("--sandbox"), "{review}");
+        assert!(!review.contains(" -s "), "{review}");
+        assert!(review.contains(&format!("default_permissions=\"{READ_PROFILE}\"")));
+        assert!(review.contains("extends=\":read-only\""));
+        for glob in SECRET_PATH_GLOBS {
+            assert!(review.contains(glob), "{glob}");
+        }
+        assert_eq!(review_gate_flags(None), "--sandbox read-only");
+        let ship = Codex.gate_flags(GateRole::Ship);
+        assert!(ship.starts_with("--sandbox workspace-write "), "{ship}");
+        assert!(!ship.contains("default_permissions"), "{ship}");
     }
 }

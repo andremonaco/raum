@@ -622,6 +622,8 @@ async fn run(
     {
         let _ = std::io::copy(&mut response, &mut log);
     }
+    let redact_path = log_path.clone();
+    let _ = tokio::task::spawn_blocking(move || redact_log(&redact_path)).await;
     parse_result.map_err(|reason| {
         format!(
             "{} {reason}. Transcript: {}",
@@ -629,6 +631,22 @@ async fn run(
             log_path.display()
         )
     })
+}
+
+/// Redact credentials out of the run's transcript in place. On a harness
+/// that cannot deny the agent its credential files, a tool call such as
+/// `cat .env` lands in the transcript verbatim; raum keeps no copy of that.
+fn redact_log(path: &Path) {
+    let Ok(raw) = std::fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let redacted = raum_core::doppel::redact_text(&text);
+    if redacted != text
+        && let Err(e) = std::fs::write(path, redacted)
+    {
+        tracing::warn!(path = %path.display(), error = %e, "worktree setup: log not redacted");
+    }
 }
 
 fn read_final_response(
@@ -823,6 +841,24 @@ mod tests {
             std::fs::read_to_string(second.join("setup-marker")).unwrap(),
             "ready"
         );
+    }
+
+    #[test]
+    fn the_transcript_keeps_no_credential_the_agent_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(LOG_FILE);
+        std::fs::write(
+            &log,
+            "exec cat .env\nOPENAI_API_KEY=sk-proj-synthetic0123456789abcdefABCDEF\nuv sync --frozen\n",
+        )
+        .unwrap();
+        redact_log(&log);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(!text.contains("sk-proj-synthetic"), "{text}");
+        assert!(text.contains("OPENAI_API_KEY="), "{text}");
+        assert!(text.contains("uv sync --frozen"), "{text}");
+        // A missing log is not an error.
+        redact_log(&dir.path().join("missing.log"));
     }
 
     #[test]

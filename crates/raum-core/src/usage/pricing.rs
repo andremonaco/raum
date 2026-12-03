@@ -51,6 +51,19 @@ impl ModelPrice {
         self
     }
 
+    /// Every rate given is a finite, non-negative number. A hand-edited
+    /// `nan` or negative rate would turn whole totals into NaN (serialized
+    /// as `null`) or negative dollars.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        [self.input, self.output]
+            .into_iter()
+            .chain(self.cache_read)
+            .chain(self.cache_write)
+            .chain(self.cache_write_1h)
+            .all(|r| r.is_finite() && r >= 0.0)
+    }
+
     #[must_use]
     pub fn cache_read_rate(&self) -> f64 {
         self.cache_read.unwrap_or(self.input * 0.1)
@@ -176,11 +189,14 @@ impl PriceTable {
         Self::default()
     }
 
+    /// Invalid overrides (see [`ModelPrice::is_valid`]) are ignored, so the
+    /// built-in price answers instead.
     #[must_use]
     pub fn with_overrides(overrides: &BTreeMap<String, ModelPrice>) -> Self {
         Self {
             overrides: overrides
                 .iter()
+                .filter(|(_, price)| price.is_valid())
                 .map(|(id, price)| (normalize_model(id), *price))
                 .collect(),
         }
@@ -317,6 +333,30 @@ mod tests {
         assert_eq!(t.lookup("codex-auto-review").unwrap().input, 3.0);
         // Built-ins still answer for everything not overridden.
         assert_eq!(t.lookup("claude-opus-5-5").unwrap().input, 4.0);
+    }
+
+    #[test]
+    fn invalid_overrides_fall_back_to_the_builtin_price() {
+        let bad = |input: f64, cache_read: Option<f64>| ModelPrice {
+            input,
+            output: 1.0,
+            cache_read,
+            cache_write: None,
+            cache_write_1h: None,
+        };
+        let mut map = BTreeMap::new();
+        map.insert("claude-fable-5-2".to_string(), bad(f64::NAN, None));
+        map.insert("claude-sonnet-5-5".to_string(), bad(1.0, Some(-0.5)));
+        map.insert("mystery".to_string(), bad(-1.0, None));
+        let t = PriceTable::with_overrides(&map);
+        assert_eq!(t.lookup("claude-fable-5-2").unwrap().input, 8.0);
+        assert_eq!(t.lookup("claude-sonnet-5-5").unwrap().input, 2.0);
+        assert!(t.lookup("mystery").is_none());
+        let cost = t
+            .lookup("claude-fable-5-2")
+            .unwrap()
+            .cost(&usage(1, 1, 1, 1, 0));
+        assert!(cost.is_finite() && cost > 0.0);
     }
 
     #[test]

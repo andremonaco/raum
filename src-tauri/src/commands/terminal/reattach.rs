@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use raum_core::AgentKind;
 use raum_core::config::TMUX_HISTORY_LIMIT;
-use raum_tmux::TmuxManager;
+use raum_tmux::{TmuxError, TmuxManager};
 use tauri::{AppHandle, Runtime};
 
 use crate::commands::agent::{
@@ -27,7 +27,7 @@ use super::helpers::{
     resolve_harness_extra_flags, resolve_reattach_context, resolve_spawn_cwd,
     sanitize_initial_size, tracked_session_context,
 };
-use super::registry::BridgeRuntime;
+use super::registry::{BridgeRuntime, GhostEntry};
 use super::respawn::{
     InPlaceError, ResumePreference, ResumeTarget, resolve_resume_target,
     respawn_harness_pane_in_place,
@@ -120,7 +120,7 @@ fn resurface_recoverable_ghost<R: Runtime>(
     worktree_id: Option<String>,
     created_unix: u64,
 ) {
-    let ghost = super::registry::GhostEntry {
+    let ghost = GhostEntry {
         session_id: session_id.to_string(),
         project_slug,
         worktree_id,
@@ -148,6 +148,66 @@ fn resurface_recoverable_ghost<R: Runtime>(
     });
 }
 
+/// What a plain reattach leaves behind when its bridge would not open,
+/// from whether tmux still has the session ([`TmuxManager::has_session`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnbridgedSession {
+    /// tmux answered that it is gone (a cold server included): the session
+    /// is torn down and its tracked row forgotten.
+    Gone,
+    /// Still running, or tmux could not say: the tracked row stays, and the
+    /// session stays listed and closable.
+    Kept,
+}
+
+pub(super) fn unbridged_session(still_there: &Result<bool, TmuxError>) -> UnbridgedSession {
+    match still_there {
+        Ok(false) => UnbridgedSession::Gone,
+        Ok(true) | Err(_) => UnbridgedSession::Kept,
+    }
+}
+
+/// Swap `ghost`'s session from a (bridge-detached) entry to the live ghost
+/// row in one registry step, so it is never missing from the list. Returns
+/// the entry taken out, for the caller to shut down after the lock.
+pub(super) fn swap_entry_for_ghost(
+    reg: &mut super::registry::TerminalRegistry,
+    ghost: GhostEntry,
+) -> Option<TerminalEntry> {
+    let entry = reg.remove(&ghost.session_id);
+    reg.upsert_ghost(ghost);
+    entry
+}
+
+/// [`swap_entry_for_ghost`] against the app's registry, unless a close of
+/// the session has begun (the close removes it), and tell the frontend.
+fn keep_unbridged_session<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppHandleState,
+    ghost: GhostEntry,
+) {
+    let session_id = ghost.session_id.clone();
+    state.session_lifecycle.unless_closing(&session_id, || {
+        let (removed, item) = {
+            let Ok(mut reg) = state.terminals.lock() else {
+                tracing::warn!(
+                    session_id = %session_id,
+                    "terminal_reattach: could not lock registry to keep the unbridged session"
+                );
+                return;
+            };
+            let removed = swap_entry_for_ghost(&mut reg, ghost);
+            (removed, reg.item(&session_id))
+        };
+        if let Some(entry) = removed {
+            shutdown_removed_entry(entry, true);
+        }
+        if let Some(item) = item {
+            emit_terminal_session_upserted(app, &item);
+        }
+    });
+}
+
 /// Take `session_id`'s entry out of the registry; the caller shuts it down
 /// after the lock is released.
 fn remove_entry(state: &AppHandleState, session_id: &str) -> Option<TerminalEntry> {
@@ -166,7 +226,9 @@ fn remove_entry(state: &AppHandleState, session_id: &str) -> Option<TerminalEntr
 ///
 /// The frontend invokes this when `TerminalPane` mounts with a persisted
 /// `sessionId`. On `Err("not-found")` (or any other error) the caller should
-/// fall back to `terminal_spawn` and create a fresh session.
+/// fall back to `terminal_spawn` and create a fresh session. A bridge that
+/// would not open on a session tmux still has is no such error: the session
+/// stays tracked and listed, and the answer is `tmux_timeout` (try again).
 ///
 /// Holds the session's lifecycle lock for its whole run
 /// ([`crate::state::SessionLifecycle`]): a second reattach of the session
@@ -734,18 +796,56 @@ pub async fn terminal_reattach<R: Runtime>(
                 );
                 return Ok(ReconnectResult::unavailable_recoverable(session_id, err));
             }
-            // Non-resume reattach (webview reload / remount). Here a bridge
-            // failure is a genuine teardown of a session we were merely
-            // re-bridging — preserve the legacy destructive cleanup. There is
-            // never a placeholder on this path (it is only created on the
-            // resume branch above), so nothing to disarm.
-            cleanup_harness_session(&state, &session_id);
-            if had_entry && let Some(entry) = remove_entry(&state, &session_id) {
-                shutdown_removed_entry(entry, true);
+            // Non-resume reattach (webview reload / remount). There is never
+            // a placeholder on this path (it is only created on the resume
+            // branch above), so nothing to disarm. A bridge that would not
+            // open says nothing about the session itself: ask tmux.
+            let still_there = {
+                let tmux_for_check = tmux.clone();
+                let id_for_check = session_id.clone();
+                tokio::task::spawn_blocking(move || tmux_for_check.has_session(&id_for_check))
+                    .await
+                    .map_err(|e| format!("spawn_blocking join: {e}"))?
+            };
+            if unbridged_session(&still_there) == UnbridgedSession::Gone {
+                // Gone: the legacy teardown of a session we were merely
+                // re-bridging.
+                cleanup_harness_session(&state, &session_id);
+                if had_entry && let Some(entry) = remove_entry(&state, &session_id) {
+                    shutdown_removed_entry(entry, true);
+                }
+                emit_terminal_session_removed(&app_handle, &session_id);
+                emit_agent_session_removed(&app_handle, &session_id);
+                return Err(err);
             }
-            emit_terminal_session_removed(&app_handle, &session_id);
-            emit_agent_session_removed(&app_handle, &session_id);
-            return Err(err);
+            // Still running (or tmux could not say): forgetting its tracked
+            // row (harness session id, last prompt) and reporting it removed
+            // would orphan a live session. Keep the row, keep the session
+            // listed and closable as an unbridged live ghost, and let the
+            // pane offer to try again instead of spawning in its place.
+            keep_unbridged_session(
+                &app_handle,
+                &state,
+                GhostEntry {
+                    session_id: session_id.clone(),
+                    project_slug: effective_project_slug.clone(),
+                    worktree_id: effective_worktree_id.clone(),
+                    kind: args.kind,
+                    created_unix: recover_created_unix,
+                    dead: false,
+                    recoverable_after_reboot: false,
+                },
+            );
+            tracing::warn!(
+                session_id = %session_id,
+                kind = ?args.kind,
+                error = %err,
+                "terminal_reattach: bridge open failed; the session is kept"
+            );
+            return Ok(ReconnectResult::tmux_timeout(
+                session_id,
+                format!("could not open the terminal stream ({err}); the session is kept"),
+            ));
         }
     };
     let monitor_task = if resume_after_attach {

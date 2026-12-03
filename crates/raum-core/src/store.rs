@@ -136,6 +136,25 @@ impl ConfigStore {
         Ok(cfg)
     }
 
+    /// Read `config.toml` strictly read-only, for short-lived helpers such as
+    /// `raum gate status`. [`Self::read_config`] quarantines a file it cannot
+    /// parse and answers with defaults — right for the app, which owns the
+    /// file; wrong for a `raum` on `PATH` that may be another build, and whose
+    /// defaults would read as "switched off". This variant never touches the
+    /// file and reports a parse failure as an error. A missing or empty file
+    /// is the default config, as in [`Self::read_config`].
+    pub fn read_config_readonly(&self) -> Result<Config, StoreError> {
+        let raw = match std::fs::read_to_string(self.config_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) => return Err(e.into()),
+        };
+        if raw.trim().is_empty() {
+            return Ok(Config::default());
+        }
+        Ok(toml::from_str(&raw)?)
+    }
+
     pub fn write_config(&self, cfg: &Config) -> Result<(), StoreError> {
         let path = self.config_path();
         let mut cache = self.config_cache.lock();
@@ -1798,6 +1817,34 @@ created_at_unix_ms = 1
             })
             .collect();
         assert_eq!(salvaged.len(), 1, "expected exactly one quarantined layout");
+    }
+
+    #[test]
+    fn read_config_readonly_reports_an_unparsable_file_and_leaves_it_in_place() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        assert!(
+            store.read_config_readonly().is_ok(),
+            "missing file is default"
+        );
+        let path = dir.path().join("config.toml");
+        let body = "[pull_requests.review_gate\nenabled = true\n";
+        std::fs::write(&path, body).unwrap();
+
+        assert!(store.read_config_readonly().is_err());
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        std::fs::write(&path, "[pull_requests.review_gate]\nenabled = true\n").unwrap();
+        assert!(
+            store
+                .read_config_readonly()
+                .unwrap()
+                .pull_requests
+                .review_gate
+                .enabled
+        );
     }
 
     #[test]

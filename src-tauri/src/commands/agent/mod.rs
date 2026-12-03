@@ -33,7 +33,7 @@ mod spawn;
 mod suggest;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use command_run::{CommandRuns, ShellRunRequest};
 pub use diagnostics::harness_selftest;

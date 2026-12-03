@@ -498,6 +498,9 @@ mod tests {
 
     #[test]
     fn runner_has_a_tty_tracks_large_output_and_reuses_only_its_own_pane() {
+        let _path = super::super::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if cfg!(not(target_os = "macos")) || Command::new("tmux").arg("-V").output().is_err() {
             return;
         }

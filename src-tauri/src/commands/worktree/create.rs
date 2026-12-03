@@ -146,7 +146,8 @@ pub async fn worktree_create<R: tauri::Runtime>(
         }
         Ok(Err(err)) => {
             // The orchestrator already emitted the failed step event. Rescan
-            // only when the worktree exists on disk (postCreate hook failure).
+            // only when the worktree exists on disk (hydration or postCreate
+            // hook failure).
             if err.worktree_created() {
                 emit_step(
                     &on_progress,

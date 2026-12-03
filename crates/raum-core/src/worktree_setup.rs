@@ -7,7 +7,9 @@
 //! raum asks an agent, once per project, to read the project and write that
 //! command down as a `postCreate` script.
 //!
-//! The agent runs headless and **read-only**. It does not write the script to
+//! The agent runs headless and **read-only**, and where the harness can
+//! enforce it (`Capabilities::denies_secret_paths`) it cannot read the
+//! project's credential files either. It does not write the script to
 //! disk: it replies with it, between two marker lines, and raum stores it.
 //! By the user's choice the script is then used without a review step, so
 //! worktrees are ready to run with nothing to do; the app tells the user, and
@@ -142,20 +144,41 @@ pub fn render_setup_command(
     prompt: &str,
     final_message: &Path,
 ) -> Option<String> {
-    let flags = match harness {
+    let contract = harness_for(harness)?;
+    let deny = contract.secret_deny_flags();
+    let mut flags = match harness {
+        // `--setting-sources user`: a repository's `.claude/settings.json`
+        // could add hooks, which run commands no tool allow-list covers, and
+        // `-p` skips the trust prompt an interactive session shows for it.
         AgentKind::ClaudeCode => concat!(
             "--tools 'Read,Glob,Grep' ",
+            "--setting-sources user ",
             "--strict-mcp-config --mcp-config '{\"mcpServers\":{}}' ",
             "--output-format json"
         )
         .to_string(),
+        // Codex's deny flags are a read-only permission profile, and a
+        // `--sandbox` flag would make Codex ignore it (and the deny list):
+        // the plain read-only sandbox only stands in when there is none.
         AgentKind::Codex => format!(
-            "--sandbox read-only -c 'approval_policy=\"never\"' --output-last-message {}",
+            "{}-c 'approval_policy=\"never\"' --output-last-message {}",
+            if deny.is_some() {
+                ""
+            } else {
+                "--sandbox read-only "
+            },
             shell_single_quote(final_message.to_str()?)
         ),
         AgentKind::OpenCode | AgentKind::Shell => return None,
     };
-    Some(harness_for(harness)?.gate_command(&GateRun {
+    // The agent reads the project; where the harness can enforce it, it is
+    // kept out of the credential files the same way Doppel's looks are.
+    // Last on the line: Claude Code's deny rules are a variadic argument.
+    if let Some(deny) = deny {
+        flags.push(' ');
+        flags.push_str(&deny);
+    }
+    Some(contract.gate_command(&GateRun {
         role: GateRole::Review,
         prompt,
         contract: SETUP_CONTRACT,
@@ -276,10 +299,45 @@ mod tests {
         }
         let claude = render_setup_command(AgentKind::ClaudeCode, "p", reply).unwrap();
         assert!(claude.contains("--tools 'Read,Glob,Grep'"));
+        assert!(claude.contains("--setting-sources user"));
         assert!(claude.contains("--strict-mcp-config"));
         assert!(claude.contains("--output-format json"));
+        // The credential files are denied through the harness contract,
+        // wherever the harness can enforce it.
+        for harness in [AgentKind::ClaudeCode, AgentKind::Codex] {
+            let contract = harness_for(harness).unwrap();
+            let cmd = render_setup_command(harness, "p", reply).unwrap();
+            match contract.secret_deny_flags() {
+                Some(deny) => {
+                    assert!(contract.capabilities().denies_secret_paths);
+                    assert!(cmd.contains(&format!(" {deny}")), "{cmd}");
+                }
+                None => assert!(!contract.capabilities().denies_secret_paths),
+            }
+        }
+        // Claude Code's rules are variadic: nothing may follow them.
+        let claude_deny = harness_for(AgentKind::ClaudeCode)
+            .unwrap()
+            .secret_deny_flags()
+            .unwrap();
+        assert!(claude.ends_with(&format!(" {claude_deny}")), "{claude}");
+        for glob in crate::doppel::secrets::SECRET_PATH_GLOBS {
+            assert!(claude.contains(&format!("Read({glob})")), "{glob}");
+        }
+        // Codex: read-only either way — its deny profile is read-only, and a
+        // `--sandbox` flag would make Codex ignore that profile.
         let codex = render_setup_command(AgentKind::Codex, "p", reply).unwrap();
-        assert!(codex.contains("--sandbox read-only"));
+        if harness_for(AgentKind::Codex)
+            .unwrap()
+            .secret_deny_flags()
+            .is_some()
+        {
+            assert!(!codex.contains("--sandbox"), "{codex}");
+            assert!(codex.contains(":read-only"), "{codex}");
+        } else {
+            assert!(codex.contains("--sandbox read-only"), "{codex}");
+        }
+        assert!(codex.contains("approval_policy"));
         assert!(codex.contains(&format!(
             "--output-last-message {}",
             shell_single_quote(reply.to_str().unwrap())

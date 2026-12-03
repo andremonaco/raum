@@ -75,7 +75,7 @@ enum FixError {
 }
 
 /// The exact text a fix session is started with — the one source for
-/// `doppel_fix_prompt`, `doppel_fix_plan` and [`dispatch_fix`].
+/// `doppel_fix_prompt` and [`dispatch_fix`].
 pub fn fix_prompt(item: &DoppelItem) -> String {
     build_fix_prompt(item)
 }
@@ -123,6 +123,20 @@ pub(super) fn plan_fix(
     })
 }
 
+/// Why no fix starts for this project at all, not even on a click: Doppel
+/// or its fixes are switched off there. The inbox offers the button by the
+/// global settings; the project's own `[doppel]`, or the repository's, may
+/// switch fixes off on its own.
+pub(super) fn fixes_switched_off(cfg: &DoppelConfig) -> Option<&'static str> {
+    if !cfg.enabled {
+        Some("Doppel is off for this project")
+    } else if cfg.fix == Autonomy::Off {
+        Some("fixes are switched off for this project")
+    } else {
+        None
+    }
+}
+
 /// Why Doppel may not start a fix for `item` on its own right now, beyond
 /// [`DoppelService::may_auto_fix`] (one in flight, two a day, nothing a
 /// stranger wrote). Checked again at dispatch time: the look that asked for
@@ -134,7 +148,11 @@ pub(super) fn auto_fix_refusal(
     backing_off: bool,
     now_ms: u64,
 ) -> Option<&'static str> {
-    let Some(item) = ledger.items.iter().find(|i| i.id == item_id) else {
+    let Some(item) = ledger
+        .items
+        .iter()
+        .find(|i| i.id == item_id && i.status == ItemStatus::Open)
+    else {
         return Some("item is not open");
     };
     if !cfg.enabled {
@@ -147,6 +165,10 @@ pub(super) fn auto_fix_refusal(
         Some("the plan is nearly used up")
     } else if item.outside_input {
         Some("it came from text written outside the project")
+    } else if item.pr.as_ref().is_some_and(|pr| pr.state == "open") {
+        // Reopened (its session went quiet) while the last attempt's pull
+        // request is still open: a new attempt would orphan it.
+        Some("a pull request for it is still open")
     } else if now_ms.saturating_sub(item.fix_failed_at_ms) < DAY_MS {
         Some("the last attempt failed less than a day ago")
     } else {
@@ -386,6 +408,9 @@ async fn start_fix<R: Runtime>(
         (config, super::config_for_project(&store, slug))
     };
     let cfg = &project_cfg;
+    if let Some(why) = fixes_switched_off(cfg) {
+        return Err(FixError::Refused(why.to_string()));
+    }
     let harness = resolve_strong_harness(
         cfg,
         super::project_default(&app.state::<AppHandleState>(), slug),
@@ -658,8 +683,44 @@ mod tests {
             "outside text"
         );
         l.items[0].outside_input = false;
+        // The last attempt's pull request is still open.
+        l.items[0].pr = Some(raum_core::doppel::FixPr {
+            number: 4,
+            state: "open".into(),
+            ..raum_core::doppel::FixPr::default()
+        });
+        assert!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some());
+        l.items[0].pr.as_mut().unwrap().state = "closed".into();
+        assert_eq!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12), None);
+        // Only an open card: one claimed meanwhile, or retired by the same
+        // look that escalated it, is not fixed again.
+        for status in [ItemStatus::Claimed, ItemStatus::Retired] {
+            l.items[0].status = status;
+            assert!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some());
+        }
+        l.items[0].status = ItemStatus::Open;
         l.paused = true;
         assert!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some());
+    }
+
+    #[test]
+    fn no_fix_starts_where_fixes_are_switched_off_even_on_a_click() {
+        let ask = DoppelConfig::default();
+        assert_eq!(
+            fixes_switched_off(&ask),
+            None,
+            "fix = ask: a click starts it"
+        );
+        let off = DoppelConfig {
+            fix: Autonomy::Off,
+            ..DoppelConfig::default()
+        };
+        assert!(fixes_switched_off(&off).is_some());
+        let disabled = DoppelConfig {
+            enabled: false,
+            ..DoppelConfig::default()
+        };
+        assert!(fixes_switched_off(&disabled).is_some());
     }
 
     #[test]

@@ -101,6 +101,14 @@ pub trait HeadlessHarness: Sync {
         None
     }
 
+    /// Flags for a [`Self::gate_command`] line that deny the run's reading
+    /// tools the [`SECRET_PATH_GLOBS`](super::secrets::SECRET_PATH_GLOBS)
+    /// files, shell-quoted, ready to append. `Some` exactly when
+    /// [`Capabilities::denies_secret_paths`] is true.
+    fn secret_deny_flags(&self) -> Option<String> {
+        None
+    }
+
     /// The permissions an unattended review-gate reviewer of `role` needs,
     /// as flags for [`Self::gate_command`]. Least privilege for the job:
     /// **ship** may edit, run `git` and `gh` and reach the network to push,
@@ -115,6 +123,163 @@ pub trait HeadlessHarness: Sync {
     /// because the user's own flags ([`GateRun::flags`]) are one.
     fn gate_command(&self, run: &GateRun<'_>) -> String;
 }
+
+/// The shell commands a shipping gate reviewer may run, as word prefixes
+/// (`git commit` allows `git commit -m …`), on every harness that can
+/// restrict commands ([`HeadlessHarness::gate_flags`]). `git` by subcommand,
+/// never `git *`: git's global options come before the subcommand, so none of
+/// them can be given — not `-c` / `--config-env` (`alias.*`,
+/// `core.sshCommand`, `core.pager`, `core.fsmonitor`, `core.hooksPath`,
+/// `credential.helper` run commands), not `-C`, `--exec-path`; and
+/// `git config` itself is not here. `gh` by subcommand too, and only those
+/// that read (the ship routine asks for nothing on GitHub but `git push`):
+/// `gh pr merge`, `close`, `ready`, `edit`, `comment`, `gh run cancel`,
+/// `rerun`, `delete`, `gh issue create`, … match nothing, nor do `gh alias`,
+/// `gh extension`, `gh config`, `gh auth` and the user's own aliases and
+/// extensions. A variable in front (`GIT_CONFIG_COUNT=1 git …`,
+/// `GH_REPO=… gh …`) or an absolute path matches none of these.
+pub const SHIP_COMMANDS: &[&str] = &[
+    "git status",
+    "git diff",
+    "git log",
+    "git show",
+    "git blame",
+    "git grep",
+    "git ls-files",
+    "git rev-parse",
+    "git rev-list",
+    "git merge-base",
+    "git describe",
+    "git shortlog",
+    "git branch",
+    "git add",
+    "git rm",
+    "git mv",
+    "git restore",
+    "git commit",
+    "git revert",
+    "git cherry-pick",
+    "git rebase",
+    "git merge",
+    "git fetch",
+    "git pull",
+    "git push",
+    "gh pr view",
+    "gh pr diff",
+    "gh pr checks",
+    "gh pr list",
+    "gh pr status",
+    "gh api",
+    "gh run view",
+    "gh run list",
+    "gh run watch",
+    "gh issue view",
+    "gh issue list",
+    "gh search",
+    "gh status",
+    "gh repo view",
+    "gh release view",
+    "gh release list",
+    "gh workflow view",
+    "gh workflow list",
+];
+
+/// What a shipping gate reviewer may never run even where [`SHIP_COMMANDS`]
+/// allow it, as patterns in which `*` stands for any text (both harnesses
+/// match against the whole command text): merging, every `gh api` call that
+/// is not a plain GET (`-X` / `--method`, fields, a body, GraphQL — a query
+/// is a field, a mutation a write), and the options that make an allowed git
+/// command run another program. Long options match anywhere, so quoting them
+/// does not slip past; short ones need a space or a quote in front, so they
+/// do not catch an endpoint like `repos/o/my-fork`.
+pub const SHIP_DENIED: &[&str] = &[
+    "gh pr merge*",
+    // gh takes flags before the subcommand (`gh pr -R o/r merge 1`), where
+    // no allowed prefix can tell which subcommand follows.
+    "gh pr -*",
+    "gh run -*",
+    "gh issue -*",
+    "gh repo -*",
+    "gh release -*",
+    "gh workflow -*",
+    "gh api*-X*",
+    "gh api*--method*",
+    "gh api* -f*",
+    "gh api*'-f*",
+    "gh api*\"-f*",
+    "gh api* -F*",
+    "gh api*'-F*",
+    "gh api*\"-F*",
+    "gh api*--field*",
+    "gh api*--raw-field*",
+    "gh api*--input*",
+    "gh api*graphql*",
+    "git push*--receive-pack*",
+    "git push*--exec*",
+    // No force, no deleting, no pushing to the default branch: a second
+    // layer under branch protection. `--force*` also covers
+    // `--force-with-lease` and `--force-if-includes`. Two-letter clusters
+    // leave out `-n` (`--dry-run`): a dry run pushes nothing.
+    "git push*--force*",
+    "git push* -f*",
+    "git push*'-f*",
+    "git push*\"-f*",
+    "git push* -uf*",
+    "git push* -vf*",
+    "git push* -qf*",
+    "git push* +*",
+    "git push*'+*",
+    "git push*\"+*",
+    "git push*--mirror*",
+    "git push*--all*",
+    "git push*--prune*",
+    "git push*--delete*",
+    "git push* -d*",
+    "git push*'-d*",
+    "git push*\"-d*",
+    "git push* -ud*",
+    "git push* -vd*",
+    "git push* -qd*",
+    // `:branch` deletes it. `**`, not `*`, at the end: Claude Code reads a
+    // rule ending in `:*` as its legacy prefix syntax.
+    "git push* :**",
+    "git push*':**",
+    "git push*\":**",
+    "git push* main",
+    "git push* main *",
+    "git push*:main",
+    "git push*:main *",
+    "git push*/main",
+    "git push*/main *",
+    "git push*'main'*",
+    "git push*\"main\"*",
+    "git push*:main'*",
+    "git push*:main\"*",
+    "git push*/main'*",
+    "git push*/main\"*",
+    "git push* master",
+    "git push* master *",
+    "git push*:master",
+    "git push*:master *",
+    "git push*/master",
+    "git push*/master *",
+    "git push*'master'*",
+    "git push*\"master\"*",
+    "git push*:master'*",
+    "git push*:master\"*",
+    "git push*/master'*",
+    "git push*/master\"*",
+    "git fetch*--upload-pack*",
+    "git pull*--upload-pack*",
+    "git rebase* -x*",
+    "git rebase*'-x*",
+    "git rebase*\"-x*",
+    "git rebase*--exec*",
+    "git grep* -O*",
+    "git grep*'-O*",
+    "git grep*\"-O*",
+    "git grep*--open-files-in-pager*",
+];
 
 /// One review-gate reviewer, as the gate asks for it.
 #[derive(Debug, Clone, Copy)]
@@ -361,12 +526,231 @@ mod tests {
     use crate::doppel::prompt::ops_schema;
     use crate::doppel::secrets::SECRET_PATH_GLOBS;
 
+    /// A harness that says it denies credential files gives the flags for
+    /// it, and only such a harness does; each glob is in them.
+    #[test]
+    fn secret_deny_flags_follow_the_capability() {
+        for h in HARNESSES {
+            let flags = h.secret_deny_flags();
+            assert_eq!(
+                flags.is_some(),
+                h.capabilities().denies_secret_paths,
+                "{:?}",
+                h.kind()
+            );
+            if let Some(flags) = flags {
+                // Each harness's own tests check the syntax.
+                for glob in SECRET_PATH_GLOBS {
+                    assert!(flags.contains(glob), "{:?}: {glob}", h.kind());
+                }
+            }
+        }
+    }
+
     /// Exhaustive on purpose: a new `AgentKind` does not compile here until
     /// someone decides whether Doppel runs on it.
     fn runs_on(kind: AgentKind) -> bool {
         match kind {
             AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode => true,
             AgentKind::Shell => false,
+        }
+    }
+
+    /// A shipping reviewer gets `git` and `gh` by subcommand: no global
+    /// option, no `git config`, no `gh alias` / `extension`, and every
+    /// denial narrows a command it was given.
+    #[test]
+    fn ship_commands_leave_out_what_runs_other_programs() {
+        for cmd in SHIP_COMMANDS {
+            let mut words = cmd.split(' ');
+            assert!(matches!(words.next(), Some("git" | "gh")), "{cmd}");
+            let sub = words.next().unwrap_or_default();
+            assert!(
+                !sub.is_empty() && !sub.starts_with('-'),
+                "{cmd}: a subcommand"
+            );
+            assert!(
+                ![
+                    "config",
+                    "alias",
+                    "extension",
+                    "ext",
+                    "auth",
+                    "submodule",
+                    "bisect"
+                ]
+                .contains(&sub),
+                "{cmd}"
+            );
+        }
+        for pattern in SHIP_DENIED {
+            assert!(
+                SHIP_COMMANDS.iter().any(|c| {
+                    let group: Vec<&str> = c.splitn(3, ' ').take(2).collect();
+                    pattern.starts_with(&group.join(" "))
+                }),
+                "{pattern} narrows an allowed command"
+            );
+        }
+        // Every gh group allowed by subcommand denies flags in front of the
+        // subcommand, where no prefix can tell which one follows.
+        for cmd in SHIP_COMMANDS.iter().filter(|c| c.split(' ').count() == 3) {
+            let group: Vec<&str> = cmd.split(' ').take(2).collect();
+            let rule = format!("{} -*", group.join(" "));
+            assert!(SHIP_DENIED.contains(&rule.as_str()), "{rule}");
+        }
+    }
+
+    /// `*` stands for any text, the whole command must match.
+    fn glob(pattern: &str, text: &str) -> bool {
+        match pattern.split_once('*') {
+            None => pattern == text,
+            Some((head, rest)) => {
+                text.starts_with(head)
+                    && (head.len()..=text.len())
+                        .filter(|&i| text.is_char_boundary(i))
+                        .any(|i| glob(rest, &text[i..]))
+            }
+        }
+    }
+
+    /// Whether the policy lets a shipping reviewer run `command`, read the
+    /// way Claude Code reads its rules: an allowed prefix as the whole
+    /// command or followed by a space, and no denial matching.
+    fn ship_may_run(command: &str) -> bool {
+        let allowed = SHIP_COMMANDS
+            .iter()
+            .any(|c| command == *c || command.starts_with(&format!("{c} ")));
+        allowed && !SHIP_DENIED.iter().any(|p| glob(p, command))
+    }
+
+    #[test]
+    fn the_ship_policy_stops_merges_however_they_are_spelled() {
+        for denied in [
+            "gh pr merge 1",
+            "gh pr -R o/r merge 1",
+            "gh pr --repo=o/r merge 1 --squash",
+            "gh pr close 1",
+            "gh pr ready 1",
+            "gh pr edit 1 --base main",
+            "gh pr comment 1 -b hi",
+            "GH_REPO=o/r gh pr merge 1",
+            "/opt/homebrew/bin/gh pr merge 1",
+            "gh run -R o/r cancel 1",
+            "gh run rerun 1",
+            "gh issue close 1",
+            "gh api -XPUT repos/o/r/pulls/1/merge",
+            "gh api repos/o/r/pulls/1/merge -X PUT",
+            "gh api repos/o/r/pulls/1/merge --method=PUT",
+            "gh api repos/o/r/pulls/1/merge '-X' PUT",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api graphql -F query=@q",
+            "gh alias set m 'pr merge'",
+            "git -c alias.x='!gh pr merge 1' x",
+            "git -C . -c core.pager=sh log",
+            "git config alias.x '!sh'",
+            "git grep -Otrue x",
+            "git push --receive-pack='sh -c x' origin",
+            "git rebase -x 'gh pr merge 1' main",
+            "sh -c 'gh pr merge 1'",
+        ] {
+            assert!(!ship_may_run(denied), "{denied}");
+        }
+    }
+
+    /// The push rules reach each harness that restricts commands: Claude
+    /// Code as `Bash(…)` deny rules (none ending in `:*`, which it would
+    /// read as a prefix rule), OpenCode as `deny` entries after the allows
+    /// (its last matching rule wins). Codex restricts no commands, only
+    /// what its sandbox lets them touch.
+    #[test]
+    fn push_rules_are_rendered_for_every_harness_that_restricts_commands() {
+        let claude = ClaudeCode.gate_flags(GateRole::Ship);
+        let opencode = opencode_gate_agent(GateRole::Ship).config();
+        let bash = opencode
+            .pointer("/agent/raum-gate-ship/permission/bash")
+            .and_then(Value::as_object)
+            .expect("bash rules");
+        let keys: Vec<&String> = bash.keys().collect();
+        let push_allowed = keys.iter().position(|k| *k == "git push*").unwrap();
+        for pattern in SHIP_DENIED.iter().filter(|p| p.starts_with("git push")) {
+            assert!(!pattern.ends_with(":*"), "{pattern}");
+            let rule = format!("Bash({})", pattern.replace('"', "\\\""));
+            assert!(claude.contains(&rule), "claude: {rule}");
+            assert_eq!(bash[*pattern], "deny", "opencode: {pattern}");
+            let at = keys.iter().position(|k| k == pattern).unwrap();
+            assert!(at > push_allowed, "opencode: {pattern} before the allow");
+        }
+        assert!(!Codex.gate_flags(GateRole::Ship).contains("git push"));
+    }
+
+    /// No force, no delete, nothing pushed to the default branch, however
+    /// it is spelled on one line; ordinary pushes of a feature branch pass.
+    #[test]
+    fn the_ship_policy_stops_force_deletes_and_default_branch_pushes() {
+        for denied in [
+            "git push --force",
+            "git push -f origin fix",
+            "git push origin fix -f",
+            "git push origin fix '-f'",
+            "git push -fu origin fix",
+            "git push -uf origin fix",
+            "git push --force-with-lease origin fix",
+            "git push --force-with-lease=fix:abc origin fix",
+            "git push --force-if-includes origin fix",
+            "git push origin +fix",
+            "git push origin +HEAD:fix",
+            "git push origin '+fix'",
+            "git push --mirror",
+            "git push --all origin",
+            "git push --prune origin",
+            "git push --delete origin fix",
+            "git push origin --delete fix",
+            "git push -d origin fix",
+            "git push origin :fix",
+            "git push origin ':fix'",
+            "git push origin main",
+            "git push origin main --dry-run",
+            "git push origin HEAD:main",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin fix:main",
+            "git push origin 'HEAD:main'",
+            "git push origin \"main\"",
+            "git push -u origin master",
+            "git push origin HEAD:refs/heads/master",
+            // Options before the subcommand are no allowed command at all.
+            "git -c push.default=current push origin main",
+            "git -C . push --force",
+            "git -c alias.p=push p -f",
+        ] {
+            assert!(!ship_may_run(denied), "{denied}");
+        }
+        for allowed in [
+            "git push",
+            "git push origin fix",
+            "git push -u origin fix/main-menu",
+            "git push origin HEAD",
+            "git push origin HEAD:fix",
+            "git push origin maintenance",
+            "git push --dry-run origin fix",
+            "git push --follow-tags origin fix",
+            "git push --set-upstream origin raum/doppel-fix",
+        ] {
+            assert!(ship_may_run(allowed), "{allowed}");
+        }
+        for allowed in [
+            "gh pr view 1 --json mergeable",
+            "gh pr view 1 --repo o/r",
+            "gh pr diff 1",
+            "gh pr checks 1",
+            "gh run view 42 --log-failed",
+            "gh api repos/o/r/pulls/1 --jq .mergeable",
+            "gh api repos/o/my-fork/pulls",
+            "git fetch origin main",
+            "git commit -m fix",
+            "git push",
+        ] {
+            assert!(ship_may_run(allowed), "{allowed}");
         }
     }
 

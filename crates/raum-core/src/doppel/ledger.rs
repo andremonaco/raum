@@ -17,6 +17,7 @@ use super::model::{
     FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Reported, Response, Rule,
     RunRecord,
 };
+use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
 /// Open items older than this are retired: a gap nobody acted on for two
@@ -40,7 +41,7 @@ const MAX_EVIDENCE: usize = 4;
 const MAX_EVIDENCE_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LedgerLimits {
+pub struct LedgerLimits<'a> {
     /// Maximum live (open / claimed / landed / snoozed) items.
     pub max_open: usize,
     /// Whether this run may add or remove standing instructions. Only a
@@ -56,9 +57,14 @@ pub struct LedgerLimits {
     /// The run read text written outside the project; what it adds is
     /// marked [`DoppelItem::outside_input`].
     pub outside_input: bool,
+    /// The live sessions a `claim` op may name ("this session is already on
+    /// it"). A claim for any other session — made up, or long finished —
+    /// would hold the item for two days with nobody on it. Empty (the
+    /// default): the run may not claim at all.
+    pub live_sessions: &'a [String],
 }
 
-impl Default for LedgerLimits {
+impl Default for LedgerLimits<'_> {
     fn default() -> Self {
         Self {
             max_open: 5,
@@ -66,6 +72,7 @@ impl Default for LedgerLimits {
             observe_auto: false,
             allow_lessons: false,
             outside_input: false,
+            live_sessions: &[],
         }
     }
 }
@@ -281,7 +288,7 @@ impl Ledger {
                     ok
                 }
                 "claim" => {
-                    let ok = self.apply_claim(op, now_ms);
+                    let ok = self.apply_claim(op, limits.live_sessions, now_ms);
                     report.claimed += u32::from(ok);
                     ok
                 }
@@ -306,19 +313,34 @@ impl Ledger {
                 report.rejected += 1;
             }
         }
+        // A later add may have evicted an item escalated earlier in the run.
+        report.escalations.retain(|e| {
+            self.items
+                .iter()
+                .any(|i| i.id == e.item_id && i.status == ItemStatus::Open)
+        });
         self.prune();
         report
     }
 
     /// Returns the new item's id.
     fn apply_add(&mut self, op: &DoppelOp, limits: LedgerLimits, now_ms: u64) -> Option<String> {
-        let title = clip(op.title.as_deref().unwrap_or_default(), MAX_TITLE_CHARS);
-        let why = clip(op.why.as_deref().unwrap_or_default(), MAX_WHY_CHARS);
+        // Redacted before clipped: a look reads the repository (Codex's
+        // shell can open `.env`) and may quote what it read, and all of this
+        // is stored and goes into later prompts and fix briefs.
+        let title = clip(
+            &redact_text(op.title.as_deref().unwrap_or_default()),
+            MAX_TITLE_CHARS,
+        );
+        let why = clip(
+            &redact_text(op.why.as_deref().unwrap_or_default()),
+            MAX_WHY_CHARS,
+        );
         let evidence: Vec<String> = op
             .evidence
             .iter()
             .flatten()
-            .map(|e| clip(e, MAX_EVIDENCE_CHARS))
+            .map(|e| clip(&redact_text(e), MAX_EVIDENCE_CHARS))
             .filter(|e| !e.is_empty())
             .take(MAX_EVIDENCE)
             .collect();
@@ -429,7 +451,10 @@ impl Ledger {
                 None => {}
             }
         }
-        let prompt = clip(op.prompt.as_deref().unwrap_or_default(), MAX_PROMPT_CHARS);
+        let prompt = clip(
+            &redact_text(op.prompt.as_deref().unwrap_or_default()),
+            MAX_PROMPT_CHARS,
+        );
         let item = DoppelItem {
             id: self.fresh_id(&title, now_ms),
             prompt: if prompt.is_empty() {
@@ -585,7 +610,7 @@ impl Ledger {
                 }
                 Some(FixPrEvent::Closed) if item.status.is_live() => {
                     // Not merged: the work is not done, and nobody is on it.
-                    item.status = ItemStatus::Open;
+                    reopen(item);
                     item.claimed_by = None;
                     item.claimed_by_look = false;
                     item.note = Some(format!(
@@ -882,10 +907,13 @@ impl Ledger {
             .count()
     }
 
-    fn apply_claim(&mut self, op: &DoppelOp, now_ms: u64) -> bool {
+    fn apply_claim(&mut self, op: &DoppelOp, live_sessions: &[String], now_ms: u64) -> bool {
         let Some(session) = non_empty(op.session.as_deref()) else {
             return false;
         };
+        if !live_sessions.contains(&session) {
+            return false;
+        }
         let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
             return false;
         };
@@ -910,7 +938,7 @@ impl Ledger {
             return false;
         }
         item.status = to;
-        item.note = non_empty(op.note.as_deref()).map(|n| clip(&n, MAX_NOTE_CHARS));
+        item.note = non_empty(op.note.as_deref()).map(|n| clip(&redact_text(&n), MAX_NOTE_CHARS));
         item.updated_at_ms = now_ms;
         true
     }
@@ -924,11 +952,11 @@ impl Ledger {
         if item.status != ItemStatus::Landed {
             return false;
         }
-        item.status = ItemStatus::Open;
+        reopen(item);
         item.claimed_by = None;
         item.claimed_harness = None;
         item.claimed_by_look = false;
-        item.note = non_empty(op.note.as_deref()).map(|n| clip(&n, MAX_NOTE_CHARS));
+        item.note = non_empty(op.note.as_deref()).map(|n| clip(&redact_text(&n), MAX_NOTE_CHARS));
         item.updated_at_ms = now_ms;
         true
     }
@@ -996,10 +1024,13 @@ impl Ledger {
         for id in expired {
             changed |= self.remove_rule(&id, now_ms);
         }
+        // A clock that ran ahead and was set back.
+        changed |= self.activity.clamp_future(now_ms);
+        changed |= self.clamp_future_runs(now_ms);
         for item in &mut self.items {
             match item.status {
                 ItemStatus::Snoozed if item.snoozed_until_ms.is_none_or(|t| t <= now_ms) => {
-                    item.status = ItemStatus::Open;
+                    reopen(item);
                     item.snoozed_until_ms = None;
                     item.updated_at_ms = now_ms;
                     changed = true;
@@ -1019,11 +1050,15 @@ impl Ledger {
                     changed = true;
                 }
                 // A claim that went nowhere — the session never reported
-                // in, or died — must not hold a slot forever.
+                // in, or died — must not hold a slot forever. A fix whose
+                // pull request is still open is not stuck: the PR waits
+                // for review, and reopening would let a look start a second
+                // fix next to it.
                 ItemStatus::Claimed | ItemStatus::Landed
-                    if now_ms.saturating_sub(item.updated_at_ms) > STUCK_AFTER_MS =>
+                    if now_ms.saturating_sub(item.updated_at_ms) > STUCK_AFTER_MS
+                        && item.pr.as_ref().is_none_or(|pr| pr.state != "open") =>
                 {
-                    item.status = ItemStatus::Open;
+                    reopen(item);
                     item.claimed_by = None;
                     item.claimed_by_look = false;
                     item.note = Some("The session working on this went quiet.".to_string());
@@ -1079,9 +1114,11 @@ impl Ledger {
         let Some(item) = self.item_mut(id) else {
             return false;
         };
-        item.status = ItemStatus::Open;
+        reopen(item);
         item.claimed_by = None;
         item.claimed_harness = None;
+        item.claimed_by_look = false;
+        item.handled_outside = false;
         item.snoozed_until_ms = None;
         item.dismiss_reason = None;
         item.note = None;
@@ -1090,6 +1127,7 @@ impl Ledger {
     }
 
     pub fn record_run(&mut self, run: RunRecord) {
+        self.clamp_future_runs(run.at_ms);
         let cutoff = run.at_ms.saturating_sub(RUN_HISTORY_MS);
         self.runs.push(run);
         self.runs.retain(|r| r.at_ms >= cutoff);
@@ -1097,6 +1135,18 @@ impl Ledger {
             let drop = self.runs.len() - MAX_RUN_HISTORY;
             self.runs.drain(..drop);
         }
+    }
+
+    /// Runs recorded while the clock ran ahead count as run `now_ms`: they
+    /// cost what they cost, but a run "tomorrow" must not use up every day's
+    /// budget until real time catches up. Returns whether any moved.
+    fn clamp_future_runs(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        for run in self.runs.iter_mut().filter(|r| r.at_ms > now_ms) {
+            run.at_ms = now_ms;
+            changed = true;
+        }
+        changed
     }
 
     /// Observer runs since `since_ms` (failed ones included — they cost too).
@@ -1131,7 +1181,11 @@ impl Ledger {
             h.update(salt.to_le_bytes());
             let digest = h.finalize();
             let id = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+            // Memory and lessons too: memory is matched by id when Doppel
+            // learns from responses, so a reused id would inherit a verdict.
             if !self.items.iter().any(|i| i.id == id)
+                && !self.memory.iter().any(|m| m.id == id)
+                && !self.lessons.iter().any(|l| l.id == id)
                 && !self.rules.iter().any(|r| r.id == id)
                 && !self.knowledge.facts.iter().any(|f| f.id == id)
                 && !self.knowledge.probes.iter().any(|p| p.id == id)
@@ -1141,6 +1195,16 @@ impl Ledger {
             salt += 1;
         }
     }
+}
+
+/// Put `item` back in front of the user. Its days on screen start over:
+/// they counted towards "seen several times and left alone", and an item
+/// the user restored, woke from a snooze or sent back to work has not been
+/// left alone since.
+fn reopen(item: &mut DoppelItem) {
+    item.status = ItemStatus::Open;
+    item.seen_days = 0;
+    item.last_seen_day = 0;
 }
 
 fn digest_of(parts: &[&str]) -> String {
@@ -1438,12 +1502,29 @@ mod tests {
         );
         assert_eq!(r.rejected, 1);
         claim.session = Some("raum-claude-1".into());
+        let live = ["raum-claude-1".to_string()];
+        let with_live = LedgerLimits {
+            live_sessions: &live,
+            ..LedgerLimits::default()
+        };
+        // Only a session that is running right now can be named.
+        let mut ghost = claim.clone();
+        ghost.session = Some("raum-claude-9".into());
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![ghost, claim.clone()],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            3,
+        );
+        assert_eq!((r.claimed, r.rejected), (0, 2), "no live sessions given");
         let r = l.apply_ops(
             &DoppelOps {
                 ops: vec![claim],
                 ..DoppelOps::default()
             },
-            LedgerLimits::default(),
+            with_live,
             3,
         );
         assert_eq!(r.claimed, 1);
@@ -1460,6 +1541,107 @@ mod tests {
         assert_eq!(l.items[0].status, ItemStatus::Open);
         assert!(l.tick(5000 + ITEM_TTL_MS + 10_000));
         assert_eq!(l.item_mut(&b).unwrap().status, ItemStatus::Retired);
+    }
+
+    /// An item put back in front of the user starts its "seen and left
+    /// alone" count over; otherwise the next tick writes it off again.
+    #[test]
+    fn restored_and_woken_items_are_not_ignored_again_at_once() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let mut l = ledger_with(&["a", "b"]);
+        let (a, b) = (l.items[0].id.clone(), l.items[1].id.clone());
+        for day in 1..=u64::from(SEEN_DAYS_TO_IGNORE) {
+            l.mark_seen(day * DAY, None);
+        }
+        let later = IGNORE_AFTER_MS + 10 * DAY;
+        // Seen on several days, a week old: written off as ignored.
+        assert!(l.snooze(&b, later, later - DAY));
+        assert!(l.tick(later - DAY));
+        assert_eq!(l.item_mut(&a).unwrap().status, ItemStatus::Ignored);
+
+        // Restored by the user: open, and still open after the next tick.
+        assert!(l.restore(&a, later));
+        // Woken from its snooze: open, not ignored on the same tick.
+        l.tick(later);
+        for id in [&a, &b] {
+            assert_eq!(l.item_mut(id).unwrap().status, ItemStatus::Open, "{id}");
+            assert_eq!(l.item_mut(id).unwrap().response(), Response::None);
+        }
+    }
+
+    /// A fix whose pull request waits for review is not a stuck claim: it
+    /// stays out of the looks' reach instead of going back to Open.
+    #[test]
+    fn a_claim_with_an_open_pull_request_is_not_stuck() {
+        let mut l = ledger_with(&["a", "b"]);
+        let (a, b) = (l.items[0].id.clone(), l.items[1].id.clone());
+        for id in [&a, &b] {
+            assert!(l.note_prompt("s1", None, &format!("go doppel:{id}"), 2000));
+        }
+        l.item_mut(&a).unwrap().pr = Some(FixPr {
+            number: 7,
+            url: String::new(),
+            state: "open".into(),
+            checks: "pending".into(),
+        });
+        assert!(l.tick(2000 + STUCK_AFTER_MS + 1));
+        assert_eq!(l.item_mut(&a).unwrap().status, ItemStatus::Claimed);
+        assert_eq!(l.item_mut(&b).unwrap().status, ItemStatus::Open);
+    }
+
+    /// An escalation is only handed out for an item still open at the end
+    /// of the run: a later add may have evicted it.
+    #[test]
+    fn an_item_evicted_in_the_same_run_is_not_escalated() {
+        let mut next = add("Tidy the config loader");
+        next.kind = Some("next".into());
+        next.mode = Some("fix".into());
+        let mut risk = add("Production deploy is failing");
+        risk.kind = Some("risk".into());
+        let mut l = Ledger::default();
+        let r = l.apply_ops(
+            &DoppelOps {
+                ops: vec![next, risk],
+                ..DoppelOps::default()
+            },
+            LedgerLimits {
+                max_open: 1,
+                ..LedgerLimits::default()
+            },
+            1,
+        );
+        assert_eq!(r.added, 2);
+        assert_eq!(l.items[0].status, ItemStatus::Retired);
+        assert!(r.escalations.is_empty(), "{:?}", r.escalations);
+    }
+
+    #[test]
+    fn fresh_ids_do_not_reuse_remembered_ones() {
+        let mut l = Ledger::default();
+        let taken = l.fresh_id("t", 1);
+        l.memory.push(Reported {
+            id: taken.clone(),
+            ..Reported::default()
+        });
+        assert_ne!(l.fresh_id("t", 1), taken);
+    }
+
+    #[test]
+    fn item_text_is_stored_redacted() {
+        let mut l = Ledger::default();
+        let mut leak = add("Rotate DB_PASSWORD=hunter2 before launch");
+        leak.evidence = Some(vec![".env:3 STRIPE_SECRET=sk_live_abcdefghijklmnop".into()]);
+        l.apply_ops(
+            &DoppelOps {
+                ops: vec![leak],
+                ..DoppelOps::default()
+            },
+            LedgerLimits::default(),
+            1,
+        );
+        let item = &l.items[0];
+        assert!(!item.title.contains("hunter2") && !item.prompt.contains("hunter2"));
+        assert!(!item.evidence[0].contains("sk_live"));
     }
 
     #[test]
@@ -1844,7 +2026,15 @@ mod tests {
             session: Some("s9".into()),
             ..op("claim", &a)
         };
-        l.apply_ops(&one(claim), LedgerLimits::default(), 10);
+        let live = ["s9".to_string()];
+        l.apply_ops(
+            &one(claim),
+            LedgerLimits {
+                live_sessions: &live,
+                ..LedgerLimits::default()
+            },
+            10,
+        );
         assert_eq!(l.items[0].response(), Response::Redundant);
         // The developer starts "b" from its card: the marker is theirs.
         l.note_prompt("s2", None, &format!("do it {}", claim_marker(&b)), 11);

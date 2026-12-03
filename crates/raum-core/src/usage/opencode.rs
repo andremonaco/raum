@@ -165,20 +165,12 @@ pub(crate) fn message_record(v: &Value, row: RowContext<'_>) -> Option<Record> {
     Some((meta, usage, provider))
 }
 
-/// Which rows to pull from the database.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum DbFilter<'a> {
-    /// Every message created at or after this unix-ms instant.
-    Since(i64),
-    /// Every message of one session.
-    Session(&'a str),
-}
-
-/// Read assistant messages from `opencode.db`. Any failure (locked, schema
-/// changed, not a database) degrades to an empty list.
-pub(crate) fn read_db(db: &Path, filter: DbFilter<'_>) -> Vec<Record> {
-    match try_read_db(db, filter) {
-        Ok(records) => records,
+/// Assistant messages of one session from `opencode.db`. Any failure
+/// (locked, schema changed, not a database) degrades to an empty list.
+pub(crate) fn read_db_session(db: &Path, session_id: &str) -> Vec<Record> {
+    let rows = open_db(db).and_then(|conn| query_records(&conn, "m.session_id = ?1", [session_id]));
+    match rows {
+        Ok(rows) => rows.into_iter().filter_map(|(_, _, r)| r).collect(),
         Err(e) => {
             debug!(path = %db.display(), error = %e, "opencode usage: database read failed");
             Vec::new()
@@ -186,55 +178,178 @@ pub(crate) fn read_db(db: &Path, filter: DbFilter<'_>) -> Vec<Record> {
     }
 }
 
-/// `(id, session_id, data, session directory)`.
-type DbRow = (String, String, String, Option<String>);
+/// `(id, session_id, data, session directory, time_updated)`.
+type DbRow = (String, String, String, Option<String>, Option<i64>);
 
-fn try_read_db(db: &Path, filter: DbFilter<'_>) -> rusqlite::Result<Vec<Record>> {
+/// `SELECT` of assistant messages; callers append `AND …` conditions.
+/// `instr` keeps user messages (and their potentially large bodies) out of
+/// the JSON parser without needing SQLite's JSON functions.
+const SELECT_ASSISTANT: &str = "SELECT m.id, m.session_id, m.data, s.directory, m.time_updated \
+     FROM message m \
+     LEFT JOIN session s ON s.id = m.session_id \
+     WHERE instr(m.data, '\"role\":\"assistant\"') > 0";
+
+fn open_db(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_millis(250))?;
-    // `instr` keeps user messages (and their potentially large bodies) out
-    // of the JSON parser without needing SQLite's JSON functions.
-    let base = "SELECT m.id, m.session_id, m.data, s.directory FROM message m \
-                LEFT JOIN session s ON s.id = m.session_id \
-                WHERE instr(m.data, '\"role\":\"assistant\"') > 0";
-    let mut out = Vec::new();
-    let mut push = |row: DbRow| {
-        let (id, session_id, data, dir) = row;
-        if let Ok(v) = serde_json::from_str::<Value>(&data)
-            && let Some(record) = message_record(
-                &v,
-                RowContext {
-                    id: Some(&id),
-                    session_id: Some(&session_id),
-                    dir: dir.as_deref(),
-                },
-            )
-        {
-            out.push(record);
+    Ok(conn)
+}
+
+/// One assistant row: message id, `time_updated` (0 when the column is
+/// absent or null) and its usage record, `None` when it is not (yet) one.
+type DbRecordRow = (String, i64, Option<Record>);
+
+/// Rows of `SELECT_ASSISTANT AND <condition>`.
+fn query_records(
+    conn: &rusqlite::Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<DbRecordRow>> {
+    let mut stmt = conn.prepare(&format!("{SELECT_ASSISTANT} AND {condition}"))?;
+    let rows = stmt.query_map(params, |r| -> rusqlite::Result<DbRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+    Ok(rows
+        .flatten()
+        .map(|(id, session_id, data, dir, updated)| {
+            let record = serde_json::from_str::<Value>(&data).ok().and_then(|v| {
+                message_record(
+                    &v,
+                    RowContext {
+                        id: Some(&id),
+                        session_id: Some(&session_id),
+                        dir: dir.as_deref(),
+                    },
+                )
+            });
+            (id, updated.unwrap_or(0), record)
+        })
+        .collect())
+}
+
+/// A full re-read at least this often catches what the incremental read
+/// cannot see: rows deleted (a session removed cascades to its messages)
+/// while others were added, so the row count did not drop.
+const DB_FULL_READ_EVERY: Duration = Duration::from_secs(15 * 60);
+/// Rows updated this long before the newest one seen are read again: a
+/// writer may commit a row stamped earlier than one already read.
+const DB_UPDATE_SLACK_MS: i64 = 60_000;
+
+/// Incrementally read `opencode.db`: after one full read of the look-back
+/// window, a changed database only yields the rows updated since the newest
+/// one seen (OpenCode bumps `time_updated` on every write of a message,
+/// streaming included). Falls back to a full read when the file was
+/// replaced, its row count dropped (deletions), the horizon moved back, an
+/// incremental query fails (older schema), or [`DB_FULL_READ_EVERY`] passed.
+#[derive(Debug, Default)]
+pub(crate) struct DbCache {
+    signature: Option<DbSignature>,
+    /// `(device, inode)` of the database file.
+    file_id: Option<(u64, u64)>,
+    horizon_ms: i64,
+    /// Newest `time_updated` seen.
+    max_updated_ms: i64,
+    /// `count(*)` of the message table at the last read.
+    row_count: i64,
+    last_full: Option<std::time::Instant>,
+    records: HashMap<String, Record>,
+}
+
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+impl DbCache {
+    pub(crate) fn refresh(&mut self, db: &Path, horizon_ms: i64) {
+        let Some(sig) = db_signature(db) else {
+            *self = Self::default();
+            return;
+        };
+        if self.signature == Some(sig) && horizon_ms >= self.horizon_ms {
+            self.records
+                .retain(|_, (_, u, _)| u.timestamp_ms >= horizon_ms);
+            return;
         }
-    };
-    let read_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DbRow> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-    };
-    match filter {
-        DbFilter::Since(since_ms) => {
-            let mut stmt = conn.prepare(&format!("{base} AND m.time_created >= ?1"))?;
-            for row in stmt.query_map([since_ms], read_row)?.flatten() {
-                push(row);
+        let id = file_id(db);
+        let incremental = self.signature.is_some()
+            && self.file_id == id
+            && horizon_ms >= self.horizon_ms
+            && self
+                .last_full
+                .is_some_and(|t| t.elapsed() < DB_FULL_READ_EVERY);
+        let result = open_db(db).and_then(|conn| {
+            let count: i64 = conn.query_row("SELECT count(*) FROM message", [], |r| r.get(0))?;
+            if incremental
+                && count >= self.row_count
+                && self.read_updated(&conn, horizon_ms).is_ok()
+            {
+                self.row_count = count;
+                return Ok(());
             }
-        }
-        DbFilter::Session(id) => {
-            let mut stmt = conn.prepare(&format!("{base} AND m.session_id = ?1"))?;
-            for row in stmt.query_map([id], read_row)?.flatten() {
-                push(row);
+            self.read_full(&conn, horizon_ms)?;
+            self.row_count = count;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                self.signature = Some(sig);
+                self.file_id = id;
+                self.horizon_ms = horizon_ms;
+                self.records
+                    .retain(|_, (_, u, _)| u.timestamp_ms >= horizon_ms);
+            }
+            Err(e) => {
+                // Locked or not a database: keep what we had, retry next pass.
+                debug!(path = %db.display(), error = %e, "opencode usage: database read failed");
+                self.signature = None;
             }
         }
     }
-    Ok(out)
+
+    fn read_full(&mut self, conn: &rusqlite::Connection, horizon_ms: i64) -> rusqlite::Result<()> {
+        let rows = query_records(conn, "m.time_created >= ?1", [horizon_ms])?;
+        self.max_updated_ms = rows.iter().map(|(_, at, _)| *at).max().unwrap_or(0);
+        self.records = rows
+            .into_iter()
+            .filter_map(|(id, _, r)| Some((id, r?)))
+            .collect();
+        self.last_full = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    fn read_updated(
+        &mut self,
+        conn: &rusqlite::Connection,
+        horizon_ms: i64,
+    ) -> rusqlite::Result<()> {
+        let since = self.max_updated_ms.saturating_sub(DB_UPDATE_SLACK_MS);
+        let rows = query_records(
+            conn,
+            "m.time_updated >= ?1 AND m.time_created >= ?2",
+            [since, horizon_ms],
+        )?;
+        for (id, updated, record) in rows {
+            self.max_updated_ms = self.max_updated_ms.max(updated);
+            match record {
+                Some(r) => {
+                    self.records.insert(id, r);
+                }
+                None => {
+                    self.records.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
 }
 
 /// `(len, mtime)` of the database and its write-ahead log: OpenCode writes
@@ -405,7 +520,7 @@ pub(crate) fn read_legacy_session(storage: &Path, session_id: &str) -> Option<Ve
 pub(crate) fn session_records(data: &Path, id: &str) -> Option<Vec<Record>> {
     let db = data.join("opencode.db");
     let mut records = if db.is_file() {
-        read_db(&db, DbFilter::Session(id))
+        read_db_session(&db, id)
     } else {
         Vec::new()
     };
@@ -459,6 +574,61 @@ pub(crate) mod tests {
         assert!(message_record(&user, RowContext::default()).is_none());
     }
 
+    fn since(db: &Path, horizon_ms: i64) -> Vec<Record> {
+        let mut cache = DbCache::default();
+        cache.refresh(db, horizon_ms);
+        cache.records().cloned().collect()
+    }
+
+    fn cached_total(cache: &DbCache) -> u64 {
+        cache.records().map(|(_, u, _)| u.total_tokens()).sum()
+    }
+
+    #[test]
+    fn database_is_read_incrementally_with_a_full_read_on_deletion() {
+        const T: i64 = 1_782_122_631_588;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        write_db(&db, &[("msg_a1", "ses_1", T, ASSISTANT)], &[]);
+        let mut cache = DbCache::default();
+        cache.refresh(&db, 0);
+        assert_eq!(cached_total(&cache), 31_485);
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let b = ASSISTANT.replace("msg_a1", "msg_b");
+        conn.execute(
+            "INSERT INTO message VALUES ('msg_b', 'ses_1', ?1, ?1, ?2)",
+            rusqlite::params![T + 1_000, b],
+        )
+        .unwrap();
+        // msg_a1 streams on: more output, `time_updated` bumped.
+        conn.execute(
+            "UPDATE message SET data = ?1, time_updated = ?2 WHERE id = 'msg_a1'",
+            rusqlite::params![
+                ASSISTANT.replace("\"output\":121", "\"output\":1121"),
+                T + 600_000
+            ],
+        )
+        .unwrap();
+        cache.refresh(&db, 0);
+        assert_eq!(cached_total(&cache), 31_485 + 1_000 + 31_485);
+
+        // A change that does not bump `time_updated` (older than the slack)
+        // is invisible to the incremental read …
+        conn.execute(
+            "UPDATE message SET data = ?1 WHERE id = 'msg_b'",
+            [b.replace("\"output\":121", "\"output\":2121")],
+        )
+        .unwrap();
+        cache.refresh(&db, 0);
+        assert_eq!(cached_total(&cache), 31_485 + 1_000 + 31_485);
+        // … until a deletion drops the row count and forces a full read.
+        conn.execute("DELETE FROM message WHERE id = 'msg_a1'", [])
+            .unwrap();
+        cache.refresh(&db, 0);
+        assert_eq!(cached_total(&cache), 31_485 + 2_000);
+    }
+
     pub(crate) fn write_db(
         path: &Path,
         rows: &[(&str, &str, i64, &str)],
@@ -508,7 +678,7 @@ pub(crate) mod tests {
             ],
             &[("ses_1", "/Users/me/slides")],
         );
-        let recent = read_db(&db, DbFilter::Since(1_782_000_000_000));
+        let recent = since(&db, 1_782_000_000_000);
         assert_eq!(recent.len(), 1);
         // Directory comes from the session table when the message lacks `path`,
         // id and session from the columns.
@@ -519,13 +689,14 @@ pub(crate) mod tests {
         let legacy: Value = serde_json::from_str(ASSISTANT).unwrap();
         let (_, legacy_usage, _) = message_record(&legacy, RowContext::default()).unwrap();
         assert_eq!(legacy_usage.dedupe_key, recent[0].1.dedupe_key);
-        assert_eq!(read_db(&db, DbFilter::Session("ses_2")).len(), 1);
-        assert!(read_db(&db, DbFilter::Session("nope")).is_empty());
+        assert_eq!(read_db_session(&db, "ses_2").len(), 1);
+        assert!(read_db_session(&db, "nope").is_empty());
         assert!(db_signature(&db).is_some());
         // Not a database → empty, not a panic.
         let junk = dir.path().join("junk.db");
         std::fs::write(&junk, b"not sqlite").unwrap();
-        assert!(read_db(&junk, DbFilter::Since(0)).is_empty());
+        assert!(since(&junk, 0).is_empty());
+        assert!(read_db_session(&junk, "ses_1").is_empty());
     }
 
     #[test]

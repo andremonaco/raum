@@ -1,5 +1,5 @@
-//! `terminal_spawn_background`: start a harness session that nobody is
-//! looking at yet.
+//! [`spawn_background`]: start a harness session that nobody is looking at
+//! yet.
 //!
 //! A normal spawn is driven by a mounted, visible pane: the grid measures
 //! it, and its native surface draws the session.
@@ -83,33 +83,6 @@ impl PendingLaunch {
     }
 }
 
-/// Start `kind` in `worktree_id` (or the project root) with `initial_prompt`,
-/// in the background. Returns the raum session id.
-#[tauri::command]
-pub async fn terminal_spawn_background<R: Runtime>(
-    app: AppHandle<R>,
-    project_slug: String,
-    worktree_id: Option<String>,
-    kind: AgentKind,
-    initial_prompt: Option<String>,
-    model_override: Option<ModelOverride>,
-) -> Result<String, String> {
-    let launch = spawn_background(
-        app,
-        project_slug,
-        worktree_id,
-        kind,
-        initial_prompt,
-        model_override,
-        None,
-    )
-    .await?;
-    if let Some(reason) = launch.unconfirmed {
-        return Err(reason);
-    }
-    Ok(launch.session_id)
-}
-
 #[derive(Debug)]
 pub(crate) struct BackgroundLaunch {
     pub session_id: String,
@@ -117,9 +90,10 @@ pub(crate) struct BackgroundLaunch {
     pub unconfirmed: Option<String>,
 }
 
-/// [`terminal_spawn_background`] for callers inside raum. `added_flags` go
-/// after the user's own `extra_flags` for this one session (Doppel narrows
-/// a fix session's permissions this way); `None` = the user's flags only.
+/// Start `kind` in `worktree_id` (or the project root) with `initial_prompt`,
+/// in the background. `added_flags` go after the user's own `extra_flags` for
+/// this one session (Doppel narrows a fix session's permissions this way);
+/// `None` = the user's flags only.
 pub(crate) async fn spawn_background<R: Runtime>(
     app: AppHandle<R>,
     project_slug: String,

@@ -157,7 +157,12 @@ impl ClaudeParser {
         // The prompt of this call is what the context window holds now.
         if !data.is_subagent {
             let used = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
-            let window = context_window_tokens(usage.model.as_deref().unwrap_or_default());
+            // The transcript stores the API model id, never Claude Code's
+            // `[1m]` alias: a prompt past 200K proves the 1M window.
+            let mut window = context_window_tokens(usage.model.as_deref().unwrap_or_default());
+            if used > window {
+                window = window.max(1_000_000);
+            }
             data.context = Some(ContextFill {
                 used_tokens: used,
                 window_tokens: window,
@@ -408,6 +413,19 @@ mod tests {
         assert_eq!(fable.output_tokens, 2419);
         assert_eq!(context_window_tokens("claude-opus-4-5-20251101"), 200_000);
         assert_eq!(context_window_tokens("claude-sonnet-4-5[1m]"), 1_000_000);
+    }
+
+    #[test]
+    fn a_prompt_past_200k_means_the_1m_window() {
+        // Sonnet 4.5 with the 1M context: the transcript says only
+        // `claude-sonnet-4-5-…`, but the prompt held 450K tokens.
+        let line = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","sessionId":"s","requestId":"r","message":{"id":"m","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10,"cache_read_input_tokens":449990,"cache_creation_input_tokens":0,"output_tokens":5}}}"#;
+        let ctx = parse(&[line]).context.unwrap();
+        assert_eq!(ctx.window_tokens, 1_000_000);
+        assert!((ctx.used_percent - 45.0).abs() < 1e-9);
+        // Below 200K the model's own window stands.
+        let small = line.replace("449990", "99990");
+        assert_eq!(parse(&[&small]).context.unwrap().window_tokens, 200_000);
     }
 
     #[test]

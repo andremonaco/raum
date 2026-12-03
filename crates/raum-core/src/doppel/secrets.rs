@@ -23,7 +23,9 @@ pub const REDACTED: &str = "[redacted]";
 
 /// Words that make the name of a variable, key, header or flag a credential.
 /// Spliced into the patterns below in place of `<CRED>`.
-const CREDENTIAL: &str = r"(?:secret|token|passw(?:or)?d|passphrase|authorization|api[_-]?key|private[ _-]?key|credential|connection[ _-]?string|access[_-]?key)";
+/// `pass` and `pwd` only as a whole part of the name (`DB_PASS`, `SMTP_PWD`,
+/// `--pass`), so `bypass` and `passenger` stay names.
+const CREDENTIAL: &str = r"(?:secret|token|passw(?:or)?d|passphrase|authorization|api[_-]?key|private[ _-]?key|credential|connection[ _-]?string|access[_-]?key|(?:\b|_)(?:pass|pwd)(?:\b|_))";
 
 fn pattern(source: &str) -> Regex {
     Regex::new(&source.replace("<CRED>", CREDENTIAL)).expect("secret pattern compiles")
@@ -93,6 +95,14 @@ static USER_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r#"(?P<head>(?:^|[\s"'])(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)(?P<value>[^\s"']+)"#)
 });
 
+/// A password glued to `-p` (`mysql -u root -phunter2`; a bare `-p` asks for
+/// it) or after `sshpass -p`.
+static DASH_P_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r#"(?P<head>(?:\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n;&|]*?[ \t]-p|\bsshpass[ \t]+-p[ \t]*))(?P<value>[^\s"'][^\s]*)"#,
+    )
+});
+
 /// `name: DB_PASSWORD` — Kubernetes env lists, JSON and YAML put the value
 /// on the next line, under a key that names nothing.
 static NAME_LINE: LazyLock<Regex> =
@@ -153,6 +163,13 @@ pub fn redact_text(text: &str) -> String {
         let value = &c["value"];
         // `docker run -u 1000:1000` is a uid and gid.
         if is_placeholder(value) || value.chars().all(|c| c.is_ascii_digit()) {
+            c[0].to_string()
+        } else {
+            format!("{}{REDACTED}", &c["head"])
+        }
+    });
+    let text = DASH_P_PASSWORD.replace_all(&text, |c: &Captures| {
+        if is_placeholder(&c["value"]) {
             c[0].to_string()
         } else {
             format!("{}{REDACTED}", &c["head"])
@@ -352,13 +369,47 @@ fn redact_segments(word: &str, delimiters: &[char]) -> String {
 /// The same files as globs, for a harness to deny its own read tools, are
 /// [`SECRET_PATH_GLOBS`].
 pub fn is_secret_path(path: &Path) -> bool {
-    const DIRS: &[&str] = &[".ssh", ".aws", ".kube", ".gnupg"];
+    const DIRS: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".kube",
+        ".gnupg",
+        ".azure",
+        // gcloud's per-account credentials.
+        "legacy_credentials",
+    ];
     /// A file name that is a credential store only in its own directory.
     const IN_DIR: &[(&str, &str)] = &[(".docker", "config.json"), ("gh", "hosts.yml")];
-    const NAMES: &[&str] = &[".env", ".npmrc", ".netrc", ".pypirc", ".git-credentials"];
-    const EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "tfvars"];
-    const KEY_FILES: &[&str] = &["id_rsa", "id_ed25519"];
-    const DATA_FILES: &[&str] = &["credentials", "secrets.", "kubeconfig"];
+    const NAMES: &[&str] = &[
+        ".env",
+        // direnv and Wrangler's local secrets.
+        ".envrc",
+        ".dev.vars",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        ".git-credentials",
+        ".pgpass",
+        ".htpasswd",
+        ".vault-token",
+        ".s3cfg",
+        ".boto",
+        ".dockercfg",
+        ".terraformrc",
+        "terraform.rc",
+    ];
+    const EXTENSIONS: &[&str] = &[
+        "pem", "key", "p12", "pfx", "p8", "jks", "keystore", "kdbx", "ppk", "tfvars", "env",
+    ];
+    const KEY_FILES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
+    const DATA_FILES: &[&str] = &[
+        "credentials",
+        "secrets.",
+        "kubeconfig",
+        // gcloud's application default credentials and token cache.
+        "application_default_credentials",
+        "access_tokens",
+    ];
     const SOURCE: &[&str] = &[
         "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "rb", "java", "kt", "swift", "c",
         "h", "cc", "cpp", "cs", "php", "md", "mdx",
@@ -386,6 +437,8 @@ pub fn is_secret_path(path: &Path) -> bool {
     }
     if NAMES.contains(&name.as_str())
         || name.contains(".tfstate")
+        // `terraform.tfvars.json`, `prod.auto.tfvars.json`.
+        || name.contains(".tfvars")
         || KEY_FILES.iter().any(|k| name.starts_with(k))
     {
         return true;
@@ -396,7 +449,11 @@ pub fn is_secret_path(path: &Path) -> bool {
             .any(|s| matches!(s, "example" | "sample" | "template"));
     }
     if !name.starts_with('.') && EXTENSIONS.contains(&extension) {
-        return true;
+        // `prod.env` is a dotenv file; `example.env` its template.
+        return extension != "env"
+            || !name
+                .split('.')
+                .any(|s| matches!(s, "example" | "sample" | "template"));
     }
     DATA_FILES.iter().any(|d| name.starts_with(d)) && !SOURCE.contains(&extension)
 }
@@ -416,19 +473,40 @@ pub const SECRET_PATH_GLOBS: &[&str] = &[
     // Anywhere in the project.
     "**/.env",
     "**/.env.*",
+    "**/*.env",
+    "**/.envrc",
+    "**/.dev.vars",
     "**/*.pem",
     "**/*.key",
     "**/*.p12",
     "**/*.pfx",
+    "**/*.p8",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/*.kdbx",
+    "**/*.ppk",
     "**/*.tfvars",
+    "**/*.tfvars.json",
     "**/*.tfstate",
     "**/*.tfstate.*",
     "**/id_rsa*",
     "**/id_ed25519*",
+    "**/id_ecdsa*",
+    "**/id_dsa*",
     "**/.npmrc",
     "**/.netrc",
     "**/.pypirc",
     "**/.git-credentials",
+    "**/.pgpass",
+    "**/.htpasswd",
+    "**/.vault-token",
+    "**/.s3cfg",
+    "**/.boto",
+    "**/.dockercfg",
+    "**/.terraformrc",
+    "**/terraform.rc",
+    "**/application_default_credentials.json",
+    "**/access_tokens.db",
     "**/credentials",
     "**/credentials.json",
     "**/credentials.yml",
@@ -446,18 +524,31 @@ pub const SECRET_PATH_GLOBS: &[&str] = &[
     "**/.aws/**",
     "**/.kube/**",
     "**/.gnupg/**",
+    "**/.azure/**",
+    "**/legacy_credentials/**",
     "**/.docker/config.json",
     // The user's home, outside the project.
     "~/.ssh/**",
     "~/.aws/**",
     "~/.kube/**",
     "~/.gnupg/**",
+    "~/.azure/**",
     "~/.netrc",
     "~/.npmrc",
     "~/.pypirc",
     "~/.git-credentials",
+    "~/.pgpass",
+    "~/.vault-token",
+    "~/.s3cfg",
+    "~/.boto",
+    "~/.terraformrc",
+    "~/.terraform.d/credentials.tfrc.json",
     "~/.docker/config.json",
     "~/.config/gh/hosts.yml",
+    "~/.config/gcloud/application_default_credentials.json",
+    "~/.config/gcloud/credentials.db",
+    "~/.config/gcloud/access_tokens.db",
+    "~/.config/gcloud/legacy_credentials/**",
 ];
 
 #[cfg(test)]
@@ -550,6 +641,17 @@ mod tests {
                 "https://hooks.example/abc/kJ8sd9f7a6sd5f4a3s2d1f0q9w8e7r6t5y4u",
                 "https://hooks.example/abc/[redacted]",
             ),
+            ("DB_PASS=hunter2 ./run", "DB_PASS=[redacted] ./run"),
+            ("smtp_pwd: hunter2", "smtp_pwd: [redacted]"),
+            ("tool --pass hunter2 go", "tool --pass [redacted] go"),
+            (
+                "mysql -h db -u root -phunter2 app",
+                "mysql -h db -u root -p[redacted] app",
+            ),
+            (
+                "sshpass -p hunter2 ssh deploy@host",
+                "sshpass -p [redacted] ssh deploy@host",
+            ),
         ];
         for (raw, want) in cases {
             let got = redact_text(raw);
@@ -585,6 +687,10 @@ mod tests {
             "Basic authentication is disabled; bearer tokens only.",
             "claimed by doppel:ab12cd",
             "a [redacted] value",
+            "bypass=fast",
+            "passenger_count: many",
+            "mysql -u root -p app",
+            "mysql -u root -p$MYSQL_PWD app",
         ];
         for text in untouched {
             assert_eq!(redact_text(text), text);
@@ -611,6 +717,7 @@ mod tests {
             (".pypirc", true),
             (".git-credentials", true),
             ("infra/prod.tfvars", true),
+            ("infra/prod.auto.tfvars.json", true),
             ("terraform.tfstate", true),
             ("terraform.tfstate.backup", true),
             ("kubeconfig", true),
@@ -623,6 +730,25 @@ mod tests {
             (".gnupg/pubring.kbx", true),
             ("/Users/x/.docker/config.json", true),
             ("/Users/x/.config/gh/hosts.yml", true),
+            (".envrc", true),
+            ("worker/.dev.vars", true),
+            ("deploy/prod.env", true),
+            (".pgpass", true),
+            ("keys/id_ecdsa", true),
+            ("AuthKey_ABC123.p8", true),
+            ("android/release.keystore", true),
+            ("/Users/x/.azure/msal_token_cache.json", true),
+            (
+                "/Users/x/.config/gcloud/application_default_credentials.json",
+                true,
+            ),
+            (
+                "/Users/x/.config/gcloud/legacy_credentials/a@b/adc.json",
+                true,
+            ),
+            ("/Users/x/.terraform.d/credentials.tfrc.json", true),
+            ("deploy/example.env", false),
+            ("src/env.rs", false),
             ("config.json", false),
             ("hosts.yml", false),
             ("deploy/hosts.yml", false),
@@ -739,6 +865,18 @@ mod tests {
             "~/.git-credentials",
             "~/.docker/config.json",
             "~/.config/gh/hosts.yml",
+            ".envrc",
+            "worker/.dev.vars",
+            "deploy/prod.env",
+            ".pgpass",
+            "keys/id_ecdsa",
+            "AuthKey_ABC123.p8",
+            "android/release.keystore",
+            ".azure/msal_token_cache.json",
+            "~/.azure/msal_token_cache.json",
+            "~/.pgpass",
+            "~/.config/gcloud/application_default_credentials.json",
+            "~/.config/gcloud/legacy_credentials/a/adc.json",
         ];
         for path in secrets {
             assert!(is_secret_path(Path::new(path)), "{path} is a secret");

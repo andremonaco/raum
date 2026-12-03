@@ -407,3 +407,144 @@ mod reconnect_result_tests {
         );
     }
 }
+
+mod pane_death_monitor_tests {
+    use super::super::bridge::monitor_keeps_watching;
+    use raum_tmux::TmuxError;
+
+    /// The monitor stops only when tmux says the session is gone; a probe
+    /// that timed out or could not start tmux at all (fork failed) says
+    /// nothing about the pane, and a monitor that left would never report
+    /// its exit.
+    #[test]
+    fn only_an_answer_that_the_session_is_gone_stops_the_monitor() {
+        assert!(monitor_keeps_watching(&TmuxError::Timeout {
+            command: "list-panes".into(),
+            after: std::time::Duration::from_secs(5),
+        }));
+        assert!(monitor_keeps_watching(&TmuxError::Io(
+            std::io::Error::from_raw_os_error(35) // EAGAIN: fork refused
+        )));
+        assert!(!monitor_keeps_watching(&TmuxError::NonZero {
+            status: 1,
+            stderr: "can't find pane: raum-a".into(),
+        }));
+    }
+}
+
+/// A plain reattach whose bridge would not open (finding 6): the session is
+/// torn down only when tmux says it is gone; a live one stays tracked and
+/// listed (an unbridged live ghost), never orphaned.
+mod unbridged_session_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use raum_core::AgentKind;
+    use raum_tmux::{TmuxError, TmuxManager, attach_via_control};
+
+    use super::super::entry::TerminalEntry;
+    use super::super::reattach::{UnbridgedSession, swap_entry_for_ghost, unbridged_session};
+    use super::super::registry::{GhostEntry, TerminalRegistry};
+
+    fn live_ghost(id: &str) -> GhostEntry {
+        GhostEntry {
+            session_id: id.to_string(),
+            project_slug: Some("acme".to_string()),
+            worktree_id: Some("wt".to_string()),
+            kind: AgentKind::ClaudeCode,
+            created_unix: 7,
+            dead: false,
+            recoverable_after_reboot: false,
+        }
+    }
+
+    #[test]
+    fn only_an_answer_that_the_session_is_gone_tears_it_down() {
+        assert_eq!(unbridged_session(&Ok(false)), UnbridgedSession::Gone);
+        assert_eq!(unbridged_session(&Ok(true)), UnbridgedSession::Kept);
+        let timeout = TmuxError::Timeout {
+            command: "has-session".to_string(),
+            after: Duration::from_secs(5),
+        };
+        assert_eq!(unbridged_session(&Err(timeout)), UnbridgedSession::Kept);
+        let io = TmuxError::Io(std::io::Error::other("fork failed"));
+        assert_eq!(unbridged_session(&Err(io)), UnbridgedSession::Kept);
+    }
+
+    /// The reattach promoted the session's ghost (no entry): it comes back.
+    #[test]
+    fn a_promoted_ghost_is_listed_again() {
+        let mut reg = TerminalRegistry::default();
+        assert!(swap_entry_for_ghost(&mut reg, live_ghost("raum-a")).is_none());
+        let item = reg.item("raum-a").expect("listed");
+        assert!(!item.dead && !item.recoverable_after_reboot, "{item:?}");
+        assert_eq!(item.project_slug.as_deref(), Some("acme"));
+        assert!(reg.get_bridge("raum-a").is_none());
+    }
+
+    /// A live session on a private server: its stale bridge entry is
+    /// swapped for the live ghost in one step, and `has_session` decides
+    /// "kept" while it runs and "gone" once it is killed.
+    #[test]
+    fn a_live_session_keeps_its_row_and_stays_listed() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let socket = format!(
+            "raum-unbridged-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let tmux = Arc::new(TmuxManager::with_socket(socket));
+        struct KillServer(Arc<TmuxManager>);
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                let _ = self.0.kill_server();
+            }
+        }
+        let _server = KillServer(tmux.clone());
+        let id = "raum-unbridged";
+        tmux.new_session(id, std::path::Path::new("/tmp"), None, Some((80, 24)))
+            .expect("new_session");
+        let bridge = attach_via_control(&tmux, id, 24, Box::new(|_| true), Box::new(|_| {}))
+            .expect("attach");
+
+        let mut reg = TerminalRegistry::default();
+        reg.insert(TerminalEntry {
+            session_id: id.to_string(),
+            project_slug: Some("acme".to_string()),
+            worktree_id: None,
+            kind: AgentKind::ClaudeCode,
+            created_unix: 7,
+            bridge,
+            bridge_output_cancelled: Arc::new(AtomicBool::new(false)),
+            monitor_task: None,
+            context_task: None,
+        });
+        assert!(reg.detach_bridge(id).is_some());
+
+        assert_eq!(
+            unbridged_session(&tmux.has_session(id)),
+            UnbridgedSession::Kept
+        );
+        let removed = swap_entry_for_ghost(&mut reg, live_ghost(id)).expect("the stale entry");
+        removed.bridge.shutdown_silent();
+        let listed = reg.list();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(!listed[0].dead, "a live session is not shown dead");
+        assert!(reg.get_bridge(id).is_none(), "no stale bridge left behind");
+
+        tmux.kill_session(id).expect("kill");
+        assert_eq!(
+            unbridged_session(&tmux.has_session(id)),
+            UnbridgedSession::Gone
+        );
+    }
+}

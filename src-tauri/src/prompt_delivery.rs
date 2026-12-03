@@ -59,6 +59,19 @@ fn tag_with(prefix: &str) -> String {
     )
 }
 
+/// The pane (`%N`) every read and keystroke of one delivery goes to: the
+/// session's lead pane, the one its harness runs in. A tool that splits
+/// raum's window (Claude Code's tmux teammate mode) can make a helper pane
+/// the active one, and tmux sends a bare session target to the active pane:
+/// the screen checked would be the helper's, and the text, the Enter or the
+/// Backspace would be typed into it. Resolved once, so a delivery cannot
+/// drift onto another pane halfway.
+fn lead_pane(tmux: &TmuxManager, session: &str) -> Result<String, String> {
+    tmux.lead_pane(session)
+        .map_err(|e| format!("tmux pane lookup failed: {e}"))?
+        .ok_or_else(|| "the session's pane no longer exists. Nothing was sent".to_string())
+}
+
 /// How a message is put into, and submitted from, the target's prompt box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Channel {
@@ -78,15 +91,22 @@ pub(crate) fn deliver(
     message: &str,
     tag: &str,
     channel: Channel,
+    kind: AgentKind,
 ) -> Result<(), String> {
-    let before = visible_screen(tmux, pane)?;
-    if screen_shows_dialog(&before) {
+    let pane = &lead_pane(tmux, pane)?;
+    let prompt = snapshot(tmux, pane)?;
+    if channel == Channel::TmuxPaste {
+        paste_is_bracketed(&prompt)?;
+    }
+    if screen_shows_dialog(&prompt.screen) {
         return Err(
             "the session is showing a dialog or menu that is waiting for an answer. Nothing was \
              sent; try again once it is back at its prompt"
                 .to_string(),
         );
     }
+    caret_on_first_composer_row(kind, &prompt)?;
+    let before = prompt.screen;
 
     paste_prompt(tmux, pane, message, channel)?;
 
@@ -130,7 +150,60 @@ pub(crate) fn deliver(
     }
 
     std::thread::sleep(PASTE_SETTLE);
+    // A running turn can open a permission dialog during the settle pause;
+    // Enter would then answer it ("1. Yes") instead of sending the message.
+    let settled = visible_screen(tmux, pane)?;
+    if !still_safe_to_submit(&before, &settled, tag) {
+        return Err(
+            "the session opened a dialog before the message could be submitted. Nothing was \
+             submitted, but the message may still sit unsent in its prompt box — tell the user"
+                .to_string(),
+        );
+    }
     submit_prompt(tmux, pane, channel)
+}
+
+/// A tmux paste lands as one bracketed paste only when the pane's program
+/// asked for bracketed paste. Without it tmux types the message raw, and
+/// every newline in it (the message always has some) is an Enter pressed
+/// blind — into whatever the pane shows.
+fn paste_is_bracketed(prompt: &PanePrompt) -> Result<(), String> {
+    if prompt.dead {
+        return Err("the session's pane has exited. Nothing was sent".to_string());
+    }
+    if !prompt.bracketed_paste {
+        return Err(
+            "the session is not accepting pasted text right now (it is probably starting up or \
+             showing a full-screen view). Nothing was sent; try again once it is back at its \
+             prompt"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The caret must sit on the first and only row of the harness's prompt box.
+/// [`inspect_insert`] sees text before and after the insert on its own
+/// lines; a draft on another row of the box (a line typed, Shift+Enter, the
+/// caret on the new empty row) would go unseen and be submitted with the
+/// message. Recognising the box's layout catches it without reading the
+/// draft: on a second row the caret has no prompt glyph, and a row below
+/// it is box content instead of the border.
+fn caret_on_first_composer_row(kind: AgentKind, prompt: &PanePrompt) -> Result<(), String> {
+    if composer_row(kind, prompt, false).is_some() {
+        return Ok(());
+    }
+    Err(
+        "raum could not see the session's prompt box with nothing but its first line in it — its \
+         user may have a multi-line draft there. Nothing was sent; try again later"
+            .to_string(),
+    )
+}
+
+/// Re-read just before Enter: the message is still alone in the prompt box
+/// and no dialog has opened over it.
+fn still_safe_to_submit(before: &str, settled: &str, tag: &str) -> bool {
+    !screen_shows_dialog(settled) && inspect_insert(before, settled, tag) == Insert::Alone
 }
 
 fn paste_prompt(
@@ -183,6 +256,13 @@ fn prompt_body(kind: AgentKind, screen: &PanePrompt, shell: bool) -> Option<(&st
     if !composer_available(screen) {
         return None;
     }
+    composer_row(kind, screen, shell)
+}
+
+/// The text after the prompt glyph on the caret's row and the column it
+/// starts at, when the caret sits on the single row of the harness's prompt
+/// box. Layout only: the box may belong to a turn that is still running.
+fn composer_row(kind: AgentKind, screen: &PanePrompt, shell: bool) -> Option<(&str, usize)> {
     let rows: Vec<_> = screen.screen.lines().collect();
     let line = rows.get(screen.y)?.trim_end();
     let after = rows.get(screen.y + 1).copied().unwrap_or_default();
@@ -327,6 +407,7 @@ pub(crate) fn deliver_shell_escape(
     command: &str,
     ready: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    let pane = &lead_pane(tmux, pane)?;
     let screen = snapshot(tmux, pane)?;
     if command.len() + 5 >= screen.width {
         return Err("widen the agent pane to run this command, or run it in a shell".into());
@@ -335,10 +416,20 @@ pub(crate) fn deliver_shell_escape(
     ready()?;
     tmux.send_literal(pane, "!")
         .map_err(|e| format!("tmux send-keys failed: {e}"))?;
-    if !wait_for_prompt(tmux, pane, |screen| empty_prompt(kind, screen, true))? {
-        return Err("the harness did not show an empty shell composer; use Run in shell".into());
+    let entered = if wait_for_prompt(tmux, pane, |screen| empty_prompt(kind, screen, true))? {
+        confirm_empty(tmux, pane, kind, true)
+    } else {
+        Err("the harness did not show an empty shell composer; use Run in shell".into())
+    };
+    if let Err(error) = entered {
+        // Do not leave the pane in shell mode (or with a stray `!`): the
+        // user's next prompt would run as a shell command. One Backspace
+        // on the composer that was verified empty undoes the `!`.
+        if snapshot(tmux, pane).is_ok_and(|s| !s.dead && !screen_shows_dialog(&s.screen)) {
+            let _ = tmux.send_backspaces(pane, 1);
+        }
+        return Err(error);
     }
-    confirm_empty(tmux, pane, kind, true)?;
     paste_prompt(tmux, pane, command, Channel::TmuxPaste)?;
     std::thread::sleep(PASTE_SETTLE);
     if kind == AgentKind::Codex {
@@ -436,6 +527,7 @@ pub(crate) fn deliver_to_agent(
     kind: AgentKind,
     ready: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    let pane = &lead_pane(tmux, pane)?;
     confirm_empty(tmux, pane, kind, false)?;
     ready()?;
     paste_prompt(tmux, pane, message, channel)?;
@@ -756,6 +848,276 @@ mod tests {
             "output line\n".repeat(DIALOG_SCAN_LINES + 2)
         );
         assert!(!screen_shows_dialog(&scrolled));
+    }
+
+    fn pane(screen: &str, y: usize) -> PanePrompt {
+        PanePrompt {
+            x: 2,
+            y,
+            width: 80,
+            bracketed_paste: true,
+            dead: false,
+            screen: screen.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_message_goes_only_to_a_single_row_prompt_box() {
+        let ok = |kind, screen: &str, y| caret_on_first_composer_row(kind, &pane(screen, y));
+        // Claude Code at rest and mid-turn (status line above the box).
+        let rule = "────────────────────";
+        let claude = format!("⏺ Done.\n\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on\n");
+        assert!(ok(AgentKind::ClaudeCode, &claude, 3).is_ok());
+        let working = format!("● Brewing… (3s · esc to interrupt)\n\n{rule}\n❯ \n{rule}\n");
+        assert!(ok(AgentKind::ClaudeCode, &working, 3).is_ok());
+        // A line typed, Shift+Enter: the caret is on the box's second row.
+        let draft_above = format!("⏺ Done.\n{rule}\n❯ rm the old migration\n  \n{rule}\n");
+        assert!(ok(AgentKind::ClaudeCode, &draft_above, 3).is_err());
+        // The caret on the first row with a draft row under it.
+        let draft_below = format!("⏺ Done.\n{rule}\n❯ \n  rm the old migration\n{rule}\n");
+        assert!(ok(AgentKind::ClaudeCode, &draft_below, 2).is_err());
+
+        // Codex at rest and mid-turn.
+        let codex =
+            "• Working (12s • esc to interrupt)\n\n› Ask Codex to do anything\n\n  ⏎ send\n";
+        assert!(ok(AgentKind::Codex, codex, 2).is_ok());
+        let draft_above = "› rm the old migration\n  \n\n  ⏎ send\n";
+        assert!(ok(AgentKind::Codex, draft_above, 1).is_err());
+        let draft_below = "› \n  rm the old migration\n\n  ⏎ send\n";
+        assert!(ok(AgentKind::Codex, draft_below, 0).is_err());
+
+        // OpenCode's bordered box.
+        let opencode = |body: &[&str]| {
+            let mut rows = vec!["  ┃".to_string()];
+            rows.extend(body.iter().map(|row| format!("  ┃  {row}")));
+            rows.extend([
+                "  ┃".to_string(),
+                "  ┃  Build  Claude Sonnet".to_string(),
+                "  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀".to_string(),
+                "   ctrl+p commands  tab agents".to_string(),
+            ]);
+            rows.join("\n")
+        };
+        assert!(ok(AgentKind::OpenCode, &opencode(&["Ask anything..."]), 1).is_ok());
+        let two_rows = opencode(&["rm the old migration", ""]);
+        assert!(ok(AgentKind::OpenCode, &two_rows, 2).is_err());
+        assert!(ok(AgentKind::OpenCode, &two_rows, 1).is_err());
+
+        // A shell pane has no prompt box to vouch for.
+        assert!(ok(AgentKind::Shell, "$ ", 0).is_err());
+    }
+
+    /// A private tmux server whose `agent` session runs a fake Codex: it
+    /// draws an idle composer with bracketed paste on, never reacts, and
+    /// records every byte it is sent.
+    struct FakeAgent {
+        tmux: TmuxManager,
+        socket: String,
+        dir: tempfile::TempDir,
+        _path: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for FakeAgent {
+        fn drop(&mut self) {
+            let _ = self.tmux.kill_server();
+        }
+    }
+
+    impl FakeAgent {
+        fn start() -> Option<Self> {
+            // `tmux` is found on PATH, which another test scrubs meanwhile.
+            let path = crate::commands::agent::tests::ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::process::Command::new("tmux").arg("-V").output().ok()?;
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("fake-codex.sh"),
+                "printf '\\033[?2004h\\033[H\\033[2J'\n\
+                 printf '› Ask Codex to do anything\\r\\n\\r\\n  send'\n\
+                 printf '\\033[1;3H'\n\
+                 stty raw -echo\n\
+                 exec /bin/cat > \"$1\"\n",
+            )
+            .unwrap();
+            let socket = format!("raum-delivery-test-{}", uuid::Uuid::new_v4());
+            let agent = Self {
+                tmux: TmuxManager::with_socket(socket.clone()),
+                socket,
+                dir,
+                _path: path,
+            };
+            let command = agent.recorder("fake-codex.sh", "keys");
+            agent
+                .tmux
+                .new_session(
+                    "agent",
+                    agent.dir.path(),
+                    Some("placeholder"),
+                    Some((80, 10)),
+                )
+                .unwrap();
+            agent.tmux.respawn_with("agent", &command).unwrap();
+            agent.wait("fake composer never drew", || {
+                snapshot(&agent.tmux, "agent")
+                    .is_ok_and(|s| empty_prompt(AgentKind::Codex, &s, false))
+                    && agent.dir.path().join("keys").exists()
+            });
+            Some(agent)
+        }
+
+        fn recorder(&self, script: &str, log: &str) -> String {
+            format!(
+                "/bin/sh '{}' '{}'",
+                self.dir.path().join(script).to_string_lossy(),
+                self.dir.path().join(log).to_string_lossy()
+            )
+        }
+
+        fn sent(&self, log: &str) -> Vec<u8> {
+            std::fs::read(self.dir.path().join(log)).unwrap_or_default()
+        }
+
+        fn wait(&self, what: &str, done: impl Fn() -> bool) {
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while !done() {
+                assert!(std::time::Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// Split a helper pane into the agent's window, as Claude Code's
+        /// tmux teammate mode does, and leave it active. It records what it
+        /// is sent and draws nothing.
+        fn split_helper(&self) {
+            std::fs::write(
+                self.dir.path().join("helper.sh"),
+                "stty raw -echo\nexec /bin/cat > \"$1\"\n",
+            )
+            .unwrap();
+            let status = std::process::Command::new("tmux")
+                .args(["-L", &self.socket, "split-window", "-t", "agent"])
+                .arg(self.recorder("helper.sh", "helper-keys"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            self.wait("helper pane never started", || {
+                self.dir.path().join("helper-keys").exists()
+            });
+            let active = std::process::Command::new("tmux")
+                .args(["-L", &self.socket, "display-message", "-p", "-t", "agent"])
+                .arg("#{pane_id}")
+                .output()
+                .unwrap();
+            let lead = self.tmux.lead_pane("agent").unwrap().unwrap();
+            assert_ne!(String::from_utf8_lossy(&active.stdout).trim(), lead);
+        }
+    }
+
+    /// A composer that never switches to shell mode: the `!` raum typed is
+    /// taken back with one Backspace, and nothing else (no Enter) is sent.
+    #[test]
+    fn a_shell_escape_the_harness_does_not_take_is_undone() {
+        let Some(agent) = FakeAgent::start() else {
+            return;
+        };
+        let result = deliver_shell_escape(
+            &agent.tmux,
+            "agent",
+            AgentKind::Codex,
+            "/bin/sh '/x/run'",
+            || Ok(()),
+        );
+        assert!(result.is_err(), "{result:?}");
+        agent.wait("the `!` was not taken back", || {
+            agent.sent("keys").ends_with(b"!\x7f")
+        });
+        let sent = agent.sent("keys");
+        assert!(!sent.contains(&b'\r') && !sent.contains(&b'\n'), "{sent:?}");
+    }
+
+    /// A tool split a helper pane into the agent's window and made it
+    /// active. Every screen read and every keystroke still goes to the
+    /// agent's own (lead) pane; the helper receives nothing.
+    #[test]
+    fn delivery_follows_the_lead_pane_not_an_active_helper() {
+        let Some(agent) = FakeAgent::start() else {
+            return;
+        };
+        agent.split_helper();
+
+        // The screen watcher reads the agent's composer, not the helper's
+        // empty screen.
+        let screens = agent.tmux.capture_screens(&["agent"]).unwrap();
+        assert!(screens["agent"].text.contains("Ask Codex to do anything"));
+
+        // The paste lands in the lead pane. The fake never draws it, so the
+        // delivery is refused without an Enter.
+        let tag = delivery_tag();
+        let message = format!("[{tag} hello]\nhi\n[/{tag}]");
+        let result = deliver(
+            &agent.tmux,
+            "agent",
+            &message,
+            &tag,
+            Channel::TmuxPaste,
+            AgentKind::Codex,
+        );
+        assert!(result.is_err(), "{result:?}");
+        agent.wait("the paste did not reach the lead pane", || {
+            String::from_utf8_lossy(&agent.sent("keys"))
+                .contains(&format!("\x1b[200~[{tag} hello]"))
+        });
+
+        // The screen checks before `!` read the lead pane (the helper shows
+        // no composer), and the `!` and its Backspace go there too.
+        let result = deliver_shell_escape(
+            &agent.tmux,
+            "agent",
+            AgentKind::Codex,
+            "/bin/sh '/x/run'",
+            || Ok(()),
+        );
+        assert!(result.is_err(), "{result:?}");
+        agent.wait("the `!` did not reach the lead pane", || {
+            agent.sent("keys").ends_with(b"!\x7f")
+        });
+        assert_eq!(agent.sent("helper-keys"), b"", "typed into the helper pane");
+    }
+
+    #[test]
+    fn a_raw_paste_is_never_attempted() {
+        let prompt = |bracketed_paste, dead| PanePrompt {
+            x: 2,
+            y: 0,
+            width: 80,
+            bracketed_paste,
+            dead,
+            screen: "❯ \n".into(),
+        };
+        assert!(paste_is_bracketed(&prompt(true, false)).is_ok());
+        // Without bracketed paste each newline of the message is an Enter.
+        assert!(paste_is_bracketed(&prompt(false, false)).is_err());
+        assert!(paste_is_bracketed(&prompt(true, true)).is_err());
+    }
+
+    #[test]
+    fn a_dialog_opening_before_enter_stops_the_submit() {
+        let landed = inserted("❯ ", "");
+        assert!(still_safe_to_submit("❯ ", &landed, TAG));
+        // The turn asked for permission during the settle pause: the dialog
+        // replaced the prompt box, and Enter would pick "1. Yes".
+        let dialog =
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend";
+        assert!(!still_safe_to_submit("❯ ", dialog, TAG));
+        // The dialog drawn above a still-visible insert counts the same.
+        assert!(!still_safe_to_submit(
+            "❯ ",
+            &format!("{landed}{dialog}"),
+            TAG
+        ));
+        // The user started typing next to it meanwhile.
+        assert!(!still_safe_to_submit("❯ ", &inserted("❯ ", " wait"), TAG));
     }
 
     #[test]

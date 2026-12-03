@@ -113,6 +113,10 @@ pub struct ControlBridgeHandle {
 
 struct ControlInner {
     session_id: String,
+    /// What `send-keys` targets: the session's lead pane when the attach
+    /// was given one ([`attach_lead_via_control`]), else the session (its
+    /// active pane).
+    input_target: String,
     /// `None` after a deliberate shutdown — closing stdin asks the control
     /// client to exit gracefully before the kill lands.
     stdin: Mutex<Option<ChildStdin>>,
@@ -184,13 +188,13 @@ impl ControlBridgeHandle {
                 "control client stdin closed",
             ));
         };
-        let prefix_len = self.inner.session_id.len() + 17;
+        let prefix_len = self.inner.input_target.len() + 17;
         let mut cmd: Vec<u8> = Vec::with_capacity(prefix_len + INPUT_CHUNK_BYTES * 3);
         let deadline = Instant::now() + self.inner.write_budget;
         for chunk in bytes.chunks(INPUT_CHUNK_BYTES) {
             cmd.clear();
             cmd.extend_from_slice(b"send-keys -t ");
-            cmd.extend_from_slice(self.inner.session_id.as_bytes());
+            cmd.extend_from_slice(self.inner.input_target.as_bytes());
             cmd.extend_from_slice(b" -H");
             for &b in chunk {
                 cmd.push(b' ');
@@ -425,10 +429,13 @@ enum ControlEvent {
 
 struct ControlParser {
     phase: SyncPhase,
-    /// Lines of the currently open `%begin` block, when inside one.
-    block: Option<Vec<Vec<u8>>>,
+    /// The currently open `%begin` block, when inside one: its arguments
+    /// (`<time> <number> <flags>`, which its `%end`/`%error` repeats) and
+    /// its lines so far.
+    block: Option<(Vec<u8>, Vec<Vec<u8>>)>,
     meta: Option<PaneMeta>,
-    /// The session's own pane id (`%N`), learned from the meta reply. Live
+    /// The session's own pane id (`%N`): given at attach (the lead pane,
+    /// [`attach_lead_via_control`]) or learned from the meta reply. Live
     /// `%output` for any other pane is discarded: raum sessions are one
     /// window/one pane by construction, so another pane can only be a foreign
     /// split (Claude Code agent teams in tmux mode) whose bytes would
@@ -439,12 +446,19 @@ struct ControlParser {
 }
 
 impl ControlParser {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_lead(None)
+    }
+
+    /// A parser that already knows the session's lead pane (`%N`), so a
+    /// helper pane's `%output` is dropped even if the meta reply fails.
+    fn with_lead(lead_pane: Option<&str>) -> Self {
         Self {
             phase: SyncPhase::AwaitGreeting,
             block: None,
             meta: None,
-            lead_pane: None,
+            lead_pane: lead_pane.map(|pane| pane.as_bytes().to_vec()),
             foreign_split_seen: false,
         }
     }
@@ -463,20 +477,19 @@ impl ControlParser {
             }
         }
 
-        if self.block.is_some() {
-            if is_block_terminator(line, b"%end ") || is_block_terminator(line, b"%error ") {
-                let lines = self.block.take().unwrap_or_default();
-                let errored = line.starts_with(b"%error ");
+        if let Some((args, lines)) = self.block.as_mut() {
+            let errored = is_block_terminator(line, b"%error ", args);
+            if errored || is_block_terminator(line, b"%end ", args) {
+                let lines = std::mem::take(lines);
+                self.block = None;
                 return self.finish_block(lines, errored, out);
             }
-            if let Some(block) = self.block.as_mut() {
-                block.push(line.to_vec());
-            }
+            lines.push(line.to_vec());
             return ControlEvent::None;
         }
 
-        if line.starts_with(b"%begin ") {
-            self.block = Some(Vec::new());
+        if let Some(args) = line.strip_prefix(b"%begin ") {
+            self.block = Some((args.to_vec(), Vec::new()));
             return ControlEvent::None;
         }
         if line.starts_with(b"%output ") {
@@ -573,21 +586,20 @@ impl ControlParser {
     }
 }
 
-/// `%end`/`%error` terminator check: prefix plus a numeric first argument, so
-/// pane content lines that merely *start* with the prefix (inside a capture
-/// block) are vanishingly unlikely to be misread.
-fn is_block_terminator(line: &[u8], prefix: &[u8]) -> bool {
-    let Some(rest) = line.strip_prefix(prefix) else {
-        return false;
-    };
-    rest.first().is_some_and(u8::is_ascii_digit)
+/// `%end`/`%error` terminator check: tmux closes a block with the same
+/// `<time> <number> <flags>` its `%begin` carried, so only that exact line
+/// ends it. A capture block holds the pane's rows raw, and a row that merely
+/// starts like a terminator (a tmux control log on screen, this file in an
+/// editor) stays content instead of cutting the replay short.
+fn is_block_terminator(line: &[u8], prefix: &[u8], begin_args: &[u8]) -> bool {
+    line.strip_prefix(prefix) == Some(begin_args)
 }
 
 /// Decode tmux's `%output` escaping: `\ooo` octal for non-printables
 /// (including `\\` for backslash). C-style single-character escapes are
 /// handled defensively for portability across tmux builds; valid UTF-8 passes
 /// through untouched.
-fn unescape_into(out: &mut Vec<u8>, data: &[u8]) {
+pub(crate) fn unescape_into(out: &mut Vec<u8>, data: &[u8]) {
     out.reserve(data.len());
     let mut i = 0;
     while i < data.len() {
@@ -768,6 +780,9 @@ fn replay_str(buf: &mut Vec<u8>) -> impl std::fmt::Write + '_ {
 /// `on_data` receives coalesced frames: first the assembled initial paint,
 /// then raw pane output verbatim. `on_exit` fires once when the control
 /// client exits, unless the bridge was torn down via [`ControlBridgeHandle::shutdown_silent`].
+///
+/// Streams the session's active pane; [`attach_lead_via_control`] streams
+/// its lead pane instead, which is what raum's bridges do.
 pub fn attach_via_control(
     mgr: &TmuxManager,
     session_id: &str,
@@ -775,6 +790,29 @@ pub fn attach_via_control(
     on_data: DataSink,
     on_exit: ExitSink,
 ) -> Result<ControlBridgeHandle, ControlBridgeError> {
+    attach_lead_via_control(mgr, session_id, None, rows, on_data, on_exit)
+}
+
+/// [`attach_via_control`] pinned to `lead_pane` (`%N`, from
+/// [`TmuxManager::lead_pane`]): the initial paint, the pane metadata, the
+/// typed input and the live output are all that pane's, whichever pane of
+/// the session is active. A tool that splits raum's window and makes its
+/// helper pane active therefore neither gets the user's keystrokes nor
+/// streams into the session's terminal. `None` (or anything that is not a
+/// pane id) falls back to the session's active pane.
+pub fn attach_lead_via_control(
+    mgr: &TmuxManager,
+    session_id: &str,
+    lead_pane: Option<&str>,
+    rows: u16,
+    on_data: DataSink,
+    on_exit: ExitSink,
+) -> Result<ControlBridgeHandle, ControlBridgeError> {
+    let lead_pane = lead_pane.filter(|pane| {
+        pane.strip_prefix('%')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let target = lead_pane.unwrap_or(session_id);
     let mut child = std::process::Command::new(&mgr.binary)
         .arg("-L")
         .arg(&mgr.socket)
@@ -805,8 +843,8 @@ pub fn attach_via_control(
     // would silently degrade `display-message` to its default status line.
     let start = format!("-{}", rows.max(1) - 1);
     let sync = format!(
-        "display-message -p -t {session_id} '{META_FORMAT}'\n\
-         capture-pane -p -e -J -S {start} -E - -t {session_id}\n"
+        "display-message -p -t {target} '{META_FORMAT}'\n\
+         capture-pane -p -e -J -S {start} -E - -t {target}\n"
     );
     // Every write to this client is bounded (`ControlInner::write_budget`):
     // stdin is non-blocking, and a write waits for room only so long.
@@ -833,6 +871,7 @@ pub fn attach_via_control(
     // writes into.
     let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(512);
     let reader_session = session_id.to_string();
+    let reader_lead = lead_pane.map(str::to_string);
     let fence = Arc::new(PauseFence::default());
     let reader_fence = fence.clone();
     let delivered_fence = fence.clone();
@@ -846,7 +885,7 @@ pub fn attach_via_control(
     std::thread::Builder::new()
         .name(format!("raum-ctl-reader-{session_id}"))
         .spawn(move || {
-            let mut parser = ControlParser::new();
+            let mut parser = ControlParser::with_lead(reader_lead.as_deref());
             let mut reader = BufReader::with_capacity(128 * 1024, stdout);
             let mut line: Vec<u8> = Vec::with_capacity(4096);
             let mut batch: Vec<u8> = Vec::new();
@@ -964,6 +1003,7 @@ pub fn attach_via_control(
     let child = Arc::new(Mutex::new(child));
     let inner = Arc::new(ControlInner {
         session_id: session_id.to_string(),
+        input_target: target.to_string(),
         stdin: Mutex::new(Some(stdin)),
         child: child.clone(),
         suppress_exit: suppress_exit.clone(),
@@ -1162,6 +1202,34 @@ mod tests {
             text.contains("$ echo done\r\ndone"),
             "CRLF join missing: {text}"
         );
+    }
+
+    /// A pane row that looks like a block terminator (a tmux control-mode
+    /// log on screen) is capture content: only the `%end` repeating the
+    /// block's own `%begin` arguments closes it, so the replay keeps every
+    /// row and the row after it is not read as a notification.
+    #[test]
+    fn capture_rows_that_look_like_terminators_stay_content() {
+        let mut p = ControlParser::new();
+        let replay = drive_to_live(
+            &mut p,
+            META_SHELL,
+            &[
+                "%end 1700000000 7 1",
+                "%error 100 2 0",
+                "%output %0 not-live",
+                "last row",
+            ],
+        );
+        let text = String::from_utf8_lossy(&replay).into_owned();
+        assert!(
+            text.starts_with(
+                "%end 1700000000 7 1\r\n%error 100 2 0\r\n%output %0 not-live\r\nlast row"
+            ),
+            "capture cut short: {text:?}"
+        );
+        assert_eq!(p.phase, SyncPhase::Live);
+        assert!(p.block.is_none(), "the real %end closed the block");
     }
 
     #[test]
@@ -1400,7 +1468,9 @@ mod tests {
     /// `resize_window` doesn't wait for tmux's reply, so the new geometry
     /// lands a beat after the call returns — poll for it.
     fn wait_for_size(mgr: &TmuxManager, session: &str, want: (u32, u32)) -> bool {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Generous: under a loaded machine (the whole workspace's tests in
+        // parallel) a resize can take seconds to show; only a hang fails.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let size = mgr
                 .list_sessions()
@@ -1426,9 +1496,10 @@ mod tests {
     /// per-session lock held, and a divider drag next to a pane running `yes`
     /// visibly stopped following the pointer.
     ///
-    /// The test stalls the sink for four seconds while the pane floods, so
-    /// the split is unambiguous: fire-and-forget returns in microseconds.
-    /// Skipped without `tmux`.
+    /// The test holds the sink (it waits on a release channel, no timing)
+    /// while the pane floods, issues the resize, and only then releases it:
+    /// fire-and-forget returns at once, a resize that waited for its reply
+    /// would block until the release. Skipped without `tmux`.
     #[test]
     fn resize_does_not_wait_behind_a_stalled_output_consumer() {
         if no_tmux() {
@@ -1442,20 +1513,24 @@ mod tests {
 
         let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stall = Arc::new(AtomicBool::new(false));
-        let (seen, stalling) = (received.clone(), stall.clone());
+        let held = Arc::new(AtomicBool::new(false));
+        let (seen, stalling, holding) = (received.clone(), stall.clone(), held.clone());
+        // Dropping the sender releases the held sink (and every later call).
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let bridge = attach_via_control(
             &mgr,
             session,
             24,
             Box::new(move |b: Vec<u8>| {
                 seen.fetch_add(b.len(), Ordering::Relaxed);
-                // Chronically slow, then fully stalled on demand.
-                let nap = if stalling.load(Ordering::Relaxed) {
-                    Duration::from_secs(4)
+                if stalling.load(Ordering::Relaxed) {
+                    // Fully stalled until the test releases it.
+                    holding.store(true, Ordering::Relaxed);
+                    let _ = released.recv();
                 } else {
-                    Duration::from_millis(50)
-                };
-                std::thread::sleep(nap);
+                    // Chronically slow.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 true
             }),
             Box::new(|_| {}),
@@ -1475,16 +1550,27 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
-        // Stop the drain entirely and let `yes` refill the 512-slot channel,
-        // which pins the reader in `forward_chunk` for the next few seconds.
+        // Stop the drain entirely: the sink is held until released below.
         stall.store(true, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !held.load(Ordering::Relaxed) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sink was never held"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let at_hold = received.load(Ordering::Relaxed);
+        // Let `yes` refill the 512-slot channel, which pins the reader in
+        // `forward_chunk`. Scenario only: the asserts below hold either way,
+        // since the sink stays held until the release.
         std::thread::sleep(Duration::from_millis(500));
 
         let started = std::time::Instant::now();
         bridge.resize_window(100, 30).expect("resize over control");
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_secs(2),
             "resize blocked {elapsed:?} behind the output backlog"
         );
         // tmux reads a client's stdin regardless of whether it reads its
@@ -1493,6 +1579,12 @@ mod tests {
             wait_for_size(&mgr, session, (100, 30)),
             "fire-and-forget resize never applied"
         );
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            at_hold,
+            "the sink took output while it should have been held"
+        );
+        drop(release);
     }
 
     /// End-to-end against a real server: a `resize-window` issued over the
@@ -1552,6 +1644,80 @@ mod tests {
         assert!(
             wait_for_size(&mgr, session, (90, 26)),
             "the client stopped taking commands after a refused one"
+        );
+    }
+
+    /// A tool splits raum's window and leaves its helper pane active: the
+    /// bridge pinned to the lead pane streams the lead's output only, and the
+    /// user's keystrokes reach the lead pane, not the helper.
+    #[test]
+    fn a_lead_pinned_bridge_ignores_an_active_helper_pane() {
+        if no_tmux() {
+            return;
+        }
+        let mgr = TmuxManager::with_socket(test_socket("ctllead"));
+        let _server = KillServerOnDrop(mgr.clone());
+        let session = "ctllead-1";
+        mgr.new_session(session, std::path::Path::new("/tmp"), None, Some((80, 24)))
+            .expect("new_session");
+        mgr.respawn_with(session, "cat").expect("respawn");
+        let lead = mgr.lead_pane(session).expect("lead").expect("a pane");
+        let tmux = |args: &[&str]| {
+            std::process::Command::new(&mgr.binary)
+                .arg("-L")
+                .arg(&mgr.socket)
+                .args(args)
+                .output()
+                .expect("tmux")
+        };
+        // No `-d`: the helper becomes the session's active pane.
+        let split = tmux(&[
+            "split-window",
+            "-t",
+            session,
+            "sh",
+            "-c",
+            "while :; do echo RAUM_HELPER_OUT; sleep 0.05; done",
+        ]);
+        assert!(split.status.success(), "split-window failed");
+        let active = tmux(&["display-message", "-p", "-t", session, "#{pane_id}"]);
+        let active = String::from_utf8_lossy(&active.stdout).trim().to_string();
+        assert_ne!(active, lead, "the helper must be the active pane");
+
+        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = received.clone();
+        let bridge = attach_lead_via_control(
+            &mgr,
+            session,
+            Some(&lead),
+            24,
+            Box::new(move |bytes| {
+                sink.lock().unwrap().extend_from_slice(&bytes);
+                true
+            }),
+            Box::new(|_| {}),
+        )
+        .expect("attach_lead_via_control");
+
+        bridge.write_input(b"RAUM_LEAD_IN\r").expect("write_input");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline && !seen {
+            std::thread::sleep(Duration::from_millis(25));
+            seen = String::from_utf8_lossy(&received.lock().unwrap()).contains("RAUM_LEAD_IN");
+        }
+        assert!(seen, "the lead pane's output did not stream");
+        // The helper kept printing all along; none of it may have streamed.
+        std::thread::sleep(Duration::from_millis(200));
+        let streamed = String::from_utf8_lossy(&received.lock().unwrap()).into_owned();
+        assert!(
+            !streamed.contains("RAUM_HELPER_OUT"),
+            "the helper pane's output streamed as the session's: {streamed:?}"
+        );
+        let helper_screen = tmux(&["capture-pane", "-p", "-t", &active]);
+        assert!(
+            !String::from_utf8_lossy(&helper_screen.stdout).contains("RAUM_LEAD_IN"),
+            "the keystrokes went to the helper pane"
         );
     }
 }

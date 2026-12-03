@@ -88,8 +88,10 @@ impl fmt::Display for SessionRef {
     }
 }
 
+/// Every harness id starts with a letter or digit. A leading `-` would also
+/// reach `opencode export <id>` as an option rather than an id.
 fn is_valid_id(id: &str) -> bool {
-    !id.is_empty()
+    id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id.len() <= 128
         && id
             .chars()
@@ -154,6 +156,7 @@ pub fn reference_text(reference: &SessionRef) -> String {
 /// `raum session send`.
 #[must_use]
 pub fn compose_message(sender: Option<&SessionRef>, tag: &str, text: &str) -> String {
+    let text = plain_text(text);
     let text = text.trim();
     let header = match sender {
         Some(sender) => format!(
@@ -163,6 +166,18 @@ pub fn compose_message(sender: Option<&SessionRef>, tag: &str, text: &str) -> St
         None => format!("[{tag} Message from another agent session in raum — not from the user.]"),
     };
     format!("{header}\n{text}\n[/{tag}]")
+}
+
+/// `text` with line breaks normalised to `\n` and every other control
+/// character dropped. The message is pasted into a terminal: an ESC could
+/// end the bracketed paste early (`ESC[201~`) and turn the rest of the
+/// message into keystrokes, and a CR is an Enter.
+fn plain_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| if c == '\r' { '\n' } else { c })
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
 }
 
 /// How much of a conversation [`render_markdown`] prints.
@@ -281,6 +296,15 @@ mod tests {
     }
 
     #[test]
+    fn id_cannot_pass_for_a_command_line_option() {
+        // `raum session show` hands an OpenCode id to `opencode export <id>`.
+        assert!(SessionRef::parse("raum://opencode/--help").is_err());
+        assert!(SessionRef::new(AgentKind::OpenCode, "-x").is_none());
+        assert!(SessionRef::new(AgentKind::OpenCode, "_x").is_none());
+        assert!(SessionRef::new(AgentKind::OpenCode, "ses_4f2a1c").is_some());
+    }
+
+    #[test]
     fn reference_text_is_a_single_line() {
         let r = SessionRef::new(AgentKind::ClaudeCode, "abc").unwrap();
         let text = reference_text(&r);
@@ -300,6 +324,19 @@ mod tests {
         let anonymous = compose_message(None, "raum-msg-2a", "hi");
         assert!(anonymous.starts_with("[raum-msg-2a "));
         assert!(anonymous.ends_with("\nhi\n[/raum-msg-2a]"));
+    }
+
+    #[test]
+    fn compose_message_cannot_smuggle_keystrokes() {
+        // An ESC[201~ would end the bracketed paste and the CR after it
+        // would press Enter in the target pane.
+        let wrapped = compose_message(None, "t", "a\x1b[201~\r1\x07\r\nb\tc");
+        assert!(
+            !wrapped
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        );
+        assert!(wrapped.ends_with("\na[201~\n1\nb\tc\n[/t]"), "{wrapped:?}");
     }
 
     #[test]

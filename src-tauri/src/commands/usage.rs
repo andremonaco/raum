@@ -33,7 +33,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -57,8 +57,8 @@ use raum_core::usage::statusline::{
 use raum_core::usage::{
     BillingInfo, BillingMode, Calibration, Calibrations, ChatRequest, HarnessContext,
     LiveSourceStatus, PlanReading, PriceTable, ReportContext, SourceMeta, USAGE_KINDS, UsageConfig,
-    UsageReport, UsageScanner, UsageSources, UsageTotals, WEEK_MS, build_report, horizon_ms,
-    session_usage_priced, time::now_ms,
+    UsageReport, UsageScanner, UsageSources, WEEK_MS, build_report, horizon_ms,
+    time::{LocalClock, now_ms},
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
@@ -87,12 +87,17 @@ struct Inner {
     app: tauri::AppHandle,
     focused: AtomicBool,
     started: AtomicBool,
-    utc_offset_minutes: AtomicI32,
+    /// The frontend's local calendar (UTC offsets over time).
+    clock: Mutex<LocalClock>,
     last_refresh_ms: AtomicI64,
     wake: Notify,
-    /// Serialises refreshes; the scanner itself is only touched on the
-    /// blocking pool while this is held.
+    /// Serialises aggregation passes; the scanner itself is only touched
+    /// on the blocking pool while this is held.
     refresh_gate: tokio::sync::Mutex<()>,
+    /// Serialises the live readers (a Claude probe can take 90 s) apart
+    /// from `refresh_gate`, so a running probe never holds up a report
+    /// (a settings save, a new UTC offset).
+    live_gate: tokio::sync::Mutex<()>,
     scanner: Mutex<UsageScanner>,
     last: Mutex<Option<UsageReport>>,
     installed: Mutex<Option<(Instant, Vec<AgentKind>)>>,
@@ -171,10 +176,11 @@ impl UsageService {
                 app,
                 focused: AtomicBool::new(true),
                 started: AtomicBool::new(false),
-                utc_offset_minutes: AtomicI32::new(0),
+                clock: Mutex::new(LocalClock::default()),
                 last_refresh_ms: AtomicI64::new(0),
                 wake: Notify::new(),
                 refresh_gate: tokio::sync::Mutex::new(()),
+                live_gate: tokio::sync::Mutex::new(()),
                 scanner: Mutex::new(UsageScanner::new(UsageSources::discover(&home))),
                 last: Mutex::new(None),
                 installed: Mutex::new(None),
@@ -199,15 +205,24 @@ impl UsageService {
         }
     }
 
-    /// Returns `true` when the offset changed (cached report is stale).
-    fn set_utc_offset(&self, minutes: Option<i32>) -> bool {
+    /// Adopt the frontend's calendar: its offset transitions when it sent
+    /// them, else its current offset alone. Returns `true` when it changed
+    /// (the cached report is stale).
+    fn set_clock(&self, minutes: Option<i32>, transitions: Option<Vec<(i64, i32)>>) -> bool {
         let Some(minutes) = minutes.filter(|m| (-14 * 60..=14 * 60).contains(m)) else {
             return false;
         };
-        self.inner
-            .utc_offset_minutes
-            .swap(minutes, Ordering::Relaxed)
-            != minutes
+        let clock = LocalClock::from_transitions(transitions.unwrap_or_default(), minutes);
+        let mut slot = self
+            .inner
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot == clock {
+            return false;
+        }
+        *slot = clock;
+        true
     }
 
     /// Start the focus-gated refresh loop (idempotent).
@@ -292,10 +307,11 @@ impl UsageService {
     /// report must not wait seconds for a probe); `Some(manual)` runs those
     /// that are due.
     async fn pass(&self, live: Option<bool>) -> Result<UsageReport, String> {
-        let _gate = self.inner.refresh_gate.lock().await;
         if let Some(manual) = live {
+            let _live = self.inner.live_gate.lock().await;
             run_live_readers(&self.inner, manual).await;
         }
+        let _gate = self.inner.refresh_gate.lock().await;
         let inner = self.inner.clone();
         let report = tokio::task::spawn_blocking(move || compute(&inner))
             .await
@@ -348,6 +364,15 @@ fn read_config(app: &tauri::AppHandle) -> Config {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     store.read_config().unwrap_or_default()
+}
+
+/// `[usage]` as read from disk, sanitized: a hand-edited
+/// `claude_probe_minutes = 0` would otherwise probe (a real model call)
+/// after every Claude turn, and `warn_percent = 0` warn on every budget.
+fn usage_config(app: &tauri::AppHandle) -> UsageConfig {
+    let mut usage = read_config(app).usage;
+    usage.sanitize();
+    usage
 }
 
 /// Harness binaries on `PATH`, re-probed every [`INSTALL_PROBE_TTL`].
@@ -459,10 +484,13 @@ fn attribute(inner: &Inner, index: &ProjectIndex, meta: &SourceMeta) -> Option<S
 
 fn compute(inner: &Inner) -> UsageReport {
     let started = Instant::now();
-    let config = read_config(&inner.app);
-    let usage = config.usage;
+    let usage = usage_config(&inner.app);
     let now = now_ms();
-    let offset = inner.utc_offset_minutes.load(Ordering::Relaxed);
+    let clock = inner
+        .clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let installed = installed_kinds(inner);
     let prices = PriceTable::with_overrides(&usage.prices);
     let index = project_index(&inner.app);
@@ -504,7 +532,7 @@ fn compute(inner: &Inner) -> UsageReport {
     } else {
         Vec::new()
     };
-    scanner.refresh(&kinds, horizon_ms(now, offset));
+    scanner.refresh(&kinds, horizon_ms(now, &clock));
 
     let claude_ctx = HarnessContext {
         installed: installed.contains(&AgentKind::ClaudeCode),
@@ -566,7 +594,7 @@ fn compute(inner: &Inner) -> UsageReport {
     let chats = chat_requests(&inner.app, &snapshots);
     let ctx = ReportContext {
         now_ms: now,
-        utc_offset_minutes: offset,
+        clock: &clock,
         config: &usage,
         prices: &prices,
     };
@@ -655,7 +683,7 @@ fn due(last_ms: i64, now: i64, interval_ms: i64, manual: bool) -> bool {
 /// Run the on-demand readers that are due. Never fails the pass: errors are
 /// kept for the readout and the estimate stays the fallback.
 async fn run_live_readers(inner: &Arc<Inner>, manual: bool) {
-    let usage = read_config(&inner.app).usage;
+    let usage = usage_config(&inner.app);
     if !usage.enabled {
         return;
     }
@@ -972,15 +1000,18 @@ pub fn bootstrap(app: &mut tauri::App) {
 }
 
 /// The current usage report. Starts the background refresh on first call;
-/// returns the cached report when there is one for the same UTC offset.
-/// `utc_offset_minutes` is local time minus UTC (`-new Date().getTimezoneOffset()`),
-/// used for "today" and the daily buckets.
+/// returns the cached report when there is one for the same calendar.
+/// `utc_offset_minutes` is local time minus UTC now
+/// (`-new Date().getTimezoneOffset()`); `utc_offsets` the
+/// `[from unix ms, offset minutes]` transitions around now, so "today" and
+/// the daily buckets follow local dates across a daylight-saving change.
 #[tauri::command]
 pub async fn usage_report(
     service: tauri::State<'_, UsageService>,
     utc_offset_minutes: Option<i32>,
+    utc_offsets: Option<Vec<(i64, i32)>>,
 ) -> Result<UsageReport, String> {
-    let offset_changed = service.set_utc_offset(utc_offset_minutes);
+    let offset_changed = service.set_clock(utc_offset_minutes, utc_offsets);
     service.ensure_started();
     if !offset_changed && let Some(report) = service.cached() {
         return Ok(report);
@@ -997,8 +1028,9 @@ pub async fn usage_report(
 pub async fn usage_refresh(
     service: tauri::State<'_, UsageService>,
     utc_offset_minutes: Option<i32>,
+    utc_offsets: Option<Vec<(i64, i32)>>,
 ) -> Result<UsageReport, String> {
-    service.set_utc_offset(utc_offset_minutes);
+    service.set_clock(utc_offset_minutes, utc_offsets);
     service.ensure_started();
     service.refresh_with(true).await
 }
@@ -1021,29 +1053,13 @@ pub async fn config_set_usage(
         }
     }
     service.ensure_started();
-    service.refresh().await
-}
-
-/// Usage of one harness session by the harness's own session id (what raum
-/// stores as `harness_session_id`). `None` when no transcript exists.
-#[tauri::command]
-pub async fn usage_session(
-    state: tauri::State<'_, AppHandleState>,
-    kind: AgentKind,
-    cwd: String,
-    harness_session_id: String,
-) -> Result<Option<UsageTotals>, String> {
-    let prices = {
-        let store = state.config_store.lock().map_err(|e| e.to_string())?;
-        let cfg = store.read_config().unwrap_or_default();
-        PriceTable::with_overrides(&cfg.usage.prices)
-    };
-    let home = dirs::home_dir().ok_or_else(|| "home directory unknown".to_string())?;
-    tokio::task::spawn_blocking(move || {
-        session_usage_priced(kind, Path::new(&cwd), &home, &harness_session_id, &prices)
-    })
-    .await
-    .map_err(|e| format!("usage_session task: {e}"))
+    // Re-aggregate against the new budgets without the live readers (a due
+    // Claude probe takes up to 90 s), and without waiting for one the loop
+    // may be running: they have their own gate. The loop runs the due
+    // readers right after (a switched-on reader starts there).
+    let report = service.pass(None).await;
+    service.inner.wake.notify_one();
+    report
 }
 
 #[cfg(test)]

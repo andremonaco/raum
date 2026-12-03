@@ -7,7 +7,7 @@ use super::config::UsageConfig;
 use super::plan::{Calibrations, SpendSeries, compact_readings, plan_windows};
 use super::pricing::{ModelPrice, PriceTable};
 use super::scan::{SourceMeta, UsageScanner};
-use super::time::{MS_PER_DAY, MS_PER_HOUR, local_day_label, local_day_start_ms};
+use super::time::{LocalClock, MS_PER_DAY, MS_PER_HOUR};
 use super::types::{
     BillingInfo, BudgetLevel, BudgetStatus, ChatUsage, ContextFill, CostKind, DayUsage,
     HarnessUsage, LimitObservation, LiveSourceStatus, ModelUsage, PlanReading, ProjectUsage,
@@ -25,9 +25,8 @@ pub const USAGE_KINDS: [AgentKind; 3] =
 
 /// Oldest instant a refresh at `now_ms` has to keep records for.
 #[must_use]
-pub fn horizon_ms(now_ms: i64, utc_offset_minutes: i32) -> i64 {
-    let oldest_day =
-        local_day_start_ms(now_ms, utc_offset_minutes) - (HISTORY_DAYS - 1) * MS_PER_DAY;
+pub fn horizon_ms(now_ms: i64, clock: &LocalClock) -> i64 {
+    let oldest_day = clock.day_start(clock.day_number(now_ms) - (HISTORY_DAYS - 1));
     (now_ms - WEEK_MS).min(oldest_day)
 }
 
@@ -35,8 +34,8 @@ pub fn horizon_ms(now_ms: i64, utc_offset_minutes: i32) -> i64 {
 #[derive(Debug, Clone, Copy)]
 pub struct ReportContext<'a> {
     pub now_ms: i64,
-    /// Local time minus UTC, in minutes (`+60` for CET).
-    pub utc_offset_minutes: i32,
+    /// The local calendar: "today" and the daily buckets follow it.
+    pub clock: &'a LocalClock,
     pub config: &'a UsageConfig,
     pub prices: &'a PriceTable,
 }
@@ -162,11 +161,14 @@ pub fn summarize<'a>(
     project_of: &mut dyn FnMut(&SourceMeta) -> Option<String>,
 ) -> HarnessUsage {
     let now = ctx.now_ms;
-    let off = ctx.utc_offset_minutes;
+    let clock = ctx.clock;
     let five_start = now - FIVE_HOURS_MS;
-    let today_start = local_day_start_ms(now, off);
+    let today_start = clock.day_start_ms(now);
     let week_start = now - WEEK_MS;
-    let first_day = today_start - (HISTORY_DAYS - 1) * MS_PER_DAY;
+    // Days are local calendar dates: across a daylight-saving change one
+    // of them lasts 23 or 25 hours.
+    let first_day_number = clock.day_number(now) - (HISTORY_DAYS - 1);
+    let first_day = clock.day_start(first_day_number);
 
     let mut pricer = Pricer {
         table: ctx.prices,
@@ -204,7 +206,7 @@ pub fn summarize<'a>(
             today.add(usage, cost);
         }
         if ts >= first_day {
-            let idx = (local_day_start_ms(ts, off) - first_day) / MS_PER_DAY;
+            let idx = clock.day_number(ts) - first_day_number;
             if let Some(bucket) = usize::try_from(idx).ok().and_then(|i| days.get_mut(i)) {
                 bucket.add(usage, cost);
             }
@@ -268,10 +270,10 @@ pub fn summarize<'a>(
         .into_iter()
         .enumerate()
         .map(|(i, totals)| {
-            let start_ms = first_day + i as i64 * MS_PER_DAY;
+            let day = first_day_number + i as i64;
             DayUsage {
-                day: local_day_label(start_ms, off),
-                start_ms,
+                day: LocalClock::day_label(day),
+                start_ms: clock.day_start(day),
                 totals,
             }
         })
@@ -317,6 +319,7 @@ pub fn build_chats(
         table: prices,
         cache: HashMap::new(),
     };
+    let spend = session_spend(scanner, requests, harnesses, &mut pricer);
     let mut out = Vec::new();
     for req in requests {
         let summary = scanner.session_summary(req.kind, &req.harness_session_id);
@@ -345,24 +348,14 @@ pub fn build_chats(
         }
         // Share of each calibrated plan window this session used.
         let mut plan_share = Vec::new();
-        if let Some(h) = harnesses.iter().find(|h| h.kind == req.kind) {
+        if let Some(h) = harnesses.iter().find(|h| h.kind == req.kind)
+            && let Some(series) = spend.get(&(req.kind, req.harness_session_id.as_str()))
+        {
             for w in &h.plan_windows {
                 let (Some(rate), Some(start)) = (w.usd_per_percent, w.window_start_ms) else {
                     continue;
                 };
-                let mut seen = HashSet::new();
-                let usd: f64 = scanner
-                    .records(req.kind)
-                    .filter(|(m, u)| {
-                        u.timestamp_ms >= start
-                            && m.session_id.as_deref() == Some(req.harness_session_id.as_str())
-                            && u.dedupe_key.is_none_or(|k| seen.insert(k))
-                    })
-                    .map(|(_, u)| match pricer.cost(u) {
-                        CostKind::Reported(x) | CostKind::Estimated(x) => x,
-                        CostKind::Unpriced => 0.0,
-                    })
-                    .sum();
+                let usd = series.sum(start, i64::MAX);
                 if usd > 0.0 {
                     plan_share.push((w.label.clone(), usd / rate));
                 }
@@ -379,6 +372,59 @@ pub fn build_chats(
         });
     }
     out
+}
+
+/// Priced spend of each requested session since the oldest calibrated plan
+/// window of its harness began — one pass over each harness's records
+/// instead of one per chat and window. A call seen twice within a session
+/// (streamed lines, copied history) counts once.
+fn session_spend<'r>(
+    scanner: &UsageScanner,
+    requests: &'r [ChatRequest],
+    harnesses: &[HarnessUsage],
+    pricer: &mut Pricer<'_>,
+) -> HashMap<(AgentKind, &'r str), SpendSeries> {
+    /// Calls already counted, and `(timestamp, usd)` points.
+    type Points = (HashSet<u64>, Vec<(i64, f64)>);
+    let mut points: HashMap<(AgentKind, &'r str), Points> = HashMap::new();
+    for h in harnesses {
+        let Some(oldest) = h
+            .plan_windows
+            .iter()
+            .filter(|w| w.usd_per_percent.is_some())
+            .filter_map(|w| w.window_start_ms)
+            .min()
+        else {
+            continue;
+        };
+        let wanted: HashSet<&'r str> = requests
+            .iter()
+            .filter(|r| r.kind == h.kind)
+            .map(|r| r.harness_session_id.as_str())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        for (meta, u) in scanner.records(h.kind) {
+            if u.timestamp_ms < oldest {
+                continue;
+            }
+            let Some(&id) = meta.session_id.as_deref().and_then(|id| wanted.get(id)) else {
+                continue;
+            };
+            let (seen, series) = points.entry((h.kind, id)).or_default();
+            if u.dedupe_key.is_some_and(|k| !seen.insert(k)) {
+                continue;
+            }
+            if let CostKind::Reported(usd) | CostKind::Estimated(usd) = pricer.cost(u) {
+                series.push((u.timestamp_ms, usd));
+            }
+        }
+    }
+    points
+        .into_iter()
+        .map(|(key, (_, series))| (key, SpendSeries::new(series)))
+        .collect()
 }
 
 /// Build the full report from a refreshed scanner. `harness_ctx` supplies
@@ -423,7 +469,7 @@ pub fn build_report(
         generated_at_ms: ctx.now_ms,
         enabled: ctx.config.enabled,
         warn_percent: ctx.config.warn_percent,
-        utc_offset_minutes: ctx.utc_offset_minutes,
+        utc_offset_minutes: ctx.clock.offset_at(ctx.now_ms),
         harnesses,
         chats,
     }
@@ -500,7 +546,7 @@ mod tests {
         let prices = PriceTable::builtin();
         let ctx = ReportContext {
             now_ms: now,
-            utc_offset_minutes: 60,
+            clock: &LocalClock::fixed(60),
             config: &config,
             prices: &prices,
         };
@@ -613,7 +659,7 @@ mod tests {
         let prices = PriceTable::builtin();
         let ctx = ReportContext {
             now_ms: now,
-            utc_offset_minutes: 0,
+            clock: &LocalClock::fixed(0),
             config: &config,
             prices: &prices,
         };
@@ -696,13 +742,16 @@ mod tests {
         )
         .unwrap();
         let mut scanner = UsageScanner::new(UsageSources::under_home(home.path()));
-        scanner.refresh(&[AgentKind::ClaudeCode], horizon_ms(now, 0));
+        scanner.refresh(
+            &[AgentKind::ClaudeCode],
+            horizon_ms(now, &LocalClock::fixed(0)),
+        );
 
         let config = UsageConfig::default();
         let prices = PriceTable::builtin();
         let ctx = ReportContext {
             now_ms: now,
-            utc_offset_minutes: 0,
+            clock: &LocalClock::fixed(0),
             config: &config,
             prices: &prices,
         };
@@ -770,7 +819,50 @@ mod tests {
     #[test]
     fn horizon_covers_week_and_seven_local_days() {
         let now = ts("2026-12-01T12:00:00Z");
-        assert_eq!(horizon_ms(now, 0), now - WEEK_MS);
-        assert!(horizon_ms(now, 60) <= ts("2026-11-24T23:00:00Z"));
+        assert_eq!(horizon_ms(now, &LocalClock::fixed(0)), now - WEEK_MS);
+        assert!(horizon_ms(now, &LocalClock::fixed(60)) <= ts("2026-11-24T23:00:00Z"));
+    }
+
+    #[test]
+    fn daily_buckets_follow_local_dates_across_a_daylight_saving_change() {
+        // Berlin, two days after summer time ended (25 Oct 2026); the
+        // offset now is +60, but records before the change were at +120.
+        let clock = crate::usage::time::tests::berlin_autumn_2026();
+        let now = ts("2026-10-27T12:00:00Z");
+        let config = UsageConfig::default();
+        let prices = PriceTable::builtin();
+        let ctx = ReportContext {
+            now_ms: now,
+            clock: &clock,
+            config: &config,
+            prices: &prices,
+        };
+        let m = meta("s1", "/w");
+        let records = [
+            // 00:30 CEST on the 25th (23:30 on the 24th at today's +60).
+            rec("2026-10-24T22:30:00Z", "claude-sonnet-5-5", 100, 0, Some(1)),
+            // 00:30 CET on the 26th.
+            rec("2026-10-25T23:30:00Z", "claude-sonnet-5-5", 10, 0, Some(2)),
+        ];
+        let h = summarize(
+            AgentKind::ClaudeCode,
+            &HarnessContext::default(),
+            records.iter().map(|u| (&m, u)),
+            &[],
+            None,
+            &ctx,
+            &mut |_| None,
+        );
+        let days: Vec<(&str, i64, u64)> = h
+            .daily
+            .iter()
+            .map(|d| (d.day.as_str(), d.start_ms, d.totals.total_tokens))
+            .collect();
+        assert_eq!(days[3], ("2026-10-24", ts("2026-10-23T22:00:00Z"), 0));
+        assert_eq!(days[4], ("2026-10-25", ts("2026-10-24T22:00:00Z"), 100));
+        assert_eq!(days[5], ("2026-10-26", ts("2026-10-25T23:00:00Z"), 10));
+        assert_eq!(days[6].0, "2026-10-27");
+        assert_eq!(h.today.start_ms, ts("2026-10-26T23:00:00Z"));
+        assert!(horizon_ms(now, &clock) <= ts("2026-10-20T22:00:00Z"));
     }
 }

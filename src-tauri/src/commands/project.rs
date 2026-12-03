@@ -19,9 +19,6 @@
 //! * `project_config_effective(slug)` — return the merged
 //!   `project.toml` + `.raum.toml` view via
 //!   `raum_core::store::merge_project_with_raum_toml`.
-//! * `project_list_gitignored(slug)` — walk `root_path` and return a tree
-//!   of files/directories that are covered by `.gitignore` rules, so the UI
-//!   can offer a per-path copy/symlink/skip picker for worktree hydration.
 
 use std::path::{Path, PathBuf};
 
@@ -193,6 +190,18 @@ fn new_project(name: &str, root: PathBuf) -> ProjectConfig {
     project
 }
 
+/// Move the Doppel data of a removed registration of `project`'s checkout
+/// to `project`'s fresh slug. Only when the registered slugs can be read:
+/// data of a project that is still registered is never taken.
+fn adopt_doppel_data(
+    doppel: &DoppelService,
+    store: &ConfigStore,
+    project: &ProjectConfig,
+) -> Option<String> {
+    let registered = store.list_project_slugs().ok()?;
+    doppel.adopt_removed(&project.slug, &project.root_path, &registered)
+}
+
 fn registered_project(store: &ConfigStore, root: &Path) -> Option<ProjectConfig> {
     let canonical = root.canonicalize().ok();
     store
@@ -256,9 +265,19 @@ pub fn project_register<R: Runtime>(
     let mut project = new_project(&display_name, root);
     project.in_repo_settings = has_raum_toml;
 
-    store
-        .write_project(&project)
-        .map_err(|e| format!("write_project: {e}"))?;
+    // A removed registration of this checkout left Doppel data: the new
+    // identity takes it over, before it exists for any heartbeat.
+    let doppel = app.try_state::<DoppelService>();
+    let adopted = doppel
+        .as_deref()
+        .and_then(|doppel| adopt_doppel_data(doppel, &store, &project));
+    if let Err(e) = store.write_project(&project) {
+        // Not registered after all: leave the data adoptable.
+        if let (Some(doppel), Some(_)) = (doppel.as_deref(), adopted) {
+            doppel.project_removed(&project.slug, &project.root_path);
+        }
+        return Err(format!("write_project: {e}"));
+    }
 
     drop(store);
 
@@ -561,6 +580,13 @@ pub async fn project_remove<R: Runtime>(
                 return Err(msg);
             }
         };
+        // Where it lived, so that registering the checkout again takes
+        // its Doppel data over (the data itself is kept).
+        let root = store
+            .read_project(&slug)
+            .ok()
+            .flatten()
+            .map(|project| project.root_path);
         if let Err(e) = store.delete_project(&slug) {
             let msg = format!("delete_project: {e}");
             emit_step_detail(
@@ -572,6 +598,9 @@ pub async fn project_remove<R: Runtime>(
             );
             emit_failed(&on_progress, msg.clone());
             return Err(msg);
+        }
+        if let (Some(doppel), Some(root)) = (app.try_state::<DoppelService>(), root) {
+            doppel.project_removed(&slug, &root);
         }
     }
     emit_step(
@@ -636,206 +665,8 @@ pub fn project_config_effective(
     )))
 }
 
-// ---- gitignore tree ---------------------------------------------------------
-
-/// One node in the gitignored-file tree returned to the hydration picker UI.
-#[derive(Debug, Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct GitignoreNode {
-    pub name: String,
-    /// Project-root-relative path, always forward-slashed.
-    pub path: String,
-    pub is_dir: bool,
-    /// Non-empty only for non-ignored directories that contain ignored
-    /// descendants. Gitignored directories are leaf nodes — the whole subtree
-    /// is treated as one hydration unit.
-    pub children: Vec<GitignoreNode>,
-}
-
+/// `worktree_fs_browse` hides the same OS noise files as worktree hydration.
 pub(crate) use raum_hydration::is_noise_filename;
-
-/// Insert a node at the correct position in the tree, creating intermediate
-/// directory nodes as needed. `raw` is the full forward-slashed path; `is_dir`
-/// refers to the leaf.
-fn insert_node(
-    children: &mut Vec<GitignoreNode>,
-    components: &[&str],
-    is_dir: bool,
-    full_path: &str,
-) {
-    if components.is_empty() {
-        return;
-    }
-    if components.len() == 1 {
-        children.push(GitignoreNode {
-            name: components[0].to_string(),
-            path: full_path.to_string(),
-            is_dir,
-            children: vec![],
-        });
-        return;
-    }
-    // Intermediate directory — find or create it.
-    let dir_name = components[0];
-    let slash = full_path.find('/').unwrap_or(full_path.len());
-    let dir_path = &full_path[..slash];
-    let rest_path = &full_path[slash.saturating_add(1)..];
-
-    if let Some(node) = children.iter_mut().find(|n| n.name == dir_name) {
-        insert_node(&mut node.children, &components[1..], is_dir, rest_path);
-    } else {
-        let mut new_dir = GitignoreNode {
-            name: dir_name.to_string(),
-            path: dir_path.to_string(),
-            is_dir: true,
-            children: vec![],
-        };
-        insert_node(&mut new_dir.children, &components[1..], is_dir, rest_path);
-        children.push(new_dir);
-    }
-}
-
-/// Sort nodes in-place: directories first, then alphabetical within each group.
-fn sort_nodes_recursive(nodes: &mut [GitignoreNode]) {
-    nodes.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-    for node in nodes.iter_mut() {
-        sort_nodes_recursive(&mut node.children);
-    }
-}
-
-/// Build a `GitignoreNode` tree from the flat, forward-slashed paths returned
-/// by `git ls-files --others --ignored --exclude-standard --directory`.
-///
-/// Lines ending in `/` are gitignored directories (leaf nodes). Other lines
-/// are individual gitignored files which may sit inside non-ignored
-/// subdirectories (git shows their full relative path in that case).
-fn build_tree_from_git_lines(lines: impl Iterator<Item = String>) -> Vec<GitignoreNode> {
-    let mut roots: Vec<GitignoreNode> = Vec::new();
-
-    for raw in lines {
-        let raw = raw.trim().to_string();
-        if raw.is_empty() {
-            continue;
-        }
-
-        let is_dir = raw.ends_with('/');
-        let path = raw.trim_end_matches('/').to_string();
-
-        // Filter OS noise by checking every component.
-        if path.split('/').any(is_noise_filename) {
-            continue;
-        }
-
-        let components: Vec<&str> = path.split('/').collect();
-        insert_node(&mut roots, &components, is_dir, &path);
-    }
-
-    sort_nodes_recursive(&mut roots);
-    roots
-}
-
-/// Walk a project's root directory and return a tree of files/directories
-/// that are covered by `.gitignore` rules. Uses `git ls-files` so the result
-/// matches git's own resolution (global gitignore, `.git/info/exclude`, nested
-/// `.gitignore` files). Used by the hydration picker.
-#[tauri::command]
-pub async fn project_list_gitignored(
-    state: tauri::State<'_, AppHandleState>,
-    slug: String,
-) -> Result<Vec<GitignoreNode>, String> {
-    // Scope the guard: `git ls-files` on a big monorepo takes hundreds of ms
-    // and every other command that touches the config store would block on it.
-    let root = {
-        let store = state
-            .config_store
-            .lock()
-            .map_err(|e| format!("config_store lock: {e}"))?;
-        let project = store
-            .read_project(&slug)
-            .map_err(|e| format!("read_project: {e}"))?
-            .ok_or_else(|| format!("project not found: {slug}"))?;
-        project.root_path
-    };
-    if !root.is_dir() {
-        return Err(format!(
-            "project root is not a directory: {}",
-            root.display()
-        ));
-    }
-
-    tauri::async_runtime::spawn_blocking(move || {
-        // The same listing the automatic hydration plan is built from: an
-        // entirely-ignored subtree (e.g. `node_modules/`) is a single entry, so
-        // the thousands of files inside it are never enumerated.
-        let entries =
-            raum_hydration::list_ignored(&root).map_err(|e| format!("list gitignored: {e}"))?;
-        Ok(build_tree_from_git_lines(entries.into_iter().map(
-            |(path, is_dir)| if is_dir { format!("{path}/") } else { path },
-        )))
-    })
-    .await
-    .map_err(|e| format!("project_list_gitignored join: {e}"))?
-}
-
-/// List the immediate children of a directory inside a project root. Used by
-/// the hydration file-tree to lazily expand gitignored directories without
-/// pre-loading their entire (potentially huge) subtree.
-///
-/// Returns `GitignoreNode` entries with empty `children` — further expansion
-/// triggers another call. OS noise files are filtered.
-#[tauri::command(async)]
-pub fn project_list_dir(
-    state: tauri::State<'_, AppHandleState>,
-    slug: String,
-    rel_path: String,
-) -> Result<Vec<GitignoreNode>, String> {
-    // Scope the guard: the read_dir + per-entry `is_dir` stat below is disk
-    // work, and holding the store lock across it blocks every other command
-    // that touches config.
-    let root = {
-        let store = state
-            .config_store
-            .lock()
-            .map_err(|e| format!("config_store lock: {e}"))?;
-        store
-            .read_project(&slug)
-            .map_err(|e| format!("read_project: {e}"))?
-            .ok_or_else(|| format!("project not found: {slug}"))?
-            .root_path
-    };
-
-    // Prevent path traversal. Note: a naive `join(..).starts_with(root)`
-    // check passes `../x` (component-wise comparison, no normalization) —
-    // use the strict resolver instead.
-    let target = crate::commands::worktree::resolve_inside_root(&root, &rel_path)?;
-    if !target.is_dir() {
-        return Ok(vec![]);
-    }
-
-    let mut nodes: Vec<GitignoreNode> = std::fs::read_dir(&target)
-        .map_err(|e| format!("read_dir: {e}"))?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if is_noise_filename(&name) {
-                return None;
-            }
-            let is_dir = entry.path().is_dir();
-            // Build a forward-slashed relative path from the project root.
-            let rel = format!("{}/{}", rel_path.trim_end_matches('/'), name);
-            Some(GitignoreNode {
-                name,
-                path: rel,
-                is_dir,
-                children: vec![],
-            })
-        })
-        .collect();
-
-    // Directories first, then files; both groups alphabetical.
-    nodes.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-    Ok(nodes)
-}
 
 #[cfg(test)]
 mod tests {
@@ -911,6 +742,128 @@ mod tests {
         assert!(new.slug.starts_with("acme-"));
         assert_ne!(new.slug, old.slug);
         assert_ne!(new_project("Acme", old.root_path).slug, old.slug);
+    }
+
+    /// A project with Doppel data of every kind, registered at `root`.
+    fn project_doppel_knows(
+        store: &ConfigStore,
+        doppel: &DoppelService,
+        root: &Path,
+    ) -> ProjectConfig {
+        use raum_core::doppel::{KnownFact, Lesson, Reported};
+        std::fs::create_dir_all(root).unwrap();
+        let project = new_project("Acme", root.to_path_buf());
+        store.write_project(&project).unwrap();
+        doppel.mutate(&project.slug, |ledger, now| {
+            ledger.add_rule("Leave the docs alone", None, now);
+            ledger.memory.push(Reported {
+                id: "ab12cd".into(),
+                title: "Flaky test".into(),
+                at_ms: now,
+                ..Reported::default()
+            });
+            ledger.knowledge.facts.push(KnownFact {
+                id: "k1".into(),
+                topic: "deploy".into(),
+                text: "Deploys from main".into(),
+                at_ms: now,
+            });
+            ledger.lessons.push(Lesson {
+                id: "l1".into(),
+                text: "Values small PRs".into(),
+                kind: "values".into(),
+                created_at_ms: now,
+                ..Lesson::default()
+            });
+            true
+        });
+        project
+    }
+
+    fn remove(store: &ConfigStore, doppel: &DoppelService, project: &ProjectConfig) {
+        store.delete_project(&project.slug).unwrap();
+        doppel.project_removed(&project.slug, &project.root_path);
+    }
+
+    #[test]
+    fn a_checkout_added_again_takes_its_doppel_data_over_under_a_fresh_slug() {
+        let dir = tempdir().unwrap();
+        let store = build_store(&dir.path().join("cfg"));
+        let doppel = DoppelService::with_root(&dir.path().join("doppel"));
+        let root = dir.path().join("acme");
+        let old = project_doppel_knows(&store, &doppel, &root);
+        // Still registered: never taken.
+        let twin = new_project("Acme", root.clone());
+        assert_eq!(adopt_doppel_data(&doppel, &store, &twin), None);
+        remove(&store, &doppel, &old);
+
+        let new = new_project("Acme", root.clone());
+        assert_ne!(new.slug, old.slug, "the identity stays fresh");
+        assert_eq!(
+            adopt_doppel_data(&doppel, &store, &new).as_deref(),
+            Some(old.slug.as_str())
+        );
+        store.write_project(&new).unwrap();
+        let ledger = doppel.ledger(&new.slug);
+        assert_eq!(ledger.rules.len(), 1);
+        assert_eq!(ledger.memory.len(), 1);
+        assert_eq!(ledger.knowledge.facts.len(), 1);
+        assert_eq!(ledger.lessons.len(), 1);
+        assert!(
+            doppel.ledger(&old.slug).rules.is_empty(),
+            "moved, not copied"
+        );
+
+        // A run of the removed project that finishes late writes under the
+        // old slug: it does not reach the adopted data, nor revive the old.
+        doppel.mutate(&old.slug, |ledger, now| {
+            ledger.paused = true;
+            ledger.add_rule("Stop watching CI", Some("ci"), now);
+            true
+        });
+        let ledger = doppel.ledger(&new.slug);
+        assert!(!ledger.paused);
+        assert_eq!(ledger.rules.len(), 1);
+        assert!(!doppel.ledger(&old.slug).paused, "refused, not stored");
+        // Taken once: a third registration finds nothing left to adopt.
+        assert_eq!(
+            adopt_doppel_data(&doppel, &store, &new_project("Acme", root)),
+            None
+        );
+    }
+
+    #[test]
+    fn another_checkout_with_the_same_name_takes_nothing_over() {
+        let dir = tempdir().unwrap();
+        let store = build_store(&dir.path().join("cfg"));
+        let doppel = DoppelService::with_root(&dir.path().join("doppel"));
+        let old = project_doppel_knows(&store, &doppel, &dir.path().join("old/acme"));
+        remove(&store, &doppel, &old);
+        let other_root = dir.path().join("new/acme");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let other = new_project("Acme", other_root);
+        assert_eq!(adopt_doppel_data(&doppel, &store, &other), None);
+        assert!(doppel.ledger(&other.slug).rules.is_empty());
+    }
+
+    #[test]
+    fn the_most_recently_removed_registration_is_taken_over() {
+        let dir = tempdir().unwrap();
+        let store = build_store(&dir.path().join("cfg"));
+        let doppel = DoppelService::with_root(&dir.path().join("doppel"));
+        let root = dir.path().join("acme");
+        let first = project_doppel_knows(&store, &doppel, &root);
+        remove(&store, &doppel, &first);
+        // Registered again outside raum's adoption (an older build), used,
+        // removed again: the later data wins.
+        let second = project_doppel_knows(&store, &doppel, &root);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        remove(&store, &doppel, &second);
+        let third = new_project("Acme", root);
+        assert_eq!(
+            adopt_doppel_data(&doppel, &store, &third).as_deref(),
+            Some(second.slug.as_str())
+        );
     }
 
     #[test]

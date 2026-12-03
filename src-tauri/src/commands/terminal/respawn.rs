@@ -12,7 +12,7 @@ use raum_core::review::{
     discover_opencode_session_id_via_cli, discover_session_id_by_prompt,
     harness_session_id_matches_cwd,
 };
-use raum_tmux::{TmuxError, TmuxManager};
+use raum_tmux::TmuxManager;
 use tauri::{AppHandle, Runtime};
 
 use crate::commands::agent::{
@@ -306,7 +306,9 @@ async fn probe_launch(
             unconfirmed_launches().remove(session_id);
             Ok(None)
         }
-        Err(TmuxError::NonZero { stderr, .. }) if stderr.contains("can't find session") => {
+        // The session is not there, or no tmux server runs at all: nothing
+        // landed, and nothing can be running. Neither is a timeout.
+        Err(error) if error.is_gone() => {
             unconfirmed_launches().remove(session_id);
             Ok(None)
         }
@@ -673,21 +675,33 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    const BUDGET: Duration = Duration::from_millis(200);
+    /// Long enough for a loaded machine (the whole workspace's tests run in
+    /// parallel) to start the fake's `/bin/sh`, log the call and answer;
+    /// at 200 ms the tests failed at random under load. A hang still costs
+    /// one budget, far under the fake's 30 s sleep.
+    const BUDGET: Duration = Duration::from_secs(1);
 
-    /// A fake tmux that logs its arguments to `calls.log`, answers
-    /// `display-message` with `reply` when there is one, and otherwise
-    /// sleeps (a tmux that does not answer).
+    /// A fake tmux that logs its arguments to `calls.log`, answers the pane
+    /// lookups (`list-panes`, `display-message`) with lead pane `%1` and
+    /// `reply` when there is one, and otherwise sleeps (a tmux that does not
+    /// answer).
     fn fake_tmux(dir: &Path, reply: Option<&str>) -> Arc<TmuxManager> {
         fake_tmux_with_budget(dir, reply, BUDGET)
     }
 
     fn fake_tmux_with_budget(dir: &Path, reply: Option<&str>, call: Duration) -> Arc<TmuxManager> {
+        let answer = reply.map_or(String::new(), |reply| {
+            format!(
+                "case \"$1\" in display-message|list-panes) printf '%%1\\t{reply}\\n'; exit 0;; esac\n"
+            )
+        });
+        fake_tmux_script(dir, &answer, call)
+    }
+
+    /// The fake tmux with `answer` (shell, run before the hang) in front.
+    fn fake_tmux_script(dir: &Path, answer: &str, call: Duration) -> Arc<TmuxManager> {
         let log = dir.join("calls.log");
         let fake = dir.join("tmux");
-        let answer = reply.map_or(String::new(), |reply| {
-            format!("if [ \"$1\" = display-message ]; then printf '{reply}\\n'; exit 0; fi\n")
-        });
         std::fs::write(
             &fake,
             format!(
@@ -726,10 +740,11 @@ mod tests {
             .await
             .expect_err("tmux never answers");
         assert!(matches!(error, InPlaceError::TmuxTimeout(_)), "{error:?}");
-        assert!(started.elapsed() < Duration::from_secs(2), "bounded");
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
         assert!(launch_unconfirmed(id));
+        // The launch first looks up the lead pane, which tmux never answers.
         let calls = calls(dir.path());
-        assert!(calls.contains("respawn-pane"), "{calls}");
+        assert!(calls.contains("list-panes"), "{calls}");
         assert!(!calls.contains("kill"), "nothing killed: {calls}");
     }
 
@@ -748,7 +763,7 @@ mod tests {
         assert!(matches!(error, InPlaceError::TmuxTimeout(_)), "{error:?}");
         assert!(launch_unconfirmed(id));
         let calls = calls(dir.path());
-        assert!(calls.contains("display-message"), "{calls}");
+        assert!(calls.contains("list-panes"), "{calls}");
         assert!(!calls.contains("respawn-pane"), "nothing launched: {calls}");
     }
 
@@ -777,7 +792,7 @@ mod tests {
         assert_eq!(launch_background(&tmux, id, "claude").await.unwrap(), None);
         let logged = calls(dir.path());
         assert_eq!(logged.matches("respawn-pane").count(), 1, "{logged}");
-        assert!(logged.contains("display-message"), "{logged}");
+        assert!(logged.contains("#{pane_start_command}"), "{logged}");
 
         let dir = tempfile::tempdir().unwrap();
         let tmux = fake_tmux_with_budget(dir.path(), Some(r#"0\t"tail -f /dev/null""#), budget);
@@ -808,7 +823,9 @@ mod tests {
             complete_background_launch(&tmux, "raum-claude-retry-placeholder", command).await;
         assert!(matches!(result, Err(InPlaceError::TmuxTimeout(_))));
         let logged = calls(dir.path());
-        assert!(logged.find("display-message").unwrap() < logged.find("respawn-pane").unwrap());
+        assert!(
+            logged.find("#{pane_start_command}").unwrap() < logged.find("respawn-pane").unwrap()
+        );
         assert!(logged.contains(command), "{logged}");
 
         let dir = tempfile::tempdir().unwrap();
@@ -838,6 +855,34 @@ mod tests {
             );
             assert!(!launch_unconfirmed(&id));
         }
+    }
+
+    /// No tmux server runs (it exited, or the socket is cold): the launch
+    /// did not land and cannot be running. The probe says so, rather than
+    /// "tmux did not answer" (which keeps the session behind a stall that
+    /// no retry can clear), and the mark is cleared.
+    #[tokio::test]
+    async fn no_server_running_is_not_read_as_a_timeout() {
+        let no_server = "echo 'no server running on /tmp/tmux-0/raum-respawn-test' >&2; exit 1\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tmux = fake_tmux_script(dir.path(), no_server, BUDGET);
+        let id = "raum-claude-no-server";
+        unconfirmed_launches().insert(id.to_string());
+        let started = Instant::now();
+        assert_eq!(landed_launch(&tmux, id).await.expect("tmux answered"), None);
+        assert!(!launch_unconfirmed(id));
+        assert!(started.elapsed() < BUDGET, "answered, not waited out");
+
+        let landed = landed_background_launch(&tmux, "raum-claude-no-server-bg").await;
+        assert!(matches!(landed, Ok(None)), "{landed:?}");
+        // A pending background launch's retry fails for what it is.
+        let retried =
+            super::super::background::complete_background_launch(&tmux, "raum-bg-gone", "claude")
+                .await;
+        assert!(
+            matches!(retried, Err(InPlaceError::Failed(_))),
+            "{retried:?}"
+        );
     }
 
     /// A session with no unconfirmed launch is not looked at: self-heal

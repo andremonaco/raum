@@ -23,7 +23,7 @@ use serde_json::Value;
 
 use super::claude::ClaudeParser;
 use super::codex::CodexParser;
-use super::opencode::{self, DbFilter, DbSignature, LegacyCache, ModelCatalog};
+use super::opencode::{self, DbCache, LegacyCache, ModelCatalog};
 use super::time::system_time_ms;
 use super::types::{ContextFill, LimitObservation, PlanReading, Usage};
 use crate::agent::AgentKind;
@@ -241,7 +241,9 @@ impl JsonlSet {
         let mut next: HashMap<PathBuf, CachedFile> = HashMap::with_capacity(candidates.len());
         for (path, len, mtime) in candidates {
             let mut entry = match self.files.remove(&path) {
-                Some(cached) if cached.len == len && cached.mtime == mtime => {
+                Some(mut cached) if cached.len == len && cached.mtime == mtime => {
+                    // Unchanged, but the horizon moved on.
+                    cached.data.events.retain(|u| u.timestamp_ms >= horizon_ms);
                     next.insert(path, cached);
                     continue;
                 }
@@ -527,30 +529,14 @@ pub(crate) fn codex_candidates(
 
 #[derive(Debug, Default)]
 struct OpenCodeState {
-    db_signature: Option<DbSignature>,
-    db_horizon_ms: i64,
-    db_records: Vec<opencode::Record>,
+    db: DbCache,
     legacy: LegacyCache,
     models: ModelCatalog,
 }
 
 impl OpenCodeState {
     fn refresh(&mut self, data_dir: &Path, models: Option<&Path>, horizon_ms: i64) {
-        let db = data_dir.join("opencode.db");
-        let sig = opencode::db_signature(&db);
-        match sig {
-            None => self.db_records.clear(),
-            // Unchanged database: only age records out.
-            Some(sig) if self.db_signature == Some(sig) && horizon_ms >= self.db_horizon_ms => {
-                self.db_records
-                    .retain(|(_, u, _)| u.timestamp_ms >= horizon_ms);
-            }
-            Some(_) => {
-                self.db_records = opencode::read_db(&db, DbFilter::Since(horizon_ms));
-                self.db_horizon_ms = horizon_ms;
-            }
-        }
-        self.db_signature = sig;
+        self.db.refresh(&data_dir.join("opencode.db"), horizon_ms);
         self.legacy.refresh(&data_dir.join("storage"), horizon_ms);
         if let Some(path) = models {
             self.models.refresh(path);
@@ -558,8 +544,8 @@ impl OpenCodeState {
     }
 
     fn records(&self) -> impl Iterator<Item = (&SourceMeta, &Usage)> {
-        self.db_records
-            .iter()
+        self.db
+            .records()
             .chain(self.legacy.records())
             .map(|(m, u, _)| (m, u))
     }
@@ -776,6 +762,9 @@ mod tests {
         std::fs::write(dir.join("s1.jsonl"), format!("{LINE_A}\n{LINE_B}\n")).unwrap();
         let mut scanner = UsageScanner::new(UsageSources::under_home(home.path()));
         let between = crate::usage::time::parse_rfc3339_ms("2026-12-01T09:01:00Z").unwrap();
+        scanner.refresh(&[AgentKind::ClaudeCode], 0);
+        assert_eq!(total(&scanner, AgentKind::ClaudeCode), 40);
+        // The file is unchanged; the moving horizon still ages records out.
         scanner.refresh(&[AgentKind::ClaudeCode], between);
         assert_eq!(total(&scanner, AgentKind::ClaudeCode), 25);
         scanner.refresh(&[], between);

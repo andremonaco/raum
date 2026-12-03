@@ -238,8 +238,15 @@ fn send(args: &[String]) -> Result<(), CliError> {
         _ => Channel::TmuxPaste,
     };
 
-    prompt_delivery::deliver(&tmux, &target.session_id, &message, &tag, channel)
-        .map_err(CliError::failed)?;
+    prompt_delivery::deliver(
+        &tmux,
+        &target.session_id,
+        &message,
+        &tag,
+        channel,
+        target.kind,
+    )
+    .map_err(CliError::failed)?;
     println!(
         "Delivered to the {} session {reference}. Its reply will not appear here — it arrives as \
          a new prompt in this session if the other agent answers with `raum session send`, or \

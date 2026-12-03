@@ -8,7 +8,27 @@ use super::persistence::seed_session_activity_for_persisted_state;
 use super::registry::AgentRegistry;
 use super::runtime::{
     agent_kind_from_wire, build_permission_notification_event, codex_notify_thread_id,
+    unverified_turn_end_applies,
 };
+
+/// A Codex turn end raum cannot tie to the pane's thread (its rollout lives
+/// under a `CODEX_HOME` the app does not see) ends the pane's turn only when
+/// the pane shows no running turn and no dialog.
+#[test]
+fn unverified_codex_turn_end_follows_the_screen() {
+    let rules = raum_core::harness::screen::ScreenRules::builtin(AgentKind::Codex).unwrap();
+    let applies = |title: &str, text: &str| unverified_turn_end_applies(&rules.read(title, text));
+    // The pane's own turn is over: the composer is at rest.
+    assert!(applies("host.local", "› Ask Codex to do anything\n"));
+    // Its turn still runs, so a background thread finished.
+    assert!(!applies(
+        "host.local",
+        "• Working (1m 53s • esc to interrupt)\n\n› \n"
+    ));
+    assert!(!applies("⠹ raum", "› \n"));
+    // A dialog is waiting for the user.
+    assert!(!applies("Action Required · raum", "anything"));
+}
 
 #[test]
 fn legacy_codex_completion_must_match_the_bound_thread() {
@@ -318,10 +338,13 @@ fn arm_activity_for_permission_expiry_follows_routing_rules() {
     );
 }
 
-// Tests that mutate the process-wide environment serialize on this mutex so
-// parallel test threads don't clobber each other's `PATH`. Poisoning is
-// ignored so one failing test doesn't cascade into the others.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Tests that mutate the process-wide environment serialize on this mutex so
+/// parallel test threads don't clobber each other's `PATH`. Tests that start
+/// `tmux` (found on `PATH`, and passing `PATH` on to the panes) hold it too:
+/// while `PATH` is scrubbed they would fail with "No such file or
+/// directory". Poisoning is ignored so one failing test doesn't cascade
+/// into the others.
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[allow(unsafe_code)]
 fn set_path(v: &str) {

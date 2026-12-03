@@ -495,6 +495,10 @@ pub async fn terminal_paste_paths(
     }
     let payload = format_paste_payload(&paths, &mode);
     if !payload.is_empty() {
+        // One drop at a time: a paste is two tmux calls (load the buffer,
+        // paste it) on a buffer named after the session, so two at once on
+        // one session would paste one payload twice and lose the other.
+        let _one_at_a_time = DROP_PASTE.lock().await;
         let tmux = state.tmux.clone();
         let buffer_name = format!("raum-drop-{session_id}");
         let target = session_id.clone();
@@ -507,6 +511,10 @@ pub async fn terminal_paste_paths(
     }
     unpasteable_paths_error(&paths).map_or(Ok(()), Err)
 }
+
+/// Serializes [`terminal_paste_paths`]'s tmux calls (drops are rare and
+/// quick; one lock for every session keeps it simple).
+static DROP_PASTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Whether a dropped path may be pasted: it has no control character in it
 /// (C0 — ESC, CR, LF, NUL, tab … — DEL or C1). tmux puts a paste between

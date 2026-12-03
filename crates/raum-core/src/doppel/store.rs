@@ -9,6 +9,9 @@
 //!   window.
 //! * `legacy_import` — projects whose old JSON files have been looked for.
 //! * `quarantine` — ledgers that no longer parsed, kept for salvage.
+//! * `removed_projects` — projects removed from raum, by canonical root. Their
+//!   data stays; the next registration of the same root adopts it under its
+//!   new slug, and the old slug is retired: writes to it are refused.
 //!
 //! Every row keeps the whole record as JSON in `body`; the other columns are
 //! an index over it, so a field added to a model type needs no migration.
@@ -40,7 +43,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use super::model::{JournalEntry, Ledger, ThreadMessage};
+use super::model::{DoppelItem, JournalEntry, Ledger, RunRecord, ThreadMessage};
 use crate::store::StoreError;
 
 /// Journal entries kept. An observer run reads far fewer; the rest is
@@ -68,6 +71,17 @@ const PROJECT_TABLES: &[&str] = &[
     "journal",
     "thread",
     "legacy_import",
+    "quarantine",
+];
+
+/// Tables holding a project's Doppel data. The `legacy_import` marker is not
+/// data: any use of a slug writes it.
+const DATA_TABLES: &[&str] = &[
+    "ledger",
+    "ledger_items",
+    "ledger_runs",
+    "journal",
+    "thread",
     "quarantine",
 ];
 
@@ -135,6 +149,15 @@ const MIGRATIONS: &[&str] = &[
         reason TEXT NOT NULL,
         body TEXT NOT NULL
      );",
+    // 2: projects removed from raum, waiting for the same root to be added
+    // again. `retired` once their data was adopted.
+    "CREATE TABLE removed_projects (
+        slug TEXT PRIMARY KEY,
+        root TEXT NOT NULL,
+        removed_at_ms INTEGER NOT NULL,
+        retired INTEGER NOT NULL DEFAULT 0
+     ) WITHOUT ROWID;
+     CREATE INDEX removed_projects_by_root ON removed_projects (root, removed_at_ms);",
 ];
 
 /// Cheap to clone; clones share one connection.
@@ -253,11 +276,20 @@ impl DoppelStore {
             };
             match stored.assemble() {
                 Ok(ledger) => Ok(ledger),
-                Err(e) => {
-                    quarantine_ledger(&tx, slug, &stored, &e)?;
-                    tx.commit()?;
-                    Ok(Ledger::default())
-                }
+                Err(e) => match stored.assemble_lenient() {
+                    // Only some item or run rows are unreadable (written by
+                    // a newer build, say): those go, the ledger stays.
+                    Ok((ledger, dropped)) if !dropped.is_empty() => {
+                        quarantine_rows(&tx, slug, &dropped, &e)?;
+                        tx.commit()?;
+                        Ok(ledger)
+                    }
+                    _ => {
+                        quarantine_ledger(&tx, slug, &stored, &e)?;
+                        tx.commit()?;
+                        Ok(Ledger::default())
+                    }
+                },
             }
         });
         let mut unreadable = self
@@ -294,6 +326,7 @@ impl DoppelStore {
         let rows = LedgerRows::split(ledger)?;
         self.with_db(Some(slug), |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_live(&tx, slug)?;
             write_ledger(&tx, slug, &rows)?;
             tx.commit()?;
             Ok(())
@@ -309,6 +342,7 @@ impl DoppelStore {
         mut entry: JournalEntry,
     ) -> Result<JournalEntry, StoreError> {
         self.with_db(Some(slug), |conn| {
+            ensure_live(conn, slug)?;
             append_seq(conn, slug, JOURNAL_KEEP, &mut entry)
         })?;
         Ok(entry)
@@ -332,6 +366,7 @@ impl DoppelStore {
         mut message: ThreadMessage,
     ) -> Result<ThreadMessage, StoreError> {
         self.with_db(Some(slug), |conn| {
+            ensure_live(conn, slug)?;
             append_seq(conn, slug, THREAD_KEEP, &mut message)
         })?;
         Ok(message)
@@ -342,8 +377,134 @@ impl DoppelStore {
         self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::Newest(limit)))
     }
 
-    /// Forget a project: every row it has and its scratch directory. Used
-    /// when a project is removed.
+    /// Remember that `slug`, registered at `root` (canonical, as the caller
+    /// resolved it), was removed from raum at `removed_at_ms`. Its data
+    /// stays where it is until the same root is registered again
+    /// ([`Self::adopt_removed`]). A retired slug stays retired.
+    pub fn note_removed(
+        &self,
+        slug: &str,
+        root: &Path,
+        removed_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let root = root_key(root);
+        let at = i64::try_from(removed_at_ms).unwrap_or(i64::MAX);
+        self.with_db(None, |conn| {
+            conn.execute(
+                "INSERT INTO removed_projects (slug, root, removed_at_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (slug) DO UPDATE
+                 SET root = excluded.root, removed_at_ms = excluded.removed_at_ms",
+                params![slug, root, at],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// `new_slug` is being registered at `root` (canonical): hand it the
+    /// data of the project last removed from the same root, in one
+    /// transaction. Candidates are removed, not retired, not in `registered`
+    /// and not `new_slug`, and have data; the newest removal wins. Nothing
+    /// is adopted when `new_slug` already has data of its own.
+    ///
+    /// Every candidate is retired afterwards (writes refused, so a late run
+    /// of the removed project cannot leave an orphan ledger), the adopted
+    /// one's scratch directory deleted. `new_slug` itself is no longer
+    /// removed. Returns the slug whose data was adopted.
+    pub fn adopt_removed(
+        &self,
+        root: &Path,
+        new_slug: &str,
+        registered: &[String],
+    ) -> Result<Option<String>, StoreError> {
+        let key = root_key(root);
+        let adopted = self.with_db(None, |conn| {
+            conn.execute("DELETE FROM removed_projects WHERE slug = ?1", [new_slug])?;
+            let candidates: Vec<String> = conn
+                .prepare(
+                    "SELECT slug FROM removed_projects WHERE root = ?1 AND retired = 0
+                     ORDER BY removed_at_ms DESC, slug",
+                )?
+                .query_map([&key], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|slug| slug != new_slug && !registered.contains(slug))
+                .collect();
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            // Files from before the database are part of a candidate's data.
+            for slug in &candidates {
+                self.import_legacy(conn, slug)?;
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if has_data(&tx, new_slug)? {
+                return Ok(None);
+            }
+            let mut old = None;
+            for slug in &candidates {
+                if has_data(&tx, slug)? {
+                    old = Some(slug.clone());
+                    break;
+                }
+            }
+            let Some(old) = old else {
+                return Ok(None);
+            };
+            // A read of the new slug may have left its import marker.
+            tx.execute("DELETE FROM legacy_import WHERE project = ?1", [new_slug])?;
+            for table in PROJECT_TABLES {
+                tx.execute(
+                    &format!("UPDATE {table} SET project = ?1 WHERE project = ?2"),
+                    [new_slug, old.as_str()],
+                )?;
+            }
+            for slug in &candidates {
+                tx.execute(
+                    "UPDATE removed_projects SET retired = 1 WHERE slug = ?1",
+                    [slug],
+                )?;
+            }
+            tx.commit()?;
+            Ok(Some(old))
+        })?;
+        if let Some(old) = &adopted {
+            info!(
+                project = new_slug,
+                from = old.as_str(),
+                "doppel: adopted a removed project's data"
+            );
+            {
+                let mut db = self
+                    .shared
+                    .db
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                db.checked.remove(old.as_str());
+                db.checked.remove(new_slug);
+            }
+            {
+                let mut unreadable = self
+                    .shared
+                    .unreadable
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                unreadable.remove(old.as_str());
+                unreadable.remove(new_slug);
+            }
+            let (from, to) = (self.project_dir(old), self.project_dir(new_slug));
+            if from != to {
+                move_project_dir(&from, &to);
+            }
+        }
+        Ok(adopted)
+    }
+
+    /// Forget a project: every row it has and its scratch directory.
+    /// Deliberately NOT called when a project is removed: removal keeps the
+    /// project's Doppel data ([`Self::note_removed`]), and the next
+    /// registration of the same canonical root adopts it
+    /// ([`Self::adopt_removed`]).
     pub fn forget(&self, slug: &str) {
         let cleared = self.with_db(None, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -451,6 +612,11 @@ impl DoppelStore {
             [slug],
             |r| r.get(0),
         )?;
+        // A retired slug's data lives on under another slug: nothing is
+        // written for it, not even the marker.
+        if is_retired(&tx, slug)? {
+            return Ok(());
+        }
         if imported_before {
             drop(tx);
             if !present.is_empty() {
@@ -524,6 +690,77 @@ impl DoppelStore {
         set_aside(&rest, "imported");
         Ok(())
     }
+}
+
+/// Hand an adopted project's directory (`sources.json`: the user's consent
+/// answers, watch and routine state) to its new slug. Run scratch space is
+/// not worth keeping. What the new slug already has stays. A failure is
+/// logged: the rows have moved, which is what matters.
+fn move_project_dir(from: &Path, to: &Path) {
+    if !from.exists() {
+        return;
+    }
+    let _ = fs::remove_dir_all(from.join("runs"));
+    let moved = if to.exists() {
+        fs::read_dir(from).and_then(|entries| {
+            for entry in entries {
+                let entry = entry?;
+                let target = to.join(entry.file_name());
+                if !target.exists() {
+                    fs::rename(entry.path(), target)?;
+                }
+            }
+            fs::remove_dir_all(from)
+        })
+    } else {
+        fs::rename(from, to)
+    };
+    if let Err(e) = moved {
+        warn!(
+            from = %from.display(),
+            to = %to.display(),
+            error = %e,
+            "doppel: moving an adopted project's directory failed"
+        );
+    }
+}
+
+/// How a root is keyed in `removed_projects`.
+fn root_key(root: &Path) -> String {
+    root.to_string_lossy().into_owned()
+}
+
+/// Does `slug` have Doppel data (more than an import marker)?
+fn has_data(conn: &Connection, slug: &str) -> Result<bool, DbError> {
+    for table in DATA_TABLES {
+        let found: bool = conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE project = ?1)"),
+            [slug],
+            |r| r.get(0),
+        )?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_retired(conn: &Connection, slug: &str) -> Result<bool, DbError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM removed_projects WHERE slug = ?1 AND retired = 1)",
+        [slug],
+        |r| r.get(0),
+    )?)
+}
+
+/// Refuse a write under a slug whose data another project adopted.
+fn ensure_live(conn: &Connection, slug: &str) -> Result<(), DbError> {
+    if is_retired(conn, slug)? {
+        return Err(DbError::Refused(format!(
+            "the doppel data of {slug} now belongs to a re-added project; not writing it"
+        )));
+    }
+    Ok(())
 }
 
 // ---- opening -----------------------------------------------------------
@@ -746,6 +983,34 @@ impl StoredLedger {
         obj.insert(RUNS.key.to_string(), parse(&self.runs)?);
         serde_json::from_value(doc)
     }
+
+    /// The ledger without the item and run rows that do not read on their
+    /// own, and those rows (body left empty). Fails when what is left still
+    /// does not read: the body itself is broken.
+    fn assemble_lenient(&self) -> Result<(Ledger, StoredLedger), serde_json::Error> {
+        fn split<T: DeserializeOwned>(rows: &[String]) -> (Vec<String>, Vec<String>) {
+            rows.iter()
+                .cloned()
+                .partition(|r| serde_json::from_str::<T>(r).is_ok())
+        }
+        let (items, bad_items) = split::<DoppelItem>(&self.items);
+        let (runs, bad_runs) = split::<RunRecord>(&self.runs);
+        let kept = StoredLedger {
+            body: self.body.clone(),
+            items,
+            runs,
+        };
+        let dropped = StoredLedger {
+            body: String::new(),
+            items: bad_items,
+            runs: bad_runs,
+        };
+        Ok((kept.assemble()?, dropped))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.runs.is_empty()
+    }
 }
 
 fn read_ledger(conn: &Connection, slug: &str) -> Result<Option<StoredLedger>, DbError> {
@@ -895,6 +1160,37 @@ fn quarantine_ledger(
         tx.execute(&format!("DELETE FROM {table} WHERE project = ?1"), [slug])?;
     }
     warn!(project = slug, error = %err, "doppel: ledger unparsable; quarantined");
+    Ok(())
+}
+
+/// Set the item and run rows in `dropped` aside, the rest of the ledger
+/// untouched.
+fn quarantine_rows(
+    tx: &Transaction<'_>,
+    slug: &str,
+    dropped: &StoredLedger,
+    err: &serde_json::Error,
+) -> Result<(), DbError> {
+    let raw = serde_json::json!({ "items": dropped.items, "runs": dropped.runs });
+    tx.execute(
+        "INSERT INTO quarantine (project, at_ms, reason, body) VALUES (?1, ?2, ?3, ?4)",
+        params![slug, now_ms() as i64, err.to_string(), raw.to_string()],
+    )?;
+    for (table, rows) in [(ITEMS.name, &dropped.items), (RUNS.name, &dropped.runs)] {
+        for body in rows {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE project = ?1 AND body = ?2"),
+                params![slug, body],
+            )?;
+        }
+    }
+    warn!(
+        project = slug,
+        items = dropped.items.len(),
+        runs = dropped.runs.len(),
+        error = %err,
+        "doppel: unreadable ledger rows quarantined"
+    );
     Ok(())
 }
 
@@ -1347,6 +1643,39 @@ mod tests {
         assert_eq!(store.load_ledger("p"), ledger);
     }
 
+    /// A row a newer build wrote (a status this one does not know) costs
+    /// that row, not the whole ledger.
+    #[test]
+    fn an_unreadable_item_row_is_set_aside_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = Ledger {
+            items: vec![item("x"), item("y")],
+            ..Ledger::default()
+        };
+        store.save_ledger("p", &ledger).unwrap();
+        let conn = raw(dir.path());
+        conn.execute(
+            "UPDATE ledger_items SET body = replace(body, '\"status\":\"open\"', \
+             '\"status\":\"from_the_future\"') WHERE project = 'p' AND ord = \
+             (SELECT MIN(ord) FROM ledger_items WHERE project = 'p')",
+            [],
+        )
+        .unwrap();
+
+        let loaded = store.load_ledger("p");
+        assert_eq!(loaded.items, vec![item("y")]);
+        let kept: String = conn
+            .query_row("SELECT body FROM quarantine WHERE project = 'p'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(kept.contains("from_the_future"));
+        // Set aside once, not on every load.
+        assert_eq!(store.load_ledger("p"), loaded);
+        assert_eq!(count(&conn, "quarantine", "p"), 1);
+    }
+
     #[test]
     fn save_after_a_failed_load_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1619,6 +1948,157 @@ mod tests {
         assert_eq!(store.load_ledger("q"), ledger);
         assert_eq!(store.read_journal("q").len(), 1);
         assert_eq!(store.read_thread("q", 10).len(), 1);
+    }
+
+    fn full_ledger() -> Ledger {
+        Ledger {
+            items: vec![item("a")],
+            runs: vec![run(1)],
+            paused: true,
+            ..Ledger::default()
+        }
+    }
+
+    /// A project with data in every place, then removed.
+    fn removed(store: &DoppelStore, slug: &str, root: &str, at: u64) -> Ledger {
+        let ledger = full_ledger();
+        store.save_ledger(slug, &ledger).unwrap();
+        store.append_journal(slug, entry(slug)).unwrap();
+        store.append_thread(slug, message(slug)).unwrap();
+        fs::create_dir_all(store.project_dir(slug).join("runs")).unwrap();
+        fs::write(store.project_dir(slug).join("sources.json"), "{}").unwrap();
+        store.note_removed(slug, Path::new(root), at).unwrap();
+        ledger
+    }
+
+    #[test]
+    fn a_re_added_project_adopts_its_removed_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = removed(&store, "old", "/work/app", 10);
+        // A read of the new slug before registering leaves only a marker.
+        assert_eq!(store.load_ledger("new"), Ledger::default());
+
+        let adopted = store
+            .adopt_removed(Path::new("/work/app"), "new", &[])
+            .unwrap();
+        assert_eq!(adopted.as_deref(), Some("old"));
+        assert_eq!(store.load_ledger("new"), ledger);
+        assert_eq!(store.read_journal("new")[0].text, "old");
+        assert_eq!(store.read_thread("new", 10)[0].text, "old");
+        // Its directory moved along, without the run scratch space.
+        assert!(!store.project_dir("old").exists());
+        assert_eq!(
+            fs::read_to_string(store.project_dir("new").join("sources.json")).unwrap(),
+            "{}"
+        );
+        assert!(!store.project_dir("new").join("runs").exists());
+        // Nothing is left under the old slug, and nothing more is adopted.
+        let conn = raw(dir.path());
+        for table in PROJECT_TABLES {
+            assert_eq!(count(&conn, table, "old"), 0, "{table}");
+        }
+        assert_eq!(
+            store
+                .adopt_removed(Path::new("/work/app"), "newer", &[])
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_retired_slug_takes_no_more_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = removed(&store, "old", "/work/app", 10);
+        store
+            .adopt_removed(Path::new("/work/app"), "new", &[])
+            .unwrap();
+
+        // A run of the removed project that finishes late.
+        assert!(store.save_ledger("old", &Ledger::default()).is_err());
+        assert!(store.append_journal("old", entry("late")).is_err());
+        assert!(store.append_thread("old", message("late")).is_err());
+        assert_eq!(store.load_ledger("old"), Ledger::default());
+        assert!(store.read_journal("old").is_empty());
+        let conn = raw(dir.path());
+        for table in PROJECT_TABLES {
+            assert_eq!(count(&conn, table, "old"), 0, "{table}");
+        }
+        // Removing it again does not bring it back.
+        store
+            .note_removed("old", Path::new("/work/app"), 20)
+            .unwrap();
+        assert!(store.save_ledger("old", &Ledger::default()).is_err());
+        // The new slug is untouched.
+        assert_eq!(store.load_ledger("new"), ledger);
+        assert_eq!(store.read_journal("new").len(), 1);
+    }
+
+    #[test]
+    fn only_the_same_root_unregistered_and_newest_is_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        removed(&store, "elsewhere", "/work/other", 50);
+        assert_eq!(
+            store
+                .adopt_removed(Path::new("/work/app"), "new", &[])
+                .unwrap(),
+            None
+        );
+
+        removed(&store, "still-here", "/work/app", 40);
+        removed(&store, "older", "/work/app", 10);
+        removed(&store, "newer", "/work/app", 30);
+        let registered = vec!["still-here".to_string()];
+        let adopted = store
+            .adopt_removed(Path::new("/work/app"), "new", &registered)
+            .unwrap();
+        assert_eq!(adopted.as_deref(), Some("newer"));
+        assert_eq!(store.read_journal("new")[0].text, "newer");
+        // The older predecessor keeps its rows but is retired with it; the
+        // registered one and the other root are left alone.
+        assert_eq!(store.read_journal("older").len(), 1);
+        assert!(store.append_journal("older", entry("late")).is_err());
+        assert!(store.append_journal("still-here", entry("ok")).is_ok());
+        assert_eq!(
+            store
+                .adopt_removed(Path::new("/work/other"), "other2", &[])
+                .unwrap()
+                .as_deref(),
+            Some("elsewhere")
+        );
+    }
+
+    #[test]
+    fn a_slug_with_data_of_its_own_adopts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = removed(&store, "old", "/work/app", 10);
+        store.append_journal("new", entry("mine")).unwrap();
+        assert_eq!(
+            store
+                .adopt_removed(Path::new("/work/app"), "new", &[])
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.read_journal("new").len(), 1);
+        assert_eq!(store.load_ledger("old"), ledger);
+
+        // A registration that failed after adopting leaves the data
+        // adoptable by the next attempt.
+        let adopted = store
+            .adopt_removed(Path::new("/work/app"), "next", &[])
+            .unwrap();
+        assert_eq!(adopted.as_deref(), Some("old"));
+        store
+            .note_removed("next", Path::new("/work/app"), 20)
+            .unwrap();
+        let adopted = store
+            .adopt_removed(Path::new("/work/app"), "last", &[])
+            .unwrap();
+        assert_eq!(adopted.as_deref(), Some("next"));
+        assert_eq!(store.load_ledger("last"), ledger);
     }
 
     #[test]

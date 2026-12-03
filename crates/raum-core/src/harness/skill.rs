@@ -30,8 +30,8 @@ description: >-
   session reference, or to look at or talk to another agent session, run
   `raum session show <ref>` or `raum session send <ref> "<text>"`. For a new
   worktree, use `raum worktree create <branch>` instead of `git worktree add`.
-  Also use when you open, update, or are about to merge a pull request: raum may
-  run a review gate, and the pull request must not merge before it passes.
+  Also use when you open, update, or merge a pull request: raum may review it
+  first (`gh pr create` waits for that) and it must not merge before then.
 ---
 
 # raum CLI
@@ -152,39 +152,41 @@ sidebar) or on restart.
 
 ## Pull requests: the review gate
 
-raum can review every pull request automatically before it may merge. When the
-user has switched the gate on, opening a pull request for a worktree's branch
-starts it by itself — you do not start it, and you must not work around it:
+When the user has switched raum's review gate on, every branch is reviewed
+before its pull request opens. You do not start the gate, and you must not
+work around it:
 
-1. Open the pull request as usual (`gh pr create`, or whatever the project
-   uses). Do not open it as a draft unless asked; a draft is not reviewed.
-2. The gate then runs the user's configured reviewers (by default one that
-   reviews, fixes and pushes, and a read-only second opinion — on whichever
-   agent harnesses are installed) in the background, in this worktree. A reviewer may commit and push fixes to the branch — run
-   `git pull` before you continue working on it.
-3. Check where it stands:
+1. Open pull requests with `gh pr create` (any flags you need). Do not open
+   them through the GitHub web UI, another tool or a raw API call.
+2. If the commit you are on has not been reviewed yet, `gh pr create` opens
+   nothing: it starts the review and says so. The gate runs the user's
+   configured reviewers (by default one that reviews, fixes and commits, and a
+   read-only second opinion — on whichever agent harnesses are installed) in
+   the background, in this worktree. Wait for it:
 
    ```
+   raum gate status --wait   # blocks until it has finished
    raum gate status          # one-shot
-   raum gate status --wait   # block until it has finished
    ```
 
-   Exit code `0`: nothing blocks the merge (passed, skipped by the user,
-   exempt, or the gate is off). `1`: failed or did not finish. `3`: still
-   running or not picked up yet. With `--json` the record is printed as JSON.
-4. If it failed, read the reviewer logs the command prints, fix the findings,
-   commit and push. The push starts the gate again (unless the user turned
-   re-running off — then tell the user).
+   Exit code `0`: nothing blocks (passed, skipped by the user, exempt, or the
+   gate is off) — run the same `gh pr create` again and it goes through. `1`:
+   failed or did not finish. `3`: still running, or the commit checked out has
+   not been reviewed yet. With `--json` the record is printed as JSON.
+3. A reviewer may commit fixes to the branch (and push them if the branch is
+   already pushed) — run `git status` / `git pull` before you continue
+   working on it. Its own commits count as reviewed.
+4. If it failed, read the reviewer logs the command prints, fix the findings
+   and commit, then run `gh pr create` again: it reviews the new commit.
 
-**Never merge a pull request (`gh pr merge`, the GitHub UI, an API call) while
-`raum gate status` exits non-zero**, and never post or change the
-`raum/review-gate` commit status yourself. Only the user can skip the gate, from
-the GitHub tab in raum. When the gate is on GitHub as well, it shows up in
-`gh pr checks` as `raum/review-gate`.
+Once the pull request is open, new pushes are reviewed again (unless the user
+turned that off). **Never merge a pull request (`gh pr merge`, the GitHub UI,
+an API call) while `raum gate status` exits non-zero.** Only the user can skip
+the gate, from the GitHub tab in raum.
 
 A reviewer process started by the gate has `RAUM_REVIEW_GATE=1` in its
 environment. If you see that variable you *are* the gate: review, do not open
-another pull request, and do not wait on the gate.
+a pull request, and do not wait on the gate.
 "#;
 
 /// The `raum-ship` skill: the gate's ship routine, phrased for a session a
@@ -206,9 +208,10 @@ fn ship_skill_md() -> String {
          First find the pull request of the current branch: `gh pr view --json \
          number,title,url,headRefName,baseRefName`. If there is none, commit the work that \
          belongs to this branch, `git push -u origin HEAD`, and open one with `gh pr create`. \
-         Below, `<branch>` is its head branch and `<base>` its base branch.\n\n{steps}\n\n\
-         Never merge the pull request. If raum's review gate is on, it reviews the pull request \
-         by itself afterwards — see `raum gate status`.\n"
+         If raum's review gate is on and has not passed this commit yet, `gh pr create` opens \
+         nothing and starts the review instead: wait with `raum gate status --wait`, then run \
+         it again. Below, `<branch>` is its head branch and `<base>` its base branch.\n\n\
+         {steps}\n\nNever merge the pull request.\n"
     )
 }
 

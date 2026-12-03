@@ -71,42 +71,114 @@ fn hook_session_cwd(payload: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What to do with a legacy Codex `notify` turn end.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotifyRoute {
+    /// The pane's own thread: apply it, and bind the pane to `(pane, id)`.
+    Bind(String, String),
+    /// The pane's own turn end, as far as the screen can tell, from a
+    /// thread raum cannot verify: apply it without binding an id.
+    Apply,
+    /// Another thread's (or the pane is gone): drop it.
+    Drop,
+}
+
 /// Identify the pane's own thread before applying a legacy completion.
 /// Auxiliary threads can send the same notification with the same raum
-/// session id. When no hook has bound the pane, verify the rollout source.
-async fn codex_notify_session_id(
-    ev: &HookEvent,
-    state: &AppHandleState,
-) -> Option<(String, String)> {
-    let pane = ev.session_id.as_deref()?;
+/// session id. When no hook has bound the pane, verify the rollout source;
+/// when raum cannot see the rollout at all (Codex writes it under a
+/// `CODEX_HOME` set only in the pane's shell), let the pane's screen decide.
+async fn codex_notify_route(ev: &HookEvent, state: &AppHandleState) -> NotifyRoute {
+    let Some(pane) = ev.session_id.as_deref() else {
+        return NotifyRoute::Drop;
+    };
     let bound = state
         .config_store
         .lock()
-        .ok()?
-        .read_sessions()
-        .ok()?
-        .sessions
-        .into_iter()
-        .find(|row| row.session_id == pane)
+        .ok()
+        .and_then(|store| store.read_sessions().ok())
+        .and_then(|st| st.sessions.into_iter().find(|row| row.session_id == pane))
         .and_then(|row| row.harness_session_id);
-    let id = codex_notify_thread_id(&ev.payload, bound.as_deref())?;
+    let Some(id) = codex_notify_thread_id(&ev.payload, bound.as_deref()) else {
+        return NotifyRoute::Drop;
+    };
     if bound.is_some() {
-        return Some((pane.to_string(), id));
+        return NotifyRoute::Bind(pane.to_string(), id);
     }
     // Skip the rollout search for completions inherited by a closed pane.
-    state
+    let routed = state
         .agents
         .lock()
-        .ok()?
-        .route_target(AgentKind::Codex, Some(pane))?;
-    let home = dirs::home_dir()?;
-    let id = tokio::task::spawn_blocking(move || {
-        raum_core::review::transcript::is_interactive_codex_session(&home, &id).then_some(id)
+        .ok()
+        .and_then(|r| r.route_target(AgentKind::Codex, Some(pane)).map(|_| ()));
+    let Some(home) = routed.and_then(|()| dirs::home_dir()) else {
+        return NotifyRoute::Drop;
+    };
+    let lookup_id = id.clone();
+    let interactive = tokio::task::spawn_blocking(move || {
+        raum_core::review::transcript::is_interactive_codex_session(&home, &lookup_id)
     })
     .await
-    .ok()??;
-    // The drain checks the route after the lookup, which can outlast the pane.
-    Some((pane.to_string(), id))
+    .ok()
+    .flatten();
+    match interactive {
+        // The drain checks the route after the lookup, which can outlast
+        // the pane.
+        Some(true) => NotifyRoute::Bind(pane.to_string(), id),
+        Some(false) => NotifyRoute::Drop,
+        None => {
+            let tmux = state.tmux.clone();
+            let pane = pane.to_string();
+            let applies = tokio::task::spawn_blocking(move || pane_turn_is_over(&tmux, &pane))
+                .await
+                .unwrap_or(false);
+            if applies {
+                NotifyRoute::Apply
+            } else {
+                NotifyRoute::Drop
+            }
+        }
+    }
+}
+
+/// Whether a Codex pane visibly shows no running turn and no dialog. Read a
+/// few times over a short window: the notice can arrive a moment before the
+/// TUI has taken its timer down.
+fn pane_turn_is_over(tmux: &raum_tmux::TmuxManager, pane: &str) -> bool {
+    let rules = raum_core::harness::screen::ScreenRules::load(
+        AgentKind::Codex,
+        &paths::config_root().join("screen-rules"),
+    );
+    let Some(rules) = rules else { return false };
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let Ok(screens) = tmux.capture_screens(&[pane]) else {
+            return false;
+        };
+        let Some(screen) = screens.get(pane) else {
+            return false;
+        };
+        if unverified_turn_end_applies(&rules.read(&screen.title, &screen.text)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A turn end raum cannot tie to the pane's thread counts only while the
+/// pane shows neither a running turn nor a dialog: Codex draws its timer
+/// for the pane's own turn, so a visible one means the notice came from a
+/// background thread.
+pub(super) fn unverified_turn_end_applies(
+    reading: &raum_core::harness::screen::ScreenReading,
+) -> bool {
+    use raum_core::harness::screen::ScreenState;
+    !matches!(
+        reading.state(),
+        Some(ScreenState::Working | ScreenState::Blocked)
+    )
 }
 
 pub(super) fn codex_notify_thread_id(
@@ -203,6 +275,15 @@ pub async fn drive_event_socket<R: Runtime>(
             }
             continue;
         }
+        // raum's `gh` wrapper: `gh pr create` met a commit the review gate
+        // has not seen. Never routed to a state machine either.
+        if ev.event == crate::commands::github::review_gate::GATE_REQUESTED_EVENT {
+            crate::commands::github::review_gate::on_gate_requested(
+                &app,
+                &decode_payload(&ev.payload),
+            );
+            continue;
+        }
         let Some(kind) = agent_kind_from_wire(&ev.harness) else {
             warn!(
                 harness = %ev.harness,
@@ -224,10 +305,11 @@ pub async fn drive_event_socket<R: Runtime>(
             && classify_notification_event(kind, &ev.event, ev.source.as_deref(), &ev.payload)
                 == Some(NotificationKind::TurnEnd)
         {
-            let Some(binding) = codex_notify_session_id(&ev, &state).await else {
-                continue;
-            };
-            Some(binding)
+            match codex_notify_route(&ev, &state).await {
+                NotifyRoute::Bind(pane, id) => Some((pane, id)),
+                NotifyRoute::Apply => None,
+                NotifyRoute::Drop => continue,
+            }
         } else {
             None
         };

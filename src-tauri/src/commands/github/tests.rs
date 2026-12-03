@@ -15,8 +15,9 @@ use super::pr_service::{
 };
 use super::repo_service::{cap_environments, newest_per_environment, settled_environments};
 use super::review_gate::{
-    Decision, GateStatus, ReviewGate, ReviewerRun, ReviewerStatus, candidate_merge_blocker, decide,
-    describe, load_records, outcome, rollup,
+    Adoption, Decision, GateStatus, ReviewGate, ReviewerRun, ReviewerStatus, adopt,
+    candidate_merge_blocker, decide, describe, load_records, outcome, pre_pr_key, reviewed_head,
+    rollup, worktree_merge_blocker,
 };
 use super::search::pr_number;
 use super::types::{
@@ -641,6 +642,7 @@ fn gate_record(status: GateStatus) -> ReviewGate {
         key: "github.com/acme/raum#42".to_string(),
         number: 42,
         path: "/wt/coalesce".to_string(),
+        branch: Some("feat/coalesce".to_string()),
         status,
         head_sha: "1111111111111111111111111111111111111111".to_string(),
         reviewed_sha: None,
@@ -648,6 +650,88 @@ fn gate_record(status: GateStatus) -> ReviewGate {
         finished_at: Some(2),
         reviewers: vec![reviewer_run("codex-review", ReviewerStatus::Passed)],
     }
+}
+
+/// The run `gh pr create` asked for, before the pull request existed.
+fn pre_pr_record(pr: &PullRequest, status: GateStatus) -> ReviewGate {
+    ReviewGate {
+        key: pre_pr_key("/repo/.git", &pr.head_ref_name),
+        number: 0,
+        branch: Some(pr.head_ref_name.clone()),
+        head_sha: pr.head_ref_oid.clone(),
+        ..gate_record(status)
+    }
+}
+
+/// A commit that passed before its pull request existed is not reviewed
+/// again once the pull request appears: the pull request takes the pre-PR
+/// record over, and the usual decision then finds nothing to do.
+#[test]
+fn a_commit_reviewed_before_its_pull_request_is_not_reviewed_again() {
+    let pr = parse_pr(PR_VIEW_PASSING);
+    let key = "github.com/acme/raum#42";
+    let pre = pre_pr_record(&pr, GateStatus::Passed);
+    let Adoption::Take(taken) = adopt(Some(&pre), key, "/wt/moved", &pr) else {
+        panic!("not taken over");
+    };
+    assert_eq!((taken.key.as_str(), taken.number), (key, pr.number));
+    assert_eq!(
+        (taken.path.as_str(), taken.status),
+        ("/wt/moved", GateStatus::Passed)
+    );
+    assert_eq!(
+        decide(&gate_config(true), Some(&taken), &pr),
+        Decision::Nothing
+    );
+
+    // The shipping reviewer's own fix commit is what the PR was opened on.
+    let mut fixed = pre_pr_record(&pr, GateStatus::Passed);
+    fixed.head_sha = "0".repeat(40);
+    fixed.reviewed_sha = Some(pr.head_ref_oid.clone());
+    let Adoption::Take(taken) = adopt(Some(&fixed), key, "/wt", &pr) else {
+        panic!("a reviewer's own commit was not taken over");
+    };
+    assert_eq!(
+        decide(&gate_config(true), Some(&taken), &pr),
+        Decision::Nothing
+    );
+
+    // A verdict travels with it, a failure included: the merge stays blocked.
+    let failed = pre_pr_record(&pr, GateStatus::Failed);
+    assert!(
+        matches!(adopt(Some(&failed), key, "/wt", &pr), Adoption::Take(g) if g.status == GateStatus::Failed)
+    );
+    // Still running: wait for it rather than start a second review.
+    let running = pre_pr_record(&pr, GateStatus::Running);
+    assert_eq!(adopt(Some(&running), key, "/wt", &pr), Adoption::Wait);
+}
+
+/// The net still reviews what the pre-PR run did not see.
+#[test]
+fn a_pull_request_the_pre_pr_run_did_not_cover_is_reviewed_by_the_net() {
+    let pr = parse_pr(PR_VIEW_PASSING);
+    let key = "github.com/acme/raum#42";
+    assert_eq!(adopt(None, key, "/wt", &pr), Adoption::None);
+    let mut older = pre_pr_record(&pr, GateStatus::Passed);
+    older.head_sha = "0".repeat(40);
+    assert_eq!(adopt(Some(&older), key, "/wt", &pr), Adoption::None);
+    let mut other_branch = pre_pr_record(&pr, GateStatus::Passed);
+    other_branch.branch = Some("feat/else".to_string());
+    assert_eq!(adopt(Some(&other_branch), key, "/wt", &pr), Adoption::None);
+    // A run raum's exit cut short reached no verdict.
+    let mut cut = pre_pr_record(&pr, GateStatus::Error);
+    cut.finished_at = None;
+    assert_eq!(adopt(Some(&cut), key, "/wt", &pr), Adoption::None);
+    // Not adopted: the pull request is seen for the first time, as before.
+    assert_eq!(decide(&gate_config(true), None, &pr), Decision::FirstSight);
+}
+
+#[test]
+fn a_pre_pr_key_names_the_repository_and_branch() {
+    assert_eq!(
+        pre_pr_key("/nonexistent/Repo/.git", "Feat/X"),
+        "pre:/nonexistent/repo/.git@feat/x"
+    );
 }
 
 #[test]
@@ -680,6 +764,57 @@ fn dependabot_merge_needs_a_gate_verdict_for_the_polled_head() {
     assert!(candidate_merge_blocker(Some(&skipped), &head).is_none());
     assert!(candidate_merge_blocker(Some(&skipped), &new_head).is_some());
     assert!(candidate_merge_blocker(Some(&gate_record(GateStatus::Exempt)), &new_head).is_none());
+}
+
+/// The merge button checks the PR's head as GitHub has it now: a push lands
+/// before the next poll hands it to the gate, and the verdict about the
+/// previous head must not clear it.
+#[test]
+fn a_worktree_merge_needs_a_verdict_for_the_current_head() {
+    let head = parse_pr(PR_VIEW_PASSING).head_ref_oid;
+    let pushed = parse_pr(PR_VIEW_FAILING).head_ref_oid;
+    assert!(worktree_merge_blocker(None, &head, true).is_some());
+    let mut passed = gate_record(GateStatus::Passed);
+    assert!(worktree_merge_blocker(Some(&passed), &head, true).is_none());
+    assert!(worktree_merge_blocker(Some(&passed), &pushed, true).is_some());
+    // The reviewer's own fix is what it vouched for.
+    passed.reviewed_sha = Some(pushed.clone());
+    assert!(worktree_merge_blocker(Some(&passed), &pushed, true).is_none());
+    // Skipping clears only the head it was made on.
+    let skipped = gate_record(GateStatus::Overridden);
+    assert!(worktree_merge_blocker(Some(&skipped), &pushed, true).is_some());
+    // Without re-reviews on push the last verdict stands, as documented, and
+    // an exempt PR stays exempt.
+    let passed = gate_record(GateStatus::Passed);
+    assert!(worktree_merge_blocker(Some(&passed), &pushed, false).is_none());
+    let exempt = gate_record(GateStatus::Exempt);
+    assert!(worktree_merge_blocker(Some(&exempt), &pushed, true).is_none());
+    // A failed gate blocks whatever the head.
+    let failed = gate_record(GateStatus::Failed);
+    assert!(worktree_merge_blocker(Some(&failed), &head, false).is_some());
+}
+
+/// The worktree is shared with whoever works on the branch. A commit made
+/// while the read-only reviewer read is not what it vouched for; the
+/// shipping reviewer's own commits are, when proven.
+#[test]
+fn a_run_vouches_only_for_what_its_last_reviewer_was_given() {
+    use raum_core::config::GateRole;
+    let before = Some("c".to_string());
+    let after = Some("d".to_string());
+    assert_eq!(
+        reviewed_head(GateRole::Review, before.clone(), after.clone(), true),
+        before
+    );
+    assert_eq!(
+        reviewed_head(GateRole::Ship, before.clone(), after.clone(), true),
+        after
+    );
+    // A head the shipping reviewer cannot prove its own is not vouched for.
+    assert_eq!(
+        reviewed_head(GateRole::Ship, before.clone(), after, false),
+        before
+    );
 }
 
 #[test]
@@ -804,16 +939,13 @@ fn only_unfinished_and_failed_gates_block_the_merge() {
 }
 
 #[test]
-fn the_status_description_names_the_reviewers_and_fits_github() {
+fn a_refused_merge_names_the_reviewers() {
     let mut gate = gate_record(GateStatus::Failed);
     gate.reviewers = vec![
         reviewer_run("claude-ship", ReviewerStatus::Passed),
         reviewer_run("codex-review", ReviewerStatus::Failed),
     ];
     assert_eq!(describe(&gate), "Changes needed: codex-review");
-
-    gate.reviewers[1].label = "x".repeat(400);
-    assert_eq!(describe(&gate).chars().count(), 140);
 }
 
 #[test]
@@ -822,17 +954,75 @@ fn a_run_cut_short_by_a_restart_is_reviewed_again() {
     let file = dir.path().join("review-gates.json");
     let mut running = gate_record(GateStatus::Running);
     running.key = "github.com/acme/raum#43".to_string();
+    running.finished_at = None;
+    running.reviewers = vec![
+        reviewer_run("claude-ship", ReviewerStatus::Passed),
+        reviewer_run("codex-review", ReviewerStatus::Running),
+    ];
     let records = vec![gate_record(GateStatus::Passed), running];
     std::fs::write(&file, serde_json::to_vec(&records).unwrap()).unwrap();
 
     let loaded = load_records(&file);
-    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded.len(), 2);
     assert_eq!(loaded["github.com/acme/raum#42"].status, GateStatus::Passed);
+    assert!(!loaded["github.com/acme/raum#42"].interrupted());
+    // Kept as an unfinished error: blocks the merge, runs again.
+    let cut = &loaded["github.com/acme/raum#43"];
+    assert!(cut.interrupted());
+    assert_eq!(cut.status, GateStatus::Error);
+    assert_eq!(cut.finished_at, None);
+    assert_eq!(cut.reviewers[0].status, ReviewerStatus::Passed);
+    assert_eq!(cut.reviewers[1].status, ReviewerStatus::Error);
+    assert_eq!(describe(cut), "Did not finish: codex-review");
+    let head = parse_pr(PR_VIEW_PASSING).head_ref_oid;
+    assert!(worktree_merge_blocker(Some(cut), &head, true).is_some());
+    assert!(worktree_merge_blocker(Some(cut), &head, false).is_some());
+    assert!(candidate_merge_blocker(Some(cut), &head).is_some());
+    let pr = parse_pr(PR_VIEW_PASSING);
+    assert_eq!(decide(&gate_config(true), Some(cut), &pr), Decision::Start);
+    // A finished error on the same head is not rerun by itself.
+    assert_eq!(
+        decide(
+            &gate_config(true),
+            Some(&gate_record(GateStatus::Error)),
+            &pr
+        ),
+        Decision::Nothing
+    );
 
     // Corrupt or missing state is an empty gate, not a crash.
     std::fs::write(&file, "{ not json").unwrap();
     assert!(load_records(&file).is_empty());
     assert!(load_records(&dir.path().join("absent.json")).is_empty());
+}
+
+/// The user ran the gate on a pull request that predates it; raum quit
+/// mid-run. The next launch must not fall back to exempt (which lets it
+/// merge) but run the review again.
+#[test]
+fn an_interrupted_manual_run_on_an_exempt_pr_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("review-gates.json");
+    let mut running = gate_record(GateStatus::Running);
+    running.finished_at = None;
+    running.reviewers = vec![reviewer_run("claude-ship", ReviewerStatus::Queued)];
+    std::fs::write(&file, serde_json::to_vec(&vec![running]).unwrap()).unwrap();
+
+    let loaded = load_records(&file);
+    let cut = &loaded["github.com/acme/raum#42"];
+    assert_ne!(cut.status, GateStatus::Exempt);
+    assert_ne!(cut.status, GateStatus::Passed);
+    let pr = parse_pr(PR_VIEW_PASSING);
+    // Rerun even with "review again on push" off and the head unchanged.
+    let mut no_rerun = gate_config(true);
+    no_rerun.rerun_on_push = false;
+    assert_eq!(decide(&no_rerun, Some(cut), &pr), Decision::Start);
+    assert!(worktree_merge_blocker(Some(cut), &pr.head_ref_oid, false).is_some());
+    // The exempt record it replaced would have been left alone.
+    assert_eq!(
+        decide(&no_rerun, Some(&gate_record(GateStatus::Exempt)), &pr),
+        Decision::Nothing
+    );
 }
 
 /// A push is followed at the hot tick until the PR state moves or the budget

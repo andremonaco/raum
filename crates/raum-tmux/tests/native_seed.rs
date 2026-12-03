@@ -519,3 +519,127 @@ fn the_pause_fence_marks_the_end_of_what_was_sent() {
     }
     drop(bridge);
 }
+
+/// One cut of [`a_seed_carries_the_escape_sequence_the_cut_split`]: the
+/// program has written `before` and the first half of a sequence
+/// (`pending`) and goes on when `file` exists, with its rest and then
+/// `after`; `whole` is what the terminal must receive.
+struct Round<'a> {
+    before: &'a [u8],
+    pending: &'a [u8],
+    file: &'a PathBuf,
+    after: &'a [u8],
+    whole: &'a [u8],
+}
+
+/// The seam after a seed is exact also inside an escape sequence: the
+/// program writes the first half of a CSI (then of an OSC) and waits; the
+/// seed's cut carries that half as `pending` (`capture-pane -P`), and the
+/// stream after the cut is its rest. Written behind the seed, the two are
+/// the whole sequence, once, with no stray printable bytes in front.
+#[test]
+fn a_seed_carries_the_escape_sequence_the_cut_split() {
+    if !tmux_available() {
+        eprintln!("native seed test: tmux not on PATH, skipping");
+        return;
+    }
+    let server = Server(TmuxManager::with_socket(unique_socket()));
+    let mgr = &server.0;
+    let session = "seed-pending";
+    let dir = std::env::temp_dir().join(unique_socket());
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (go_on, go_on_again) = (dir.join("one"), dir.join("two"));
+    let wait = |file: &PathBuf| format!("while [ ! -e {} ]; do sleep 0.02; done", file.display());
+    session_running(
+        mgr,
+        session,
+        &format!(
+            "sh -c 'printf \"go\\033[3\"; {}; printf \"1mred\\033]0;tit\"; {}; \
+             printf \"le\\007after\"; sleep 30'",
+            wait(&go_on),
+            wait(&go_on_again)
+        ),
+        (60, 12),
+    );
+    let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = received.clone();
+    let bridge = attach_via_control(
+        mgr,
+        session,
+        12,
+        Box::new(move |bytes| {
+            sink.lock().expect("sink").extend_from_slice(&bytes);
+            true
+        }),
+        Box::new(|_| {}),
+    )
+    .expect("attach_via_control");
+    let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+
+    let rounds = [
+        Round {
+            before: b"go",
+            pending: b"\x1b[3",
+            file: &go_on,
+            after: b"red",
+            whole: b"\x1b[31mred\x1b]0;tit",
+        },
+        Round {
+            before: b"red",
+            pending: b"\x1b]0;tit",
+            file: &go_on_again,
+            after: b"after",
+            whole: b"\x1b]0;title\x07after",
+        },
+    ];
+    for Round {
+        before,
+        pending,
+        file,
+        after,
+        whole,
+    } in rounds
+    {
+        wait_until("the first half", Duration::from_secs(5), || {
+            contains(&received.lock().expect("buf"), before)
+        });
+        let target = mgr
+            .seed_target(session)
+            .expect("seed_target")
+            .expect("session exists");
+        let since = bridge.pauses_seen();
+        mgr.pause_control_clients(&target.pane_id, &target.control_clients)
+            .expect("pause");
+        wait_until("the pause fence", Duration::from_secs(5), || {
+            bridge.delivered_past_pause(since)
+        });
+        let mark = received.lock().expect("buf").len();
+        let seed = mgr
+            .capture_seed(&target.pane_id, 1_000, &target.control_clients)
+            .expect("capture_seed");
+        assert_eq!(
+            seed.pending,
+            pending,
+            "the cut carries the half tmux holds: {:?}",
+            String::from_utf8_lossy(&seed.pending)
+        );
+        assert!(
+            contains(&seed.content, before),
+            "the seed holds what came before"
+        );
+
+        std::fs::write(file, b"").expect("go on");
+        wait_until("the rest", Duration::from_secs(5), || {
+            contains(&received.lock().expect("buf")[mark..], after)
+        });
+        let mut stream = seed.pending.clone();
+        stream.extend_from_slice(&received.lock().expect("buf")[mark..]);
+        assert!(
+            stream.starts_with(whole),
+            "pending + the stream after the cut is the whole sequence: {:?}",
+            String::from_utf8_lossy(&stream)
+        );
+    }
+    drop(bridge);
+    let _ = std::fs::remove_dir_all(&dir);
+}

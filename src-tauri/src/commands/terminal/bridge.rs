@@ -9,7 +9,7 @@ use std::time::Duration;
 use raum_core::AgentKind;
 use raum_core::harness::codex::{Osc9Parser, classify_osc9_payload};
 use raum_core::harness::{NotificationKind, Reliability};
-use raum_tmux::{ControlBridgeHandle, TmuxManager, attach_via_control};
+use raum_tmux::{ControlBridgeHandle, TmuxError, TmuxManager, attach_lead_via_control};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -201,7 +201,7 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
         })
         .await;
     }
-    // The attach paint's depth (`attach_via_control`): one screen; with no
+    // The attach paint's depth (`attach_lead_via_control`): one screen; with no
     // size known, the visible screen alone.
     let rows = size.map_or(1, |(_, rows)| rows);
 
@@ -256,8 +256,19 @@ pub(super) async fn open_bridge_and_monitor<R: Runtime>(
                 serde_json::json!({ "sessionId": &exit_id, "exitCode": exit_code }),
             );
         });
-        attach_via_control(&mgr_for_attach, &id_for_attach, rows, on_data, on_exit)
-            .map_err(|e| format!("control attach: {e}"))
+        // Stream the session's lead pane, never a helper pane a tool split
+        // into raum's window and made active. Unknown (tmux did not answer)
+        // falls back to the active pane; the attach reports what is wrong.
+        let lead = mgr_for_attach.lead_pane(&id_for_attach).ok().flatten();
+        attach_lead_via_control(
+            &mgr_for_attach,
+            &id_for_attach,
+            lead.as_deref(),
+            rows,
+            on_data,
+            on_exit,
+        )
+        .map_err(|e| format!("control attach: {e}"))
     })
     .await
     .map_err(|e| format!("spawn_blocking join: {e}"))??;
@@ -324,13 +335,22 @@ pub(super) fn spawn_pane_death_monitor<R: Runtime>(
                     break;
                 }
                 Ok(Ok(None)) => { /* pane still alive — keep polling */ }
-                // tmux did not answer in time: nothing is known about the
-                // pane, so keep watching it rather than give it up.
-                Ok(Err(e)) if e.is_timeout() => {}
-                _ => break, // session killed externally (terminal_kill) or I/O error
+                // tmux did not answer in time, or could not even be started
+                // (fork/exec failed under process pressure): nothing is known
+                // about the pane, so keep watching it rather than give it up
+                // — a monitor that leaves never reports the pane's exit.
+                Ok(Err(e)) if monitor_keeps_watching(&e) => {}
+                _ => break, // session killed externally (terminal_kill)
             }
         }
     })
+}
+
+/// Whether a failed pane-death probe leaves the pane's state unknown (the
+/// monitor keeps polling) rather than saying the session is gone (it stops):
+/// a timeout, or a tmux client that could not be run at all.
+pub(super) fn monitor_keeps_watching(error: &TmuxError) -> bool {
+    error.is_timeout() || matches!(error, TmuxError::Io(_))
 }
 
 /// `terminal_spawn` path: open a bridge + monitor and insert a fresh

@@ -49,6 +49,21 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 struct ObservedCwd {
     cwd: String,
     worktree: Option<String>,
+    /// False when the lookup did not finish (git timed out): which worktree
+    /// `cwd` lies in is unknown, so leaving it is no crossing to follow — read as
+    /// "outside the project", the next hook from the root would drag a pane
+    /// moved by `raum worktree create` back there.
+    resolved: bool,
+}
+
+/// The worktree a session crossed into, if any: `resolved` is where its new
+/// cwd lies (`None`: unknown, or outside the project), `previous` what it
+/// last reported. The first sighting only sets the baseline, and a crossing
+/// needs both ends known.
+fn crossed_worktree(previous: Option<&ObservedCwd>, resolved: Option<String>) -> Option<String> {
+    let previous = previous.filter(|p| p.resolved)?;
+    let target = resolved?;
+    (previous.worktree.as_deref() != Some(target.as_str())).then_some(target)
 }
 
 /// Per-session memory of the last hook-reported cwd. Keeps the common case —
@@ -166,10 +181,13 @@ fn resolve_worktree(project_root: &Path, dir: &Path) -> Option<String> {
     worktree_id_for(project_root, &listed, &toplevel)
 }
 
-async fn resolve_worktree_async(project_root: PathBuf, dir: PathBuf) -> Option<String> {
+/// [`resolve_worktree`] off the async threads, bounded by
+/// [`RESOLVE_TIMEOUT`]. `None` when the lookup did not finish (unknown);
+/// `Some(None)` when `dir` is outside the project.
+async fn resolve_worktree_async(project_root: PathBuf, dir: PathBuf) -> Option<Option<String>> {
     let lookup = tokio::task::spawn_blocking(move || resolve_worktree(&project_root, &dir));
     match tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
-        Ok(Ok(resolved)) => resolved,
+        Ok(Ok(resolved)) => Some(resolved),
         Ok(Err(e)) => {
             warn!(error = %e, "relocate: worktree lookup task failed");
             None
@@ -203,20 +221,15 @@ pub(crate) async fn observe_hook_cwd<R: Runtime>(app: &AppHandle<R>, session_id:
         session_id,
         ObservedCwd {
             cwd: cwd.to_string(),
-            worktree: resolved.clone(),
+            worktree: resolved.clone().flatten(),
+            resolved: resolved.is_some(),
         },
     );
     // The first sighting only establishes the baseline: after an app restart
     // a pane moved by `raum worktree create` still reports the root as cwd.
-    let Some(previous) = previous else {
+    let Some(target) = crossed_worktree(previous.as_ref(), resolved.flatten()) else {
         return;
     };
-    let Some(target) = resolved else {
-        return;
-    };
-    if previous.worktree.as_deref() == Some(target.as_str()) {
-        return;
-    }
     relocate(app, &state, session_id, &bound, &target, "cwd");
 }
 
@@ -234,7 +247,7 @@ pub(crate) async fn on_worktree_created<R: Runtime>(
     let Some(bound) = bound else {
         return;
     };
-    let Some(target) =
+    let Some(Some(target)) =
         resolve_worktree_async(bound.project_root.clone(), PathBuf::from(path)).await
     else {
         warn!(
@@ -335,6 +348,7 @@ mod tests {
             ObservedCwd {
                 cwd: "/repo".into(),
                 worktree: Some("/repo".into()),
+                resolved: true,
             },
         );
         assert!(tracker.changed("s", "/repo").is_err());
@@ -342,6 +356,41 @@ mod tests {
         assert_eq!(prev.worktree.as_deref(), Some("/repo"));
         tracker.forget("s");
         assert!(matches!(tracker.changed("s", "/repo"), Ok(None)));
+    }
+
+    /// A crossing needs a previous observation whose worktree is known and
+    /// differs. A lookup that timed out is no "outside the project": the
+    /// next hook from the root must not drag a pane that `raum worktree
+    /// create` moved into a worktree back to the root.
+    #[test]
+    fn only_a_move_between_known_worktrees_is_followed() {
+        let seen = |worktree: Option<&str>, resolved: bool| ObservedCwd {
+            cwd: "/repo/x".into(),
+            worktree: worktree.map(str::to_string),
+            resolved,
+        };
+        let wt = || Some("/repo-wt/feat".to_string());
+        // First sighting: baseline only.
+        assert_eq!(crossed_worktree(None, wt()), None);
+        // Root → linked worktree: follow.
+        assert_eq!(
+            crossed_worktree(Some(&seen(Some("/repo"), true)), wt()).as_deref(),
+            Some("/repo-wt/feat")
+        );
+        // Same worktree, or a cwd outside the project / not looked up now.
+        assert_eq!(
+            crossed_worktree(Some(&seen(Some("/repo-wt/feat"), true)), wt()),
+            None
+        );
+        assert_eq!(
+            crossed_worktree(Some(&seen(Some("/repo"), true)), None),
+            None
+        );
+        // The previous lookup timed out: where it was is unknown.
+        assert_eq!(
+            crossed_worktree(Some(&seen(None, false)), Some("/repo".into())),
+            None
+        );
     }
 
     /// Real `git`: a directory inside a linked worktree resolves to that

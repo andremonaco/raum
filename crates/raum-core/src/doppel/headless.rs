@@ -10,7 +10,7 @@
 //! | Harness     | Command                         | Read-only                              | No session litter          |
 //! |-------------|---------------------------------|----------------------------------------|----------------------------|
 //! | Claude Code | `claude -p` (prompt on stdin)   | plan mode, reading tools only, no MCP  | `--no-session-persistence` |
-//! | Codex       | `codex exec -` (prompt on stdin)| `--sandbox read-only`; no apps, plugins or MCP | `--ephemeral`      |
+//! | Codex       | `codex exec -` (prompt on stdin)| `raum_read` profile (`:read-only`, secrets denied); no apps, plugins, MCP or image viewer | `--ephemeral`      |
 //! | OpenCode    | `opencode run` (prompt on stdin)| raum's deny-all agent, reading tools only | `OPENCODE_DB=:memory:` |
 //!
 //! "No session litter" matters: raum discovers a pane's transcript as "the
@@ -185,6 +185,20 @@ pub fn parse_research(
     Ok((text.to_string(), harness.usage(stdout)))
 }
 
+/// How a harness process ended, for the user: `exited with 1`, or, for a
+/// process the system killed (SIGKILL, or the 137 a shell reports for it:
+/// memory pressure, or macOS refusing a binary whose code signature is
+/// invalid), why it has no output.
+pub fn describe_exit(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(137), _) | (_, Some(9)) => "was killed by the system (SIGKILL)".to_string(),
+        (Some(code), _) => format!("exited with {code}"),
+        (None, Some(signal)) => format!("was ended by signal {signal}"),
+        (None, None) => "ended".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,7 +251,10 @@ mod tests {
         assert_eq!(s.program, "codex");
         assert_eq!(s.args[0], "exec");
         assert_eq!(s.args.last().map(String::as_str), Some("-"));
-        assert!(has_pair(&s.args, "--sandbox", "read-only"));
+        // Read-only through raum's permission profile, never `--sandbox`
+        // (which would make Codex drop the profile).
+        assert!(has_pair(&s.args, "-c", "default_permissions=\"raum_read\""));
+        assert!(!s.args.iter().any(|a| a == "--sandbox"));
         assert!(s.args.contains(&"--ephemeral".to_string()));
         // What the sandbox does not cover is off.
         assert!(has_pair(&s.args, "-c", "features.apps=false"));
@@ -330,7 +347,7 @@ mod tests {
         assert!(c.args.contains(&"--no-session-persistence".to_string()));
 
         let x = research(AgentKind::Codex, None);
-        assert!(has_pair(&x.args, "--sandbox", "read-only"));
+        assert!(has_pair(&x.args, "-c", "default_permissions=\"raum_read\""));
         assert!(!x.args.contains(&"--output-schema".to_string()));
         assert!(x.files.is_empty());
         assert_eq!(
@@ -374,7 +391,7 @@ mod tests {
 
         let x = scout(AgentKind::Codex);
         assert_eq!(&x.args[..2], ["--search", "exec"]);
-        assert!(has_pair(&x.args, "--sandbox", "read-only"));
+        assert!(has_pair(&x.args, "-c", "default_permissions=\"raum_read\""));
         assert!(x.args.contains(&"--output-schema".to_string()));
         assert_eq!(x.cwd, PathBuf::from("/state/doppel/p"));
         // Even a read-only shell could read the disk: a Codex scout has none.
@@ -544,6 +561,21 @@ mod tests {
         assert_eq!(
             plan_utilization(AgentKind::ClaudeCode, r#"{"type":"result","result":"x"}"#),
             None
+        );
+    }
+
+    #[test]
+    fn a_killed_harness_says_so() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        // Raw wait statuses: a signal in the low bits, a code shifted by 8.
+        let killed = "was killed by the system (SIGKILL)";
+        assert_eq!(describe_exit(ExitStatus::from_raw(9)), killed);
+        assert_eq!(describe_exit(ExitStatus::from_raw(137 << 8)), killed);
+        assert_eq!(describe_exit(ExitStatus::from_raw(1 << 8)), "exited with 1");
+        assert_eq!(
+            describe_exit(ExitStatus::from_raw(15)),
+            "was ended by signal 15"
         );
     }
 }

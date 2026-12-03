@@ -60,8 +60,11 @@ pub fn find_files_in(root: &Path, query: &str) -> Vec<FileHit> {
         .follow_links(false)
         .build();
 
+    // Not stopped at `MAX_HITS` matches: the walk order says nothing about
+    // rank, so the first 200 path-only matches would hide the exact file name
+    // further on. [`MAX_ENTRIES_VISITED`] bounds the walk either way.
     for (visited, dent) in walker.enumerate() {
-        if hits.len() >= MAX_HITS || visited >= MAX_ENTRIES_VISITED {
+        if visited >= MAX_ENTRIES_VISITED {
             break;
         }
         let dent = match dent {
@@ -99,15 +102,24 @@ pub fn find_files_in(root: &Path, query: &str) -> Vec<FileHit> {
             name: name.to_string(),
             score,
         });
+        // Keep memory bounded on a query that matches nearly everything.
+        if hits.len() >= MAX_HITS * 4 {
+            keep_best(&mut hits);
+        }
     }
 
+    keep_best(&mut hits);
+    hits
+}
+
+/// Rank `hits` (best first) and drop all but the best [`MAX_HITS`].
+fn keep_best(hits: &mut Vec<FileHit>) {
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then(a.rel_path.len().cmp(&b.rel_path.len()))
     });
     hits.truncate(MAX_HITS);
-    hits
 }
 
 /// Search files under an arbitrary directory path. Used by the frontend to
@@ -571,6 +583,20 @@ mod tests {
         assert_eq!(history_rows(None, false), None);
         assert_eq!(history_rows(Some(50), true), Some(50));
         assert_eq!(history_rows(Some(0), false), Some(0));
+    }
+
+    /// More than [`MAX_HITS`] weak matches ahead of the exact one in walk
+    /// order must not push the exact one out.
+    #[test]
+    fn the_best_match_survives_many_weaker_ones() {
+        let src = tempdir().unwrap();
+        for i in 0..(MAX_HITS * 5) {
+            touch(src.path(), &format!("a-needle-dir/file-{i}.rs"));
+        }
+        touch(src.path(), "z/needle");
+        let hits = find_files_in(src.path(), "needle");
+        assert_eq!(hits.len(), MAX_HITS);
+        assert_eq!(hits[0].rel_path, "z/needle");
     }
 
     #[test]

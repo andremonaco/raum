@@ -175,20 +175,29 @@ pub async fn github_pr_merge(
     auto: bool,
 ) -> Result<MergeOutcome, String> {
     // The review gate is enforced here, not only on the button, so no caller
-    // of this command can merge around it.
-    if let Some(reason) =
-        super::review_gate::service_handle(&state).and_then(|gate| gate.merge_blocker(&path))
-    {
-        return Ok(MergeOutcome {
-            ok: false,
-            auto_merge_enabled: false,
-            message: reason,
-        });
-    }
+    // of this command can merge around it. The merge is pinned to the head
+    // the gate cleared: GitHub refuses it if another commit lands first.
+    let gate = super::review_gate::service_handle(&state);
+    let pinned = match gate {
+        Some(gate) => match gate.merge_gate(&path, number).await {
+            Ok(head) => head,
+            Err(reason) => {
+                return Ok(MergeOutcome {
+                    ok: false,
+                    auto_merge_enabled: false,
+                    message: reason,
+                });
+            }
+        },
+        None => None,
+    };
     let number = number.to_string();
     let mut args = vec!["pr", "merge", &number, method.flag()];
     if auto {
         args.push("--auto");
+    }
+    if let Some(head) = &pinned {
+        args.extend(["--match-head-commit", head.as_str()]);
     }
     let out = gh::run(Path::new(&path), &args).await?;
     // gh reports success on stderr ("✓ Merged pull request #12") and failures

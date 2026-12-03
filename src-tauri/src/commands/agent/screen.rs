@@ -300,6 +300,8 @@ async fn watch_round<R: Runtime>(
 
     let tmux = state.tmux.clone();
     let ids: Vec<String> = due.iter().map(|(sid, _)| sid.clone()).collect();
+    // `capture_screens` reads each session's lead pane, never a helper pane
+    // a tool split into raum's window and made active.
     let screens = tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         tmux.capture_screens(&refs)

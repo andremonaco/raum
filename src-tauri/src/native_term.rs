@@ -567,8 +567,10 @@ impl RouteFeed {
     /// capture, so the viewport it keeps is the one the user last saw.
     ///
     /// `rows`: the history rows above the screen the seed carries, for the
-    /// library to size the terminal by (0: unknown).
-    fn finish(&self, seed: Option<&[u8]>, rows: i64, keep_from: u64) -> bool {
+    /// library to size the terminal by (0: unknown). `pending`: the escape
+    /// sequence tmux was in the middle of at an exact cut ([`seed::Gate::seeded`]),
+    /// empty when none or the cut was not exact.
+    fn finish(&self, seed: Option<&[u8]>, pending: &[u8], rows: i64, keep_from: u64) -> bool {
         let mut gate = self.gate();
         if !self.is_current() {
             gate.discard();
@@ -578,6 +580,7 @@ impl RouteFeed {
             seed_begin(&self.name, rows);
             raw_feed(&self.name, seed);
             seed_end(&self.name);
+            gate.seeded(pending, &mut |b| raw_feed(&self.name, b));
         }
         gate.finish(None, keep_from, &mut |b| raw_feed(&self.name, b))
     }
@@ -621,9 +624,8 @@ impl Drop for HoldGuard {
 }
 
 fn slot_arc(session_id: &str) -> Arc<AtomicU64> {
-    let Ok(mut slots) = slots().lock() else {
-        return Arc::new(AtomicU64::new(0));
-    };
+    // Never a slot outside the map (a bridge would hold one nothing routes).
+    let mut slots = slots().lock().unwrap_or_else(PoisonError::into_inner);
     slots
         .entry(session_id.to_string())
         .or_insert_with(|| Arc::new(AtomicU64::new(0)))
@@ -643,23 +645,27 @@ fn slot_arc(session_id: &str) -> Arc<AtomicU64> {
 /// never into a grid route, and it cannot put the entry back — only a new
 /// bridge or a snapshot naming the session creates a slot.
 pub(crate) fn forget_session(session_id: &str) {
-    if let Ok(mut grid) = grid_state().lock() {
-        release_route(&mut grid, session_id);
-    }
-    if let Ok(mut slots) = slots().lock()
-        && let Some(slot) = slots.remove(session_id)
+    // Through poisoned locks too: a skipped step would leak or misroute.
+    release_route(
+        &mut grid_state().lock().unwrap_or_else(PoisonError::into_inner),
+        session_id,
+    );
+    if let Some(slot) = slots()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(session_id)
     {
         slot.store(0, Ordering::Relaxed);
     }
-    if let Ok(mut jobs) = jobs().lock()
-        && let Some(slot) = jobs.get_mut(session_id)
-    {
+    let mut jobs = jobs().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(slot) = jobs.get_mut(session_id) {
         // A running worker finds nothing more to do and removes the entry.
         slot.pending = None;
         if !slot.running {
             jobs.remove(session_id);
         }
     }
+    drop(jobs);
     if let Ok(mut tracks) = tracks().lock() {
         tracks.remove(session_id);
     }
@@ -1153,9 +1159,8 @@ fn request_job(app: &AppHandle, session_id: &str, job: Job) {
 /// for the session: the caller starts one. A history request made while a
 /// deeper seed runs is dropped ([`seed::takes_request`]).
 fn enqueue_job(session_id: &str, job: Job) -> bool {
-    let Ok(mut jobs) = jobs().lock() else {
-        return false;
-    };
+    // Never dropped for a poisoned lock: a hold `slot` took waits for it.
+    let mut jobs = jobs().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(slot) = jobs.get(session_id)
         && !seed::takes_request(job, slot.running_deeper)
     {
@@ -1571,26 +1576,71 @@ fn deepen_blocking(
     depth.is_some()
 }
 
-/// A session waiting for Recover (its pane is gone): show its stored snapshot.
+/// A session waiting for Recover (its pane is gone): show its stored
+/// snapshot, and leave no hold behind ([`replay_step`]).
 async fn run_replay(app: &AppHandle, session_id: &str) {
     // A terminal that has not reported its size is not on screen yet; its
     // first size runs a seed, which replays as well when the pane is gone.
     let Some((route, _)) = route_and_size(session_id) else {
         return;
     };
-    // A live entry means the session came back (Recover was quick); the new
-    // bridge queued a seed.
     let live = app
         .state::<AppHandleState>()
         .terminals
         .lock()
         .ok()
         .is_some_and(|reg| reg.get_bridge(session_id).is_some());
-    if live {
-        return;
+    let holding = route.gate().is_holding();
+    match replay_step(live, holding, seed_pending(session_id)) {
+        ReplayStep::Nothing => {}
+        ReplayStep::Seed => run_seed(app, session_id, None, None, true).await,
+        ReplayStep::Replay { release_hold } => {
+            let _guard = release_hold.then(|| HoldGuard(route.clone()));
+            let id = session_id.to_string();
+            let _ =
+                tauri::async_runtime::spawn_blocking(move || replay_blocking(&id, &route)).await;
+        }
     }
-    let id = session_id.to_string();
-    let _ = tauri::async_runtime::spawn_blocking(move || replay_blocking(&id, &route)).await;
+}
+
+/// What a replay job does ([`replay_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayStep {
+    /// The session is live and nothing waits on this job.
+    Nothing,
+    /// The session is live and its route is held for a seed no job will run:
+    /// seed it now.
+    Seed,
+    /// Show the stored snapshot; then end a hold still on, unless a queued
+    /// seed owns it.
+    Replay { release_hold: bool },
+}
+
+/// A replay job's step. A live session came back (Recover was quick): its
+/// new bridge held the route ([`slot`]) and queued a seed, which this replay
+/// may have replaced in the queue ([`seed::merge_jobs`]); then the seed is
+/// run here, at once (no wait for the bridge's first frame: it is live). A
+/// dead one shows its snapshot, and the hold always ends — with no snapshot
+/// it would otherwise stay until the next bridge — unless a seed is queued
+/// behind this job, which ends it itself.
+fn replay_step(live: bool, holding: bool, seed_pending: bool) -> ReplayStep {
+    match (live, holding && !seed_pending) {
+        (true, true) => ReplayStep::Seed,
+        (true, false) => ReplayStep::Nothing,
+        (false, _) => ReplayStep::Replay {
+            release_hold: !seed_pending,
+        },
+    }
+}
+
+/// Whether a seed is queued for `session_id`'s terminal (not running).
+fn seed_pending(session_id: &str) -> bool {
+    jobs()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(session_id)
+        .and_then(|slot| slot.pending)
+        .is_some_and(|job| matches!(job, Job::Seed { .. }))
 }
 
 /// Replace the terminal's content with the session's stored snapshot. False
@@ -1613,7 +1663,12 @@ fn replay_blocking(session_id: &str, route: &RouteFeed) -> bool {
     let rows = native_size(session_id).map_or(0, |(cols, height)| {
         seed::rows_at_width(&snapshot, cols).saturating_sub(u32::from(height))
     });
-    route.finish(Some(&seed::build_replay(&snapshot)), i64::from(rows), mark);
+    route.finish(
+        Some(&seed::build_replay(&snapshot)),
+        &[],
+        i64::from(rows),
+        mark,
+    );
     tracing::info!(session_id, "native_term: replayed stored snapshot");
     true
 }
@@ -1744,11 +1799,14 @@ fn seed_blocking(
                 }
             }
         }
+        // The cut is exact: the clients are paused and the bridge delivered
+        // everything tmux sent them before the pause.
+        let mut exact = false;
         if paused.is_some() {
-            let fenced = control
+            exact = control
                 .zip(pauses_before)
                 .is_some_and(|(control, since)| wait_for_pause_fence(control, since, FENCE_WAIT));
-            if !fenced {
+            if !exact {
                 route.wait_quiet(DRAIN_QUIET, DRAIN_CAP);
             }
         }
@@ -1854,7 +1912,11 @@ fn seed_blocking(
             bytes = bytes.len(),
             "native_term: seed captured"
         );
-        if route.finish(Some(&bytes), i64::from(rows), mark) {
+        // The sequence tmux's parser was in the middle of at the cut, which
+        // the stream after it completes. Only after an exact cut does that
+        // stream start right where the capture ends.
+        let pending: &[u8] = if exact { &seed.pending } else { &[] };
+        if route.finish(Some(&bytes), pending, i64::from(rows), mark) {
             tracing::warn!(session_id, "native_term: seed hold overflowed");
             return SeedOutcome::Failed;
         }
@@ -2590,7 +2652,7 @@ mod tests {
         assert!(feed.is_current());
         release_route(&mut grid, "raum-seed-released");
         assert!(!feed.is_current());
-        assert!(!feed.finish(Some(b"seed"), 0, 0));
+        assert!(!feed.finish(Some(b"seed"), &[], 0, 0));
         assert!(!feed.gate().is_holding());
     }
 
@@ -3237,6 +3299,101 @@ mod tests {
         }
         assert!(!route.gate().is_holding());
         assert_eq!(fed::take(id), vec![fed::Fed::Bytes(b"kept".to_vec())]);
+        forget_session(id);
+    }
+
+    /// A replay never leaves a hold behind: a live session whose route is
+    /// held for a seed no queued job will run is seeded at once; a dead one
+    /// shows its snapshot and the hold ends — unless a queued seed owns it.
+    #[test]
+    fn a_replay_ends_or_hands_on_every_hold() {
+        assert_eq!(replay_step(true, true, false), ReplayStep::Seed);
+        assert_eq!(replay_step(true, true, true), ReplayStep::Nothing);
+        assert_eq!(replay_step(true, false, false), ReplayStep::Nothing);
+        assert_eq!(
+            replay_step(false, true, false),
+            ReplayStep::Replay { release_hold: true }
+        );
+        assert_eq!(
+            replay_step(false, true, true),
+            ReplayStep::Replay {
+                release_hold: false
+            }
+        );
+
+        let id = "raum-replay-seed-pending";
+        assert!(!seed_pending(id));
+        jobs().lock().expect("jobs").insert(
+            id.to_string(),
+            JobSlot {
+                running: true,
+                running_deeper: false,
+                pending: Some(Job::Replay),
+            },
+        );
+        assert!(!seed_pending(id), "a replay is not a seed");
+        jobs()
+            .lock()
+            .expect("jobs")
+            .get_mut(id)
+            .expect("slot")
+            .pending = Some(Job::seed(Some(Instant::now())));
+        assert!(seed_pending(id));
+        forget_session(id);
+        assert!(!seed_pending(id));
+        jobs().lock().expect("jobs").remove(id);
+    }
+
+    /// The first live output after a seed drops the rest of a character
+    /// the cut split; the seed itself and later output are untouched.
+    #[test]
+    fn a_seed_drops_the_tail_of_a_character_cut_before_it() {
+        let id = "raum-seed-utf8-seam";
+        claim(id);
+        let route = route_of(id);
+        route.hold();
+        let mark = route.mark();
+        route.deliver(b"\xa9after");
+        assert!(!route.finish(Some(b"SEED"), &[], 10, mark));
+        route.deliver(b"\xa9live");
+        assert_eq!(
+            fed::take(id),
+            vec![
+                fed::Fed::Begin(10),
+                fed::Fed::Bytes(b"SEED".to_vec()),
+                fed::Fed::End,
+                fed::Fed::Bytes(b"after".to_vec()),
+                fed::Fed::Bytes(b"\xa9live".to_vec()),
+            ]
+        );
+        forget_session(id);
+    }
+
+    /// The escape sequence tmux was in the middle of at the cut goes right
+    /// after the seed's end and before the output held after the cut, which
+    /// completes it — whole, once, with nothing dropped.
+    #[test]
+    fn a_seed_carries_the_sequence_the_cut_split_into_the_live_output() {
+        let id = "raum-seed-pending-seam";
+        claim(id);
+        let route = route_of(id);
+        route.hold();
+        route.deliver(b"before the cut");
+        let mark = route.mark();
+        route.deliver(b"1mred");
+        assert!(!route.finish(Some(b"SEED"), b"\x1b[3", 10, mark));
+        route.deliver(b"\xa9live");
+        assert_eq!(
+            fed::take(id),
+            vec![
+                fed::Fed::Begin(10),
+                fed::Fed::Bytes(b"SEED".to_vec()),
+                fed::Fed::End,
+                fed::Fed::Bytes(b"\x1b[3".to_vec()),
+                fed::Fed::Bytes(b"1mred".to_vec()),
+                fed::Fed::Bytes(b"\xa9live".to_vec()),
+            ]
+        );
         forget_session(id);
     }
 

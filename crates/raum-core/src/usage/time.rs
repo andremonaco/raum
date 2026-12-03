@@ -139,6 +139,99 @@ pub fn local_day_label(ts_ms: i64, utc_offset_minutes: i32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Local time as the frontend sees it: the UTC offset in force at each
+/// instant, from a list of `(from unix ms, offset minutes)` transitions the
+/// frontend computes with the JS engine's timezone database (the backend
+/// has none). Days are bucketed by each record's own local date, so a week
+/// that spans a daylight-saving change still has its days start at local
+/// midnight. Before the first transition its offset applies; after the
+/// last, the last one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalClock {
+    /// Sorted by instant, no two neighbours with the same offset; never empty.
+    transitions: Vec<(i64, i32)>,
+}
+
+impl Default for LocalClock {
+    fn default() -> Self {
+        Self::fixed(0)
+    }
+}
+
+impl LocalClock {
+    /// One offset for all time.
+    #[must_use]
+    pub fn fixed(utc_offset_minutes: i32) -> Self {
+        Self {
+            transitions: vec![(i64::MIN, utc_offset_minutes)],
+        }
+    }
+
+    /// From `(from unix ms, offset minutes)` pairs in any order; offsets
+    /// outside ±14 h are dropped. `fallback` applies when nothing usable is
+    /// left.
+    #[must_use]
+    pub fn from_transitions(mut transitions: Vec<(i64, i32)>, fallback: i32) -> Self {
+        transitions.retain(|(_, off)| (-14 * 60..=14 * 60).contains(off));
+        transitions.sort_by_key(|(at, _)| *at);
+        let mut out: Vec<(i64, i32)> = Vec::with_capacity(transitions.len());
+        for (at, off) in transitions {
+            match out.last_mut() {
+                Some(last) if last.0 == at => last.1 = off,
+                Some(last) if last.1 == off => {}
+                _ => out.push((at, off)),
+            }
+        }
+        match out.first_mut() {
+            Some(first) => {
+                first.0 = i64::MIN;
+                Self { transitions: out }
+            }
+            None => Self::fixed(fallback),
+        }
+    }
+
+    /// Local time minus UTC at `ts_ms`, in minutes.
+    #[must_use]
+    pub fn offset_at(&self, ts_ms: i64) -> i32 {
+        let i = self.transitions.partition_point(|(at, _)| *at <= ts_ms);
+        self.transitions[i.saturating_sub(1)].1
+    }
+
+    fn offset_ms(&self, ts_ms: i64) -> i64 {
+        i64::from(self.offset_at(ts_ms)) * MS_PER_MINUTE
+    }
+
+    /// Local calendar day of `ts_ms`, as days since 1970-01-01.
+    #[must_use]
+    pub fn day_number(&self, ts_ms: i64) -> i64 {
+        (ts_ms + self.offset_ms(ts_ms)).div_euclid(MS_PER_DAY)
+    }
+
+    /// Unix ms of local midnight starting local day `day`.
+    #[must_use]
+    pub fn day_start(&self, day: i64) -> i64 {
+        let midnight = day * MS_PER_DAY;
+        // The offset at midnight is not known before midnight is: guess
+        // with the offset a few hours later, then settle on the one in force.
+        let guess = midnight - self.offset_ms(midnight);
+        midnight - self.offset_ms(guess)
+    }
+
+    /// Start of the local day containing `ts_ms`.
+    #[must_use]
+    pub fn day_start_ms(&self, ts_ms: i64) -> i64 {
+        self.day_start(self.day_number(ts_ms))
+    }
+
+    /// `YYYY-MM-DD` of local day `day`.
+    #[must_use]
+    pub fn day_label(day: i64) -> String {
+        let (y, m, d) = civil_from_days(day);
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+}
+
 /// `2026-12-01T09:52:00.661Z` for a unix-ms instant (UTC).
 #[must_use]
 pub fn format_rfc3339_ms(ts_ms: i64) -> String {
@@ -167,7 +260,7 @@ pub fn system_time_ms(t: std::time::SystemTime) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -230,6 +323,51 @@ mod tests {
             local_day_start_ms(ts, -480),
             parse_rfc3339_ms("2026-12-01T08:00:00Z").unwrap()
         );
+    }
+
+    /// Europe/Berlin around the end of summer time 2026 (Sun 25 Oct, 03:00
+    /// CEST → 02:00 CET, i.e. 01:00 UTC).
+    pub(crate) fn berlin_autumn_2026() -> LocalClock {
+        let switch = parse_rfc3339_ms("2026-10-25T01:00:00Z").unwrap();
+        LocalClock::from_transitions(vec![(switch, 60), (0, 120)], 0)
+    }
+
+    #[test]
+    fn local_clock_follows_a_daylight_saving_change() {
+        let clock = berlin_autumn_2026();
+        let at = |s: &str| parse_rfc3339_ms(s).unwrap();
+        assert_eq!(clock.offset_at(at("2026-10-25T00:59:59Z")), 120);
+        assert_eq!(clock.offset_at(at("2026-10-25T01:00:00Z")), 60);
+        // 00:30 CEST on the 25th belongs to the 25th, not (as a fixed +60
+        // would have it) to the 24th.
+        let early = at("2026-10-24T22:30:00Z");
+        assert_eq!(LocalClock::day_label(clock.day_number(early)), "2026-10-25");
+        assert_eq!(
+            LocalClock::day_label(LocalClock::fixed(60).day_number(early)),
+            "2026-10-24"
+        );
+        // Midnights: the 25th starts at 22:00 UTC (CEST) and lasts 25 h.
+        let d25 = clock.day_number(early);
+        assert_eq!(clock.day_start(d25), at("2026-10-24T22:00:00Z"));
+        assert_eq!(clock.day_start(d25 + 1), at("2026-10-25T23:00:00Z"));
+        assert_eq!(clock.day_start_ms(early), at("2026-10-24T22:00:00Z"));
+        // Spring forward: 29 Mar 2026, 01:00 UTC; the 29th lasts 23 h.
+        let spring =
+            LocalClock::from_transitions(vec![(0, 60), (at("2026-03-29T01:00:00Z"), 120)], 0);
+        let d29 = spring.day_number(at("2026-03-29T12:00:00Z"));
+        assert_eq!(spring.day_start(d29), at("2026-03-28T23:00:00Z"));
+        assert_eq!(spring.day_start(d29 + 1), at("2026-03-29T22:00:00Z"));
+    }
+
+    #[test]
+    fn local_clock_cleans_its_input() {
+        let c = LocalClock::from_transitions(vec![(5, 60), (1, 60), (9, 9_999), (7, 120)], 0);
+        assert_eq!(c.transitions, [(i64::MIN, 60), (7, 120)]);
+        assert_eq!(
+            LocalClock::from_transitions(Vec::new(), 30),
+            LocalClock::fixed(30)
+        );
+        assert_eq!(LocalClock::fixed(-480).offset_at(0), -480);
     }
 
     #[test]

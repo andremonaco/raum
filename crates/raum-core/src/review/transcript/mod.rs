@@ -226,9 +226,13 @@ fn codex_transcript_path_for_id(home_dir: &Path, id: &str) -> Option<PathBuf> {
 /// interactive CLI session. The same program can be invoked for background
 /// threads that inherit the pane's raum id, so verify the exact rollout's
 /// source before using its id to identify a pane. Reads only session metadata.
+///
+/// `None` when no rollout for `id` is visible to raum — Codex may write its
+/// sessions under a `CODEX_HOME` set only in the pane's shell — so the
+/// caller has to decide without this check.
 #[must_use]
-pub fn is_interactive_codex_session(home_dir: &Path, id: &str) -> bool {
-    codex_transcript_path_for_id(home_dir, id).is_some_and(|path| rollout_is_interactive(&path, id))
+pub fn is_interactive_codex_session(home_dir: &Path, id: &str) -> Option<bool> {
+    codex_transcript_path_for_id(home_dir, id).map(|path| rollout_is_interactive(&path, id))
 }
 
 fn rollout_is_interactive(path: &Path, id: &str) -> bool {

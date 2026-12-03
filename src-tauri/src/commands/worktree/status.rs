@@ -120,22 +120,46 @@ pub async fn worktree_status(path: String) -> Result<WorktreeStatus, String> {
 
 /// Batch variant of [`worktree_status`]. Off the hot path since the status
 /// service took over live updates — used by the startup pre-warm only.
+///
+/// A path whose git never answered (timeout, spawn failure) is left out of
+/// the map rather than reported clean: the sidebar then shows it as still
+/// loading, which is true, instead of a 0/0 diffstat, which is not.
 #[tauri::command]
 pub async fn worktree_status_batch(
     paths: Vec<String>,
 ) -> Result<HashMap<String, WorktreeStatus>, String> {
+    batch_statuses(
+        paths,
+        |path| async move { compute_status(&path, None).await },
+    )
+    .await
+}
+
+/// [`worktree_status_batch`] with the per-path computation passed in, so the
+/// skip-on-failure rule is testable without a hung git.
+async fn batch_statuses<F, Fut>(
+    paths: Vec<String>,
+    compute: F,
+) -> Result<HashMap<String, WorktreeStatus>, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<WorktreeStatus, String>> + Send + 'static,
+{
     let mut tasks = tokio::task::JoinSet::new();
     for path in paths {
-        tasks.spawn(async move {
-            let status = compute_status(&path, None).await.unwrap_or_default();
-            (path, status)
-        });
+        let status = compute(path.clone());
+        tasks.spawn(async move { (path, status.await) });
     }
 
     let mut out = HashMap::new();
     while let Some(result) = tasks.join_next().await {
         let (path, status) = result.map_err(|e| format!("join: {e}"))?;
-        out.insert(path, status);
+        match status {
+            Ok(status) => {
+                out.insert(path, status);
+            }
+            Err(e) => tracing::warn!(path = %path, error = %e, "worktree_status_batch: skipped"),
+        }
     }
     Ok(out)
 }
@@ -157,4 +181,35 @@ async fn count_stash_for_branch(path: &str, branch: &str) -> Result<u32, String>
         .filter(|l| l.contains(&wip_tag) || l.contains(&on_tag))
         .count();
     Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path whose git never answered is left out, never reported clean.
+    #[tokio::test]
+    async fn batch_leaves_out_a_path_whose_git_timed_out() {
+        let dirty = WorktreeStatus {
+            dirty: true,
+            insertions: 3,
+            ..WorktreeStatus::default()
+        };
+        let expected = dirty.clone();
+        let out = batch_statuses(vec!["/ok".into(), "/hung".into()], move |path| {
+            let dirty = dirty.clone();
+            async move {
+                if path == "/hung" {
+                    Err("git status timed out after 30s".to_string())
+                } else {
+                    Ok(dirty)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.get("/ok"), Some(&expected));
+        assert!(!out.contains_key("/hung"));
+    }
 }

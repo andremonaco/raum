@@ -333,15 +333,7 @@ pub(super) fn rows_at_width(text: &[u8], cols: u16) -> u32 {
         let (mut line_rows, mut column) = (1, 0);
         while let Some(c) = chars.next() {
             if c == '\u{1b}' {
-                // A CSI (the only escapes that survive `text_and_sgr`);
-                // anything else, the escape alone.
-                if chars.next_if_eq(&'[').is_some() {
-                    while chars
-                        .next_if(|c| !('\u{40}'..='\u{7e}').contains(c))
-                        .is_some()
-                    {}
-                    chars.next();
-                }
+                skip_escape(&mut chars);
                 continue;
             }
             let width = columns(c);
@@ -357,6 +349,42 @@ pub(super) fn rows_at_width(text: &[u8], cols: u16) -> u32 {
         rows += line_rows;
     }
     u32::try_from(rows).unwrap_or(u32::MAX)
+}
+
+/// Skip the rest of an escape sequence whose `ESC` was just read: a CSI up
+/// to its final byte; an OSC, DCS, SOS, PM or APC string up to BEL or ESC
+/// (a stored snapshot can hold titles and hyperlinks, which take no
+/// columns); any other `ESC` with its intermediates and final byte.
+fn skip_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.next() {
+        Some('[') => {
+            while chars
+                .next_if(|c| !('\u{40}'..='\u{7e}').contains(c))
+                .is_some()
+            {}
+            chars.next();
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            // ESC ends the string as a terminal ends it (`ESC \` is ST).
+            while let Some(c) = chars.next() {
+                if c == '\u{1b}' {
+                    chars.next_if_eq(&'\\');
+                    break;
+                }
+                if c == '\u{7}' {
+                    break;
+                }
+            }
+        }
+        Some(c) if ('\u{20}'..='\u{2f}').contains(&c) => {
+            while chars
+                .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
+                .is_some()
+            {}
+            chars.next();
+        }
+        _ => {}
+    }
 }
 
 /// Columns a character takes in a terminal: 0 for controls, combining marks,
@@ -539,19 +567,38 @@ const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 /// in the capture and dropped; everything after is delivered behind the
 /// seed, in order. While the owner holds the gate's lock, nothing else
 /// reaches the terminal — the bridge's next chunk waits for it.
+///
+/// The seam after a seed. tmux's cut falls between its reads of the pane,
+/// so the first output after it can start with the rest of a character or
+/// escape sequence whose start tmux took in before the cut. The start of an
+/// escape sequence is what tmux's parser holds (`capture-pane -P`): the seed
+/// carries it, and [`Gate::seeded`] writes it right after the seed, so the
+/// output completes it in the terminal as it did in tmux. tmux does not
+/// report the start of a UTF-8 character, but its tail is recognisable —
+/// continuation bytes (`0x80`–`0xBF`) are never the start of anything — and
+/// dropped: the seed ends complete, so a terminal would only draw them as
+/// U+FFFD. The seam before a seed needs nothing: every seed starts with RIS
+/// (`ESC c`), which ends whatever sequence the last live chunk left open.
 #[derive(Debug, Default)]
 pub(super) struct Gate {
     held: Option<Held>,
     /// When the last chunk arrived, held or not.
     last_arrival: Option<Instant>,
+    /// Leading UTF-8 continuation bytes the output after a seed may still
+    /// drop (see above); 0 once a byte that is not one has passed.
+    fragment: usize,
 }
+
+/// The most continuation bytes a character can have left after its first.
+const MAX_FRAGMENT: usize = 3;
 
 #[derive(Debug, Default)]
 struct Held {
     chunks: VecDeque<(u64, Vec<u8>)>,
     next_seq: u64,
     bytes: usize,
-    lossy: bool,
+    /// The newest chunk dropped to stay under [`MAX_HELD_BYTES`].
+    dropped: Option<u64>,
 }
 
 impl Gate {
@@ -570,7 +617,7 @@ impl Gate {
     pub(super) fn deliver(&mut self, bytes: &[u8], sink: &mut dyn FnMut(&[u8])) {
         self.last_arrival = Some(Instant::now());
         let Some(held) = self.held.as_mut() else {
-            sink(bytes);
+            self.pass(bytes, sink);
             return;
         };
         let seq = held.next_seq;
@@ -578,11 +625,51 @@ impl Gate {
         held.bytes += bytes.len();
         held.chunks.push_back((seq, bytes.to_vec()));
         while held.bytes > MAX_HELD_BYTES {
-            let Some((_, dropped)) = held.chunks.pop_front() else {
+            let Some((seq, dropped)) = held.chunks.pop_front() else {
                 break;
             };
             held.bytes -= dropped.len();
-            held.lossy = true;
+            held.dropped = Some(seq);
+        }
+    }
+
+    /// A seed was just written to the terminal. `pending`, the escape
+    /// sequence tmux's parser was in the middle of at the cut, goes to `sink`
+    /// next, for the output to complete. Without one, the output drops a
+    /// leading UTF-8 fragment (see [`Gate`]); with one, its next bytes belong
+    /// to the sequence and pass as they are.
+    pub(super) fn seeded(&mut self, pending: &[u8], sink: &mut dyn FnMut(&[u8])) {
+        if pending.is_empty() {
+            self.fragment = MAX_FRAGMENT;
+        } else {
+            self.fragment = 0;
+            sink(pending);
+        }
+    }
+
+    /// `bytes` to `sink`, without the continuation bytes of a character cut
+    /// by the last seed. A chunk of nothing but them leaves the rest of the
+    /// budget to the next one.
+    fn pass(&mut self, bytes: &[u8], sink: &mut dyn FnMut(&[u8])) {
+        if self.fragment == 0 {
+            sink(bytes);
+            return;
+        }
+        let lead = bytes
+            .iter()
+            .take(self.fragment)
+            .take_while(|&&b| (0x80..=0xbf).contains(&b))
+            .count();
+        self.fragment = if lead == bytes.len() {
+            self.fragment - lead
+        } else {
+            0
+        };
+        if lead > 0 {
+            tracing::debug!(lead, "native_term: dropped a character cut by the seed");
+        }
+        if lead < bytes.len() {
+            sink(&bytes[lead..]);
         }
     }
 
@@ -607,14 +694,15 @@ impl Gate {
     ) -> bool {
         if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
             sink(prefix);
+            self.seeded(&[], sink);
         }
         let Some(held) = self.held.take() else {
             return false;
         };
-        let lost_kept = held.lossy && held.chunks.front().is_none_or(|(seq, _)| *seq > keep_from);
+        let lost_kept = held.dropped.is_some_and(|seq| seq >= keep_from);
         for (seq, chunk) in held.chunks {
             if seq >= keep_from {
-                sink(&chunk);
+                self.pass(&chunk, sink);
             }
         }
         lost_kept
@@ -628,6 +716,7 @@ impl Gate {
     /// Stop holding and drop everything held (the terminal is gone).
     pub(super) fn discard(&mut self) {
         self.held = None;
+        self.fragment = 0;
     }
 }
 
@@ -1111,6 +1200,90 @@ mod tests {
         collect(&mut gate, b"tail", &mut out);
         // Asked to keep everything, but seq 0 is gone.
         assert!(gate.finish(None, 0, &mut |_| {}));
+
+        // One chunk over the cap, before the cut: dropped, and nothing that
+        // was to be kept went with it.
+        let mut gate = Gate::default();
+        gate.hold();
+        collect(&mut gate, &vec![b'x'; MAX_HELD_BYTES + 1], &mut out);
+        let mark = gate.mark();
+        assert!(!gate.finish(Some(b"S"), mark, &mut |_| {}));
+    }
+
+    /// The output after a seed drops the rest of a character the cut split
+    /// (at most three continuation bytes, across chunks), and nothing else.
+    #[test]
+    fn the_output_after_a_seed_drops_a_character_the_cut_split() {
+        // "é" is C3 A9: the cut took C3, the first chunk after it has A9.
+        let mut gate = Gate::default();
+        let mut out = Vec::new();
+        gate.hold();
+        let mark = gate.mark();
+        collect(&mut gate, b"\xa9ok", &mut out);
+        assert!(!gate.finish(Some(b"SEED"), mark, &mut |b| out.push(b.to_vec())));
+        collect(&mut gate, b"\xa9 kept", &mut out);
+        assert_eq!(
+            out,
+            vec![b"SEED".to_vec(), b"ok".to_vec(), b"\xa9 kept".to_vec()]
+        );
+
+        // The rest of a 4-byte character (three bytes) split over two
+        // chunks; a fourth continuation byte is past the budget and stays.
+        let mut gate = Gate::default();
+        let mut out = Vec::new();
+        gate.hold();
+        gate.finish(Some(b"S"), 0, &mut |b| out.push(b.to_vec()));
+        collect(&mut gate, b"\x9f", &mut out);
+        collect(&mut gate, b"\x98\x80\x80x", &mut out);
+        assert_eq!(out, vec![b"S".to_vec(), b"\x80x".to_vec()]);
+
+        // A whole character first: nothing is dropped.
+        let mut gate = Gate::default();
+        let mut out = Vec::new();
+        gate.seeded(&[], &mut |b| out.push(b.to_vec()));
+        collect(&mut gate, "\u{e9}".as_bytes(), &mut out);
+        assert_eq!(out, vec!["\u{e9}".as_bytes().to_vec()]);
+
+        // A release (no seed) passes everything as it is.
+        let mut gate = Gate::default();
+        let mut out = Vec::new();
+        gate.hold();
+        collect(&mut gate, b"\xa9", &mut out);
+        assert!(!gate.release(&mut |b| out.push(b.to_vec())));
+        assert_eq!(out, vec![b"\xa9".to_vec()]);
+    }
+
+    /// With an escape sequence tmux was in the middle of at the cut, the
+    /// sequence goes out first and the output after it passes untouched —
+    /// its first bytes belong to the sequence (an OSC title may go on with
+    /// UTF-8 the cut split). Without one, a leading fragment is dropped.
+    #[test]
+    fn a_pending_sequence_goes_first_and_disarms_the_fragment_drop() {
+        let mut gate = Gate::default();
+        let mut out = Vec::new();
+        gate.hold();
+        let mark = gate.mark();
+        collect(&mut gate, b"\xa9tle\x07", &mut out);
+        gate.seeded(b"\x1b]0;\xc3", &mut |b| out.push(b.to_vec()));
+        assert!(!gate.finish(None, mark, &mut |b| out.push(b.to_vec())));
+        collect(&mut gate, b"\xa9 kept", &mut out);
+        assert_eq!(
+            out,
+            vec![
+                b"\x1b]0;\xc3".to_vec(),
+                b"\xa9tle\x07".to_vec(),
+                b"\xa9 kept".to_vec()
+            ]
+        );
+
+        let mut gate = Gate::default();
+        let mut out = Vec::new();
+        gate.hold();
+        let mark = gate.mark();
+        collect(&mut gate, b"\xa9ok", &mut out);
+        gate.seeded(&[], &mut |b| out.push(b.to_vec()));
+        assert!(!gate.finish(None, mark, &mut |b| out.push(b.to_vec())));
+        assert_eq!(out, vec![b"ok".to_vec()]);
     }
 
     #[test]
@@ -1425,6 +1598,16 @@ mod tests {
             2
         );
         assert_eq!(rows_at_width("\u{2502}\u{25cf}".as_bytes(), 2), 1);
+        // Titles, hyperlinks and other strings take no columns; nor do
+        // single escapes or charset designations.
+        assert_eq!(
+            rows_at_width(
+                b"\x1b]0;a long window title\x07ab\x1b]8;;https://e.x\x1b\\cd",
+                4
+            ),
+            1
+        );
+        assert_eq!(rows_at_width(b"\x1bPq#0;1;2\x1b\\\x1b(B\x1b7abcd", 4), 1);
     }
 
     /// What a snapshot an earlier raum's web terminal wrote looks like at

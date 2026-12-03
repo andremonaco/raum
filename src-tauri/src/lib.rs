@@ -5,6 +5,7 @@ mod cli_gate;
 mod cli_session;
 mod cli_worktree;
 mod commands;
+mod gh_wrapper;
 mod git;
 mod keymap;
 mod native_term;
@@ -212,7 +213,6 @@ pub fn run() {
             commands::tmux_health::tmux_version_status,
             commands::tmux_health::tmux_version_dismiss,
             commands::terminal::terminal_spawn,
-            commands::terminal::terminal_spawn_background,
             commands::terminal::terminal_reattach,
             commands::terminal::terminal_self_heal,
             commands::terminal::terminal_respawn_dead,
@@ -271,8 +271,6 @@ pub fn run() {
             commands::project::project_update,
             commands::project::project_remove,
             commands::project::project_config_effective,
-            commands::project::project_list_gitignored,
-            commands::project::project_list_dir,
             // §6.5–§6.8 — worktree command surface.
             commands::worktree_preview_path,
             commands::worktree_preview_manifest,
@@ -309,8 +307,6 @@ pub fn run() {
             commands::doppel::doppel_get,
             commands::doppel::doppel_get_preferences,
             commands::doppel::doppel_set_enabled,
-            commands::doppel::doppel_set_harness,
-            commands::doppel::doppel_set_model,
             commands::doppel::doppel_set_paused,
             commands::doppel::doppel_item_dismiss,
             commands::doppel::doppel_item_snooze,
@@ -322,7 +318,6 @@ pub fn run() {
             commands::doppel::doppel_rule_add,
             commands::doppel::doppel_rule_remove,
             commands::doppel::doppel_research,
-            commands::doppel::doppel_fix_plan,
             commands::doppel::doppel_configure,
             commands::doppel::doppel_source_consent,
             commands::doppel::doppel_source_set_muted,
@@ -333,7 +328,6 @@ pub fn run() {
             commands::doppel::doppel_lesson_forget,
             commands::doppel::doppel_knowledge_add,
             commands::doppel::doppel_study,
-            commands::doppel::doppel_dispatch_failed,
             commands::doppel::dispatch::doppel_fix,
             commands::doppel::dispatch::doppel_fix_prompt,
             commands::doppel::briefing::doppel_briefing,
@@ -385,7 +379,6 @@ pub fn run() {
             // Harness usage readout + budgets (local transcript files only).
             commands::usage::usage_report,
             commands::usage::usage_refresh,
-            commands::usage::usage_session,
             commands::usage::config_set_usage,
             // Devtools — opened via keyboard shortcut since the native
             // right-click "Inspect" entry is globally suppressed.
@@ -590,6 +583,15 @@ pub fn run() {
                 // proceed rather than re-intercepting.
                 if code.is_none() && commands::lifecycle::begin_quit_flush_for_exit(app) {
                     api.prevent_exit();
+                } else if let Some(gate) = commands::github::review_gate::service_handle(
+                    &app.state::<state::AppHandleState>(),
+                ) {
+                    // The real exit: the process ends without dropping the
+                    // gate's tasks, so their reviewers (headless harness
+                    // processes, not tmux sessions) would outlive raum. The
+                    // cut-off runs stay `running` on disk and are reviewed
+                    // again on the next launch.
+                    gate.shutdown();
                 }
             }
         });

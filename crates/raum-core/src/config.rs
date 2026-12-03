@@ -52,7 +52,12 @@ pub struct Config {
     pub commit: CommitConfig,
     #[serde(skip_serializing_if = "PullRequestsConfig::is_default")]
     pub pull_requests: PullRequestsConfig,
-    #[serde(skip_serializing_if = "DoppelConfig::is_default")]
+    /// Read key by key ([`lenient_doppel`]): a hand-edited typo here must not
+    /// make the whole `config.toml` unreadable (and quarantined).
+    #[serde(
+        skip_serializing_if = "DoppelConfig::is_default",
+        deserialize_with = "lenient_doppel"
+    )]
     pub doppel: DoppelConfig,
     /// `[usage]` — harness usage budgets and price overrides.
     #[serde(skip_serializing_if = "UsageConfig::is_default")]
@@ -135,14 +140,16 @@ impl PullRequestsConfig {
 
 pub const DEFAULT_GATE_TIMEOUT_MINUTES: u32 = 30;
 
-/// Commit-status context the gate publishes under. Fixed, so a branch
-/// protection rule can name it as a required check.
+/// Commit-status context older raum versions posted the gate's verdict
+/// under. raum posts none any more; the name stays so a status left on a
+/// commit by one of them is not mistaken for the project's own CI.
 pub const REVIEW_GATE_STATUS_CONTEXT: &str = "raum/review-gate";
 
 /// `[pull_requests.review_gate]` — the automatic review every pull request
-/// goes through before raum lets it merge. Off by default: it spawns agent
-/// runs, which cost money, so the user opts in once. Only ever active while
-/// the GitHub integration is (`gh` installed and logged in).
+/// goes through: before `gh pr create` in a raum pane lets it open, and as a
+/// safety net once it exists, before raum lets it merge. Off by default: it
+/// spawns agent runs, which cost money, so the user opts in once. The run
+/// before the pull request needs no GitHub integration; the net does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReviewGateConfig {
@@ -152,10 +159,6 @@ pub struct ReviewGateConfig {
     /// review for every open PR at once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled_at_unix: Option<u64>,
-    /// Mirror the verdict to GitHub as a commit status
-    /// ([`REVIEW_GATE_STATUS_CONTEXT`]) so it shows in `gh pr checks` and can
-    /// be made a required check.
-    pub publish_status: bool,
     /// Review again when new commits land on an already reviewed PR.
     pub rerun_on_push: bool,
     /// Per-reviewer wall-clock limit.
@@ -169,7 +172,6 @@ impl Default for ReviewGateConfig {
         Self {
             enabled: false,
             enabled_at_unix: None,
-            publish_status: true,
             rerun_on_push: true,
             timeout_minutes: DEFAULT_GATE_TIMEOUT_MINUTES,
             reviewers: default_gate_reviewers(),
@@ -1042,6 +1044,41 @@ where
         .collect())
 }
 
+/// The global `[doppel]` of `config.toml`, key by key: a key whose value does
+/// not fit is dropped with a warning and keeps its default, every other key
+/// is read. `[doppel]` is meant to be edited by hand, and a typo in it must
+/// not make the whole file unreadable — that would quarantine `config.toml`
+/// and reset every other setting with it.
+fn lenient_doppel<'de, D>(deserializer: D) -> Result<DoppelConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if let Ok(cfg) = value.clone().try_into::<DoppelConfig>() {
+        return Ok(cfg);
+    }
+    let Value::Table(table) = value else {
+        tracing::warn!("doppel: ignoring a [doppel] that is not a table");
+        return Ok(DoppelConfig::default());
+    };
+    let mut readable = toml::Table::new();
+    for (key, value) in table {
+        let mut one = toml::Table::new();
+        one.insert(key.clone(), value.clone());
+        match Value::Table(one).try_into::<DoppelConfig>() {
+            Ok(_) => {
+                readable.insert(key, value);
+            }
+            Err(e) => {
+                tracing::warn!(%key, error = %e, "doppel: ignoring a setting it cannot read");
+            }
+        }
+    }
+    Value::Table(readable)
+        .try_into()
+        .map_err(serde::de::Error::custom)
+}
+
 /// Per-harness launch configuration (extra CLI flags appended at spawn time).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1878,6 +1915,22 @@ mod tests {
         assert!(!back.pull_requests.review_gate.is_active());
     }
 
+    /// `publish_status` was retired with the commit status: a config that
+    /// still has it loads with the rest intact, and the next save drops it.
+    #[test]
+    fn a_retired_publish_status_key_is_ignored_and_dropped_on_save() {
+        let raw = "[pull_requests.review_gate]\nenabled = true\npublish_status = true\n\
+                   rerun_on_push = false\ntimeout_minutes = 12\n";
+        let cfg: Config = toml::from_str(raw).expect("an old config still loads");
+        let gate = &cfg.pull_requests.review_gate;
+        assert!(gate.enabled && !gate.rerun_on_push);
+        assert_eq!(gate.timeout_minutes, 12);
+        let saved = toml::to_string_pretty(&cfg).expect("serialize");
+        assert!(!saved.contains("publish_status"), "{saved}");
+        let back: Config = toml::from_str(&saved).expect("deserialize");
+        assert_eq!(back.pull_requests.review_gate, *gate);
+    }
+
     #[test]
     fn review_gate_needs_a_runnable_reviewer_to_be_active() {
         let mut gate = ReviewGateConfig {
@@ -2298,6 +2351,55 @@ mod tests {
         assert_eq!(cfg.watches.len(), 1);
         assert_eq!(cfg.watches[0].command, "fly status -a web");
         assert!(report.ignored.contains(&"watches.health".to_string()));
+    }
+
+    /// `[doppel]` in `config.toml` is edited by hand. A value that does not
+    /// fit drops only that key; the rest of `[doppel]` and of the file loads.
+    #[test]
+    fn a_typo_in_the_global_doppel_table_does_not_break_config_toml() {
+        let raw = r#"
+            onboarded = true
+
+            [sidebar]
+            width_px = 420
+
+            [doppel]
+            research = "sometimes"
+            fix = "off"
+            heartbeat_minutes = "hourly"
+            instructions = ["Answer in German"]
+
+            [doppel.claude-code]
+            model = 5
+
+            [[doppel.watches]]
+            name = "fine"
+            command = "fly status"
+        "#;
+        let cfg: Config = toml::from_str(raw).expect("config.toml still parses");
+        assert!(cfg.onboarded);
+        assert_eq!(cfg.sidebar.width_px, 420);
+        assert_eq!(cfg.doppel.research, DoppelConfig::default().research);
+        assert_eq!(cfg.doppel.fix, Autonomy::Off);
+        assert_eq!(
+            cfg.doppel.heartbeat_minutes,
+            DEFAULT_DOPPEL_HEARTBEAT_MINUTES
+        );
+        assert_eq!(cfg.doppel.instructions, vec!["Answer in German"]);
+        assert_eq!(cfg.doppel.claude_code, None);
+        assert_eq!(cfg.doppel.watches.len(), 1);
+
+        // Not even a table: defaults, and the file still loads.
+        let cfg: Config = toml::from_str("onboarded = true\ndoppel = 5\n").expect("parse");
+        assert!(cfg.onboarded);
+        assert_eq!(cfg.doppel, DoppelConfig::default());
+        // No [doppel] at all: defaults.
+        assert_eq!(
+            toml::from_str::<Config>("onboarded = true\n")
+                .unwrap()
+                .doppel,
+            DoppelConfig::default()
+        );
     }
 
     #[test]

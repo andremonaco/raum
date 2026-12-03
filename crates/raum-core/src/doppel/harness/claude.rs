@@ -3,8 +3,8 @@
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops,
-    first_line, has_flag, json_lines,
+    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
+    SHIP_DENIED, extract_ops, first_line, has_flag, json_lines,
 };
 use crate::agent::AgentKind;
 use crate::config::GateRole;
@@ -35,6 +35,13 @@ impl HeadlessHarness for ClaudeCode {
             reports_plan_use: true,
             reports_cost: true,
         }
+    }
+
+    fn secret_deny_flags(&self) -> Option<String> {
+        Some(format!(
+            "--disallowedTools {}",
+            shell_single_quote(&secret_read_denies())
+        ))
     }
 
     /// A full model id rather than an alias: an alias such as `haiku` is
@@ -75,6 +82,13 @@ impl HeadlessHarness for ClaudeCode {
             "--permission-mode",
             "plan",
             "--strict-mcp-config",
+            // The user's own settings only. A repository's
+            // `.claude/settings.json` could add hooks (commands run at
+            // session start and around tools) or `env` such as a
+            // different API base URL, and `-p` skips the trust prompt an
+            // interactive session would show for it first.
+            "--setting-sources",
+            "user",
             "--tools",
             if run.digest() {
                 ""
@@ -215,10 +229,7 @@ impl HeadlessHarness for ClaudeCode {
 
     fn gate_flags(&self, role: GateRole) -> &'static str {
         match role {
-            GateRole::Ship => {
-                "--permission-mode acceptEdits --allowedTools \"Bash(git:*),Bash(gh:*)\" \
-                 --disallowedTools \"Bash(gh pr merge:*)\""
-            }
+            GateRole::Ship => SHIP_GATE_FLAGS.as_str(),
             GateRole::Review => {
                 "--allowedTools \"Bash(git log:*),Bash(git diff:*),Bash(git show:*),\
                  Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*)\" \
@@ -237,6 +248,34 @@ impl HeadlessHarness for ClaudeCode {
         )
     }
 }
+
+/// A shipping gate reviewer's flags: edits in the checkout, the
+/// [`SHIP_COMMANDS`] as prefix rules, the [`SHIP_DENIED`] as deny rules
+/// (Claude Code's `*` matches anywhere in a rule; a deny wins over every
+/// allow, and each command of a compound line is checked on its own), and no
+/// edit inside a git directory — `.git/config` and `.git/hooks` would run
+/// commands later on. Other commands it would have to ask for, and a `-p`
+/// run cannot ask — except that `--permission-mode acceptEdits` also lets
+/// plain file commands inside the checkout (`touch`, `rm`, `cp`, `mkdir`,
+/// `date`, …) run without an allow rule. Those reach no network, but the
+/// allow-list is not all that runs.
+static SHIP_GATE_FLAGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let allow: Vec<String> = SHIP_COMMANDS
+        .iter()
+        .map(|c| format!("Bash({c}:*)"))
+        .collect();
+    let deny: Vec<String> = SHIP_DENIED
+        .iter()
+        // The value is double-quoted on the command line.
+        .map(|p| format!("Bash({})", p.replace('"', "\\\"")))
+        .chain(std::iter::once("Edit(**/.git/**)".to_string()))
+        .collect();
+    format!(
+        "--permission-mode acceptEdits --allowedTools \"{}\" --disallowedTools \"{}\"",
+        allow.join(","),
+        deny.join(",")
+    )
+});
 
 /// One `--disallowedTools` value: a `Read(…)` deny rule per
 /// [`SECRET_PATH_GLOBS`] entry, comma-separated. Claude Code applies `Read`
@@ -359,6 +398,8 @@ mod tests {
                 }
                 assert!(rules.contains(&"Read(**/.env)"));
                 assert!(rules.contains(&"Read(~/.ssh/**)"));
+                // Hooks and env from the repository's own settings stay out.
+                assert!(has_pair(&s.args, "--setting-sources", "user"));
                 // Read stays a tool: the rules narrow it, not remove it.
                 assert!(s.args.iter().any(|a| a.starts_with("Read,Grep,Glob")));
             } else {

@@ -126,6 +126,15 @@ impl TmuxError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout { .. })
     }
+
+    /// tmux answered that the target is not there: it cannot find the
+    /// session (or pane), or no server runs on the socket at all (a cold
+    /// socket, a server that just exited). Never a timeout: a server that
+    /// does not answer says nothing about what exists.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        matches!(self, Self::NonZero { stderr, .. } if is_missing_target_stderr(stderr))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -793,13 +802,16 @@ impl TmuxManager {
     }
 
     /// Like [`Self::respawn_with`], but pins the new process to a start
-    /// directory with tmux's `respawn-pane -c`.
+    /// directory with tmux's `respawn-pane -c`. Respawns the session's lead
+    /// pane ([`Self::lead_pane`]), never a helper pane that is active.
     pub fn respawn_with_cwd(
         &self,
         id: &str,
         command: &str,
         cwd: Option<&str>,
     ) -> Result<(), TmuxError> {
+        let target = self.lead_target(id)?;
+        let id = target.as_str();
         let mut cmd = self.cmd();
         cmd.args(["respawn-pane", "-k"]);
         if let Some(cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
@@ -838,6 +850,9 @@ impl TmuxManager {
                 stderr: "invalid managed runner path or pane".into(),
             });
         }
+        // The lead pane is a tmux-made `%N`, safe on this command line.
+        let target = self.lead_target(id)?;
+        let id = target.as_str();
         let guard = format!(
             "#{{&&:#{{==:#{{pane_dead}},0}},#{{m:*/{previous_dir}/runner*,#{{pane_start_command}}}}}}"
         );
@@ -901,55 +916,30 @@ impl TmuxManager {
     ///
     /// Requires `remain-on-exit on` (set by [`Self::new_session`]) so that tmux
     /// keeps the dead pane alive long enough for us to read `pane_dead_status`.
+    ///
+    /// Answers for the session's lead pane ([`Self::lead_pane`]), never a
+    /// helper pane a tool split into raum's window.
     pub fn check_pane_dead(&self, id: &str) -> Result<Option<i32>, TmuxError> {
-        let out = self
-            .cmd()
-            .args([
-                "display-message",
-                "-t",
-                id,
-                "-p",
-                "#{pane_dead}:#{pane_dead_status}",
-            ])
-            .output_within(self.timeouts.call)?;
-        if !out.status.success() {
-            return Err(TmuxError::NonZero {
-                status: out.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        let s = String::from_utf8_lossy(&out.stdout);
-        let s = s.trim();
-        parse_pane_dead_probe(s).map_err(|()| TmuxError::NonZero {
+        let row = self
+            .lead_pane_row(id, "#{pane_dead}:#{pane_dead_status}")?
+            .map(|(_, row)| row)
+            .unwrap_or_default();
+        parse_pane_dead_probe(&row).map_err(|()| TmuxError::NonZero {
             status: 1,
             stderr: format!("can't find session: {id}"),
         })
     }
 
-    /// Whether the pane of `id` is dead and what it was last started with, in
-    /// one `display-message`. Tells a harness launch that landed (alive, not
+    /// Whether the lead pane of `id` is dead and what it was last started
+    /// with, in one call. Tells a harness launch that landed (alive, not
     /// [`PLACEHOLDER_COMMAND`]) from one that did not, after tmux failed to
     /// confirm it.
     pub fn pane_launch(&self, id: &str) -> Result<PaneLaunch, TmuxError> {
-        let out = self
-            .cmd()
-            .args([
-                "display-message",
-                "-t",
-                id,
-                "-p",
-                "#{pane_dead}\t#{pane_start_command}",
-            ])
-            .output_within(self.timeouts.call)?;
-        if !out.status.success() {
-            return Err(TmuxError::NonZero {
-                status: out.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        // tmux answers a target it cannot find with empty fields and exit 0.
-        let line = String::from_utf8_lossy(&out.stdout);
-        match line.trim_end_matches('\n').split_once('\t') {
+        let line = self
+            .lead_pane_row(id, "#{pane_dead}\t#{pane_start_command}")?
+            .map(|(_, row)| row)
+            .unwrap_or_default();
+        match line.split_once('\t') {
             Some((dead @ ("0" | "1"), start_command)) => Ok(PaneLaunch {
                 dead: dead == "1",
                 start_command: start_command.to_string(),
@@ -1057,27 +1047,98 @@ impl TmuxManager {
         }
     }
 
+    /// The session's lead pane (`%N`): the pane it was created with, which
+    /// is the lowest `#{pane_id}` across its windows (tmux numbers panes in
+    /// creation order and `respawn-pane` keeps the id). raum's sessions hold
+    /// one pane, but a tool that runs `tmux split-window` in raum's window
+    /// (Claude Code's tmux teammate mode, see `ControlEvent::ForeignSplit`)
+    /// adds helper panes and may make one of them active. Whatever answers
+    /// for the session — its death, its launch, its context, its seed, its
+    /// stream — must follow the lead pane, not the active one, or a helper
+    /// that exits reads as the session dying and its output streams as the
+    /// session's.
+    ///
+    /// `Ok(None)` when tmux cannot find the session. A pane id passed in is
+    /// its own lead.
+    pub fn lead_pane(&self, session: &str) -> Result<Option<String>, TmuxError> {
+        Ok(self.lead_pane_row(session, "")?.map(|(pane, _)| pane))
+    }
+
+    /// Session name -> lead pane id (`%N`, see [`Self::lead_pane`]) for
+    /// every session on the server, in one `list-panes -a`. A cold server
+    /// is an empty map, as [`Self::list_sessions`] answers.
+    pub fn lead_panes(&self) -> Result<HashMap<String, String>, TmuxError> {
+        let listing = self.list_panes_all("#{session_name}\t#{pane_id}")?;
+        Ok(listing
+            .lines()
+            .filter_map(|line| {
+                let (name, pane) = line.trim_end_matches('\r').split_once(SEP)?;
+                let (name, pane) = (name.trim(), pane.trim());
+                (!name.is_empty() && is_pane_id(pane)).then(|| (name.to_string(), pane.to_string()))
+            })
+            .collect())
+    }
+
+    /// [`Self::lead_pane`], or `id` itself when tmux cannot find it (the
+    /// command that follows then reports the missing target as before).
+    fn lead_target(&self, id: &str) -> Result<String, TmuxError> {
+        Ok(self.lead_pane(id)?.unwrap_or_else(|| id.to_string()))
+    }
+
+    /// `format` for the lead pane of `session` ([`Self::lead_pane`]), in
+    /// one call: `(pane id, row)`. `Ok(None)` when tmux cannot find the
+    /// session; a cold server is the `NonZero` tmux answers with.
+    fn lead_pane_row(
+        &self,
+        session: &str,
+        format: &str,
+    ) -> Result<Option<(String, String)>, TmuxError> {
+        let format = if format.is_empty() {
+            "#{pane_id}".to_string()
+        } else {
+            format!("#{{pane_id}}{SEP}{format}")
+        };
+        let mut cmd = self.cmd();
+        if is_pane_id(session) {
+            cmd.args(["display-message", "-p", "-t", session, &format]);
+        } else {
+            cmd.args(["list-panes", "-s", "-t", session, "-F", &format]);
+        }
+        let out = cmd.output_within(self.timeouts.call)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("can't find") {
+                return Ok(None);
+            }
+            return Err(TmuxError::NonZero {
+                status: out.status.code().unwrap_or(-1),
+                stderr: stderr.into_owned(),
+            });
+        }
+        let listing = decode_lossy(out.stdout);
+        Ok(lead_row(&listing).map(|(pane, row)| (pane.to_string(), row.to_string())))
+    }
+
     /// `tmux list-panes -a -F <format>` — one line per session on the whole
     /// server. A cold socket yields an empty listing rather than an error,
     /// matching [`Self::list_sessions`].
     ///
-    /// Rows are narrowed to the pane `display-message -t <session>` would
-    /// report: the active pane of the active window. Callers key the rows by
-    /// `#{session_name}`, and raum's own sessions hold one pane — but a
-    /// harness that runs `tmux split-window` inside raum's window (see
-    /// `ControlEvent::ForeignSplit`) adds panes we must not confuse with the
-    /// lead one. Unnarrowed, a foreign pane's row would overwrite the lead
-    /// pane's, and a helper that exits would read as the session itself dying.
+    /// Rows are narrowed to each session's lead pane ([`Self::lead_pane`]).
+    /// Callers key the rows by `#{session_name}`, and raum's own sessions
+    /// hold one pane — but a tool that runs `tmux split-window` inside
+    /// raum's window adds panes we must not confuse with the lead one.
+    /// Unnarrowed, a foreign pane's row would overwrite the lead pane's, and
+    /// a helper that exits would read as the session itself dying.
     ///
-    /// The two flags are prepended to the caller's format and matched here
-    /// rather than passed to `list-panes -f`, so the narrowing depends on
-    /// nothing but the format fields themselves. Rows are separated by
-    /// [`SEP`].
+    /// The session and pane id are prepended to the caller's format and
+    /// matched here rather than with `list-panes -f`, so the narrowing
+    /// depends on nothing but the format fields themselves. Rows are
+    /// separated by [`SEP`].
     fn list_panes_all(&self, format: &str) -> Result<String, TmuxError> {
-        let with_flags = format!("#{{pane_active}}\t#{{window_active}}\t{format}");
+        let with_lead = format!("#{{session_name}}\t#{{pane_id}}\t{format}");
         let out = self
             .cmd()
-            .args(["list-panes", "-a", "-F", &with_flags])
+            .args(["list-panes", "-a", "-F", &with_lead])
             .output_within(self.timeouts.call)?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1089,23 +1150,7 @@ impl TmuxManager {
                 stderr: stderr.into_owned(),
             });
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut kept = String::with_capacity(stdout.len());
-        for raw in stdout.lines() {
-            let line = raw.trim_end_matches('\r');
-            let Some((pane_active, rest)) = line.split_once(SEP) else {
-                continue;
-            };
-            let Some((window_active, row)) = rest.split_once(SEP) else {
-                continue;
-            };
-            if pane_active.trim() != "1" || window_active.trim() != "1" {
-                continue;
-            }
-            kept.push_str(row);
-            kept.push('\n');
-        }
-        Ok(kept)
+        Ok(lead_rows_per_session(&String::from_utf8_lossy(&out.stdout)))
     }
 
     /// Replayable (`-e -J`) capture of the `lines` history rows above the
@@ -1195,11 +1240,28 @@ impl TmuxManager {
     /// only: what a person looking at the pane sees right now, alternate
     /// screen or not.
     ///
-    /// A pane that no longer exists is absent from the result, and so are
-    /// the panes listed after it (tmux stops the sequence at the failed
-    /// capture). The caller treats a missing id as "no reading this round".
+    /// Each session is read at its lead pane ([`Self::lead_pane`]), never a
+    /// helper pane a tool split into its window and made active: one
+    /// `list-panes -a` ([`Self::lead_panes`]) resolves every lead first.
+    /// The result stays keyed by session id.
+    ///
+    /// A session that no longer exists is absent from the result (the
+    /// caller treats a missing id as "no reading this round"); one that
+    /// vanishes between the two calls also drops the sessions listed after
+    /// it (tmux stops the sequence at the failed capture).
     pub fn capture_screens(&self, ids: &[&str]) -> Result<HashMap<String, PaneScreen>, TmuxError> {
         if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let leads = self.lead_panes()?;
+        // Not listed: not on the server. Leaving it out keeps it from
+        // cutting the sequence short for the sessions after it.
+        let targets: Vec<(usize, &str)> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| leads.get(*id).map(|pane| (i, pane.as_str())))
+            .collect();
+        if targets.is_empty() {
             return Ok(HashMap::new());
         }
         // A per-call marker no pane can be showing, so a pane that happens
@@ -1211,13 +1273,16 @@ impl TmuxManager {
             SCREEN_CAPTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let mut cmd = self.cmd();
-        for (i, id) in ids.iter().enumerate() {
-            if i > 0 {
+        for (n, (i, pane)) in targets.iter().enumerate() {
+            if n > 0 {
                 cmd.arg(";");
             }
-            cmd.args(["display-message", "-p", "-t", id])
+            // `#{session_name}` is still checked against the id asked for
+            // (`parse_screens`), so a pane id that moved to another session
+            // in between cannot answer for this one.
+            cmd.args(["display-message", "-p", "-t", pane])
                 .arg(format!("{marker}\t{i}\t#{{session_name}}\t#{{pane_title}}"))
-                .args([";", "capture-pane", "-p", "-t", id]);
+                .args([";", "capture-pane", "-p", "-t", pane]);
         }
         let out = cmd.output_within(self.timeouts.capture)?;
         if out.stdout.is_empty() && !out.status.success() {
@@ -1361,25 +1426,19 @@ impl TmuxManager {
     /// Any field may be empty when tmux hasn't resolved it yet — callers treat
     /// empty as "no useful label". Unit Separator is used as the delimiter so
     /// ordinary spaces in titles and paths do not need escaping.
+    /// Reports the session's lead pane ([`Self::lead_pane`]).
     pub fn pane_context(&self, id: &str) -> Result<PaneContext, TmuxError> {
-        let out = self
-            .cmd()
-            .args([
-                "display-message",
-                "-p",
-                "-t",
-                id,
-                "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{window_name}",
-            ])
-            .output_within(self.timeouts.call)?;
-        if !out.status.success() {
+        let Some((_, row)) = self.lead_pane_row(
+            id,
+            "#{pane_current_command}\t#{pane_current_path}\t#{pane_title}\t#{window_name}",
+        )?
+        else {
             return Err(TmuxError::NonZero {
-                status: out.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                status: 1,
+                stderr: format!("can't find session: {id}"),
             });
-        }
-        let line = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_pane_context(&line))
+        };
+        Ok(parse_pane_context(&row))
     }
 
     /// [`Self::pane_context`] for every pane on the socket in ONE invocation,
@@ -1387,8 +1446,8 @@ impl TmuxManager {
     /// once, which as per-session `display-message` calls cost one tmux fork
     /// per pane per refresh.
     ///
-    /// [`Self::list_panes_all`] narrows each session to the same pane
-    /// `display-message -t <session>` reports, so the session name is a unique
+    /// [`Self::list_panes_all`] narrows each session to its lead pane, the
+    /// one [`Self::pane_context`] reports, so the session name is a unique
     /// key even when a harness split the window.
     pub fn pane_context_all(&self) -> Result<HashMap<String, PaneContext>, TmuxError> {
         let listing = self.list_panes_all(
@@ -1551,15 +1610,17 @@ impl TmuxManager {
             });
         }
 
-        // Stage 2 — paste-buffer into the target pane. `-d` frees the buffer
-        // after use; `-p` requests bracketed-paste wrapping when the pane's
-        // foreground app has DECSET 2004 enabled.
+        // Stage 2 — paste-buffer into the target's lead pane (a helper pane
+        // a tool split in and made active must not get the drop). `-d` frees
+        // the buffer after use; `-p` requests bracketed-paste wrapping when
+        // the pane's foreground app has DECSET 2004 enabled.
+        let target = self.lead_target(target)?;
         let mut paste = self.cmd();
         paste.args(["paste-buffer", "-b", buffer_name, "-d"]);
         if bracketed {
             paste.arg("-p");
         }
-        paste.args(["-t", target]);
+        paste.args(["-t", &target]);
         let out = paste.output_within(self.timeouts.call)?;
         if !out.status.success() {
             return Err(TmuxError::NonZero {
@@ -1731,6 +1792,13 @@ pub struct PaneSeed {
     /// [`TmuxManager::capture_seed_alternate`]. `None` from
     /// [`TmuxManager::capture_seed`].
     pub alternate: Option<Vec<u8>>,
+    /// Bytes tmux has read from the program but not yet applied to the
+    /// screen: the start of an escape sequence that has not ended
+    /// (`capture-pane -P`), decoded from tmux's `-C` octal form. Taken in
+    /// the same command list as the captures, so it is the rest of the
+    /// stream up to the cut: write it after the screen, before live output.
+    /// Empty when nothing is pending.
+    pub pending: Vec<u8>,
 }
 
 /// Separates the captures of [`TmuxManager::capture_seed_alternate`]'s one
@@ -1915,6 +1983,44 @@ fn seed_marker() -> String {
     )
 }
 
+/// Append the capture of `pane_id`'s pending bytes ([`PaneSeed::pending`])
+/// to a seed's command list, behind a marker line of its own; returns the
+/// marker for [`take_pending`]. Goes before the continue, so it is under the
+/// same pause and the same cut as the screen capture.
+fn push_pending_capture(cmd: &mut std::process::Command, pane_id: &str) -> String {
+    let marker = seed_marker();
+    cmd.args([";", "display-message", "-p", "-t", pane_id, &marker]);
+    cmd.args([";", "capture-pane", "-p", "-P", "-C", "-t", pane_id]);
+    marker
+}
+
+/// Cut the pending capture [`push_pending_capture`] appended off the end of
+/// `out` and decode it; `out` is left as the command list printed it
+/// without it. `None` when the marker line is missing.
+fn take_pending(out: &mut Vec<u8>, marker: &str) -> Option<Vec<u8>> {
+    let line = [marker.as_bytes(), b"\n"].concat();
+    let at = out
+        .windows(line.len())
+        .enumerate()
+        .rev()
+        .find(|(i, w)| *w == line.as_slice() && (*i == 0 || out[i - 1] == b'\n'))
+        .map(|(i, _)| i)?;
+    let pending = decode_capture_octal(&out[at + line.len()..]);
+    out.truncate(at);
+    Some(pending)
+}
+
+/// tmux's `capture-pane -C` form back to bytes: the octal escapes of the
+/// control protocol's `%output` ([`crate::control::unescape_into`]: `\ooo`
+/// for bytes below 0x20, from 0x80 and `\` itself). The line break tmux
+/// ends the capture with is not part of it.
+fn decode_capture_octal(raw: &[u8]) -> Vec<u8> {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let mut out = Vec::with_capacity(raw.len());
+    crate::control::unescape_into(&mut out, raw);
+    out
+}
+
 /// Append one captured chunk to `out` as [`SeedCaptures::join`] does: its
 /// line break dropped when its last row wraps into the next chunk, then the
 /// escape state reset the next chunk starts from.
@@ -2023,16 +2129,18 @@ impl TmuxManager {
         })
     }
 
-    /// The pane, screen mode, size and attached control clients of `session`
-    /// in one invocation. `Ok(None)` when the session (or the server) is gone.
+    /// The lead pane ([`Self::lead_pane`]), its screen mode and size, and
+    /// the attached control clients of `session` in one invocation.
+    /// `Ok(None)` when the session (or the server) is gone.
     pub fn seed_target(&self, session: &str) -> Result<Option<SeedTarget>, TmuxError> {
         let out = self
             .cmd()
             .args([
-                "display-message",
-                "-p",
+                "list-panes",
+                "-s",
                 "-t",
                 session,
+                "-F",
                 "#{pane_id}\t#{alternate_on}\t#{pane_width}\t#{pane_height}\t#{history_size}",
                 ";",
                 "list-clients",
@@ -2052,7 +2160,7 @@ impl TmuxManager {
                 stderr: stderr.into_owned(),
             });
         }
-        Ok(parse_seed_target(&decode_lossy(out.stdout)))
+        Ok(parse_seed_listing(&decode_lossy(out.stdout)))
     }
 
     /// Stop tmux sending `pane_id`'s output to `clients` (`refresh-client -A
@@ -2153,16 +2261,19 @@ impl TmuxManager {
             "-t",
             pane_id,
         ]);
+        let pending_marker = push_pending_capture(&mut cmd, pane_id);
         for client in resume {
             cmd.args([";", "refresh-client", "-t", client, "-A", &state]);
         }
-        let out = cmd.output_within(self.timeouts.capture_for(Some(history_lines)))?;
+        let mut out = cmd.output_within(self.timeouts.capture_for(Some(history_lines)))?;
         if !out.status.success() {
             return Err(TmuxError::NonZero {
                 status: out.status.code().unwrap_or(-1),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             });
         }
+        let pending = take_pending(&mut out.stdout, &pending_marker)
+            .ok_or_else(|| TmuxError::Parse("seed: pending marker".to_string()))?;
         let split = out.stdout.iter().position(|&b| b == b'\n');
         let modes = parse_pane_modes(&String::from_utf8_lossy(
             &out.stdout[..split.unwrap_or(out.stdout.len())],
@@ -2173,6 +2284,7 @@ impl TmuxManager {
             modes,
             content,
             alternate: None,
+            pending,
         })
     }
 
@@ -2219,16 +2331,19 @@ impl TmuxManager {
         cmd.args(["display-message", "-p", "-t", pane_id, PANE_MODES_FORMAT]);
         let captures =
             push_seed_captures(&mut cmd, pane_id, history_lines, history_size, true, chunk);
+        let pending_marker = push_pending_capture(&mut cmd, pane_id);
         for client in resume {
             cmd.args([";", "refresh-client", "-t", client, "-A", &state]);
         }
-        let out = cmd.output_within(self.timeouts.capture_for(Some(history_lines)))?;
+        let mut out = cmd.output_within(self.timeouts.capture_for(Some(history_lines)))?;
         if !out.status.success() {
             return Err(TmuxError::NonZero {
                 status: out.status.code().unwrap_or(-1),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             });
         }
+        let pending = take_pending(&mut out.stdout, &pending_marker)
+            .ok_or_else(|| TmuxError::Parse("seed: pending marker".to_string()))?;
         let split = out.stdout.iter().position(|&b| b == b'\n');
         let modes = parse_pane_modes(&String::from_utf8_lossy(
             &out.stdout[..split.unwrap_or(out.stdout.len())],
@@ -2250,6 +2365,7 @@ impl TmuxManager {
             modes,
             content,
             alternate: None,
+            pending,
         })
     }
 
@@ -2464,10 +2580,11 @@ impl TmuxManager {
             &absolute_row(head.end),
         ]);
         cmd.args(["-E", "-", "-t", pane_id]);
+        let pending_marker = push_pending_capture(&mut cmd, pane_id);
         for client in resume {
             cmd.args([";", "refresh-client", "-t", client, "-A", &state]);
         }
-        let out = cmd.output_within(self.timeouts.capture)?;
+        let mut out = cmd.output_within(self.timeouts.capture)?;
         if !out.status.success() {
             return Err(TmuxError::NonZero {
                 status: out.status.code().unwrap_or(-1),
@@ -2475,6 +2592,8 @@ impl TmuxManager {
             });
         }
         let moved = |why: &str| TmuxError::Parse(format!("seed: two phases refused: {why}"));
+        let pending = take_pending(&mut out.stdout, &pending_marker)
+            .ok_or_else(|| moved("pending marker"))?;
         let split = out
             .stdout
             .iter()
@@ -2515,6 +2634,7 @@ impl TmuxManager {
             modes,
             content: tail.to_vec(),
             alternate: None,
+            pending,
         })
     }
 
@@ -2569,18 +2689,23 @@ impl TmuxManager {
             .args([";", "display-message", "-p", "-t", pane_id, &marker, ";"])
             .args(capture)
             .args(["-t", pane_id]);
+        let pending_marker = push_pending_capture(&mut cmd, pane_id);
         for client in resume {
             cmd.args([";", "refresh-client", "-t", client, "-A", &state]);
         }
-        let out = cmd.output_within(self.timeouts.capture_for(Some(history_lines)))?;
+        let mut out = cmd.output_within(self.timeouts.capture_for(Some(history_lines)))?;
         if !out.status.success() {
             return Err(TmuxError::NonZero {
                 status: out.status.code().unwrap_or(-1),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             });
         }
-        parse_alternate_seed_with(&out.stdout, &marker, captures.as_ref())
-            .ok_or_else(|| TmuxError::Parse("alternate seed: markers missing".to_string()))
+        let markers = || TmuxError::Parse("alternate seed: markers missing".to_string());
+        let pending = take_pending(&mut out.stdout, &pending_marker).ok_or_else(markers)?;
+        let mut seed = parse_alternate_seed_with(&out.stdout, &marker, captures.as_ref())
+            .ok_or_else(markers)?;
+        seed.pending = pending;
+        Ok(seed)
     }
 
     /// The pane's normal buffer — up to `history_lines` of history and the
@@ -2597,6 +2722,9 @@ impl TmuxManager {
         id: &str,
         history_lines: u32,
     ) -> Result<Vec<u8>, TmuxError> {
+        // The session's lead pane, the one its native terminal shows.
+        let target = self.lead_target(id)?;
+        let id = target.as_str();
         let start = format!("-{history_lines}");
         let out = self
             .cmd()
@@ -2672,6 +2800,80 @@ impl TmuxManager {
 /// Parse [`TmuxManager::seed_target`]'s output: the display line, then one
 /// line per client. `None` when the display line names no pane (tmux expands
 /// the format against nothing for a target it cannot resolve).
+/// A tmux pane id (`%N`), as opposed to a session name.
+fn is_pane_id(target: &str) -> bool {
+    target
+        .strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The number of a `%N` pane id, if it is one.
+fn pane_number(pane: &str) -> Option<u64> {
+    pane.trim().strip_prefix('%')?.parse().ok()
+}
+
+/// The lead pane's line among `%N<SEP>row` lines: the lowest pane id (see
+/// [`TmuxManager::lead_pane`]). Lines that do not start with a pane id are
+/// skipped. Returns `(pane id, row)`; `row` is empty for a bare `%N` line.
+fn lead_row(listing: &str) -> Option<(&str, &str)> {
+    listing
+        .lines()
+        .filter_map(|raw| {
+            let line = raw.trim_end_matches('\r');
+            let (pane, row) = line.split_once(SEP).unwrap_or((line, ""));
+            Some((pane_number(pane)?, pane.trim(), row))
+        })
+        .min_by_key(|(number, ..)| *number)
+        .map(|(_, pane, row)| (pane, row))
+}
+
+/// `<session><SEP>%N<SEP>row` lines narrowed to each session's lead pane
+/// (the lowest pane id), returned as `row` lines.
+fn lead_rows_per_session(listing: &str) -> String {
+    let mut lead: HashMap<&str, (u64, &str)> = HashMap::new();
+    for raw in listing.lines() {
+        let line = raw.trim_end_matches('\r');
+        let mut parts = line.splitn(3, SEP);
+        let (Some(session), Some(pane), Some(row)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Some(number) = pane_number(pane) else {
+            continue;
+        };
+        lead.entry(session)
+            .and_modify(|kept| {
+                if number < kept.0 {
+                    *kept = (number, row);
+                }
+            })
+            .or_insert((number, row));
+    }
+    let mut kept = String::with_capacity(listing.len());
+    for (_, row) in lead.into_values() {
+        kept.push_str(row);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// [`TmuxManager::seed_target`]'s output: a `%N<SEP>…` row per pane of the
+/// session, then one row per client. Narrowed to the lead pane's row (the
+/// lowest id) followed by the client rows, in [`parse_seed_target`]'s form.
+fn parse_seed_listing(stdout: &str) -> Option<SeedTarget> {
+    let (pane, row) = lead_row(stdout)?;
+    let mut narrowed = format!("{pane}{SEP}{row}\n");
+    for raw in stdout.lines() {
+        let line = raw.trim_end_matches('\r');
+        let first = line.split_once(SEP).map_or(line, |(first, _)| first);
+        if pane_number(first).is_none() {
+            narrowed.push_str(line);
+            narrowed.push('\n');
+        }
+    }
+    parse_seed_target(&narrowed)
+}
+
 fn parse_seed_target(stdout: &str) -> Option<SeedTarget> {
     let mut lines = stdout.lines();
     let head = lines.next()?;
@@ -2775,6 +2977,7 @@ fn parse_alternate_seed_with(
         modes,
         content,
         alternate: Some(frame.to_vec()),
+        pending: Vec::new(),
     })
 }
 
@@ -3005,6 +3208,180 @@ mod tests {
         // second row for batch-a, nor overwrite the lead pane's.
         let ctx = mgr2.pane_context_all().expect("pane_context_all");
         assert_eq!(ctx.len(), 2, "foreign pane leaked a row: {ctx:?}");
+    }
+
+    /// Wait up to 5 s for `done`.
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        done()
+    }
+
+    /// A tool splits raum's window and makes its helper pane active (no
+    /// `-d`), then the helper exits. Everything that answers for the session
+    /// follows its lead pane: the session is not reported dead, the launch,
+    /// context and seed are the lead's — and the lead's own death is still
+    /// reported, by the probe and by the shared poll.
+    #[test]
+    fn an_active_helper_pane_that_exits_never_answers_for_the_session() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mgr = TmuxManager::with_socket(format!("raum-lead-{}-{nanos}", std::process::id()));
+        let _server = KillServerOnDrop(mgr.clone());
+        mgr.new_session("lead", std::path::Path::new("/tmp"), None, Some((80, 24)))
+            .expect("new_session");
+        mgr.new_session("other", std::path::Path::new("/tmp"), None, Some((80, 24)))
+            .expect("new_session");
+        mgr.respawn_with("lead", "sleep 60").expect("respawn");
+        let lead = mgr.lead_pane("lead").expect("lead").expect("a pane");
+
+        let split = mgr
+            .cmd()
+            .args([
+                "split-window",
+                "-t",
+                "lead",
+                "sh",
+                "-c",
+                "sleep 0.3; exit 3",
+            ])
+            .output()
+            .expect("split-window");
+        assert!(split.status.success(), "split-window failed");
+        let active = mgr
+            .cmd()
+            .args(["display-message", "-p", "-t", "lead", "#{pane_id}"])
+            .output()
+            .expect("display-message");
+        let helper = String::from_utf8_lossy(&active.stdout).trim().to_string();
+        assert_ne!(helper, lead, "the helper must be the active pane");
+        assert_eq!(mgr.lead_pane("lead").expect("lead"), Some(lead.clone()));
+        let leads = mgr.lead_panes().expect("lead_panes");
+        assert_eq!(leads.len(), 2, "one row per session: {leads:?}");
+        assert_eq!(leads["lead"], lead, "the active helper is not the lead");
+        assert_eq!(
+            Some(leads["other"].clone()),
+            mgr.lead_pane("other").expect("other")
+        );
+        // The screen reader reads the lead pane too, keyed by session, and
+        // a session that is not there neither answers nor cuts the batch.
+        let titled = mgr
+            .cmd()
+            .args(["select-pane", "-t", &helper, "-T", "RAUM_HELPER_TITLE"])
+            .output()
+            .expect("select-pane -T");
+        assert!(titled.status.success());
+        let screens = mgr
+            .capture_screens(&["gone", "lead", "other"])
+            .expect("capture_screens");
+        assert!(!screens.contains_key("gone"));
+        assert!(screens.contains_key("other"), "{screens:?}");
+        assert_ne!(
+            screens["lead"].title, "RAUM_HELPER_TITLE",
+            "read the helper pane"
+        );
+        assert_eq!(
+            mgr.lead_pane(&helper).expect("pane id"),
+            Some(helper.clone())
+        );
+        assert_eq!(
+            mgr.seed_target("lead")
+                .expect("seed")
+                .expect("session")
+                .pane_id,
+            lead
+        );
+
+        // The helper dies (remain-on-exit keeps it, dead, in the window).
+        assert!(
+            wait_until(|| {
+                let out = mgr
+                    .cmd()
+                    .args(["display-message", "-p", "-t", &helper, "#{pane_dead}"])
+                    .output()
+                    .expect("display-message");
+                String::from_utf8_lossy(&out.stdout).trim() == "1"
+            }),
+            "the helper pane never exited"
+        );
+        assert_eq!(mgr.check_pane_dead("lead").expect("probe"), None);
+        let polled = TmuxManager::with_socket(mgr.socket.clone()).check_pane_dead_polled("lead");
+        assert!(
+            matches!(polled, Ok(None)),
+            "helper death leaked: {polled:?}"
+        );
+        assert_eq!(mgr.check_panes_dead_all().expect("all")["lead"], None);
+        let launch = mgr.pane_launch("lead").expect("launch");
+        assert!(
+            !launch.dead && launch.start_command.contains("sleep 60"),
+            "{launch:?}"
+        );
+        let ctx = mgr.pane_context_all().expect("pane_context_all");
+        assert_eq!(ctx.len(), 2, "the helper added a row: {ctx:?}");
+        assert_eq!(
+            ctx["lead"].current_command,
+            mgr.pane_context("lead").expect("context").current_command
+        );
+
+        // The lead's own death: `respawn_with` replaces the lead pane's
+        // process (not the active helper's), and its exit is reported.
+        mgr.respawn_with("lead", "exit 7").expect("respawn lead");
+        assert!(
+            wait_until(|| mgr.check_pane_dead("lead").ok().flatten() == Some(7)),
+            "the lead pane's death was not reported: {:?}",
+            mgr.check_pane_dead("lead")
+        );
+        let polled = TmuxManager::with_socket(mgr.socket.clone()).check_pane_dead_polled("lead");
+        assert!(
+            matches!(polled, Ok(Some(7))),
+            "poll missed the lead's death: {polled:?}"
+        );
+        assert_eq!(mgr.check_pane_dead("other").expect("other"), None);
+    }
+
+    #[test]
+    fn the_lowest_pane_id_leads_each_session() {
+        assert_eq!(lead_row("%12\tb\n%3\ta\n%7\tc\n"), Some(("%3", "a")));
+        assert_eq!(lead_row("%4\n"), Some(("%4", "")));
+        assert_eq!(lead_row("\t\n"), None);
+        assert_eq!(lead_row(""), None);
+        let rows = lead_rows_per_session("s\t%9\thelper\ns\t%2\tlead\nt\t%5\tonly\nbad\n");
+        let mut rows: Vec<&str> = rows.lines().collect();
+        rows.sort_unstable();
+        assert_eq!(rows, ["lead", "only"]);
+        // Pane ids compare as numbers, not text.
+        assert_eq!(lead_row("%10\tten\n%9\tnine\n"), Some(("%9", "nine")));
+        let target = parse_seed_listing("%8\t1\t10\t5\t0\n%2\t0\t80\t24\t42\nctl\t1\ntty\t0\n")
+            .expect("target");
+        assert_eq!(target.pane_id, "%2");
+        assert!(!target.alternate_on);
+        assert_eq!(
+            (target.width, target.height, target.history_size),
+            (80, 24, 42)
+        );
+        assert_eq!(target.control_clients, ["ctl"]);
+        assert!(is_pane_id("%3") && !is_pane_id("%") && !is_pane_id("raum-x"));
+    }
+
+    #[test]
+    fn lead_panes_of_a_cold_server_is_empty() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mgr = TmuxManager::with_socket(format!("raum-cold-{}-{nanos}", std::process::id()));
+        assert!(mgr.lead_panes().expect("cold server").is_empty());
     }
 
     /// Kills the test's server however the test ends, so a failed assertion
@@ -3576,6 +3953,99 @@ mod seed_tests {
         fn drop(&mut self) {
             let _ = self.0.kill_server();
         }
+    }
+
+    #[test]
+    fn pending_capture_decodes_tmux_octal_form() {
+        assert_eq!(decode_capture_octal(b"\\033[3\n"), b"\x1b[3".to_vec());
+        assert_eq!(decode_capture_octal(b"\n"), Vec::<u8>::new());
+        assert_eq!(decode_capture_octal(b""), Vec::<u8>::new());
+        // A backslash (as `\134` or `\\`), é as two octal bytes, plain
+        // text, a lone trailing backslash.
+        assert_eq!(
+            decode_capture_octal(b"\\033]0;a\\134b\\\\c\\303\\251 plain\\\n"),
+            "\x1b]0;a\\b\\c\u{e9} plain\\".as_bytes().to_vec()
+        );
+        let mut out = b"modes\nrow\n@@m@@\n\\033]0;ti\n".to_vec();
+        assert_eq!(take_pending(&mut out, "@@m@@"), Some(b"\x1b]0;ti".to_vec()));
+        assert_eq!(out, b"modes\nrow\n");
+        // Only a whole marker line counts; none is `None`, `out` untouched.
+        let mut out = b"x@@m@@\nrow\n".to_vec();
+        assert_eq!(take_pending(&mut out, "@@m@@"), None);
+        assert_eq!(out, b"x@@m@@\nrow\n");
+        // Behind a chunked capture's own markers: only the pending part goes.
+        let mut out = b"modes\n@@c@@\nprobe\n@@c@@\nchunk\n@@p@@\n\\033[3\n".to_vec();
+        assert_eq!(take_pending(&mut out, "@@p@@"), Some(b"\x1b[3".to_vec()));
+        assert_eq!(out, b"modes\n@@c@@\nprobe\n@@c@@\nchunk\n");
+        // An empty pending is the bare line break.
+        let mut out = b"modes\n@@p@@\n\n".to_vec();
+        assert_eq!(take_pending(&mut out, "@@p@@"), Some(Vec::new()));
+    }
+
+    /// A program that stopped mid escape sequence: every seed capture
+    /// carries the bytes tmux holds back, decoded, and nothing else
+    /// changes in what it captured.
+    #[test]
+    fn every_seed_capture_carries_the_pending_bytes() {
+        let Some(server) = TestServer::start("pending") else {
+            return;
+        };
+        let pane = server.run(
+            "pending",
+            "seq 1 60; printf 'RAUM_SEEN\\n'; printf 'tail\\033[3'; sleep 30",
+            1000,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let seed = server.0.capture_seed(&pane, 100, &[]).expect("seed");
+            if seed.pending == b"\x1b[3" {
+                let text = String::from_utf8_lossy(&seed.content);
+                assert!(
+                    text.contains("RAUM_SEEN") && text.contains("tail"),
+                    "{text:?}"
+                );
+                assert!(!text.contains("@@raum-seed"), "marker leaked: {text:?}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending never seen: {:?}",
+                seed.pending
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let target = server
+            .0
+            .seed_target("pending")
+            .expect("lookup")
+            .expect("session");
+        let window = server
+            .0
+            .capture_seed_window(&pane, 100, target.history_size, &[])
+            .expect("window");
+        assert_eq!(window.pending, b"\x1b[3");
+        // Chunked (the history in several captures with markers of its own).
+        let chunked = server
+            .0
+            .capture_seed_window_chunked(&pane, 100, target.history_size, &[], 10)
+            .expect("chunked");
+        assert_eq!(chunked.pending, b"\x1b[3");
+        // The same rows; the join adds its escape-state resets at the seams.
+        let seamless =
+            String::from_utf8_lossy(&chunked.content).replace("\x1b[0m\x1b]8;;\x1b\\", "");
+        assert_eq!(seamless, String::from_utf8_lossy(&window.content));
+        assert!(String::from_utf8_lossy(&window.content).contains("RAUM_SEEN"));
+        let alternate = server
+            .0
+            .capture_seed_alternate(&pane, 100, target.history_size, &[])
+            .expect("alternate");
+        assert_eq!(alternate.pending, b"\x1b[3");
+
+        // Nothing pending: empty.
+        let calm = server.run("calm", "printf 'calm\\n'; sleep 30", 1000);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let seed = server.0.capture_seed(&calm, 100, &[]).expect("seed");
+        assert!(seed.pending.is_empty(), "{:?}", seed.pending);
     }
 
     /// The `nNNNNNNN` row numbers in a capture.

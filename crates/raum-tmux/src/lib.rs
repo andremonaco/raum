@@ -18,7 +18,8 @@ pub use bounded::{
 };
 pub use coalescer::{FLUSH_BYTES, MAX_HOLD_MS, QUIET_MS, StreamCoalescer};
 pub use control::{
-    ControlBridgeError, ControlBridgeHandle, DataSink, ExitSink, attach_via_control,
+    ControlBridgeError, ControlBridgeHandle, DataSink, ExitSink, attach_lead_via_control,
+    attach_via_control,
 };
 pub use manager::{
     PLACEHOLDER_COMMAND, PaneContext, PaneLaunch, PanePrompt, PaneScreen, RAUM_TMUX_SOCKET,

@@ -779,6 +779,26 @@ fn codex_id_lookup_picks_rollout_by_filename_suffix() {
     );
 }
 
+/// A rollout raum cannot see is "unknown", not "not interactive": the app
+/// then decides by the pane's screen instead of dropping the turn end.
+#[test]
+fn a_rollout_outside_the_visible_codex_home_is_unknown() {
+    let home = tempdir().unwrap();
+    let id = "00000000-0000-4000-8000-000000000001";
+    assert_eq!(codex_rollout_path_for_id(home.path(), id), None);
+    let day = home.path().join("sessions/2026/12/03");
+    fs::create_dir_all(&day).unwrap();
+    let path = day.join(format!("rollout-2026-12-03T10-00-00-{id}.jsonl"));
+    let meta = serde_json::json!({
+        "type": "session_meta",
+        "payload": { "id": id, "source": "cli" }
+    });
+    fs::write(&path, format!("{meta}\n")).unwrap();
+    let found = codex_rollout_path_for_id(home.path(), id);
+    assert_eq!(found.as_deref(), Some(path.as_path()));
+    assert!(found.is_some_and(|p| rollout_is_interactive(&p, id)));
+}
+
 #[test]
 fn codex_notify_may_only_bind_the_exact_interactive_rollout() {
     let dir = tempdir().unwrap();

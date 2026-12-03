@@ -39,7 +39,6 @@ pub(super) const PANE_CONTEXT_IDLE_REFRESH_MS: u64 = 5_000;
 // `commands::terminal` so `lib.rs`, `agent_hydrate.rs`, `worktree.rs`,
 // `project.rs`, and `state.rs` keep resolving without edits.
 pub(crate) use background::spawn_background;
-pub use background::terminal_spawn_background;
 pub(crate) use entry::emit_terminal_session_upserted;
 pub use external::terminal_open_external;
 pub(crate) use helpers::now_unix_millis;
@@ -65,9 +64,6 @@ pub use spawn::terminal_spawn;
 // `commands::terminal::<name>`, which makes Tauri's `generate_handler!` macro
 // look up `commands::terminal::__cmd__<name>` — so the dispatcher modules
 // must be re-exported from this `mod.rs` alongside their public function.
-#[doc(hidden)]
-pub use background::__cmd__terminal_spawn_background;
-pub use background::__tauri_command_name_terminal_spawn_background;
 #[doc(hidden)]
 pub use external::__cmd__terminal_open_external;
 #[doc(hidden)]

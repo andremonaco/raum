@@ -28,7 +28,7 @@ use raum_core::doppel::deps::{
     parse_requirements, resolve,
 };
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
-use raum_core::doppel::headless::SCRUBBED_ENV;
+use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::{
     ActiveSession, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
@@ -153,8 +153,13 @@ impl Trigger {
 
 #[derive(Debug)]
 struct BeatPoll {
+    /// Sent once the watches are polled (see [`DoppelService::mark_polled`]);
+    /// closed when the beat ends.
     finished: broadcast::Sender<()>,
     requested_look: bool,
+    /// The watches are polled; what is left of the beat (studies, scouts,
+    /// a reflection) is background upkeep a requested look need not wait for.
+    polled: bool,
 }
 
 impl BeatPoll {
@@ -162,6 +167,66 @@ impl BeatPoll {
         Self {
             finished: broadcast::channel(1).0,
             requested_look,
+            polled: false,
+        }
+    }
+}
+
+/// How a requested look joins the heartbeat of its project.
+#[derive(Debug)]
+enum BeatJoin {
+    /// No beat in flight: the caller polls itself and holds the slot.
+    Own(BeatSlot),
+    /// A beat is polling: wait for it to finish polling.
+    Wait(broadcast::Receiver<()>),
+    /// A beat in flight has polled already: look right away.
+    Ready,
+}
+
+/// A project's entry in `beating`, removed when this is dropped — however
+/// the beat ends, a panic included — so the project keeps beating and a
+/// "Look now" waiting on it is released.
+#[derive(Debug)]
+struct BeatSlot {
+    inner: Arc<Inner>,
+    slug: String,
+    released: bool,
+}
+
+impl BeatSlot {
+    /// Take `slug`'s place in `beating`. `None` when it is beating already,
+    /// or when `limit` beats run already.
+    fn claim(inner: &Arc<Inner>, slug: &str, requested_look: bool, limit: usize) -> Option<Self> {
+        let mut beating = inner.beating.lock().ok()?;
+        if beating.len() >= limit || beating.contains_key(slug) {
+            return None;
+        }
+        beating.insert(slug.to_string(), BeatPoll::new(requested_look));
+        Some(Self {
+            inner: inner.clone(),
+            slug: slug.to_string(),
+            released: false,
+        })
+    }
+
+    /// End the beat; returns its bookkeeping (whether a look was asked for
+    /// meanwhile).
+    fn release(mut self) -> Option<BeatPoll> {
+        self.released = true;
+        self.inner
+            .beating
+            .lock()
+            .ok()
+            .and_then(|mut beating| beating.remove(&self.slug))
+    }
+}
+
+impl Drop for BeatSlot {
+    fn drop(&mut self) {
+        if !self.released {
+            if let Ok(mut beating) = self.inner.beating.lock() {
+                beating.remove(&self.slug);
+            }
         }
     }
 }
@@ -304,6 +369,43 @@ impl DoppelService {
         }
     }
 
+    /// A project was removed. Its Doppel data stays, recorded under the
+    /// checkout it belonged to, so that registering that checkout again
+    /// takes it over ([`Self::adopt_removed`]).
+    pub fn project_removed(&self, slug: &str, root: &Path) {
+        let _io = self.inner.io.lock();
+        if let Err(e) = self
+            .store
+            .note_removed(slug, &canonical_root(root), now_ms())
+        {
+            warn!(project = slug, error = %e, "doppel: recording a removed project failed");
+        }
+    }
+
+    /// A project is being registered as `slug` at `root`: take over the
+    /// Doppel data of the most recently removed registration of the same
+    /// checkout (never of one still `registered`). Called before the
+    /// project is written, so no heartbeat can start the new slug's data
+    /// first. A late run of the removed project writes under the old slug,
+    /// which the store then refuses. Returns the slug adopted from.
+    pub fn adopt_removed(&self, slug: &str, root: &Path, registered: &[String]) -> Option<String> {
+        let _io = self.inner.io.lock();
+        match self
+            .store
+            .adopt_removed(&canonical_root(root), slug, registered)
+        {
+            Ok(Some(old)) => {
+                info!(project = slug, from = %old, "doppel: took over a removed project's data");
+                Some(old)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                warn!(project = slug, error = %e, "doppel: taking over a removed project's data failed");
+                None
+            }
+        }
+    }
+
     /// Current ledger with time-driven housekeeping applied (not persisted —
     /// the next mutation writes it).
     pub fn ledger(&self, slug: &str) -> Ledger {
@@ -337,6 +439,9 @@ impl DoppelService {
         if changed {
             if let Err(e) = self.store.save_ledger(slug, &ledger) {
                 warn!(error = %e, project = slug, "doppel: ledger save failed");
+                // The instruction was not kept: announcing it would be
+                // untrue, and the next mutation would announce it again.
+                return changed;
             }
         }
         for rule in learned {
@@ -459,9 +564,14 @@ impl DoppelService {
         let mut journal = true;
         let changed = self.mutate(&slug, |ledger, now| {
             journal = !ledger.is_muted(WATCH_SESSIONS) && !cfg.is_muted(WATCH_SESSIONS);
-            ledger.activity.record_turn(now);
-            ledger.note_prompt(&session.session_id, Some(update.harness), &update.text, now);
-            // Activity always changed, so the ledger is always saved.
+            note_session_prompt(
+                ledger,
+                &session.session_id,
+                Some(update.harness),
+                &update.text,
+                now,
+            );
+            // Saved even when only the prompt was noted.
             true
         });
         if journal {
@@ -506,7 +616,7 @@ impl DoppelService {
         let mut muted = false;
         let changed = self.mutate(&slug, |ledger, now| {
             muted = ledger.is_muted(WATCH_SESSIONS) || cfg.is_muted(WATCH_SESSIONS);
-            ledger.activity.record_turn(now);
+            note_session_turn(ledger, &session.session_id, now);
             let mut changed = true;
             if let Some(tokens) = tokens {
                 for item in ledger.items.iter_mut().filter(|i| {
@@ -604,27 +714,14 @@ impl DoppelService {
             .await
             .unwrap_or_default();
         for (slug, root, cfg) in due {
-            let started = self.inner.beating.lock().is_ok_and(|mut beating| {
-                if beating.len() >= MAX_PARALLEL_BEATS || beating.contains_key(&slug) {
-                    return false;
-                }
-                beating.insert(slug.clone(), BeatPoll::new(false));
-                true
-            });
-            if !started {
+            let Some(slot) = BeatSlot::claim(&self.inner, &slug, false, MAX_PARALLEL_BEATS) else {
                 continue;
-            }
+            };
             let (svc, handle) = (self.clone(), app.clone());
             tauri::async_runtime::spawn(async move {
                 svc.beat(&handle, &slug, &root, &cfg, Trigger::Background)
                     .await;
-                let look = svc
-                    .inner
-                    .beating
-                    .lock()
-                    .ok()
-                    .and_then(|mut beating| beating.remove(&slug))
-                    .is_some_and(|poll| !poll.requested_look);
+                let look = slot.release().is_some_and(|poll| !poll.requested_look);
                 // A request arriving mid-poll takes over triage with its
                 // own trigger. Otherwise offer a normal background look.
                 if look && let Err(skip) = svc.run(&handle, &slug, Trigger::Background).await {
@@ -750,29 +847,67 @@ impl DoppelService {
         if trigger == Trigger::FirstLook && (cfg.paused || self.ledger(slug).paused) {
             return Err(RunSkip::Paused);
         }
-        let pending_poll = {
-            let mut beating = self.inner.beating.lock().map_err(|_| RunSkip::Disabled)?;
-            if let Some(poll) = beating.get_mut(slug) {
-                if poll.requested_look {
-                    return Err(RunSkip::AlreadyRunning);
-                }
-                poll.requested_look = true;
-                Some(poll.finished.subscribe())
-            } else {
-                beating.insert(slug.to_string(), BeatPoll::new(true));
-                None
+        match self.join_beat(slug)? {
+            BeatJoin::Own(slot) => {
+                self.beat(app, slug, root, cfg, trigger).await;
+                drop(slot);
             }
-        };
-        if let Some(mut pending_poll) = pending_poll {
-            // Removing the poll from the map closes the channel.
-            let _ = pending_poll.recv().await;
-        } else {
-            self.beat(app, slug, root, cfg, trigger).await;
-            if let Ok(mut beating) = self.inner.beating.lock() {
-                beating.remove(slug);
+            // Woken once the beat has polled, or by the channel closing
+            // when the beat ends.
+            BeatJoin::Wait(mut polled) => {
+                let _ = polled.recv().await;
+            }
+            BeatJoin::Ready => {}
+        }
+        // A reflection, a study pass or a background look may hold the
+        // project: the requested look follows it, as a chat turn does.
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        loop {
+            match self.run(app, slug, trigger).await {
+                Err(RunSkip::AlreadyRunning) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
+                other => return other,
             }
         }
-        self.run(app, slug, trigger).await
+    }
+
+    /// Join `slug`'s heartbeat for a requested look: own a new beat, wait
+    /// for the one in flight to finish polling, or go ahead because it has.
+    /// A beat in flight then leaves the look to the caller.
+    fn join_beat(&self, slug: &str) -> Result<BeatJoin, RunSkip> {
+        if let Some(slot) = BeatSlot::claim(&self.inner, slug, true, usize::MAX) {
+            return Ok(BeatJoin::Own(slot));
+        }
+        let mut beating = self.inner.beating.lock().map_err(|_| RunSkip::Disabled)?;
+        let Some(poll) = beating.get_mut(slug) else {
+            // Ended between the two looks at the map: nothing to wait for.
+            return Ok(BeatJoin::Ready);
+        };
+        if poll.requested_look {
+            return Err(RunSkip::AlreadyRunning);
+        }
+        poll.requested_look = true;
+        Ok(if poll.polled {
+            BeatJoin::Ready
+        } else {
+            BeatJoin::Wait(poll.finished.subscribe())
+        })
+    }
+
+    /// The beat of `slug` has polled its watches: a look waiting for it may
+    /// start. Returns whether one was asked for — the beat then leaves the
+    /// project's run lock to it instead of reflecting.
+    fn mark_polled(&self, slug: &str) -> bool {
+        let Ok(mut beating) = self.inner.beating.lock() else {
+            return false;
+        };
+        let Some(poll) = beating.get_mut(slug) else {
+            return false;
+        };
+        poll.polled = true;
+        let _ = poll.finished.send(());
+        poll.requested_look
     }
 
     /// Run one headless job and take note of what it says about the
@@ -948,12 +1083,8 @@ impl DoppelService {
         // what "handled" means, and the user hears about it.
         if before.awaits_fix_pr() {
             // The branches fixes were started on, whatever their prefix.
-            let branches: Vec<String> = before
-                .items
-                .iter()
-                .filter_map(|i| i.fix_branch.clone())
-                .collect();
-            if let Some(prs) = watch::fix_prs(root, &branches).await {
+            let (branches, legacy) = awaited_fix_branches(&before);
+            if let Some(prs) = watch::fix_prs(root, &branches, legacy).await {
                 let mut told = Vec::new();
                 self.mutate(slug, |ledger, now| {
                     for (id, event) in ledger.note_fix_prs(&prs, now) {
@@ -974,10 +1105,13 @@ impl DoppelService {
         let mut cleared = Vec::new();
         let mut ideas_due = false;
         self.mutate(slug, |ledger, now| {
-            let collected: Vec<&str> = report.collected.iter().map(String::as_str).collect();
-            (fresh, cleared) = ledger.reconcile_facts(&collected, &report.facts, now);
+            (fresh, cleared) = reconcile_report(ledger, &report, now);
             ledger.last_beat_ms = now;
-            for watch in &report.collected {
+            for watch in report
+                .collected
+                .iter()
+                .chain(report.judged.iter().map(|(watch, _)| watch))
+            {
                 ledger.checked_at_ms.insert(watch.clone(), now);
             }
             ledger.blind = report.blind.iter().cloned().collect();
@@ -1167,6 +1301,10 @@ impl DoppelService {
             }
         }
 
+        // Polled: a look the user asked for meanwhile goes ahead now rather
+        // than after the upkeep below (scouts alone can take minutes).
+        let look_requested = self.mark_polled(slug);
+
         // Get to know the project: in full once, then a weekly refresh (a
         // day after a failure). Queued, one project at a time app-wide, so
         // it never holds this beat up. Throttled in memory as well: if the
@@ -1187,7 +1325,9 @@ impl DoppelService {
         }
 
         // Think over how its reports were taken once enough verdicts are in.
+        // Not while a requested look needs the run lock: next beat.
         if scheduled
+            && !look_requested
             && self.ledger(slug).reflection_due(now_ms())
             && !self.backing_off(cfg, observer)
         {
@@ -1231,14 +1371,19 @@ impl DoppelService {
     pub(super) fn may_auto_fix(&self, slug: &str, item_id: &str) -> bool {
         let ledger = self.ledger(slug);
         let since = now_ms().saturating_sub(DAY_MS);
-        let in_flight = ledger
-            .items
-            .iter()
-            .any(|i| i.dispatched && i.status == ItemStatus::Claimed);
+        // In flight until its pull request is settled: a session that
+        // finished its turn (landed) with the pull request still open is
+        // the one fix this project has going.
+        let in_flight = ledger.items.iter().any(|i| {
+            i.dispatched
+                && (matches!(i.status, ItemStatus::Claimed | ItemStatus::Landed)
+                    || i.pr.as_ref().is_some_and(|pr| pr.state == "open"))
+        });
+        // Started today — not merely touched today.
         let today = ledger
             .items
             .iter()
-            .filter(|i| i.dispatched && i.updated_at_ms >= since)
+            .filter(|i| i.dispatched && i.dispatched_at_ms >= since)
             .count();
         // Decided by what the look was shown, not by the label the model
         // put on the item: a look that read an issue can be talked into
@@ -1910,7 +2055,11 @@ impl DoppelService {
                 .or_else(|| default_observer_model(harness)),
             name: project.name,
             root: project.root_path,
-            observe_auto: cfg.observe == Autonomy::Auto,
+            // The infra pass reads committed files — written by whoever can
+            // get a change into the repository, like a `.raum.toml` watch —
+            // so a probe it derives waits for the user's OK even with
+            // `observe = "auto"`, and the summary says so.
+            observe_auto: false,
             chats_since_ms: match scope {
                 HydrationScope::Full => 0,
                 HydrationScope::Refresh => ledger.knowledge.hydration.finished_at_ms,
@@ -2354,15 +2503,20 @@ impl DoppelService {
         // Instructions meant for every project go to `config.toml`, and
         // nothing may be added from a watch that is switched off everywhere.
         let checked_root = plan.job.spec.reads_repo.then(|| plan.job.spec.cwd.clone());
+        let outside_input = plan.outside_input;
         let result = result.map(|mut out| {
+            // Only a chat turn may record instructions at all (see
+            // `allow_rules`); from a steered one none is stored.
+            if outside_input && trigger == Trigger::Chat {
+                drop_tainted_rules(&mut out.ops);
+            }
             let state: tauri::State<'_, AppHandleState> = app.state();
             apply_global_ops(&state, &mut out.ops, trigger == Trigger::Chat);
             // A look that could read the repository has to have pointed at
             // files that exist.
             if let Some(root) = &checked_root {
-                let invented = raum_core::doppel::verify_evidence(&mut out.ops, |path| {
-                    file_lines(&root.join(path))
-                });
+                let invented =
+                    raum_core::doppel::verify_evidence(&mut out.ops, |path| file_lines(root, path));
                 if invented > 0 {
                     info!(
                         project = slug,
@@ -2384,21 +2538,26 @@ impl DoppelService {
             duration_ms: started.elapsed().as_millis() as u64,
             ..RunRecord::default()
         };
-        let limits = LedgerLimits {
-            max_open: plan.max_open,
-            allow_rules: trigger == Trigger::Chat,
-            // A probe proposed by a look that read outside text waits for
-            // the user even when probes are otherwise run unasked.
-            observe_auto: plan.observe == Autonomy::Auto && !plan.outside_input,
-            allow_lessons: false,
-            outside_input: plan.outside_input,
-        };
+        let (max_open, outside_input) = (plan.max_open, plan.outside_input);
+        // A probe proposed by a look that read outside text waits for the
+        // user even when probes are otherwise run unasked.
+        let observe_auto = plan.observe == Autonomy::Auto && !plan.outside_input;
+        // A look may claim an item only for a session that exists.
+        let live_sessions = plan.live_sessions.clone();
         let cursor = plan.journal_cursor;
         let skipped_facts = plan.fact_keys.clone();
         let stages = plan.source_stages.clone();
         let (svc, owned) = (self.clone(), slug.to_string());
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             let mut outcome = Outcome::default();
+            let limits = LedgerLimits {
+                max_open,
+                allow_rules: trigger == Trigger::Chat,
+                observe_auto,
+                allow_lessons: false,
+                outside_input,
+                live_sessions: &live_sessions,
+            };
             svc.mutate(&owned, |ledger, now| {
                 match result {
                     Ok(out) => {
@@ -2559,20 +2718,13 @@ impl DoppelService {
         );
         let (svc, handle, owned, target) =
             (self.clone(), app.clone(), slug.to_string(), what.clone());
-        let job = tauri::async_runtime::spawn_blocking(move || {
+        let (job, cap) = tauri::async_runtime::spawn_blocking(move || {
             svc.plan_research(&handle, &owned, &target, manual)
         })
         .await
         .map_err(|_| RunSkip::UnknownProject)??;
 
-        if !self
-            .inner
-            .researching
-            .lock()
-            .is_ok_and(|mut r| r.insert(key.clone()))
-        {
-            return Err(RunSkip::AlreadyRunning);
-        }
+        self.reserve_research(&key, cap)?;
         let (kind, about) = match &what {
             Research::Item(id) => (ActivityKind::Researching, Some(id.as_str())),
             Research::Ideas => (ActivityKind::Ideas, None),
@@ -2582,7 +2734,11 @@ impl DoppelService {
         let started = Instant::now();
         let (result, usage) = match self.exec(&job, RESEARCH_TIMEOUT).await {
             Ok((stdout, last)) => (
-                parse_research(job.harness, &stdout, last.as_deref()).map(|(report, _)| report),
+                // It read the project (and, Codex, without the credential
+                // files denied): redacted before it reaches the thread, the
+                // card, the journal and from there a fix session's prompt.
+                parse_research(job.harness, &stdout, last.as_deref())
+                    .map(|(report, _)| redact_text(&report)),
                 RunUsage::parse(job.harness, &stdout),
             ),
             Err(e) => (Err(e), RunUsage::default()),
@@ -2862,11 +3018,15 @@ impl DoppelService {
                 scratch,
             },
             max_open: cfg.max_open as usize,
+            live_sessions: live_session_ids(&sessions, slug),
             journal_cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
             fact_keys: shown().filter_map(|e| e.key.clone()).collect(),
             // Built-ins by the registry; a custom watch unless the user vouched
             // for it in their own config; a routine from `.raum.toml`.
+            // A committed DOPPEL.md speaks with the authority of the
+            // `.raum.toml` instructions, and is written the same way.
             outside_input: !cfg.repo_instructions.is_empty()
+                || !playbook.trim().is_empty()
                 || shown().any(|e| {
                     e.kind == JournalKind::Fact
                         && raum_core::doppel::sources::outside_written(&e.session, &cfg)
@@ -2882,13 +3042,39 @@ impl DoppelService {
         })
     }
 
+    /// Mark `key` as being investigated. `cap`: the daily budget of
+    /// stronger-agent runs an investigation Doppel starts on its own keeps
+    /// to. Investigations still running count against it — they are
+    /// recorded only when they finish, and several looks can escalate
+    /// while one runs for its fifteen minutes.
+    fn reserve_research(&self, key: &(String, String), cap: Option<usize>) -> Result<(), RunSkip> {
+        let mut researching = self
+            .inner
+            .researching
+            .lock()
+            .map_err(|_| RunSkip::AlreadyRunning)?;
+        if researching.contains(key) {
+            return Err(RunSkip::AlreadyRunning);
+        }
+        if let Some(cap) = cap {
+            let in_flight = researching.iter().filter(|(s, _)| *s == key.0).count();
+            if runs_today(&self.ledger(&key.0), true) + in_flight >= cap {
+                return Err(RunSkip::DailyCap);
+            }
+        }
+        researching.insert(key.clone());
+        Ok(())
+    }
+
+    /// The run for an investigation, and the daily cap it keeps to (`None`:
+    /// the user asked, no cap).
     fn plan_research<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         slug: &str,
         what: &Research,
         manual: bool,
-    ) -> Result<Job, RunSkip> {
+    ) -> Result<(Job, Option<usize>), RunSkip> {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let (cfg, project) = {
             let store = state.config_store.lock().map_err(|_| RunSkip::Disabled)?;
@@ -2900,7 +3086,9 @@ impl DoppelService {
                 .ok_or(RunSkip::UnknownProject)?;
             (cfg, project)
         };
-        if !cfg.enabled {
+        // Switched off — here, or by the project's own settings, which the
+        // inbox's button does not know about — even a click does not run.
+        if !cfg.enabled || cfg.research == Autonomy::Off {
             return Err(RunSkip::Disabled);
         }
         let ledger = self.ledger(slug);
@@ -2951,11 +3139,14 @@ impl DoppelService {
             &scratch,
         )
         .ok_or(RunSkip::NoHarness)?;
-        Ok(Job {
-            harness,
-            spec,
-            scratch,
-        })
+        Ok((
+            Job {
+                harness,
+                spec,
+                scratch,
+            },
+            (!manual).then_some(cfg.daily_strong_cap as usize),
+        ))
     }
 }
 
@@ -3241,6 +3432,9 @@ struct Job {
 struct RunPlan {
     job: Job,
     max_open: usize,
+    /// The project's agent sessions (not shells): the only ones a look may
+    /// claim an item for.
+    live_sessions: Vec<String>,
     journal_cursor: u64,
     /// The look is shown text written outside the project.
     outside_input: bool,
@@ -3259,6 +3453,50 @@ struct Outcome {
     escalation: Option<raum_core::doppel::Escalation>,
     reply: Option<String>,
     error: Option<String>,
+}
+
+/// A chat turn may record standing instructions, but one that was shown
+/// text anyone can write (an issue, a stranger's pull request, a committed
+/// DOPPEL.md) can be talked into them — and any instruction can make
+/// Doppel do less: switch a watch off, stop raising a kind of thing, drop
+/// an instruction the user gave. From such a turn none is stored. The
+/// reply says which were held back and where the user adds them by hand
+/// (the instruction box and the watch switches in the inbox), so nothing
+/// that mutes or relaxes is saved without the user having done it.
+fn drop_tainted_rules(ops: &mut DoppelOps) {
+    let mut held: Vec<String> = Vec::new();
+    ops.ops.retain(|op| {
+        let kind = op.op.trim().to_ascii_lowercase();
+        if kind != "rule" && kind != "unrule" {
+            return true;
+        }
+        let what = match (kind.as_str(), op.watch.as_deref(), op.note.as_deref()) {
+            ("unrule", ..) => "removing an instruction".to_string(),
+            (_, Some(watch), _) if !watch.trim().is_empty() => {
+                format!("stop watching `{}`", watch.trim())
+            }
+            (_, _, Some(note)) if !note.trim().is_empty() => {
+                let note: String = note.trim().chars().take(120).collect();
+                format!("\u{201c}{note}\u{201d}")
+            }
+            _ => "an instruction".to_string(),
+        };
+        held.push(what);
+        false
+    });
+    if held.is_empty() {
+        return;
+    }
+    let note = format!(
+        "I did not save {} from this turn: it read text from outside the team, \
+         and that must not change what I watch. If you want it, add it yourself \
+         under instructions or the watch switches in the inbox.",
+        held.join("; ")
+    );
+    ops.reply = Some(match ops.reply.take().filter(|r| !r.trim().is_empty()) {
+        Some(reply) => format!("{reply}\n\n{note}"),
+        None => note,
+    });
 }
 
 /// Take what is not the project ledger's business out of a triage answer:
@@ -3470,13 +3708,29 @@ async fn run_probe(root: &Path, probe: &Probe) -> Option<ProbeResult> {
     })
 }
 
-/// Line count of a regular file under a size worth counting; `None` when
-/// it does not exist. A directory counts as one line: pointing at one is
-/// fine, a line number into it is not.
-fn file_lines(path: &Path) -> Option<usize> {
-    let meta = std::fs::metadata(path).ok()?;
+/// Line count of the regular file `rel` under `root`, when it is worth
+/// counting; `None` when it does not exist. A directory counts as one line:
+/// pointing at one is fine, a line number into it is not.
+///
+/// `rel` is what a model wrote as evidence — after reading text anyone can
+/// write. Only a relative path inside the project is followed, and only a
+/// regular file is read: `/dev/zero:1` or a FIFO would otherwise be read
+/// without end.
+fn file_lines(root: &Path, rel: &str) -> Option<usize> {
+    let rel = Path::new(rel);
+    if !rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let path = root.join(rel);
+    let meta = std::fs::metadata(&path).ok()?;
     if meta.is_dir() {
         return Some(1);
+    }
+    if !meta.is_file() {
+        return None;
     }
     if meta.len() > 8 * 1024 * 1024 {
         return Some(usize::MAX);
@@ -3596,6 +3850,103 @@ fn session_tokens<R: Runtime>(
     })
 }
 
+/// Reconcile a beat's standing facts with the ledger: new and changed
+/// facts are returned to journal, and facts that are over are cleared — for
+/// a watch that saw everything, any fact it no longer reports; for one that
+/// saw only part ([`watch::WatchReport::judged`]), only the keys it could
+/// judge. Everything else keeps its last known state.
+fn reconcile_report(
+    ledger: &mut Ledger,
+    report: &watch::WatchReport,
+    now: u64,
+) -> (Vec<raum_core::doppel::Fact>, Vec<String>) {
+    let collected: Vec<&str> = report.collected.iter().map(String::as_str).collect();
+    let (fresh, mut cleared) = ledger.reconcile_facts(&collected, &report.facts, now);
+    for (watch, keys) in &report.judged {
+        let over: Vec<String> = keys
+            .iter()
+            .filter(|key| key.split(':').next() == Some(watch.as_str()))
+            .filter(|key| ledger.facts.contains_key(*key))
+            .filter(|key| !report.facts.iter().any(|f| &f.key == *key))
+            .cloned()
+            .collect();
+        for key in over {
+            ledger.facts.remove(&key);
+            ledger.end_occurrence(&key);
+            cleared.push(key);
+        }
+    }
+    (fresh, cleared)
+}
+
+/// Fix branches whose pull request is still to come or still open, newest
+/// fix first and at most [`MAX_FIX_LOOKUPS`] (one `gh` call each per
+/// beat), and whether a fix that is awaited has no recorded branch (started
+/// before branches were recorded, or a session started from the card).
+fn awaited_fix_branches(ledger: &Ledger) -> (Vec<String>, bool) {
+    let mut awaiting: Vec<&raum_core::doppel::DoppelItem> = ledger
+        .items
+        .iter()
+        .filter(|i| {
+            i.dispatched
+                && i.pr.as_ref().is_none_or(|pr| pr.state == "open")
+                && (i.status.is_live() || i.status == ItemStatus::Done)
+        })
+        .collect();
+    awaiting.sort_by_key(|i| std::cmp::Reverse(i.dispatched_at_ms));
+    let legacy = awaiting.iter().any(|i| i.fix_branch.is_none());
+    let mut branches: Vec<String> = Vec::new();
+    for branch in awaiting.iter().filter_map(|i| i.fix_branch.as_ref()) {
+        if !branches.contains(branch) && branches.len() < MAX_FIX_LOOKUPS {
+            branches.push(branch.clone());
+        }
+    }
+    (branches, legacy)
+}
+
+/// The identity of a checkout for adopting a removed project's data: its
+/// canonical path, or the path as given when it cannot be resolved (the
+/// checkout is gone).
+fn canonical_root(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Fix branches looked up on GitHub per heartbeat, at most.
+const MAX_FIX_LOOKUPS: usize = 8;
+
+/// A prompt was submitted in `session`: claim what its `doppel:<id>`
+/// markers name, and count it as the developer working unless the session
+/// is a fix Doppel started on its own. Checked after the claim, so the
+/// launch prompt of such a fix does not count either.
+fn note_session_prompt(
+    ledger: &mut Ledger,
+    session: &str,
+    harness: Option<AgentKind>,
+    text: &str,
+    now: u64,
+) {
+    ledger.note_prompt(session, harness, text, now);
+    note_session_turn(ledger, session, now);
+}
+
+/// A turn happened in `session`: the developer is working, unless it is a
+/// fix Doppel started on its own.
+fn note_session_turn(ledger: &mut Ledger, session: &str, now: u64) {
+    if !started_on_its_own(ledger, session) {
+        ledger.activity.record_turn(now);
+    }
+}
+
+/// `session` is a fix Doppel started on its own. Its turns are not the
+/// developer working: they must not keep a quiet project's tempo active
+/// (and with it Doppel's own effort up) for a day and a half.
+fn started_on_its_own(ledger: &Ledger, session: &str) -> bool {
+    ledger
+        .items
+        .iter()
+        .any(|i| i.dispatched && i.dispatch_auto && i.claimed_by.as_deref() == Some(session))
+}
+
 /// A background triage look — what the look gap and the look budget are
 /// about. Studies, research scouts, stronger-agent runs and looks the user
 /// asked for are not.
@@ -3612,7 +3963,7 @@ fn runs_today(ledger: &Ledger, strong: bool) -> usize {
         .count()
 }
 
-fn skip_text(skip: RunSkip) -> &'static str {
+pub(super) fn skip_text(skip: RunSkip) -> &'static str {
     match skip {
         RunSkip::Disabled => "Doppel is off",
         RunSkip::Paused => "paused for this project",
@@ -3671,14 +4022,16 @@ async fn execute_in(job: &Job, timeout: Duration) -> Result<(String, Option<Stri
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     for var in SCRUBBED_ENV {
         cmd.env_remove(var);
     }
-    let mut child = cmd
+    let mut child = super::process::in_own_group(&mut cmd)
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", spec.program))?;
+    // A timeout, or the run being dropped (the app quitting), kills the
+    // harness and every tool it started.
+    let mut group = super::process::GroupKill::new(&child);
     // Feed the prompt from its own task: a harness that stalls before
     // draining stdin (startup prompt, blocked on its own output) must not
     // hold this function past the timeout below. Dropping `stdin` at the end
@@ -3688,34 +4041,42 @@ async fn execute_in(job: &Job, timeout: Duration) -> Result<(String, Option<Stri
             let _ = stdin.write_all(input.as_bytes()).await;
         });
     }
-    // `kill_on_drop` reaps the child when the timeout drops the future.
     let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| format!("timed out after {}s", timeout.as_secs()))?
         .map_err(|e| format!("wait: {e}"))?;
+    group.disarm();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let last_message = match &spec.last_message_file {
         Some(path) => tokio::fs::read_to_string(path).await.ok(),
         None => None,
     };
-    if !output.status.success() && stdout.trim().is_empty() && last_message.is_none() {
+    let answered = !stdout.trim().is_empty()
+        || last_message
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+    if !answered {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("no output");
-        return Err(format!(
-            "{} exited with {}: {detail}",
-            spec.program,
-            output
-                .status
-                .code()
-                .map_or("signal".to_string(), |c| c.to_string()),
-        )
-        .chars()
-        .take(300)
-        .collect());
+        let detail = stderr.lines().rev().find(|l| !l.trim().is_empty());
+        // A wrapper script (OpenCode's node launcher) can exit 0 when the
+        // real binary was killed: nothing said and nothing answered is not
+        // a run that worked.
+        let error = match (output.status.success(), detail) {
+            (false, detail) => format!(
+                "{} {}: {}",
+                spec.program,
+                describe_exit(output.status),
+                detail.unwrap_or("no output")
+            ),
+            (true, Some(detail)) => {
+                format!("{} answered nothing: {detail}", spec.program)
+            }
+            (true, None) => format!(
+                "{} exited without any output (was it killed?)",
+                spec.program
+            ),
+        };
+        return Err(error.chars().take(300).collect());
     }
     Ok((stdout, last_message))
 }
@@ -3796,6 +4157,16 @@ fn project_session_working(
             && session.kind != AgentKind::Shell
             && state_for(&session.session_id).or(session.last_state) == Some(AgentState::Working)
     })
+}
+
+/// The project's tracked agent sessions (never a shell): the only sessions
+/// a look may claim an item for, so a made-up id cannot hide an item.
+fn live_session_ids(sessions: &[TrackedSession], slug: &str) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|s| s.project_slug.as_deref() == Some(slug) && s.kind != AgentKind::Shell)
+        .map(|s| s.session_id.clone())
+        .collect()
 }
 
 fn active_session(s: &TrackedSession) -> ActiveSession {
@@ -3957,6 +4328,56 @@ mod tests {
     }
 
     #[test]
+    fn a_look_claims_items_only_for_the_projects_live_agent_sessions() {
+        use raum_core::doppel::{DoppelItem, DoppelOp};
+        let session = |id: &str, project: &str, kind: &str| -> TrackedSession {
+            serde_json::from_value(serde_json::json!({
+                "session_id": id,
+                "project_slug": project,
+                "kind": kind,
+                "created_at_unix_ms": 1,
+            }))
+            .unwrap()
+        };
+        let sessions = [
+            session("raum-codex-1", "mine", "codex"),
+            session("raum-shell-2", "mine", "shell"),
+            session("raum-claude-3", "other", "claude-code"),
+        ];
+        let live = live_session_ids(&sessions, "mine");
+        assert_eq!(live, vec!["raum-codex-1".to_string()]);
+
+        let claim = |session: &str| DoppelOps {
+            ops: vec![DoppelOp {
+                op: "claim".into(),
+                id: Some("aa0001".into()),
+                session: Some(session.into()),
+                ..DoppelOp::default()
+            }],
+            ..DoppelOps::default()
+        };
+        let limits = LedgerLimits {
+            live_sessions: &live,
+            ..LedgerLimits::default()
+        };
+        let open = || Ledger {
+            items: vec![DoppelItem {
+                id: "aa0001".into(),
+                ..DoppelItem::default()
+            }],
+            ..Ledger::default()
+        };
+        for made_up in ["raum-shell-2", "raum-claude-3", "raum-codex-99"] {
+            let mut ledger = open();
+            ledger.apply_ops(&claim(made_up), limits, 5);
+            assert_eq!(ledger.items[0].status, ItemStatus::Open, "{made_up}");
+        }
+        let mut ledger = open();
+        ledger.apply_ops(&claim("raum-codex-1"), limits, 5);
+        assert_eq!(ledger.items[0].status, ItemStatus::Claimed);
+    }
+
+    #[test]
     fn a_working_session_defers_only_its_own_project() {
         let session = serde_json::from_value(serde_json::json!({
             "session_id": "worker",
@@ -4010,6 +4431,49 @@ mod tests {
     }
 
     #[test]
+    fn an_instruction_that_could_not_be_saved_is_not_announced() {
+        use raum_core::doppel::{DismissReason, DoppelOp};
+        let dir = tempfile::tempdir().unwrap();
+        // Doppel's directory cannot be created (a file is in the way): the
+        // ledger is unreadable, so saving over it is refused.
+        let root = dir.path().join("doppel");
+        std::fs::write(&root, "").unwrap();
+        let svc = DoppelService::with_root(&root);
+        let limits = LedgerLimits {
+            max_open: 10,
+            ..LedgerLimits::default()
+        };
+        svc.mutate("p", |ledger, now| {
+            // Fixed by the time the announcement would be written.
+            std::fs::remove_file(&root).unwrap();
+            for n in 0..3 {
+                let ops = DoppelOps {
+                    ops: vec![DoppelOp {
+                        op: "add".into(),
+                        title: Some(format!("Idea {n}")),
+                        why: Some("w".into()),
+                        evidence: Some(vec!["README.md:1".into()]),
+                        watch: Some(WATCH_IDEAS.into()),
+                        ..DoppelOp::default()
+                    }],
+                    ..DoppelOps::default()
+                };
+                ledger.apply_ops(&ops, limits, now + n);
+            }
+            let ids: Vec<String> = ledger.items.iter().map(|i| i.id.clone()).collect();
+            for id in &ids {
+                ledger.dismiss(id, DismissReason::NotWanted, now);
+            }
+            true
+        });
+        assert!(svc.ledger("p").rules.is_empty(), "nothing was saved");
+        assert!(
+            svc.thread("p", 10).is_empty(),
+            "a rule that was not kept is not announced"
+        );
+    }
+
+    #[test]
     fn mutate_persists_only_on_change_and_serialises_access() {
         let dir = tempfile::tempdir().unwrap();
         let svc = DoppelService::with_root(dir.path());
@@ -4019,6 +4483,292 @@ mod tests {
             true
         }));
         assert!(svc.ledger("p").paused);
+    }
+
+    #[test]
+    fn investigations_in_flight_count_against_the_daily_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let key = |id: &str| ("p".to_string(), id.to_string());
+        svc.mutate("p", |l, now| {
+            l.record_run(RunRecord {
+                at_ms: now,
+                strong: true,
+                ..RunRecord::default()
+            });
+            true
+        });
+        // One finished today, cap three: one more may start beside it...
+        assert_eq!(svc.reserve_research(&key("aa0001"), Some(3)), Ok(()));
+        assert_eq!(
+            svc.reserve_research(&key("aa0001"), Some(3)),
+            Err(RunSkip::AlreadyRunning)
+        );
+        assert_eq!(svc.reserve_research(&key("aa0002"), Some(3)), Ok(()));
+        // ...but not a third while the two still run and are unrecorded.
+        assert_eq!(
+            svc.reserve_research(&key("aa0003"), Some(3)),
+            Err(RunSkip::DailyCap)
+        );
+        // Another project's investigations are not this one's budget.
+        assert_eq!(
+            svc.reserve_research(&("q".to_string(), "aa0003".to_string()), Some(1)),
+            Ok(())
+        );
+        // What the user asks for has no cap.
+        assert_eq!(svc.reserve_research(&key("aa0003"), None), Ok(()));
+    }
+
+    #[test]
+    fn a_requested_look_waits_only_for_the_polling_and_never_for_a_dead_beat() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        // A heartbeat is polling: the request waits, and a second one is
+        // told a look is coming already.
+        let slot = BeatSlot::claim(&svc.inner, "p", false, MAX_PARALLEL_BEATS).unwrap();
+        let BeatJoin::Wait(mut polled) = svc.join_beat("p").unwrap() else {
+            panic!("a polling beat is waited for");
+        };
+        assert!(matches!(svc.join_beat("p"), Err(RunSkip::AlreadyRunning)));
+        // Polled: the waiter is released before the beat's upkeep, and the
+        // beat knows to leave the run lock to it.
+        assert!(svc.mark_polled("p"));
+        assert!(polled.try_recv().is_ok());
+        // The beat hands the look over.
+        assert!(slot.release().is_some_and(|poll| poll.requested_look));
+        assert!(svc.inner.beating.lock().unwrap().is_empty());
+
+        // A beat that has polled lets a request go ahead at once.
+        let slot = BeatSlot::claim(&svc.inner, "p", false, MAX_PARALLEL_BEATS).unwrap();
+        assert!(!svc.mark_polled("p"), "nobody asked yet");
+        assert!(matches!(svc.join_beat("p"), Ok(BeatJoin::Ready)));
+
+        // However a beat ends — a panic included — its slot is given up:
+        // the project beats again and a waiter is released.
+        drop(slot);
+        let BeatJoin::Own(own) = svc.join_beat("p").unwrap() else {
+            panic!("no beat in flight: the request polls itself");
+        };
+        let mut waiter = svc.inner.beating.lock().unwrap()["p"].finished.subscribe();
+        drop(own);
+        assert!(svc.inner.beating.lock().unwrap().is_empty());
+        assert!(matches!(
+            waiter.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        // The heartbeat keeps to its parallel limit.
+        let _a = BeatSlot::claim(&svc.inner, "a", false, 2).unwrap();
+        let _b = BeatSlot::claim(&svc.inner, "b", false, 2).unwrap();
+        assert!(BeatSlot::claim(&svc.inner, "c", false, 2).is_none());
+    }
+
+    #[test]
+    fn a_steered_chat_turn_cannot_silence_what_matters_or_undo_instructions() {
+        use raum_core::doppel::DoppelOp;
+        let op = |kind: &str, watch: Option<&str>, mode: Option<&str>| DoppelOp {
+            op: kind.into(),
+            id: Some("r1".into()),
+            note: Some("note".into()),
+            watch: watch.map(str::to_string),
+            mode: mode.map(str::to_string),
+            ..DoppelOp::default()
+        };
+        let mut ops = DoppelOps {
+            reply: Some("ok".into()),
+            ops: vec![
+                op("rule", None, None),
+                op("rule", Some(WATCH_DEPENDABOT_PRS), None),
+                op("rule", Some("security_alerts"), None),
+                op("rule", Some(WATCH_SESSIONS), None),
+                op("rule", None, Some("global")),
+                op(" Unrule", None, None),
+                op("add", None, None),
+            ],
+        };
+        drop_tainted_rules(&mut ops);
+        let kept: Vec<_> = ops.ops.iter().map(|o| o.op.as_str()).collect();
+        assert_eq!(kept, vec!["add"], "no instruction is stored unconfirmed");
+        let reply = ops.reply.unwrap();
+        assert!(reply.starts_with("ok\n\nI did not save "), "{reply}");
+        assert!(reply.contains("stop watching `security_alerts`"), "{reply}");
+        assert!(reply.contains("removing an instruction"), "{reply}");
+        // Nothing held back: the reply is left alone.
+        let mut clean = DoppelOps {
+            reply: Some("ok".into()),
+            ops: vec![op("add", None, None)],
+        };
+        drop_tainted_rules(&mut clean);
+        assert_eq!(clean.reply.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn a_workflow_missing_from_the_ci_window_keeps_its_last_state() {
+        use raum_core::doppel::Fact;
+        let failing = |workflow: &str| Fact {
+            key: format!("ci:{workflow}"),
+            watch: "ci".into(),
+            summary: format!("workflow `{workflow}` is failing on `main`"),
+            detail: String::new(),
+        };
+        let mut ledger = Ledger::default();
+        let first = watch::WatchReport {
+            collected: vec!["ci".into()],
+            facts: vec![failing("nightly"), failing("lint")],
+            ..watch::WatchReport::default()
+        };
+        reconcile_report(&mut ledger, &first, 1);
+        // Busy day: nightly has no run in the window, lint went green.
+        let busy = watch::WatchReport {
+            judged: vec![("ci".into(), vec!["ci:lint".into(), "ci:ci".into()])],
+            ..watch::WatchReport::default()
+        };
+        let (fresh, cleared) = reconcile_report(&mut ledger, &busy, 2);
+        assert!(fresh.is_empty());
+        assert_eq!(cleared, vec!["ci:lint".to_string()]);
+        assert!(
+            ledger.facts.contains_key("ci:nightly"),
+            "unknown, not cleared"
+        );
+        // Nightly shows up again, green: now it is over.
+        let later = watch::WatchReport {
+            judged: vec![("ci".into(), vec!["ci:nightly".into()])],
+            ..watch::WatchReport::default()
+        };
+        assert_eq!(
+            reconcile_report(&mut ledger, &later, 3).1,
+            vec!["ci:nightly"]
+        );
+        assert!(ledger.facts.is_empty());
+    }
+
+    #[test]
+    fn only_fixes_still_waiting_for_their_pull_request_are_looked_up() {
+        use raum_core::doppel::{DoppelItem, FixPr};
+        let fix = |id: &str, branch: Option<&str>, at: u64, status, pr: Option<&str>| DoppelItem {
+            id: id.into(),
+            dispatched: true,
+            dispatched_at_ms: at,
+            status,
+            fix_branch: branch.map(str::to_string),
+            pr: pr.map(|state| FixPr {
+                number: 1,
+                state: state.into(),
+                ..FixPr::default()
+            }),
+            ..DoppelItem::default()
+        };
+        let mut ledger = Ledger {
+            items: vec![
+                fix("a", Some("doppel/a"), 1, ItemStatus::Claimed, None),
+                fix("b", Some("doppel/b"), 3, ItemStatus::Landed, Some("open")),
+                // Settled: merged, or closed and the card dismissed.
+                fix("c", Some("doppel/c"), 4, ItemStatus::Done, Some("merged")),
+                fix("d", Some("doppel/d"), 5, ItemStatus::Dismissed, None),
+                // The same branch twice is asked about once.
+                fix("e", Some("doppel/a"), 2, ItemStatus::Claimed, None),
+            ],
+            ..Ledger::default()
+        };
+        assert_eq!(
+            awaited_fix_branches(&ledger),
+            (vec!["doppel/b".to_string(), "doppel/a".to_string()], false)
+        );
+        // A fix without a recorded branch needs the window scan.
+        ledger
+            .items
+            .push(fix("f", None, 6, ItemStatus::Claimed, None));
+        assert!(awaited_fix_branches(&ledger).1);
+        // Bounded per beat, newest first.
+        ledger.items = (0..20)
+            .map(|n| {
+                fix(
+                    &format!("x{n}"),
+                    Some(&format!("doppel/x{n}")),
+                    n,
+                    ItemStatus::Claimed,
+                    None,
+                )
+            })
+            .collect();
+        let (branches, _) = awaited_fix_branches(&ledger);
+        assert_eq!(branches.len(), MAX_FIX_LOOKUPS);
+        assert_eq!(branches[0], "doppel/x19");
+    }
+
+    #[test]
+    fn doppels_own_fix_sessions_do_not_count_as_the_developer_working() {
+        use raum_core::doppel::DoppelItem;
+        let mut ledger = Ledger {
+            items: vec![
+                DoppelItem {
+                    dispatched: true,
+                    dispatch_auto: true,
+                    claimed_by: Some("raum-codex-1".into()),
+                    ..DoppelItem::default()
+                },
+                DoppelItem {
+                    dispatched: true,
+                    claimed_by: Some("raum-claude-2".into()),
+                    ..DoppelItem::default()
+                },
+                // Started on its own, its session not bound yet.
+                DoppelItem {
+                    id: "ab12cd".into(),
+                    dispatched: true,
+                    dispatch_auto: true,
+                    ..DoppelItem::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        assert!(started_on_its_own(&ledger, "raum-codex-1"));
+        assert!(
+            !started_on_its_own(&ledger, "raum-claude-2"),
+            "started from the card by the user"
+        );
+        assert!(!started_on_its_own(&ledger, "raum-shell-3"));
+
+        let day = 20_000 * DAY_MS;
+        let turns = |ledger: &Ledger| ledger.activity.turns_by_day.values().sum::<u32>();
+        // Doppel's own fix: neither its turns nor its prompts count, not
+        // even the launch prompt that binds its session to the item.
+        note_session_turn(&mut ledger, "raum-codex-1", day);
+        note_session_prompt(&mut ledger, "raum-codex-1", None, "go on", day);
+        note_session_prompt(
+            &mut ledger,
+            "raum-codex-9",
+            Some(AgentKind::Codex),
+            "Fix it. doppel:ab12cd",
+            day,
+        );
+        assert_eq!(ledger.items[2].claimed_by.as_deref(), Some("raum-codex-9"));
+        note_session_turn(&mut ledger, "raum-codex-9", day + 1);
+        assert_eq!(turns(&ledger), 0);
+        assert_eq!(ledger.activity.last_turn_ms, 0);
+        // The developer's sessions do, a fix they started included.
+        note_session_prompt(&mut ledger, "raum-claude-2", None, "and the tests", day + 2);
+        note_session_turn(&mut ledger, "raum-shell-3", day + 3);
+        assert_eq!(turns(&ledger), 2);
+        assert_eq!(ledger.activity.last_turn_ms, day + 3);
+    }
+
+    #[test]
+    fn evidence_is_counted_only_in_regular_files_inside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "a\nb\nc\n").unwrap();
+        assert_eq!(file_lines(root, "src/lib.rs"), Some(3));
+        assert_eq!(file_lines(root, "src"), Some(1));
+        assert_eq!(file_lines(root, "src/missing.rs"), None);
+        // A pointer a model wrote — maybe after reading an issue — is never
+        // followed out of the project, or into something without an end.
+        assert_eq!(file_lines(root, "/dev/zero"), None);
+        assert_eq!(file_lines(root, "/etc/hosts"), None);
+        assert_eq!(file_lines(root, "../outside.rs"), None);
+        assert_eq!(file_lines(root, "src/../src/lib.rs"), None);
+        std::os::unix::fs::symlink("/dev/zero", root.join("zero.rs")).unwrap();
+        assert_eq!(file_lines(root, "zero.rs"), None);
     }
 
     /// Live round trip against a real harness CLI: one triage turn that has
@@ -4811,6 +5561,80 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    #[tokio::test]
+    async fn a_harness_that_dies_or_answers_nothing_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &str| Job {
+            harness: AgentKind::OpenCode,
+            scratch: dir.path().to_path_buf(),
+            spec: HeadlessSpec {
+                program: "sh",
+                args: vec!["-c".into(), script.into()],
+                stdin: None,
+                cwd: dir.path().to_path_buf(),
+                env: Vec::new(),
+                files: Vec::new(),
+                last_message_file: None,
+                reads_repo: false,
+                model: String::new(),
+            },
+        };
+        let timeout = Duration::from_secs(5);
+        // Refused by the system (a bad code signature): killed outright.
+        let err = execute(&run("kill -9 $$"), timeout).await.unwrap_err();
+        assert!(err.contains("killed by the system"), "{err}");
+        // A launcher that hides the kill behind exit 0.
+        let err = execute(&run("exit 0"), timeout).await.unwrap_err();
+        assert!(err.contains("without any output"), "{err}");
+        let err = execute(&run("echo 'no model configured' >&2"), timeout)
+            .await
+            .unwrap_err();
+        assert!(
+            err.ends_with("answered nothing: no model configured"),
+            "{err}"
+        );
+        assert_eq!(
+            execute(&run("echo '{}'"), timeout).await.unwrap().0.trim(),
+            "{}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_run_takes_the_tools_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("tool.pid");
+        let job = Job {
+            harness: AgentKind::ClaudeCode,
+            scratch: dir.path().to_path_buf(),
+            spec: HeadlessSpec {
+                program: "sh",
+                // A "harness" that starts a long tool and waits for it.
+                args: vec![
+                    "-c".into(),
+                    format!("sleep 60 & echo $! > '{}'; wait", pidfile.display()),
+                ],
+                stdin: None,
+                cwd: dir.path().to_path_buf(),
+                env: Vec::new(),
+                files: Vec::new(),
+                last_message_file: None,
+                reads_repo: false,
+                model: String::new(),
+            },
+        };
+        let err = execute(&job, Duration::from_millis(500)).await.unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            super::super::process::gone_soon(pid),
+            "the tool outlived the harness"
+        );
+    }
+
     #[test]
     fn dependencies_are_ranked_by_how_many_source_files_use_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -5088,22 +5912,53 @@ mod tests {
         svc.mutate("p", |ledger, now| {
             let first = ledger.item_mut("plain0").unwrap();
             first.dispatched = true;
+            first.dispatched_at_ms = now;
             first.status = ItemStatus::Claimed;
             first.updated_at_ms = now;
             true
         });
         assert!(!svc.may_auto_fix("p", "plain1"));
+        // Its session finished the turn, its pull request is still open:
+        // still the one fix in flight.
+        svc.mutate("p", |ledger, _| {
+            let first = ledger.item_mut("plain0").unwrap();
+            first.status = ItemStatus::Landed;
+            first.pr = Some(raum_core::doppel::FixPr {
+                number: 1,
+                state: "open".into(),
+                ..raum_core::doppel::FixPr::default()
+            });
+            true
+        });
+        assert!(!svc.may_auto_fix("p", "plain1"), "landed, PR open");
 
-        // It landed; a second one today is fine, a third is not.
+        // Merged: a second one today is fine...
+        svc.mutate("p", |ledger, _| {
+            let first = ledger.item_mut("plain0").unwrap();
+            first.status = ItemStatus::Done;
+            first.pr.as_mut().unwrap().state = "merged".into();
+            true
+        });
+        assert!(svc.may_auto_fix("p", "plain1"));
+        // ...a third is not.
         svc.mutate("p", |ledger, now| {
-            ledger.item_mut("plain0").unwrap().status = ItemStatus::Landed;
             let second = ledger.item_mut("issue0").unwrap();
             second.dispatched = true;
+            second.dispatched_at_ms = now;
             second.status = ItemStatus::Done;
-            second.updated_at_ms = now;
             true
         });
         assert!(!svc.may_auto_fix("p", "plain1"), "two already today");
+        // Touching an old fix's card today does not make it today's.
+        svc.mutate("p", |ledger, now| {
+            for id in ["plain0", "issue0"] {
+                let it = ledger.item_mut(id).unwrap();
+                it.dispatched_at_ms = now - 2 * DAY_MS;
+                it.updated_at_ms = now;
+            }
+            true
+        });
+        assert!(svc.may_auto_fix("p", "plain1"));
     }
 
     #[test]

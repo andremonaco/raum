@@ -49,7 +49,8 @@ pub const HEADLESS_SUBCOMMANDS: [&str; 3] = ["worktree", "gate", "session"];
 ///
 ///   * `raum worktree …` lets an agent inside a raum pane create a worktree
 ///     (`raum worktree create <branch>`) using the user's stored settings.
-///   * `raum gate …` tells it where the pull-request review gate stands.
+///   * `raum gate …` tells it where the review gate stands; `raum gate gh`
+///     is what raum's `gh` wrapper runs ([`crate::gh_wrapper`]).
 ///   * `raum session …` lets it read or message another agent session by
 ///     reference (`raum session show raum://codex/<id>`).
 ///
@@ -59,6 +60,16 @@ pub const HEADLESS_SUBCOMMANDS: [&str; 3] = ["worktree", "gate", "session"];
 /// surfaces, not internal flags. Keep [`HEADLESS_SUBCOMMANDS`] and the PATH
 /// shims in sync: the shims run exactly these in the foreground.)
 pub fn dispatch_subcommand() {
+    // `raum gate gh …` is raum's `gh` wrapper in a pane: its arguments are
+    // whatever the caller gave `gh`, not necessarily UTF-8, so they are read
+    // raw (`std::env::args` would panic) and handed on untouched.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let [first, second, rest @ ..] = raw.as_slice()
+        && first == "gate"
+        && second == "gh"
+    {
+        std::process::exit(crate::gh_wrapper::run(rest));
+    }
     let mut args = std::env::args().skip(1);
     if let Some(first) = args.next() {
         if first == "worktree" {

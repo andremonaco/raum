@@ -9,6 +9,7 @@
 
 pub mod briefing;
 pub mod dispatch;
+mod process;
 pub mod reach;
 pub mod service;
 pub mod watch;
@@ -19,13 +20,11 @@ use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
 };
 use raum_core::doppel::Tempo;
-use raum_core::doppel::harness::harness_for;
 use raum_core::doppel::sources::{SourceState, SourceView};
 use raum_core::doppel::{
     DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, ProbeStatus, Rule, RunRecord,
     ThreadMessage, ThreadRole, default_observer_model,
 };
-use raum_core::harness::ModelOverride;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -167,16 +166,6 @@ pub struct ProjectDoppel {
     /// `.raum.toml` asked for and may not do).
     #[serde(flatten)]
     pub overlay: OverlayReport,
-}
-
-/// What the frontend needs to open a worktree + harness pane for an item.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FixPlan {
-    pub branch: String,
-    pub prompt: String,
-    pub harness: AgentKind,
-    pub model: Option<ModelOverride>,
 }
 
 fn doppel_config(state: &AppHandleState) -> Result<DoppelConfig, String> {
@@ -541,42 +530,6 @@ pub fn doppel_set_enabled<R: Runtime>(
     Ok(())
 }
 
-/// Pin the observer harness (`None` → project default / first installed).
-#[tauri::command(async)]
-pub fn doppel_set_harness<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppHandleState>,
-    harness: Option<AgentKind>,
-) -> Result<(), String> {
-    {
-        let store = state.config_store.lock().map_err(|e| e.to_string())?;
-        let mut cfg = store.read_config().map_err(|e| e.to_string())?;
-        cfg.doppel.harness = harness.filter(|k| harness_for(*k).is_some());
-        store.write_config(&cfg).map_err(|e| e.to_string())?;
-    }
-    notify(&app, "");
-    Ok(())
-}
-
-/// Pin (or clear with `None`) the observer model for `harness`.
-#[tauri::command(async)]
-pub fn doppel_set_model<R: Runtime>(
-    app: AppHandle<R>,
-    state: State<'_, AppHandleState>,
-    harness: AgentKind,
-    model: Option<ModelOverride>,
-) -> Result<(), String> {
-    {
-        let store = state.config_store.lock().map_err(|e| e.to_string())?;
-        let mut cfg = store.read_config().map_err(|e| e.to_string())?;
-        cfg.doppel
-            .set_model(harness, model.filter(|m| !m.model.trim().is_empty()));
-        store.write_config(&cfg).map_err(|e| e.to_string())?;
-    }
-    notify(&app, "");
-    Ok(())
-}
-
 #[tauri::command(async)]
 pub fn doppel_set_paused<R: Runtime>(
     app: AppHandle<R>,
@@ -807,39 +760,26 @@ pub async fn doppel_research<R: Runtime>(
     );
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let what = Research::Item(id);
+        let what = Research::Item(id.clone());
         if let Err(skip) = svc.research(&handle, &project_slug, what, true).await {
             tracing::debug!(?skip, "doppel: manual research did not start");
+            // The thread already says it was asked for; say that it did not
+            // happen instead of leaving the card waiting for a report.
+            if skip != RunSkip::AlreadyRunning {
+                svc.post(
+                    &project_slug,
+                    ThreadRole::Event,
+                    &format!(
+                        "The investigation did not start ({}).",
+                        service::skip_text(skip)
+                    ),
+                    Some(&id),
+                );
+                notify(&handle, &project_slug);
+            }
         }
     });
     Ok(())
-}
-
-/// Branch, prompt, harness and model for fixing an item in its own worktree.
-/// Superseded by `dispatch::doppel_fix`, which does the whole start in the
-/// backend; kept for callers that still start the session themselves.
-#[tauri::command(async)]
-pub fn doppel_fix_plan(
-    state: State<'_, AppHandleState>,
-    svc: State<'_, DoppelService>,
-    project_slug: String,
-    id: String,
-) -> Result<FixPlan, String> {
-    let (cfg, _) = project_doppel_config(&state, &project_slug);
-    let harness = service::resolve_strong_harness(&cfg, project_default(&state, &project_slug));
-    let job = dispatch::plan_fix(
-        &svc.ledger(&project_slug),
-        &id,
-        harness,
-        &cfg,
-        service::now_ms(),
-    )?;
-    Ok(FixPlan {
-        branch: job.branch,
-        prompt: job.prompt,
-        harness: job.harness,
-        model: job.model,
-    })
 }
 
 /// Allow, deny or re-propose one probe.
@@ -964,26 +904,6 @@ pub fn doppel_global_rule_remove<R: Runtime>(
     })?;
     notify(&app, "");
     Ok(())
-}
-
-/// A fix Doppel dispatched on its own could not be started: say so in the
-/// thread instead of leaving the item silently open.
-#[tauri::command(async)]
-pub fn doppel_dispatch_failed<R: Runtime>(
-    app: AppHandle<R>,
-    svc: State<'_, DoppelService>,
-    project_slug: String,
-    id: String,
-    error: String,
-) {
-    let error: String = error.chars().take(200).collect();
-    svc.post(
-        &project_slug,
-        ThreadRole::Event,
-        &format!("Could not start the fix: {error}"),
-        Some(&id),
-    );
-    notify(&app, &project_slug);
 }
 
 /// Update only the preferences the user edited in Settings.

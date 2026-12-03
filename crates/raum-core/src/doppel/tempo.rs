@@ -48,11 +48,32 @@ pub struct Activity {
 impl Activity {
     /// A prompt was submitted or a turn finished.
     pub fn record_turn(&mut self, now_ms: u64) {
+        self.clamp_future(now_ms);
         self.last_turn_ms = self.last_turn_ms.max(now_ms);
         let today = now_ms / DAY_MS;
         *self.turns_by_day.entry(today).or_insert(0) += 1;
         self.turns_by_day
             .retain(|day, _| today.saturating_sub(*day) < KEEP_DAYS);
+    }
+
+    /// Bring what was recorded while the clock ran ahead back to `now_ms`:
+    /// a turn "tomorrow" would keep the project active, and its day bucket
+    /// count towards the last days, until real time caught up. Returns
+    /// whether anything changed.
+    pub fn clamp_future(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        if self.last_turn_ms > now_ms {
+            self.last_turn_ms = now_ms;
+            changed = true;
+        }
+        let today = now_ms / DAY_MS;
+        if self.turns_by_day.range(today + 1..).next().is_some() {
+            let ahead: u32 = self.turns_by_day.range(today + 1..).map(|(_, n)| *n).sum();
+            self.turns_by_day.retain(|day, _| *day <= today);
+            *self.turns_by_day.entry(today).or_insert(0) += ahead;
+            changed = true;
+        }
+        changed
     }
 
     pub fn turns_since(&self, now_ms: u64, days: u64) -> u32 {
@@ -161,19 +182,28 @@ impl Tempo {
 }
 
 /// Split a daily budget between projects by tempo. Every project keeps at
-/// least `floor` so a quiet one can still raise a security alert.
+/// least `floor` so a quiet one can still raise a security alert, and none
+/// more than `total` (`all` should hold `mine`; when it does not, the share
+/// still stays within the budget). Computed wide: `total` comes from a
+/// hand-editable config.
 pub fn budget_share(total: u32, mine: Tempo, all: &[Tempo], floor: u32) -> u32 {
-    let weights: u32 = all.iter().map(|t| t.weight()).sum();
+    let weights: u64 = all.iter().map(|t| u64::from(t.weight())).sum();
+    let weights = weights.max(u64::from(mine.weight()));
     if weights == 0 {
         return total;
     }
-    (total * mine.weight() / weights).max(floor)
+    let share = u64::from(total) * u64::from(mine.weight()) / weights;
+    u32::try_from(share)
+        .unwrap_or(u32::MAX)
+        .max(floor)
+        .min(total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::doppel::knowledge::{KnownFact, Probe, ProbeStatus};
+    use crate::doppel::model::RunRecord;
 
     const T0: u64 = 400 * DAY_MS;
 
@@ -248,6 +278,41 @@ mod tests {
         assert!(!Tempo::Quiet.runs("ci") && !Tempo::Quiet.runs("dependencies"));
     }
 
+    /// Turns and runs recorded while the clock ran a month ahead: once the
+    /// clock is back, they count as now — a day of activity and of budget,
+    /// not a month.
+    #[test]
+    fn a_clock_that_ran_ahead_does_not_keep_the_project_active() {
+        let ahead = T0 + 30 * DAY_MS;
+        let mut l = Ledger::default();
+        for _ in 0..10 {
+            l.activity.record_turn(ahead);
+        }
+        l.record_run(RunRecord {
+            at_ms: ahead,
+            ..RunRecord::default()
+        });
+        // The clock is set back: the next tick brings it all to now.
+        assert!(l.tick(T0));
+        assert_eq!(l.activity.last_turn_ms, T0);
+        assert_eq!(l.activity.turns_since(T0, 1), 10);
+        assert_eq!(l.runs[0].at_ms, T0);
+        assert!(!l.tick(T0), "nothing left to clamp");
+        // Once those turns leave the last days, the project is no longer
+        // active (instead of for a month), and the run no longer counts
+        // against the day's budget.
+        let later = T0 + 5 * DAY_MS;
+        assert_eq!(l.tempo(later), Tempo::Quiet);
+        assert_eq!(l.runs_since(later - DAY_MS), 0);
+
+        // A new turn after the clock came back also clamps what is stored.
+        let mut a = Activity::default();
+        a.record_turn(ahead);
+        a.record_turn(T0);
+        assert_eq!(a.last_turn_ms, T0);
+        assert!(a.turns_by_day.keys().all(|day| *day <= T0 / DAY_MS));
+    }
+
     #[test]
     fn the_daily_budget_is_split_by_tempo_with_a_floor() {
         let all = [Tempo::Active, Tempo::Production, Tempo::Quiet, Tempo::Quiet];
@@ -257,5 +322,14 @@ mod tests {
         assert_eq!(budget_share(40, Tempo::Quiet, &all, 2), 4);
         assert_eq!(budget_share(10, Tempo::Quiet, &all, 2), 2, "the floor");
         assert_eq!(budget_share(40, Tempo::Active, &[Tempo::Active], 2), 40);
+        // A huge hand-edited cap does not overflow.
+        assert_eq!(
+            budget_share(u32::MAX, Tempo::Active, &[Tempo::Active], 2),
+            u32::MAX
+        );
+        // Missing from the list, or a floor above the cap: never more than
+        // the whole budget.
+        assert_eq!(budget_share(40, Tempo::Active, &[Tempo::Quiet], 2), 40);
+        assert_eq!(budget_share(1, Tempo::Quiet, &all, 3), 1);
     }
 }

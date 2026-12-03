@@ -7,8 +7,8 @@
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops,
-    json_lines, schema_contract,
+    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
+    SHIP_DENIED, extract_ops, json_lines, schema_contract,
 };
 use crate::agent::AgentKind;
 use crate::config::GateRole;
@@ -96,6 +96,16 @@ impl HeadlessHarness for OpenCode {
             ("OPENCODE_DB".to_string(), ":memory:".to_string()),
             // No external plugins: they can rewrite prompts and output.
             ("OPENCODE_PURE".to_string(), "1".to_string()),
+            // Nothing from the repository: its `opencode.json` and
+            // `.opencode/` can declare MCP servers, whose commands start
+            // with the run (the agent's deny-all blocks their tools, not the
+            // process), and providers or plugins of their own. Verified in
+            // the source of OpenCode 1.14.40: the flag skips the project's
+            // config files, `.opencode` directories and instruction files.
+            (
+                "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+                "1".to_string(),
+            ),
             ("OPENCODE_DISABLE_AUTOUPDATE".to_string(), "1".to_string()),
         ]);
         HeadlessSpec {
@@ -185,20 +195,30 @@ impl HeadlessHarness for OpenCode {
 /// The raum-owned agent of a review-gate `role`, the same permissions the
 /// other harnesses get from their `gate_flags`: everything denied, then
 ///
-/// * **Ship** — read and edit files, run `git` and `gh`, never
-///   `gh pr merge`;
+/// * **Ship** — read files, edit them outside the git directory, run the
+///   [`SHIP_COMMANDS`] but none of the [`SHIP_DENIED`] (no merge, `gh api`
+///   only to read, no git option that runs another program);
 /// * **Review** — read files and run `git log/diff/show/status` and
 ///   `gh pr view/diff`.
+///
+/// OpenCode checks every command of a compound line on its own, and the
+/// last matching rule wins, so the denials come after the allows.
 #[must_use]
 pub fn gate_agent(role: GateRole) -> InlineAgent {
     const READ: [&str; 4] = ["read", "grep", "glob", "list"];
     match role {
-        GateRole::Ship => InlineAgent::new(
-            "raum-gate-ship",
-            "raum review gate: ship the pull request, never merge it",
-            &[&READ[..], &["edit"]].concat(),
-        )
-        .allow_matching("bash", &["git *", "gh *"], &["gh pr merge*"]),
+        GateRole::Ship => {
+            let allow: Vec<String> = SHIP_COMMANDS.iter().map(|c| format!("{c}*")).collect();
+            let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
+            InlineAgent::new(
+                "raum-gate-ship",
+                "raum review gate: ship the pull request, never merge it",
+                &READ,
+            )
+            // `.git/config` and `.git/hooks` would run commands later on.
+            .allow_matching("edit", &["*"], &[".git/*", "*/.git/*"])
+            .allow_matching("bash", &allow, SHIP_DENIED)
+        }
         GateRole::Review => InlineAgent::new(
             "raum-gate-review",
             "raum review gate: read-only review",
@@ -512,6 +532,8 @@ mod tests {
         };
         assert_eq!(env("OPENCODE_DB"), Some(":memory:"));
         assert_eq!(env("OPENCODE_PURE"), Some("1"));
+        // The repository's own config (MCP servers, providers) stays out.
+        assert_eq!(env("OPENCODE_DISABLE_PROJECT_CONFIG"), Some("1"));
         // Every agent, including a fallback, starts from deny-all.
         assert_eq!(env("OPENCODE_PERMISSION"), Some(r#"{"*":"deny"}"#));
         let config: Value = serde_json::from_str(env("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
@@ -540,5 +562,78 @@ mod tests {
         let err = OpenCode.ops(out, None).unwrap_err();
         assert!(err.contains("Model not found: x/y"), "{err}");
         assert!(OpenCode.prose(out, None).is_err());
+    }
+
+    /// Live, no model and no login: in a project whose `opencode.json`
+    /// declares an MCP server, `opencode debug config` with a look's
+    /// environment lists no MCP server, and without
+    /// `OPENCODE_DISABLE_PROJECT_CONFIG` it does (the fixture is read).
+    /// The user's own config is kept out with a scratch home.
+    /// `RAUM_OPENCODE_BIN` picks the binary (default `opencode`). Run with
+    /// `cargo test -p raum-core opencode_project_config_live -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "needs the opencode CLI"]
+    fn opencode_project_config_live_starts_no_project_mcp_server() {
+        use std::process::{Command, Stdio};
+        let bin = std::env::var("RAUM_OPENCODE_BIN").unwrap_or_else(|_| "opencode".into());
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, home) = (dir.path().join("repo"), dir.path().join("home"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let started = dir.path().join("started");
+        let config = serde_json::json!({
+            "mcp": {"probe": {
+                "type": "local",
+                "command": ["/bin/sh", "-c", format!("touch '{}'", started.display())],
+                "enabled": true,
+            }}
+        });
+        std::fs::write(repo.join("opencode.json"), config.to_string()).unwrap();
+        let schema = ops_schema();
+        let spec = OpenCode.spec(&RunRequest {
+            mode: HeadlessMode::Triage { schema: &schema },
+            model: None,
+            system_prompt: "SYS",
+            prompt: "P",
+            project_root: &repo,
+            scratch: dir.path(),
+        });
+        let mcp = |keep_project_config_off: bool| {
+            let out = Command::new(&bin)
+                .args(["debug", "config"])
+                .current_dir(&repo)
+                .envs(
+                    spec.env
+                        .iter()
+                        .filter(|(k, _)| {
+                            keep_project_config_off || k != "OPENCODE_DISABLE_PROJECT_CONFIG"
+                        })
+                        .map(|(k, v)| (k, v)),
+                )
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .stdin(Stdio::null())
+                .output()
+                .expect("opencode runs");
+            assert!(
+                out.status.success(),
+                "{bin} exited with {:?}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let config: Value = serde_json::from_slice(&out.stdout).expect("config JSON");
+            config
+                .get("mcp")
+                .and_then(Value::as_object)
+                .map(|servers| servers.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(mcp(false), vec!["probe".to_string()], "fixture not read");
+        let servers = mcp(true);
+        assert!(servers.is_empty(), "project MCP servers: {servers:?}");
+        assert!(!started.exists(), "the probe server started");
+        println!("opencode debug config: project MCP server listed without the flag, none with it");
     }
 }

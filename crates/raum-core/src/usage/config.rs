@@ -109,7 +109,7 @@ impl UsageConfig {
             budgets.sanitize();
         }
         self.prices
-            .retain(|id, p| !id.trim().is_empty() && p.input.is_finite() && p.output.is_finite());
+            .retain(|id, p| !id.trim().is_empty() && p.is_valid());
     }
 }
 
@@ -236,9 +236,21 @@ cache_read = 0.1
         assert_eq!(cfg.codex.daily_usd, None);
         assert_eq!(cfg.codex.weekly_usd, None);
         assert_eq!(cfg.codex.weekly_tokens, Some(10));
+        let price = |input: f64, cache_read: Option<f64>| ModelPrice {
+            input,
+            output: 1.0,
+            cache_read,
+            cache_write: None,
+            cache_write_1h: None,
+        };
+        cfg.prices.insert("ok".into(), price(1.0, Some(0.1)));
+        cfg.prices
+            .insert("nan-cache".into(), price(1.0, Some(f64::NAN)));
+        cfg.prices.insert("negative".into(), price(-2.0, None));
         cfg.warn_percent = 250;
         cfg.claude_probe_minutes = 1;
         cfg.sanitize();
+        assert_eq!(cfg.prices.keys().collect::<Vec<_>>(), ["ok"]);
         assert_eq!(cfg.warn_percent, 100);
         assert_eq!(
             cfg.claude_probe_minutes, 5,

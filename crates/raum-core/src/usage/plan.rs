@@ -253,7 +253,11 @@ pub fn plan_windows(
         let Some(latest) = rs.last().copied() else {
             continue;
         };
-        let prior = prior.get(kind).map(|c| (c.usd_per_percent, c.samples));
+        // A persisted rate of zero would divide every estimate into inf/NaN.
+        let prior = prior
+            .get(kind)
+            .filter(|c| c.usd_per_percent.is_finite() && c.usd_per_percent > 0.0)
+            .map(|c| (c.usd_per_percent, c.samples));
         if let Some(w) = window_for_kind(kind, &rs, latest, spend, coverage_start_ms, now_ms, prior)
         {
             out.push(w);
@@ -579,13 +583,25 @@ mod tests {
                 updated_at_ms: NOW - 3 * H,
             },
         );
-        let w = &plan_windows(&[old], &spend, NOW - week + H, NOW, &prior)[0];
+        let w = &plan_windows(
+            std::slice::from_ref(&old),
+            &spend,
+            NOW - week + H,
+            NOW,
+            &prior,
+        )[0];
         assert_eq!(w.source, ReadingSource::Estimated);
         assert_eq!(w.calibration_samples, 7);
         // $20 since the reset 2 h ago at $4/% = 5 %.
         assert!((w.used_percent - 5.0).abs() < 1e-9, "{}", w.used_percent);
         // Pace: $10 in the last hour = 2.5 %/h.
         assert!((w.burn_percent_per_hour.unwrap() - 2.5).abs() < 1e-9);
+
+        // A zero rate in the persisted log is ignored, not divided by.
+        prior.get_mut("seven_day").unwrap().usd_per_percent = 0.0;
+        for w in plan_windows(&[old], &spend, NOW - week + H, NOW, &prior) {
+            assert!(w.used_percent.is_finite(), "{w:?}");
+        }
     }
 
     #[test]

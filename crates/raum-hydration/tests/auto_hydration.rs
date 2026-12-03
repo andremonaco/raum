@@ -131,3 +131,39 @@ fn a_project_without_settings_gets_runnable_worktrees() {
         "ran"
     );
 }
+
+#[test]
+fn a_hydration_failure_reports_the_worktree_it_left_behind() {
+    let outside = tempfile::tempdir().unwrap();
+    let repo = outside.path().join("proj");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    write(&repo.join("README.md"), "hi");
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let worktree = WorktreeConfig {
+        path_pattern: NESTED_PATH_PATTERN.into(),
+        ..WorktreeConfig::default()
+    };
+    // An explicit rule that escapes the project fails hydration, after
+    // `git worktree add` already ran.
+    let manifest = HydrationManifest {
+        copy: vec!["../escape".into()],
+        ..HydrationManifest::default()
+    };
+    let err = create_worktree(
+        "proj",
+        &repo,
+        &worktree,
+        &manifest,
+        &params("broken"),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(err.worktree_created(), "{err}");
+    assert!(err.message().contains("worktree was created at"), "{err}");
+    assert!(repo.join(".raum/broken").is_dir());
+}

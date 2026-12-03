@@ -332,12 +332,24 @@ fn independent_line(line: &str) -> bool {
     quote.is_none()
 }
 
-/// A transcript supplies input only on its prompt and continuation rows.
+/// A transcript supplies input only on its prompt and continuation rows. The
+/// first prompt sets the block's prompt: output that happens to start with
+/// another prompt glyph (curl's `  % Total    % Received` meter under a
+/// `$ curl …`) is not a command.
 fn transcript_commands(body: &[&str], found: &mut Vec<FoundCommand>) {
     let mut command = None::<String>;
+    let mut prompt = None::<&str>;
     for line in body {
         let line = line.trim_start();
-        if let Some(text) = PROMPTS.iter().find_map(|p| line.strip_prefix(p)) {
+        let text = match prompt {
+            Some(p) => line.strip_prefix(p),
+            None => PROMPTS.iter().find_map(|p| {
+                let text = line.strip_prefix(p)?;
+                prompt = Some(p);
+                Some(text)
+            }),
+        };
+        if let Some(text) = text {
             if let Some(previous) = command.replace(text.to_string()) {
                 found.push((previous, CommandOrigin::Block, ShellDialect::Default));
             }
@@ -623,6 +635,20 @@ mod tests {
         // An untagged block that shows prompts is a transcript too.
         let untagged = "```\n$ npm run build\n> raum@1.0 build\n```";
         assert_eq!(texts(untagged), ["npm run build"]);
+    }
+
+    #[test]
+    fn transcript_output_with_another_prompt_glyph_is_not_a_command() {
+        let reply = "```console\n$ curl -O https://x.example/a.tgz\n  % Total    % Received % Xferd\n100  12k  100  12k\n$ tar xzf a.tgz\n```";
+        assert_eq!(
+            texts(reply),
+            ["curl -O https://x.example/a.tgz", "tar xzf a.tgz"]
+        );
+        // A zsh transcript keeps its own prompt.
+        assert_eq!(
+            texts("```zsh-session\n% make\n$ not a prompt here\n% make test\n```"),
+            ["make", "make test"]
+        );
     }
 
     #[test]

@@ -188,7 +188,7 @@ impl Planner<'_> {
             return;
         }
         self.visited.insert(rel.to_string());
-        if self.exclude.contains(rel) {
+        if self.exclude.contains(rel) || self.has_excluded_ancestor(rel) {
             self.leave_out(rel, LeftOutReason::Excluded);
         } else if self.symlink.contains(rel) {
             self.plan.symlink.push(rel.to_string());
@@ -251,6 +251,14 @@ impl Planner<'_> {
             path: rel.to_string(),
             reason,
         });
+    }
+
+    /// Whether a directory above `rel` is excluded. Git lists ignored paths
+    /// one by one inside a directory that also holds tracked files, so
+    /// excluding `config` has to cover the `config/.env` it lists.
+    fn has_excluded_ancestor(&self, rel: &str) -> bool {
+        rel.match_indices('/')
+            .any(|(at, _)| self.exclude.contains(&rel[..at]))
     }
 
     fn has_decision_beneath(&self, rel: &str) -> bool {
@@ -537,6 +545,39 @@ mod tests {
                 .iter()
                 .any(|p| p == "node_modules" || p == "node_modules/b")
         );
+    }
+
+    #[test]
+    fn excluding_a_tracked_directory_covers_the_ignored_files_inside_it() {
+        let dir = repo();
+        let root = dir.path();
+        write(&root.join("config/app.toml"), "tracked");
+        git(root, &["add", "config/app.toml"]);
+        git(root, &["commit", "-q", "-m", "config"]);
+        // `.env` is ignored everywhere, so git lists `config/.env` on its own.
+        write(&root.join("config/.env"), "SECRET=1");
+        write(&root.join("config/nested/.env"), "SECRET=2");
+        let manifest = HydrationManifest {
+            exclude: vec!["config/".into()],
+            ..HydrationManifest::default()
+        };
+        let plan = plan_hydration(root, &manifest).unwrap();
+        assert!(
+            !plan.clone.iter().any(|p| p.starts_with("config/")),
+            "{:?}",
+            plan.clone
+        );
+        assert!(plan.left_out.contains(&LeftOut {
+            path: "config/.env".into(),
+            reason: LeftOutReason::Excluded,
+        }));
+        // A sibling that merely shares the prefix is not covered.
+        let manifest = HydrationManifest {
+            exclude: vec!["conf".into()],
+            ..HydrationManifest::default()
+        };
+        let plan = plan_hydration(root, &manifest).unwrap();
+        assert!(plan.clone.contains(&"config/.env".to_string()));
     }
 
     #[test]

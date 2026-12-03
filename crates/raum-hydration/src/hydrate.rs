@@ -723,6 +723,25 @@ mod tests {
     }
 
     #[test]
+    fn plan_never_reads_through_a_linked_directory_out_of_the_project() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        write(&outside.path().join("secret.txt"), "outside");
+        symlink(outside.path(), &src.path().join("ext")).unwrap();
+        let report = apply_plan_with_progress(
+            src.path(),
+            dst.path(),
+            &clone_plan(&["ext/secret.txt", "../escape", "/etc/hosts"]),
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(report.copied.is_empty());
+        assert_eq!(report.failed.len(), 3);
+        assert!(!dst.path().join("ext").exists());
+    }
+
+    #[test]
     fn cloned_tree_is_independent_of_the_original() {
         let src = tempdir().unwrap();
         let dst = tempdir().unwrap();

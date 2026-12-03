@@ -240,7 +240,9 @@ mod tests {
         )
         .expect("fake tmux");
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let short = std::time::Duration::from_millis(200);
+        // Room for a loaded machine to start the fake and log the call; a
+        // hang still ends at the budget, far under the fake's 30 s sleep.
+        let short = std::time::Duration::from_secs(1);
         let mut tmux = raum_tmux::TmuxManager::with_socket("raum-reconcile-test").with_timeouts(
             raum_tmux::TmuxTimeouts {
                 call: short,

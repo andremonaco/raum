@@ -88,14 +88,14 @@ pub struct CreateReport {
 }
 
 /// Failure modes of [`create_worktree`]. All carry a human-readable message;
-/// [`CreateError::PostHook`] additionally means the worktree already exists on
-/// disk (the hook ran after `git worktree add` + hydration).
+/// [`CreateError::Hydrate`] and [`CreateError::PostHook`] additionally mean
+/// the worktree already exists on disk (both run after `git worktree add`).
 #[derive(Debug)]
 pub enum CreateError {
     Validate(String),
     PreHook(String),
     GitAdd(String),
-    Hydrate(String),
+    Hydrate { message: String, path: PathBuf },
     PostHook { message: String, path: PathBuf },
 }
 
@@ -103,11 +103,8 @@ impl CreateError {
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            CreateError::Validate(m)
-            | CreateError::PreHook(m)
-            | CreateError::GitAdd(m)
-            | CreateError::Hydrate(m) => m,
-            CreateError::PostHook { message, .. } => message,
+            CreateError::Validate(m) | CreateError::PreHook(m) | CreateError::GitAdd(m) => m,
+            CreateError::Hydrate { message, .. } | CreateError::PostHook { message, .. } => message,
         }
     }
 
@@ -115,7 +112,10 @@ impl CreateError {
     /// should still refresh their worktree list / git watcher.
     #[must_use]
     pub fn worktree_created(&self) -> bool {
-        matches!(self, CreateError::PostHook { .. })
+        matches!(
+            self,
+            CreateError::Hydrate { .. } | CreateError::PostHook { .. }
+        )
     }
 }
 
@@ -326,9 +326,15 @@ pub fn create_worktree(
                 }
             }
             Err(e) => {
-                let msg = format!("hydration: {e}");
+                let msg = format!(
+                    "hydration: {e} (worktree was created at {} — inspect or remove manually)",
+                    target.display()
+                );
                 emit_detail(progress, STEP_HYDRATE, StepStatus::Failed, msg.clone());
-                return Err(CreateError::Hydrate(msg));
+                return Err(CreateError::Hydrate {
+                    message: msg,
+                    path: target,
+                });
             }
         }
     }

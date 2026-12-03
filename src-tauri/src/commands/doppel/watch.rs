@@ -59,6 +59,12 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_FACTS_PER_WATCH: usize = 8;
 /// Open issues asked for per beat.
 const ISSUES_LISTED: usize = 20;
+/// Open Dependabot alerts asked for per beat (GitHub's largest page).
+const ALERTS_LISTED: usize = 100;
+/// Runs on the default branch asked for per beat. A workflow whose newest
+/// finished run falls outside them is not seen, and its failure would read
+/// as cleared — so the window is GitHub's largest page, not a few pushes.
+const CI_RUNS_LISTED: &str = "100";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
@@ -94,6 +100,10 @@ pub struct WatchReport {
     /// One-off reports (a `change` watch's result changed): journalled as
     /// they are, never reconciled.
     pub events: Vec<Fact>,
+    /// Watches that ran but could judge only some fact keys (CI sees the
+    /// workflows with a finished run in its window): a fact of the watch is
+    /// cleared only when its key is listed and it was not reported.
+    pub judged: Vec<(String, Vec<String>)>,
     pub dependabot: Vec<DependabotPr>,
 }
 
@@ -110,6 +120,8 @@ impl WatchReport {
     fn record_poll(&mut self, id: &str, polled: Polled) {
         if let Some(why) = polled.incomplete {
             self.blind.push((id.to_string(), why));
+        } else if let Some(keys) = polled.judged {
+            self.judged.push((id.to_string(), keys));
         } else {
             self.collected.push(id.to_string());
         }
@@ -125,6 +137,10 @@ struct Polled {
     dependabot: Vec<DependabotPr>,
     /// Keep facts already reported, but don't clear absent ones.
     incomplete: Option<String>,
+    /// The poll ran, but saw only part of what the watch covers: these are
+    /// the fact keys it could judge. A fact of this watch not among them
+    /// keeps its last state — absent is unknown, not cleared.
+    judged: Option<Vec<String>>,
 }
 
 impl Polled {
@@ -188,22 +204,77 @@ fn needs_github(id: &str) -> bool {
 /// recorded, whatever their prefix (`ada/doppel/…`); a branch under
 /// `doppel/` still counts, for fixes started before branches were recorded.
 /// `None` when GitHub could not be asked.
-pub async fn fix_prs(root: &Path, branches: &[String]) -> Option<Vec<(String, FixPr)>> {
-    let out = gh::run(
-        root,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            "60",
-            "--json",
-            "number,url,state,headRefName,statusCheckRollup",
-        ],
-    )
-    .await;
-    Some(parse_fix_prs(&ok_json(out)?, branches))
+///
+/// Each recorded branch is asked about on its own (`gh pr list --head`,
+/// one `gh` process at a time, inside the shared limit), so a fix's pull
+/// request is found however many others were opened since. Only `legacy`
+/// fixes — started before branches were recorded — fall back to scanning
+/// the newest pull requests for a `doppel/…` branch.
+pub async fn fix_prs(
+    root: &Path,
+    branches: &[String],
+    legacy: bool,
+) -> Option<Vec<(String, FixPr)>> {
+    let mut prs = Vec::new();
+    let mut answered = false;
+    for branch in branches {
+        let out = gh::run(
+            root,
+            &[
+                "pr",
+                "list",
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--limit",
+                "1",
+                "--json",
+                FIX_PR_FIELDS,
+            ],
+        )
+        .await;
+        if let Some(json) = ok_json(out) {
+            answered = true;
+            prs.extend(newest_fix_pr(&json, branch));
+        }
+    }
+    if legacy {
+        let out = gh::run(
+            root,
+            &[
+                "pr",
+                "list",
+                "--state",
+                "all",
+                "--limit",
+                "60",
+                "--json",
+                FIX_PR_FIELDS,
+            ],
+        )
+        .await;
+        if let Some(json) = ok_json(out) {
+            answered = true;
+            prs.extend(
+                parse_fix_prs(&json, &[])
+                    .into_iter()
+                    .filter(|(branch, _)| !branches.contains(branch)),
+            );
+        }
+    }
+    answered.then_some(prs)
+}
+
+const FIX_PR_FIELDS: &str = "number,url,state,headRefName,statusCheckRollup";
+
+/// The newest pull request on exactly `branch` in a `gh pr list --head`
+/// answer (newest first). Older ones on the same branch — an earlier
+/// attempt — must not overwrite what the newest says.
+fn newest_fix_pr(json: &Value, branch: &str) -> Option<(String, FixPr)> {
+    parse_fix_prs(json, &[branch.to_string()])
+        .into_iter()
+        .find(|(b, _)| b == branch)
 }
 
 pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> {
@@ -302,18 +373,26 @@ async fn poll_dependabot_prs(root: &Path) -> Result<Option<Polled>, String> {
 }
 
 async fn poll_security_alerts(root: &Path) -> Result<Option<Polled>, String> {
-    let out = gh::run(
-        root,
-        &[
-            "api",
-            "repos/{owner}/{repo}/dependabot/alerts?state=open&per_page=50",
-        ],
-    )
-    .await;
+    let path =
+        format!("repos/{{owner}}/{{repo}}/dependabot/alerts?state=open&per_page={ALERTS_LISTED}");
+    let out = gh::run(root, &["api", &path]).await;
     // 403/404 (alerts disabled, no permission) → watch did not run, and
     // GitHub's own words say why ("Dependabot alerts are disabled for this
     // repository").
-    Ok(Some(Polled::facts(parse_security_alerts(&gh_json(out)?))))
+    Ok(Some(security_alerts_polled(&gh_json(out)?)))
+}
+
+/// One page of open alerts. A full page is not all of them: what it shows
+/// is reported, but nothing missing from it counts as fixed — a critical
+/// alert pushed to the second page by newer ones is not "cleared".
+fn security_alerts_polled(json: &Value) -> Polled {
+    let mut polled = Polled::facts(parse_security_alerts(json));
+    if json.as_array().is_some_and(|a| a.len() >= ALERTS_LISTED) {
+        polled.incomplete = Some(format!(
+            "{ALERTS_LISTED} or more open alerts; only the newest {ALERTS_LISTED} were read"
+        ));
+    }
+    polled
 }
 
 async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
@@ -341,13 +420,48 @@ async fn poll_ci(root: &Path) -> Result<Option<Polled>, String> {
             "--branch",
             &branch,
             "--limit",
-            "30",
+            CI_RUNS_LISTED,
             "--json",
             "workflowName,status,conclusion,url,headSha",
         ],
     )
     .await;
-    Ok(Some(Polled::facts(parse_ci_runs(&gh_json(out)?, &branch))))
+    let runs = gh_json(out)?;
+    let facts = parse_ci_runs(&runs, &branch);
+    Ok(Some(Polled {
+        // A workflow with no finished run in the window (a nightly one in
+        // a busy repository) is unknown: its last failure stands.
+        judged: Some(ci_judged(&runs, &facts)),
+        facts,
+        ..Polled::default()
+    }))
+}
+
+/// `ci:<workflow>` for every workflow whose state `runs` shows: its newest
+/// finished run is there, and it either passed or is among the reported
+/// `facts` (a failure past the per-watch cap is not known to be over).
+fn ci_judged(runs: &Value, facts: &[Fact]) -> Vec<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut keys = Vec::new();
+    for run in runs.as_array().into_iter().flatten() {
+        let workflow = str_at(run, &["workflowName"]);
+        if workflow.is_empty()
+            || seen.contains(&workflow)
+            || str_at(run, &["status"]) != "completed"
+        {
+            continue;
+        }
+        seen.push(workflow);
+        let key = format!("{WATCH_CI}:{workflow}");
+        let failing = matches!(
+            str_at(run, &["conclusion"]),
+            "failure" | "timed_out" | "startup_failure"
+        );
+        if !failing || facts.iter().any(|f| f.key == key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 async fn poll_pull_requests(root: &Path) -> Result<Option<Polled>, String> {
@@ -553,6 +667,26 @@ pub async fn collect_custom(
 /// model. `Err` only when the program is not installed; a command that
 /// could not start or did not finish is a result (`exit = None`).
 pub async fn run_readonly(root: &Path, argv: &[String]) -> Result<(Option<i32>, String), String> {
+    run_bounded(root, argv, COMMAND_TIMEOUT, READ_CAP).await
+}
+
+/// Bytes read from each of a command's stdout and stderr. Far more than is
+/// kept (1 500 characters, after redaction), so ordinary long output is
+/// read whole; a command that writes more is stopped there.
+const READ_CAP: usize = 64 * 1024;
+
+/// [`run_readonly`] with its limits as parameters. The command runs in a
+/// process group of its own; the group is killed when the time is up or
+/// once either stream passes `cap` bytes, so nothing is buffered without
+/// bound and nothing it started is left running.
+async fn run_bounded(
+    root: &Path,
+    argv: &[String],
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Option<i32>, String), String> {
+    use super::process::{GroupKill, in_own_group, read_capped};
+
     let Some((program, args)) = argv.split_first() else {
         return Err("empty command".to_string());
     };
@@ -562,30 +696,73 @@ pub async fn run_readonly(root: &Path, argv: &[String]) -> Result<(Option<i32>, 
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     for var in SCRUBBED_ENV {
         cmd.env_remove(var);
     }
-    let (exit, text) = match tokio::time::timeout(COMMAND_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            if !out.status.success() {
-                text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let mut child = match in_own_group(&mut cmd).spawn() {
+        Ok(child) => child,
+        Err(e) => return Ok((None, clip_output(&format!("could not run: {e}"), false))),
+    };
+    let mut group = GroupKill::new(&child);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let run = async {
+        let ((out, out_cut), (err, err_cut)) = tokio::join!(
+            read_capped(stdout, cap, &group),
+            read_capped(stderr, cap, &group)
+        );
+        let status = child.wait().await;
+        (out, err, out_cut || err_cut, status)
+    };
+    let (exit, text, cut) = match tokio::time::timeout(timeout, run).await {
+        Ok((out, err, cut, status)) => {
+            let status = status.ok();
+            if status.is_some() {
+                group.disarm();
             }
-            (out.status.code(), text)
+            let success = status.is_some_and(|s| s.success()) && !cut;
+            let mut text = String::from_utf8_lossy(&out).into_owned();
+            if !success {
+                text.push_str(&String::from_utf8_lossy(&err));
+            }
+            // Stopped at the cap: its exit code is the kill's, not its own.
+            let exit = if cut {
+                None
+            } else {
+                status.and_then(|s| s.code())
+            };
+            (exit, text, cut)
         }
-        Ok(Err(e)) => (None, format!("could not run: {e}")),
+        // Dropping `group` on the way out kills it.
         Err(_) => (
             None,
-            format!("timed out after {}s", COMMAND_TIMEOUT.as_secs()),
+            format!("timed out after {}s", timeout.as_secs()),
+            false,
         ),
     };
-    let output: String = redact_output(&text)
-        .chars()
-        .take(WATCH_OUTPUT_CHARS)
-        .collect();
-    Ok((exit, output))
+    Ok((exit, clip_output(&text, cut)))
+}
+
+/// Redact, then keep the first [`WATCH_OUTPUT_CHARS`]. Output that was cut
+/// at the read cap loses its last, partial line first: half a line can be
+/// half a credential the redaction no longer recognises.
+fn clip_output(text: &str, cut: bool) -> String {
+    let whole = if cut {
+        text.rfind('\n').map_or("", |at| &text[..at])
+    } else {
+        text
+    };
+    const STOPPED: &str = "\n[output too long; the command was stopped]";
+    let room = if cut {
+        WATCH_OUTPUT_CHARS - STOPPED.len()
+    } else {
+        WATCH_OUTPUT_CHARS
+    };
+    let mut output: String = redact_output(whole).chars().take(room).collect();
+    if cut {
+        output.push_str(STOPPED);
+    }
+    output
 }
 
 fn ok_json(out: Result<gh::GhOut, String>) -> Option<Value> {
@@ -635,12 +812,16 @@ async fn run_json(cwd: &Path, program: &str, args: &[&str]) -> Option<Value> {
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(AUDIT_TIMEOUT, cmd.output())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = super::process::in_own_group(&mut cmd).spawn().ok()?;
+    // npm runs its work in children of its own: a timeout stops them too.
+    let mut group = super::process::GroupKill::new(&child);
+    let out = tokio::time::timeout(AUDIT_TIMEOUT, child.wait_with_output())
         .await
         .ok()?
         .ok()?;
+    group.disarm();
     serde_json::from_slice(&out.stdout).ok()
 }
 
@@ -1198,6 +1379,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fix_branch_is_judged_by_its_newest_pull_request() {
+        // `gh pr list --head <branch>`, newest first: a second attempt's
+        // open PR, then the first attempt's closed one.
+        let json = json!([
+            {"number": 90, "url": "u90", "state": "OPEN",
+             "headRefName": "ada/doppel/fix-it-0001-cd34ef", "statusCheckRollup": []},
+            {"number": 12, "url": "u12", "state": "CLOSED",
+             "headRefName": "ada/doppel/fix-it-0001-cd34ef", "statusCheckRollup": []},
+        ]);
+        let (branch, pr) = newest_fix_pr(&json, "ada/doppel/fix-it-0001-cd34ef").unwrap();
+        assert_eq!(branch, "ada/doppel/fix-it-0001-cd34ef");
+        assert_eq!((pr.number, pr.state.as_str()), (90, "open"));
+        // gh matches the head by name only; another branch is not this fix.
+        assert!(newest_fix_pr(&json, "doppel/other-cd34ef").is_none());
+        assert!(newest_fix_pr(&json!([]), "ada/doppel/fix-it-0001-cd34ef").is_none());
+    }
+
+    #[test]
     fn dependabot_prs_parse_checks_from_both_rollup_shapes() {
         let json = json!([
             { "number": 1, "title": "Bump a from 1.0.0 to 1.0.1", "url": "u1",
@@ -1348,6 +1547,70 @@ mod tests {
         assert!(parse_security_alerts(&json!({ "message": "Not Found" })).is_empty());
     }
 
+    #[tokio::test]
+    async fn a_watch_command_is_bounded_in_output_and_in_time_with_all_it_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // Ordinary output is read whole and keeps its exit code.
+        let (exit, out) = run_bounded(
+            dir.path(),
+            &argv(&["echo", "ok"]),
+            Duration::from_secs(5),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!((exit, out.trim()), (Some(0), "ok"));
+        // An endless writer is stopped at the cap, not buffered for 20 s.
+        let started = Instant::now();
+        let (exit, out) = run_bounded(dir.path(), &argv(&["yes"]), Duration::from_secs(20), 4096)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(exit, None);
+        assert!(out.chars().count() <= WATCH_OUTPUT_CHARS);
+        assert!(out.ends_with("the command was stopped]"), "{out}");
+        // Out of time: the whole group goes, what it started included.
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pidfile.display());
+        let (exit, out) = run_bounded(
+            dir.path(),
+            &argv(&["sh", "-c", &script]),
+            Duration::from_millis(500),
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit, None);
+        assert!(out.starts_with("timed out"), "{out}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(super::super::process::gone_soon(pid));
+    }
+
+    #[test]
+    fn a_full_page_of_security_alerts_clears_nothing() {
+        let alert = |n: usize, severity: &str| json!({ "number": n, "security_advisory": { "severity": severity } });
+        // A page that is not full is every open alert: what is gone is gone.
+        let some = json!([alert(1, "critical"), alert(2, "low")]);
+        let polled = security_alerts_polled(&some);
+        assert_eq!(polled.incomplete, None);
+        assert_eq!(polled.facts.len(), 2);
+        // A full page is not: the critical alert on page two must not read
+        // as fixed, so the watch reports what it saw and clears nothing.
+        let full: Vec<Value> = (0..ALERTS_LISTED).map(|n| alert(n, "low")).collect();
+        let polled = security_alerts_polled(&Value::Array(full));
+        assert!(polled.incomplete.is_some());
+        let mut report = WatchReport::default();
+        report.record_poll(WATCH_SECURITY_ALERTS, polled);
+        assert!(report.collected.is_empty());
+        assert_eq!(report.blind[0].0, WATCH_SECURITY_ALERTS);
+        assert_eq!(report.facts.len(), 1, "the lower-severity count");
+    }
+
     #[test]
     fn ci_reports_the_newest_completed_run_per_workflow() {
         let json = json!([
@@ -1364,6 +1627,35 @@ mod tests {
         assert_eq!(facts[0].key, "ci:ci");
         assert_eq!(facts[0].summary, "workflow `ci` is failing on `main`");
         assert_eq!(facts[0].detail, "at abcdef1\nu1");
+    }
+
+    #[test]
+    fn ci_judges_only_the_workflows_its_window_shows() {
+        let runs = json!([
+            { "workflowName": "ci", "status": "completed", "conclusion": "success" },
+            { "workflowName": "lint", "status": "completed", "conclusion": "failure" },
+            { "workflowName": "deploy", "status": "in_progress", "conclusion": "" }
+        ]);
+        let facts = parse_ci_runs(&runs, "main");
+        assert_eq!(
+            ci_judged(&runs, &facts),
+            vec!["ci:ci".to_string(), "ci:lint".to_string()],
+            "deploy has no finished run here; nightly is not in the window at all"
+        );
+        // A failure that was not reported (past the cap) is not judged over.
+        assert_eq!(ci_judged(&runs, &[]), vec!["ci:ci".to_string()]);
+        let mut report = WatchReport::default();
+        report.record_poll(
+            WATCH_CI,
+            Polled {
+                judged: Some(ci_judged(&runs, &facts)),
+                facts,
+                ..Polled::default()
+            },
+        );
+        assert!(report.collected.is_empty(), "never cleared wholesale");
+        assert_eq!(report.judged[0].0, WATCH_CI);
+        assert_eq!(report.facts.len(), 1);
     }
 
     #[test]
@@ -1582,12 +1874,13 @@ mod tests {
                 fact.detail.trim().replace('\n', "\n    ")
             );
         }
-        println!("doppel fix PRs: {:?}", fix_prs(&root, &[]).await);
+        println!("doppel fix PRs: {:?}", fix_prs(&root, &[], true).await);
         let status = gh::status().await;
         assert!(status.installed, "gh is not installed");
         for source in POLLED.iter().filter(|s| needs_github(s.id)) {
             assert!(
                 report.collected.iter().any(|c| c == source.id)
+                    || report.judged.iter().any(|(j, _)| j == source.id)
                     || report.blind.iter().any(|(b, _)| b == source.id),
                 "{} neither ran nor said why",
                 source.id

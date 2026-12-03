@@ -59,9 +59,52 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct SuggestedCommandsStore {
     inner: Mutex<HashMap<String, Entry>>,
+    /// Per session, bumped whenever a new turn starts. A final reply read
+    /// asynchronously (OpenCode) is recorded only if no turn started while
+    /// it was being read; otherwise its card would show over a newer turn.
+    turns: Mutex<HashMap<String, u64>>,
 }
 
 impl SuggestedCommandsStore {
+    /// The session's current turn, to hand to [`Self::record_for_turn`].
+    pub fn turn(&self, session_id: &str) -> u64 {
+        self.turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A new turn started (or the agent is active again): a reply still
+    /// being read for an earlier one is stale.
+    pub fn supersede(&self, session_id: &str) {
+        *self
+            .turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default() += 1;
+    }
+
+    /// [`Self::record`], unless a turn started since `turn` was taken.
+    pub fn record_for_turn(
+        &self,
+        session_id: &str,
+        turn: u64,
+        harness: AgentKind,
+        reply: &str,
+        at_ms: u64,
+    ) -> Option<Suggestion> {
+        // Holding `turns` across the record keeps a concurrent `supersede`
+        // from slipping in between the check and the insert.
+        let turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        if turns.get(session_id).copied().unwrap_or(0) != turn {
+            return None;
+        }
+        self.record(session_id, harness, reply, at_ms)
+    }
+
     /// Record `reply` as the session's latest final reply. Returns what to
     /// announce, or `None` when it repeats the reply already recorded.
     pub fn record(
@@ -108,8 +151,9 @@ impl SuggestedCommandsStore {
     }
 
     /// Forget the session's suggestion: a new prompt went in, or the session
-    /// is gone.
+    /// is gone. A reply still being read for it is stale too.
     pub fn clear(&self, session_id: &str) {
+        self.supersede(session_id);
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -136,7 +180,7 @@ pub(crate) fn on_turn_end<R: Runtime>(
             // No text (Codex's OSC 9, an older Claude Code): nothing to say,
             // and nothing to clear either.
             if let Some(reply) = extract_last_assistant_message(kind, payload) {
-                announce(app, session_id, kind, &reply);
+                announce(app, session_id, kind, &reply, None);
             }
         }
         AgentKind::OpenCode => {
@@ -147,6 +191,12 @@ pub(crate) fn on_turn_end<R: Runtime>(
             };
             let app = app.clone();
             let session_id = session_id.to_string();
+            // The read can outlast the turn: the user may already have sent
+            // the next prompt when it returns.
+            let turn = app
+                .state::<AppHandleState>()
+                .suggested_commands
+                .turn(&session_id);
             tauri::async_runtime::spawn(async move {
                 let Some(port) = opencode_port(&app, &session_id) else {
                     return;
@@ -154,7 +204,7 @@ pub(crate) fn on_turn_end<R: Runtime>(
                 match read_opencode_conversation(&harness_id, Some(port)).await {
                     Ok(messages) => {
                         if let Some(reply) = final_reply(&messages) {
-                            announce(&app, &session_id, kind, &reply);
+                            announce(&app, &session_id, kind, &reply, Some(turn));
                         }
                     }
                     Err(e) => debug!(error = %e, "opencode final reply unavailable"),
@@ -165,11 +215,21 @@ pub(crate) fn on_turn_end<R: Runtime>(
     }
 }
 
-fn announce<R: Runtime>(app: &AppHandle<R>, session_id: &str, kind: AgentKind, reply: &str) {
-    let state = app.state::<AppHandleState>();
-    if let Some(suggestion) = state
-        .suggested_commands
-        .record(session_id, kind, reply, now_ms())
+/// `turn`: for a reply read after the fact, the turn it belongs to; it is
+/// dropped when another turn has started since.
+fn announce<R: Runtime>(
+    app: &AppHandle<R>,
+    session_id: &str,
+    kind: AgentKind,
+    reply: &str,
+    turn: Option<u64>,
+) {
+    let store = &app.state::<AppHandleState>().suggested_commands;
+    let suggestion = match turn {
+        Some(turn) => store.record_for_turn(session_id, turn, kind, reply, now_ms()),
+        None => store.record(session_id, kind, reply, now_ms()),
+    };
+    if let Some(suggestion) = suggestion
         && let Err(e) = app.emit(COMMANDS_SUGGESTED_EVENT, &suggestion)
     {
         warn!(error = %e, "{COMMANDS_SUGGESTED_EVENT} emit failed");
@@ -412,6 +472,37 @@ mod tests {
             store
                 .record("s1", AgentKind::ClaudeCode, reply, 3)
                 .is_some()
+        );
+    }
+
+    /// OpenCode's reply is read after its turn ended. When the user has
+    /// started the next turn by then, the card would sit over that turn.
+    #[test]
+    fn a_reply_read_after_the_next_turn_started_is_dropped() {
+        let store = SuggestedCommandsStore::default();
+        let reply = "```sh\nmake\n```";
+        let turn = store.turn("s1");
+        store.supersede("s1");
+        assert!(
+            store
+                .record_for_turn("s1", turn, AgentKind::OpenCode, reply, 1)
+                .is_none()
+        );
+        assert!(store.get("s1").is_none());
+        // Read within its own turn, it is announced.
+        let turn = store.turn("s1");
+        assert!(
+            store
+                .record_for_turn("s1", turn, AgentKind::OpenCode, reply, 2)
+                .is_some()
+        );
+        // A new prompt (clear) also outdates a read still in flight.
+        let turn = store.turn("s2");
+        store.clear("s2");
+        assert!(
+            store
+                .record_for_turn("s2", turn, AgentKind::OpenCode, reply, 3)
+                .is_none()
         );
     }
 
