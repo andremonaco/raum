@@ -132,6 +132,9 @@ pub fn run() {
     // `cli_take_pending_open`. The already-running case is handled separately by
     // the single-instance callback below (it emits `cli-open-project`).
     let app_state = state::AppHandleState::default();
+    // Every harness's model list, discovered in the background before the
+    // first picker asks for it.
+    app_state.models_cache.warm();
     if let Some(path) = std::env::current_dir()
         .ok()
         .and_then(|cwd| cli::parse_open_path(std::env::args().skip(1), &cwd))
@@ -252,7 +255,6 @@ pub fn run() {
             // Cross-review picker: enumerate models per harness kind so the
             // overlay can present a real choice instead of a hardcoded list.
             commands::agent::list_harness_models,
-            commands::agent::list_harness_models_refresh,
             // Atomic agents + terminals snapshot used by the top-row on
             // mount / cmd+r to seed both stores before any memo runs.
             commands::agent::agent_snapshot,

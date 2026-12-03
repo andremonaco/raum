@@ -115,11 +115,10 @@ pub struct AppHandleState {
     pub suggested_commands: crate::commands::agent::SuggestedCommandsStore,
     pub(crate) command_runs: Arc<crate::commands::agent::CommandRuns>,
     /// Cross-harness review feature: per-kind cache of available harness
-    /// models, populated by `list_harness_models` and invalidated by
-    /// `list_harness_models_refresh`. Holding the cache here (instead of
-    /// re-spawning `opencode models` or re-reading `models_cache.json` on
-    /// every picker open) keeps the picker snappy during the snap dance.
-    pub models_cache: ModelsCache,
+    /// models, filled in the background at launch and renewed in the
+    /// background as it ages (`commands::agent::models`), so no picker waits
+    /// for `opencode models` or a scan of the `claude` binary.
+    pub models_cache: Arc<ModelsCache>,
     /// Focus-gated webview liveness gate (ping/pong nonces + in-flight
     /// flag). Used by `commands::webview_health` to detect a WKWebView
     /// whose WebContent process was killed during screen lock and reload
@@ -445,7 +444,7 @@ impl Default for AppHandleState {
             review_links: Mutex::new(HashMap::new()),
             suggested_commands: crate::commands::agent::SuggestedCommandsStore::default(),
             command_runs: Arc::default(),
-            models_cache: ModelsCache::default(),
+            models_cache: Arc::new(ModelsCache::default()),
             webview_health: crate::commands::webview_health::WebviewHealthState::default(),
             rehydrate_done_tx: tokio::sync::watch::channel(false).0,
             notification_delegate: Mutex::new(None),

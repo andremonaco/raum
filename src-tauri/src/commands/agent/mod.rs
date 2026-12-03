@@ -38,7 +38,7 @@ pub(crate) mod tests;
 pub(crate) use command_run::{CommandRuns, ShellRunRequest};
 pub use diagnostics::harness_selftest;
 pub use helpers::{cleanup_harness_session, resolve_project_dir};
-pub use models::{ModelsCache, list_harness_models, list_harness_models_refresh};
+pub use models::{ModelsCache, list_harness_models};
 pub use persistence::infer_reattach_hook_fallback;
 pub use query::{agent_ack_state, agent_list, agent_snapshot, agent_state};
 pub use registry::{AgentEventBus, AgentRegistry};
@@ -63,10 +63,8 @@ pub use suggest::{
 pub use diagnostics::__cmd__harness_selftest;
 pub use diagnostics::__tauri_command_name_harness_selftest;
 #[doc(hidden)]
-pub use models::{__cmd__list_harness_models, __cmd__list_harness_models_refresh};
-pub use models::{
-    __tauri_command_name_list_harness_models, __tauri_command_name_list_harness_models_refresh,
-};
+pub use models::__cmd__list_harness_models;
+pub use models::__tauri_command_name_list_harness_models;
 #[doc(hidden)]
 pub use query::{
     __cmd__agent_ack_state, __cmd__agent_list, __cmd__agent_snapshot, __cmd__agent_state,

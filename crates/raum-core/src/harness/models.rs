@@ -3,12 +3,14 @@
 //! Each harness exposes a different surface for "which models can I run?":
 //!
 //! * **Claude Code** — no `claude models` subcommand and no per-account list
-//!   endpoint. We ship a small curated default list of aliases (`opus`,
-//!   `sonnet`, `haiku`) and opportunistically enrich it by scanning the
-//!   installed `claude` binary for embedded model IDs that match
-//!   `claude-(opus|sonnet|haiku)-…`. The scan is best-effort: if the binary
-//!   is missing or the pattern doesn't match, callers still get the curated
-//!   list. Effort levels (`--effort low|medium|high|xhigh|max`) are static.
+//!   endpoint, but the installed `claude` binary names every model it knows.
+//!   We scan the whole binary for `claude-<family>-<major>[-<minor>]` ids and
+//!   offer each family's two newest versions under their names ("Opus 5.5",
+//!   id `claude-opus-5-5`). The family is not a fixed list, so a new one
+//!   shows up with the release that brings it. Only when the scan finds
+//!   nothing (binary missing, unreadable) callers get the aliases the CLI
+//!   resolves itself (`opus`, `sonnet`, `haiku`). Effort levels
+//!   (`--effort low|medium|high|xhigh|max`) are static.
 //! * **Codex** — read `~/.codex/models_cache.json`, which Codex itself
 //!   maintains (HTTP-fetched, ETagged). Each entry carries `slug`,
 //!   `display_name`, `default_reasoning_level`, `supported_reasoning_levels[]`,
@@ -27,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::warn;
@@ -66,11 +67,18 @@ pub const OPENCODE_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 /// install) can push closer to this cap.
 const OPENCODE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Cap how many bytes of the `claude` binary we'll scan looking for embedded
-/// model strings. The bundled binary is large (~200 MB) but model IDs cluster
-/// inside the JS payload near the head; in practice the first 80 MB is more
-/// than enough. Bounded so the picker stays snappy on first open.
-const CLAUDE_SCAN_CAP_BYTES: u64 = 80 * 1024 * 1024;
+/// How often an id must occur in the `claude` binary to count as a model it
+/// offers. Real ids occur dozens of times (tables, prompts, pricing); a string
+/// that only looks like one (a test fixture, a concatenation) once or twice.
+const CLAUDE_MIN_OCCURRENCES: usize = 3;
+
+/// Versions offered per family, newest first.
+const CLAUDE_VERSIONS_PER_FAMILY: usize = 2;
+
+/// Families in the order the picker lists them. A family not named here comes
+/// after these; Mythos is last because only approved organizations can run it.
+const CLAUDE_FAMILY_ORDER: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+const CLAUDE_FAMILY_LAST: &str = "mythos";
 
 /// Discover the available models for `kind`. Async because two of the three
 /// providers do IO with timeouts.
@@ -85,44 +93,48 @@ pub async fn list_models(kind: AgentKind) -> Vec<HarnessModel> {
 
 // ---- Claude Code -----------------------------------------------------------
 
+fn claude_efforts() -> Vec<String> {
+    CLAUDE_EFFORTS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// The aliases the CLI resolves to its latest models: what the picker offers
+/// when the binary could not be read for the versions themselves.
 fn claude_curated() -> Vec<HarnessModel> {
-    let efforts: Vec<String> = CLAUDE_EFFORTS.iter().map(|s| (*s).to_string()).collect();
     [
-        ("opus", "Opus (alias)"),
-        ("sonnet", "Sonnet (alias)"),
-        ("haiku", "Haiku (alias)"),
+        ("opus", "Opus (latest)"),
+        ("sonnet", "Sonnet (latest)"),
+        ("haiku", "Haiku (latest)"),
     ]
     .iter()
     .map(|(id, label)| HarnessModel {
         id: (*id).to_string(),
         label: (*label).to_string(),
-        supported_efforts: efforts.clone(),
+        supported_efforts: claude_efforts(),
         default_effort: Some("medium".to_string()),
     })
     .collect()
 }
 
 async fn claude_models() -> Vec<HarnessModel> {
-    let mut models = claude_curated();
-    if let Some(path) = locate_claude_binary().await
-        && let Ok(extracted) = scan_claude_binary(&path).await
-    {
-        let efforts: Vec<String> = CLAUDE_EFFORTS.iter().map(|s| (*s).to_string()).collect();
-        let existing: std::collections::HashSet<String> =
-            models.iter().map(|m| m.id.clone()).collect();
-        for id in extracted {
-            if existing.contains(&id) {
-                continue;
+    let Some(path) = locate_claude_binary().await else {
+        return claude_curated();
+    };
+    let scanned = tokio::task::spawn_blocking(move || scan_claude_binary(&path)).await;
+    match scanned {
+        Ok(Ok(counts)) => {
+            let models = claude_models_from(&counts);
+            if models.is_empty() {
+                claude_curated()
+            } else {
+                models
             }
-            models.push(HarnessModel {
-                label: id.clone(),
-                id,
-                supported_efforts: efforts.clone(),
-                default_effort: Some("medium".to_string()),
-            });
         }
+        Ok(Err(e)) => {
+            warn!(error = %e, "could not scan the claude binary for its models");
+            claude_curated()
+        }
+        Err(_) => claude_curated(),
     }
-    models
 }
 
 /// Resolve the installed `claude` binary by following `which claude` through
@@ -132,127 +144,178 @@ async fn locate_claude_binary() -> Option<PathBuf> {
     Some(tokio::fs::canonicalize(&p).await.unwrap_or(p))
 }
 
-/// Stream-scan the binary for ASCII byte sequences matching
-/// `claude-(opus|sonnet|haiku)-<digits>(-<digits>)?(@<digits>)?(\[1m\])?`.
-///
-/// We don't pull `regex` into raum-core just for this; the pattern is
-/// constrained enough to validate by hand. We read in 1 MiB chunks with a
-/// 64-byte overlap so a candidate that straddles a chunk boundary still gets
-/// matched.
-async fn scan_claude_binary(path: &Path) -> std::io::Result<Vec<String>> {
-    use std::collections::BTreeSet;
-
-    const CHUNK: usize = 1024 * 1024;
-    const OVERLAP: usize = 64;
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut total: u64 = 0;
-    let mut tail: Vec<u8> = Vec::with_capacity(OVERLAP);
-    let mut found: BTreeSet<String> = BTreeSet::new();
-    loop {
-        if total >= CLAUDE_SCAN_CAP_BYTES {
-            break;
-        }
-        let mut buf = vec![0u8; CHUNK];
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        buf.truncate(n);
-        total += n as u64;
-        let combined: Vec<u8> = if tail.is_empty() {
-            buf.clone()
-        } else {
-            let mut v = Vec::with_capacity(tail.len() + buf.len());
-            v.extend_from_slice(&tail);
-            v.extend_from_slice(&buf);
-            v
-        };
-        for id in extract_claude_ids(&combined) {
-            found.insert(id);
-        }
-        let keep = combined.len().saturating_sub(OVERLAP);
-        tail = combined[keep..].to_vec();
-        if found.len() >= 200 {
-            break;
-        }
-    }
-    let mut out: Vec<String> = found.into_iter().collect();
-    // Stable, useful display order: full IDs (claude-*) only — drop anything
-    // weird that snuck through the validator.
-    out.retain(|s| s.starts_with("claude-"));
-    Ok(out)
+/// A model version named in the binary: `claude-<family>-<major>[-<minor>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeVersion {
+    family: String,
+    major: u32,
+    minor: Option<u32>,
 }
 
-/// Walk `bytes` and collect every ASCII run that looks like a Claude model id.
-fn extract_claude_ids(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let needle = b"claude-";
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            // Walk forward while bytes are part of an ID.
-            let start = i;
-            let mut end = i + needle.len();
-            while end < bytes.len() && is_claude_id_byte(bytes[end]) {
-                end += 1;
-            }
-            if let Ok(s) = std::str::from_utf8(&bytes[start..end])
-                && is_valid_claude_id(s)
-            {
-                out.push(s.to_string());
-            }
-            i = end.max(start + 1);
-        } else {
-            i += 1;
+impl ClaudeVersion {
+    /// Parse a plain version id. Dated builds (`-20251001`), cloud forms
+    /// (`@…`, `-v1`) and anything else that is not exactly a family and a
+    /// version of one or two short numbers is not one.
+    fn parse(id: &str) -> Option<Self> {
+        let mut parts = id.strip_prefix("claude-")?.split('-');
+        let family = parts.next()?;
+        if family.is_empty() || !family.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
         }
+        let number = |part: &str| -> Option<u32> {
+            if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse().ok()
+        };
+        let major = number(parts.next()?)?;
+        let minor = match parts.next() {
+            Some(part) => Some(number(part)?),
+            None => None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            family: family.to_string(),
+            major,
+            minor,
+        })
+    }
+
+    fn id(&self) -> String {
+        match self.minor {
+            Some(minor) => format!("claude-{}-{}-{minor}", self.family, self.major),
+            None => format!("claude-{}-{}", self.family, self.major),
+        }
+    }
+
+    /// "Opus 5.5", "Sonnet 5".
+    fn label(&self) -> String {
+        let mut name = self.family.clone();
+        if let Some(first) = name.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        match self.minor {
+            Some(minor) => format!("{name} {}.{minor}", self.major),
+            None => format!("{name} {}", self.major),
+        }
+    }
+
+    fn family_rank(&self) -> usize {
+        if self.family == CLAUDE_FAMILY_LAST {
+            return usize::MAX;
+        }
+        CLAUDE_FAMILY_ORDER
+            .iter()
+            .position(|family| *family == self.family)
+            .unwrap_or(CLAUDE_FAMILY_ORDER.len())
+    }
+}
+
+/// The picker's list from how often each id occurs in the binary: per
+/// family the newest versions that occur often enough to be real, families
+/// in [`CLAUDE_FAMILY_ORDER`].
+fn claude_models_from(counts: &std::collections::HashMap<String, usize>) -> Vec<HarnessModel> {
+    let mut versions: Vec<ClaudeVersion> = counts
+        .iter()
+        .filter(|(_, count)| **count >= CLAUDE_MIN_OCCURRENCES)
+        .filter_map(|(id, _)| ClaudeVersion::parse(id))
+        .collect();
+    versions.sort_by(|a, b| {
+        (a.family_rank(), &a.family)
+            .cmp(&(b.family_rank(), &b.family))
+            .then_with(|| (b.major, b.minor).cmp(&(a.major, a.minor)))
+    });
+    let mut out: Vec<HarnessModel> = Vec::new();
+    let mut family = String::new();
+    let mut taken = 0;
+    for version in versions {
+        if version.family != family {
+            family.clone_from(&version.family);
+            taken = 0;
+        }
+        if taken == CLAUDE_VERSIONS_PER_FAMILY {
+            continue;
+        }
+        taken += 1;
+        out.push(HarnessModel {
+            id: version.id(),
+            label: version.label(),
+            supported_efforts: claude_efforts(),
+            default_effort: Some("medium".to_string()),
+        });
     }
     out
 }
 
+/// Count every `claude-…` id in the binary. The whole file is read (the ids
+/// sit hundreds of megabytes in), in 1 MiB chunks with an overlap so an id
+/// across a chunk boundary is counted once and whole. Blocking: run it on the
+/// blocking pool.
+fn scan_claude_binary(path: &Path) -> std::io::Result<std::collections::HashMap<String, usize>> {
+    use std::io::Read;
+
+    const CHUNK: usize = 1024 * 1024;
+    const OVERLAP: usize = 64;
+    let mut file = std::fs::File::open(path)?;
+    let mut counts = std::collections::HashMap::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + OVERLAP);
+    let mut carried = 0;
+    loop {
+        buf.resize(carried + CHUNK, 0);
+        let n = file.read(&mut buf[carried..])?;
+        buf.truncate(carried + n);
+        let last = n == 0;
+        count_claude_ids(&buf, carried, last, &mut counts);
+        if last {
+            break;
+        }
+        let keep = buf.len().saturating_sub(OVERLAP);
+        buf.drain(..keep);
+        carried = buf.len();
+    }
+    Ok(counts)
+}
+
+/// Count the ids in `bytes`, whose first `carried` bytes were already seen at
+/// the end of the chunk before. An id that ends where `bytes` ends may go on
+/// in the next chunk, so it is left for that one (unless this is the `last`);
+/// an id that ended inside the carried bytes was counted there.
+fn count_claude_ids(
+    bytes: &[u8],
+    carried: usize,
+    last: bool,
+    counts: &mut std::collections::HashMap<String, usize>,
+) {
+    const NEEDLE: &[u8] = b"claude-";
+    let mut i = 0;
+    while let Some(offset) = bytes[i..].iter().position(|b| *b == NEEDLE[0]) {
+        let start = i + offset;
+        if !bytes[start..].starts_with(NEEDLE) {
+            i = start + 1;
+            continue;
+        }
+        let mut end = start + NEEDLE.len();
+        while end < bytes.len() && is_claude_id_byte(bytes[end]) {
+            end += 1;
+        }
+        i = end;
+        if end < carried || (end == bytes.len() && !last) {
+            continue;
+        }
+        if let Ok(id) = std::str::from_utf8(&bytes[start..end])
+            && ClaudeVersion::parse(id).is_some()
+        {
+            *counts.entry(id.to_string()).or_insert(0) += 1;
+        }
+    }
+}
+
+/// A byte of a plain version id. `[` (`[1m]`), `@` and `.` end it, so those
+/// forms count towards the version they are a form of.
 fn is_claude_id_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'@' | b'[' | b']')
-}
-
-/// Validate that `s` parses as `claude-(opus|sonnet|haiku)-<digits>` plus the
-/// optional `-<digits>`, `@<digits>`, `[1m]` tail seen in the embedded catalog.
-/// Anything that doesn't match (regex source, error messages with the prefix,
-/// etc.) is rejected so the picker doesn't end up showing junk.
-fn is_valid_claude_id(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("claude-") else {
-        return false;
-    };
-    let rest = if let Some(r) = rest.strip_prefix("opus-") {
-        r
-    } else if let Some(r) = rest.strip_prefix("sonnet-") {
-        r
-    } else if let Some(r) = rest.strip_prefix("haiku-") {
-        r
-    } else {
-        return false;
-    };
-    // Optional `[1m]` 1-million-context suffix.
-    let rest = rest.strip_suffix("[1m]").unwrap_or(rest);
-    // Body is 1–3 dash-separated segments. Each segment is either `<digits>`
-    // or `<digits>@<digits>` (the dated-build form, e.g. `4@20250514`).
-    let segments: Vec<&str> = rest.split('-').collect();
-    if segments.is_empty() || segments.len() > 3 {
-        return false;
-    }
-    segments.iter().all(|seg| is_valid_claude_segment(seg))
-}
-
-fn is_valid_claude_segment(seg: &str) -> bool {
-    if seg.is_empty() {
-        return false;
-    }
-    if let Some((a, b)) = seg.split_once('@') {
-        !a.is_empty()
-            && a.chars().all(|c| c.is_ascii_digit())
-            && !b.is_empty()
-            && b.chars().all(|c| c.is_ascii_digit())
-    } else {
-        seg.chars().all(|c| c.is_ascii_digit())
-    }
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
 }
 
 // ---- Codex -----------------------------------------------------------------
@@ -458,62 +521,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_real_claude_ids() {
-        let real = [
-            "claude-haiku-3-5",
-            "claude-haiku-4",
-            "claude-haiku-4-5",
-            "claude-haiku-4-5-20251001",
-            "claude-haiku-4-5@20251001",
-            "claude-opus-4-7",
-            "claude-opus-4-1-20250805",
-            "claude-opus-4-1@20250805",
-            "claude-opus-4-6[1m]",
-            "claude-sonnet-4-5-20250929",
-            "claude-sonnet-4-5-20250929[1m]",
-            "claude-sonnet-4@20250514",
-            "claude-sonnet-3-7",
+    fn parses_plain_claude_versions_only() {
+        let version = ClaudeVersion::parse("claude-opus-5-5").expect("a version");
+        assert_eq!(version.id(), "claude-opus-5-5");
+        assert_eq!(version.label(), "Opus 5.5");
+        assert_eq!(
+            ClaudeVersion::parse("claude-sonnet-5")
+                .expect("major only")
+                .label(),
+            "Sonnet 5"
+        );
+        // A family raum has never heard of is a family all the same.
+        assert_eq!(
+            ClaudeVersion::parse("claude-fable-5-2")
+                .expect("new family")
+                .label(),
+            "Fable 5.2"
+        );
+        let not_versions = [
+            "claude-haiku-4-5-20251001", // dated build
+            "claude-code-20250219",      // not a model
+            "claude-desktop-3p",
+            "claude-opus-4-6-v1",
+            "claude-fable-5-mythos-5",
+            "claude-opus-4-",
+            "claude-opus",
+            "claude-",
+            "claude-5-5",
         ];
-        for id in real {
-            assert!(is_valid_claude_id(id), "expected to accept {id}");
+        for id in not_versions {
+            assert!(
+                ClaudeVersion::parse(id).is_none(),
+                "expected to reject {id}"
+            );
         }
     }
 
     #[test]
-    fn rejects_non_model_strings() {
-        let bad = [
-            "claude-foo-1",                   // unknown family
-            "claude-opus-4(?!-\\d(?!\\d))",   // regex source from binary
-            "claude-opus-4-",                 // trailing dash
-            "claude-",                        // bare prefix
-            "claude-sonnet-",                 // empty body
-            "claude-haiku-x",                 // non-digit
-            "claude-opus-4-x",                // non-digit second segment
-            "claude-opus-4-1-20250805-extra", // too many segments
-        ];
-        for id in bad {
-            assert!(!is_valid_claude_id(id), "expected to reject {id}");
-        }
+    fn counts_ids_once_across_chunks() {
+        let mut counts = std::collections::HashMap::new();
+        let blob =
+            b"x\0claude-opus-5-5[1m]\0claude-opus-5-5\0claude-opus-4(?!-\\d)\0claude-sonnet-5";
+        count_claude_ids(blob, 0, true, &mut counts);
+        assert_eq!(
+            counts.get("claude-opus-5-5"),
+            Some(&2),
+            "the [1m] form counts as its version"
+        );
+        assert_eq!(counts.get("claude-opus-4"), Some(&1));
+        assert_eq!(
+            counts.get("claude-sonnet-5"),
+            Some(&1),
+            "an id at the very end"
+        );
+
+        // An id cut by the end of a chunk waits for the next one, where the
+        // carried bytes complete it; one that ended earlier is not recounted.
+        let mut counts = std::collections::HashMap::new();
+        count_claude_ids(b"claude-haiku-5-5 claude-opus-5", 0, false, &mut counts);
+        assert_eq!(counts.get("claude-opus-5"), None);
+        count_claude_ids(b"claude-haiku-5-5 claude-opus-5-5 ", 30, false, &mut counts);
+        assert_eq!(counts.get("claude-haiku-5-5"), Some(&1));
+        assert_eq!(counts.get("claude-opus-5-5"), Some(&1));
+        assert_eq!(counts.get("claude-opus-5"), None);
     }
 
     #[test]
-    fn extract_walks_concatenated_ids() {
-        let blob = b"junk\x00claude-opus-4-7\x00more\x00claude-sonnet-4-6\x00";
-        let ids = extract_claude_ids(blob);
-        assert!(ids.contains(&"claude-opus-4-7".to_string()));
-        assert!(ids.contains(&"claude-sonnet-4-6".to_string()));
-    }
-
-    #[test]
-    fn extract_skips_invalid_neighbours() {
-        // Regex source like the binary contains. The validator should reject.
-        let blob = b"claude-opus-4(?!-\\d)";
-        let ids = extract_claude_ids(blob);
-        // The walker stops at `(`, so the candidate is `claude-opus-4` which
-        // is a valid prefix but has no second segment — accepted by the
-        // current validator (first-segment-only is allowed). That's fine for
-        // a curated picker. Make sure we don't accept the regex tail.
-        assert!(!ids.iter().any(|s| s.contains("?!")));
+    fn offers_the_newest_versions_of_each_family_by_name() {
+        let counts: std::collections::HashMap<String, usize> = [
+            ("claude-opus-5-5", 74),
+            ("claude-opus-5", 71),
+            ("claude-opus-4-8", 60),
+            ("claude-sonnet-5-5", 41),
+            ("claude-haiku-4-5", 33),
+            ("claude-haiku-9-9", 1), // looks like an id, occurs once
+            ("claude-fable-5-2", 41),
+            ("claude-mythos-5-2", 13),
+            ("claude-nova-1", 9), // a family of some later release
+        ]
+        .into_iter()
+        .map(|(id, count)| (id.to_string(), count))
+        .collect();
+        let models = claude_models_from(&counts);
+        let labels: Vec<&str> = models.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Fable 5.2",
+                "Opus 5.5",
+                "Opus 5",
+                "Sonnet 5.5",
+                "Haiku 4.5",
+                "Nova 1",
+                "Mythos 5.2"
+            ]
+        );
+        assert_eq!(models[1].id, "claude-opus-5-5");
+        assert_eq!(models[1].supported_efforts.len(), CLAUDE_EFFORTS.len());
+        assert!(claude_models_from(&std::collections::HashMap::new()).is_empty());
     }
 
     #[test]
