@@ -6,15 +6,20 @@ import {
   createMemo,
   createResource,
   createSignal,
+  createUniqueId,
   onCleanup,
   onMount,
   untrack,
 } from "solid-js";
+import { Dynamic } from "solid-js/web";
 import { invoke } from "@tauri-apps/api/core";
+
+import { cx } from "~/lib/cva";
 
 import { kindDisplayLabel, type AgentKind } from "../../lib/agentKind";
 import { forceMaximizedPane, maximizedPaneId } from "../../stores/runtimeLayoutStore";
 import { CheckIcon, ChevronDownIcon, HARNESS_ICONS } from "../icons";
+import { Button } from "../ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -39,6 +44,16 @@ interface HarnessModel {
   supportedEfforts: string[];
   defaultEffort?: string;
 }
+
+/** A segmented choice in the app's control style: a sunken well the height of
+ *  a field, the chosen segment on the quiet `selected` fill. */
+const SEGMENTED = "flex h-8 gap-0.5 rounded-md border border-input bg-background p-0.5";
+const SEGMENT =
+  "focus-ring flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[5px] px-1.5 text-xs text-muted-foreground transition-colors duration-[var(--motion-fast)] hover:bg-hover hover:text-foreground aria-checked:bg-selected aria-checked:font-medium aria-checked:text-foreground";
+
+/** An effort level as Settings names it. */
+const effortLabel = (effort: string): string =>
+  effort === "xhigh" ? "Extra high" : effort.charAt(0).toUpperCase() + effort.slice(1);
 
 /** Harnesses that can review, in the order the picker lists them. */
 const REVIEWER_KINDS: readonly AgentKind[] = ["claude-code", "codex", "opencode"];
@@ -118,15 +133,25 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
     return offered.find((kind) => kind !== props.picker.reviewedKind) ?? offered[0];
   });
 
-  const [models, { mutate: setModels }] = createResource(reviewerKind, async (kind) => {
-    try {
-      const out = await invoke<HarnessModel[]>("list_harness_models", { kind });
-      return Array.isArray(out) ? out : [];
-    } catch (e) {
-      console.warn("[review-picker] list_harness_models failed", e);
-      return [] as HarnessModel[];
+  // Every offered harness's models, fetched once when the picker opens (the
+  // backend answers from its cache). Switching the harness then reads a list
+  // that is already here: no loading state in between, so the sheet does not
+  // collapse and grow again.
+  const [lists, setLists] = createSignal<Partial<Record<AgentKind, HarnessModel[]>>>({});
+  createEffect(() => {
+    for (const kind of kinds()) {
+      if (untrack(lists)[kind]) continue;
+      void invoke<HarnessModel[]>("list_harness_models", { kind })
+        .then((out) => (Array.isArray(out) ? out : []))
+        .catch((e) => {
+          console.warn("[review-picker] list_harness_models failed", e);
+          return [] as HarnessModel[];
+        })
+        .then((out) => setLists((prev) => (prev[kind] ? prev : { ...prev, [kind]: out })));
     }
   });
+  /** The chosen harness's models; undefined until its list has arrived. */
+  const models = (): HarnessModel[] | undefined => lists()[reviewerKind()];
 
   const [selectedModelId, setSelectedModelId] = createSignal<string | null>(null);
   const [selectedEffort, setSelectedEffort] = createSignal<string | null>(null);
@@ -137,7 +162,7 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
   // select its first model unless the current choice is in it.
   createEffect(() => {
     const list = models();
-    if (models.loading || !list || list.length === 0) return;
+    if (!list || list.length === 0) return;
     const current = untrack(selectedModelId);
     if (current !== null && list.some((m) => m.id === current)) return;
     setSelectedModelId(list[0].id);
@@ -148,9 +173,14 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
     models()?.find((m) => m.id === selectedModelId()),
   );
 
+  const efforts = (): string[] => currentModel()?.supportedEfforts ?? [];
+  /** Where the slider stands: the chosen effort, or the model's first. */
+  const effortIndex = (): number => Math.max(0, efforts().indexOf(selectedEffort() ?? ""));
+  const effortId = createUniqueId();
+
   // Keep the effort consistent with the selected model: when the user picks a
   // different model, snap to its `defaultEffort` (or first supported), so the
-  // segmented control never advertises a level the model doesn't accept.
+  // slider never advertises a level the model doesn't accept.
   const onChangeModel = (id: string): void => {
     setSelectedModelId(id);
     const m = models()?.find((x) => x.id === id);
@@ -214,175 +244,195 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
     first?.focus({ preventScroll: true });
   });
 
-  const Icon = createMemo(() => HARNESS_ICONS[reviewerKind() as keyof typeof HARNESS_ICONS]);
-
-  const refresh = async (): Promise<void> => {
-    const kind = reviewerKind();
-    try {
-      const out = await invoke<HarnessModel[]>("list_harness_models_refresh", { kind });
-      if (reviewerKind() === kind) setModels(Array.isArray(out) ? out : []);
-    } catch (e) {
-      console.warn("[review-picker] refresh failed", e);
-    }
-  };
+  const kindLabel = (): string => KIND_LABELS[reviewerKind()] ?? reviewerKind();
 
   return (
     <div
-      class="review-picker-overlay absolute inset-0 z-40 flex flex-col items-center justify-center text-center"
+      class="review-picker-overlay absolute inset-0 z-40 flex items-center justify-center"
       data-testid="review-picker-overlay"
       onClick={(ev) => {
         // Click on the backdrop (this element, not the inner card) cancels.
         if (ev.target === ev.currentTarget) cancel();
       }}
     >
+      {/* The app's dialog sheet (`DialogContent`), sized to the pane. */}
       <div
         ref={(el) => (card = el)}
-        class="review-picker-card"
+        class="review-picker-card floating-surface grid gap-4 overflow-y-auto rounded-xl border border-border-subtle bg-popover p-5 text-left text-popover-foreground [&>*]:min-w-0"
         role="dialog"
         aria-label="Review"
         onClick={(ev) => ev.stopPropagation()}
       >
-        <div class="review-picker-header">
-          <div class="review-picker-icon">
-            {(() => {
-              const I = Icon();
-              return I ? <I class="review-picker-harness-icon" /> : null;
-            })()}
-          </div>
-          <div class="review-picker-title">
-            <div class="review-picker-eyebrow">Review with</div>
-            <div class="review-picker-kind">{KIND_LABELS[reviewerKind()] ?? reviewerKind()}</div>
-          </div>
+        <div class="flex flex-col gap-1">
+          <h2 class="text-xs font-medium">Review this session</h2>
+          <p class="text-[11px] text-foreground-subtle">
+            A second agent reads the changes and reports back.
+          </p>
         </div>
 
-        <div class="review-picker-row">
-          <span class="review-picker-label">Harness</span>
-          <div class="review-picker-segmented" role="radiogroup" aria-label="Reviewer harness">
-            <For each={kinds()}>
-              {(kind) => (
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={reviewerKind() === kind}
-                  class="review-picker-segment"
-                  classList={{ "is-selected": reviewerKind() === kind }}
-                  onClick={() => setChosenKind(kind)}
-                >
-                  {kindDisplayLabel(kind)}
-                </button>
-              )}
-            </For>
+        <div class="space-y-3">
+          <div class="space-y-1">
+            <span class="block text-xs text-muted-foreground">Harness</span>
+            <div class={SEGMENTED} role="radiogroup" aria-label="Reviewer harness">
+              <For each={kinds()}>
+                {(kind) => {
+                  const Icon = HARNESS_ICONS[kind as keyof typeof HARNESS_ICONS];
+                  return (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={reviewerKind() === kind}
+                      class={SEGMENT}
+                      onClick={() => setChosenKind(kind)}
+                    >
+                      <Show when={Icon}>
+                        <Dynamic component={Icon} class="size-3.5 shrink-0" />
+                      </Show>
+                      <span class="truncate">{kindDisplayLabel(kind)}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
           </div>
-        </div>
 
-        <Show
-          when={!models.loading}
-          fallback={<div class="review-picker-skeleton">Loading models…</div>}
-        >
           <Show
-            when={(models()?.length ?? 0) > 0}
+            when={models() !== undefined}
             fallback={
-              <div class="review-picker-empty">
-                <p>No models discovered for {KIND_LABELS[reviewerKind()] ?? reviewerKind()}.</p>
-                <button
-                  class="review-picker-button"
-                  type="button"
-                  disabled={busy()}
-                  onClick={startWithoutOverride}
-                >
-                  Use default config
-                </button>
-              </div>
+              <p class="flex h-[6.75rem] items-center justify-center text-xs text-muted-foreground">
+                Loading models…
+              </p>
             }
           >
-            <div class="review-picker-row">
-              <span class="review-picker-label">Model</span>
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  as="button"
-                  type="button"
-                  class="review-picker-select"
-                  aria-label="Select model"
-                >
-                  <span class="review-picker-select-label">
-                    {currentModel()?.label ?? "Select a model…"}
-                  </span>
-                  <ChevronDownIcon class="review-picker-select-chevron" />
-                </DropdownMenuTrigger>
-                <DropdownMenuPortal>
-                  <DropdownMenuContent class="review-picker-menu">
-                    <For each={models() ?? []}>
-                      {(m) => (
-                        <DropdownMenuItem
-                          class="review-picker-menu-item"
-                          onSelect={() => onChangeModel(m.id)}
-                        >
-                          <CheckIcon
-                            class="review-picker-menu-check"
-                            classList={{ "is-current": selectedModelId() === m.id }}
-                          />
-                          <span>{m.label}</span>
-                        </DropdownMenuItem>
-                      )}
-                    </For>
-                  </DropdownMenuContent>
-                </DropdownMenuPortal>
-              </DropdownMenu>
-              <button
-                class="review-picker-icon-button"
-                type="button"
-                aria-label="Refresh models"
-                title="Refresh models"
-                onClick={() => void refresh()}
-              >
-                ↻
-              </button>
-            </div>
-
-            <Show when={(currentModel()?.supportedEfforts.length ?? 0) > 0}>
-              <div class="review-picker-row">
-                <label class="review-picker-label">Effort</label>
-                <div class="review-picker-segmented" role="radiogroup">
-                  <For each={currentModel()?.supportedEfforts ?? []}>
-                    {(effort) => (
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={selectedEffort() === effort}
-                        class="review-picker-segment"
-                        classList={{ "is-selected": selectedEffort() === effort }}
-                        onClick={() => setSelectedEffort(effort)}
-                      >
-                        {effort}
-                      </button>
-                    )}
-                  </For>
+            <Show
+              when={(models()?.length ?? 0) > 0}
+              fallback={
+                <div class="flex flex-col items-center gap-2 py-2 text-center">
+                  <p class="text-xs text-muted-foreground">No models found for {kindLabel()}.</p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    disabled={busy()}
+                    onClick={startWithoutOverride}
+                  >
+                    Use default config
+                  </Button>
+                </div>
+              }
+            >
+              <div class="space-y-1">
+                <span class="block text-xs text-muted-foreground">Model</span>
+                <div class="flex">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      as="button"
+                      type="button"
+                      class="flex h-8 min-w-0 flex-1 items-center justify-between gap-2 rounded-md border border-input bg-background px-2 text-left text-xs text-foreground transition-colors hover:bg-muted focus:border-ring focus:outline-none"
+                      aria-label="Select model"
+                    >
+                      <span class="truncate">{currentModel()?.label ?? "Select a model…"}</span>
+                      <ChevronDownIcon
+                        class="size-3 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuPortal>
+                      <DropdownMenuContent class="max-h-72 max-w-md min-w-[var(--kb-popper-anchor-width)] overflow-y-auto">
+                        <For each={models() ?? []}>
+                          {(m) => (
+                            <DropdownMenuItem class="text-xs" onSelect={() => onChangeModel(m.id)}>
+                              <CheckIcon
+                                class={cx(
+                                  "size-3.5 shrink-0",
+                                  selectedModelId() === m.id ? "" : "invisible",
+                                )}
+                              />
+                              <span class="truncate">{m.label}</span>
+                            </DropdownMenuItem>
+                          )}
+                        </For>
+                      </DropdownMenuContent>
+                    </DropdownMenuPortal>
+                  </DropdownMenu>
                 </div>
               </div>
+
+              <Show when={efforts().length > 0}>
+                <div class="space-y-1">
+                  <div class="flex items-baseline justify-between text-xs">
+                    <label for={effortId} class="text-muted-foreground">
+                      Effort
+                    </label>
+                    <span class="font-medium text-foreground">
+                      {effortLabel(efforts()[effortIndex()])}
+                    </span>
+                  </div>
+                  <Show
+                    when={efforts().length > 1}
+                    fallback={<p class="text-[11px] text-foreground-subtle">The only level.</p>}
+                  >
+                    {/* The range input takes pointer and keyboard; the track,
+                        fill, step dots and thumb under it are drawn. */}
+                    <div
+                      class="raum-slider"
+                      style={{ "--slider-at": String(effortIndex() / (efforts().length - 1)) }}
+                    >
+                      <input
+                        id={effortId}
+                        type="range"
+                        min={0}
+                        max={efforts().length - 1}
+                        step={1}
+                        value={effortIndex()}
+                        aria-valuetext={effortLabel(efforts()[effortIndex()])}
+                        onInput={(ev) =>
+                          setSelectedEffort(efforts()[Number(ev.currentTarget.value)])
+                        }
+                      />
+                      <div class="raum-slider-rail" />
+                      <div class="raum-slider-fill" />
+                      <For each={efforts()}>
+                        {(_, i) => (
+                          <span
+                            class="raum-slider-dot"
+                            classList={{ "is-passed": i() <= effortIndex() }}
+                            style={{ "--slider-step": String(i() / (efforts().length - 1)) }}
+                          />
+                        )}
+                      </For>
+                      <div class="raum-slider-thumb" />
+                    </div>
+                  </Show>
+                </div>
+              </Show>
             </Show>
           </Show>
-        </Show>
+        </div>
 
         <Show when={error()}>
           {(message) => (
-            <div class="review-picker-error" role="alert">
+            <p
+              class="text-[11px] leading-relaxed text-destructive [overflow-wrap:anywhere]"
+              role="alert"
+            >
               {message()}
-            </div>
+            </p>
           )}
         </Show>
 
-        <div class="review-picker-actions">
-          <button class="review-picker-button is-ghost" type="button" onClick={cancel}>
+        <div class="flex justify-end gap-2">
+          <Button variant="outline" size="sm" type="button" onClick={cancel}>
             Cancel
-          </button>
-          <button
-            class="review-picker-button is-primary"
+          </Button>
+          <Button
+            size="sm"
             type="button"
             onClick={startReview}
             disabled={busy() || currentModel() === undefined}
           >
             Start review
-          </button>
+          </Button>
         </div>
       </div>
     </div>

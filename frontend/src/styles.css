@@ -765,11 +765,11 @@ body,
 }
 
 /* ── Review picker overlay (cross-harness review) ───────────────────── */
-/* Declares itself as a `size` container so the inner card and its segmented
-   controls can scale to the pane (the overlay frame has no
-   `container-type`, so `cqi`/`cqb` would otherwise resolve against the
-   viewport). Sized for v1 to feel like a small focused dialog
-   rather than a full-pane takeover; the backdrop dims the pane.
+/* The app's dialog (`ui/dialog.tsx`: scrim, popover sheet) inside one pane.
+   Everything on the sheet is the shared controls; only what the pane needs
+   lives here. A `size` container, so the sheet scales to the pane (the
+   overlay frame has no `container-type`, so `cqi`/`cqb` would otherwise
+   resolve against the viewport).
 
    `pointer-events: auto` is load-bearing: the ancestor `.pane-overlay-frame`
    has `pointer-events: none`. Without this override, every click on the
@@ -781,307 +781,144 @@ body,
   overflow: hidden;
   min-width: 0;
   min-height: 0;
-  padding: clamp(0.5rem, 4cqi, 3rem);
-  background: linear-gradient(
-    180deg,
-    color-mix(in oklab, var(--background) 86%, transparent),
-    color-mix(in oklab, var(--background) 76%, transparent)
-  );
-  backdrop-filter: blur(3px);
-  animation: review-picker-in 140ms ease-out;
+  padding: clamp(0.5rem, 4cqi, 2rem);
+  background: var(--scrim);
+  animation: review-picker-in var(--motion-fast) var(--motion-ease);
   pointer-events: auto;
 }
 
 @keyframes review-picker-in {
   from {
     opacity: 0;
-    transform: scale(0.985);
   }
   to {
     opacity: 1;
-    transform: scale(1);
   }
 }
 
 .review-picker-card {
-  display: flex;
-  width: min(28rem, 88cqi);
-  max-height: 92cqb;
-  flex-direction: column;
-  gap: clamp(0.55rem, 1.6cqi, 1rem);
-  padding: clamp(0.7rem, 2.6cqi, 1.4rem);
-  border: 1px solid color-mix(in oklab, var(--foreground) 18%, transparent);
-  border-radius: 12px;
-  background: color-mix(in oklab, var(--surface-raised) 96%, transparent);
-  box-shadow:
-    0 24px 60px -28px rgba(0, 0, 0, 0.85),
-    inset 0 1px 0 color-mix(in oklab, var(--foreground) 14%, transparent);
-  text-align: left;
-  overflow: hidden;
+  width: min(24rem, 100%);
+  max-height: 100%;
 }
 
-.review-picker-header {
-  display: flex;
-  align-items: center;
-  gap: 0.7rem;
+/* ── Slider ─────────────────────────────────────────────────────────── */
+/* A stepped slider as a control of its own: a recessed rail, lit in the
+   foreground tone from a faint start to full strength at the thumb, a dot
+   per step still ahead, and a knob that overhangs the rail a little and
+   snaps between the steps. `--slider-at` (0…1, set by the component) is
+   where it stands. The range input on top is invisible and takes pointer and
+   keyboard; its own thumb is as wide as the drawn one, so a press lands on
+   the step it shows. */
+.raum-slider {
+  --slider-thumb: 24px;
+  --slider-travel: calc(100% - var(--slider-thumb));
+  --slider-accent: var(--foreground);
+  position: relative;
+  height: 24px;
 }
 
-.review-picker-icon {
-  display: grid;
-  width: clamp(2rem, 9cqi, 2.6rem);
-  aspect-ratio: 1;
-  flex-shrink: 0;
-  place-items: center;
-  border: 1px solid color-mix(in oklab, var(--foreground) 22%, transparent);
-  border-radius: 8px;
-  background: color-mix(in oklab, var(--surface-raised) 92%, transparent);
-}
-
-.review-picker-harness-icon {
-  width: 70%;
-  height: 70%;
-}
-
-.review-picker-title {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-}
-
-.review-picker-eyebrow {
-  font-size: 0.72rem;
-  letter-spacing: 0.04em;
-  color: color-mix(in oklab, var(--foreground) 60%, transparent);
-  text-transform: uppercase;
-}
-
-.review-picker-kind {
-  font-size: clamp(0.95rem, 2.6cqi, 1.15rem);
-  font-weight: 650;
-  text-transform: capitalize;
-  color: var(--foreground);
-}
-
-.review-picker-row {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-
-.review-picker-label {
-  flex-shrink: 0;
-  width: 4.2rem;
-  font-size: 0.78rem;
-  color: color-mix(in oklab, var(--foreground) 70%, transparent);
-}
-
-/* Trigger for the model dropdown. The visual contract is the same as a
-   native select (border + chevron + label) but it's a real button so the
-   menu can be the project's Kobalte `DropdownMenu` (consistent with the
-   settings-modal triggers) instead of an OS-rendered listbox. */
-.review-picker-select {
-  display: flex;
-  flex: 1 1 auto;
-  min-width: 0;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.4rem;
-  padding: 0.32rem 0.55rem;
-  border: 1px solid color-mix(in oklab, var(--foreground) 22%, transparent);
-  border-radius: 6px;
-  background: color-mix(in oklab, var(--background) 92%, transparent);
-  color: var(--foreground);
-  font-family: inherit;
-  font-size: 0.85rem;
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background 120ms ease,
-    border-color 120ms ease;
-}
-
-.review-picker-select:hover,
-.review-picker-select[data-expanded] {
-  background: color-mix(in oklab, var(--surface-raised) 96%, transparent);
-  border-color: color-mix(in oklab, var(--foreground) 32%, transparent);
-}
-
-.review-picker-select:focus-visible {
-  outline: 2px solid color-mix(in oklab, var(--project-accent, var(--foreground)) 60%, transparent);
-  outline-offset: 1px;
-}
-
-.review-picker-select-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.review-picker-select-chevron {
-  width: 0.85rem;
-  height: 0.85rem;
-  flex-shrink: 0;
-  color: color-mix(in oklab, var(--foreground) 60%, transparent);
-  transition: transform 140ms ease;
-}
-
-.review-picker-select[data-expanded] .review-picker-select-chevron {
-  transform: rotate(180deg);
-}
-
-/* Kobalte `DropdownMenuContent` for the picker. The Content component
-   already ships with its own border / shadow / animation classes; we just
-   constrain its width to the trigger and cap its height for long lists. */
-.review-picker-menu {
-  min-width: var(--kb-popper-anchor-width);
-  max-width: 28rem;
-  max-height: 18rem;
-  font-size: 0.83rem;
-}
-
-.review-picker-menu-item {
-  gap: 0.45rem;
-}
-
-.review-picker-menu-check {
-  width: 0.85rem;
-  height: 0.85rem;
-  flex-shrink: 0;
+.raum-slider input {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  appearance: none;
+  background: transparent;
   opacity: 0;
-  color: color-mix(in oklab, var(--project-accent, var(--foreground)) 80%, transparent);
-}
-
-.review-picker-menu-check.is-current {
-  opacity: 1;
-}
-
-.review-picker-icon-button {
-  display: grid;
-  width: 1.7rem;
-  height: 1.7rem;
-  flex-shrink: 0;
-  place-items: center;
-  border: 1px solid color-mix(in oklab, var(--foreground) 18%, transparent);
-  border-radius: 6px;
-  background: color-mix(in oklab, var(--background) 92%, transparent);
-  color: color-mix(in oklab, var(--foreground) 75%, transparent);
-  font-size: 0.85rem;
   cursor: pointer;
+}
+
+.raum-slider input::-webkit-slider-thumb {
+  width: var(--slider-thumb);
+  height: 24px;
+  appearance: none;
+}
+
+.raum-slider-rail,
+.raum-slider-fill,
+.raum-slider-dot,
+.raum-slider-thumb {
+  position: absolute;
+  pointer-events: none;
+}
+
+/* The rail and its fill share one inset and radius, so the fill reads as the
+   rail lit up, not as a bar laid on it. */
+.raum-slider-rail,
+.raum-slider-fill {
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: 9px;
+}
+
+.raum-slider-rail {
+  right: 0;
+  background: color-mix(in oklab, var(--background) 70%, black);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklab, var(--foreground) 9%, transparent),
+    inset 0 1px 3px rgb(0 0 0 / 0.5);
+}
+
+.raum-slider-fill {
+  width: calc(var(--slider-thumb) / 2 + var(--slider-at) * var(--slider-travel));
+  background: linear-gradient(
+    to right,
+    color-mix(in oklab, var(--slider-accent) 6%, transparent),
+    color-mix(in oklab, var(--slider-accent) 22%, transparent) 55%,
+    color-mix(in oklab, var(--slider-accent) 52%, transparent)
+  );
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.14),
+    inset 0 -1px 0 rgb(0 0 0 / 0.18);
+  transition: width 220ms var(--motion-ease);
+}
+
+.raum-slider-dot {
+  top: 50%;
+  left: calc(var(--slider-thumb) / 2 + var(--slider-step) * var(--slider-travel));
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--foreground) 28%, transparent);
+  transform: translate(-50%, -50%);
+  transition: opacity 220ms var(--motion-ease);
+}
+
+.raum-slider-dot.is-passed {
+  opacity: 0;
+}
+
+.raum-slider-thumb {
+  top: 0;
+  bottom: 0;
+  left: calc(var(--slider-at) * var(--slider-travel));
+  width: var(--slider-thumb);
+  border-radius: 9px;
+  background: linear-gradient(to bottom, #fff, #dedee4);
+  box-shadow:
+    inset 0 1px 0 #fff,
+    0 0 0 1px rgb(0 0 0 / 0.3),
+    0 1px 2px rgb(0 0 0 / 0.5),
+    0 4px 10px -3px rgb(0 0 0 / 0.6);
   transition:
-    background 120ms ease,
-    color 120ms ease;
+    left 220ms var(--motion-ease),
+    transform var(--motion-fast) var(--motion-ease),
+    box-shadow var(--motion-fast) var(--motion-ease);
 }
 
-.review-picker-icon-button:hover {
-  background: color-mix(in oklab, var(--surface-raised) 96%, transparent);
-  color: var(--foreground);
+.raum-slider input:active ~ .raum-slider-thumb {
+  transform: scale(0.93);
 }
 
-.review-picker-segmented {
-  display: flex;
-  flex: 1 1 auto;
-  min-width: 0;
-  gap: 0;
-  border: 1px solid color-mix(in oklab, var(--foreground) 18%, transparent);
-  border-radius: 6px;
-  overflow: hidden;
-  background: color-mix(in oklab, var(--background) 92%, transparent);
-}
-
-.review-picker-segment {
-  flex: 1 1 0;
-  padding: 0.3rem 0.45rem;
-  border: 0;
-  border-right: 1px solid color-mix(in oklab, var(--foreground) 12%, transparent);
-  background: transparent;
-  color: color-mix(in oklab, var(--foreground) 70%, transparent);
-  font-family: inherit;
-  font-size: 0.78rem;
-  text-transform: capitalize;
-  cursor: pointer;
-  transition:
-    background 120ms ease,
-    color 120ms ease;
-}
-
-.review-picker-segment:last-child {
-  border-right: 0;
-}
-
-.review-picker-segment:hover {
-  color: var(--foreground);
-  background: color-mix(in oklab, var(--surface-raised) 80%, transparent);
-}
-
-.review-picker-segment.is-selected {
-  background: color-mix(in oklab, var(--project-accent, var(--foreground)) 22%, transparent);
-  color: var(--foreground);
-  font-weight: 600;
-}
-
-.review-picker-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 0.5rem;
-  margin-top: 0.2rem;
-}
-
-.review-picker-button {
-  padding: 0.4rem 0.85rem;
-  border: 1px solid color-mix(in oklab, var(--foreground) 18%, transparent);
-  border-radius: 6px;
-  background: color-mix(in oklab, var(--background) 92%, transparent);
-  color: var(--foreground);
-  font-family: inherit;
-  font-size: 0.83rem;
-  cursor: pointer;
-  transition:
-    background 120ms ease,
-    border-color 120ms ease;
-}
-
-.review-picker-button:hover {
-  background: color-mix(in oklab, var(--surface-raised) 96%, transparent);
-}
-
-.review-picker-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.review-picker-button.is-ghost {
-  background: transparent;
-}
-
-.review-picker-button.is-primary {
-  border-color: color-mix(in oklab, var(--project-accent, var(--foreground)) 50%, transparent);
-  background: color-mix(in oklab, var(--project-accent, var(--foreground)) 18%, transparent);
-}
-
-.review-picker-button.is-primary:hover {
-  background: color-mix(in oklab, var(--project-accent, var(--foreground)) 28%, transparent);
-}
-
-.review-picker-skeleton,
-.review-picker-empty {
-  padding: 1rem 0.4rem;
-  color: color-mix(in oklab, var(--foreground) 65%, transparent);
-  font-size: 0.83rem;
-  text-align: center;
-}
-
-.review-picker-empty p {
-  margin: 0 0 0.6rem;
-}
-
-/* `prepare_review` failed: say why, quietly, above the actions. */
-.review-picker-error {
-  color: color-mix(in oklab, var(--destructive) 85%, var(--foreground));
-  font-size: 0.78rem;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
+.raum-slider input:focus-visible ~ .raum-slider-thumb {
+  box-shadow:
+    inset 0 1px 0 #fff,
+    0 0 0 1px rgb(0 0 0 / 0.3),
+    0 0 0 3px color-mix(in oklab, var(--ring) 55%, transparent),
+    0 4px 10px -3px rgb(0 0 0 / 0.6);
 }
 
 /* ── Sidebar resize handle ─────────────────────────────────────────── */
