@@ -19,6 +19,7 @@ import {
   showsPlanUnit,
   tightestBudget,
   tightestPlanWindow,
+  utcOffsetTransitions,
   visibleHarnesses,
   type ProviderLimit,
 } from "./usage";
@@ -73,6 +74,37 @@ describe("formatResetsAt", () => {
     expect(formatResetsAt(new Date(2026, 11, 1, 14, 30).getTime(), now)).toBe("14:30");
     expect(formatResetsAt(new Date(2026, 11, 3, 8, 5).getTime(), now)).toBe("Thu 08:05");
     expect(formatResetsAt(new Date(2026, 11, 24, 8, 5).getTime(), now)).toBe("12/24");
+  });
+  it("dates a past reading the same way", () => {
+    expect(formatResetsAt(new Date(2026, 11, 1, 9, 15).getTime(), now)).toBe("09:15");
+    expect(formatResetsAt(new Date(2026, 10, 28, 9, 15).getTime(), now)).toBe("Sat 09:15");
+    expect(formatResetsAt(new Date(2026, 10, 2, 9, 15).getTime(), now)).toBe("11/02");
+  });
+});
+
+describe("utcOffsetTransitions", () => {
+  // Europe/Berlin in 2026: summer time from 29 Mar 01:00 UTC to 25 Oct 01:00 UTC.
+  const spring = Date.UTC(2026, 2, 29, 1, 0);
+  const autumn = Date.UTC(2026, 9, 25, 1, 0);
+  const berlin = (ms: number) => (ms >= spring && ms < autumn ? 120 : 60);
+
+  it("pins each daylight-saving change to its minute", () => {
+    const from = Date.UTC(2026, 9, 17, 12, 34, 56);
+    expect(utcOffsetTransitions(from, Date.UTC(2027, 0, 31), berlin)).toEqual([
+      [from, 120],
+      [autumn, 60],
+    ]);
+    const march = Date.UTC(2026, 2, 20, 7, 0);
+    expect(utcOffsetTransitions(march, autumn + 3_600_000, berlin)).toEqual([
+      [march, 60],
+      [spring, 120],
+      [autumn, 60],
+    ]);
+  });
+
+  it("is one entry for a zone without changes", () => {
+    const from = Date.UTC(2026, 0, 1);
+    expect(utcOffsetTransitions(from, from + 400 * 86_400_000, () => -480)).toEqual([[from, -480]]);
   });
 });
 

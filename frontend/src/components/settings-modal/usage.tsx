@@ -173,11 +173,11 @@ export const UsageSection: Component = () => {
       <SettingsPanel title="Budgets">
         <div class="settings-list">
           <p class="settings-description px-3.5 py-3">
-            Leave a field empty for no budget. Token budgets count input, output and cache tokens
-            and accept k / m / b (e.g. <span class="font-mono">500m</span>). Budgets are soft: at
-            100 % raum warns clearly but never stops or blocks a running session. Claude Code and
-            Codex dollars are estimates at API list prices (a subscription bills differently);
-            OpenCode's are the cost it recorded.
+            Leave a field empty for no budget. Token budgets count input, output and cache-write
+            tokens (cache reads are left out) and accept k / m / b (e.g.{" "}
+            <span class="font-mono">500m</span>). Budgets are soft: at 100 % raum warns clearly but
+            never stops or blocks a running session. Claude Code and Codex dollars are estimates at
+            API list prices (a subscription bills differently); OpenCode's are the cost it recorded.
           </p>
           <For each={USAGE_KINDS}>
             {(kind) => (

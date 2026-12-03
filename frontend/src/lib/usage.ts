@@ -231,6 +231,49 @@ export function usageKindLabel(kind: UsageKind): string {
   }
 }
 
+const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
+
+/** Local time minus UTC at `ms`, in minutes, from the JS timezone database. */
+export function localUtcOffsetAt(ms: number): number {
+  return -new Date(ms).getTimezoneOffset();
+}
+
+/**
+ * The local UTC offset over `[fromMs, toMs]` as `[from ms, offset minutes]`
+ * transitions, first one at `fromMs` — what the backend needs to bucket
+ * usage by local date across a daylight-saving change (it has no timezone
+ * database). Sampled daily, each change pinned to its minute.
+ */
+export function utcOffsetTransitions(
+  fromMs: number,
+  toMs: number,
+  offsetAt: (ms: number) => number = localUtcOffsetAt,
+): [number, number][] {
+  let prev = offsetAt(fromMs);
+  const out: [number, number][] = [[fromMs, prev]];
+  let prevMs = fromMs;
+  while (prevMs < toMs) {
+    const at = Math.min(prevMs + DAY_MS, toMs);
+    const off = offsetAt(at);
+    if (off !== prev) {
+      let lo = prevMs;
+      let hi = at;
+      while (hi - lo > MINUTE_MS) {
+        const mid = lo + Math.floor((hi - lo) / 2);
+        if (offsetAt(mid) === prev) lo = mid;
+        else hi = mid;
+      }
+      // Offsets change on a whole minute; at most one lies in (lo, hi].
+      const minute = Math.floor(hi / MINUTE_MS) * MINUTE_MS;
+      out.push([minute > lo ? minute : hi, off]);
+      prev = off;
+    }
+    prevMs = at;
+  }
+  return out;
+}
+
 /** Compact token count: `999`, `12.3k`, `290M`, `1.0B`. */
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0";
@@ -275,12 +318,13 @@ export function costPrefix(t: UsageTotals): string {
 const pad = (n: number) => n.toString().padStart(2, "0");
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/** Local reset time: `14:30` within a day, `Thu 08:00` within a week,
- *  `12/24` beyond. */
+/** Local time of a reset (or of a past reading): `14:30` within a day,
+ *  `Thu 08:00` within a week, `12/24` beyond — in either direction, so a
+ *  reading from three days ago does not pass for one from today. */
 export function formatResetsAt(ms: number, nowMs: number = Date.now()): string {
   const d = new Date(ms);
   const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const delta = ms - nowMs;
+  const delta = Math.abs(ms - nowMs);
   if (delta < 24 * 3_600_000) return hm;
   if (delta < 7 * 24 * 3_600_000) return `${WEEKDAYS[d.getDay()]} ${hm}`;
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;

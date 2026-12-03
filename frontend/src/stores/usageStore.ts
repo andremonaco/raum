@@ -16,6 +16,7 @@ import {
   budgetCrossings,
   describeBudget,
   usageKindLabel,
+  utcOffsetTransitions,
   type BudgetCrossing,
   type UsageConfig,
   type UsageKind,
@@ -78,6 +79,18 @@ export function utcOffsetMinutes(): number {
   return -new Date().getTimezoneOffset();
 }
 
+/** The calendar arguments of `usage_report` / `usage_refresh`: the offset
+ *  now, and its transitions from before the 7-day history to a year ahead,
+ *  so the background refresh keeps local days right across a
+ *  daylight-saving change without the frontend asking again. */
+function calendarArgs(): { utcOffsetMinutes: number; utcOffsets: [number, number][] } {
+  const now = Date.now();
+  return {
+    utcOffsetMinutes: utcOffsetMinutes(),
+    utcOffsets: utcOffsetTransitions(now - 10 * 86_400_000, now + 400 * 86_400_000),
+  };
+}
+
 function announce(c: BudgetCrossing): void {
   const who = usageKindLabel(c.kind);
   const when = WINDOW_LONG_LABEL[c.window];
@@ -115,9 +128,7 @@ export async function initUsage(): Promise<void> {
   }
   setLoading(true);
   try {
-    applyUsageReport(
-      await invoke<UsageReport>("usage_report", { utcOffsetMinutes: utcOffsetMinutes() }),
-    );
+    applyUsageReport(await invoke<UsageReport>("usage_report", calendarArgs()));
   } catch {
     // Backend unavailable; the readout stays hidden.
   } finally {
@@ -129,9 +140,7 @@ export async function refreshUsage(): Promise<void> {
   if (loading()) return;
   setLoading(true);
   try {
-    applyUsageReport(
-      await invoke<UsageReport>("usage_refresh", { utcOffsetMinutes: utcOffsetMinutes() }),
-    );
+    applyUsageReport(await invoke<UsageReport>("usage_refresh", calendarArgs()));
   } catch (e) {
     console.warn("usage_refresh failed", e);
   } finally {
