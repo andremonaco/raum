@@ -48,6 +48,26 @@ const SOLID_BUTTON =
 export const DOPPEL_SECTION_LABEL =
   "font-mono text-[9px] uppercase tracking-wide text-muted-foreground";
 
+/** Why a backend call failed, in words. */
+export const doppelReason = (e: unknown): string =>
+  typeof e === "string" ? e : e instanceof Error ? e.message : "see the raum log";
+
+/**
+ * Run a call nothing waits on. A failure is never left unhandled: with
+ * `onFail` (a user's click) it is said as "Could not <what>: <why>", without
+ * (bookkeeping such as a seen-mark) it is dropped, the next refresh shows
+ * the truth.
+ */
+export function doppelTry(
+  call: Promise<unknown>,
+  what?: string,
+  onFail?: (text: string) => void,
+): void {
+  void call.catch((e: unknown) => {
+    if (onFail && what) onFail(`Could not ${what}: ${doppelReason(e)}`);
+  });
+}
+
 /** A small switch, for the inbox's lists. */
 export const DoppelToggle: Component<{
   label: string;
@@ -102,8 +122,14 @@ export const DoppelActionButton: Component<{
     const { onStart, onDone } = p;
     setBusy(true);
     onStart?.(action);
-    const error = await performDoppelAction(action, args);
-    setBusy(false);
+    let error: string | null;
+    try {
+      error = await performDoppelAction(action, args);
+    } catch (e) {
+      error = e instanceof Error ? e.message : typeof e === "string" ? e : "that did not work";
+    } finally {
+      setBusy(false);
+    }
     onDone?.(error, action);
   };
   const note = () => doppelActionNote(p.action, p.item);
@@ -207,46 +233,63 @@ export const DoppelPreviewTag: Component = () => (
  * with the ways out next to it. Shown in the glance and the inbox until it
  * is read in either.
  */
-export const DoppelIntro: Component<{ slug: string | undefined }> = (p) => (
-  <Show when={!doppelIntroRead()}>
-    <div
-      class="mb-1 space-y-1 rounded bg-surface-sunken px-1.5 py-1.5 text-[10px] leading-snug text-muted-foreground"
-      data-testid="doppel-intro"
-    >
-      <p class="text-foreground">Doppel is on. It is a preview: expect it to change.</p>
-      <p>
-        In the background it reads what your sessions finish with and which commands they ran,
-        checks GitHub through your <code>gh</code> login, and looks up your dependencies online. It
-        runs your own harness on a small model, so it uses some of that plan; today's use is shown
-        at the bottom of its inbox. Anything that changes code, runs a command against your
-        infrastructure or uses a stronger model waits for your click.
-      </p>
-      <div class="flex gap-1">
-        <button type="button" class={DOPPEL_TEXT_BUTTON} onClick={markDoppelIntroRead}>
-          Got it
-        </button>
-        <Show when={p.slug}>
-          {(slug) => (
-            <button
-              type="button"
-              class={DOPPEL_QUIET_BUTTON}
-              onClick={() => void setDoppelPaused(slug(), true)}
-            >
-              Pause for this project
-            </button>
+export const DoppelIntro: Component<{ slug: string | undefined }> = (p) => {
+  // Switching off writes config.toml, which can refuse (an unparsable file).
+  const [error, setError] = createSignal<string | null>(null);
+  const attempt = (call: () => Promise<unknown>) => {
+    setError(null);
+    void call().catch((e: unknown) =>
+      setError(typeof e === "string" ? e : "that did not work — see the raum log"),
+    );
+  };
+  return (
+    <Show when={!doppelIntroRead()}>
+      <div
+        class="mb-1 space-y-1 rounded bg-surface-sunken px-1.5 py-1.5 text-[10px] leading-snug text-muted-foreground"
+        data-testid="doppel-intro"
+      >
+        <p class="text-foreground">Doppel is on. It is a preview: expect it to change.</p>
+        <p>
+          In the background it reads what your sessions finish with and which commands they ran,
+          checks GitHub through your <code>gh</code> login, and looks up your dependencies online.
+          It runs your own harness on a small model, so it uses some of that plan; today's use is
+          shown at the bottom of its inbox. Anything that changes code, runs a command against your
+          infrastructure or uses a stronger model waits for your click.
+        </p>
+        <div class="flex gap-1">
+          <button type="button" class={DOPPEL_TEXT_BUTTON} onClick={markDoppelIntroRead}>
+            Got it
+          </button>
+          <Show when={p.slug}>
+            {(slug) => (
+              <button
+                type="button"
+                class={DOPPEL_QUIET_BUTTON}
+                onClick={() => attempt(() => setDoppelPaused(slug(), true))}
+              >
+                Pause for this project
+              </button>
+            )}
+          </Show>
+          <button
+            type="button"
+            class={DOPPEL_QUIET_BUTTON}
+            onClick={() => attempt(() => setDoppelEnabled(false))}
+          >
+            Turn it off
+          </button>
+        </div>
+        <Show when={error()}>
+          {(text) => (
+            <p class="text-foreground" role="status" data-testid="doppel-intro-error">
+              Could not change that: {text()}
+            </p>
           )}
         </Show>
-        <button
-          type="button"
-          class={DOPPEL_QUIET_BUTTON}
-          onClick={() => void setDoppelEnabled(false)}
-        >
-          Turn it off
-        </button>
       </div>
-    </div>
-  </Show>
-);
+    </Show>
+  );
+};
 
 const projectName = (slug: string) => projectBySlug().get(slug)?.name ?? slug;
 

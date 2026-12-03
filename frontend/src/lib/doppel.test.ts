@@ -82,6 +82,10 @@ import {
   doppelFactGroups,
   doppelGettingToKnow,
   doppelHydrationLine,
+  doppelView,
+  refreshDoppel,
+  type DoppelProjectConfig,
+  type DoppelSettings,
 } from "./doppel";
 import { setActiveProjectSlug } from "../stores/projectStore";
 import {
@@ -149,6 +153,33 @@ describe("startDoppelItem", () => {
     await startDoppelItem({ slug: "p", rootPath: "/repo", harness: "claude-code", item: item() });
     s.stop();
     expect(s.detail[0]?.worktreeId).toBe("/repo");
+  });
+});
+
+describe("refreshDoppel", () => {
+  it("never lets an older answer overwrite a newer one", async () => {
+    // Two reads in flight; the backend answers the second first.
+    const answers: ((v: unknown) => void)[] = [];
+    invoke.mockImplementation(
+      (cmd: unknown) =>
+        new Promise((resolve) => {
+          if (cmd === "doppel_get") answers.push(resolve);
+          else resolve(null);
+        }),
+    );
+    const first = refreshDoppel("p");
+    const second = refreshDoppel("p");
+    answers[1]!(view({ running: false, unseen: 2 }));
+    await second;
+    answers[0]!(view({ running: true, unseen: 0 }));
+    await first;
+    expect(doppelView("p")?.running).toBe(false);
+    expect(doppelView("p")?.unseen).toBe(2);
+
+    // A later read still lands.
+    invoke.mockImplementation(async () => view({ unseen: 5 }));
+    await refreshDoppel("p");
+    expect(doppelView("p")?.unseen).toBe(5);
   });
 });
 
@@ -777,6 +808,37 @@ describe("one recommended action per card", () => {
       doppelActions(item(), view({ harness: null, strongHarness: null, settings: off.settings })),
     ).toEqual({ primary: null, others: [] });
   });
+
+  it("offers by the settings in force for the project, not the global ones", () => {
+    const projectConfig = (settings: DoppelSettings): DoppelProjectConfig => ({
+      enabled: true,
+      paused: false,
+      settings,
+      local: true,
+      repo: false,
+      overridden: [],
+      ignored: [],
+    });
+    const global = view().settings;
+    // Switched off by the project file: the backend would refuse, so not offered.
+    const offHere = view({
+      projectConfig: projectConfig({ ...global, research: "off", fix: "off" }),
+    });
+    expect(doppelActions(item({ kind: "risk", recommended: "fix" }), offHere)).toEqual({
+      primary: "start",
+      others: [],
+    });
+    expect(doppelRecommendation(item({ recommended: "research" }), offHere)).toBeNull();
+    // Off globally but on for this project: offered.
+    const onHere = view({
+      settings: { ...global, research: "off", fix: "off" },
+      projectConfig: projectConfig({ ...global, research: "ask", fix: "ask" }),
+    });
+    expect(doppelActions(item({ kind: "risk" }), onHere)).toEqual({
+      primary: "investigate",
+      others: ["start", "fix"],
+    });
+  });
 });
 
 describe("what arrives", () => {
@@ -863,6 +925,18 @@ describe("what arrives", () => {
     expect(await performDoppelAction("start", args)).toBeNull();
     s.stop();
     expect(s.detail[0]).toMatchObject({ projectSlug: "p", worktreeId: "/repo" });
+  });
+
+  it("resolves with what went wrong when recording a started session fails", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_item_started") throw "ledger is locked";
+      return null;
+    });
+    const s = spawns();
+    const args = { slug: "p", rootPath: "/repo", view: view(), item: item() };
+    await expect(performDoppelAction("start", args)).resolves.toBe("ledger is locked");
+    s.stop();
+    expect(s.detail).toHaveLength(1);
   });
 });
 

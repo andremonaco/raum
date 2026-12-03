@@ -72,6 +72,7 @@ import {
   DoppelElapsed,
   DoppelIntro,
   DoppelPreviewTag,
+  doppelTry,
 } from "./doppel-parts";
 import { Popover, PopoverContent, PopoverPortal, PopoverTrigger } from "./ui/popover";
 
@@ -97,26 +98,43 @@ function watchedProjects(): Watched[] {
 }
 
 /** What Doppel is, for someone who has it switched off. */
-const DoppelOff: Component = () => (
-  <div
-    class="w-[320px] max-w-[92vw] space-y-2 p-3 text-[11px] leading-snug text-muted-foreground"
-    data-testid="doppel-off"
-  >
-    <div class="flex items-center gap-1.5">
-      <Title class="text-sm font-semibold text-foreground">Doppel is off.</Title>
-      <DoppelPreviewTag />
+const DoppelOff: Component = () => {
+  // Turning on writes config.toml, which can refuse (an unparsable file).
+  const [error, setError] = createSignal<string | null>(null);
+  const turnOn = () => {
+    setError(null);
+    void setDoppelEnabled(true).catch((e: unknown) =>
+      setError(typeof e === "string" ? e : "that did not work — see the raum log"),
+    );
+  };
+  return (
+    <div
+      class="w-[320px] max-w-[92vw] space-y-2 p-3 text-[11px] leading-snug text-muted-foreground"
+      data-testid="doppel-off"
+    >
+      <div class="flex items-center gap-1.5">
+        <Title class="text-sm font-semibold text-foreground">Doppel is off.</Title>
+        <DoppelPreviewTag />
+      </div>
+      <Description>
+        Doppel is a second you for the things you do not get to: it reads what your sessions finish
+        with, checks GitHub for reviews waiting on you, failing CI, security alerts, deployments and
+        new issues, researches your dependencies online, and tells you only what nobody is handling.
+        It runs your own harness on a small model and uses some of that plan.
+      </Description>
+      <button type="button" class={DOPPEL_TEXT_BUTTON} onClick={turnOn}>
+        Turn on
+      </button>
+      <Show when={error()}>
+        {(text) => (
+          <p class="text-foreground" role="status" data-testid="doppel-off-error">
+            Could not turn it on: {text()}
+          </p>
+        )}
+      </Show>
     </div>
-    <Description>
-      Doppel is a second you for the things you do not get to: it reads what your sessions finish
-      with, checks GitHub for reviews waiting on you, failing CI, security alerts, deployments and
-      new issues, researches your dependencies online, and tells you only what nobody is handling.
-      It runs your own harness on a small model and uses some of that plan.
-    </Description>
-    <button type="button" class={DOPPEL_TEXT_BUTTON} onClick={() => void setDoppelEnabled(true)}>
-      Turn on
-    </button>
-  </div>
-);
+  );
+};
 
 /**
  * The glance: what Doppel would say if you asked "anything?". What it is
@@ -169,7 +187,8 @@ export const DoppelGlance: Component<{
       () => (top() ? `${top()!.view.projectSlug}:${top()!.item.id}` : null),
       (key) => {
         const t = top();
-        if (key && t && t.view.unseen > 0) void markDoppelSeen(t.view.projectSlug, [t.item.id]);
+        if (key && t && t.view.unseen > 0)
+          doppelTry(markDoppelSeen(t.view.projectSlug, [t.item.id]));
       },
     ),
   );
@@ -383,12 +402,27 @@ interface DoppelAction {
   onSelect: () => void;
 }
 
+const InboxLoading: Component = () => (
+  <div class="p-3 text-xs text-muted-foreground" role="status" data-testid="doppel-inbox-loading">
+    Loading inbox…
+  </div>
+);
+
 export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) => {
   const watched = createMemo(watchedProjects);
   const active = createMemo(() => watched().find((w) => w.project.slug === activeProjectSlug()));
   // What the inbox shows. It keeps the last project it had, so the panel's
   // own late work (a seen-mark flushed after it closed) never reads nothing.
   const inboxOf = createMemo<Watched | undefined>((last) => active() ?? last);
+  // The project the inbox may show: only the active one. Until its view has
+  // arrived (a project just switched to) the inbox says it is loading instead
+  // of showing the one before. Keyed by slug, so another project always gets
+  // a fresh panel, while the panel's props keep reading `inboxOf()`, which is
+  // never empty once set, as the panel is torn down.
+  const inboxSlug = () => {
+    const w = inboxOf();
+    return w && w.project.slug === activeProjectSlug() ? w.project.slug : undefined;
+  };
   const overview = createMemo(() => {
     const list = watched();
     return list.length > 0
@@ -426,6 +460,11 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
   // The popover is about the active project; switching projects closes it.
   createEffect(on(activeProjectSlug, () => closeDoppelInbox(), { defer: true }));
   onCleanup(closeDoppelInbox);
+  // The inbox is its own chunk; start loading it as soon as the popover
+  // opens, so "Open inbox" from the glance does not wait on it.
+  createEffect(() => {
+    if (doppelInbox().open) void DoppelPanel.preload().catch(() => undefined);
+  });
 
   return (
     <Popover
@@ -484,22 +523,20 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
             <Match when={allOff()}>
               <DoppelOff />
             </Match>
-            <Match when={mode() === "inbox" && inboxOf()}>
-              <Suspense
-                fallback={
-                  <div class="p-3 text-xs" role="status">
-                    Loading inbox…
-                  </div>
-                }
-              >
-                <DoppelPanel
-                  view={inboxOf()!.view}
-                  project={inboxOf()!.project}
-                  others={watched().filter((w) => w.project.slug !== inboxOf()!.project.slug)}
-                  focusComposer={doppelInbox().focusComposer}
-                  initialScope={doppelInbox().scope}
-                />
-              </Suspense>
+            <Match when={mode() === "inbox" && activeProjectSlug()}>
+              <Show when={inboxSlug()} keyed fallback={<InboxLoading />}>
+                {(_slug) => (
+                  <Suspense fallback={<InboxLoading />}>
+                    <DoppelPanel
+                      view={inboxOf()!.view}
+                      project={inboxOf()!.project}
+                      others={watched().filter((w) => w.project.slug !== inboxOf()!.project.slug)}
+                      focusComposer={doppelInbox().focusComposer}
+                      initialScope={doppelInbox().scope}
+                    />
+                  </Suspense>
+                )}
+              </Show>
             </Match>
           </Switch>
           <Show when={props.actions?.length}>

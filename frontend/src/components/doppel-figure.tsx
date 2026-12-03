@@ -16,10 +16,12 @@
  */
 
 import {
+  type Accessor,
   type Component,
   For,
   Show,
   createEffect,
+  createSignal,
   createUniqueId,
   on,
   onCleanup,
@@ -97,12 +99,24 @@ const glassesTransform = (shown: number) =>
 
 const easeInOut = (u: number) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);
 
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+/** `prefers-reduced-motion`, followed as the user changes it. One listener
+ *  for every figure, made on first use. */
+let reducedMotion: Accessor<boolean> | undefined;
+function prefersReducedMotion(): Accessor<boolean> {
+  if (reducedMotion) return reducedMotion;
+  const query =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
+  const [reduced, setReduced] = createSignal(query?.matches ?? false);
+  query?.addEventListener?.("change", (e) => setReduced(e.matches));
+  reducedMotion = reduced;
+  return reduced;
+}
+
+/** Forget the shared reduced-motion listener (tests stub `matchMedia`). */
+export function __resetDoppelFigureForTests(): void {
+  reducedMotion = undefined;
 }
 
 export interface DoppelFigureProps {
@@ -126,7 +140,7 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
   const id = createUniqueId();
   const depth = () => props.depth ?? 0;
   const reduced = prefersReducedMotion();
-  const animated = () => props.mood !== undefined && !props.still && !reduced;
+  const animated = () => props.mood !== undefined && !props.still && !reduced();
   const restOf = (mood: DoppelMood | undefined) => (mood ? doppelMoodRest(mood) : doppelPose(0));
   // The first frame; later ones are written into the DOM directly.
   const first = untrack(() => (animated() ? doppelMoodPose(props.mood!, 0) : restOf(props.mood)));
@@ -178,6 +192,12 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
   let blend: { from: DoppelPose; start: number } | null = null;
   let frame = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let svg: SVGSVGElement | undefined;
+  // Nothing is drawn while the window is hidden or the figure is off screen
+  // (scrolled away, in a collapsed bar): the loop sleeps until it shows.
+  let pageShown = typeof document === "undefined" || !document.hidden;
+  let inView = true;
+  const showing = () => pageShown && inView;
 
   const stop = () => {
     if (frame) cancelAnimationFrame(frame);
@@ -212,6 +232,7 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
   };
 
   const schedule = (now: number) => {
+    if (!showing() || !animated()) return;
     if (reaction || blend) {
       frame = requestAnimationFrame(tick);
       return;
@@ -228,7 +249,7 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
 
   const kick = () => {
     stop();
-    frame = requestAnimationFrame(tick);
+    if (showing()) frame = requestAnimationFrame(tick);
   };
 
   const play = (kind: DoppelReaction) => {
@@ -239,13 +260,57 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
     kick();
   };
 
+  /** Hidden or shown again: sleep, or pick the loop up in the current mood. */
+  const updateShowing = (update: () => void) => {
+    const was = showing();
+    update();
+    if (was === showing()) return;
+    if (!showing()) stop();
+    else if (animated()) kick();
+  };
+
   onMount(() => {
+    // Marks (no mood, or `still`) never move: nothing to watch for them.
+    if (props.mood === undefined || props.still) return;
+    const onPage = () => updateShowing(() => (pageShown = !document.hidden));
+    document.addEventListener("visibilitychange", onPage);
+    onCleanup(() => document.removeEventListener("visibilitychange", onPage));
+    if (svg && typeof IntersectionObserver === "function") {
+      const io = new IntersectionObserver((entries) =>
+        updateShowing(() => (inView = entries[entries.length - 1]?.isIntersecting ?? inView)),
+      );
+      io.observe(svg);
+      onCleanup(() => io.disconnect());
+    }
     if (!animated()) return;
     moodStart = performance.now();
     if (props.greet) play(props.greet);
     else schedule(moodStart);
   });
   onCleanup(stop);
+
+  // Reduced motion switched on or off while shown: settle on the mood's one
+  // still pose, or come alive in it.
+  createEffect(
+    on(
+      animated,
+      (alive) => {
+        if (!alive) {
+          stop();
+          reaction = null;
+          blend = null;
+          if (props.mood) apply(restOf(props.mood));
+          current = props.mood ? restOf(props.mood) : current;
+          return;
+        }
+        mood = props.mood ?? mood;
+        moodStart = performance.now();
+        blend = { from: current, start: moodStart };
+        kick();
+      },
+      { defer: true },
+    ),
+  );
 
   createEffect(
     on(
@@ -282,6 +347,7 @@ export const DoppelFigure: Component<DoppelFigureProps> = (props) => {
 
   return (
     <svg
+      ref={(el) => (svg = el)}
       aria-hidden="true"
       viewBox={props.stage ? "0 0 112 112" : DOPPEL_CROP_VIEWBOX}
       fill="none"

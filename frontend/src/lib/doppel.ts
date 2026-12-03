@@ -826,10 +826,22 @@ export function doppelNeedsFirstLook(view: DoppelView): boolean {
   );
 }
 
+/** Per project, the last `doppel_get` sent and the last one applied. The
+ *  backend answers concurrent reads in any order; an answer older than one
+ *  already shown is dropped, so a burst of `doppel-changed` events never
+ *  leaves an earlier state (a finished activity, a card since closed) on
+ *  screen. */
+const requested = new Map<string, number>();
+const applied = new Map<string, number>();
+
 export async function refreshDoppel(slug: string): Promise<void> {
+  const seq = (requested.get(slug) ?? 0) + 1;
+  requested.set(slug, seq);
   try {
     const view = await invoke<DoppelView | null>("doppel_get", { projectSlug: slug });
-    if (view) setViews(slug, reconcile(view));
+    if (!view || seq <= (applied.get(slug) ?? 0)) return;
+    applied.set(slug, seq);
+    setViews(slug, reconcile(view));
   } catch {
     // Tauri unavailable (unit tests) or doppel not registered — stay empty.
   }
@@ -1086,13 +1098,15 @@ export function doppelActionStarted(action: DoppelAction): string | null {
 const ACTION_ORDER: DoppelAction[] = ["start", "investigate", "fix"];
 
 function actionAvailable(action: DoppelAction, view: DoppelView): boolean {
+  // The settings in force for this project; the backend refuses by these.
+  const settings = view.projectConfig?.settings ?? view.settings;
   switch (action) {
     case "start":
       return view.harness != null;
     case "investigate":
-      return view.settings.research !== "off";
+      return settings.research !== "off";
     case "fix":
-      return view.settings.fix !== "off" && view.strongHarness != null;
+      return settings.fix !== "off" && view.strongHarness != null;
   }
 }
 
@@ -1275,12 +1289,18 @@ export async function performDoppelAction(
     case "start": {
       const harness = args.view.harness;
       if (!harness || !args.rootPath) return "no harness to start";
-      await startDoppelItem({
-        slug: args.slug,
-        rootPath: args.rootPath,
-        harness,
-        item: args.item,
-      });
+      try {
+        await startDoppelItem({
+          slug: args.slug,
+          rootPath: args.rootPath,
+          harness,
+          item: args.item,
+        });
+      } catch (e) {
+        // The pane was asked for; only recording the claim failed. Said, so
+        // the button that ran it does not stay busy forever.
+        return errorText(e, "could not record the session for this card");
+      }
       return null;
     }
     case "investigate": {
@@ -2080,6 +2100,8 @@ export function __resetDoppelForTests(): void {
   memoryFlags.clear();
   setIntroRead(readFlag(INTRO_KEY));
   listening = undefined;
+  requested.clear();
+  applied.clear();
 }
 
 export function __setDoppelViewForTests(view: DoppelView): void {

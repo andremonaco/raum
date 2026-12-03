@@ -125,6 +125,7 @@ import {
   DoppelIntro,
   DoppelPreviewTag,
   DoppelToggle as Toggle,
+  doppelTry,
 } from "./doppel-parts";
 import { DoppelProjectSettings, DoppelSourceRequest, DoppelSourceRow } from "./doppel-sources";
 
@@ -204,8 +205,10 @@ const ItemCard: Component<{
   tagged?: boolean;
   now: number;
   onHint: (hint: string | null) => void;
-  /** The card was dismissed or snoozed from its menu; `verb` says how. */
-  onClosed?: (verb: string) => void;
+  /** The card was dismissed or snoozed from its menu; `verb` says how and
+   *  `call` records it. The panel shows it closed at once and puts it back
+   *  when `call` fails. */
+  onClosed?: (verb: string, call: () => Promise<unknown>) => void;
   /** Reports the card's element so the panel can tell when it was seen. */
   track?: (el: HTMLElement) => void;
 }> = (p) => {
@@ -263,8 +266,8 @@ const ItemCard: Component<{
     }
   };
   const close = (verb: string, call: () => Promise<unknown>) => {
-    p.onClosed?.(verb);
-    void call();
+    if (p.onClosed) p.onClosed(verb, call);
+    else void call().catch(() => p.onHint("Could not change that card — see the raum log."));
   };
 
   return (
@@ -328,7 +331,9 @@ const ItemCard: Component<{
               <Show when={p.item.status !== "open"}>
                 <DropdownMenuItem
                   class="text-xs"
-                  onSelect={() => void restoreDoppelItem(slug(), p.item.id)}
+                  onSelect={() =>
+                    doppelTry(restoreDoppelItem(slug(), p.item.id), "put it back", p.onHint)
+                  }
                 >
                   Put back as open
                 </DropdownMenuItem>
@@ -529,6 +534,7 @@ const ProbeRequest: Component<{
   view: DoppelView;
   tag?: string;
   track?: (el: HTMLElement) => void;
+  onHint: (hint: string | null) => void;
 }> = (p) => (
   <li
     ref={(el) => p.track?.(el)}
@@ -547,15 +553,22 @@ const ProbeRequest: Component<{
         <p class="text-[10px] leading-snug text-muted-foreground">
           <Show when={p.tag}>{p.tag} · </Show>
           {p.probe.purpose || "shows whether the running system is healthy"}. Read-only. Runs on
-          this computer with your own login, about every {p.view.settings.heartbeatMinutes || 30}{" "}
-          minutes, and I only speak up when the result changes.
+          this computer with your own login, about every{" "}
+          {(p.view.projectConfig?.settings ?? p.view.settings).heartbeatMinutes || 30} minutes, and
+          I only speak up when the result changes.
         </p>
         <div class="mt-1 flex gap-1">
           <button
             type="button"
             class={TEXT_BUTTON}
             aria-label={`Allow health check: ${p.probe.command}`}
-            onClick={() => void setDoppelProbe(p.view.projectSlug, p.probe.id, "allowed")}
+            onClick={() =>
+              doppelTry(
+                setDoppelProbe(p.view.projectSlug, p.probe.id, "allowed"),
+                "allow it",
+                p.onHint,
+              )
+            }
           >
             Allow
           </button>
@@ -563,7 +576,13 @@ const ProbeRequest: Component<{
             type="button"
             class={QUIET_BUTTON}
             aria-label={`Do not run: ${p.probe.command}`}
-            onClick={() => void setDoppelProbe(p.view.projectSlug, p.probe.id, "denied")}
+            onClick={() =>
+              doppelTry(
+                setDoppelProbe(p.view.projectSlug, p.probe.id, "denied"),
+                "record that",
+                p.onHint,
+              )
+            }
           >
             Not this one
           </button>
@@ -685,6 +704,14 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
       if (!next.delete(topic)) next.add(topic);
       return next;
     });
+  // A global instruction is written to config.toml, which can refuse (an
+  // unparsable file): say so instead of the switch silently not moving.
+  const everywhere = (call: Promise<unknown>) =>
+    void call.catch((e: unknown) =>
+      p.onHint(
+        `Could not change the settings for all projects: ${typeof e === "string" ? e : "see the raum log"}`,
+      ),
+    );
   const mutedHere = (watch: string) => v().rules.find((r) => r.watch === watch);
   const mutedEverywhere = (watch: string) => v().globalMuted.includes(watch);
   /** What the backend says about a built-in watch, when it says anything. */
@@ -694,12 +721,16 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
     sourceOf(watch)?.status === "muted" && !mutedHere(watch) && !mutedEverywhere(watch);
   const setWatching = (watch: { id: string; label: string }, on: boolean) => {
     if (!on) {
-      void addDoppelRule(slug(), `Do not flag: ${watch.label}`, watch.id);
+      doppelTry(
+        addDoppelRule(slug(), `Do not flag: ${watch.label}`, watch.id),
+        "switch it off",
+        p.onHint,
+      );
       return;
     }
     const here = mutedHere(watch.id);
-    if (here) void removeDoppelRule(slug(), here.id);
-    if (mutedEverywhere(watch.id)) void removeGlobalDoppelRule({ watch: watch.id });
+    if (here) doppelTry(removeDoppelRule(slug(), here.id), "switch it back on", p.onHint);
+    if (mutedEverywhere(watch.id)) everywhere(removeGlobalDoppelRule({ watch: watch.id }));
     if (mutedByFile(watch.id)) {
       void setDoppelSourceMuted(slug(), watch.id, false).then(p.onHint);
     }
@@ -722,7 +753,19 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
     const text = rule().trim();
     if (!text) return;
     setRule("");
-    void (ruleEverywhere() ? addGlobalDoppelRule(text) : addDoppelRule(slug(), text));
+    if (!ruleEverywhere()) {
+      doppelTry(addDoppelRule(slug(), text), "add the instruction", p.onHint);
+      return;
+    }
+    // An async continuation of the click; reading `rule()` here is on purpose.
+    // oxlint-disable-next-line solid/reactivity
+    void addGlobalDoppelRule(text).catch((e: unknown) => {
+      // Give the text back rather than lose it.
+      if (!rule()) setRule(text);
+      p.onHint(
+        `Could not add it for all projects: ${typeof e === "string" ? e : "see the raum log"}`,
+      );
+    });
   };
   const addFact = async () => {
     const text = fact().trim();
@@ -778,7 +821,9 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                       type="button"
                       class={QUIET_BUTTON}
                       title="Stop watching this in every project"
-                      onClick={() => void addGlobalDoppelRule(`Do not flag: ${w.label}`, w.id)}
+                      onClick={() =>
+                        everywhere(addGlobalDoppelRule(`Do not flag: ${w.label}`, w.id))
+                      }
                     >
                       off everywhere
                     </button>
@@ -801,7 +846,7 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                 type="button"
                 class={TEXT_BUTTON}
                 onClick={() =>
-                  void addGlobalDoppelRule(`Do not flag: ${doppelWatchLabel(watch)}`, watch)
+                  everywhere(addGlobalDoppelRule(`Do not flag: ${doppelWatchLabel(watch)}`, watch))
                 }
               >
                 Off everywhere
@@ -854,7 +899,7 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                   type="button"
                   class={QUIET_BUTTON}
                   aria-label={`Remove instruction: ${r.text}`}
-                  onClick={() => void removeDoppelRule(slug(), r.id)}
+                  onClick={() => doppelTry(removeDoppelRule(slug(), r.id), "remove it", p.onHint)}
                 >
                   remove
                 </button>
@@ -869,7 +914,7 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                   type="button"
                   class={QUIET_BUTTON}
                   aria-label={`Remove global instruction: ${text}`}
-                  onClick={() => void removeGlobalDoppelRule({ text })}
+                  onClick={() => everywhere(removeGlobalDoppelRule({ text }))}
                 >
                   remove
                 </button>
@@ -929,7 +974,9 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                           type="button"
                           class={QUIET_BUTTON}
                           aria-label={`Forget: ${f.text}`}
-                          onClick={() => void forgetDoppelKnowledge(slug(), f.id)}
+                          onClick={() =>
+                            doppelTry(forgetDoppelKnowledge(slug(), f.id), "forget it", p.onHint)
+                          }
                         >
                           forget
                         </button>
@@ -985,7 +1032,13 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                         type="button"
                         class={TEXT_BUTTON}
                         aria-label={`Allow health check: ${probe.command}`}
-                        onClick={() => void setDoppelProbe(slug(), probe.id, "allowed")}
+                        onClick={() =>
+                          doppelTry(
+                            setDoppelProbe(slug(), probe.id, "allowed"),
+                            "allow it",
+                            p.onHint,
+                          )
+                        }
                       >
                         Allow
                       </button>
@@ -995,7 +1048,9 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                         type="button"
                         class={QUIET_BUTTON}
                         aria-label={`Do not run: ${probe.command}`}
-                        onClick={() => void setDoppelProbe(slug(), probe.id, "denied")}
+                        onClick={() =>
+                          doppelTry(setDoppelProbe(slug(), probe.id, "denied"), "stop it", p.onHint)
+                        }
                       >
                         stop
                       </button>
@@ -1074,7 +1129,9 @@ const Setup: Component<{ view: DoppelView; onHint: (hint: string | null) => void
                     type="button"
                     class={QUIET_BUTTON}
                     aria-label={`Forget: ${lesson.text}`}
-                    onClick={() => void forgetDoppelLesson(slug(), lesson.id)}
+                    onClick={() =>
+                      doppelTry(forgetDoppelLesson(slug(), lesson.id), "forget it", p.onHint)
+                    }
                   >
                     forget
                   </button>
@@ -1236,7 +1293,7 @@ export const DoppelPanel: Component<{
       // Once per opening, and again for whatever arrives while it is open.
       if (marked.has(s) && view.unseen === 0) continue;
       marked.add(s);
-      void markDoppelSeen(s, [...(sawCards.get(s) ?? [])]);
+      doppelTry(markDoppelSeen(s, [...(sawCards.get(s) ?? [])]));
     }
     due.clear();
   };
@@ -1286,7 +1343,12 @@ export const DoppelPanel: Component<{
 
   const undoTimers = new Set<ReturnType<typeof setTimeout>>();
   onCleanup(() => undoTimers.forEach(clearTimeout));
-  const onClosed = (view: DoppelView, item: DoppelItem, verb: string) => {
+  const onClosed = (
+    view: DoppelView,
+    item: DoppelItem,
+    verb: string,
+    call: () => Promise<unknown>,
+  ) => {
     const key = closingKey(view.projectSlug, item.id);
     setClosing((c) => ({
       ...c,
@@ -1297,6 +1359,14 @@ export const DoppelPanel: Component<{
       forget(key);
     }, UNDO_MS);
     undoTimers.add(timer);
+    // Shown closed at once; if the ledger did not take it, the card comes
+    // back now and says so, instead of reappearing silently later.
+    void call().catch(() => {
+      clearTimeout(timer);
+      undoTimers.delete(timer);
+      forget(key);
+      setHint(`Could not change “${item.title}” — it is still open.`);
+    });
   };
   const forget = (key: string) =>
     setClosing((c) => {
@@ -1305,7 +1375,9 @@ export const DoppelPanel: Component<{
     });
   const undo = (entry: Closing) => {
     forget(closingKey(entry.slug, entry.item.id));
-    void restoreDoppelItem(entry.slug, entry.item.id);
+    void restoreDoppelItem(entry.slug, entry.item.id).catch(() =>
+      setHint(`Could not put “${entry.item.title}” back — see Recently closed.`),
+    );
   };
 
   onMount(() => {
@@ -1339,14 +1411,18 @@ export const DoppelPanel: Component<{
   const send = async () => {
     const text = draft().trim();
     if (!text || sending()) return;
+    // The project it was written to: the panel may show another by the time
+    // Doppel answers (`doppel_send` resolves only after the reply).
+    const to = slug();
     setDraft("");
     setSending(true);
     setHint(null);
-    const skip = await sendToDoppel(slug(), text);
+    const skip = await sendToDoppel(to, text);
     setSending(false);
     if (skip) {
-      // Nothing was sent to a model: give the text back.
-      setDraft(text);
+      // Nothing was sent to a model: give the text back, to that project.
+      if (slug() === to) setDraft(text);
+      else setDoppelDraft(to, text);
       setHint(doppelSkipLabel(skip));
     }
   };
@@ -1407,7 +1483,13 @@ export const DoppelPanel: Component<{
               </DropdownMenuItem>
               <DropdownMenuItem
                 class="text-xs"
-                onSelect={() => void setDoppelPaused(slug(), !v().paused)}
+                onSelect={() =>
+                  doppelTry(
+                    setDoppelPaused(slug(), !v().paused),
+                    v().paused ? "resume it" : "pause it",
+                    setHint,
+                  )
+                }
               >
                 {v().paused ? "Resume for this project" : "Pause for this project"}
               </DropdownMenuItem>
@@ -1596,6 +1678,7 @@ export const DoppelPanel: Component<{
                       view={r.view}
                       tag={scope() === "all" ? r.project.name : undefined}
                       track={track(r.view.projectSlug, { card: true })}
+                      onHint={setHint}
                     />
                   )}
                 </For>
@@ -1612,7 +1695,7 @@ export const DoppelPanel: Component<{
                         tagged={scope() === "all"}
                         now={now()}
                         onHint={setHint}
-                        onClosed={(verb) => onClosed(c.view, c.item, verb)}
+                        onClosed={(verb, call) => onClosed(c.view, c.item, verb, call)}
                         track={track(c.view.projectSlug, { card: true, id: c.item.id })}
                       />
                     }
@@ -1688,7 +1771,13 @@ export const DoppelPanel: Component<{
                       <button
                         type="button"
                         class={QUIET_BUTTON}
-                        onClick={() => void restoreDoppelItem(c.view.projectSlug, c.item.id)}
+                        onClick={() =>
+                          doppelTry(
+                            restoreDoppelItem(c.view.projectSlug, c.item.id),
+                            "restore it",
+                            setHint,
+                          )
+                        }
                       >
                         restore
                       </button>

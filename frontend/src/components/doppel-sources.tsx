@@ -98,11 +98,25 @@ function state(source: DoppelSource, now: number): string {
 async function setOn(view: DoppelView, source: DoppelSource, on: boolean): Promise<string | null> {
   const slug = view.projectSlug;
   if (!on) return setDoppelSourceMuted(slug, source.id, true);
-  for (const rule of view.rules.filter((r) => r.watch === source.id)) {
-    void removeDoppelRule(slug, rule.id);
-  }
-  if (view.globalMuted.includes(source.id)) void removeGlobalDoppelRule({ watch: source.id });
-  return setDoppelSourceMuted(slug, source.id, false);
+  // The standing instructions that switched it off here.
+  const rules = Promise.all(
+    view.rules.filter((r) => r.watch === source.id).map((r) => removeDoppelRule(slug, r.id)),
+  ).then(
+    () => null,
+    (e: unknown) =>
+      `still off by an instruction: ${typeof e === "string" ? e : "could not remove it"}`,
+  );
+  // Un-muting everywhere writes config.toml, which can refuse; then the
+  // source stays off and that is said.
+  const everywhere = view.globalMuted.includes(source.id)
+    ? removeGlobalDoppelRule({ watch: source.id }).then(
+        () => null,
+        (e: unknown) =>
+          `still off in all projects: ${typeof e === "string" ? e : "could not change that"}`,
+      )
+    : Promise.resolve(null);
+  const here = await setDoppelSourceMuted(slug, source.id, false);
+  return here ?? (await rules) ?? (await everywhere);
 }
 
 /** A custom watch or routine in Setup. */

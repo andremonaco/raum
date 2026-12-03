@@ -6,6 +6,7 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createSignal } from "solid-js";
 
 const invoke = vi.fn(async (..._args: unknown[]): Promise<unknown> => null);
 vi.mock("@tauri-apps/api/core", () => ({
@@ -20,6 +21,7 @@ import { DoppelPanel } from "./doppel-inbox";
 import {
   __resetDoppelForTests,
   __setDoppelViewForTests,
+  doppelDraft,
   setDoppelBriefing,
   setDoppelDraft,
 } from "../lib/doppel";
@@ -160,6 +162,18 @@ describe("<DoppelPanel> inbox", () => {
     cleanup();
     panel();
     expect(screen.queryByTestId("doppel-intro")).toBeNull();
+  });
+
+  it("says so when the intro's way out could not be taken", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_set_enabled") throw "config.toml could not be parsed";
+      return null;
+    });
+    panel();
+    await fireEvent.click(within(screen.getByTestId("doppel-intro")).getByText("Turn it off"));
+    expect((await screen.findByTestId("doppel-intro-error")).textContent).toContain(
+      "config.toml could not be parsed",
+    );
   });
 
   it("keeps the intro until it is read, even after Doppel has already run", () => {
@@ -767,6 +781,55 @@ describe("<DoppelPanel> inbox", () => {
     }
   });
 
+  it("puts a card back at once and says so when dismissing it fails", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_item_dismiss") throw "ledger write failed";
+      return null;
+    });
+    panel(view({ items: [item()] }));
+    await fireEvent.keyDown(
+      screen.getByLabelText("More actions for: Cover the retry path with a test"),
+      { key: "Enter" },
+    );
+    await fireEvent.keyDown(await screen.findByText("Dismiss — not interested"), {
+      key: "Enter",
+    });
+    await waitFor(() => expect(screen.queryByTestId("doppel-undo")).toBeNull());
+    expect(screen.getAllByTestId("doppel-item")).toHaveLength(1);
+    expect(screen.getByTestId("doppel-hint").textContent).toContain("it is still open");
+  });
+
+  it("frees a card's start button and says why when recording the session fails", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_item_started") throw "ledger write failed";
+      return null;
+    });
+    panel(view({ items: [item()] }));
+    const start = screen.getByLabelText("Start a session on: Cover the retry path with a test");
+    await fireEvent.click(start);
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain("ledger write failed"),
+    );
+    expect((start as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("gives back an instruction for all projects that could not be saved", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_global_rule_add") throw "config.toml could not be parsed";
+      return null;
+    });
+    panel();
+    await fireEvent.click(screen.getByText("Setup"));
+    const input = screen.getByLabelText("New instruction") as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "never touch migrations" } });
+    await fireEvent.click(screen.getByRole("switch", { name: "For all projects" }));
+    await fireEvent.click(within(screen.getByTestId("doppel-rules")).getByText("Add"));
+    await waitFor(() => expect(input.value).toBe("never touch migrations"));
+    expect(screen.getByTestId("doppel-hint").textContent).toContain(
+      "config.toml could not be parsed",
+    );
+  });
+
   it("keeps recently closed items folded until asked, then lets them be restored", async () => {
     panel(view({ closed: [item({ status: "done", note: "merged", title: "Old gap" })] }));
     expect(screen.queryByTestId("doppel-closed-item")).toBeNull();
@@ -853,6 +916,62 @@ describe("<DoppelPanel> conversation", () => {
     expect(box.value).toBe("hello");
     await fireEvent.click(screen.getByLabelText("Dismiss"));
     expect(screen.queryByTestId("doppel-hint")).toBeNull();
+  });
+
+  it("gives a refused message back to the project it was written to", async () => {
+    let refuse: (reason: string) => void = () => {};
+    invoke.mockImplementation((cmd: unknown) =>
+      cmd === "doppel_send" ? new Promise((_, reject) => (refuse = reject)) : Promise.resolve(null),
+    );
+    const [shown, setShown] = createSignal({ view: view(), project: PROJECT });
+    render(() => <DoppelPanel view={shown().view} project={shown().project} />);
+    const box = screen.getByLabelText("Message Doppel") as HTMLTextAreaElement;
+    await fireEvent.input(box, { target: { value: "look at the flaky test" } });
+    await fireEvent.click(screen.getByText("Send"));
+    // The panel moves on to another project before Doppel answers.
+    setShown({ view: view({ projectSlug: "q" }), project: OTHER });
+    refuse("already_running");
+    await waitFor(() => expect(screen.getByTestId("doppel-hint")).toBeTruthy());
+    expect(doppelDraft("p")).toBe("look at the flaky test");
+    expect(doppelDraft("q")).toBe("");
+    expect(box.value).toBe("");
+    setDoppelDraft("q", "");
+  });
+
+  it("says so when a health check could not be allowed or a fact not forgotten", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_probe_set") throw "ledger write failed";
+      if (cmd === "doppel_knowledge_forget") throw "ledger is locked";
+      return null;
+    });
+    panel(view({ knowledge: { facts: [], probes: [probe()], lastStudyMs: 0 } }));
+    await fireEvent.click(
+      within(screen.getByTestId("doppel-request")).getByLabelText(
+        "Allow health check: fly status -a raum-web",
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "Could not allow it: ledger write failed",
+      ),
+    );
+    cleanup();
+    panel(
+      view({
+        knowledge: {
+          facts: [{ id: "f1f1f1", topic: "deploy", text: "Runs on Fly.io", atMs: 1 }],
+          probes: [],
+          lastStudyMs: 0,
+        },
+      }),
+    );
+    await fireEvent.click(screen.getByText("Setup"));
+    await fireEvent.click(screen.getByLabelText("Forget: Runs on Fly.io"));
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "Could not forget it: ledger is locked",
+      ),
+    );
   });
 
   it("does not lose a half-written message when the inbox closes", async () => {

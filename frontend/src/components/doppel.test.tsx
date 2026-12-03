@@ -6,7 +6,7 @@
  * popover.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn(async (..._args: unknown[]): Promise<unknown> => null);
 vi.mock("@tauri-apps/api/core", () => ({
@@ -49,6 +49,14 @@ const called = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd).ma
 const trigger = () => screen.getByTestId("doppel-trigger");
 const mood = (el: Element) =>
   el.querySelector('[data-testid="doppel-figure"]')!.getAttribute("data-mood");
+
+// The inbox is `lazy()`-loaded. Transforming it on first use can take longer
+// than a `findBy` waits on a busy machine, so the first test to open it
+// failed at random. Load it once up front; each test then only measures the
+// inbox opening, not the module being built.
+beforeAll(async () => {
+  await import("./doppel-inbox");
+});
 
 beforeEach(() => {
   // Copies: the store writes through to the objects it is given.
@@ -382,9 +390,44 @@ describe("<Doppel> the glance", () => {
     expect(screen.queryByTestId("doppel-glance")).toBeNull();
     expect(screen.queryByTestId("doppel-panel")).toBeNull();
   });
+
+  it("says so when Doppel could not be turned on", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_set_enabled") throw "config.toml could not be parsed";
+      return null;
+    });
+    __setDoppelViewForTests(view({ enabled: false }));
+    render(() => <Doppel />);
+    await fireEvent.click(trigger());
+    await fireEvent.click(await screen.findByText("Turn on"));
+    expect((await screen.findByTestId("doppel-off-error")).textContent).toContain(
+      "config.toml could not be parsed",
+    );
+  });
 });
 
 describe("<Doppel> the inbox", () => {
+  it("never shows another project's inbox while the active one is loading", async () => {
+    __setDoppelViewForTests(view());
+    render(() => <Doppel />);
+    openDoppelInbox();
+    expect((await screen.findByLabelText("Message Doppel")).getAttribute("placeholder")).toContain(
+      "Project",
+    );
+
+    // Switched to a project whose view has not arrived yet.
+    setActiveProjectSlug("q");
+    openDoppelInbox();
+    expect(await screen.findByTestId("doppel-inbox-loading")).toBeTruthy();
+    expect(screen.queryByTestId("doppel-panel")).toBeNull();
+
+    __setDoppelViewForTests(view({ projectSlug: "q" }));
+    expect((await screen.findByLabelText("Message Doppel")).getAttribute("placeholder")).toContain(
+      "Other",
+    );
+    expect(screen.queryByTestId("doppel-inbox-loading")).toBeNull();
+  });
+
   it("opens in a popover as wide as the panel, not the primitive's default", async () => {
     __setDoppelViewForTests(view());
     render(() => <Doppel />);
