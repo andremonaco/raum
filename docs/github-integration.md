@@ -333,10 +333,15 @@ add the scope with `gh auth refresh -s repo_deployment`.
 the `origin` remote is on a host `gh` is logged into; the pull request itself
 is found the way `gh pr view` finds it. A detached HEAD has no pull request.
 
-**The review gate never starts.** It needs all of: the toggle on in Settings →
-Pull requests, at least one enabled reviewer with a prompt, a non-draft pull
-request, and the branch checked out in a worktree of the active project. A
-pull request that predates the toggle shows *exempt* — press *run*.
+**The review gate never starts.** It needs the toggle on in Settings → Pull
+requests and at least one enabled reviewer. Before the pull request,
+`gh pr create` must run in a raum pane whose session was created by a raum
+with the wrapper — older sessions keep their environment until they are
+restarted (`command -v gh` points into `~/.config/raum/state/gh-wrapper/bin`) with raum
+running; otherwise the wrapper lets `gh` through. Afterwards, the safety net
+needs a non-draft pull request whose branch is checked out in a worktree of
+the active project. A pull request that predates the toggle shows *exempt* —
+press *run*.
 
 **A reviewer shows "error".** Unfold it in the GitHub tab. "No agent harness
 is installed" means none of `claude`, `codex`, `opencode` is on your `PATH`. "Finished without a
