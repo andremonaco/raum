@@ -3,7 +3,7 @@
 //!
 //! A normal spawn is driven by a mounted, visible pane: the grid measures
 //! it, and its native surface draws the session.
-//! Work that raum starts on the user's behalf (a fix Doppel dispatches) must
+//! Work that raum starts on the user's behalf (a fix doppel dispatches) must
 //! not take over the grid or the focus. Such a session is created here with
 //! no pane or native surface, and registered as a *ghost* — the same record a
 //! session recovered after a restart has. It is therefore:
@@ -92,7 +92,7 @@ pub(crate) struct BackgroundLaunch {
 
 /// Start `kind` in `worktree_id` (or the project root) with `initial_prompt`,
 /// in the background. `added_flags` go after the user's own `extra_flags` for
-/// this one session (Doppel narrows a fix session's permissions this way);
+/// this one session (doppel narrows a fix session's permissions this way);
 /// `None` = the user's flags only.
 pub(crate) async fn spawn_background<R: Runtime>(
     app: AppHandle<R>,

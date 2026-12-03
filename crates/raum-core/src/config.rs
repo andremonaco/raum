@@ -258,7 +258,7 @@ pub const DEFAULT_DOPPEL_HEARTBEAT_MINUTES: u32 = 30;
 pub const DEFAULT_DOPPEL_IDEAS_DAYS: u32 = 0;
 pub const DEFAULT_DOPPEL_DAILY_SCOUT_CAP: u32 = 12;
 
-/// How much Doppel may do on its own for one capability. Ordered from least
+/// How much doppel may do on its own for one capability. Ordered from least
 /// to most (`Off < Ask < Auto`), which is what "may only lower" compares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -272,7 +272,7 @@ pub enum Autonomy {
     Auto,
 }
 
-/// Which Dependabot pull requests Doppel may merge by itself once every
+/// Which Dependabot pull requests doppel may merge by itself once every
 /// check is green. Ordered from least to most (`Off < Patch < Minor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -285,7 +285,7 @@ pub enum DependabotMerge {
     Minor,
 }
 
-/// The stronger agent Doppel dispatches for research and fixes. Unset
+/// The stronger agent doppel dispatches for research and fixes. Unset
 /// `harness` = the triage harness; unset `model` = that harness's own
 /// default model (whatever the user normally works with).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,11 +317,11 @@ impl DoppelStrongConfig {
     }
 }
 
-/// Doppel — the developer's second self: a background agent per project
+/// doppel — the developer's second self: a background agent per project
 /// that watches sessions and connected services, keeps a ledger of what
 /// nobody is handling, answers in its own thread and may dispatch stronger
-/// agents (see `crate::doppel`). On by default (opt-out); it spends harness
-/// quota, so the UI says so and offers the switch.
+/// agents (see `crate::doppel`). Off until the user switches it on (opt-in):
+/// it spends harness quota, and the UI says so where the switch is.
 ///
 /// `harness = None` means "the project's `[agent_defaults] default`, else the
 /// first installed harness". Per-harness `ModelOverride`s replace the built-in
@@ -340,7 +340,7 @@ pub struct DoppelConfig {
     pub opencode: Option<ModelOverride>,
     /// Maximum live items per project. A new item must fit under this.
     pub max_open: u32,
-    /// Seconds of quiet after a session finishes before Doppel looks.
+    /// Seconds of quiet after a session finishes before doppel looks.
     pub quiet_secs: u32,
     /// Triage looks per rolling 24 h across all projects; each project gets
     /// a share by its tempo (`doppel::tempo::budget_share`).
@@ -350,25 +350,30 @@ pub struct DoppelConfig {
     /// Cheap online research scouts per rolling 24 h, across all projects.
     /// `0` switches dependency scouting off.
     pub daily_scout_cap: u32,
-    /// Doppel backs off when this much of the user's plan is used (percent
+    /// doppel backs off when this much of the user's plan is used (percent
     /// of the fullest window, as the harness itself reports it): above it,
     /// only urgent things and what the user asks for run. `0` = never back
     /// off.
     pub plan_ceiling_percent: u32,
+    /// What doppel may spend per rolling 24 h across all projects, in US
+    /// cents, counted from the cost its runs and the sessions it started
+    /// report. Once spent, nothing it starts on its own runs; what the user
+    /// asks for still does. `0` = no limit.
+    pub daily_budget_cents: u32,
     /// Minutes between heartbeats (watches) per project. `0` = no heartbeat;
-    /// Doppel then only looks after finished turns.
+    /// doppel then only looks after finished turns.
     pub heartbeat_minutes: u32,
     /// Days between "how could this project be better" looks. `0` = never.
     pub ideas_days: u32,
-    /// May Doppel dispatch a read-only investigation by the stronger agent?
+    /// May doppel dispatch a read-only investigation by the stronger agent?
     pub research: Autonomy,
-    /// May Doppel dispatch the stronger agent to change code in a worktree
+    /// May doppel dispatch the stronger agent to change code in a worktree
     /// and open a pull request?
     pub fix: Autonomy,
-    /// May Doppel run the read-only probes it proposes against the
+    /// May doppel run the read-only probes it proposes against the
     /// project's infrastructure? `ask` = each probe waits for one click.
     pub observe: Autonomy,
-    /// May Doppel merge green Dependabot pull requests?
+    /// May doppel merge green Dependabot pull requests?
     pub auto_merge_dependabot: DependabotMerge,
     /// Standing instructions that apply to every project.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -407,7 +412,7 @@ pub struct DoppelConfig {
 impl Default for DoppelConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             harness: None,
             claude_code: None,
             codex: None,
@@ -419,10 +424,11 @@ impl Default for DoppelConfig {
             daily_scout_cap: DEFAULT_DOPPEL_DAILY_SCOUT_CAP,
             heartbeat_minutes: DEFAULT_DOPPEL_HEARTBEAT_MINUTES,
             plan_ceiling_percent: 85,
+            daily_budget_cents: 0,
             ideas_days: DEFAULT_DOPPEL_IDEAS_DAYS,
             // Everything that spends the stronger model waits for a click
-            // unless the user opts in: Doppel is on by default, so its
-            // defaults must stay cheap.
+            // unless the user lets it: switching doppel on is not consent to
+            // everything it could do.
             research: Autonomy::Ask,
             fix: Autonomy::Ask,
             observe: Autonomy::Ask,
@@ -593,7 +599,7 @@ pub struct DoppelRoutine {
     /// `"every 6 hours"`, `"every 2 days"`, `"daily at 9"`,
     /// `"weekdays at 9:30"`, `"mondays at 17"`.
     pub schedule: String,
-    /// What Doppel is asked to do when it is due.
+    /// What doppel is asked to do when it is due.
     pub instruction: String,
     /// Lifecycle stage a card it leads to sits in; empty means `plan`.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -610,7 +616,7 @@ pub struct DoppelRoutine {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DoppelOverlay {
-    /// `false` switches Doppel off for this project. It cannot switch it on
+    /// `false` switches doppel off for this project. It cannot switch it on
     /// when it is off globally.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub enabled: Option<bool>,
@@ -714,9 +720,9 @@ const MAX_INSTRUCTION_CHARS: usize = 240;
 pub const MAX_CUSTOM_WATCHES: usize = 12;
 pub const MAX_ROUTINES: usize = 12;
 
-/// The Doppel settings in force for one project: the global `[doppel]`,
+/// The doppel settings in force for one project: the global `[doppel]`,
 /// then the project's local `[doppel]` (any key), then the committed one
-/// in `.raum.toml`, which may only make Doppel do less.
+/// in `.raum.toml`, which may only make doppel do less.
 #[must_use]
 pub fn effective_doppel_config(
     global: &DoppelConfig,
@@ -815,7 +821,7 @@ fn ignore_key(report: &mut OverlayReport, key: &str) {
     }
 }
 
-/// A committed file is outside-written input: it may switch Doppel off or
+/// A committed file is outside-written input: it may switch doppel off or
 /// pause it, lower autonomy and caps, mute watches, add instructions, and
 /// declare watches (which wait for the user's consent) and routines. It may
 /// not raise anything, nor pick harnesses or models (those spend the user's
@@ -974,13 +980,12 @@ fn add_shared(
     }
 }
 
-/// Add `id` to (or remove it from) `[doppel] muted` in the text of a
-/// `project.toml`, leaving every other key and comment as it is. Refuses a
-/// file that does not parse rather than rewriting it.
-pub fn set_overlay_muted(raw: &str, id: &str, muted: bool) -> Result<String, String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("no watch named".to_string());
+/// Set one `[doppel]` capability (`research`, `fix`, `observe`) in the text
+/// of a `project.toml`, leaving every other key and comment as it is.
+/// Refuses a file that does not parse rather than rewriting it.
+pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String, String> {
+    if !matches!(key, "research" | "fix" | "observe") {
+        return Err(format!("`{key}` is not something doppel asks about"));
     }
     let mut doc: toml_edit::DocumentMut = raw
         .parse()
@@ -990,22 +995,17 @@ pub fn set_overlay_muted(raw: &str, id: &str, muted: bool) -> Result<String, Str
         .or_insert(toml_edit::table())
         .as_table_like_mut()
         .ok_or("`doppel` in project.toml is not a table")?;
-    let list = doppel
-        .entry("muted")
-        .or_insert(toml_edit::value(toml_edit::Array::new()))
-        .as_array_mut()
-        .ok_or("`doppel.muted` in project.toml is not a list")?;
-    let present = list.iter().any(|v| v.as_str() == Some(id));
-    if muted && !present {
-        list.push(id);
-    } else if !muted && present {
-        list.retain(|v| v.as_str() != Some(id));
-    }
+    let value = match to {
+        Autonomy::Off => "off",
+        Autonomy::Ask => "ask",
+        Autonomy::Auto => "auto",
+    };
+    doppel.insert(key, toml_edit::value(value));
     Ok(doc.to_string())
 }
 
 /// Deserialize `T`, or `None` with a warning when the value does not fit.
-/// A typo in a Doppel overlay must not make its file unreadable: a broken
+/// A typo in a doppel overlay must not make its file unreadable: a broken
 /// `.raum.toml` would drop its hydration settings too.
 fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -1624,7 +1624,7 @@ pub struct ProjectConfig {
     pub hydration: HydrationManifest,
     pub worktree: WorktreeConfig,
     pub agent_defaults: AgentDefaults,
-    /// This project's own Doppel settings (see [`DoppelOverlay`]).
+    /// This project's own doppel settings (see [`DoppelOverlay`]).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub doppel: Option<DoppelOverlay>,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1708,8 +1708,8 @@ pub struct RaumToml {
     pub worktree: Option<WorktreeConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_defaults: Option<AgentDefaults>,
-    /// Doppel settings committed with the code. Outside-written: they may
-    /// only make Doppel do less (see [`resolve_doppel_config`]).
+    /// doppel settings committed with the code. Outside-written: they may
+    /// only make doppel do less (see [`resolve_doppel_config`]).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub doppel: Option<DoppelOverlay>,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2438,27 +2438,28 @@ mod tests {
     }
 
     #[test]
-    fn muting_a_source_merges_into_project_toml_and_keeps_comments() {
+    fn granting_a_capability_merges_into_project_toml_and_keeps_comments() {
         let raw =
             "# my project\nslug = \"acme\"\n\n[doppel]\n# keep quiet here\nresearch = \"off\"\n";
-        let muted = set_overlay_muted(raw, "custom.health", true).unwrap();
-        assert!(muted.contains("# my project") && muted.contains("# keep quiet here"));
-        assert!(muted.contains("research = \"off\""));
-        let parsed: ProjectConfig = toml::from_str(&muted).unwrap();
-        assert_eq!(parsed.doppel.as_ref().unwrap().muted, vec!["custom.health"]);
-        assert_eq!(
-            set_overlay_muted(&muted, "custom.health", true).unwrap(),
-            muted
-        );
-        let back = set_overlay_muted(&muted, "custom.health", false).unwrap();
+        let granted = set_overlay_autonomy(raw, "observe", Autonomy::Auto).unwrap();
+        assert!(granted.contains("# my project") && granted.contains("# keep quiet here"));
+        let parsed: ProjectConfig = toml::from_str(&granted).unwrap();
+        let doppel = parsed.doppel.unwrap();
+        assert_eq!(doppel.observe, Some(Autonomy::Auto));
+        assert_eq!(doppel.research, Some(Autonomy::Off));
+        // Taking it back writes the same key.
+        let back = set_overlay_autonomy(&granted, "observe", Autonomy::Ask).unwrap();
         let parsed: ProjectConfig = toml::from_str(&back).unwrap();
-        assert!(parsed.doppel.unwrap().muted.is_empty());
+        assert_eq!(parsed.doppel.unwrap().observe, Some(Autonomy::Ask));
         // No [doppel] yet: one is added.
-        let added = set_overlay_muted("slug = \"acme\"\n", "routine.x", true).unwrap();
+        let added = set_overlay_autonomy("slug = \"acme\"\n", "fix", Autonomy::Auto).unwrap();
         let parsed: ProjectConfig = toml::from_str(&added).unwrap();
-        assert_eq!(parsed.doppel.unwrap().muted, vec!["routine.x"]);
-        assert!(set_overlay_muted("slug = = 1", "x", true).is_err());
-        assert!(set_overlay_muted("doppel = 3\n", "x", true).is_err());
+        assert_eq!(parsed.doppel.unwrap().fix, Some(Autonomy::Auto));
+        // Only the three capabilities doppel asks about, and never a broken file.
+        assert!(set_overlay_autonomy(raw, "auto_merge_dependabot", Autonomy::Auto).is_err());
+        assert!(set_overlay_autonomy(raw, "enabled", Autonomy::Auto).is_err());
+        assert!(set_overlay_autonomy("slug = = 1", "fix", Autonomy::Auto).is_err());
+        assert!(set_overlay_autonomy("doppel = 3\n", "fix", Autonomy::Auto).is_err());
     }
 
     #[test]

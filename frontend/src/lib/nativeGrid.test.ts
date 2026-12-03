@@ -743,7 +743,7 @@ describe("collectGridPanes", () => {
     ]);
   });
 
-  it("projects only the active harness session's usage and Doppel attribution", () => {
+  it("projects only the active harness session's usage and doppel attribution", () => {
     const usage = {
       context: { percent: 90, tooltip: "Context window: 90% used", warning: true },
       consumption: { tooltip: "Session usage: 12k tokens" },
@@ -761,7 +761,7 @@ describe("collectGridPanes", () => {
           ],
         },
       },
-      doppelAttribution: (sessionId) => `Started by Doppel for: ${sessionId}`,
+      doppelAttribution: (sessionId) => `Started by doppel for: ${sessionId}`,
       sessionUsage: (sessionId) => (sessionId === "raum-t2" ? usage : undefined),
     });
     const snapshot = (overrides: Partial<CollectGridPanesArgs> = {}) =>
@@ -769,7 +769,7 @@ describe("collectGridPanes", () => {
 
     expect(snapshot().panes[0]).toMatchObject({
       activeTabId: "t2",
-      doppelAttribution: "Started by Doppel for: raum-t2",
+      doppelAttribution: "Started by doppel for: raum-t2",
       usage,
     });
     expect(snapshot({ crossProject: true }).panes[0].usage).toBeUndefined();

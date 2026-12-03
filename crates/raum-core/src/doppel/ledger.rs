@@ -45,10 +45,10 @@ pub struct LedgerLimits<'a> {
     /// Maximum live (open / claimed / landed / snoozed) items.
     pub max_open: usize,
     /// Whether this run may add or remove standing instructions. Only a
-    /// turn the user started by writing to Doppel may — a background look
+    /// turn the user started by writing to doppel may — a background look
     /// must never invent rules for the user.
     pub allow_rules: bool,
-    /// Whether a probe Doppel proposes starts out allowed (the user set
+    /// Whether a probe doppel proposes starts out allowed (the user set
     /// "observe" to "on its own") instead of waiting for a click.
     pub observe_auto: bool,
     /// Whether this run may write or drop lessons: only the reflection
@@ -89,13 +89,13 @@ pub const STUCK_AFTER_MS: u64 = 48 * 60 * 60 * 1000;
 /// Lines of permanent memory kept per project.
 pub const MAX_MEMORY: usize = 1000;
 /// Unanswered or rejected reports in one category, with none acted on,
-/// before Doppel stops raising that category on its own.
+/// before doppel stops raising that category on its own.
 pub const LEARN_REJECTED: usize = 3;
 /// With some acted on: this many rejected, outnumbering acted 4 to 1.
 pub const LEARN_REJECTED_MIXED: usize = 6;
-/// Only responses this recent count towards what Doppel concludes.
+/// Only responses this recent count towards what doppel concludes.
 pub const LEARN_WINDOW_MS: u64 = 60 * 24 * 60 * 60 * 1000;
-/// A watch Doppel switched off by itself is tried again after this long:
+/// A watch doppel switched off by itself is tried again after this long:
 /// interests change, and a mute nobody chose must not be forever.
 pub const LEARNED_MUTE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Risks a full ledger of risks may still take on top of its cap.
@@ -104,14 +104,14 @@ pub const MAX_RULES: usize = 30;
 /// Lessons kept per project: few enough to read, and to stay true.
 pub const MAX_LESSONS: usize = 10;
 const MAX_LESSON_CHARS: usize = 200;
-/// New verdicts and quiet time before Doppel thinks its reports over again.
+/// New verdicts and quiet time before doppel thinks its reports over again.
 pub const REFLECT_MIN_VERDICTS: usize = 3;
 pub const REFLECT_GAP_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 pub const REFLECT_MAX_GAP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_RULE_CHARS: usize = 240;
 /// Research report kept on an item.
 pub const MAX_RESEARCH_CHARS: usize = 8000;
-/// Pull requests Doppel merged on its own that the ledger remembers.
+/// Pull requests doppel merged on its own that the ledger remembers.
 pub const MAX_MERGED_KEPT: usize = 50;
 
 /// What one observer run did to the ledger.
@@ -548,7 +548,7 @@ impl Ledger {
     }
 
     /// Items whose fix may have a pull request worth looking up: started
-    /// from Doppel, and not yet seen merged or closed.
+    /// from doppel, and not yet seen merged or closed.
     pub fn awaits_fix_pr(&self) -> bool {
         self.items.iter().any(|i| {
             i.dispatched
@@ -557,7 +557,7 @@ impl Ledger {
         })
     }
 
-    /// Take note of the pull requests on Doppel's fix branches
+    /// Take note of the pull requests on doppel's fix branches
     /// (`doppel/<slug>-<item id>`). A merged one closes its item — that,
     /// not a look's opinion, is what "done" means for a fix. Returns what
     /// changed, per item, so the user can be told.
@@ -647,7 +647,7 @@ impl Ledger {
         changed
     }
 
-    /// Doppel merged a pull request on its own.
+    /// doppel merged a pull request on its own.
     pub fn note_merged(&mut self, number: u64, url: &str, title: &str, now_ms: u64) -> bool {
         if self
             .merged
@@ -674,7 +674,7 @@ impl Ledger {
         self.lessons.len() != before
     }
 
-    /// Enough has happened since Doppel last thought its reports over:
+    /// Enough has happened since doppel last thought its reports over:
     /// several new verdicts and a few days, or anything at all in a month.
     pub fn reflection_due(&self, now_ms: u64) -> bool {
         let verdicts = self
@@ -687,7 +687,7 @@ impl Ledger {
             || (verdicts > 0 && since > REFLECT_MAX_GAP_MS)
     }
 
-    /// Remove a standing instruction. Removing one Doppel learned by itself
+    /// Remove a standing instruction. Removing one doppel learned by itself
     /// also wipes the slate for that category: only what happens from now on
     /// counts, so it does not immediately re-learn the same thing.
     pub fn remove_rule(&mut self, id: &str, now_ms: u64) -> bool {
@@ -703,7 +703,7 @@ impl Ledger {
 
     /// Bring the permanent memory up to date with the items, then stop
     /// raising any category whose reports keep going unanswered. Returns the
-    /// instructions Doppel just wrote for itself, so the caller can tell the
+    /// instructions doppel just wrote for itself, so the caller can tell the
     /// user — learning is never silent.
     pub fn learn(&mut self, now_ms: u64) -> Vec<Rule> {
         for item in &self.items {
@@ -850,7 +850,7 @@ impl Ledger {
     /// is a new occurrence and worth raising.
     pub fn end_occurrence(&mut self, source: &str) {
         // Written off as "left alone", and now it is over: the user dealt
-        // with it where Doppel could not see. Not a sign of disinterest.
+        // with it where doppel could not see. Not a sign of disinterest.
         let mut handled = Vec::new();
         for item in self
             .items
@@ -1013,7 +1013,7 @@ impl Ledger {
     /// Returns `true` when an item changed.
     pub fn tick(&mut self, now_ms: u64) -> bool {
         let mut changed = false;
-        // A mute Doppel taught itself is on probation, not for good: after
+        // A mute doppel taught itself is on probation, not for good: after
         // a month the watch is raised again and judged afresh.
         let expired: Vec<String> = self
             .rules
@@ -1181,7 +1181,7 @@ impl Ledger {
             h.update(salt.to_le_bytes());
             let digest = h.finalize();
             let id = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
-            // Memory and lessons too: memory is matched by id when Doppel
+            // Memory and lessons too: memory is matched by id when doppel
             // learns from responses, so a reused id would inherit a verdict.
             if !self.items.iter().any(|i| i.id == id)
                 && !self.memory.iter().any(|m| m.id == id)
@@ -2190,7 +2190,7 @@ mod tests {
         assert_eq!(l.items[0].status, ItemStatus::Done);
         assert_eq!(l.items[0].response(), Response::Acted);
         assert!(!l.awaits_fix_pr(), "nothing left to look up");
-        // A branch of an item Doppel did not start is nobody's business.
+        // A branch of an item doppel did not start is nobody's business.
         let other = l.items[1].id.clone();
         assert!(
             l.note_fix_prs(&[(format!("doppel/x-{other}"), pr("open", "none"))], 15)
@@ -2646,7 +2646,7 @@ mod tests {
     fn only_research_the_user_asked_for_counts_as_acting() {
         let mut l = ledger_with(&["a", "b"]);
         let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
-        // Doppel investigated "a" on its own; the user asked for "b".
+        // doppel investigated "a" on its own; the user asked for "b".
         l.set_research(&ids[0], "report", 2000);
         l.set_research(&ids[1], "report", 2000);
         l.item_mut(&ids[1]).unwrap().research_requested = true;

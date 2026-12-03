@@ -1,4 +1,4 @@
-//! Persisted Doppel types. The ledger is JSON (not TOML): it is machine-owned
+//! Persisted doppel types. The ledger is JSON (not TOML): it is machine-owned
 //! state the user never hand-edits, and items carry free-form multi-line text.
 
 use serde::{Deserialize, Serialize};
@@ -118,13 +118,13 @@ pub struct DoppelItem {
     pub snoozed_until_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dismiss_reason: Option<DismissReason>,
-    /// Report of the stronger agent Doppel dispatched to look into this.
+    /// Report of the stronger agent doppel dispatched to look into this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub research: Option<String>,
     /// Watch that produced the fact behind this item (`security_alerts`, …).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
-    /// Fact keys this item covers (`security_alerts:42`). Lets Doppel
+    /// Fact keys this item covers (`security_alerts:42`). Lets doppel
     /// recognise the same report again however it is worded.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
@@ -137,10 +137,10 @@ pub struct DoppelItem {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub research_requested: bool,
     /// What a look wanted a stronger agent to do with this while that was
-    /// set to "when I click": shown on the card as Doppel's recommendation.
+    /// set to "when I click": shown on the card as doppel's recommendation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recommended: Option<EscalationMode>,
-    /// The pull request a fix started from Doppel opened, as last seen.
+    /// The pull request a fix started from doppel opened, as last seen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<FixPr>,
     /// The current claim was a look's own reading ("a session is already on
@@ -150,18 +150,18 @@ pub struct DoppelItem {
     pub claimed_by_look: bool,
     /// What this was about ended by itself after the user had left it
     /// alone (the pull request was reviewed on GitHub, the alert closed):
-    /// they handled it somewhere Doppel cannot see.
+    /// they handled it somewhere doppel cannot see.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handled_outside: bool,
     /// The look that added this had read text written outside the project
     /// (an issue, someone's pull request, the web), or another item that
-    /// had. Such an item is the user's to act on: Doppel never starts a fix
+    /// had. Such an item is the user's to act on: doppel never starts a fix
     /// for it on its own, whatever the model labelled it. Set by raum from
     /// what the look was shown, never by the model.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside_input: bool,
-    /// The session working on this was started from Doppel (by the user
-    /// from the card, or by Doppel itself). Its usage is Doppel's usage.
+    /// The session working on this was started from doppel (by the user
+    /// from the card, or by doppel itself). Its usage is doppel's usage.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dispatched: bool,
     /// Tokens that dispatched session has used so far.
@@ -172,9 +172,9 @@ pub struct DoppelItem {
     pub dispatch_cost_micros: u64,
     /// When those numbers were last read off the session's transcript.
     pub dispatch_at_ms: u64,
-    /// When a session was started from Doppel on this item. 0 = never.
+    /// When a session was started from doppel on this item. 0 = never.
     pub dispatched_at_ms: u64,
-    /// That session was a fix Doppel started on its own, not a click.
+    /// That session was a fix doppel started on its own, not a click.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dispatch_auto: bool,
     /// The branch the fix was started on, as git created it (any branch
@@ -197,7 +197,7 @@ pub struct DoppelItem {
     pub closed_at_ms: u64,
 }
 
-/// Where in the software lifecycle something sits. Doppel is meant to keep
+/// Where in the software lifecycle something sits. doppel is meant to keep
 /// company from the first idea to the running system, so every item and
 /// every watch belongs to one stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -239,7 +239,7 @@ impl Stage {
     }
 }
 
-/// The pull request behind an item: where a fix Doppel started ended up.
+/// The pull request behind an item: where a fix doppel started ended up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FixPr {
@@ -317,7 +317,7 @@ impl DoppelItem {
         let engaged = (claimed && !self.claimed_by_look)
             // Survives a reopen, which clears who claimed it.
             || self.dispatched
-            // An investigation Doppel started on its own says nothing about
+            // An investigation doppel started on its own says nothing about
             // the user's interest; only one they asked for does.
             || self.research_requested
             || self.dismiss_reason == Some(DismissReason::AlreadyDone);
@@ -337,7 +337,7 @@ impl DoppelItem {
     }
 }
 
-/// How the user responded to something Doppel reported.
+/// How the user responded to something doppel reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Response {
@@ -352,7 +352,7 @@ pub enum Response {
     /// They said it was wrong. Never raised again, but no verdict on the
     /// category it came from.
     Wrong,
-    /// A session already had it in hand when Doppel raised it: not worth
+    /// A session already had it in hand when doppel raised it: not worth
     /// raising, through no lack of interest.
     Redundant,
 }
@@ -364,7 +364,7 @@ impl Response {
     }
 }
 
-/// One line of Doppel's permanent memory: something it has told the user,
+/// One line of doppel's permanent memory: something it has told the user,
 /// kept long after the item itself is pruned from the ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -390,7 +390,7 @@ pub struct Rule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
     pub created_at_ms: u64,
-    /// Doppel wrote this itself after its reports in a category kept going
+    /// doppel wrote this itself after its reports in a category kept going
     /// unanswered. Shown as such; removing it resets what it learned.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub learned: bool,
@@ -450,7 +450,7 @@ pub enum ThreadRole {
     Event,
 }
 
-/// One line of `thread.jsonl` — the per-project conversation with Doppel.
+/// One line of `thread.jsonl` — the per-project conversation with doppel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ThreadMessage {
@@ -500,7 +500,7 @@ pub enum RunOutcome {
     Failed,
 }
 
-/// What Doppel is busy with. One per in-flight piece of work: the face and
+/// What doppel is busy with. One per in-flight piece of work: the face and
 /// the inbox say it, and a run records which of them it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -529,7 +529,7 @@ pub enum ActivityKind {
     StartingFix,
 }
 
-/// One thing Doppel is doing right now. Lives in memory only (see
+/// One thing doppel is doing right now. Lives in memory only (see
 /// [`crate::doppel::activity::ActivityBoard`]); after a restart nothing is
 /// in flight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,7 +543,7 @@ pub struct DoppelActivity {
     /// being run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// Doppel started this on its own; the user did not ask for it.
+    /// doppel started this on its own; the user did not ask for it.
     pub auto: bool,
     pub started_at_ms: u64,
 }
@@ -610,15 +610,19 @@ pub struct Ledger {
     pub blind: std::collections::BTreeMap<String, String>,
     /// When the slow "how could this project be better" look last ran.
     pub last_ideas_ms: u64,
+    /// Capabilities (`doppel::trust::Capability::key`) the user answered
+    /// "keep asking" for: doppel does not offer to do them on its own again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub keep_asking: Vec<String>,
     /// The user last opened the thread at this time; newer open items make
     /// the dot light up.
     pub seen_at_ms: u64,
-    /// Everything Doppel ever reported here and how the user responded.
+    /// Everything doppel ever reported here and how the user responded.
     pub memory: Vec<Reported>,
     /// Per category: only responses after this time count towards learning.
     /// Set when the user removes a learned instruction ("try again").
     pub learn_since: std::collections::BTreeMap<String, u64>,
-    /// What Doppel knows about how the project is built, shipped and run,
+    /// What doppel knows about how the project is built, shipped and run,
     /// and the probes it observes it with.
     pub knowledge: crate::doppel::knowledge::Knowledge,
     /// When and how much the project is being worked on — what its tempo is
@@ -626,18 +630,18 @@ pub struct Ledger {
     pub activity: crate::doppel::tempo::Activity,
     /// Per dependency (`npm:solid-js`): when it was last researched.
     pub scouted: std::collections::BTreeMap<String, crate::doppel::deps::ScoutState>,
-    /// What Doppel has concluded about this developer and project from how
+    /// What doppel has concluded about this developer and project from how
     /// its reports were taken — shown to every run, and to the user.
     pub lessons: Vec<Lesson>,
-    /// When Doppel last thought over how its reports were taken.
+    /// When doppel last thought over how its reports were taken.
     pub last_reflect_ms: u64,
-    /// Pull requests Doppel merged on its own (green Dependabot bumps),
+    /// Pull requests doppel merged on its own (green Dependabot bumps),
     /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<MergedPr>,
 }
 
-/// A pull request Doppel merged by itself.
+/// A pull request doppel merged by itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MergedPr {
@@ -647,7 +651,7 @@ pub struct MergedPr {
     pub at_ms: u64,
 }
 
-/// Something Doppel learned about what this developer wants from it: a
+/// Something doppel learned about what this developer wants from it: a
 /// generalisation over several outcomes, in a sentence. Unlike a [`Rule`]
 /// it switches nothing off — it shifts what the model looks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -677,7 +681,7 @@ pub enum JournalKind {
     Fact,
     /// A previously reported fact is gone (alert fixed, branch green again).
     FactCleared,
-    /// The user wrote to Doppel in the thread.
+    /// The user wrote to doppel in the thread.
     UserMessage,
 }
 
@@ -706,7 +710,8 @@ pub struct JournalEntry {
 #[serde(default)]
 pub struct DoppelOp {
     /// `add` | `claim` | `resolve` | `reopen` | `retire` | `escalate` |
-    /// `rule` | `unrule` | `know` | `forget` | `probe`.
+    /// `rule` | `unrule` | `know` | `forget` | `probe` | `ask` (handled
+    /// before the ledger: it changes the project's settings, not the ledger).
     pub op: String,
     pub id: Option<String>,
     pub title: Option<String>,
@@ -721,7 +726,7 @@ pub struct DoppelOp {
     /// `rule`: the instruction text.
     pub note: Option<String>,
     /// For `add` / `escalate`: `research` or `fix` — hand it to a stronger
-    /// agent.
+    /// agent. For `ask`: the capability to ask about again.
     pub mode: Option<String>,
     /// For `add`: the watch the fact came from. For `rule`: a watch to switch
     /// off entirely.
@@ -733,7 +738,7 @@ pub struct DoppelOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DoppelOps {
-    /// What Doppel says in the thread. Only used when the user wrote to it.
+    /// What doppel says in the thread. Only used when the user wrote to it.
     pub reply: Option<String>,
     pub ops: Vec<DoppelOp>,
 }

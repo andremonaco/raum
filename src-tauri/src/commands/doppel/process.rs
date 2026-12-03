@@ -1,4 +1,4 @@
-//! Child processes Doppel starts — headless harness runs, probes, custom
+//! Child processes doppel starts — headless harness runs, probes, custom
 //! watches, audits — each in a process group of its own, so that stopping
 //! one stops everything it started. A harness killed alone leaves the
 //! tools it launched (a search, a test run, an MCP server) running.

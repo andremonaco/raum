@@ -172,7 +172,7 @@ pub fn render_setup_command(
         AgentKind::OpenCode | AgentKind::Shell => return None,
     };
     // The agent reads the project; where the harness can enforce it, it is
-    // kept out of the credential files the same way Doppel's looks are.
+    // kept out of the credential files the same way doppel's looks are.
     // Last on the line: Claude Code's deny rules are a variadic argument.
     if let Some(deny) = deny {
         flags.push(' ');

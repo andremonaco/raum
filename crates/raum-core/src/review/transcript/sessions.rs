@@ -2,7 +2,7 @@
 //! what a reader needs to know what was worked on: the prompts people typed,
 //! how each session ended, and the shell commands it ran.
 //!
-//! Doppel's hydration reads this to get to know a project. Where each
+//! doppel's hydration reads this to get to know a project. Where each
 //! harness keeps its sessions:
 //!
 //! * **Claude Code** — `~/.claude/projects/<encoded-cwd>/*.jsonl`, so a

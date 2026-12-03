@@ -1,12 +1,12 @@
-//! Doppel's sources: everything that feeds reports into its looks.
+//! doppel's sources: everything that feeds reports into its looks.
 //!
 //! * **Built-in sources** ([`BUILTIN_SOURCES`]) — the watches raum ships:
 //!   GitHub (`gh`), local audits, raum's own session hooks, the research
-//!   scouts, the ideas look and the probes Doppel learned. Their pollers
+//!   scouts, the ideas look and the probes doppel learned. Their pollers
 //!   live in `src-tauri` (`commands/doppel/watch.rs`), keyed by the same id.
 //! * **Custom watches** ([`CustomWatch`]) — one read-only command a user
 //!   declared, polled on the heartbeat. The command must pass
-//!   [`validate_probe`], exactly like a probe Doppel proposes, and runs as
+//!   [`validate_probe`], exactly like a probe doppel proposes, and runs as
 //!   an argv with a timeout and an output cap.
 //! * **Routines** ([`DoppelRoutine`]) — an instruction on a schedule. A due
 //!   routine becomes a report for the next look.
@@ -446,7 +446,7 @@ pub enum SourceStatus {
     NeedsConsent,
     /// The user said no to it.
     Denied,
-    /// Malformed, or its command is not one Doppel may run.
+    /// Malformed, or its command is not one doppel may run.
     Refused,
     /// Switched off by a `muted` list or a standing instruction.
     Muted,

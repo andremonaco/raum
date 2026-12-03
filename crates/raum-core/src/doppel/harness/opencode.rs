@@ -18,7 +18,7 @@ use crate::doppel::secrets::SECRET_PATH_GLOBS;
 use crate::harness::ModelOverride;
 use crate::harness::opencode_agent::InlineAgent;
 
-/// The agent every Doppel run on OpenCode uses.
+/// The agent every doppel run on OpenCode uses.
 pub const AGENT: &str = "raum-doppel";
 
 #[derive(Debug, Clone, Copy)]
@@ -251,7 +251,7 @@ fn agent(run: &RunRequest<'_>, system_prompt: Option<&str>) -> InlineAgent {
     if run.online() {
         tools.extend(["webfetch", "websearch"]);
     }
-    let mut agent = InlineAgent::new(AGENT, "raum Doppel: unattended and read-only", &tools);
+    let mut agent = InlineAgent::new(AGENT, "raum doppel: unattended and read-only", &tools);
     if run.reads_project() {
         let secrets = secret_read_patterns();
         let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();

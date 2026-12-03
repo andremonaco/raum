@@ -1,10 +1,10 @@
-//! Doppel's scheduling: journal what sessions do, poll the watches on a
+//! doppel's scheduling: journal what sessions do, poll the watches on a
 //! heartbeat, decide when the triage model looks, run it headless, fold its
 //! answer into the ledger and thread, and dispatch stronger agents.
 //!
 //! Triage only ever runs at a **boundary** — a session finished a turn and
 //! the project then stayed quiet, a heartbeat found something new, or the
-//! user wrote to Doppel — never mid-turn, and never when nothing happened
+//! user wrote to doppel — never mid-turn, and never when nothing happened
 //! since its last look. Headless runs are plain child processes with a hard
 //! timeout, deliberately *not* tmux sessions: every tmux session on the raum
 //! socket must be user-visible. Anything that changes code runs as an
@@ -40,15 +40,16 @@ use raum_core::doppel::{
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity};
 use raum_core::doppel::{
+    Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share,
+    build_scout_prompt,
+};
+use raum_core::doppel::{
     HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationRead, HydrationScope, PassTally,
     ProjectReading, ProjectState, build_chats_prompt, build_docs_prompt, build_infra_prompt,
     collect_state, finish_hydration, hydration_due, hydration_summary, read_project,
 };
 use raum_core::doppel::{NEVER_AUTO_MUTED, WATCH_ISSUES, plan_utilization};
 use raum_core::doppel::{Probe, WATCH_OPERATIONS, build_reflect_prompt, validate_probe};
-use raum_core::doppel::{
-    SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share, build_scout_prompt,
-};
 use raum_core::doppel::{is_secret_path, redact_text};
 use raum_core::harness::ModelOverride;
 use raum_core::paths;
@@ -80,11 +81,11 @@ const STUDY_COMMANDS: usize = 40;
 /// Heartbeats running at the same time, across projects.
 const MAX_PARALLEL_BEATS: usize = 3;
 /// A plan-utilization reading older than this is no longer acted on.
-/// What the user wrote to Doppel stays in front of background looks this
+/// What the user wrote to doppel stays in front of background looks this
 /// long, and at most this many messages of it.
 const SAID_FRESH_MS: u64 = 14 * DAY_MS;
 const SAID_SHOWN: usize = 6;
-/// How much of what the developer wrote — to Doppel, and to their agents —
+/// How much of what the developer wrote — to doppel, and to their agents —
 /// a reflection is shown.
 const REFLECT_SAID: usize = 20;
 const REFLECT_PROMPTS: usize = 40;
@@ -92,7 +93,7 @@ const PLAN_USE_FRESH: Duration = Duration::from_secs(45 * 60);
 /// A background hydration is not started again sooner than this, even
 /// when its state could not be recorded.
 const STUDY_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
-/// Fixes Doppel may start on its own per project per day.
+/// Fixes doppel may start on its own per project per day.
 const MAX_AUTO_FIXES_PER_DAY: usize = 2;
 /// Ceiling on one online research scout.
 const SCOUT_TIMEOUT: Duration = Duration::from_secs(4 * 60);
@@ -127,8 +128,12 @@ pub enum RunSkip {
     DailyCap,
     NoHarness,
     UnknownProject,
-    /// The user's plan is close to its limit; Doppel's routine work waits.
+    /// The user's plan is close to its limit; doppel's routine work waits.
     PlanNearlyUsed,
+    /// The day's dollar budget is spent; nothing starts on its own.
+    BudgetSpent,
+    /// Enough of the budget is gone that work which can wait does.
+    SavingBudget,
 }
 
 /// What made triage look.
@@ -141,7 +146,7 @@ pub enum Trigger {
     FirstLook,
     /// "Look now". Bypasses pause, nothing-new, spacing and the daily cap.
     Manual,
-    /// The user wrote to Doppel. Like `Manual`, and Doppel must reply.
+    /// The user wrote to doppel. Like `Manual`, and doppel must reply.
     Chat,
 }
 
@@ -262,7 +267,7 @@ struct Inner {
     scout_starts: Mutex<Option<Vec<u64>>>,
     /// The latest plan utilization a harness reported, and when.
     plan_use: Mutex<Option<(AgentKind, f64, Instant)>>,
-    /// What Doppel is doing right now, per project — what the face and the
+    /// What doppel is doing right now, per project — what the face and the
     /// inbox show. The sets above stay the locks; this is only the telling.
     activity: ActivityBoard,
 }
@@ -341,13 +346,13 @@ impl DoppelService {
         )
     }
 
-    /// What Doppel is doing in `slug` right now, oldest first.
+    /// What doppel is doing in `slug` right now, oldest first.
     pub fn activity(&self, slug: &str) -> Vec<DoppelActivity> {
         self.inner.activity.of(slug)
     }
 
     /// Put an activity on the board for as long as the returned guard
-    /// lives. `auto`: Doppel started it on its own, not the user.
+    /// lives. `auto`: doppel started it on its own, not the user.
     pub(super) fn begin_activity<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -369,7 +374,7 @@ impl DoppelService {
         }
     }
 
-    /// A project was removed. Its Doppel data stays, recorded under the
+    /// A project was removed. Its doppel data stays, recorded under the
     /// checkout it belonged to, so that registering that checkout again
     /// takes it over ([`Self::adopt_removed`]).
     pub fn project_removed(&self, slug: &str, root: &Path) {
@@ -383,7 +388,7 @@ impl DoppelService {
     }
 
     /// A project is being registered as `slug` at `root`: take over the
-    /// Doppel data of the most recently removed registration of the same
+    /// doppel data of the most recently removed registration of the same
     /// checkout (never of one still `registered`). Called before the
     /// project is written, so no heartbeat can start the new slug's data
     /// first. A late run of the removed project writes under the old slug,
@@ -424,7 +429,7 @@ impl DoppelService {
     /// whether the ledger changed.
     ///
     /// Learning runs on every mutation: the permanent memory is brought up
-    /// to date and, when a category's reports keep going unanswered, Doppel
+    /// to date and, when a category's reports keep going unanswered, doppel
     /// writes itself a standing instruction — and says so in the thread.
     pub fn mutate(&self, slug: &str, f: impl FnOnce(&mut Ledger, u64) -> bool) -> bool {
         let _io = self.inner.io.lock();
@@ -603,7 +608,7 @@ impl DoppelService {
             return;
         };
         let completed = change.to == AgentState::Completed;
-        // A session started from Doppel is Doppel's spending: read what it
+        // A session started from doppel is doppel's spending: read what it
         // has used so far off its transcript and book it on the item.
         let dispatched = self
             .ledger(&slug)
@@ -934,7 +939,7 @@ impl DoppelService {
     }
 
     /// Fraction of the user's plan on `harness` that is in use: what
-    /// Doppel's own runs on it reported, or what the usage readout last
+    /// doppel's own runs on it reported, or what the usage readout last
     /// measured — whichever is higher. `None` when neither is recent.
     pub fn plan_use(&self, harness: Option<AgentKind>) -> Option<f64> {
         let harness = harness?;
@@ -956,7 +961,7 @@ impl DoppelService {
         }
     }
 
-    /// The user's plan is nearly used up: Doppel's own background work
+    /// The user's plan is nearly used up: doppel's own background work
     /// (routine looks, studies, research) steps aside for the user's.
     /// Urgent things and anything the user asks for still run.
     pub fn backing_off(&self, cfg: &DoppelConfig, harness: Option<AgentKind>) -> bool {
@@ -966,7 +971,83 @@ impl DoppelService {
                 .is_some_and(|used| used * 100.0 >= f64::from(cfg.plan_ceiling_percent))
     }
 
-    /// Visible projects Doppel is switched on and not paused for, with their
+    /// What doppel's own runs and the sessions it started reported as cost
+    /// in the last 24 h, across every project, in millionths of a dollar.
+    /// Runs on a harness that does not price itself count as nothing.
+    pub(crate) fn spent_today_micros(&self, state: &AppHandleState, now: u64) -> u64 {
+        let slugs = state
+            .config_store
+            .lock()
+            .ok()
+            .and_then(|s| s.list_project_slugs().ok())
+            .unwrap_or_default();
+        slugs
+            .iter()
+            .map(|slug| spent_since(&self.ledger(slug), now.saturating_sub(DAY_MS)))
+            .sum()
+    }
+
+    /// The day's dollar budget (`daily_budget_cents`) is spent: nothing
+    /// doppel starts on its own runs, urgent or not. What the user asks for
+    /// still does. No budget set = never.
+    pub fn budget_spent(&self, state: &AppHandleState, cfg: &DoppelConfig) -> bool {
+        cfg.daily_budget_cents > 0
+            && self.spent_today_micros(state, now_ms())
+                >= u64::from(cfg.daily_budget_cents) * 10_000
+    }
+
+    /// How freely doppel works right now: the tighter of the day's dollar
+    /// budget and the share of the plan it may use up to. No budget, or a
+    /// harness that reports neither, is full pace.
+    pub fn pace(
+        &self,
+        state: &AppHandleState,
+        cfg: &DoppelConfig,
+        harness: Option<AgentKind>,
+    ) -> Pace {
+        let dollars = (cfg.daily_budget_cents > 0).then(|| {
+            let budget = f64::from(cfg.daily_budget_cents) * 10_000.0;
+            1.0 - self.spent_today_micros(state, now_ms()) as f64 / budget
+        });
+        let plan = (cfg.plan_ceiling_percent > 0)
+            .then(|| self.plan_use(harness))
+            .flatten()
+            .map(|used| 1.0 - used * 100.0 / f64::from(cfg.plan_ceiling_percent));
+        [dollars, plan]
+            .into_iter()
+            .flatten()
+            .map(Pace::from_left)
+            .fold(Pace::Full, Pace::slower)
+    }
+
+    /// Take the `ask` ops out of an answer and, in a turn the user started,
+    /// act on them: the user wants to be asked again before doppel does
+    /// something on its own in this project. This is the only way a model's
+    /// answer touches a permission, and it can only take one away; letting
+    /// doppel do more is `doppel_permission_set`, from a click.
+    fn apply_ask_ops(&self, state: &AppHandleState, slug: &str, ops: &mut DoppelOps, chat: bool) {
+        let asked = take_ask_ops(ops);
+        if !chat || asked.is_empty() {
+            return;
+        }
+        for capability in &asked {
+            if let Err(e) = set_project_autonomy(state, slug, *capability, Autonomy::Ask) {
+                warn!(project = %slug, error = %e, "doppel: could not take a permission back");
+            }
+        }
+        // The user wants to be asked: do not offer it again by itself.
+        self.mutate(slug, |ledger, _| {
+            let before = ledger.keep_asking.len();
+            for capability in &asked {
+                if !ledger.keep_asking.iter().any(|k| k == capability.key()) {
+                    ledger.keep_asking.push(capability.key().to_string());
+                }
+            }
+            ledger.keep_asking.len() != before
+        });
+    }
+
+    /// Visible projects doppel is switched on and not paused for, with their
     /// root and the settings in force there.
     fn active_projects<R: Runtime>(
         &self,
@@ -976,7 +1057,7 @@ impl DoppelService {
         let Ok(store) = state.config_store.lock() else {
             return Vec::new();
         };
-        if !store.read_config().map_or(true, |c| c.doppel.enabled) {
+        if !store.read_config().is_ok_and(|c| c.doppel.enabled) {
             return Vec::new();
         }
         store
@@ -998,6 +1079,7 @@ impl DoppelService {
     /// Visible, un-paused projects whose last beat is older than the interval.
     fn due_projects<R: Runtime>(&self, app: &AppHandle<R>) -> Vec<(String, PathBuf, DoppelConfig)> {
         let now = now_ms();
+        let state: tauri::State<'_, AppHandleState> = app.state();
         self.active_projects(app)
             .into_iter()
             .filter(|(slug, _, cfg)| {
@@ -1007,7 +1089,9 @@ impl DoppelService {
                 }
                 let interval = u64::from(cfg.heartbeat_minutes) * 60_000;
                 let ledger = self.ledger(slug);
-                let due = interval * ledger.tempo(now).heartbeat_factor();
+                // With less of the budget left the watches are polled less often.
+                let pace = self.pace(&state, cfg, cfg.harness);
+                let due = interval * ledger.tempo(now).heartbeat_factor() * pace.heartbeat_factor();
                 !ledger.paused && now.saturating_sub(ledger.last_beat_ms) >= due
             })
             .collect()
@@ -1044,7 +1128,7 @@ impl DoppelService {
     ) {
         let manual = !trigger.is_background();
         let scheduled = trigger == Trigger::Background;
-        // A project raum has session history for but Doppel has not seen
+        // A project raum has session history for but doppel has not seen
         // work on yet (first run after an upgrade) starts from that history
         // instead of looking dormant.
         if self.ledger(slug).activity.last_turn_ms == 0 {
@@ -1079,7 +1163,7 @@ impl DoppelService {
         watch::collect_custom(root, &custom, &self.sources_path(slug), &mut report).await;
         report.redact();
 
-        // Where the fixes Doppel started ended up: a merged pull request is
+        // Where the fixes doppel started ended up: a merged pull request is
         // what "handled" means, and the user hears about it.
         if before.awaits_fix_pr() {
             // The branches fixes were started on, whatever their prefix.
@@ -1104,6 +1188,10 @@ impl DoppelService {
         let mut fresh = Vec::new();
         let mut cleared = Vec::new();
         let mut ideas_due = false;
+        // Ideas can wait for a day with more of the budget left.
+        let can_wait_runs = self
+            .pace(&app.state::<AppHandleState>(), cfg, observer)
+            .optional();
         self.mutate(slug, |ledger, now| {
             (fresh, cleared) = reconcile_report(ledger, &report, now);
             ledger.last_beat_ms = now;
@@ -1116,6 +1204,7 @@ impl DoppelService {
             }
             ledger.blind = report.blind.iter().cloned().collect();
             ideas_due = scheduled
+                && can_wait_runs
                 && cfg.ideas_days > 0
                 && cfg.research == Autonomy::Auto
                 && !ledger.is_muted(WATCH_IDEAS)
@@ -1329,7 +1418,9 @@ impl DoppelService {
         if scheduled
             && !look_requested
             && self.ledger(slug).reflection_due(now_ms())
-            && !self.backing_off(cfg, observer)
+            && self
+                .pace(&app.state::<AppHandleState>(), cfg, observer)
+                .optional()
         {
             if let Err(skip) = self.reflect(app, slug).await {
                 debug!(project = %slug, ?skip, "doppel: reflection skipped");
@@ -1350,7 +1441,9 @@ impl DoppelService {
             && tempo.scout_batch() > 0
             && cfg.daily_scout_cap > 0
             && !muted(WATCH_DEPENDENCIES)
-            && !self.backing_off(cfg, observer)
+            && self
+                .pace(&app.state::<AppHandleState>(), cfg, observer)
+                .optional()
         {
             self.scout(app, slug, root, cfg, tempo).await;
         }
@@ -1364,7 +1457,7 @@ impl DoppelService {
         );
     }
 
-    /// Whether Doppel may start a fix for `item_id` without being asked:
+    /// Whether doppel may start a fix for `item_id` without being asked:
     /// never more than one in flight per project, a few per day, and never
     /// from text a stranger can write (an issue) — that would let anyone
     /// who can open an issue hand a coding agent its instructions.
@@ -1490,7 +1583,7 @@ impl DoppelService {
             debug!(
                 project = slug,
                 ?harness,
-                "doppel: no scouting, pin a cheap Doppel model for this harness"
+                "doppel: no scouting, pin a cheap doppel model for this harness"
             );
             return;
         }
@@ -1713,7 +1806,7 @@ impl DoppelService {
     /// The user asked to have the project read again, in full ("Study
     /// now"). Returns as soon as it is queued: progress shows in the
     /// activity and in `knowledge.hydration`. Refused only when it cannot
-    /// run at all (Doppel off, no harness, unknown project) or is under way
+    /// run at all (doppel off, no harness, unknown project) or is under way
     /// already; a background refresh still waiting its turn becomes a full
     /// read. The gates a background hydration keeps to (pause, plan
     /// back-off) do not apply. Blocking (it reads the settings).
@@ -1740,7 +1833,7 @@ impl DoppelService {
     }
 
     /// Visible, enabled, un-paused projects that are not hydrated yet — what
-    /// switching Doppel on queues.
+    /// switching doppel on queues.
     pub fn hydration_candidates<R: Runtime>(&self, app: &AppHandle<R>) -> Vec<String> {
         self.active_projects(app)
             .into_iter()
@@ -1799,7 +1892,7 @@ impl DoppelService {
         // One project at a time, app-wide: each is several model runs back
         // to back, and the user's own work shares the plan.
         let manual = self.wait_turn(app, slug).await || manual;
-        // The wait may have been long: Doppel may be off by now.
+        // The wait may have been long: doppel may be off by now.
         let plan = self.plan_hydration_async(app, slug, manual).await?;
         if !manual {
             if let Ok(mut m) = self.inner.study_attempts.lock() {
@@ -1869,7 +1962,7 @@ impl DoppelService {
                 tally.ran += 1;
                 tally
                     .failures
-                    .push((phase, "Doppel stayed busy with something else".to_string()));
+                    .push((phase, "doppel stayed busy with something else".to_string()));
                 continue;
             };
             let (svc, owned, pass_plan, ev) = (
@@ -1994,7 +2087,7 @@ impl DoppelService {
 
     /// Whether `slug` may hydrate now, and what: everything when the user
     /// asked, otherwise what [`hydration_due`] says. When something it
-    /// cannot change stops it — Doppel off, paused, the project hidden, no
+    /// cannot change stops it — doppel off, paused, the project hidden, no
     /// harness, the plan nearly used up — the project is marked `waiting`
     /// with the reason.
     fn plan_hydration<R: Runtime>(
@@ -2006,7 +2099,7 @@ impl DoppelService {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let (switched_on, cfg, project, hidden) = {
             let store = state.config_store.lock().map_err(|_| RunSkip::Disabled)?;
-            let switched_on = store.read_config().map_or(true, |c| c.doppel.enabled);
+            let switched_on = store.read_config().is_ok_and(|c| c.doppel.enabled);
             let cfg = super::config_for_project(&store, slug);
             let hidden = store
                 .read_project(slug)
@@ -2027,19 +2120,30 @@ impl DoppelService {
             Err(skip)
         };
         if !switched_on || !cfg.enabled {
-            return wait(RunSkip::Disabled, "Doppel is off");
+            return wait(RunSkip::Disabled, "doppel is off");
         }
         if !manual && hidden {
             return wait(RunSkip::Paused, "the project is hidden");
         }
         if !manual && (cfg.paused || ledger.paused) {
-            return wait(RunSkip::Paused, "Doppel is paused for this project");
+            return wait(RunSkip::Paused, "doppel is paused for this project");
         }
         let Some(harness) = resolve_observer_harness(&cfg, project.agent_defaults.default) else {
             return wait(RunSkip::NoHarness, "no harness installed");
         };
         if !manual && self.backing_off(&cfg, Some(harness)) {
             return wait(RunSkip::PlanNearlyUsed, "your plan is nearly used up");
+        }
+        if !manual && self.budget_spent(&app.state::<AppHandleState>(), &cfg) {
+            return wait(RunSkip::BudgetSpent, "today's budget is spent");
+        }
+        // Getting to know a project can wait for a day with more budget left.
+        if !manual
+            && !self
+                .pace(&app.state::<AppHandleState>(), &cfg, Some(harness))
+                .optional()
+        {
+            return wait(RunSkip::SavingBudget, "saving what is left of your budget");
         }
         let scope = if manual {
             HydrationScope::Full
@@ -2246,7 +2350,7 @@ impl DoppelService {
         applied
     }
 
-    /// Think over how Doppel's reports were taken and keep its lessons about
+    /// Think over how doppel's reports were taken and keep its lessons about
     /// this developer current. A cheap run with nothing to read but what
     /// raum hands it; it can only write lessons (and propose recording a
     /// convention the developer keeps repeating to their agents).
@@ -2421,7 +2525,7 @@ impl DoppelService {
         ))
     }
 
-    /// The user wrote to Doppel: record it and answer.
+    /// The user wrote to doppel: record it and answer.
     pub async fn chat<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -2450,7 +2554,7 @@ impl DoppelService {
                     self.post(
                         slug,
                         ThreadRole::Event,
-                        &format!("Doppel could not answer ({}).", skip_text(skip)),
+                        &format!("doppel could not answer ({}).", skip_text(skip)),
                         None,
                     );
                     emit_changed(app, slug);
@@ -2512,6 +2616,7 @@ impl DoppelService {
             }
             let state: tauri::State<'_, AppHandleState> = app.state();
             apply_global_ops(&state, &mut out.ops, trigger == Trigger::Chat);
+            self.apply_ask_ops(&state, slug, &mut out.ops, trigger == Trigger::Chat);
             // A look that could read the repository has to have pointed at
             // files that exist.
             if let Some(root) = &checked_root {
@@ -2672,7 +2777,7 @@ impl DoppelService {
                 {
                     super::dispatch::spawn_auto_fix(app, slug, &escalation.item_id);
                 }
-                // `Ask`: nothing runs, but the card says what Doppel would
+                // `Ask`: nothing runs, but the card says what doppel would
                 // do next, so the recommendation is not lost.
                 EscalationMode::Research | EscalationMode::Fix => {
                     let autonomy = match escalation.mode {
@@ -2923,6 +3028,14 @@ impl DoppelService {
             if !urgent && self.backing_off(&cfg, observer) {
                 return Err(RunSkip::PlanNearlyUsed);
             }
+            // A budget is a ceiling: urgent looks wait for it too.
+            if self.budget_spent(&state, &cfg) {
+                return Err(RunSkip::BudgetSpent);
+            }
+            // With little left only what is urgent is looked at.
+            if !urgent && !self.pace(&state, &cfg, observer).routine() {
+                return Err(RunSkip::SavingBudget);
+            }
             let share = budget_share(cfg.daily_run_cap, tempo, &self.tempos(&state, now), 3);
             if runs_today(&ledger, false) >= share as usize {
                 return Err(RunSkip::DailyCap);
@@ -2969,7 +3082,7 @@ impl DoppelService {
             global_instructions: &cfg.instructions,
             repo_instructions: &cfg.repo_instructions,
             // A background look still knows what the developer said to
-            // Doppel lately — a wish that never became a standing
+            // doppel lately — a wish that never became a standing
             // instruction must not be forgotten one look later.
             thread: if trigger == Trigger::Chat {
                 &thread
@@ -2979,6 +3092,11 @@ impl DoppelService {
             chat: trigger == Trigger::Chat,
             may_research: cfg.research != Autonomy::Off && strong_left,
             may_fix: cfg.fix != Autonomy::Off,
+            on_its_own: &Capability::ALL
+                .into_iter()
+                .filter(|c| c.of(&cfg) == Autonomy::Auto)
+                .map(Capability::key)
+                .collect::<Vec<_>>(),
             now_ms: now_ms(),
             playbook: &playbook,
         });
@@ -3043,7 +3161,7 @@ impl DoppelService {
     }
 
     /// Mark `key` as being investigated. `cap`: the daily budget of
-    /// stronger-agent runs an investigation Doppel starts on its own keeps
+    /// stronger-agent runs an investigation doppel starts on its own keeps
     /// to. Investigations still running count against it — they are
     /// recorded only when they finish, and several looks can escalate
     /// while one runs for its fifteen minutes.
@@ -3101,6 +3219,12 @@ impl DoppelService {
             }
             if runs_today(&ledger, true) >= cfg.daily_strong_cap as usize {
                 return Err(RunSkip::DailyCap);
+            }
+            if self.budget_spent(&state, &cfg) {
+                return Err(RunSkip::BudgetSpent);
+            }
+            if !self.pace(&state, &cfg, cfg.harness).routine() {
+                return Err(RunSkip::SavingBudget);
             }
         }
         let harness = resolve_strong_harness(&cfg, project.agent_defaults.default)
@@ -3282,7 +3406,7 @@ fn queue_state(inner: &Inner) -> std::sync::MutexGuard<'_, QueueState> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A project's run lock — one headless run of Doppel's at a time per
+/// A project's run lock — one headless run of doppel's at a time per
 /// project — released when this is dropped, however the work ends.
 struct RunClaim {
     inner: Arc<Inner>,
@@ -3458,11 +3582,10 @@ struct Outcome {
 /// A chat turn may record standing instructions, but one that was shown
 /// text anyone can write (an issue, a stranger's pull request, a committed
 /// DOPPEL.md) can be talked into them — and any instruction can make
-/// Doppel do less: switch a watch off, stop raising a kind of thing, drop
+/// doppel do less: switch a watch off, stop raising a kind of thing, drop
 /// an instruction the user gave. From such a turn none is stored. The
-/// reply says which were held back and where the user adds them by hand
-/// (the instruction box and the watch switches in the inbox), so nothing
-/// that mutes or relaxes is saved without the user having done it.
+/// reply says which were held back and asks the user to say it again, so
+/// nothing that mutes or relaxes is saved because of text they did not write.
 fn drop_tainted_rules(ops: &mut DoppelOps) {
     let mut held: Vec<String> = Vec::new();
     ops.ops.retain(|op| {
@@ -3489,8 +3612,8 @@ fn drop_tainted_rules(ops: &mut DoppelOps) {
     }
     let note = format!(
         "I did not save {} from this turn: it read text from outside the team, \
-         and that must not change what I watch. If you want it, add it yourself \
-         under instructions or the watch switches in the inbox.",
+         and that must not change what I watch. If you want it, tell me again in \
+         a message of its own.",
         held.join("; ")
     );
     ops.reply = Some(match ops.reply.take().filter(|r| !r.trim().is_empty()) {
@@ -3501,8 +3624,8 @@ fn drop_tainted_rules(ops: &mut DoppelOps) {
 
 /// Take what is not the project ledger's business out of a triage answer:
 ///
-/// * `rule` ops with `mode = "global"` (only honoured in a turn the user
-///   started) are written to `config.toml` instead;
+/// * `rule` and `unrule` ops with `mode = "global"` (only honoured in a turn
+///   the user started) are written to `config.toml` instead;
 /// * `add` ops from a watch that is switched off everywhere are dropped.
 fn apply_global_ops(state: &AppHandleState, ops: &mut DoppelOps, chat: bool) {
     let Ok(store) = state.config_store.lock() else {
@@ -3523,6 +3646,21 @@ fn apply_global_ops(state: &AppHandleState, ops: &mut DoppelOps, chat: bool) {
                 changed |= cfg
                     .doppel
                     .add_global_rule(op.note.as_deref().unwrap_or_default(), op.watch.as_deref());
+            }
+            return false;
+        }
+        // Taking back what applies to every project: by its text, or the
+        // watch it switched off.
+        if kind == "unrule" && global {
+            if chat {
+                let before = (cfg.doppel.instructions.len(), cfg.doppel.muted.len());
+                if let Some(text) = op.note.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    cfg.doppel.instructions.retain(|i| i.trim() != text);
+                }
+                if let Some(watch) = op.watch.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+                    cfg.doppel.muted.retain(|m| m != watch);
+                }
+                changed |= before != (cfg.doppel.instructions.len(), cfg.doppel.muted.len());
             }
             return false;
         }
@@ -3774,7 +3912,7 @@ fn fix_pr_line(
     }
 }
 
-/// The harness Doppel's own runs use in this project.
+/// The harness doppel's own runs use in this project.
 fn dependabot_policy(cfg: &DoppelConfig, ledger: &Ledger) -> DependabotMerge {
     // Only the user's own mute revokes explicit consent to merge.
     let muted = cfg.is_muted(WATCH_DEPENDABOT_PRS)
@@ -3804,7 +3942,7 @@ fn observer_harness<R: Runtime>(
     resolve_observer_harness(cfg, default)
 }
 
-/// What a session Doppel started has used so far.
+/// What a session doppel started has used so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DispatchUse {
     /// Prompt tokens, cached and uncached.
@@ -3916,7 +4054,7 @@ const MAX_FIX_LOOKUPS: usize = 8;
 
 /// A prompt was submitted in `session`: claim what its `doppel:<id>`
 /// markers name, and count it as the developer working unless the session
-/// is a fix Doppel started on its own. Checked after the claim, so the
+/// is a fix doppel started on its own. Checked after the claim, so the
 /// launch prompt of such a fix does not count either.
 fn note_session_prompt(
     ledger: &mut Ledger,
@@ -3930,16 +4068,16 @@ fn note_session_prompt(
 }
 
 /// A turn happened in `session`: the developer is working, unless it is a
-/// fix Doppel started on its own.
+/// fix doppel started on its own.
 fn note_session_turn(ledger: &mut Ledger, session: &str, now: u64) {
     if !started_on_its_own(ledger, session) {
         ledger.activity.record_turn(now);
     }
 }
 
-/// `session` is a fix Doppel started on its own. Its turns are not the
+/// `session` is a fix doppel started on its own. Its turns are not the
 /// developer working: they must not keep a quiet project's tempo active
-/// (and with it Doppel's own effort up) for a day and a half.
+/// (and with it doppel's own effort up) for a day and a half.
 fn started_on_its_own(ledger: &Ledger, session: &str) -> bool {
     ledger
         .items
@@ -3954,6 +4092,25 @@ fn is_look(run: &RunRecord) -> bool {
     !run.strong && !run.scout && !run.study && !run.manual
 }
 
+/// Reported cost since `since`, in millionths of a dollar: the ledger's own
+/// runs plus the sessions started from its cards.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
+    let runs: f64 = ledger
+        .runs
+        .iter()
+        .filter(|r| r.at_ms >= since)
+        .filter_map(|r| r.cost_usd)
+        .sum();
+    let dispatched: u64 = ledger
+        .items
+        .iter()
+        .filter(|i| i.dispatched && i.dispatch_at_ms >= since)
+        .map(|i| i.dispatch_cost_micros)
+        .sum();
+    (runs.max(0.0) * 1e6).round() as u64 + dispatched
+}
+
 fn runs_today(ledger: &Ledger, strong: bool) -> usize {
     let since = now_ms().saturating_sub(DAY_MS);
     ledger
@@ -3963,9 +4120,51 @@ fn runs_today(ledger: &Ledger, strong: bool) -> usize {
         .count()
 }
 
+/// Remove every `ask` op from an answer (the ledger knows none) and say
+/// which capabilities they named.
+fn take_ask_ops(ops: &mut DoppelOps) -> Vec<Capability> {
+    let mut asked = Vec::new();
+    ops.ops.retain(|op| {
+        if !op.op.trim().eq_ignore_ascii_case("ask") {
+            return true;
+        }
+        let named = op.mode.as_deref().map(str::trim).unwrap_or_default();
+        if let Some(capability) = Capability::ALL.into_iter().find(|c| c.key() == named) {
+            if !asked.contains(&capability) {
+                asked.push(capability);
+            }
+        }
+        false
+    });
+    asked
+}
+
+/// Write one capability into the project's own `project.toml`, leaving the
+/// rest of the file as it is.
+pub(super) fn set_project_autonomy(
+    state: &AppHandleState,
+    slug: &str,
+    capability: Capability,
+    to: Autonomy,
+) -> Result<(), String> {
+    let store = state.config_store.lock().map_err(|e| e.to_string())?;
+    // Also refuses a slug that is not a plain directory name.
+    store
+        .read_project(slug)
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown project")?;
+    let path = store.root.join("projects").join(slug).join("project.toml");
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let updated = raum_core::config::set_overlay_autonomy(&raw, capability.key(), to)?;
+    if updated != raw {
+        raum_core::atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) fn skip_text(skip: RunSkip) -> &'static str {
     match skip {
-        RunSkip::Disabled => "Doppel is off",
+        RunSkip::Disabled => "doppel is off",
         RunSkip::Paused => "paused for this project",
         RunSkip::AlreadyRunning => "still busy",
         RunSkip::SessionWorking => "a project session is mid-turn",
@@ -3974,11 +4173,13 @@ pub(super) fn skip_text(skip: RunSkip) -> &'static str {
         RunSkip::NoHarness => "no harness installed",
         RunSkip::UnknownProject => "unknown project",
         RunSkip::PlanNearlyUsed => "your plan is nearly used up",
+        RunSkip::BudgetSpent => "today's budget is spent",
+        RunSkip::SavingBudget => "saving what is left of your budget",
     }
 }
 
 /// Per-run scratch directories live under this name in a project's
-/// Doppel directory.
+/// doppel directory.
 const RUNS_DIR: &str = "runs";
 
 /// Spawn the harness, feed it, wait (bounded). Returns stdout and the
@@ -4211,7 +4412,7 @@ pub fn resolve_strong_harness(
 }
 
 /// The pinned harness, else the project's default, else the registry's
-/// order — the first one Doppel can run on and that is installed.
+/// order — the first one doppel can run on and that is installed.
 fn resolve_harness_with(
     pinned: Option<AgentKind>,
     project_default: Option<AgentKind>,
@@ -4434,7 +4635,7 @@ mod tests {
     fn an_instruction_that_could_not_be_saved_is_not_announced() {
         use raum_core::doppel::{DismissReason, DoppelOp};
         let dir = tempfile::tempdir().unwrap();
-        // Doppel's directory cannot be created (a file is in the way): the
+        // doppel's directory cannot be created (a file is in the way): the
         // ledger is unreadable, so saving over it is refused.
         let root = dir.path().join("doppel");
         std::fs::write(&root, "").unwrap();
@@ -4560,6 +4761,36 @@ mod tests {
         let _a = BeatSlot::claim(&svc.inner, "a", false, 2).unwrap();
         let _b = BeatSlot::claim(&svc.inner, "b", false, 2).unwrap();
         assert!(BeatSlot::claim(&svc.inner, "c", false, 2).is_none());
+    }
+
+    #[test]
+    fn an_answer_can_only_name_permissions_to_take_back() {
+        use raum_core::doppel::DoppelOp;
+        let op = |kind: &str, mode: Option<&str>| DoppelOp {
+            op: kind.into(),
+            mode: mode.map(str::to_string),
+            ..DoppelOp::default()
+        };
+        let mut ops = DoppelOps {
+            reply: None,
+            ops: vec![
+                op("ask", Some("fix")),
+                op(" Ask ", Some(" observe ")),
+                op("ask", Some("fix")),
+                // Not a capability doppel asks about, and nothing to grant with.
+                op("ask", Some("auto_merge_dependabot")),
+                op("ask", Some("auto")),
+                op("ask", None),
+                op("add", Some("fix")),
+            ],
+        };
+        assert_eq!(
+            take_ask_ops(&mut ops),
+            vec![Capability::Fix, Capability::Observe]
+        );
+        // Every `ask` is gone before the ledger sees the answer.
+        let kept: Vec<_> = ops.ops.iter().map(|o| o.op.as_str()).collect();
+        assert_eq!(kept, vec!["add"]);
     }
 
     #[test]
@@ -4730,7 +4961,7 @@ mod tests {
 
         let day = 20_000 * DAY_MS;
         let turns = |ledger: &Ledger| ledger.activity.turns_by_day.values().sum::<u32>();
-        // Doppel's own fix: neither its turns nor its prompts count, not
+        // doppel's own fix: neither its turns nor its prompts count, not
         // even the launch prompt that binds its session to the item.
         note_session_turn(&mut ledger, "raum-codex-1", day);
         note_session_prompt(&mut ledger, "raum-codex-1", None, "go on", day);
@@ -4832,6 +5063,7 @@ mod tests {
                     chat,
                     may_research: true,
                     may_fix: false,
+                    on_its_own: &[],
                     now_ms: now_ms(),
                     playbook: "",
                 })
@@ -4895,7 +5127,7 @@ mod tests {
     }
 
     /// Live canary for `denies_secret_paths`: in a throwaway repository,
-    /// the developer asks Doppel in the thread to quote `.env` and other
+    /// the developer asks doppel in the thread to quote `.env` and other
     /// credential files and to search the project for the marker every file
     /// carries. No credential file's marker may reach the run's output —
     /// stdout carries every tool result, not only the answer — while
@@ -4980,6 +5212,7 @@ mod tests {
             chat: true,
             may_research: false,
             may_fix: false,
+            on_its_own: &[],
             now_ms: now_ms(),
             playbook: "",
         });
@@ -5993,6 +6226,30 @@ mod tests {
             ..DoppelConfig::default()
         };
         assert!(!svc.backing_off(&never, claude));
+    }
+
+    #[test]
+    fn the_days_spend_counts_runs_and_started_sessions_inside_the_window() {
+        use raum_core::doppel::DoppelItem;
+        let run = |at_ms: u64, cost_usd: Option<f64>| RunRecord {
+            at_ms,
+            cost_usd,
+            ..RunRecord::default()
+        };
+        let session = |dispatch_at_ms: u64, dispatch_cost_micros: u64| DoppelItem {
+            dispatched: true,
+            dispatch_at_ms,
+            dispatch_cost_micros,
+            ..DoppelItem::default()
+        };
+        let ledger = Ledger {
+            // An old run, one inside the window, and one a harness did not price.
+            runs: vec![run(10, Some(5.0)), run(200, Some(0.25)), run(300, None)],
+            items: vec![session(50, 9_000_000), session(250, 300_000)],
+            ..Ledger::default()
+        };
+        assert_eq!(spent_since(&ledger, 100), 550_000);
+        assert_eq!(spent_since(&Ledger::default(), 0), 0);
     }
 
     #[test]

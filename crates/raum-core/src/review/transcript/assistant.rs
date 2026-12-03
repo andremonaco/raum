@@ -1,7 +1,7 @@
 //! The *last assistant message* of a session, read from the tail of the
 //! harness's own transcript.
 //!
-//! Doppel uses this as its richest signal: an agent's closing message is where
+//! doppel uses this as its richest signal: an agent's closing message is where
 //! it admits what it skipped, could not verify, or left for later. Only the
 //! tail of the file is read — transcripts grow to many megabytes and the
 //! closing message is by definition at the end.

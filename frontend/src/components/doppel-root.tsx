@@ -1,10 +1,10 @@
 /**
- * Doppel's always-on parts, mounted once at the app root next to the
+ * doppel's always-on parts, mounted once at the app root next to the
  * attention toasts:
  *
  *   • the `doppel-changed` listener, and every project's view kept loaded
  *     (the face speaks for all of them),
- *   • the `open-doppel` shortcut (opens the inbox with the cursor in the
+ *   • the `open-doppel` shortcut (opens the chat with the cursor in the
  *     message box),
  *   • the face's reactions: it perks up when something urgent arrives,
  *     cheers when something was handled, and points an agent off when a fix
@@ -12,16 +12,16 @@
  *   • the arrival toast. It carries the card: the most pressing new item,
  *     its project and the one action the card recommends, plus "Open".
  *     Only risks and what sits in review, ship and operate interrupt;
- *     ideas, plans and loose ends only count as new. Doppel answering the
+ *     ideas, plans and loose ends only count as new. doppel answering the
  *     user (a reply, an investigation's report) gets a toast too,
  *   • "while you were away": the window's focus is reported to the backend,
  *     and coming back after half an hour or more shows a short briefing,
- *     once per return. It stays reachable from the glance and the inbox,
- *   • the first look: a project Doppel has never looked at gets one as soon
+ *     once per return. It stays in the chat,
+ *   • the first look: a project doppel has never looked at gets one as soon
  *     as it is the active project, and its result arrives as a toast with
  *     the face reacting, instead of a list appearing in silence.
  *
- * The face itself, its glance and the inbox are `doppel.tsx`.
+ * The face itself is `doppel.tsx`, the chat `doppel-chat.tsx`.
  */
 
 import {
@@ -125,7 +125,7 @@ export const DoppelToast: Component<{ pick: DoppelToastPick; toastId: string }> 
     props.pick.kind === "item" ? props.pick.item.title : gist(props.pick.message.text);
 
   const open = () => {
-    openDoppelInbox({ scope: slug() === activeProjectSlug() ? "project" : "all" });
+    openDoppelInbox();
     toast.dismiss(props.toastId);
   };
 
@@ -151,13 +151,13 @@ export const DoppelToast: Component<{ pick: DoppelToastPick; toastId: string }> 
         <span class="flex min-w-0 flex-1 flex-col gap-0.5">
           <span class="flex min-w-0 items-baseline gap-2">
             <span class="shrink-0 text-[12.5px] font-medium text-foreground">
-              {project()?.name ?? "Doppel"}
+              {project()?.name ?? "doppel"}
             </span>
             <span
               class="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground"
               data-testid="doppel-toast-label"
             >
-              Doppel · {label()}
+              doppel · {label()}
             </span>
           </span>
           <span
@@ -204,12 +204,8 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
 ) => {
   const away = () => doppelBriefingLines(props.briefing).away;
   const quiet = () => doppelBriefingQuiet(props.briefing);
-  const elsewhere = () =>
-    [...props.briefing.raised, ...props.briefing.handled, ...props.briefing.merged].some(
-      (x) => x.projectSlug !== activeProjectSlug(),
-    );
   const open = () => {
-    openDoppelInbox({ scope: elsewhere() ? "all" : "project" });
+    openDoppelInbox();
     toast.dismiss(props.toastId);
   };
   return (
@@ -241,7 +237,7 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
               data-testid="doppel-briefing-open"
               onClick={open}
             >
-              Open inbox
+              Open chat
             </button>
           </div>
         </Show>
@@ -270,7 +266,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
   };
   const found = () => open().length;
   const openInbox = () => {
-    openDoppelInbox({ scope: props.slug === activeProjectSlug() ? "project" : "all" });
+    openDoppelInbox();
     toast.dismiss(props.toastId);
   };
   return (
@@ -287,7 +283,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
       />
       <div class="flex min-w-0 flex-1 flex-col gap-1 text-[11.5px] leading-snug">
         <span class="text-[12.5px] font-medium text-foreground">
-          Doppel had a first look at {project()?.name ?? "this project"}
+          doppel had a first look at {project()?.name ?? "this project"}
         </span>
         <Show
           when={top()}
@@ -333,7 +329,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
             data-testid="doppel-first-look-open"
             onClick={openInbox}
           >
-            Open inbox
+            Open chat
           </button>
         </div>
       </div>
@@ -341,7 +337,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
   );
 };
 
-/** A fix Doppel started on its own: what for, where, and the way to watch
+/** A fix doppel started on its own: what for, where, and the way to watch
  *  it. A fix that was clicked needs no toast. Exported for tests. */
 export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId: string }> = (
   props,
@@ -363,7 +359,7 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
     >
       <span class="flex min-w-0 flex-col gap-0.5">
         <span class="text-[12.5px] font-medium text-foreground">
-          Doppel started a fix on its own
+          doppel started a fix on its own
         </span>
         <span class="line-clamp-2 text-[11.5px] leading-snug text-foreground-subtle">
           {project()?.name ? `${project()!.name} · ` : ""}
@@ -397,7 +393,7 @@ export const DoppelRoot: Component = () => {
   onMount(() => void ensureDoppelListener());
 
   // Every fix the backend starts sends an agent off: the face points it on
-  // its way. One Doppel started on its own runs in the background, unasked:
+  // its way. One doppel started on its own runs in the background, unasked:
   // say so once.
   onMount(() => {
     let unlisten: (() => void) | undefined;
@@ -422,7 +418,7 @@ export const DoppelRoot: Component = () => {
     });
   });
 
-  // One Doppel for every project: keep all of them loaded so the face can
+  // One doppel for every project: keep all of them loaded so the face can
   // speak for the ones that are not on screen.
   createEffect(() => {
     const active = activeProjectSlug();
@@ -431,13 +427,13 @@ export const DoppelRoot: Component = () => {
     }
   });
 
-  // The shortcut opens the inbox with the cursor in the message box.
+  // The shortcut opens the chat with the cursor in the message box.
   useKeymapAction("open-doppel", () => {
     if (!doppelView(activeProjectSlug())) return;
     openDoppelInbox({ focusComposer: true });
   });
 
-  // Something arrived: the face reacts, and while the inbox is closed one
+  // Something arrived: the face reacts, and while the chat is closed one
   // toast says so where the user is looking, carrying the card. A project's
   // first load is a baseline, never news.
   const snapshots = new Map<string, DoppelSnapshot>();
@@ -476,7 +472,7 @@ export const DoppelRoot: Component = () => {
       if (since == null || !doppelBriefingDue(since, Date.now(), shownFor)) return;
       shownFor = since;
       const b = await fetchDoppelBriefing(null, since);
-      // Doppel did nothing at all (off, or nothing to watch): it has nothing
+      // doppel did nothing at all (off, or nothing to watch): it has nothing
       // to report, not even that all was quiet.
       if (!b || (doppelBriefingQuiet(b) && b.looks === 0 && b.checked.length === 0)) return;
       setDoppelBriefing(b);

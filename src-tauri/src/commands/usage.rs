@@ -319,7 +319,7 @@ impl UsageService {
         self.inner
             .last_refresh_ms
             .store(report.generated_at_ms, Ordering::Relaxed);
-        // Let Doppel pace its background work on the same readings.
+        // Let doppel pace its background work on the same readings.
         for harness in &report.harnesses {
             let fullest = harness
                 .plan_windows

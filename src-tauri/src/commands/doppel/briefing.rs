@@ -1,4 +1,4 @@
-//! "While you were away": what Doppel found, handled and spent since a
+//! "While you were away": what doppel found, handled and spent since a
 //! moment, counted from the ledgers — no model involved.
 
 use std::cmp::Reverse;
@@ -24,7 +24,7 @@ pub struct BriefItem {
     pub why: Option<String>,
 }
 
-/// A pull request that merged: a fix Doppel followed, or a Dependabot bump
+/// A pull request that merged: a fix doppel followed, or a Dependabot bump
 /// it merged itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,10 +40,10 @@ pub struct BriefPr {
 pub struct DoppelBriefing {
     pub since_ms: u64,
     pub until_ms: u64,
-    /// Triage looks, background and asked-for. Doppel keeps two days of
+    /// Triage looks, background and asked-for. doppel keeps two days of
     /// run history, so a longer absence counts its last two days only.
     pub looks: u32,
-    /// What Doppel's own runs reported costing, plus the sessions it
+    /// What doppel's own runs reported costing, plus the sessions it
     /// started in the window, in millionths of a dollar. Same two-day
     /// limit as `looks` for the runs.
     pub cost_micros: u64,
@@ -196,7 +196,7 @@ fn closed_why(item: &DoppelItem) -> String {
                 "you marked it done".to_string()
             } else if item.dispatched && item.claimed_by.is_some() {
                 with_note(if item.dispatch_auto {
-                    "fixed by a session Doppel started"
+                    "fixed by a session doppel started"
                 } else {
                     "fixed by a session started from the card"
                 })

@@ -1,11 +1,11 @@
-# Doppel
+# doppel
 
-> **Preview.** Doppel is a preview feature. It works and is on by default, but
+> **Preview.** doppel is a preview feature. It works, and is off until you switch it on, but
 > its behaviour, its `[doppel]` settings and the state it keeps under
-> `state/doppel/` may change between releases without a migration. The inbox
+> `state/doppel/` may change between releases without a migration. The chat
 > carries a "Preview" tag for the same reason.
 
-Doppel is your second self: the part of you that keeps watching while you are
+doppel is your second self: the part of you that keeps watching while you are
 busy, from the first idea to the running system. It
 
 - reads what your harness sessions finish with,
@@ -21,42 +21,54 @@ busy, from the first idea to the running system. It
 - and can hand a hard question or a fix to a stronger agent.
 
 It is not a task list of what your agents are doing; the pane grid already
-shows that. Work a session is on is handed to Doppel as an exclusion list.
+shows that. Work a session is on is handed to doppel as an exclusion list.
 
-**One Doppel, one brain per project.** To you it is a single thing: one face,
-one inbox, one conversation. Underneath, every project has its own ledger,
+**One doppel, one brain per project.** To you it is a single thing: one face
+and one chat. Underneath, every project has its own ledger,
 memory, journal and budget, and every look is about one project only — a cheap
 model stays sharp on a small prompt, and one repository's prompts and alerts
 never ride along in a request about another.
 
-Doppel is **on by default**. It runs your own harnesses, so it spends their
-quota; onboarding says so in its own step (what it does, what it costs, what
-waits for a click, and a switch to turn it off), and if you never went
-through that step the popover says it once. Use **Settings → Doppel** to
-turn it off everywhere, or pause it for a single project from the inbox
-menu. Doppel only runs while raum is open. Fixes, health checks and merging
-wait for your approval by default.
+doppel is **off until you switch it on** (onboarding, Settings → doppel, or
+the screen its face opens). It runs your own harnesses in the background, so
+it uses their plan or API credit while it works. **There are no estimates yet
+of how much: watch your usage closely, or give doppel a budget** (see
+[Budget](#budget)). Onboarding says so in its own step (what it does, what it
+costs, what waits for a click, and the switch to turn it on), the same note
+stands next to the switch in Settings and on the screen that offers to turn
+it on, and if you never went through onboarding doppel says it once as its
+first message in the chat.
+
+**Settings → doppel** holds only what cannot be said in a sentence: the
+switch, the harness doppel runs on, the budget it may use, and per project
+what it knows (to read and correct). What you told or allowed it is not
+listed there: you ask it. Everything else you tell doppel in the
+chat: it learns how you work by itself, and when it does something you do
+not want, you write it ("stop flagging Dependabot PRs") and it keeps to
+that. doppel only runs while raum is open. Fixes, health checks and merging wait for your
+approval by default.
 
 ## Tempo: effort follows how you work
 
-There are no fixed weekly timers. Doppel reads a project's **tempo** from what
+There are no fixed weekly timers. doppel reads a project's **tempo** from what
 it already sees and lets everything else follow:
 
-| Tempo        | When                                             | What Doppel does | How often it speaks |
+| Tempo        | When                                             | What doppel does | How often it speaks |
 | ------------ | ------------------------------------------------ | ---------------- | ------------------- |
 | active       | sessions ran in the last day and a half, or six or more turns in the last few days | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
-| production   | quiet, but Doppel knows it is deployed (a deployment fact, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
+| production   | quiet, but doppel knows it is deployed (a deployment fact, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
 | quiet        | quiet and not known to be deployed               | Only security alerts and pull requests waiting on you | at most once a day |
 
 Tempo also sets how often the watches are polled (the configured heartbeat,
 ×2 in production, ×16 when quiet) and how the daily budget of looks is split:
 an active project weighs six times a quiet one, with a small floor so a quiet
-project can still raise an alert. The inbox footer shows each project's tempo.
+project can still raise an alert. Settings → doppel shows each project's tempo
+next to its pause switch.
 
 ## Research scouts
 
 Following the ecosystem around a project is the research nobody has time for,
-so Doppel does it with many cheap agents instead of one expensive one.
+so doppel does it with many cheap agents instead of one expensive one.
 
 1. **Inventory.** It reads the project's manifests and lockfiles
    (`package.json`, `Cargo.toml`, `pyproject.toml`, `requirements.txt`,
@@ -91,33 +103,33 @@ vulnerability that may be reachable — and for fixing.
 
 ## The lifecycle
 
-Every item and every watch belongs to one stage. The inbox shows the six
-stages with how much sits in each; click one to filter.
+Every item and every watch belongs to one stage; a card says its stage above
+its title.
 
-| Stage   | What Doppel looks at |
+| Stage   | What doppel looks at |
 | ------- | -------------------- |
 | ideate  | Improvement ideas from the stronger agent (`ideas`). |
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
 | build   | What sessions skipped, deferred or left unverified (`sessions`). |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
 | ship    | Failing CI on the default branch, security alerts, Dependabot PRs, dependency audits. |
-| operate | Deployments whose latest status failed, newly opened issues, and the probes Doppel learned to run against the project's own infrastructure. |
+| operate | Deployments whose latest status failed, newly opened issues, and the probes doppel learned to run against the project's own infrastructure. |
 
 ## The face
 
-Doppel's face is the x² at the right end of the top row: a chunky x with eyes
+doppel's face is the x² at the right end of the top row: a chunky x with eyes
 at its crossing and a small 2 worn as a cap. It speaks for every project, and
-its posture is Doppel's state:
+its posture is doppel's state:
 
 | Face                | Meaning |
 | ------------------- | ------- |
-| asleep, eyes shut   | Doppel is off (also dimmer), or paused for this project. |
+| asleep, eyes shut   | doppel is off (also dimmer), or paused for this project. |
 | calm, blinking      | Idle — nothing new. |
 | looking around      | Thinking, in any project: a look, an answer to you, a reflection, or a fix being started. |
 | reading glasses on  | Studying a project (see [Getting to know a project](#getting-to-know-a-project)). |
 | a magnifier held up | Researching: a stronger agent investigating a card or looking for ideas, or a scout researching a dependency. |
 | a slow scan         | The heartbeat's own checks: polling the watches, running health checks, merging dependency updates. |
-| perked up, eyes wide | Something new for you, in any project, since you last opened the inbox. The number next to it says how many; it is the one coloured mark Doppel puts in the chrome. |
+| perked up, eyes wide | Something new for you, in any project, since you last opened the chat. The number next to it says how many; it is the one coloured mark doppel puts in the chrome. |
 
 It also reacts: it perks up with a small jump when something urgent arrives,
 jumps for joy when something it raised was handled, and sends an agent off
@@ -125,30 +137,26 @@ with a push when a fix starts. With reduced motion it holds one still pose
 per state and does not react. Its tooltip carries the status words, such as
 "all quiet · 2 new in other projects".
 
-Click it for the **glance**: one status line, the single most important open
-card across your projects with its one recommended action, the last "while
-you were away" briefing, and **Open inbox**. The inbox opens in the same
-place; ⌘⇧L (`open-doppel`, rebindable) opens it directly with the cursor in
-the message box. Something new always keeps the face perked up, even while
-Doppel is busy. Replies, investigation reports and health-check requests
-count as new, not only cards.
+Click it for the **chat**; ⌘⇧L (`open-doppel`, rebindable) opens it with the
+cursor in the message box. Something new always keeps the face perked up,
+even while doppel is busy. Replies, investigation reports and health-check
+requests count as new, not only cards.
 
-**While you were away.** raum tells Doppel when its window loses and regains
+**While you were away.** raum tells doppel when its window loses and regains
 focus. Coming back after half an hour or more, a short briefing appears under
-the face, once per return: what Doppel handled while you were gone (first,
+the face, once per return: what doppel handled while you were gone (first,
 with the face cheering), what is new and needs you (the most pressing with
 its one action), what it checked and could not see, and how many looks it
 took and what they cost. When nothing needed you it says so in one line and
-goes away by itself. The last briefing stays one click away in the glance
-and at the top of the inbox.
+goes away by itself. The last briefing stays in the chat as a message.
 
-**The first look.** When a project Doppel has never looked at becomes the
-active one, Doppel takes a first look at once instead of waiting for a
+**The first look.** When a project doppel has never looked at becomes the
+active one, doppel takes a first look at once instead of waiting for a
 heartbeat, and its result arrives under the face: what it found that nobody
 is handling, with the most pressing card and its action, or what "nothing"
 covers.
 
-A **toast** appears while the inbox is closed only for what deserves it: a
+A **toast** appears while the chat is closed only for what deserves it: a
 risk, a card in the review, ship or operate stage, a reply to something you
 wrote, or an investigation report. It carries the card itself — project,
 title and the one recommended action with its cost — not a notice that
@@ -164,23 +172,57 @@ as does switching OS banners off for raum altogether
 (`[notifications] notify_banner_enabled`).
 
 The status line shows the card's title when exactly one thing needs you,
-counts otherwise, and says when Doppel is holding back for your plan or
+counts otherwise, and says when doppel is holding back for your plan or
 cannot read some of its checks.
 
-The inbox shows the active project; **All projects** merges every project's
-cards, briefs and messages, each tagged with its project. What you write
-always goes to the active project. A project counts as seen only for what
-was actually on screen: a card below the fold was not seen, and choosing
-*All projects* marks nothing by itself.
+## The chat
 
-When nothing needs you, the inbox says what that covers: "All clear · checked
-pull requests, CI and issues 4m ago", and below it what Doppel **could not
+doppel talks to you the way a messenger does: one conversation, your
+messages on the right, its own on the left, grouped by day. It is bubbles
+only, back and forth: there are no suggested replies, and the only buttons
+are the answers under a question doppel asks. Everything it has to say is a message in it:
+
+- **What it writes**: answers to you, investigation reports, and short
+  system lines ("Merged Dependabot PR #12 …").
+- **Cards**: something nobody is handling, as a message with its stage and
+  kind, a title and why it matters. What can be done about it is in the
+  quiet **⋯** menu beside the message: the recommended action first with
+  what it costs ("Investigate · read-only"), the others, and already done,
+  snooze or dismiss. **Details** unfolds the evidence,
+  an investigation's report and the exact text an agent would be told. A
+  card a session is working on says so, with **Show the session**.
+- **Questions**: a health check it would like to run, or a watch or routine
+  the repository asks to run, each with the exact command or instruction;
+  a question is the one message with buttons under it: **Allow** and
+  **Not this one**.
+- **Closed cards** stay as a quiet line where they were closed, with
+  **restore**.
+- **The briefing** from your last return, and once the note on what doppel
+  costs.
+
+What still waits for you is **pinned** above the conversation with a count;
+a click brings the next one into view, however far up it is. While doppel
+works, the conversation ends in its typing dots with what it is doing.
+
+There is one chat, not one per project and no project filter: doppel writes
+in it for every project it watches, and each run of messages is headed by
+its project, in the project's colour. What you write goes to the active
+project unless you name another one: typing **@** lists the projects, and a
+message that names one (`@my-app is the release ready?`) goes to that
+project's doppel. A project counts as seen only for what was actually on
+screen: a card you did not scroll to was not seen.
+
+When nothing needs you, the chat says what that covers: "All clear · checked
+pull requests, CI and issues 4m ago", and below it what doppel **could not
 see** and why (gh not signed in, a missing permission, a rate limit). A watch
 it cannot read never counts as checked.
 
+Under the message box one line says what doppel used today; a click opens
+its budget in Settings.
+
 ## What it is doing
 
-Doppel says what it is busy with while it is at it, per project:
+doppel says what it is busy with while it is at it, per project:
 
 | Activity | Face | In the status words |
 | -------- | ---- | ------------------- |
@@ -195,19 +237,14 @@ status words show the most telling one — a fix being started, then a study,
 an investigation, an answer, a look, a scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
-next to the face stays readable; the glance and the inbox show the activity
-anyway, with a line under the face: the project, what it is doing, and for
-how long. This is kept in memory only: after a restart nothing is in flight.
+next to the face stays readable; the chat's header shows the activity
+anyway: the project, what it is doing, and for how long. This is kept in memory only: after a restart nothing is in flight.
 
-**Working for you.** Above the cards, the inbox lists what Doppel set going
-that is still under way or waiting for a result: sessions it started for a
-card — running, finished and being checked, or with a pull request still
-open — and investigations running headless. Each row shows the harness, the
-card, the fix's branch (or "investigating"), where it stands ("working",
-"finished — checking the result", the pull request) and **on its own** when
-Doppel started it without a click. **Show the session** brings the session
-into the grid; an investigation shows how long it has run. A fix
-Doppel started on its own also gets one toast, since nobody asked for it.
+**Working for you.** A card doppel (or you) started a session for says so on
+its bubble: which harness is working on it, the fix's branch, **on its own**
+when doppel started it without a click, and the pull request with its checks
+once there is one. **Show the session** brings the session into the grid. A
+fix doppel started on its own also gets one toast, since nobody asked for it.
 
 ## The thread
 
@@ -217,14 +254,14 @@ evidence is rejected before it reaches you. A card ticks itself:
 
 | State     | Meaning                                  | How it gets there |
 | --------- | ---------------------------------------- | ----------------- |
-| open      | Nobody is handling it.                   | Doppel adds it. |
-| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt), or Doppel saw a running session take it up. |
+| open      | Nobody is handling it.                   | doppel adds it. |
+| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt), or doppel saw a running session take it up. |
 | landed    | That session finished its turn.          | Deterministic, no model involved. |
-| done      | Verified handled.                        | Doppel's next look resolves it with a note — or reopens it if the session finished without handling it. |
+| done      | Verified handled.                        | doppel's next look resolves it with a note — or reopens it if the session finished without handling it. |
 
 Each card has **one recommended action**, with what it costs on the button,
 and the others as quiet alternatives. The recommendation is the look's own
-when it asked for a stronger agent ("Doppel recommends investigating this"),
+when it asked for a stronger agent ("doppel recommends investigating this"),
 else: fix once there is an investigation report, investigate a risk, start a
 session for everything else.
 
@@ -235,8 +272,8 @@ session for everything else.
 - **Fix in a worktree** (new worktree, opens a pull request) — a stronger
   agent gets a fresh worktree on a `doppel/…` branch as a background session
   with instructions to make the change, run the checks and open a pull
-  request, and not to merge it. raum starts it itself, so a fix Doppel
-  decides on starts even when no window is open on the inbox. The card then
+  request, and not to merge it. raum starts it itself, so a fix doppel
+  decides on starts even when the chat is not open. The card then
   shows the pull request and its checks,
 - mark it *already done*, snooze it for a day, or dismiss it as *not wanted* /
   *wrong*, each with an **Undo** for a few seconds. Dismissed items are kept
@@ -247,11 +284,11 @@ started with, as raum would send it, so you approve the instruction and not
 just a title. Where fixes are switched off it shows what a session started
 from the card is told instead.
 
-Closed items stay in the **Closed** fold for two days and can be restored.
+Closed items stay in the conversation as a quiet line for two days and can be restored.
 
 ## Memory and learning
 
-- **It does not repeat itself.** Everything Doppel ever reported is kept in a
+- **It does not repeat itself.** Everything doppel ever reported is kept in a
   permanent per-project memory (the last 1 000 reports), with how you
   responded. A new item with the same title as a remembered one is rejected.
   Items from a watch also carry the report they came from (an alert number, a
@@ -263,7 +300,7 @@ Closed items stay in the **Closed** fold for two days and can be restored.
   made-up pointer is dropped, and a card whose every file pointer was made
   up is not added at all.
 - **Silence is an answer — but only real silence.** An open item closes as
-  *left alone* only when the inbox was opened on at least three different
+  *left alone* only when the chat was opened on at least three different
   days while it was open, over at least a week, and you did nothing with it.
   One glance, or being away, teaches nothing; items you never saw simply
   retire after 14 days and count as nothing. A risk never retires by time: it
@@ -276,9 +313,9 @@ Closed items stay in the **Closed** fold for two days and can be restored.
 - **"It's wrong" is about the card**, not a vote against its whole category.
   That card never comes back, and the model is told its evidence did not
   hold.
-- **A claim Doppel made itself is not your approval.** When a look decides a
+- **A claim doppel made itself is not your approval.** When a look decides a
   running session already covers a card, that card counts as *redundant* —
-  something Doppel should not have raised — not as something you acted on.
+  something doppel should not have raised — not as something you acted on.
 - **Handled elsewhere is not disinterest.** A card you left alone whose cause
   then ended by itself (you reviewed the pull request on GitHub, the alert
   was closed) no longer counts against its category.
@@ -287,35 +324,34 @@ Closed items stay in the **Closed** fold for two days and can be restored.
   switched off by learning,
   and a risk card is never written off as "left alone". You can still mute
   those watches yourself.
-- **It learns per category.** For each watch Doppel counts what you acted on
+- **It learns per category.** For each watch doppel counts what you acted on
   (started a session, had it investigated, said it was already done) against
   what you dismissed or left alone. Three misses with no hit — or six misses
   outnumbering hits four to one — and it stops raising that category. Only
-  the last two months count, and a mute Doppel taught itself lasts a month:
+  the last two months count, and a mute doppel taught itself lasts a month:
   then the watch is tried again and judged afresh.
 - **It learns what you value, not only what to drop.** Every look is shown
   its own track record with you per category, and the things you acted on
   most recently, as the kind of thing to look for more of.
 - **It keeps lessons about you.** Once a few reports have a verdict, a cheap
   reflection run looks back at what you acted on, turned down and called
-  wrong, at what you wrote to Doppel, and at what you asked your coding
+  wrong, at what you wrote to doppel, and at what you asked your coding
   agents for, and keeps at most ten one-sentence lessons current ("acts on
   backend reliability; ignores frontend refactors"). Lessons are shown to
   every later run — looks, research scouts, ideas, investigations — and to
   you under *What it has learned about you*, where each can be forgotten. A
-  lesson switches nothing off; it shifts what Doppel looks for. When you
+  lesson switches nothing off; it shifts what doppel looks for. When you
   give your agents the same correction three or more times and it is not
   written down in the project, the reflection proposes recording it.
 - **It remembers what you told it.** Background looks see what you wrote to
-  Doppel in the last two weeks, also when it did not become a standing
+  doppel in the last two weeks, also when it did not become a standing
   instruction.
 - **Learning is never silent.** When that happens it writes itself a standing
-  instruction marked *learned* and tells you once in the thread. Remove the
-  instruction to get the category back; that also resets what it had counted.
-- **Across projects.** When you have switched the same watch off in two or
-  more projects, the instructions fold offers to switch it off everywhere.
+  instruction marked *learned* and tells you once in the thread. Tell it to
+  take the instruction back to get the category back; that also resets what
+  it had counted.
 
-**The conversation** is below the cards. Write to Doppel like to a colleague:
+**The conversation**: write to doppel like to a colleague:
 
 - "look into why the deploy workflow keeps failing" → it adds an item and, if
   it cannot judge it itself, escalates.
@@ -324,13 +360,13 @@ Closed items stay in the **Closed** fold for two days and can be restored.
 
 ## Getting to know a project
 
-Doppel studies each project the way a new colleague would — its docs, its
+doppel studies each project the way a new colleague would — its docs, its
 past chats, how it is shipped — and writes down what it learns as short
-facts. (This study is Doppel's own; it has nothing to do with how raum
+facts. (This study is doppel's own; it has nothing to do with how raum
 prepares a new worktree.)
 
 **When.** As soon as you add a project; for every project not studied yet
-when you switch Doppel on; when you choose **study the project again** under
+when you switch doppel on; when you choose **study the project again** under
 *What it knows* (a full study, started at once); and every week after that,
 as a refresh that reads only the chats since the last study and the
 infrastructure again. A study that failed is tried again a day later, and
@@ -338,7 +374,7 @@ one interrupted by quitting raum starts over.
 
 **One project at a time.** Studies run one after another across all
 projects, the active project first. A project waiting its turn, or one that
-cannot start — Doppel is off or paused there, the project is hidden, no
+cannot start — doppel is off or paused there, the project is hidden, no
 harness is installed, your plan is nearly used up — says so under *What it
 knows* ("Waiting to study this project — another project is being read
 first."). A study you ask for yourself is not held back by a pause, a hidden
@@ -393,23 +429,23 @@ line above them says when
 it last studied the project and how much it read, what it is reading right
 now, or why it waits or failed. When a study is done the thread gets one
 message: what it read, what it learned, and the probes it would like to run;
-a weekly refresh only speaks when it learned something new. Doppel also
+a weekly refresh only speaks when it learned something new. doppel also
 picks facts up from ordinary looks and from what you tell it in the thread.
 You can add a fact by hand, and forget any of them.
 
 ## Observing the running system
 
-From what it knows, Doppel proposes **probes**: single read-only commands such
+From what it knows, doppel proposes **probes**: single read-only commands such
 as `fly status -a my-app`, `kubectl get pods -n prod` or
 `curl -fsS -m 5 https://my-app.example/healthz`. An allowed probe runs on every
-heartbeat. Doppel is told only when the picture changes — a different exit
+heartbeat. doppel is told only when the picture changes — a different exit
 code, or different output once ages, counters and timestamps are stripped —
 and then decides whether that is worth an item in the *operate* stage.
 
 A probe is a command learned from chat logs, so it is treated as untrusted:
 
-- **You allow each one** (default). "Run read-only probes" can be set to *on
-  its own* or *never* in **Settings → Doppel**.
+- **You allow each one** (default), with the buttons under its question in
+  the chat. `observe` in `config.toml` can be set to `auto` or `off`.
 - **Only known operations CLIs with read-only verbs.** `get`, `status`,
   `list`, `ps` and the like; `aws` only `describe-*` / `list-*`; `gh api`
   only as a GET; `curl` only one http(s) URL with a short list of flags.
@@ -435,7 +471,7 @@ why if it is refused.
 
 ## Secrets
 
-Doppel reads text that may hold a credential someone pasted: the prompts you
+doppel reads text that may hold a credential someone pasted: the prompts you
 type, how sessions end, the commands they ran, your docs and infrastructure
 files. Three boundaries keep credentials out of its database and out of what
 it hands a model.
@@ -447,7 +483,7 @@ keys, headers and flags, passwords in URLs and `curl -u`, tokens of a known
 shape (`sk-…`, GitHub, GitLab, Stripe, Slack, AWS key ids, Google API keys,
 npm, JWTs), private key blocks, and any long opaque word. It errs toward the
 secret: something that only looks like a key goes too. This covers the
-prompts and closing messages it journals, what you write to Doppel on its
+prompts and closing messages it journals, what you write to doppel on its
 way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
@@ -487,21 +523,22 @@ dumps, and output stripped of credentials before anything keeps it.
 
 ## Standing instructions
 
-Instructions are listed in the *Standing instructions* fold — yours for this
-project, the ones Doppel learned, and the ones for all projects — where you
-can also add or remove them by hand. Say "never flag Dependabot PRs in any of
-my projects" and it records a global one. An
+You give instructions by writing them to doppel, and take them back the same
+way ("you can flag Dependabot PRs again"); ask it what it was told and it
+lists them — yours for this project, the ones it learned, and the ones for
+all projects. Say "never flag Dependabot PRs in any of my projects" and it
+records a global one. An
 instruction that names a whole watch switches that watch off
 deterministically — it is not polled and cannot produce items. Everything
-else is given to Doppel verbatim on every look. Global instructions live in
+else is given to doppel verbatim on every look. Global instructions live in
 `[doppel] instructions` and globally muted watches in `[doppel] muted`.
 
-Doppel can only add or remove an instruction in a turn *you* started by
+doppel can only add or remove an instruction in a turn *you* started by
 writing to it. A background look can never invent rules.
 
 ## DOPPEL.md
 
-A project can tell Doppel how to work there in a `DOPPEL.md` file in its root
+A project can tell doppel how to work there in a `DOPPEL.md` file in its root
 (or in `.raum/`): what to watch for, what never to raise, conventions that
 matter. It is plain language, versioned with the code and shared with
 everyone who opens the project in raum.
@@ -515,11 +552,11 @@ everyone who opens the project in raum.
 
 Every look, investigation and ideas run is shown the file (the first 6 000
 characters) after its standing instructions and lessons. It cannot grant
-Doppel anything: what Doppel may do on its own stays in your settings. The
+doppel anything: what doppel may do on its own stays in your settings. The
 file counts as outside input, like an issue or a pull request: a look that
 read it starts no fix on its own, and a chat turn that read outside text
 stores no instruction at all: its reply says what it held back, and you add
-it yourself in the inbox if you want it.
+it yourself in the chat if you want it.
 Settings, watches and routines a project wants to share go in `[doppel]` of
 its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
@@ -541,11 +578,11 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
 condition as raum's GitHub integration. A watch that cannot run is skipped,
-and the inbox says why in GitHub's own words ("Dependabot alerts are
+and the chat says why in GitHub's own words ("Dependabot alerts are
 disabled for this repository. (HTTP 403)"). An issue list that fills its
 page of 20 is reported as "20 or more open issues", not as a count.
 
-Each fact is reported once: Doppel is told about it when it appears or
+Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.
 
 ### Sources
@@ -555,12 +592,11 @@ whether its text can be written by people outside the project (issues,
 pull requests, web pages — see "What it may do on its own"), and how it is
 read. A project can add two kinds of its own, in its `[doppel]` settings
 (see [Per-project settings](#per-project-settings)): custom watches and
-routines. All of them are listed in the Setup fold with whether they run,
-when they last did, and why not.
+routines. What doppel could not read, and why, is said in the chat.
 
 ### Custom watches
 
-A custom watch is one read-only command Doppel runs on the heartbeat:
+A custom watch is one read-only command doppel runs on the heartbeat:
 
 ```toml
 [[doppel.watches]]
@@ -581,17 +617,17 @@ stage         = "operate"          # plan / build / review / ship / operate
   1 500 characters and has credential-looking lines removed before anything
   stores it or shows it to a model.
 - **`report = "failure"`**: while the command exits non-zero (or times out)
-  Doppel has a standing report about it; when it passes again, the report
+  doppel has a standing report about it; when it passes again, the report
   clears and the occurrence is over. The same failure with a new timestamp
   is not news.
-- **`report = "change"`**: Doppel is told when the result changes. Clock
+- **`report = "change"`**: doppel is told when the result changes. Clock
   times, dates and ages (`3m`, `2 hours ago`) do not count as a change;
   other numbers — a release going from `v12` to `v13` — do. The first run
   only sets the baseline, unless it fails.
 - It runs on heartbeats, so never more often than they come, but in every
   tempo — you asked for it. `observe = "off"` switches every custom watch
-  off. Mute one with `muted = ["custom.staging-health"]`, or from the Setup
-  fold.
+  off. Mute one with `muted = ["custom.staging-health"]`, or tell doppel in
+  the chat to stop it.
 - **What it prints counts as outside-written** unless you set
   `outside_written = false` in `config.toml` or `project.toml`: a look that
   was shown it will not start a fix on its own.
@@ -620,9 +656,7 @@ slot.
 
 A routine's look behaves like every other background look: when it raises
 something, the card appears and the thread gets the usual "New: …" line;
-when there is nothing to raise, it says nothing. The Setup fold shows when
-each routine last fired and when it is next due, so a quiet routine is
-visibly a routine that ran.
+when there is nothing to raise, it says nothing.
 
 Custom watches and routines are sources like the built-in ones: a card one
 of them raises sits in the stage it declared, a standing instruction that
@@ -638,10 +672,9 @@ get a change into the repository, so they are treated like outside input:
 
 - **Nothing a committed file declares runs or fires until you allowed it
   once** — not even with `observe = "auto"`. Until you answer, it is pinned
-  above the cards in the inbox with the exact command or instruction,
+  in the chat with the exact command or instruction,
   *Allow* and *Not this one*, the face counts it as something for you, and
-  the glance and the status line say it is waiting for your OK. Setup lists
-  it as waiting too. Your answer is stored locally (in
+  the status line says it is waiting for your OK. Your answer is stored locally (in
   `state/doppel/<project>/sources.json`) for the exact watch or routine
   definition. When the repository changes it, you are asked again.
 - What a committed watch prints, and what a committed routine says, always
@@ -652,7 +685,7 @@ get a change into the repository, so they are treated like outside input:
 
 What you put in `config.toml` or `project.toml` yourself runs without asking.
 
-## When Doppel looks
+## When doppel looks
 
 Background triage waits until the project's sessions are between turns.
 A triage look happens when
@@ -668,7 +701,7 @@ minutes when active, six hours in production, a day when quiet) — except for
 what cannot wait: a failing health check, deployment or build, an audit
 finding or a security alert is looked at right away, whatever the tempo. All
 projects share `daily_run_cap` background looks per 24 hours (default 96),
-split by tempo; the inbox footer shows the project's share. Looks you ask for
+split by tempo; the line under the chat's message box shows the project's share. Looks you ask for
 (a message, "Check this project now") and studies do not count against it. A look
 takes the oldest 40 journal entries and works through a backlog look by look;
 urgent watch reports further back are shown ahead of their turn. When looks
@@ -678,10 +711,10 @@ waiting for quiet is put off when you send another prompt in that project.
 It may add at most two items and escalate at most one; the ledger holds at
 most `max_open` live items (default 5). "Nothing" is the expected answer.
 
-When you open the inbox after six hours or more away, it starts with one
+When you open the chat after six hours or more away, it starts with one
 sentence on what happened in between. raum also remembers when you left —
 the window lost focus, or raum quit while you were in it — so coming back
-can be met with a briefing of what Doppel raised, what got handled and how
+can be met with a briefing of what doppel raised, what got handled and how
 (a merged pull request, a session, handled elsewhere, dismissed), which pull
 requests merged, what it checked and what it could not see, and what that
 cost. Looks and cost cover at most the last two days (the run history it
@@ -700,7 +733,7 @@ keeps).
 Claude Code runs with `--no-session-persistence`, Codex with `--ephemeral` and
 OpenCode with an in-memory database (`OPENCODE_DB=:memory:`), so a look never
 appears among your sessions. OpenCode model ids depend on the providers you
-connected, so Doppel cannot pick a cheap one for you: until you pin one, looks
+connected, so doppel cannot pick a cheap one for you: until you pin one, looks
 run on your OpenCode default and research scouts do not run at all.
 
 Which harness: `[doppel] harness`, else the project's
@@ -727,10 +760,10 @@ for:
 
 ## Harness contract
 
-Doppel is its own harness on top of whichever agent harness it is given. All
+doppel is its own harness on top of whichever agent harness it is given. All
 it needs from one is the `HeadlessHarness` trait
 (`crates/raum-core/src/doppel/harness/`), one impl per harness, looked up
-with `harness_for(kind)`; nothing else in Doppel matches on the harness. An
+with `harness_for(kind)`; nothing else in doppel matches on the harness. An
 impl provides:
 
 - **the command** for each run shape: *triage* (looks and chat; reflect
@@ -768,7 +801,7 @@ OpenCode yourself; a scout then fetches registry and release pages directly.
 ² Plan windows and prices come from the [usage](usage.md) readout instead.
 ³ `read` is denied them, `grep` is not; see [Secrets](#secrets).
 
-Where a capability is missing Doppel says so instead of guessing: no web
+Where a capability is missing doppel says so instead of guessing: no web
 tools or no known cheap model means no research scouts, and a harness that
 cannot read the repository is told so in its prompt. A new harness is one
 new impl and one line in `HARNESSES`; a test fails while any agent harness
@@ -777,14 +810,14 @@ handing every credential pattern to every shape that reads the project.
 
 ## Usage
 
-Doppel shows what it consumes itself, per project, at the bottom of the inbox:
+doppel shows what it consumes itself, per project, under the chat's message box:
 looks and investigations against their daily caps, the tokens those runs used,
 and their cost where the harness reports one (Claude Code and OpenCode do;
 Codex reports tokens only). The numbers come from each harness's own run
 report, not from an estimate.
 
-Sessions started from Doppel — a card's ▶, "Fix in a worktree", or a fix it
-dispatched on its own — are Doppel's spending too. At the end of each of their
+Sessions started from doppel — a card's ▶, "Fix in a worktree", or a fix it
+dispatched on its own — are doppel's spending too. At the end of each of their
 turns raum reads the tokens the session has used off its transcript and shows
 the total as "in sessions it started". This works for Claude Code and Codex;
 it needs the harness's session id, which raum learns from the session's first
@@ -792,10 +825,10 @@ prompt. These are token counts only, without a price.
 
 ## Staying out of your way
 
-- **Its sessions run in the background.** A fix Doppel starts — on its own or
+- **Its sessions run in the background.** A fix doppel starts — on its own or
   from "Fix in a worktree" — gets no pane and does not take the focus. The
   session is a chip in the dock like any other parked session, marked as
-  started by Doppel and for which card, and the card has **Show the
+  started by doppel and for which card, and the card has **Show the
   session** to bring it into the grid. "Start a session here"
   is the exception: you asked to work on it, so it opens in front of you.
 - **Heartbeats do not wait for each other.** Each project's checks run in
@@ -803,17 +836,77 @@ prompt. These are token counts only, without a price.
   at a time, so a slow project never holds the others back.
 - **It steps aside when your plan is nearly used.** Every headless Claude
   Code run reports how much of your plan's 5-hour and weekly windows is in
-  use. Above `plan_ceiling_percent` (default 85) Doppel stops its routine
+  use. Above `plan_ceiling_percent` (default 85) doppel stops its routine
   checks, studies and dependency research; urgent things and whatever you
-  ask for still run. The inbox footer shows the reading. Doppel also uses
+  ask for still run. Settings → doppel shows the reading next to the budget. doppel also uses
   what raum's [usage readout](usage.md) last measured for the harness it runs
-  on, which covers Codex and the time Doppel itself has not run; its own
+  on, which covers Codex and the time doppel itself has not run; its own
   Claude runs feed that readout in return. With usage switched off and on a
-  harness other than Claude Code, Doppel only has its own budgets.
+  harness other than Claude Code, doppel only has its own budgets.
+
+## Budget
+
+doppel spends what your harnesses spend, and nobody can tell you yet how
+much that is for your projects. Until there are estimates, watch your usage
+closely for the first days, and set a budget in **Settings → doppel**.
+
+Under **Backend** you pick the harness doppel runs on (Claude Code, Codex,
+OpenCode, or the same one the project uses; `harness` in `config.toml`) and
+how you pay for it. That decides what the budget is counted in:
+
+- **A subscription plan**: a share of your plan (`plan_ceiling_percent`,
+  default 85). Above it doppel's background work waits (see "It steps aside
+  when your plan is nearly used" above); urgent findings and what you ask
+  for still run.
+- **An API key**: dollars per day (`daily_budget_cents`, default `0` = no
+  limit). doppel adds up the cost the harness reports for its own runs and
+  for the sessions it started, across all projects, over the last 24 hours.
+  Once that reaches the budget, nothing doppel starts on its own runs
+  (looks, studies, research, reflections, fixes it would start by itself),
+  urgent or not, until old spend drops out of the window; what you ask for
+  in the chat or with a click still runs. Codex reports no cost, so a
+  dollar budget cannot be counted on it; Settings says so when you pick it.
+
+There is nothing else to set: doppel **paces itself** by how much of the
+budget is left (the tighter of the two when both are known).
+
+| Left of the budget | What doppel does |
+| ------------------ | ---------------- |
+| more than half     | everything |
+| half to a fifth    | goes easy: no getting to know projects, no thinking over its reports, no improvement ideas, no dependency research; the watches are polled half as often |
+| under a fifth      | only what is urgent; the watches a quarter as often; no investigations of its own |
+| nothing            | holds back, as above |
+
+Inside that, effort still follows each project's tempo. The line under the
+message box says when doppel is going easy. The run counts that bound a day
+(`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
+interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
+something to tune. Without a budget, or on a harness that reports neither
+cost nor plan use, doppel runs at full pace inside those defaults.
+
+The line under the chat's message box shows only what doppel used today:
+dollars (against the budget when one is set), the share of your plan, and
+that it is holding back when it is.
 
 ## What it may do on its own
 
-Set these defaults in **Settings → Doppel** or in `config.toml`.
+doppel asks before it acts, and it **learns what it may do** from what you
+do. When you started three of the investigations it suggested, started three
+of its fixes yourself, or allowed three of its health checks without
+refusing one, it asks in the chat, once: "Should I … on my own in this
+project from now on?" **Yes, on your own** writes that to the project's own
+`project.toml` (`[doppel] research` / `fix` / `observe` `= "auto"`) and the
+chat says so; **Keep asking** ends the question for good. There is no list
+of this in Settings: ask doppel in the chat what it may do, and tell it
+there to ask again ("ask me before you fix anything"), which takes the
+permission back. The question itself is counted from your own clicks only:
+no model run can raise it or answer it, and what you write in the chat can
+only take a permission away, never grant one, so nothing an agent read can
+talk doppel into more autonomy. Merging Dependabot pull requests is never
+learned.
+
+The same keys can be set by hand in `config.toml` (all projects) or a
+project's `project.toml`.
 
 | Capability                         | Default        | Options |
 | ---------------------------------- | -------------- | ------- |
@@ -832,7 +925,7 @@ it carries over to cards added while such a card is still open. Probes
 proposed by such a look wait for your click too, even with probes set to *on
 its own*.
 
-A fix Doppel started is followed to its pull request: the card shows the
+A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
 green, and the card is done when the pull request is merged — not when a
 later look thinks so. A pull request closed without merging reopens the
@@ -848,23 +941,25 @@ prerelease) within
 the allowed range. The review gate must permit the candidate PR, and GitHub
 must still see the same head commit when it merges. Pull requests that
 require a merge queue, grouped updates, `0.x` minor bumps and anything
-Doppel cannot classify are left for you. At most three merges per heartbeat,
+doppel cannot classify are left for you. At most three merges per heartbeat,
 each logged in the thread.
 
 ## Configuration
 
-**Settings → Doppel** has the global switch, desktop notifications, check
-interval, permissions and usage limits. Open it from the app's Settings
-or from the Doppel inbox. Advanced settings are available in `config.toml`.
+**Settings → doppel** has the global switch, desktop notifications, the
+harness, the budget and what doppel knows per project. Open it from the
+app's Settings (the chat's menu opens it). Everything else is said in the
+chat or, for the advanced settings, set in `config.toml`.
 
 ```toml
 [doppel]
-enabled               = true            # on by default; false turns Doppel off
+enabled               = true            # off by default; true switches doppel on
 # harness             = "claude-code"   # triage: "claude-code" | "codex" | "opencode"
 max_open              = 5
 quiet_secs            = 45
 heartbeat_minutes     = 30              # 0 = no heartbeat
 plan_ceiling_percent  = 85              # back off above this much plan use; 0 = never
+daily_budget_cents    = 0               # US cents doppel may spend per day; 0 = no limit
 ideas_days            = 0               # timed ideas look; 0 = never (default)
 daily_run_cap         = 96              # looks per day, shared by all projects
 daily_scout_cap       = 12              # research scouts per day; 0 = off
@@ -902,7 +997,7 @@ this order:
    not committed. Any key it sets wins over `config.toml`, except that
    `enabled = true` cannot switch on what is off everywhere.
 2. **`[doppel]` in the repository's `.raum.toml`** — committed, shared with
-   everyone who opens the project. It may only make Doppel do **less**.
+   everyone who opens the project. It may only make doppel do **less**.
 
 ```toml
 [doppel]
@@ -923,21 +1018,20 @@ muted                 = ["issues", "custom.staging-health"]     # added to the g
 # [[doppel.watches]] / [[doppel.routines]]                          (see Sources)
 ```
 
-What a committed `.raum.toml` may do: switch Doppel off or pause it, lower
+What a committed `.raum.toml` may do: switch doppel off or pause it, lower
 `research`, `fix`, `observe` and `auto_merge_dependabot`, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
 `ideas_days` longer (or `0`), add instructions and mutes, and declare
 watches and routines (which wait for your consent). It cannot raise any of
 them above what your own files say, and it cannot pick harnesses or models
 (`harness`, `[doppel.<harness>]`, `[doppel.strong]`) — those spend your
-money. Under **Set for this project** in the inbox's Setup tab, Doppel
-shows overrides and which file set them, along with any overrides the
-repository requested and could not apply. A value
+money. A value
 of the wrong type is ignored with a warning in the log; the rest of the file
 still applies.
 
-`daily_run_cap`, `daily_scout_cap` and `plan_ceiling_percent` apply across
-all projects. Change them in **Settings → Doppel** or in `config.toml`.
+`daily_run_cap`, `daily_scout_cap`, `plan_ceiling_percent` and
+`daily_budget_cents` apply across
+all projects.
 
 ## Where it lives
 
@@ -951,12 +1045,12 @@ every project, keyed by project slug:
 - `thread` — the conversation, newest 300 to 500 messages.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
-is enough to read it. Deleting the file while raum is closed resets Doppel for
+is enough to read it. Deleting the file while raum is closed resets doppel for
 every project.
 
-Removing a project keeps its Doppel data. Adding the same checkout again (the
+Removing a project keeps its doppel data. Adding the same checkout again (the
 same folder) takes it over: a re-added project gets a new slug, and what
-Doppel knew, its instructions, memory, lessons, thread and journal move to
+doppel knew, its instructions, memory, lessons, thread and journal move to
 it. A different checkout with the same name starts fresh. Work the removed
 project still had running when it was removed does not write into the
 adopted data.
@@ -972,7 +1066,7 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 ## Not yet
 
-- Doppel does not use MCP servers or other connections configured in your
+- doppel does not use MCP servers or other connections configured in your
   harness; it observes through CLIs on your `PATH`.
 - Codex files its sessions by date, not by project: a study opens the 400
   newest to find the project's, so older Codex sessions may be missed.
@@ -993,9 +1087,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 - What a run writes back — a card, a reply, an investigation report — is
   kept as the model wrote it; only the facts it writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
-- Doppel does not run while raum is closed.
-- The stronger agent's model is set in `config.toml`; the inbox shows it but
-  does not edit it.
+- doppel does not run while raum is closed.
+- The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.
 
 ## Code
 
@@ -1016,8 +1109,9 @@ ledger that no longer parses is moved to the `quarantine` table.
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
-- `frontend/src/components/doppel.tsx` (the face and its glance),
-  `doppel-inbox.tsx` (the inbox), `doppel-root.tsx` (listener, shortcut,
+- `frontend/src/components/doppel.tsx` (the face and its popover),
+  `doppel-chat.tsx` (the chat), `settings-modal/doppel.tsx` and
+  `settings-modal/doppel-project.tsx` (every setting), `doppel-root.tsx` (listener, shortcut,
   toasts, briefing, first look), `doppel-parts.tsx` (what they share),
   `doppel-sources.tsx` (custom watches, routines, consent, project settings),
   `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.

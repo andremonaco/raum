@@ -207,7 +207,42 @@ echo "native:ghostty: zig build for aarch64-macos and x86_64-macos (several minu
 # notices.py reads them below to know what the library is made of. raum
 # ships no Ghostty translations, so disable Ghostty's gettext calls.
 export ZIG_BUILD_EXTRA_ARGS='--verbose -Di18n=false'
-"$spm/Script/build-platform.sh" "$src/ghostty" macos "$work/artifacts" >> "$log" 2>&1 \
+# Bounded: Zig fetches Ghostty's dependencies itself and has no timeout of
+# its own, so a stalled download would otherwise hang until the CI job's
+# limit with nothing to show (a release dry run sat here for 42 minutes; the
+# build takes about 8). The build runs in its own process group, which is
+# ended as a whole when the time is up. GHOSTTY_BUILD_TIMEOUT: seconds.
+build_timeout="${GHOSTTY_BUILD_TIMEOUT:-1800}"
+case "$build_timeout" in
+  '' | *[!0-9]*) fail "GHOSTTY_BUILD_TIMEOUT must be a number of seconds, not '$build_timeout'" ;;
+esac
+status=0
+python3 -I -B - "$build_timeout" \
+  "$spm/Script/build-platform.sh" "$src/ghostty" macos "$work/artifacts" >> "$log" 2>&1 <<'PY' || status=$?
+import os, signal, subprocess, sys
+
+limit, command = int(sys.argv[1]), sys.argv[2:]
+build = subprocess.Popen(command, start_new_session=True)
+try:
+    sys.exit(build.wait(timeout=limit))
+except subprocess.TimeoutExpired:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(build.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            build.wait(timeout=10)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+    sys.exit(124)
+PY
+if [ "$status" -eq 124 ]; then
+  tail -n 40 "$log" >&2
+  fail "the Zig build was stopped after $((build_timeout / 60)) minutes without finishing, most likely a stalled dependency download; run it again (full log: $log; GHOSTTY_BUILD_TIMEOUT=<seconds> changes the limit)"
+fi
+[ "$status" -eq 0 ] \
   || { tail -n 40 "$log" >&2; fail "the Zig build failed (full log: $log)"; }
 "$spm/Script/merge-xcframework.sh" "$work/artifacts" "$work/xcframework/GhosttyKit.xcframework" >> "$log" 2>&1 \
   || { tail -n 20 "$log" >&2; fail "assembling GhosttyKit.xcframework failed (full log: $log)"; }

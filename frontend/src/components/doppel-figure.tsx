@@ -1,6 +1,6 @@
 /**
- * Doppel, the x²: a chunky x with eyes at its crossing and a small 2 worn as
- * a cap on its upper-right arm tip, where an exponent sits. It is Doppel's
+ * doppel, the x²: a chunky x with eyes at its crossing and a small 2 worn as
+ * a cap on its upper-right arm tip, where an exponent sits. It is doppel's
  * face and its brand mark; the poses come from `lib/doppelRig.ts`.
  *
  * Without a `mood` it is the still mark (the dock, pane headers). With one it

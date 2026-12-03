@@ -1,7 +1,7 @@
 //! Getting to know a project: **hydration**.
 //!
-//! When a project is added (or Doppel is switched on for it, or the user
-//! asks), Doppel reads the project the way a new colleague would and writes
+//! When a project is added (or doppel is switched on for it, or the user
+//! asks), doppel reads the project the way a new colleague would and writes
 //! down what it learns as facts ([`Knowledge`]). Three passes, each one cheap
 //! headless run:
 //!
@@ -83,7 +83,7 @@ const MAX_INFRA_FACTS: usize = 8;
 const MAX_PROBES_PROPOSED: usize = 3;
 
 /// System prompt of every hydration pass.
-pub const HYDRATE_SYSTEM_PROMPT: &str = "You are Doppel, the developer's second self for one \
+pub const HYDRATE_SYSTEM_PROMPT: &str = "You are doppel, the developer's second self for one \
 software project, getting to know the project the way a new colleague would. raum has read \
 parts of the project for you — its documentation, its recent agent sessions, its \
 infrastructure files — and removed credentials from them. You have no tools: everything you can \
@@ -100,7 +100,7 @@ pub enum HydrationState {
     /// Not hydrated yet (a new project, or knowledge from before hydration).
     #[default]
     Pending,
-    /// Wanted, but it cannot start: `reason` says why (Doppel is off, no
+    /// Wanted, but it cannot start: `reason` says why (doppel is off, no
     /// harness, the plan is nearly used up, another project goes first).
     Waiting,
     Running,
@@ -700,7 +700,7 @@ pub fn collect_infra(root: &Path, tracked: &[String]) -> (Vec<String>, Vec<DocEx
 /// `name: KEY`, and a block value (`KEY: |`) with the lines it spans.
 /// Infrastructure files set the deployment's environment, and redaction
 /// only catches values under credential-like names (`ADMIN_PW` is not one);
-/// the names are what Doppel needs. References (`$X`, `${{ secrets.X }}`,
+/// the names are what doppel needs. References (`$X`, `${{ secrets.X }}`,
 /// `{{ .Values.x }}`) say where a value comes from, not what it is, and
 /// stay.
 fn blank_env_values(text: &str) -> String {
@@ -1685,9 +1685,9 @@ mod tests {
     #[test]
     fn only_a_project_that_still_needs_hydrating_waits() {
         let mut h = Hydration::default();
-        assert!(h.wait("Doppel is off"));
+        assert!(h.wait("doppel is off"));
         assert_eq!(h.state, HydrationState::Waiting);
-        assert!(!h.wait("Doppel is off"), "unchanged is not a change");
+        assert!(!h.wait("doppel is off"), "unchanged is not a change");
         assert!(h.wait("the plan is nearly used up"));
         let mut done = Hydration {
             state: HydrationState::Done,

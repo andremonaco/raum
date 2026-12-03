@@ -1,15 +1,15 @@
-//! The harness contract: everything Doppel needs from an agent harness it
+//! The harness contract: everything doppel needs from an agent harness it
 //! runs headless, behind one trait.
 //!
-//! Doppel is its own harness on top of whichever agent harness it is given.
+//! doppel is its own harness on top of whichever agent harness it is given.
 //! Callers never match on [`AgentKind`] to decide how to run, parse or price
 //! a run: they ask [`harness_for`] for the [`HeadlessHarness`] and consult
 //! its [`Capabilities`]. Supporting another harness is one more impl and one
 //! more line in [`HARNESSES`].
 //!
-//! Doppel's runs map onto four command shapes ([`HeadlessMode`]):
+//! doppel's runs map onto four command shapes ([`HeadlessMode`]):
 //!
-//! | Doppel run          | Mode       | Works in        | Tools                    | Answer   |
+//! | doppel run          | Mode       | Works in        | Tools                    | Answer   |
 //! |---------------------|------------|-----------------|--------------------------|----------|
 //! | look, chat          | `Triage`   | project root    | read the repository      | JSON ops |
 //! | reflect             | `Triage`   | scratch         | (nothing to read)        | JSON ops |
@@ -24,7 +24,7 @@
 //! ([`Capabilities::denies_secret_paths`]).
 //!
 //! The pull-request review gate ([`crate::review::gate`]) runs on the same
-//! contract but is not a Doppel run: a reviewer is a [`GateRun`], its
+//! contract but is not a doppel run: a reviewer is a [`GateRun`], its
 //! permissions follow its role ([`HeadlessHarness::gate_flags`] — a ship
 //! reviewer writes and pushes), and its transcript goes to a log the gate
 //! reads the verdict from ([`HeadlessHarness::gate_command`]).
@@ -48,17 +48,17 @@ pub use claude::ClaudeCode;
 pub use codex::Codex;
 pub use opencode::{OpenCode, gate_agent as opencode_gate_agent};
 
-/// Every harness Doppel and the review gate can run on, in the order it prefers them when
+/// Every harness doppel and the review gate can run on, in the order it prefers them when
 /// nothing is pinned. A new harness is one line here.
 pub static HARNESSES: &[&dyn HeadlessHarness] = &[&ClaudeCode, &Codex, &OpenCode];
 
-/// The contract for `kind`, or `None` when Doppel cannot run on it (the
+/// The contract for `kind`, or `None` when doppel cannot run on it (the
 /// plain shell).
 pub fn harness_for(kind: AgentKind) -> Option<&'static dyn HeadlessHarness> {
     HARNESSES.iter().copied().find(|h| h.kind() == kind)
 }
 
-/// What Doppel needs from one agent harness.
+/// What doppel needs from one agent harness.
 pub trait HeadlessHarness: Sync {
     fn kind(&self) -> AgentKind;
 
@@ -327,7 +327,7 @@ impl GateRun<'_> {
     }
 }
 
-/// What a harness can do for Doppel. Callers branch on these, never on the
+/// What a harness can do for doppel. Callers branch on these, never on the
 /// harness's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
@@ -387,7 +387,7 @@ pub enum ModelTier {
     Strong,
 }
 
-/// One run, as Doppel asks for it.
+/// One run, as doppel asks for it.
 #[derive(Debug, Clone, Copy)]
 pub struct RunRequest<'a> {
     pub mode: HeadlessMode<'a>,
@@ -548,7 +548,7 @@ mod tests {
     }
 
     /// Exhaustive on purpose: a new `AgentKind` does not compile here until
-    /// someone decides whether Doppel runs on it.
+    /// someone decides whether doppel runs on it.
     fn runs_on(kind: AgentKind) -> bool {
         match kind {
             AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode => true,
@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(kinds.len(), HARNESSES.len(), "one impl per harness");
     }
 
-    /// Doppel's promise, per harness: every run shape is read-only, a scout
+    /// doppel's promise, per harness: every run shape is read-only, a scout
     /// and a digest never see the project, only online shapes get the web,
     /// and a harness that claims `denies_secret_paths` denies them wherever
     /// a run reads. Each harness's own tests check the flags that keep the

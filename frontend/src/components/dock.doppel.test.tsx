@@ -1,7 +1,7 @@
 /**
- * Sessions Doppel started run in the background, so they show up in the dock
+ * Sessions doppel started run in the background, so they show up in the dock
  * before anywhere else. Their chips say where they came from (a monochrome
- * mark and "Started by Doppel for: …") and are not lumped in with the
+ * mark and "Started by doppel for: …") and are not lumped in with the
  * sessions recovered after a restart.
  */
 import { cleanup, render, screen } from "@solidjs/testing-library";
@@ -64,14 +64,14 @@ afterEach(() => {
 });
 
 describe("dock attribution", () => {
-  it("marks a session Doppel started and keeps it out of the recovered group", () => {
+  it("marks a session doppel started and keeps it out of the recovered group", () => {
     setTerminals([session("raum-codex-fix", 2), session("raum-codex-old", 1)]);
     render(() => <Dock minimizedPanes={[]} onRestore={() => {}} />);
     const chips = screen.getAllByTestId("dock-orphan-chip");
     expect(chips).toHaveLength(2);
     const [doppel, recovered] = chips;
     expect(doppel!.querySelector('[data-testid="doppel-mark"]')!.getAttribute("aria-label")).toBe(
-      "Started by Doppel for: Bump tauri for the CSP fix",
+      "Started by doppel for: Bump tauri for the CSP fix",
     );
     // No warning ring: it is not a survivor of a restart.
     expect(doppel!.className).not.toContain("border-dashed");
@@ -85,7 +85,7 @@ describe("dock attribution", () => {
     ).toBeTruthy();
   });
 
-  it("does not call a lone Doppel session recovered", () => {
+  it("does not call a lone doppel session recovered", () => {
     setTerminals([session("raum-codex-fix", 2)]);
     render(() => <Dock minimizedPanes={[]} onRestore={() => {}} />);
     expect(screen.getAllByTestId("dock-orphan-chip")).toHaveLength(1);
@@ -102,9 +102,9 @@ describe("dock attribution", () => {
     const marks = screen.getAllByTestId("doppel-mark");
     expect(marks).toHaveLength(1);
     expect(marks[0]!.getAttribute("title")).toBe(
-      "Started by Doppel for: Bump tauri for the CSP fix",
+      "Started by doppel for: Bump tauri for the CSP fix",
     );
-    // The mark is Doppel's x², flat and still at this size.
+    // The mark is doppel's x², flat and still at this size.
     const figure = marks[0]!.querySelector('[data-testid="doppel-figure"]')!;
     expect(figure.getAttribute("data-mood")).toBe("mark");
     expect(figure.querySelectorAll("use")).toHaveLength(1);

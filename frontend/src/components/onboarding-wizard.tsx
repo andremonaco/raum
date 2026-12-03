@@ -11,9 +11,9 @@
  *         enabled; harnesses are informational (users can still advance
  *         without any installed). A single "Re-check" button re-runs both
  *         probes.
- * Step 2: Doppel — what the background agent does, that it is a preview,
+ * Step 2: doppel — what the background agent does, that it is a preview,
  *         what it costs, what waits for a click, and the switch to turn it
- *         off. Before the first project, so the choice holds before Doppel
+ *         on (it is off until then). Before the first project, so the choice holds before doppel
  *         ever looks at anything. Body in `./onboarding-doppel-step.tsx`.
  * Step 3: First project — directory picker via `tauri-plugin-dialog::open`
  *         plus a name input; on "Next" invokes `project_register` and
@@ -644,7 +644,7 @@ export const OnboardingWizard: Component<OnboardingWizardProps> = (props) => {
               </Match>
 
               <Match when={step() === 2}>
-                <OnboardingDoppelStep heading="2. Doppel" />
+                <OnboardingDoppelStep heading="2. doppel" />
               </Match>
 
               <Match when={step() === 3}>

@@ -177,7 +177,7 @@ pub fn drain_recorded_claude_readings() -> Vec<PlanReading> {
 static PLAN_BOARD: Mutex<Vec<(AgentKind, f64, i64)>> = Mutex::new(Vec::new());
 
 /// Publish how full a harness's fullest plan window is, so code outside the
-/// usage service (Doppel pacing its background work) can read it without a
+/// usage service (doppel pacing its background work) can read it without a
 /// handle on the service. `None` withdraws the reading.
 pub fn publish_plan_use(kind: AgentKind, reading: Option<(f64, i64)>) {
     let mut board = PLAN_BOARD

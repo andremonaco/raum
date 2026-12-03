@@ -190,7 +190,7 @@ fn new_project(name: &str, root: PathBuf) -> ProjectConfig {
     project
 }
 
-/// Move the Doppel data of a removed registration of `project`'s checkout
+/// Move the doppel data of a removed registration of `project`'s checkout
 /// to `project`'s fresh slug. Only when the registered slugs can be read:
 /// data of a project that is still registered is never taken.
 fn adopt_doppel_data(
@@ -226,7 +226,7 @@ fn registered_project(store: &ConfigStore, root: &Path) -> Option<ProjectConfig>
 /// project (see `project_set_active`), which the frontend calls right after
 /// registration if the new project becomes the selected tab.
 ///
-/// Doppel starts getting to know the new project in the background (a
+/// doppel starts getting to know the new project in the background (a
 /// hydration, queued behind any other); it says why if it cannot yet.
 #[tauri::command]
 pub fn project_register<R: Runtime>(
@@ -265,7 +265,7 @@ pub fn project_register<R: Runtime>(
     let mut project = new_project(&display_name, root);
     project.in_repo_settings = has_raum_toml;
 
-    // A removed registration of this checkout left Doppel data: the new
+    // A removed registration of this checkout left doppel data: the new
     // identity takes it over, before it exists for any heartbeat.
     let doppel = app.try_state::<DoppelService>();
     let adopted = doppel
@@ -317,7 +317,7 @@ pub async fn project_set_active<R: Runtime>(
         if let Some(slug) = slug.as_deref() {
             crate::commands::worktree_setup::maybe_start(&app, slug, None);
         }
-        // Doppel gets to know the project in front of the user first.
+        // doppel gets to know the project in front of the user first.
         if let Some(doppel) = app.try_state::<DoppelService>() {
             doppel.set_active_project(slug.as_deref());
         }
@@ -581,7 +581,7 @@ pub async fn project_remove<R: Runtime>(
             }
         };
         // Where it lived, so that registering the checkout again takes
-        // its Doppel data over (the data itself is kept).
+        // its doppel data over (the data itself is kept).
         let root = store
             .read_project(&slug)
             .ok()
@@ -744,7 +744,7 @@ mod tests {
         assert_ne!(new_project("Acme", old.root_path).slug, old.slug);
     }
 
-    /// A project with Doppel data of every kind, registered at `root`.
+    /// A project with doppel data of every kind, registered at `root`.
     fn project_doppel_knows(
         store: &ConfigStore,
         doppel: &DoppelService,

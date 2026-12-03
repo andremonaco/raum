@@ -195,8 +195,8 @@ export const SECTIONS: (Section & { group: GroupLabel })[] = [
   {
     id: "doppel",
     group: "Activity",
-    label: "Doppel",
-    description: "Defaults for what Doppel can do and how much harness quota it can use.",
+    label: "doppel",
+    description: "Switch, the harness it runs on, its budget, and what it knows per project.",
     icon: () => (
       <span class="size-4 shrink-0 text-center font-mono leading-4" aria-hidden="true">
         x²

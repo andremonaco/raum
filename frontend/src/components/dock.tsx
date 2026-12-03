@@ -216,7 +216,7 @@ export const Dock: Component<DockProps> = (props) => {
     );
   });
 
-  // Sessions Doppel started run in the background with no pane, so they
+  // Sessions doppel started run in the background with no pane, so they
   // are orphans too — but not survivors of a restart. They sit with the
   // other chips, attributed; only the rest are grouped as "Recovered".
   const doppelOrphans = createMemo(() =>
@@ -491,7 +491,7 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
         // Dashed, warning-tinted ring marks these as recovered survivors, not
         // chips the user deliberately minimized (those carry a solid surface
         // and no border). Keep the same height/radius so the strip stays tidy.
-        // A session Doppel started is no survivor: it gets the plain chip and
+        // A session doppel started is no survivor: it gets the plain chip and
         // its attribution instead.
         class="group flex h-6 max-w-56 shrink-0 items-center rounded-md bg-surface-raised text-[10px] text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
         classList={{ "border border-dashed border-warning/50": !doppelItem() }}

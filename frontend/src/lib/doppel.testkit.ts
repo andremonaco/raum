@@ -1,4 +1,4 @@
-/** Fixtures shared by the Doppel unit tests. */
+/** Fixtures shared by the doppel unit tests. */
 import type {
   DoppelActivity,
   DoppelActivityKind,
@@ -48,6 +48,11 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
   tempo: "active",
   planUsedPercent: null,
   backingOff: false,
+  dailyBudgetCents: 0,
+  spentTodayUsd: 0,
+  budgetSpent: false,
+  pace: "full",
+  permissionOffers: [],
   brief: null,
   scoutsToday: 0,
   dailyScoutCap: 12,
@@ -80,9 +85,6 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
   checkedAtMs: {},
   blind: {},
   lessons: [],
-  globalInstructions: [],
-  globalMuted: [],
-  suggestGlobalMute: [],
   settings: {
     research: "auto",
     fix: "ask",

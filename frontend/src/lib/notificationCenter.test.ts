@@ -721,11 +721,11 @@ describe("notification center", () => {
     handler!({ payload: { sessionId: "click-target" } });
     expect(seen).toEqual(["click-target"]);
 
-    // A Doppel banner names a project: it opens that project's inbox and
-    // focuses no session.
+    // A doppel banner names a project: it opens the chat on that project
+    // and focuses no session.
     handler!({ payload: { sessionId: "doppel:alpha" } });
     expect(seen).toEqual(["click-target"]);
-    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox" });
+    expect(doppelInbox().open).toBe(true);
     closeDoppelInbox();
 
     window.removeEventListener("terminal-focus-requested", dom);

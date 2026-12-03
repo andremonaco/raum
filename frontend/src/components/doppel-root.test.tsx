@@ -1,5 +1,5 @@
 /**
- * Doppel's always-on parts: they live at the app root, so the shortcut and
+ * doppel's always-on parts: they live at the app root, so the shortcut and
  * the toasts work whatever the sidebar is doing; the arrival toast carries
  * the card and only interrupts for what is worth it, a return after a long
  * absence gets one briefing, and a project's first look arrives with the
@@ -133,7 +133,7 @@ describe("<DoppelRoot> arrival toast", () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
-  it("toasts Doppel answering you, not its own notes", async () => {
+  it("toasts doppel answering you, not its own notes", async () => {
     __setDoppelViewForTests(view({ thread: [{ seq: 1, atMs: 1, role: "user", text: "why?" }] }));
     render(() => <DoppelRoot />);
     __setDoppelViewForTests(
@@ -158,7 +158,7 @@ describe("<DoppelRoot> arrival toast", () => {
     expect(toast).toHaveBeenCalledTimes(1);
   });
 
-  it("stays quiet while the inbox is open", async () => {
+  it("stays quiet while the chat is open", async () => {
     __setDoppelViewForTests(view());
     render(() => <DoppelRoot />);
     openDoppelInbox();
@@ -176,7 +176,7 @@ describe("<DoppelRoot> arrival toast", () => {
     cleanup();
     render(() => <>{lastToast()?.()}</>);
     expect(screen.getByTestId("doppel-toast").textContent).toContain("Project");
-    expect(screen.getByTestId("doppel-toast-label").textContent).toBe("Doppel · ship · risk");
+    expect(screen.getByTestId("doppel-toast-label").textContent).toBe("doppel · ship · risk");
     expect(screen.getByTestId("doppel-toast-text").textContent).toBe("CI is red on main");
     expect(screen.getByTestId("doppel-toast-primary").textContent).toBe("Investigate · read-only");
     await fireEvent.click(screen.getByTestId("doppel-toast-primary"));
@@ -188,7 +188,7 @@ describe("<DoppelRoot> arrival toast", () => {
 });
 
 describe("<DoppelToast>", () => {
-  it("opens the inbox on every project for a card from another project", async () => {
+  it("opens the chat for a card from another project, leaving the sidebar alone", async () => {
     if (!sidebarHidden()) toggleSidebarHidden();
     const there = item({ id: "ffffff", kind: "risk", watch: "deployments" });
     __setDoppelViewForTests(view({ projectSlug: "q", items: [there] }));
@@ -197,16 +197,11 @@ describe("<DoppelToast>", () => {
     ));
     expect(screen.getByTestId("doppel-toast").textContent).toContain("Other");
     expect(screen.getByTestId("doppel-toast-label").textContent).toBe(
-      "Doppel · operate · risk · +1 more",
+      "doppel · operate · risk · +1 more",
     );
     await fireEvent.click(screen.getByTestId("doppel-toast-open"));
-    expect(doppelInbox()).toEqual({
-      open: true,
-      mode: "inbox",
-      focusComposer: false,
-      scope: "all",
-    });
-    // The inbox hangs from the face in the top row: the sidebar stays as it was.
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
+    // The chat hangs from the face in the top row: the sidebar stays as it was.
     expect(sidebarHidden()).toBe(true);
     expect(dismiss).toHaveBeenCalledWith("t");
   });
@@ -238,11 +233,11 @@ describe("<DoppelToast>", () => {
       />
     ));
     expect(screen.getByTestId("doppel-toast-label").textContent).toBe(
-      "Doppel · re: Cover the retry path with a test",
+      "doppel · re: Cover the retry path with a test",
     );
     expect(screen.getByTestId("doppel-toast-text").textContent).toBe("Investigation finished.");
     await fireEvent.click(screen.getByTestId("doppel-toast-open"));
-    expect(doppelInbox()).toMatchObject({ open: true, scope: "project" });
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
   });
 });
 
@@ -253,7 +248,7 @@ describe("<DoppelRoot> shortcut", () => {
     return null;
   };
 
-  it("opens the inbox with the cursor in the message box, even with the sidebar hidden", () => {
+  it("opens the chat with the cursor in the message box, even with the sidebar hidden", () => {
     if (!sidebarHidden()) toggleSidebarHidden();
     __setDoppelViewForTests(view());
     render(() => (
@@ -262,16 +257,11 @@ describe("<DoppelRoot> shortcut", () => {
         <Press action="open-doppel" />
       </KeymapProvider>
     ));
-    expect(doppelInbox()).toEqual({
-      open: true,
-      mode: "inbox",
-      focusComposer: true,
-      scope: "project",
-    });
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: true });
     expect(sidebarHidden()).toBe(true);
   });
 
-  it("does nothing before the active project's Doppel has loaded", () => {
+  it("does nothing before the active project's doppel has loaded", () => {
     render(() => (
       <KeymapProvider initial={[]} initialDefaults={[]}>
         <DoppelRoot />
@@ -396,8 +386,10 @@ describe("<DoppelRoot> while you were away", () => {
     expect(screen.getByTestId("doppel-briefing-action").textContent).toBe(
       "Investigate · read-only",
     );
-    await fireEvent.click(screen.getByTestId("doppel-briefing-open"));
-    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", scope: "project" });
+    const open = screen.getByTestId("doppel-briefing-open");
+    expect(open.textContent).toBe("Open chat");
+    await fireEvent.click(open);
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
   });
 
   it("says in one quiet line when nothing needed you, and nothing at all for a short absence", async () => {
@@ -423,7 +415,7 @@ describe("<DoppelRoot> while you were away", () => {
     expect(screen.queryByTestId("doppel-briefing-open")).toBeNull();
   });
 
-  it("stays silent when Doppel did nothing at all while you were away", async () => {
+  it("stays silent when doppel did nothing at all while you were away", async () => {
     const idle = briefing({ looks: 0, checked: [], costMicros: 0 });
     backend({ since: idle.sinceMs, briefing: idle });
     render(() => <DoppelRoot />);
@@ -481,7 +473,7 @@ describe("<DoppelRoot> first look", () => {
       .at(-1)![0] as () => unknown;
     render(() => <>{last()}</>);
     expect(screen.getByTestId("doppel-first-look").textContent).toContain(
-      "Doppel had a first look at Project",
+      "doppel had a first look at Project",
     );
     expect(screen.getByTestId("doppel-first-look-text").textContent).toContain(
       "Found 1 thing nobody is handling.",
@@ -489,6 +481,10 @@ describe("<DoppelRoot> first look", () => {
     expect(screen.getByTestId("doppel-first-look-primary").textContent).toBe(
       "Investigate · read-only",
     );
+    const open = screen.getByTestId("doppel-first-look-open");
+    expect(open.textContent).toBe("Open chat");
+    await fireEvent.click(open);
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
   });
 
   it("waits for a look that was already running before presenting it", async () => {
@@ -512,7 +508,7 @@ describe("<DoppelRoot> first look", () => {
     expect(doppelReaction()?.kind).toBe("cheer");
   });
 
-  it("only looks at the active project, and not while Doppel is off or paused", async () => {
+  it("only looks at the active project, and not while doppel is off or paused", async () => {
     localStorage.clear();
     __resetDoppelForTests();
     __setDoppelViewForTests(view({ projectSlug: "q" }));
@@ -532,7 +528,7 @@ describe("<DoppelRoot> first look", () => {
   });
 });
 
-describe("<DoppelRoot> fixes Doppel starts on its own", () => {
+describe("<DoppelRoot> fixes doppel starts on its own", () => {
   const started = (auto: boolean) => ({
     projectSlug: "p",
     itemId: "ab12cd",
@@ -576,7 +572,7 @@ describe("<DoppelRoot> fixes Doppel starts on its own", () => {
     );
     render(() => <DoppelFixToast started={started(true)} toastId="f" />);
     const shown = screen.getByTestId("doppel-fix-toast");
-    expect(shown.textContent).toContain("Doppel started a fix on its own");
+    expect(shown.textContent).toContain("doppel started a fix on its own");
     expect(shown.textContent).toContain("Project · Cover the retry path with a test");
     expect(shown.textContent).toContain("doppel/retry-test-1a2b");
     await fireEvent.click(screen.getByTestId("doppel-fix-show"));

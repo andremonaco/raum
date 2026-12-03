@@ -1,4 +1,4 @@
-//! Doppel's persistent state: one SQLite database, `state/doppel/doppel.db`,
+//! doppel's persistent state: one SQLite database, `state/doppel/doppel.db`,
 //! shared by every project.
 //!
 //! * `ledger` — a project's [`Ledger`] as a JSON document, minus its items
@@ -74,7 +74,7 @@ const PROJECT_TABLES: &[&str] = &[
     "quarantine",
 ];
 
-/// Tables holding a project's Doppel data. The `legacy_import` marker is not
+/// Tables holding a project's doppel data. The `legacy_import` marker is not
 /// data: any use of a slug writes it.
 const DATA_TABLES: &[&str] = &[
     "ledger",
@@ -502,7 +502,7 @@ impl DoppelStore {
 
     /// Forget a project: every row it has and its scratch directory.
     /// Deliberately NOT called when a project is removed: removal keeps the
-    /// project's Doppel data ([`Self::note_removed`]), and the next
+    /// project's doppel data ([`Self::note_removed`]), and the next
     /// registration of the same canonical root adopts it
     /// ([`Self::adopt_removed`]).
     pub fn forget(&self, slug: &str) {
@@ -730,7 +730,7 @@ fn root_key(root: &Path) -> String {
     root.to_string_lossy().into_owned()
 }
 
-/// Does `slug` have Doppel data (more than an import marker)?
+/// Does `slug` have doppel data (more than an import marker)?
 fn has_data(conn: &Connection, slug: &str) -> Result<bool, DbError> {
     for table in DATA_TABLES {
         let found: bool = conn.query_row(

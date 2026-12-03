@@ -1,10 +1,10 @@
-//! How hard Doppel works on a project follows how the project is being
+//! How hard doppel works on a project follows how the project is being
 //! worked on. There are no fixed timers: a project's **tempo** is read from
-//! what Doppel already sees, and everything else — how often the watches are
+//! what doppel already sees, and everything else — how often the watches are
 //! polled, which of them run, how often it speaks, how much of the daily
 //! budget the project gets, how many dependencies it researches — follows.
 //!
-//! | Tempo        | When                                         | What Doppel does |
+//! | Tempo        | When                                         | What doppel does |
 //! |--------------|----------------------------------------------|------------------|
 //! | `Active`     | sessions ran in the last day or so           | everything, at turn boundaries |
 //! | `Production` | quiet, but known to be deployed              | operates: probes, deployments, issues, security, dependency drift; slow research; speaks in batches |
@@ -87,7 +87,7 @@ impl Activity {
 }
 
 impl Ledger {
-    /// Does Doppel know this project runs somewhere? True once it has
+    /// Does doppel know this project runs somewhere? True once it has
     /// learned a deployment fact or is allowed to probe the running system.
     pub fn is_deployed(&self) -> bool {
         self.knowledge.allowed_probes().next().is_some()
@@ -177,6 +177,75 @@ impl Tempo {
             Self::Active => "active",
             Self::Production => "production",
             Self::Quiet => "quiet",
+        }
+    }
+}
+
+/// How freely doppel works, by how much of the user's budget is left (the
+/// day's dollars, or the share of the plan doppel may use up to). The user
+/// sets only the budget; this is what turns it into effort: with plenty
+/// left doppel does everything, with half gone it drops what can wait, with
+/// little left only what is urgent runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pace {
+    /// More than half of the budget is left, or there is no budget.
+    Full,
+    /// Half is gone: no studies, reflections, ideas or dependency research,
+    /// and the watches are polled half as often.
+    Saving,
+    /// A fifth is left: only urgent looks, the watches a quarter as often.
+    Low,
+    /// Nothing is left.
+    Spent,
+}
+
+impl Pace {
+    /// From the fraction of the budget that is left (`1.0` = untouched).
+    #[must_use]
+    pub fn from_left(left: f64) -> Self {
+        if left > 0.5 {
+            Self::Full
+        } else if left > 0.2 {
+            Self::Saving
+        } else if left > 0.0 {
+            Self::Low
+        } else {
+            Self::Spent
+        }
+    }
+
+    /// The slower of two paces: every budget has to allow the work.
+    #[must_use]
+    pub fn slower(self, other: Self) -> Self {
+        if (other as u8) > (self as u8) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Work that can wait for a better day: getting to know a project,
+    /// thinking over its own reports, improvement ideas, dependency research.
+    #[must_use]
+    pub fn optional(self) -> bool {
+        self == Self::Full
+    }
+
+    /// Routine work: looks that are not urgent, investigations doppel
+    /// starts by itself.
+    #[must_use]
+    pub fn routine(self) -> bool {
+        matches!(self, Self::Full | Self::Saving)
+    }
+
+    /// Stretches the time between two polls of the watches.
+    #[must_use]
+    pub fn heartbeat_factor(self) -> u64 {
+        match self {
+            Self::Full => 1,
+            Self::Saving => 2,
+            Self::Low | Self::Spent => 4,
         }
     }
 }
@@ -331,5 +400,25 @@ mod tests {
         // the whole budget.
         assert_eq!(budget_share(40, Tempo::Active, &[Tempo::Quiet], 2), 40);
         assert_eq!(budget_share(1, Tempo::Quiet, &all, 3), 1);
+    }
+    #[test]
+    fn pace_follows_what_is_left_of_the_budget() {
+        assert_eq!(Pace::from_left(1.0), Pace::Full);
+        assert_eq!(Pace::from_left(0.51), Pace::Full);
+        assert_eq!(Pace::from_left(0.5), Pace::Saving);
+        assert_eq!(Pace::from_left(0.21), Pace::Saving);
+        assert_eq!(Pace::from_left(0.2), Pace::Low);
+        assert_eq!(Pace::from_left(0.01), Pace::Low);
+        assert_eq!(Pace::from_left(0.0), Pace::Spent);
+        assert_eq!(Pace::from_left(-0.3), Pace::Spent);
+        // What can wait goes first, routine work next; the watches slow down.
+        assert!(Pace::Full.optional() && Pace::Full.routine());
+        assert!(!Pace::Saving.optional() && Pace::Saving.routine());
+        assert!(!Pace::Low.optional() && !Pace::Low.routine());
+        assert!(Pace::Full.heartbeat_factor() < Pace::Saving.heartbeat_factor());
+        assert!(Pace::Saving.heartbeat_factor() < Pace::Low.heartbeat_factor());
+        // Two budgets: the tighter one decides.
+        assert_eq!(Pace::Full.slower(Pace::Low), Pace::Low);
+        assert_eq!(Pace::Spent.slower(Pace::Saving), Pace::Spent);
     }
 }

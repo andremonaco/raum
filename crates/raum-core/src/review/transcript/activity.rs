@@ -1,6 +1,6 @@
 //! What a session *did*, read from its transcript: the shell commands it ran.
 //!
-//! Doppel uses them to learn how a project is operated (where it is deployed,
+//! doppel uses them to learn how a project is operated (where it is deployed,
 //! which CLIs talk to it). Streamed line by line with a cheap substring
 //! pre-filter — transcripts grow to many megabytes. (What a session *used* is
 //! `crate::usage::session_usage`.)

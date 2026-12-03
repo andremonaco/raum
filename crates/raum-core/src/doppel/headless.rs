@@ -1,6 +1,6 @@
-//! Non-interactive ("headless") harness runs for Doppel.
+//! Non-interactive ("headless") harness runs for doppel.
 //!
-//! raum itself makes no outbound network calls; Doppel is the user's own
+//! raum itself makes no outbound network calls; doppel is the user's own
 //! harness binary, run once, read-only, outside tmux, with whatever auth that
 //! harness already has. How each harness is run, kept read-only and read
 //! back is its [`HeadlessHarness`](super::harness::HeadlessHarness) impl;
@@ -14,7 +14,7 @@
 //! | OpenCode    | `opencode run` (prompt on stdin)| raum's deny-all agent, reading tools only | `OPENCODE_DB=:memory:` |
 //!
 //! "No session litter" matters: raum discovers a pane's transcript as "the
-//! newest session in this directory", so a Doppel run that persisted a
+//! newest session in this directory", so a doppel run that persisted a
 //! session in the project root would be mistaken for the user's own.
 //!
 //! A [`HeadlessMode::Digest`] run (hydration) is stricter still: no tools
@@ -35,7 +35,7 @@ use super::model::DoppelOps;
 use crate::agent::AgentKind;
 use crate::harness::ModelOverride;
 
-/// Env vars that must not leak into a Doppel run: they would make the
+/// Env vars that must not leak into a doppel run: they would make the
 /// harness's raum hooks report the run as activity of a real pane.
 pub const SCRUBBED_ENV: &[&str] = &["RAUM_SESSION", "RAUM_EVENT_SOCK", "RAUM_WORKTREE_ID"];
 

@@ -1,9 +1,9 @@
 /**
- * Pieces every Doppel surface shares, so the inbox, the glance, the toasts
- * and onboarding never disagree: a card's action button (what it does, what
- * it costs, running it), the small face, how long something has been
- * running, the "Preview" tag, the one-time introduction, and the "while you
- * were away" briefing.
+ * Pieces every doppel surface shares, so the chat, the toasts, Settings and
+ * onboarding never disagree: a card's action button (what it does, what it
+ * costs, running it), how long something has been running,
+ * the "Preview" tag, the usage disclaimer, and the "while you were away"
+ * briefing.
  */
 
 import { type Component, For, Show, createSignal, onCleanup } from "solid-js";
@@ -13,10 +13,8 @@ import {
   DOPPEL_ACTION_COST,
   DOPPEL_ACTION_LABEL,
   type DoppelAction,
-  type DoppelActivity,
   type DoppelBriefing,
   type DoppelItem,
-  type DoppelPresence,
   type DoppelView,
   doppelActionNote,
   doppelActionTitle,
@@ -25,24 +23,19 @@ import {
   doppelBriefingOpen,
   doppelBriefingWins,
   doppelElapsed,
-  doppelIntroRead,
-  doppelMood,
+  DOPPEL_USAGE_DISCLAIMER,
   doppelView,
-  markDoppelIntroRead,
   performDoppelAction,
-  setDoppelEnabled,
-  setDoppelPaused,
 } from "../lib/doppel";
 import { projectBySlug } from "../stores/projectStore";
-import { DoppelFigure } from "./doppel-figure";
 
-/** The chip buttons Doppel's surfaces use. */
+/** The chip buttons doppel's surfaces use. */
 export const DOPPEL_TEXT_BUTTON =
-  "rounded bg-selected px-1.5 py-0.5 text-[10px] text-foreground hover:bg-hover focus-ring disabled:cursor-not-allowed disabled:opacity-50";
+  "rounded-md bg-selected px-2 py-1 text-xs text-foreground hover:bg-hover focus-ring disabled:cursor-not-allowed disabled:opacity-50";
 export const DOPPEL_QUIET_BUTTON =
-  "shrink-0 rounded px-1 text-[10px] text-muted-foreground hover:bg-hover hover:text-foreground focus-ring";
+  "shrink-0 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-hover hover:text-foreground focus-ring disabled:cursor-not-allowed disabled:opacity-50";
 const SECONDARY_BUTTON =
-  "shrink-0 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-hover hover:text-foreground focus-ring disabled:cursor-not-allowed disabled:opacity-50";
+  "shrink-0 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-hover hover:text-foreground focus-ring disabled:cursor-not-allowed disabled:opacity-50";
 const SOLID_BUTTON =
   "focus-ring rounded-md bg-foreground px-2.5 py-1.5 text-[11px] leading-none font-medium text-background hover:opacity-90 disabled:opacity-40";
 export const DOPPEL_SECTION_LABEL =
@@ -68,7 +61,7 @@ export function doppelTry(
   });
 }
 
-/** A small switch, for the inbox's lists. */
+/** A small switch, for the lists in Settings. */
 export const DoppelToggle: Component<{
   label: string;
   on: boolean;
@@ -79,13 +72,13 @@ export const DoppelToggle: Component<{
     role="switch"
     aria-checked={p.on}
     aria-label={p.label}
-    class="flex h-3.5 w-6 shrink-0 items-center rounded-full px-0.5 transition-colors focus-ring"
-    classList={{ "bg-muted-foreground": p.on, "bg-surface-sunken": !p.on }}
+    class="flex h-4 w-7 shrink-0 items-center rounded-full px-0.5 transition-colors focus-ring"
+    classList={{ "bg-muted-foreground": p.on, "bg-selected": !p.on }}
     onClick={() => p.onChange(!p.on)}
   >
     <span
-      class="size-2.5 rounded-full bg-background transition-transform"
-      classList={{ "translate-x-2.5": p.on }}
+      class="size-3 rounded-full bg-background transition-transform"
+      classList={{ "translate-x-3": p.on }}
     />
   </button>
 );
@@ -93,8 +86,8 @@ export const DoppelToggle: Component<{
 /**
  * One of a card's actions. The recommended one (`primary`) says what it
  * costs; the others stay quiet. Running it goes through
- * `performDoppelAction`, the same path from every surface. `chip` in the
- * inbox and the glance, `solid` on a toast.
+ * `performDoppelAction`, the same path from every surface. `solid` on a
+ * toast, `chip` inside a briefing.
  */
 export const DoppelActionButton: Component<{
   action: DoppelAction;
@@ -154,7 +147,12 @@ export const DoppelActionButton: Component<{
           <Show when={note()}>{(n) => <span class="text-foreground-dim"> · {n()}</span>}</Show>
         }
       >
-        <span classList={{ "font-normal opacity-60": solid(), "text-muted-foreground": !solid() }}>
+        <span
+          classList={{
+            "font-normal opacity-60": solid(),
+            "text-muted-foreground": !solid(),
+          }}
+        >
           {" · "}
           {[DOPPEL_ACTION_COST[p.action], note()].filter(Boolean).join(" · ")}
         </span>
@@ -176,36 +174,6 @@ export function doppelLiveAction(
   return action ? { view, item, action } : null;
 }
 
-/**
- * The small face that stands where a status dot would: one still pose per
- * presence (asleep when off or paused, looking up while it thinks, perked up
- * when something is new), or, given `activity`, the pose of what Doppel is
- * doing — that wins over something new here, since the status line next to
- * it says both. Off is also dimmer, so it never relies on the pose alone.
- */
-export const DoppelFace: Component<{
-  presence: DoppelPresence;
-  activity?: Pick<DoppelActivity, "kind"> | null;
-  class?: string;
-}> = (p) => (
-  <span
-    class="inline-flex shrink-0"
-    classList={{
-      "text-foreground-dim": p.presence === "off",
-      "opacity-60": p.presence === "paused",
-    }}
-    data-testid="doppel-face"
-    data-presence={p.presence}
-    aria-hidden="true"
-  >
-    <DoppelFigure
-      class={p.class ?? "size-3.5"}
-      mood={doppelMood(p.presence, p.activity ?? null, { activityFirst: true })}
-      still
-    />
-  </span>
-);
-
 /** How long something has been running, counting up every second. */
 export const DoppelElapsed: Component<{ since: number; class?: string; testId?: string }> = (p) => {
   const [now, setNow] = createSignal(Date.now());
@@ -221,7 +189,7 @@ export const DoppelElapsed: Component<{ since: number; class?: string; testId?: 
 export const DoppelPreviewTag: Component = () => (
   <span
     class="shrink-0 rounded border border-border-subtle px-1 font-mono text-[9px] uppercase tracking-wide text-muted-foreground"
-    title="Doppel is a preview feature. It works, but its behaviour, settings and stored state may still change between releases."
+    title="doppel is a preview feature. It works, but its behaviour, settings and stored state may still change between releases."
     data-testid="doppel-preview"
   >
     Preview
@@ -229,67 +197,15 @@ export const DoppelPreviewTag: Component = () => (
 );
 
 /**
- * What Doppel is, said once to someone who never saw the onboarding step,
- * with the ways out next to it. Shown in the glance and the inbox until it
- * is read in either.
+ * What switching doppel on costs: it uses the plan or API credit in the
+ * background, nobody knows yet how much, so watch it or set a budget. Shown
+ * wherever it is switched on.
  */
-export const DoppelIntro: Component<{ slug: string | undefined }> = (p) => {
-  // Switching off writes config.toml, which can refuse (an unparsable file).
-  const [error, setError] = createSignal<string | null>(null);
-  const attempt = (call: () => Promise<unknown>) => {
-    setError(null);
-    void call().catch((e: unknown) =>
-      setError(typeof e === "string" ? e : "that did not work — see the raum log"),
-    );
-  };
-  return (
-    <Show when={!doppelIntroRead()}>
-      <div
-        class="mb-1 space-y-1 rounded bg-surface-sunken px-1.5 py-1.5 text-[10px] leading-snug text-muted-foreground"
-        data-testid="doppel-intro"
-      >
-        <p class="text-foreground">Doppel is on. It is a preview: expect it to change.</p>
-        <p>
-          In the background it reads what your sessions finish with and which commands they ran,
-          checks GitHub through your <code>gh</code> login, and looks up your dependencies online.
-          It runs your own harness on a small model, so it uses some of that plan; today's use is
-          shown at the bottom of its inbox. Anything that changes code, runs a command against your
-          infrastructure or uses a stronger model waits for your click.
-        </p>
-        <div class="flex gap-1">
-          <button type="button" class={DOPPEL_TEXT_BUTTON} onClick={markDoppelIntroRead}>
-            Got it
-          </button>
-          <Show when={p.slug}>
-            {(slug) => (
-              <button
-                type="button"
-                class={DOPPEL_QUIET_BUTTON}
-                onClick={() => attempt(() => setDoppelPaused(slug(), true))}
-              >
-                Pause for this project
-              </button>
-            )}
-          </Show>
-          <button
-            type="button"
-            class={DOPPEL_QUIET_BUTTON}
-            onClick={() => attempt(() => setDoppelEnabled(false))}
-          >
-            Turn it off
-          </button>
-        </div>
-        <Show when={error()}>
-          {(text) => (
-            <p class="text-foreground" role="status" data-testid="doppel-intro-error">
-              Could not change that: {text()}
-            </p>
-          )}
-        </Show>
-      </div>
-    </Show>
-  );
-};
+export const DoppelDisclaimer: Component<{ class?: string }> = (p) => (
+  <p class={p.class} role="note" data-testid="doppel-disclaimer">
+    {DOPPEL_USAGE_DISCLAIMER}
+  </p>
+);
 
 const projectName = (slug: string) => projectBySlug().get(slug)?.name ?? slug;
 
@@ -297,7 +213,7 @@ const projectName = (slug: string) => projectBySlug().get(slug)?.name ?? slug;
  * What happened while the user was away, reward first: what it handled, what
  * is new and needs them (the most pressing with its one action), what it
  * checked and could not see, and what it cost. `compact` keeps it to a few
- * lines (toasts); the inbox and the glance show it all.
+ * lines (toasts); the chat shows it all.
  */
 export const DoppelBriefingView: Component<{
   briefing: DoppelBriefing;
@@ -327,13 +243,13 @@ export const DoppelBriefingView: Component<{
 
   return (
     <div
-      class="space-y-1 text-[10px] leading-snug text-muted-foreground"
+      class="space-y-1 text-[12px] leading-snug text-muted-foreground"
       data-testid="doppel-briefing"
     >
       <Show when={lines().handled}>
         {(line) => (
           <div data-testid="doppel-briefing-handled">
-            <p class="text-[11px] text-foreground">{line()}</p>
+            <p class="text-foreground">{line()}</p>
             <ul>
               <For each={handled()}>
                 {(i) => (
@@ -372,7 +288,7 @@ export const DoppelBriefingView: Component<{
       <Show when={lines().needs}>
         {(line) => (
           <div data-testid="doppel-briefing-needs">
-            <p class="text-[11px] text-foreground">{line()}</p>
+            <p class="text-foreground">{line()}</p>
             <ul>
               <For each={p.compact ? open().slice(0, 1) : open()}>
                 {(i) => (
@@ -403,7 +319,7 @@ export const DoppelBriefingView: Component<{
       </Show>
       <Show when={lines().quiet}>
         {(line) => (
-          <p class="text-[11px] text-foreground" data-testid="doppel-briefing-quiet">
+          <p class="text-foreground" data-testid="doppel-briefing-quiet">
             {line()}
           </p>
         )}
@@ -415,7 +331,7 @@ export const DoppelBriefingView: Component<{
       </Show>
       <Show when={lines().cost}>
         {(line) => (
-          <p class="font-mono text-[9px]" data-testid="doppel-briefing-cost">
+          <p class="font-mono text-[10px]" data-testid="doppel-briefing-cost">
             {line()}
           </p>
         )}

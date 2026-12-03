@@ -1,7 +1,7 @@
 //! Starting a fix: a fresh worktree on a `doppel/…` branch and a background
 //! harness session in it, started with the fix prompt.
 //!
-//! This runs in the backend so a fix Doppel decides on starts whether or
+//! This runs in the backend so a fix doppel decides on starts whether or
 //! not a window is listening. The session is an ordinary background session
 //! ([`crate::commands::terminal::spawn_background`]): tracked in
 //! `sessions.toml`, announced through the normal session-upsert event, a
@@ -40,7 +40,7 @@ const ERROR_CHARS: usize = 200;
 /// Who asked for the fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixOrigin {
-    /// Doppel, on its own (`fix = "auto"`). Every autonomy gate applies.
+    /// doppel, on its own (`fix = "auto"`). Every autonomy gate applies.
     Auto,
     /// The user clicked "Fix in a worktree".
     User,
@@ -123,13 +123,13 @@ pub(super) fn plan_fix(
     })
 }
 
-/// Why no fix starts for this project at all, not even on a click: Doppel
+/// Why no fix starts for this project at all, not even on a click: doppel
 /// or its fixes are switched off there. The inbox offers the button by the
 /// global settings; the project's own `[doppel]`, or the repository's, may
 /// switch fixes off on its own.
 pub(super) fn fixes_switched_off(cfg: &DoppelConfig) -> Option<&'static str> {
     if !cfg.enabled {
-        Some("Doppel is off for this project")
+        Some("doppel is off for this project")
     } else if cfg.fix == Autonomy::Off {
         Some("fixes are switched off for this project")
     } else {
@@ -137,7 +137,7 @@ pub(super) fn fixes_switched_off(cfg: &DoppelConfig) -> Option<&'static str> {
     }
 }
 
-/// Why Doppel may not start a fix for `item` on its own right now, beyond
+/// Why doppel may not start a fix for `item` on its own right now, beyond
 /// [`DoppelService::may_auto_fix`] (one in flight, two a day, nothing a
 /// stranger wrote). Checked again at dispatch time: the look that asked for
 /// the fix may be minutes old.
@@ -156,11 +156,11 @@ pub(super) fn auto_fix_refusal(
         return Some("item is not open");
     };
     if !cfg.enabled {
-        Some("Doppel is off")
+        Some("doppel is off")
     } else if cfg.fix != Autonomy::Auto {
         Some("fixes wait for a click")
     } else if ledger.paused || cfg.paused {
-        Some("Doppel is paused for this project")
+        Some("doppel is paused for this project")
     } else if backing_off {
         Some("the plan is nearly used up")
     } else if item.outside_input {
@@ -394,7 +394,7 @@ async fn start_fix<R: Runtime>(
 ) -> Result<(DoppelFixStarted, AgentKind, ActivityGuard<R>, bool), FixError> {
     crate::native_term::ensure_library().map_err(FixError::Refused)?;
     // The settings in force for this project (its own `[doppel]` and the
-    // repository's may only lower what Doppel does), and the user's own
+    // repository's may only lower what doppel does), and the user's own
     // harness flags.
     let (config, project_cfg) = {
         let state = app.state::<AppHandleState>();
@@ -422,6 +422,9 @@ async fn start_fix<R: Runtime>(
         if let Some(why) = auto_fix_refusal(cfg, &ledger, item_id, backing_off, now) {
             return Err(FixError::Refused(why.to_string()));
         }
+        if svc.budget_spent(&app.state::<AppHandleState>(), cfg) {
+            return Err(FixError::Refused("today's budget is spent".to_string()));
+        }
         if !svc.may_auto_fix(slug, item_id) {
             return Err(FixError::Refused(
                 "one fix is already running, or two ran today".to_string(),
@@ -446,7 +449,7 @@ async fn start_fix<R: Runtime>(
         path_strategy: None,
         path_pattern_override: None,
     };
-    // Nobody watches the progress of a worktree Doppel creates.
+    // Nobody watches the progress of a worktree doppel creates.
     let progress = Channel::new(|_| Ok(()));
     let created = worktree_create(
         app.clone(),
@@ -651,6 +654,7 @@ mod tests {
     #[test]
     fn doppel_starts_a_fix_on_its_own_only_when_every_gate_allows() {
         let auto = DoppelConfig {
+            enabled: true,
             fix: Autonomy::Auto,
             ..DoppelConfig::default()
         };
@@ -705,22 +709,23 @@ mod tests {
 
     #[test]
     fn no_fix_starts_where_fixes_are_switched_off_even_on_a_click() {
-        let ask = DoppelConfig::default();
+        let ask = DoppelConfig {
+            enabled: true,
+            ..DoppelConfig::default()
+        };
         assert_eq!(
             fixes_switched_off(&ask),
             None,
             "fix = ask: a click starts it"
         );
         let off = DoppelConfig {
+            enabled: true,
             fix: Autonomy::Off,
             ..DoppelConfig::default()
         };
         assert!(fixes_switched_off(&off).is_some());
-        let disabled = DoppelConfig {
-            enabled: false,
-            ..DoppelConfig::default()
-        };
-        assert!(fixes_switched_off(&disabled).is_some());
+        // Off until switched on: nothing starts by default.
+        assert!(fixes_switched_off(&DoppelConfig::default()).is_some());
     }
 
     #[test]

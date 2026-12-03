@@ -1,6 +1,6 @@
-//! Secret redaction for text Doppel keeps or hands to a model.
+//! Secret redaction for text doppel keeps or hands to a model.
 //!
-//! Doppel journals the prompts people type and the messages agents close
+//! doppel journals the prompts people type and the messages agents close
 //! with, writes down facts about how a project is run, reads commands out of
 //! session transcripts and excerpts of project files — and any of them may
 //! carry a credential someone pasted. All of it ends up in `doppel.db` and in
@@ -361,7 +361,7 @@ fn redact_segments(word: &str, delimiters: &[char]) -> String {
 /// package-registry and git credential stores, Docker's and `gh`'s login
 /// files, Terraform variables and state, kubeconfigs, `credentials*` and
 /// `secrets.*` data files, and anything under `.ssh/`, `.aws/`, `.kube/` or
-/// `.gnupg/`. Doppel never reads them into a prompt.
+/// `.gnupg/`. doppel never reads them into a prompt.
 ///
 /// `credentials*`, `secrets.*` and `kubeconfig*` name source files too
 /// (`secrets.rs`, `credentials.ts`); those are code, not credentials.

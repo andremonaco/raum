@@ -35,7 +35,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createEffect, createRoot, createSignal } from "solid-js";
 
 import { kindDisplayLabel } from "./agentKind";
-import { doppelBannerProject, openDoppelForProject } from "./doppel";
+import { doppelBannerProject, openDoppelInbox } from "./doppel";
 import {
   __resetGithubAttentionForTests,
   projectSlugForPath,
@@ -945,9 +945,9 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
     void invoke("notifications_focus_main").catch(() => {
       /* best-effort */
     });
-    // Doppel's banners name a project, not a session: they open its inbox.
+    // doppel's banners name a project, not a session: they open the chat, which speaks for every project.
     const doppelSlug = doppelBannerProject(sessionId);
-    if (doppelSlug) openDoppelForProject(doppelSlug);
+    if (doppelSlug) openDoppelInbox();
     else focusSession(sessionId);
   });
 

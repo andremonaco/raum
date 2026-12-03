@@ -1,6 +1,6 @@
 //! Dependency scouting: the research a developer rarely has time for.
 //!
-//! Doppel keeps an inventory of what a project depends on (read from its
+//! doppel keeps an inventory of what a project depends on (read from its
 //! manifests and lockfiles, no tool needed), works out which of those the
 //! code leans on most, and — a few per heartbeat, by tempo — sends a cheap
 //! research agent online for each one: what is new since the pinned
@@ -358,7 +358,7 @@ pub fn resolve(mut deps: Vec<Dep>, locks: &BTreeMap<(Ecosystem, String), String>
     deps
 }
 
-/// What Doppel remembers about scouting one dependency.
+/// What doppel remembers about scouting one dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ScoutState {

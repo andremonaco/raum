@@ -16,7 +16,7 @@
 //! only one harness ships. What differs per harness is not here at all: the
 //! headless entry point and the permissions an unattended run needs belong to
 //! the harness contract ([`crate::doppel::harness`], `gate_command` and
-//! `gate_flags`), the same one Doppel runs on. Supporting another harness is
+//! `gate_flags`), the same one doppel runs on. Supporting another harness is
 //! one more impl there and nothing here.
 //!
 //! The verdict travels in-band, for the same reason: no harness-specific

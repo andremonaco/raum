@@ -1,4 +1,4 @@
-//! Doppel — a per-project *gap ledger* kept by a cheap background observer.
+//! doppel — a per-project *gap ledger* kept by a cheap background observer.
 //!
 //! The observer is one of the user's own harnesses run headless on a cheap
 //! model (see [`headless`]). It never lists what sessions are already doing;
@@ -17,9 +17,9 @@
 //!   agent harness (command lines, read-only enforcement, output parsing,
 //!   usage) and the [`Capabilities`] callers consult instead of the kind.
 //! * [`headless`] — the shared run types and kind-keyed entry points.
-//! * [`secrets`] — redaction of credentials from everything Doppel stores
+//! * [`secrets`] — redaction of credentials from everything doppel stores
 //!   or sends to a model, and the files it never reads.
-//! * [`activity`] — what Doppel is doing right now, per project.
+//! * [`activity`] — what doppel is doing right now, per project.
 //!
 //! Everything here is synchronous and free of Tauri types; the scheduling
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
@@ -38,8 +38,9 @@ pub mod secrets;
 pub mod sources;
 pub mod store;
 pub mod tempo;
+pub mod trust;
 
-/// Names of the watches Doppel knows. A standing instruction may switch any
+/// Names of the watches doppel knows. A standing instruction may switch any
 /// of them off; the collectors live in `src-tauri` (they shell out to `gh`
 /// and audit tools).
 pub const WATCHES: &[&str] = &[
@@ -74,7 +75,7 @@ pub const WATCH_AUDIT: &str = "audit";
 pub const WATCH_DEPLOYMENTS: &str = "deployments";
 /// Operate — newly opened issues.
 pub const WATCH_ISSUES: &str = "issues";
-/// Operate — probes Doppel learned to run against the project's own
+/// Operate — probes doppel learned to run against the project's own
 /// infrastructure (`fly status`, `kubectl get pods`, a health URL, …).
 pub const WATCH_OPERATIONS: &str = "operations";
 /// Plan — what cheap research scouts found about the project's
@@ -82,7 +83,7 @@ pub const WATCH_OPERATIONS: &str = "operations";
 /// re-implements by hand, abandoned packages and better alternatives.
 pub const WATCH_DEPENDENCIES: &str = "dependencies";
 
-/// Watches Doppel never switches off on its own, however often their
+/// Watches doppel never switches off on its own, however often their
 /// reports go unanswered: a vulnerability, a red build, a failing deployment
 /// or a failing health check is not something to stop mentioning because the
 /// user was busy, and what sessions leave undone is the core of the job. The
@@ -161,4 +162,5 @@ pub use prompt::{
 };
 pub use secrets::{REDACTED, is_secret_path, redact_text};
 pub use store::DoppelStore;
-pub use tempo::{Activity, Tempo, budget_share};
+pub use tempo::{Activity, Pace, Tempo, budget_share};
+pub use trust::{Capability, PermissionOffer, permission_offers};

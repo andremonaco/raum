@@ -1,4 +1,4 @@
-//! What Doppel is doing right now, per project: the heartbeat polling its
+//! What doppel is doing right now, per project: the heartbeat polling its
 //! watches, a look, a study, an investigation, a fix being started. Several
 //! can run at once in one project (a scout beside an investigation).
 //!

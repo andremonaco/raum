@@ -1,4 +1,4 @@
-//! Doppel's watches: cheap, model-free collectors that turn connected
+//! doppel's watches: cheap, model-free collectors that turn connected
 //! services into [`Fact`]s on every heartbeat.
 //!
 //! Together with the session journal and the ideas look they cover the
@@ -93,7 +93,7 @@ pub struct WatchReport {
     pub collected: Vec<String>,
     /// Watches that were meant to run and could not, with the reason in
     /// words for the user. "Nothing to report" must never be said about
-    /// something Doppel could not see.
+    /// something doppel could not see.
     pub blind: Vec<(String, String)>,
     /// Standing facts: reconciled against the ledger, cleared when gone.
     pub facts: Vec<Fact>,
@@ -156,7 +156,7 @@ impl Polled {
 /// lockfile). `Err`: it could not be read, and why, for the user.
 type PollFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Polled>, String>> + Send + 'a>>;
 
-/// A built-in source Doppel polls on the heartbeat.
+/// A built-in source doppel polls on the heartbeat.
 pub struct PolledSource {
     pub id: &'static str,
     poll: for<'a> fn(&'a Path) -> PollFuture<'a>,
@@ -199,7 +199,7 @@ fn needs_github(id: &str) -> bool {
     builtin_source(id).is_some_and(|s| s.feed == Feed::Github)
 }
 
-/// Pull requests on the branches Doppel's fixes were started on, open or
+/// Pull requests on the branches doppel's fixes were started on, open or
 /// not, as `(branch, pull request)`. `branches` are the ones the ledger
 /// recorded, whatever their prefix (`ada/doppel/…`); a branch under
 /// `doppel/` still counts, for fixes started before branches were recorded.
@@ -771,7 +771,7 @@ fn ok_json(out: Result<gh::GhOut, String>) -> Option<Value> {
 
 /// A successful `gh` call, or why it failed in GitHub's own words
 /// ("Dependabot alerts are disabled for this repository. (HTTP 403)"),
-/// clipped. Shown to the user as what Doppel could not see; never to a
+/// clipped. Shown to the user as what doppel could not see; never to a
 /// model.
 fn gh_ok(out: Result<gh::GhOut, String>) -> Result<gh::GhOut, String> {
     let out = out.map_err(|e| clip_reason(&e))?;
@@ -1244,7 +1244,7 @@ fn bump_of(title: &str) -> Option<Bump> {
     })
 }
 
-/// A Dependabot PR Doppel may merge under `policy`: not a draft, mergeable,
+/// A Dependabot PR doppel may merge under `policy`: not a draft, mergeable,
 /// every check green, and a version bump within the allowed range.
 pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
     pr.checks == Checks::Green && mergeable_dependabot_bump(pr, policy)
@@ -1331,7 +1331,7 @@ mod tests {
             {"number": 9, "url": "u3", "state": "OPEN", "headRefName": "feat/other",
              "statusCheckRollup": []},
             // A fix started under a username prefix: only its recorded
-            // branch makes it Doppel's.
+            // branch makes it doppel's.
             {"number": 414, "url": "u4", "state": "MERGED",
              "headRefName": "ada/doppel/fix-it-cd34ef-00ff",
              "statusCheckRollup": [{"conclusion": "SUCCESS"}]},

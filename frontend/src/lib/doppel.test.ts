@@ -61,22 +61,16 @@ import {
   fetchDoppelBriefing,
   markDoppelFirstLookStarted,
   markDoppelIntroRead,
-  openDoppelGlance,
   openDoppelInbox,
   setDoppelPresence,
   type DoppelSource,
   doppelBannerProject,
   doppelConsentRequests,
-  doppelIgnoredLabel,
-  openDoppelForProject,
   setDoppelSourceConsent,
-  setDoppelSourceMuted,
   type DoppelActivity,
   doppelActivities,
   doppelActivity,
   doppelActivityMood,
-  doppelDispatchLine,
-  doppelDispatches,
   doppelElapsed,
   type DoppelFact,
   doppelFactGroups,
@@ -86,8 +80,14 @@ import {
   refreshDoppel,
   type DoppelProjectConfig,
   type DoppelSettings,
+  type DoppelProbe,
+  doppelClock,
+  doppelDay,
+  doppelEntrySide,
+  doppelTimeline,
+  DOPPEL_CAPABILITY_LABEL,
+  setDoppelPermission,
 } from "./doppel";
-import { setActiveProjectSlug } from "../stores/projectStore";
 import {
   NOW,
   doppelActivityFixture as activity,
@@ -210,7 +210,7 @@ describe("fixDoppelItem", () => {
     }
     expect(s.detail).toHaveLength(0);
     // The claim is fetched right away, so the dock shows the session with
-    // Doppel's mark; the worktree lists follow the backend's own event.
+    // doppel's mark; the worktree lists follow the backend's own event.
     expect(invoke).toHaveBeenCalledWith("doppel_get", { projectSlug: "p" });
   });
 
@@ -283,7 +283,7 @@ describe("presence and status", () => {
     expect(doppelPresence(view({ paused: true }))).toBe("paused");
     expect(doppelPresence(view({ running: true }))).toBe("thinking");
     expect(doppelPresence(view({ researching: ["ab12cd"] }))).toBe("thinking");
-    // Doppel being busy must not hide that it has something for you.
+    // doppel being busy must not hide that it has something for you.
     expect(doppelPresence(view({ unseen: 2, running: true }))).toBe("attention");
   });
 
@@ -321,7 +321,7 @@ describe("presence and status", () => {
   });
 });
 
-describe("what Doppel is doing", () => {
+describe("what doppel is doing", () => {
   it("picks one activity by importance, the longest-running among equals", () => {
     const pick = (...list: DoppelActivity[]) => doppelActivity(view({ activity: list }))?.kind;
     expect(pick()).toBeUndefined();
@@ -389,91 +389,10 @@ describe("what Doppel is doing", () => {
     // Among equals the active project's comes first.
     const alsoHere = view({ projectSlug: "a", activity: [activity("studying")] });
     expect(doppelOverview([there, alsoHere], "a").activity?.projectSlug).toBe("a");
-    // Said on a line of its own, the status line leaves it out — but only
-    // when it is the active project's, which is the one the line is about.
-    expect(doppelOverview([alsoHere], "a", { activityApart: true }).line).toBe("all quiet");
-    expect(doppelOverview([here, there], "a", { activityApart: true }).line).toBe("checking…");
-  });
-
-  it("lists what it set going: sessions it started and investigations under way", () => {
-    const v = view({
-      items: [
-        item({
-          id: "work11",
-          title: "Working",
-          status: "claimed",
-          claimedBy: "s1",
-          dispatched: true,
-          dispatchedAtMs: NOW - 1000,
-          fixBranch: "doppel/work",
-          dispatchAuto: true,
-        }),
-        item({
-          id: "land11",
-          title: "Landed",
-          status: "landed",
-          claimedBy: "s2",
-          dispatched: true,
-          dispatchedAtMs: NOW - 9000,
-        }),
-        item({ id: "mine11", title: "Mine", status: "claimed", claimedBy: "s3" }),
-        item({ id: "open11", title: "Being investigated" }),
-      ],
-      closed: [
-        item({
-          id: "pr1111",
-          title: "Opened a PR",
-          status: "done",
-          claimedBy: "s4",
-          dispatched: true,
-          dispatchedAtMs: NOW - 5000,
-          pr: { number: 7, url: "https://x/7", state: "open", checks: "green" },
-        }),
-        item({
-          id: "merged",
-          status: "done",
-          claimedBy: "s5",
-          dispatched: true,
-          pr: { number: 8, url: "https://x/8", state: "merged", checks: "green" },
-        }),
-      ],
-      activity: [
-        activity("researching", { itemId: "open11", auto: true, startedAtMs: NOW - 2000 }),
-        activity("ideas", { startedAtMs: NOW - 500 }),
-        activity("looking"),
-      ],
-    });
-    const list = doppelDispatches(v);
-    // Running first (newest first), then what waits on a result.
-    expect(list.map((d) => d.item?.id ?? d.activity?.kind)).toEqual([
-      "ideas",
-      "work11",
-      "open11",
-      "pr1111",
-      "land11",
-    ]);
-    expect(list.map((d) => d.auto)).toEqual([false, true, true, false, false]);
-    expect(list.map(doppelDispatchLine)).toEqual([
-      { title: "Ideas for this project", where: "investigating", state: null },
-      { title: "Working", where: "doppel/work", state: "working" },
-      { title: "Being investigated", where: "investigating", state: null },
-      { title: "Opened a PR", where: null, state: "PR #7" },
-      { title: "Landed", where: null, state: "finished — checking the result" },
-    ]);
-    // An older backend's investigations are listed too.
-    expect(doppelDispatches(view({ researching: [""] }))).toEqual([
-      {
-        kind: "research",
-        activity: { kind: "ideas", auto: false, startedAtMs: 0 },
-        item: undefined,
-        auto: false,
-        startedAtMs: 0,
-      },
-    ]);
   });
 });
 
-describe("one Doppel for every project", () => {
+describe("one doppel for every project", () => {
   it("lets the face speak for projects that are not on screen", () => {
     const here = view({ projectSlug: "a" });
     const busy = view({ projectSlug: "b", running: true });
@@ -579,6 +498,37 @@ describe("one Doppel for every project", () => {
     ).toBe("all quiet · holding back (plan 91% used)");
   });
 
+  it("says in the line when it is holding back because today's budget is spent", () => {
+    const spent = view({
+      projectSlug: "a",
+      budgetSpent: true,
+      backingOff: true,
+      planUsedPercent: 91,
+    });
+    // The budget wins over the plan: it is what stops doppel.
+    expect(doppelOverview([spent], "a").line).toBe(
+      "all quiet · holding back (today's budget is spent)",
+    );
+    // The budget is shared by every project: spent in one, said for all.
+    expect(
+      doppelOverview([view({ projectSlug: "a" }), { ...spent, projectSlug: "b" }], "a").line,
+    ).toBe("all quiet · holding back (today's budget is spent)");
+    // Holding back wins over what it cannot see.
+    expect(
+      doppelOverview(
+        [view({ projectSlug: "a", blind: { ci: "rate-limited" }, budgetSpent: true })],
+        "a",
+      ).line,
+    ).toBe("all quiet · holding back (today's budget is spent)");
+    // A project doppel is off for says nothing.
+    expect(
+      doppelOverview(
+        [view({ projectSlug: "a" }), view({ projectSlug: "b", enabled: false, budgetSpent: true })],
+        "a",
+      ).line,
+    ).toBe("all quiet");
+  });
+
   it("is off only when it is off everywhere", () => {
     expect(doppelOverview([], "a")).toMatchObject({ presence: "off", line: "off" });
     expect(doppelOverview([view({ enabled: false })], "p").presence).toBe("off");
@@ -600,8 +550,9 @@ describe("lifecycle stages", () => {
 });
 
 describe("doppelUsage", () => {
-  it("shows checks, research, investigations, tokens and cost of Doppel's own runs", () => {
-    expect(doppelUsage(view())).toBe("0/40 checks today");
+  it("says only what doppel used, in the terms its budget is set in", () => {
+    expect(doppelUsage(view())).toBe("no usage yet today");
+    // Dollars where a harness prices its runs; counts of runs are not said.
     expect(
       doppelUsage(
         view({
@@ -613,18 +564,92 @@ describe("doppelUsage", () => {
           costTodayUsd: 0.412,
         }),
       ),
-    ).toBe("12/40 checks · 3 researched · 2/6 investigations · 1.3M tokens · $0.41 today");
-    expect(doppelUsage(view({ runsToday: 1, dispatchedTokensToday: 2_400_000 }))).toBe(
-      "1/40 checks · 2.4M in sessions it started today",
+    ).toBe("$0.41 today");
+    expect(doppelUsage(view({ tokensToday: 950, costTodayUsd: 0.004 }))).toBe("$<0.01 today");
+    // The spend across every project, when it is more than this one's cost.
+    expect(doppelUsage(view({ spentTodayUsd: 0.17, costTodayUsd: 0.05 }))).toBe("$0.17 today");
+    // The share of the plan on a subscription.
+    expect(doppelUsage(view({ planUsedPercent: 37 }))).toBe("plan 37% used");
+    expect(doppelUsage(view({ spentTodayUsd: 0.17, planUsedPercent: 37 }))).toBe(
+      "$0.17 today · plan 37% used",
     );
-    // What a harness last said about the plan, and when Doppel steps aside.
-    expect(doppelUsage(view({ planUsedPercent: 29 }))).toBe("0/40 checks today · plan 29% used");
+    expect(doppelUsage(view({ planUsedPercent: 0 }))).toBe("plan 0% used");
+  });
+
+  it("falls back to tokens only when neither dollars nor the plan are known", () => {
+    expect(doppelUsage(view({ tokensToday: 950 }))).toBe("950 tokens today");
+    expect(
+      doppelUsage(
+        view({
+          tokensToday: 84_000,
+          strongTokensToday: 1_260_000,
+          dispatchedTokensToday: 2_400_000,
+        }),
+      ),
+    ).toBe("3.7M tokens today");
+    expect(doppelUsage(view({ tokensToday: 84_000, planUsedPercent: 12 }))).toBe("plan 12% used");
+    expect(doppelUsage(view({ tokensToday: 84_000, costTodayUsd: 0.2 }))).toBe("$0.20 today");
+  });
+
+  it("shows the day's spend against a budget, and says when it is spent", () => {
+    // With a budget, the spend across every project replaces this one's cost.
+    expect(
+      doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 1.234, costTodayUsd: 0.4 })),
+    ).toBe("$1.23 of $5.00 today");
+    expect(doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 0.42 }))).toBe(
+      "$0.42 of $5.00 today",
+    );
+    expect(doppelUsage(view({ dailyBudgetCents: 250, spentTodayUsd: 0.004 }))).toBe(
+      "$<0.01 of $2.50 today",
+    );
+    expect(doppelUsage(view({ dailyBudgetCents: 250 }))).toBe("$0.00 of $2.50 today");
+    expect(
+      doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 1, planUsedPercent: 37 })),
+    ).toBe("$1.00 of $5.00 today · plan 37% used");
+    // Spent wins over the plan: it is the reason doppel holds back.
+    expect(
+      doppelUsage(
+        view({
+          dailyBudgetCents: 200,
+          spentTodayUsd: 2.1,
+          budgetSpent: true,
+          backingOff: true,
+          planUsedPercent: 91,
+        }),
+      ),
+    ).toBe("holding back — today's budget is spent · $2.10 of $2.00 today · plan 91% used");
+  });
+
+  it("says when it holds back because the plan is nearly used", () => {
     expect(doppelUsage(view({ planUsedPercent: 91, backingOff: true }))).toBe(
-      "holding back — your plan is 91% used · 0/40 checks today",
+      "holding back · plan 91% used",
     );
-    expect(doppelUsage(view({ runsToday: 1, tokensToday: 950, costTodayUsd: 0.004 }))).toBe(
-      "1/40 checks · 950 tokens · $<0.01 today",
+    expect(doppelUsage(view({ backingOff: true }))).toBe("holding back · no usage yet today");
+  });
+
+  it("says how it paces itself with what is left of the budget", () => {
+    const budget = { dailyBudgetCents: 500 } as const;
+    expect(doppelUsage(view({ ...budget, spentTodayUsd: 1, pace: "full" }))).toBe(
+      "$1.00 of $5.00 today",
     );
+    expect(doppelUsage(view({ ...budget, spentTodayUsd: 2.6, pace: "saving" }))).toBe(
+      "going easy — half the budget is used · $2.60 of $5.00 today",
+    );
+    expect(doppelUsage(view({ ...budget, spentTodayUsd: 4.4, pace: "low" }))).toBe(
+      "only what is urgent — little budget left · $4.40 of $5.00 today",
+    );
+    // Holding back says more than the pace: it is why nothing runs.
+    expect(
+      doppelUsage(view({ ...budget, spentTodayUsd: 5, pace: "spent", budgetSpent: true })),
+    ).toBe("holding back — today's budget is spent · $5.00 of $5.00 today");
+    expect(doppelUsage(view({ pace: "low", backingOff: true, planUsedPercent: 92 }))).toBe(
+      "holding back · plan 92% used",
+    );
+    expect(doppelUsage(view({ pace: "saving", backingOff: true }))).toBe(
+      "holding back · no usage yet today",
+    );
+    // "spent" without the flag adds nothing of its own.
+    expect(doppelUsage(view({ pace: "spent" }))).toBe("no usage yet today");
   });
 });
 
@@ -658,10 +683,16 @@ describe("text helpers", () => {
   });
 
   it("explains why something did not start in plain words", () => {
-    expect(doppelSkipLabel("daily_cap")).toContain("budget");
+    // The run cap is not the dollar budget: each says which it is.
+    expect(doppelSkipLabel("daily_cap")).toBe("today's runs for this project are used up");
+    expect(doppelSkipLabel("budget_spent")).toBe(
+      "today's budget is spent, so doppel is holding back — change it in Settings → doppel",
+    );
     expect(doppelSkipLabel("no_harness")).toContain("Claude Code");
     expect(doppelSkipLabel("already_running")).toContain("try again");
     expect(doppelSkipLabel("plan_nearly_used")).toContain("holding back");
+    // Pacing is not holding back: it saves the rest of the budget for later.
+    expect(doppelSkipLabel("saving_budget")).toBe("saving what is left of your budget");
   });
 });
 
@@ -781,10 +812,10 @@ describe("one recommended action per card", () => {
       "investigate",
     );
     expect(doppelRecommendation(item({ recommended: "research" }), v)).toBe(
-      "Doppel recommends investigating this",
+      "doppel recommends investigating this",
     );
     expect(doppelRecommendation(item({ recommended: "fix" }), v)).toBe(
-      "Doppel recommends fixing this",
+      "doppel recommends fixing this",
     );
     expect(doppelRecommendation(item(), v)).toBeNull();
     const off = view({ settings: { ...v.settings, research: "off" } });
@@ -853,7 +884,7 @@ describe("what arrives", () => {
     expect(doppelToastworthy(item())).toBe(false);
   });
 
-  it("finds new cards and Doppel's answers since the last look, not restored ones", () => {
+  it("finds new cards and doppel's answers since the last look, not restored ones", () => {
     const before = doppelSnapshot(
       view({
         closed: [item({ id: "old111", status: "dismissed", kind: "risk" })],
@@ -892,7 +923,7 @@ describe("what arrives", () => {
     expect(doppelArrivals(before, dismissed).handled).toEqual([]);
   });
 
-  it("puts the most pressing card on the toast, else Doppel's latest answer", () => {
+  it("puts the most pressing card on the toast, else doppel's latest answer", () => {
     const a = view({ projectSlug: "a" });
     const b = view({ projectSlug: "b" });
     const review = item({ id: "r", watch: "pull_requests", createdAtMs: 3 });
@@ -914,13 +945,15 @@ describe("what arrives", () => {
     expect(doppelToastPick([], "p")).toBeNull();
   });
 
-  it("runs a card's recommended action from outside the inbox", async () => {
+  it("runs a card's recommended action from outside the chat", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
       if (cmd === "doppel_research") throw "daily_cap";
       return null;
     });
     const args = { slug: "p", rootPath: "/repo", view: view(), item: item() };
-    expect(await performDoppelAction("investigate", args)).toContain("budget");
+    expect(await performDoppelAction("investigate", args)).toBe(
+      "today's runs for this project are used up",
+    );
     const s = spawns();
     expect(await performDoppelAction("start", args)).toBeNull();
     s.stop();
@@ -940,8 +973,8 @@ describe("what arrives", () => {
   });
 });
 
-describe("sessions Doppel started", () => {
-  it("are found by their session id, open or closed, only when Doppel dispatched them", () => {
+describe("sessions doppel started", () => {
+  it("are found by their session id, open or closed, only when doppel dispatched them", () => {
     __setDoppelViewForTests(
       view({
         items: [
@@ -955,7 +988,7 @@ describe("sessions Doppel started", () => {
     );
     expect(doppelItemForSession("raum-codex-1")?.item.id).toBe("aaaaaa");
     expect(doppelItemForSession("raum-codex-3")).toMatchObject({ slug: "p" });
-    // Claimed by a session the user started on their own: not Doppel's.
+    // Claimed by a session the user started on their own: not doppel's.
     expect(doppelItemForSession("raum-claude-2")).toBeUndefined();
     expect(doppelItemForSession(undefined)).toBeUndefined();
   });
@@ -1120,18 +1153,16 @@ describe("the face", () => {
     expect(doppelMood("idle")).toBe("idle");
   });
 
-  it("opens on the glance from the face, on the inbox from everywhere else", () => {
-    openDoppelGlance();
-    expect(doppelInbox()).toEqual({
-      open: true,
-      mode: "glance",
-      focusComposer: false,
-      scope: "project",
-    });
+  it("opens the chat, with the cursor in the message box when asked", () => {
+    openDoppelInbox();
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
     openDoppelInbox({ focusComposer: true });
-    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", focusComposer: true });
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: true });
+    // Each opening says it all: nothing carries over from the one before.
+    openDoppelInbox();
+    expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
     closeDoppelInbox();
-    expect(doppelInbox().open).toBe(false);
+    expect(doppelInbox()).toEqual({ open: false, focusComposer: false });
   });
 
   it("picks the single most important open card across projects", () => {
@@ -1249,7 +1280,7 @@ describe("while you were away", () => {
       merged: [
         // The fix behind h1: already counted as its card.
         { projectSlug: "p", number: 412, url: "https://x/412", title: "Bump tauri" },
-        // A Dependabot bump Doppel merged itself.
+        // A Dependabot bump doppel merged itself.
         { projectSlug: "p", number: 77, url: "https://x/77", title: "Bump serde to 1.0.220" },
       ],
     });
@@ -1372,15 +1403,7 @@ describe("custom watches, routines and project settings", () => {
     expect(doppelPresence(view({ projectConfig: cfg({}) }))).toBe("idle");
   });
 
-  it("labels the settings the repository could not override", () => {
-    expect(doppelIgnoredLabel("research")).toBe("investigate more freely");
-    expect(doppelIgnoredLabel("claude-code")).toBe("choose the Claude Code model");
-    expect(doppelIgnoredLabel("watches.lint")).toContain("add the watch “lint”");
-    expect(doppelIgnoredLabel("routines.weekly")).toContain("add the routine “weekly”");
-    expect(doppelIgnoredLabel("something_new")).toBe("something new");
-  });
-
-  it("answers consent and mutes through the backend, and says why when it cannot", async () => {
+  it("answers consent through the backend, and says why when it cannot", async () => {
     expect(await setDoppelSourceConsent("p", source(), true)).toBeNull();
     expect(invoke).toHaveBeenCalledWith("doppel_source_consent", {
       projectSlug: "p",
@@ -1388,31 +1411,233 @@ describe("custom watches, routines and project settings", () => {
       consentHash: "migrations-definition",
       allow: true,
     });
-    expect(await setDoppelSourceMuted("p", "routine.weekly", true)).toBeNull();
-    expect(invoke).toHaveBeenCalledWith("doppel_source_set_muted", {
-      projectSlug: "p",
-      id: "routine.weekly",
-      muted: true,
-    });
+    expect(await setDoppelSourceConsent("p", source({ consentHash: undefined }), false)).toBe(
+      "could not identify the definition to allow",
+    );
     invoke.mockImplementation(async () => {
       throw "project.toml does not parse, so it was left alone";
     });
-    expect(await setDoppelSourceMuted("p", "x", false)).toBe(
+    expect(await setDoppelSourceConsent("p", source(), false)).toBe(
       "project.toml does not parse, so it was left alone",
     );
   });
 });
 
-describe("Doppel's OS banners", () => {
-  it("name a project, and a click opens that project's inbox", () => {
+describe("what doppel may do on its own", () => {
+  it("answers its question through the backend", async () => {
+    expect(await setDoppelPermission("p", "fix", "auto")).toBeNull();
+    expect(await setDoppelPermission("q", "research", "keep_asking")).toBeNull();
+    expect(invoke.mock.calls).toEqual([
+      ["doppel_permission_set", { projectSlug: "p", capability: "fix", answer: "auto" }],
+      [
+        "doppel_permission_set",
+        { projectSlug: "q", capability: "research", answer: "keep_asking" },
+      ],
+    ]);
+  });
+
+  it("says why it could not", async () => {
+    invoke.mockImplementation(async () => {
+      throw "project.toml does not parse, so it was left alone";
+    });
+    expect(await setDoppelPermission("p", "fix", "auto")).toBe(
+      "project.toml does not parse, so it was left alone",
+    );
+    invoke.mockImplementation(async () => {
+      throw { code: 500 };
+    });
+    expect(await setDoppelPermission("p", "fix", "auto")).toBe("could not change that");
+  });
+
+  it("names every capability in words that fit “may I … on my own?” and “it may …”", () => {
+    expect(DOPPEL_CAPABILITY_LABEL).toEqual({
+      research: "start investigations",
+      fix: "start fixes in a new worktree",
+      observe: "run the read-only health checks it proposes",
+    });
+  });
+});
+
+describe("doppel's OS banners", () => {
+  it("name a project where other banners name a session", () => {
     expect(doppelBannerProject("doppel:alpha")).toBe("alpha");
     expect(doppelBannerProject("doppel:")).toBeNull();
     expect(doppelBannerProject("raum-codex-1")).toBeNull();
-    setActiveProjectSlug("alpha");
-    openDoppelForProject("alpha");
-    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", scope: "project" });
-    // Another project's banner shows every project rather than switching.
-    openDoppelForProject("beta");
-    expect(doppelInbox()).toMatchObject({ open: true, mode: "inbox", scope: "all" });
+  });
+});
+
+describe("the conversation", () => {
+  const probe = (id: string, status: DoppelProbe["status"]): DoppelProbe => ({
+    id,
+    command: `check ${id}`,
+    purpose: "",
+    status,
+    createdAtMs: 1,
+    lastRunMs: 0,
+    lastOutput: "",
+  });
+
+  it("is in time order: messages, cards where they were raised, closed items where they closed", () => {
+    const v = view({
+      thread: [
+        { seq: 1, atMs: NOW - 5000, role: "user", text: "Anything?" },
+        { seq: 2, atMs: NOW - 4000, role: "doppel", text: "Looking." },
+        { seq: 3, atMs: NOW - 1000, role: "doppel", text: "Done." },
+      ],
+      // Raised before the last message, touched after it: shown where raised.
+      items: [item({ id: "card11", createdAtMs: NOW - 3000, updatedAtMs: NOW })],
+      // Raised long ago, closed in between: shown where it closed.
+      closed: [
+        item({ id: "gone11", status: "done", createdAtMs: NOW - 9000, updatedAtMs: NOW - 2000 }),
+      ],
+    });
+    const t = doppelTimeline([v]);
+    expect(t.map((e) => e.key)).toEqual(["p:m:1", "p:m:2", "p:i:card11", "p:i:gone11", "p:m:3"]);
+    expect(t.map((e) => e.atMs)).toEqual([
+      NOW - 5000,
+      NOW - 4000,
+      NOW - 3000,
+      NOW - 2000,
+      NOW - 1000,
+    ]);
+    expect(t.map((e) => e.kind)).toEqual(["message", "message", "card", "closed", "message"]);
+    // Cards are doppel speaking; a closed item is a note between the bubbles.
+    expect(t.map(doppelEntrySide)).toEqual(["user", "doppel", "doppel", "event", "doppel"]);
+  });
+
+  it("keeps the thread's order among messages sent at the same moment", () => {
+    const t = doppelTimeline([
+      view({
+        thread: [
+          { seq: 7, atMs: NOW, role: "doppel", text: "Second." },
+          { seq: 6, atMs: NOW, role: "user", text: "First." },
+        ],
+      }),
+    ]);
+    expect(t.map((e) => e.key)).toEqual(["p:m:6", "p:m:7"]);
+  });
+
+  it("interleaves every project's conversation by time", () => {
+    const a = view({
+      projectSlug: "a",
+      thread: [{ seq: 1, atMs: NOW - 1000, role: "doppel", text: "From a." }],
+    });
+    const b = view({
+      projectSlug: "b",
+      items: [item({ id: "bcard1", createdAtMs: NOW - 2000 })],
+      thread: [{ seq: 1, atMs: NOW, role: "doppel", text: "From b." }],
+    });
+    const t = doppelTimeline([a, b]);
+    expect(t.map((e) => e.key)).toEqual(["b:i:bcard1", "a:m:1", "b:m:1"]);
+    expect(t.map((e) => e.slug)).toEqual(["b", "a", "b"]);
+  });
+
+  it("leaves out the thread's “New: …” line for a card it shows, and only that", () => {
+    const v = view({
+      items: [item({ id: "card11", title: "CI is red", createdAtMs: NOW - 2000 })],
+      closed: [item({ id: "gone11", status: "dismissed", updatedAtMs: NOW - 100 })],
+      thread: [
+        { seq: 1, atMs: NOW - 2000, role: "event", text: "New: CI is red", itemId: "card11" },
+        { seq: 2, atMs: NOW - 1500, role: "event", text: "New: Old thing", itemId: "gone11" },
+        // A card no longer shown (pruned): its line is all that is left of it.
+        { seq: 3, atMs: NOW - 1200, role: "event", text: "New: Pruned", itemId: "pruned" },
+        // Not an announcement.
+        { seq: 4, atMs: NOW - 1000, role: "event", text: "Claimed: CI is red", itemId: "card11" },
+        // doppel's own words about the card are kept.
+        { seq: 5, atMs: NOW - 900, role: "doppel", text: "New: a finding", itemId: "card11" },
+      ],
+    });
+    const seqs = doppelTimeline([v]).flatMap((e) => (e.kind === "message" ? [e.message.seq] : []));
+    expect(seqs).toEqual([3, 4, 5]);
+  });
+
+  it("puts what waits for an answer last: health checks, then what the repository asks to run", () => {
+    const a = view({
+      projectSlug: "a",
+      sources: [source()],
+      knowledge: {
+        facts: [],
+        lastStudyMs: 0,
+        probes: [probe("p1", "proposed"), probe("p2", "allowed"), probe("p3", "denied")],
+      },
+      // Even after something newer.
+      thread: [{ seq: 1, atMs: NOW + 60_000, role: "doppel", text: "Later." }],
+    });
+    const b = view({
+      projectSlug: "b",
+      items: [item({ createdAtMs: NOW })],
+      knowledge: { facts: [], lastStudyMs: 0, probes: [probe("p4", "proposed")] },
+    });
+    const t = doppelTimeline([a, b]);
+    expect(t.map((e) => e.key)).toEqual([
+      "b:i:ab12cd",
+      "a:m:1",
+      "a:p:p1",
+      "b:p:p4",
+      "a:c:custom.migrations",
+    ]);
+    expect(t.slice(2).map(doppelEntrySide)).toEqual(["doppel", "doppel", "doppel"]);
+    // An allowed watch asks nothing; only the proposed health check does.
+    expect(
+      doppelTimeline([
+        view({ sources: [source({ status: "active" })], knowledge: a.knowledge }),
+      ]).map((e) => e.key),
+    ).toEqual(["p:p:p1"]);
+  });
+
+  it("asks whether it may do something on its own among the questions, before the repository's", () => {
+    const a = view({
+      projectSlug: "a",
+      sources: [source()],
+      knowledge: { facts: [], lastStudyMs: 0, probes: [probe("p1", "proposed")] },
+      permissionOffers: [
+        { capability: "research", times: 4 },
+        { capability: "fix", times: 3 },
+      ],
+      thread: [{ seq: 1, atMs: NOW, role: "doppel", text: "Hello." }],
+    });
+    const b = view({ projectSlug: "b", permissionOffers: [{ capability: "observe", times: 5 }] });
+    const t = doppelTimeline([a, b]);
+    expect(t.map((e) => e.key)).toEqual([
+      "a:m:1",
+      "a:p:p1",
+      "a:o:research",
+      "a:o:fix",
+      "b:o:observe",
+      "a:c:custom.migrations",
+    ]);
+    const offers = t.flatMap((e) => (e.kind === "offer" ? [e] : []));
+    expect(offers.map((e) => [e.slug, e.offer.capability, e.offer.times])).toEqual([
+      ["a", "research", 4],
+      ["a", "fix", 3],
+      ["b", "observe", 5],
+    ]);
+    // A question waits for an answer: it stays at the end, whatever comes later.
+    expect(offers.every((e) => e.atMs === Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(offers.map(doppelEntrySide)).toEqual(["doppel", "doppel", "doppel"]);
+    // Nothing is asked that the backend does not offer (once answered, it stops).
+    expect(doppelTimeline([view()])).toEqual([]);
+  });
+
+  it("says the time of a message on the clock", () => {
+    expect(doppelClock(new Date(2026, 11, 3, 9, 5).getTime())).toBe("09:05");
+    expect(doppelClock(new Date(2026, 11, 3, 23, 59, 59).getTime())).toBe("23:59");
+    expect(doppelClock(new Date(2026, 11, 3, 0, 0).getTime())).toBe("00:00");
+  });
+
+  it("names the day by the calendar: today, yesterday, else the date", () => {
+    const now = new Date(2026, 11, 3, 0, 30).getTime(); // Thu 3 Dec 2026, just after midnight
+    expect(doppelDay(new Date(2026, 11, 3, 0, 0).getTime(), now)).toBe("Today");
+    // An hour ago, but the day before.
+    expect(doppelDay(new Date(2026, 11, 2, 23, 30).getTime(), now)).toBe("Yesterday");
+    expect(doppelDay(new Date(2026, 11, 1, 12, 0).getTime(), now)).toBe("Tue 1 Dec");
+    // Another year says which.
+    expect(doppelDay(new Date(2025, 11, 31, 12, 0).getTime(), now)).toBe("Wed 31 Dec 2025");
+    // A clock running ahead is still today.
+    expect(doppelDay(now + 3 * 86_400_000, now)).toBe("Today");
+    // Two calendar days, also across a daylight saving change (a 23 h day).
+    expect(
+      doppelDay(new Date(2026, 2, 28, 23, 0).getTime(), new Date(2026, 2, 30, 0, 30).getTime()),
+    ).toBe("Sat 28 Mar");
   });
 });

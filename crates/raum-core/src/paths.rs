@@ -91,7 +91,7 @@ pub fn terminal_snapshots_dir() -> PathBuf {
     state_dir().join("terminal-snapshots")
 }
 
-/// Doppel (background observer) state: `doppel.db` (ledgers, journals,
+/// doppel (background observer) state: `doppel.db` (ledgers, journals,
 /// threads) plus one sub-directory per project for run scratch space. See
 /// `crate::doppel::store`.
 pub fn doppel_dir() -> PathBuf {

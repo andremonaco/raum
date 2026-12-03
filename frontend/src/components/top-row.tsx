@@ -1155,7 +1155,7 @@ export const TopRow: Component = () => {
           </Scrollable>
         </div>
 
-        {/* RIGHT — broadcast status, Doppel (app handles), spawn icons */}
+        {/* RIGHT — broadcast status, doppel (app handles), spawn icons */}
         <div
           data-tauri-drag-region
           ref={(el) => (rightSectionRef = el)}
@@ -1176,7 +1176,7 @@ export const TopRow: Component = () => {
               <span class="tabular-nums">{broadcastMemberIds().length}</span>
             </button>
           </Show>
-          {/* Doppel holds the app's own handles: settings, shortcuts, and in
+          {/* doppel holds the app's own handles: settings, shortcuts, and in
               dev the onboarding replay. */}
           <Doppel
             actions={[

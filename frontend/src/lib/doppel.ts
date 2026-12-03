@@ -1,5 +1,5 @@
 /**
- * Doppel — frontend mirror of the developer's "second self": the per-project
+ * doppel — frontend mirror of the developer's "second self": the per-project
  * background agent kept by `src-tauri/src/commands/doppel`.
  *
  * One `DoppelView` per project (ledger items, the conversation, standing
@@ -13,9 +13,9 @@
  * harness's first prompt and binds the item to that exact session, so the
  * card ticks itself when the session ends. A fix is dispatched by the backend
  * (`doppel_fix`: worktree, background session, claim) whether the user
- * clicked it or Doppel started it on its own.
+ * clicked it or doppel started it on its own.
  *
- * Doppel's face is the x² in the top row (`components/doppel.tsx`); the
+ * doppel's face is the x² in the top row (`components/doppel.tsx`); the
  * shared state it shows lives here: whether its popover is open and on what,
  * the last "while you were away" briefing, and the reactions it plays.
  */
@@ -27,7 +27,6 @@ import { listen } from "@tauri-apps/api/event";
 
 import { type AgentKind, kindDisplayLabel } from "./agentKind";
 import type { DoppelMood, DoppelReaction } from "./doppelRig";
-import { activeProjectSlug } from "../stores/projectStore";
 import {
   adoptOrphanSession,
   isPaneMinimized,
@@ -52,7 +51,7 @@ export type DoppelDismissReason = "not_wanted" | "already_done" | "wrong";
 export type DoppelAutonomy = "off" | "ask" | "auto";
 export type DoppelDependabotMerge = "off" | "patch" | "minor";
 
-/** The software lifecycle Doppel keeps company through, in order. Mirror of
+/** The software lifecycle doppel keeps company through, in order. Mirror of
  *  `raum_core::doppel::Stage`. */
 export const DOPPEL_STAGES = ["ideate", "plan", "build", "review", "ship", "operate"] as const;
 export type DoppelStage = (typeof DOPPEL_STAGES)[number];
@@ -110,21 +109,21 @@ export interface DoppelItem {
   research?: string;
   watch?: string;
   sources?: string[];
-  /** The session in `claimedBy` was started from Doppel (a card's start or
-   *  fix button, or a fix Doppel dispatched on its own). */
+  /** The session in `claimedBy` was started from doppel (a card's start or
+   *  fix button, or a fix doppel dispatched on its own). */
   dispatched?: boolean;
   /** The look that raised this had read text written outside the project
-   *  (an issue, someone's pull request, the web): Doppel never starts a fix
+   *  (an issue, someone's pull request, the web): doppel never starts a fix
    *  for it on its own. */
   outsideInput?: boolean;
-  /** The pull request a fix started from Doppel opened, as last seen. */
+  /** The pull request a fix started from doppel opened, as last seen. */
   pr?: DoppelPr;
   /** What a look wanted a stronger agent to do while that capability is set
    *  to "when I click": the card recommends it. */
   recommended?: "research" | "fix";
-  /** When Doppel started the session in `claimedBy`. */
+  /** When doppel started the session in `claimedBy`. */
   dispatchedAtMs?: number;
-  /** That session was a fix Doppel started on its own. */
+  /** That session was a fix doppel started on its own. */
   dispatchAuto?: boolean;
   /** The branch a fix was started on. */
   fixBranch?: string;
@@ -146,11 +145,11 @@ export interface DoppelPr {
   checks: "green" | "red" | "pending" | "none";
 }
 
-/** How the user took a report, as kept in Doppel's memory. Mirror of
+/** How the user took a report, as kept in doppel's memory. Mirror of
  *  `raum_core::doppel::Response`. */
 export type DoppelResponse = "none" | "acted" | "rejected" | "wrong" | "redundant";
 
-/** Something Doppel concluded about the developer from how its reports were
+/** Something doppel concluded about the developer from how its reports were
  *  taken. Mirror of `raum_core::doppel::Lesson`. */
 export interface DoppelLesson {
   id: string;
@@ -190,7 +189,7 @@ export interface DoppelRun {
   manual?: boolean;
 }
 
-/** What Doppel can be doing right now. Mirror of
+/** What doppel can be doing right now. Mirror of
  *  `raum_core::doppel::ActivityKind`. */
 export type DoppelActivityKind =
   /** Polling its watches on the heartbeat. */
@@ -216,7 +215,7 @@ export type DoppelActivityKind =
   /** Creating a worktree and starting an agent on a fix. */
   | "starting_fix";
 
-/** One thing Doppel is doing right now. Mirror of
+/** One thing doppel is doing right now. Mirror of
  *  `raum_core::doppel::DoppelActivity`. */
 export interface DoppelActivity {
   kind: DoppelActivityKind;
@@ -225,7 +224,7 @@ export interface DoppelActivity {
   /** What it is at right now: the dependency a scout researches, the
    *  command a probe runs, the pull request being merged (`#123`). */
   detail?: string;
-  /** Doppel started it on its own; nobody clicked. */
+  /** doppel started it on its own; nobody clicked. */
   auto: boolean;
   startedAtMs: number;
 }
@@ -235,7 +234,7 @@ export interface DoppelRule {
   text: string;
   watch?: string;
   createdAtMs: number;
-  /** Doppel wrote this itself after its reports kept going unanswered. */
+  /** doppel wrote this itself after its reports kept going unanswered. */
   learned?: boolean;
 }
 
@@ -256,7 +255,7 @@ export interface DoppelFact {
 
 export type DoppelProbeStatus = "proposed" | "allowed" | "denied";
 
-/** A read-only command Doppel runs on the heartbeat to observe the system. */
+/** A read-only command doppel runs on the heartbeat to observe the system. */
 export interface DoppelProbe {
   id: string;
   command: string;
@@ -268,7 +267,7 @@ export interface DoppelProbe {
   lastOutput: string;
 }
 
-/** Where Doppel is in getting to know a project. `waiting` and `failed` say
+/** Where doppel is in getting to know a project. `waiting` and `failed` say
  *  why in `reason`. */
 export type DoppelHydrationState = "pending" | "waiting" | "running" | "done" | "failed";
 
@@ -276,7 +275,7 @@ export type DoppelHydrationState = "pending" | "waiting" | "running" | "done" | 
  *  every harness, or where and how the project runs. */
 export type DoppelHydrationPhase = "docs" | "chats" | "infra";
 
-/** Doppel getting to know a project: reading its docs, past chats and
+/** doppel getting to know a project: reading its docs, past chats and
  *  infrastructure files once, then refreshing. Mirror of `Knowledge.hydration`
  *  in `raum_core::doppel::knowledge`. */
 export interface DoppelHydration {
@@ -321,10 +320,36 @@ export interface DoppelPreferences {
   daily_strong_cap: number;
   daily_scout_cap: number;
   plan_ceiling_percent: number;
+  /** US cents per rolling 24 h across all projects; 0 = no limit. */
+  daily_budget_cents: number;
   banners: boolean;
+  /** The harness doppel runs on; absent = whichever the project uses. */
+  harness?: AgentKind | null;
 }
 
-export type DoppelPreferencesPatch = Partial<Omit<DoppelPreferences, "enabled">>;
+export type DoppelPreferencesPatch = Partial<Omit<DoppelPreferences, "enabled" | "harness">> & {
+  /** `"auto"` unpins it. */
+  harness?: AgentKind | "auto";
+};
+
+/** Mirror of `doppel::tempo::Pace`. */
+export type DoppelPace = "full" | "saving" | "low" | "spent";
+
+/** Mirror of `doppel::trust::Capability`: what waits for a click until the
+ *  user lets doppel do it on its own. */
+export type DoppelCapability = "research" | "fix" | "observe";
+export interface DoppelPermissionOffer {
+  capability: DoppelCapability;
+  /** How often the user did it themselves. */
+  times: number;
+}
+
+/** What a capability is, for "may I … on my own?" and "it may …". */
+export const DOPPEL_CAPABILITY_LABEL: Record<DoppelCapability, string> = {
+  research: "start investigations",
+  fix: "start fixes in a new worktree",
+  observe: "run the read-only health checks it proposes",
+};
 
 /** Mirror of `commands::doppel::DoppelView`. */
 export interface DoppelView {
@@ -334,16 +359,27 @@ export interface DoppelView {
   /** A look, a chat answer, a study or a reflection holds the project's one
    *  model slot. What exactly is in `activity`. */
   running: boolean;
-  /** Everything Doppel is doing for this project right now; see
+  /** Everything doppel is doing for this project right now; see
    *  {@link doppelActivity} for the one the face shows. Absent from older
    *  backends, which only say `running` and `researching`. */
   activity?: DoppelActivity[];
-  /** How the project is being worked on — Doppel's effort follows it. */
+  /** How the project is being worked on — doppel's effort follows it. */
   tempo: DoppelTempo;
   /** Percent of the plan in use, as a harness last reported it. */
   planUsedPercent: number | null;
-  /** Doppel is holding its routine work back because the plan is nearly used. */
+  /** doppel is holding its routine work back because the plan is nearly used. */
   backingOff: boolean;
+  /** The day's dollar budget in US cents (0 = none), what doppel's runs and
+   *  the sessions it started reported as cost in the last 24 h across every
+   *  project, and whether that budget is spent. */
+  dailyBudgetCents: number;
+  spentTodayUsd: number;
+  budgetSpent: boolean;
+  /** How freely doppel works with what is left of the budget. */
+  pace: DoppelPace;
+  /** What doppel asks to do on its own from now on, because the user kept
+   *  doing it themselves. */
+  permissionOffers: DoppelPermissionOffer[];
   /** One sentence on what happened while the user was away, if anything. */
   brief: string | null;
   scoutsToday: number;
@@ -373,12 +409,9 @@ export interface DoppelView {
   checkedAtMs: Record<string, number>;
   /** Watches that could not be read on the last heartbeat, with why. */
   blind: Record<string, string>;
-  /** What Doppel has learned about the developer; forgettable one by one. */
+  /** What doppel has learned about the developer; forgettable one by one. */
   lessons: DoppelLesson[];
   settings: DoppelSettings;
-  globalInstructions: string[];
-  globalMuted: string[];
-  suggestGlobalMute: string[];
   /** Every source of this project: built-in watches, custom watches and
    *  routines, with whether each runs. Health is in `checkedAtMs` / `blind`
    *  under the same id. Absent from older backends. */
@@ -437,11 +470,11 @@ export type DoppelTempo = "active" | "production" | "quiet";
 export function doppelTempoLabel(tempo: DoppelTempo): string {
   switch (tempo) {
     case "active":
-      return "You are working on this project, so Doppel keeps up with you.";
+      return "You are working on this project, so doppel keeps up with you.";
     case "production":
-      return "Not being worked on but deployed, so Doppel is operating and researching it.";
+      return "Not being worked on but deployed, so doppel is operating and researching it.";
     case "quiet":
-      return "Not being worked on, so Doppel only raises what cannot wait.";
+      return "Not being worked on, so doppel only raises what cannot wait.";
   }
 }
 
@@ -454,7 +487,9 @@ export type DoppelRunSkip =
   | "daily_cap"
   | "no_harness"
   | "unknown_project"
-  | "plan_nearly_used";
+  | "plan_nearly_used"
+  | "budget_spent"
+  | "saving_budget";
 
 /** What the face shows. `attention` is the only state with a coloured count. */
 export type DoppelPresence = "off" | "paused" | "thinking" | "attention" | "idle";
@@ -482,11 +517,11 @@ export function doppelActivityMood(kind: DoppelActivityKind): DoppelMood {
 
 /**
  * How the face carries a presence: asleep when off or paused, perked up when
- * something is new for you, calm when all is clear, and while Doppel is busy
+ * something is new for you, calm when all is clear, and while doppel is busy
  * the posture of what it is doing (`activity`, see {@link doppelActivityMood}).
  * Something new wins over the activity by default, so the count next to the
- * face in the top row still reads; where the user looks to see what Doppel is
- * doing (the glance, the inbox header) `activityFirst` lets the activity win.
+ * face in the top row still reads; where the user looks to see what doppel is
+ * doing (the chat header) `activityFirst` lets the activity win.
  */
 export function doppelMood(
   presence: DoppelPresence,
@@ -509,7 +544,7 @@ export function doppelMood(
   }
 }
 
-// ── What Doppel is doing ─────────────────────────────────────────────────
+// ── What doppel is doing ─────────────────────────────────────────────────
 
 /** Which activity is said when several run at once, most telling first. */
 const ACTIVITY_RANK: Record<DoppelActivityKind, number> = {
@@ -543,7 +578,7 @@ const ACTIVITY_PHRASE: Record<DoppelActivityKind, string> = {
   starting_fix: "starting a fix",
 };
 
-/** Everything Doppel is doing for a project right now. An older backend only
+/** Everything doppel is doing for a project right now. An older backend only
  *  says whether a look runs and what is being investigated (`""` for ideas);
  *  those stand in for the list while it is empty. */
 export function doppelActivities(
@@ -559,7 +594,7 @@ export function doppelActivities(
   return legacy;
 }
 
-/** The one thing to say Doppel is doing for a project, by importance: a fix
+/** The one thing to say doppel is doing for a project, by importance: a fix
  *  being started, studying the project, an investigation, an answer, a look,
  *  a dependency scout, a reflection, then the heartbeat's own checks. The
  *  longest-running wins a tie, so the line does not flip back and forth. */
@@ -591,7 +626,7 @@ function topActivity(views: DoppelView[], activeSlug: string | undefined): Doppe
   return all[0] ?? null;
 }
 
-/** What Doppel is doing, in a few words: "studying the project — reading 31
+/** What doppel is doing, in a few words: "studying the project — reading 31
  *  chats…", "researching tokio…", "starting a fix…". */
 export function doppelActivityPhrase(activity: Pick<DoppelActivity, "kind" | "detail">): string {
   const detail = activity.detail?.trim();
@@ -613,76 +648,6 @@ export function doppelElapsed(startedAtMs: number, now: number): string {
   return `${Math.floor(mins / 60)}h`;
 }
 
-/** Something Doppel set going that is under way or waits on a result: a
- *  session it started for a card (from a click or on its own), or a read-only
- *  investigation running headless. The inbox lists them as "Working for you". */
-export interface DoppelDispatch {
-  /** `session`: a harness session started for a card; `research`: a
-   *  headless investigation of a card, or a look for ideas. */
-  kind: "session" | "research";
-  /** The card it is for; a look for ideas has none. */
-  item?: DoppelItem;
-  /** The investigation, for `research`. */
-  activity?: DoppelActivity;
-  /** Doppel started it on its own; nobody clicked. */
-  auto: boolean;
-  /** When it started; 0 when not known. */
-  startedAtMs: number;
-}
-
-/** Sessions Doppel started that still run, finished and wait to be checked,
- *  or opened a pull request that is still open; and the investigations under
- *  way. What is running comes first, newest first. */
-export function doppelDispatches(view: DoppelView): DoppelDispatch[] {
-  const sessions: DoppelDispatch[] = [...view.items, ...view.closed]
-    .filter(
-      (i) =>
-        i.dispatched &&
-        i.claimedBy &&
-        (i.status === "claimed" ||
-          i.status === "landed" ||
-          (i.status === "done" && i.pr?.state === "open")),
-    )
-    .map((item) => ({
-      kind: "session",
-      item,
-      auto: item.dispatchAuto ?? false,
-      startedAtMs: item.dispatchedAtMs ?? 0,
-    }));
-  const research: DoppelDispatch[] = doppelActivities(view)
-    .filter((a) => a.kind === "researching" || a.kind === "ideas")
-    .map((activity) => ({
-      kind: "research",
-      activity,
-      item: activity.itemId ? view.items.find((i) => i.id === activity.itemId) : undefined,
-      auto: activity.auto,
-      startedAtMs: activity.startedAtMs,
-    }));
-  const running = (d: DoppelDispatch) => d.kind === "research" || d.item?.status === "claimed";
-  return [...research, ...sessions].sort(
-    (a, b) => Number(running(b)) - Number(running(a)) || b.startedAtMs - a.startedAtMs,
-  );
-}
-
-/** A dispatch as its row says it: what it is for, where it runs (the fix's
- *  branch, or "investigating" for a headless run), and where it is at. */
-export function doppelDispatchLine(d: DoppelDispatch): {
-  title: string;
-  where: string | null;
-  state: string | null;
-} {
-  const title =
-    d.item?.title ?? (d.activity?.kind === "ideas" ? "Ideas for this project" : "A card");
-  if (d.kind === "research") return { title, where: "investigating", state: null };
-  const item = d.item;
-  const state = item?.pr
-    ? `PR #${item.pr.number}`
-    : item?.status === "claimed"
-      ? "working"
-      : "finished — checking the result";
-  return { title, where: item?.fixBranch ?? null, state };
-}
-
 const [views, setViews] = createStore<Record<string, DoppelView>>({});
 
 export const doppelView = (slug: string | undefined): DoppelView | undefined =>
@@ -692,9 +657,9 @@ export const doppelView = (slug: string | undefined): DoppelView | undefined =>
 export const allDoppelViews = (): DoppelView[] => Object.values(views);
 
 export const doppelAttribution = (item: Pick<DoppelItem, "title">): string =>
-  `Started by Doppel for: ${item.title}`;
+  `Started by doppel for: ${item.title}`;
 
-/** The Doppel item a session was started for, if Doppel started it. */
+/** The doppel item a session was started for, if doppel started it. */
 export function doppelItemForSession(
   sessionId: string | null | undefined,
 ): { slug: string; item: DoppelItem } | undefined {
@@ -708,56 +673,30 @@ export function doppelItemForSession(
   return undefined;
 }
 
-export type DoppelScope = "project" | "all";
-
-/** Whether the face's popover is open, and on what: the glance (status, the
- *  one card that matters most, the briefing) or the whole inbox. Lives here
- *  so the shortcut and the toasts can open it from anywhere. */
+/** Whether the chat (the face's popover) is open. Lives here so the
+ *  shortcut and the toasts can open it from anywhere. */
 export interface DoppelInboxState {
   open: boolean;
-  /** `glance` when the face was clicked; `inbox` from "Open inbox", the
-   *  shortcut and the toasts. */
-  mode: "glance" | "inbox";
   /** Put the cursor in the message box (the shortcut does). */
   focusComposer: boolean;
-  /** Start in the all-projects scope (a toast about another project). */
-  scope: DoppelScope;
 }
 
 const CLOSED_INBOX: DoppelInboxState = {
   open: false,
-  mode: "glance",
   focusComposer: false,
-  scope: "project",
 };
 const [inbox, setInbox] = createSignal<DoppelInboxState>(CLOSED_INBOX);
 
 export const doppelInbox = inbox;
 
-export function openDoppelInbox(opts: { focusComposer?: boolean; scope?: DoppelScope } = {}): void {
-  setInbox({
-    open: true,
-    mode: "inbox",
-    focusComposer: opts.focusComposer ?? false,
-    scope: opts.scope ?? "project",
-  });
+export function openDoppelInbox(opts: { focusComposer?: boolean } = {}): void {
+  setInbox({ open: true, focusComposer: opts.focusComposer ?? false });
 }
 
-/** The project a Doppel OS banner is about: its click carries
+/** The project a doppel OS banner is about: its click carries
  *  `doppel:<slug>` where other banners carry a session id. */
 export function doppelBannerProject(sessionId: string): string | null {
   return sessionId.startsWith("doppel:") ? sessionId.slice("doppel:".length) || null : null;
-}
-
-/** Open the inbox on a project's cards: just that project when it is the
- *  active one, else every project (so nothing changes under the user). */
-export function openDoppelForProject(slug: string): void {
-  openDoppelInbox({ scope: slug === activeProjectSlug() ? "project" : "all" });
-}
-
-/** Open the face's popover on the glance. */
-export function openDoppelGlance(): void {
-  setInbox({ ...CLOSED_INBOX, open: true });
 }
 
 export function closeDoppelInbox(): void {
@@ -798,8 +737,8 @@ function writeFlag(key: string): void {
 const INTRO_KEY = "raum:doppel-intro-read";
 const [introRead, setIntroRead] = createSignal(readFlag(INTRO_KEY));
 
-/** Whether the user has had Doppel explained: the onboarding step, or the
- *  one-time introduction in the popover or inbox. */
+/** Whether the user has had doppel explained: the onboarding step, or the
+ *  one-time introduction in the chat. */
 export const doppelIntroRead = introRead;
 
 export function markDoppelIntroRead(): void {
@@ -814,7 +753,7 @@ export const doppelFirstLookStarted = (slug: string): boolean => readFlag(firstL
 
 export const markDoppelFirstLookStarted = (slug: string): void => writeFlag(firstLookKey(slug));
 
-/** A project Doppel has never looked at, that it could look at now. */
+/** A project doppel has never looked at, that it could look at now. */
 export function doppelNeedsFirstLook(view: DoppelView): boolean {
   return (
     view.enabled &&
@@ -849,7 +788,7 @@ export async function refreshDoppel(slug: string): Promise<void> {
 
 let listening: Promise<void> | undefined;
 /** Subscribe once to `doppel-changed` (an empty slug means "every project").
- *  Fixes Doppel starts on its own are dispatched by the backend. */
+ *  Fixes doppel starts on its own are dispatched by the backend. */
 export function ensureDoppelListener(): Promise<void> {
   listening ??= listen<{ projectSlug: string }>("doppel-changed", (ev) => {
     const slug = ev.payload?.projectSlug;
@@ -887,23 +826,26 @@ export const snoozeDoppelItem = (slug: string, id: string, hours: number) =>
 export const restoreDoppelItem = (slug: string, id: string) =>
   invoke("doppel_item_restore", { projectSlug: slug, id });
 
-/** The inbox showed this project's content. `itemIds` are the cards that
+/** The chat showed this project's content. `itemIds` are the cards that
  *  were actually on screen; only those count towards "seen and left alone". */
 export const markDoppelSeen = (slug: string, itemIds: string[] = []) =>
   invoke("doppel_mark_seen", { projectSlug: slug, itemIds });
 
-export const addDoppelRule = (slug: string, text: string, watch?: string) =>
-  invoke("doppel_rule_add", { projectSlug: slug, text, watch: watch ?? null });
-
-export const removeDoppelRule = (slug: string, id: string) =>
-  invoke("doppel_rule_remove", { projectSlug: slug, id });
-
-/** Add an instruction for every project; `watch` switches it off everywhere. */
-export const addGlobalDoppelRule = (text: string, watch?: string) =>
-  invoke("doppel_global_rule_add", { text, watch: watch ?? null });
-
-export const removeGlobalDoppelRule = (target: { text?: string; watch?: string }) =>
-  invoke("doppel_global_rule_remove", { text: target.text ?? null, watch: target.watch ?? null });
+/** Answer doppel's question whether it may do something on its own in a
+ *  project. Taking it back is said in the chat. Resolves with why it could
+ *  not, else `null`. */
+export async function setDoppelPermission(
+  slug: string,
+  capability: DoppelCapability,
+  answer: "auto" | "keep_asking",
+): Promise<string | null> {
+  try {
+    await invoke("doppel_permission_set", { projectSlug: slug, capability, answer });
+    return null;
+  } catch (e) {
+    return errorText(e, "could not change that");
+  }
+}
 
 export const setDoppelProbe = (slug: string, id: string, status: DoppelProbeStatus) =>
   invoke("doppel_probe_set", { projectSlug: slug, id, status });
@@ -914,7 +856,7 @@ export const forgetDoppelKnowledge = (slug: string, id: string) =>
 export const forgetDoppelLesson = (slug: string, id: string) =>
   invoke("doppel_lesson_forget", { projectSlug: slug, id });
 
-/** Tell Doppel a fact, or give it a probe to run. Resolves with the reason
+/** Tell doppel a fact, or give it a probe to run. Resolves with the reason
  *  when a probe was refused, else `null`. */
 export async function addDoppelKnowledge(
   slug: string,
@@ -929,7 +871,7 @@ export async function addDoppelKnowledge(
   }
 }
 
-/** Have Doppel study the project's chats and infrastructure files now. */
+/** Have doppel study the project's chats and infrastructure files now. */
 export async function studyWithDoppel(slug: string): Promise<DoppelRunSkip | null> {
   try {
     await invoke("doppel_study", { projectSlug: slug });
@@ -961,60 +903,11 @@ export async function setDoppelSourceConsent(
   }
 }
 
-/** Switch a source off (or back on) for this project, in its own
- *  `project.toml`. Resolves with why it could not, else `null`. */
-export async function setDoppelSourceMuted(
-  slug: string,
-  id: string,
-  muted: boolean,
-): Promise<string | null> {
-  try {
-    await invoke("doppel_source_set_muted", { projectSlug: slug, id, muted });
-    return null;
-  } catch (e) {
-    return errorText(e, "could not change that");
-  }
-}
-
-/** Who set a project setting that differs from the global one. */
-export const DOPPEL_ORIGIN_LABEL: Record<DoppelOrigin, string> = {
-  global: "set for all projects",
-  project: "set by this project",
-  repo: "set by the repository",
-};
-
-const IGNORED_LABEL: Record<string, string> = {
-  research: "investigate more freely",
-  fix: "start fixes more freely",
-  observe: "run health checks more freely",
-  auto_merge_dependabot: "merge more Dependabot pull requests",
-  max_open: "keep more cards open",
-  daily_strong_cap: "run more investigations a day",
-  quiet_secs: "look sooner after a turn",
-  heartbeat_minutes: "check connected services more often",
-  ideas_days: "suggest improvements more often",
-  harness: "choose which harness runs",
-  strong: "choose the stronger agent",
-  "claude-code": "choose the Claude Code model",
-  codex: "choose the Codex model",
-  opencode: "choose the OpenCode model",
-};
-
-/** What the repository's `.raum.toml` asked for and was not allowed, said
- *  plainly. */
-export function doppelIgnoredLabel(key: string): string {
-  const custom = /^(watches|routines)\.(.+)$/.exec(key);
-  if (custom) {
-    return `${custom[1] === "watches" ? "add the watch" : "add the routine"} “${custom[2]}” (one of that name exists, or there are too many)`;
-  }
-  return IGNORED_LABEL[key] ?? key.replace(/_/g, " ");
-}
-
 /** Mirror of the backend's `doppel-fix-started` event. */
 export interface DoppelFixStartedEvent extends DoppelFixStarted {
   projectSlug: string;
   itemId: string;
-  /** Doppel started it on its own; nobody clicked. */
+  /** doppel started it on its own; nobody clicked. */
   auto: boolean;
 }
 
@@ -1115,7 +1008,7 @@ function actionAvailable(action: DoppelAction, view: DoppelView): boolean {
  *  next; a risk nobody has looked into wants investigating first; anything
  *  else is a task to start. A card a look explicitly asked a stronger
  *  agent for (`recommended`) leads with that instead. Actions switched off
- *  in "What it may do" (or without a harness to run them) are not offered
+ *  in the config (or without a harness to run them) are not offered
  *  at all. */
 export function doppelActions(
   item: Pick<DoppelItem, "kind" | "research" | "recommended">,
@@ -1152,9 +1045,9 @@ export function doppelRecommendation(
 ): string | null {
   switch (recommendedAction(item, view)) {
     case "investigate":
-      return "Doppel recommends investigating this";
+      return "doppel recommends investigating this";
     case "fix":
-      return "Doppel recommends fixing this";
+      return "doppel recommends fixing this";
     default:
       return null;
   }
@@ -1190,7 +1083,7 @@ export function doppelSnapshot(view: DoppelView): DoppelSnapshot {
 }
 
 /** What arrived since `before`: new open cards that pass
- *  {@link doppelToastworthy}, Doppel answering the user (a reply to something
+ *  {@link doppelToastworthy}, doppel answering the user (a reply to something
  *  they wrote, or an investigation's report), and cards that were handled
  *  (closed as done since). Study summaries, learned notices and health-check
  *  requests only count as unseen. */
@@ -1241,7 +1134,7 @@ function byUrgency(activeSlug: string | undefined) {
     b.item.createdAtMs - a.item.createdAtMs;
 }
 
-/** The single most important open card across every project Doppel watches
+/** The single most important open card across every project doppel watches
  *  (switched-on ones only), with how many others are open. */
 export function doppelTopCard(
   views: DoppelView[],
@@ -1258,7 +1151,7 @@ export function doppelTopCard(
 }
 
 /** The one thing a toast is about: the most pressing new card, else
- *  Doppel's latest answer. */
+ *  doppel's latest answer. */
 export function doppelToastPick(
   arrived: { view: DoppelView; items: DoppelItem[]; messages: DoppelMessage[] }[],
   activeSlug: string | undefined,
@@ -1279,7 +1172,7 @@ export function doppelToastPick(
   return { kind: "message", slug: view.projectSlug, message, about };
 }
 
-/** Run a card's action from outside the inbox (the arrival toast). Resolves
+/** Run a card's action from outside the chat (the arrival toast). Resolves
  *  with what to tell the user when it did not work, else `null`. */
 export async function performDoppelAction(
   action: DoppelAction,
@@ -1329,7 +1222,7 @@ export async function runDoppelNow(
   }
 }
 
-/** Write to Doppel. Resolves once it has answered (or could not). */
+/** Write to doppel. Resolves once it has answered (or could not). */
 export async function sendToDoppel(slug: string, text: string): Promise<DoppelRunSkip | null> {
   try {
     await invoke("doppel_send", { projectSlug: slug, text });
@@ -1399,7 +1292,7 @@ const errorText = (e: unknown, fallback: string): string =>
 /** Hand an item to the stronger agent. The backend creates a fresh worktree
  *  on a `doppel/…` branch, starts the agent there in the background with the
  *  fix prompt (which ends in "open a pull request") and claims the card for
- *  that session; it shows up in the dock with Doppel's mark. Resolves with
+ *  that session; it shows up in the dock with doppel's mark. Resolves with
  *  what went wrong, else `null`. */
 export async function fixDoppelItem(slug: string, id: string): Promise<string | null> {
   try {
@@ -1409,7 +1302,7 @@ export async function fixDoppelItem(slug: string, id: string): Promise<string | 
   }
   // The worktree lists follow the backend's `worktree-branches-changed`.
   // The card's claim is fetched now, so the dock chip that shows up for the
-  // session carries Doppel's mark from the start.
+  // session carries doppel's mark from the start.
   await refreshDoppel(slug);
   return null;
 }
@@ -1500,7 +1393,7 @@ export function doppelBriefingDue(
 
 const [briefing, setBriefingSignal] = createSignal<DoppelBriefing | null>(null);
 
-/** The last briefing shown, kept so the popover and the inbox can show it again. */
+/** The last briefing shown, kept so the chat can show it again. */
 export const doppelBriefing = briefing;
 export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
   setBriefingSignal(b);
@@ -1596,7 +1489,7 @@ export function doppelBriefingLines(b: DoppelBriefing): {
 }
 
 /**
- * Bring the session working on `item` forward. Sessions Doppel dispatches
+ * Bring the session working on `item` forward. Sessions doppel dispatches
  * run in the background; this is the "show me" for them. Looks for a pane
  * that already holds the session (restoring it from the dock if it is
  * minimized) and otherwise places the session in the grid for the first
@@ -1731,7 +1624,7 @@ const NOT_STUDIED: DoppelHydration = {
   docsRead: 0,
 };
 
-/** How far Doppel got in getting to know the project; an older backend that
+/** How far doppel got in getting to know the project; an older backend that
  *  does not say counts as not yet. */
 export const doppelHydration = (knowledge: Pick<DoppelKnowledge, "hydration">): DoppelHydration =>
   knowledge.hydration ?? NOT_STUDIED;
@@ -1749,7 +1642,7 @@ const clause = (reason: string | undefined): string | null =>
 const count = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
- * One quiet sentence on Doppel getting to know the project, for "What it
+ * One quiet sentence on doppel getting to know the project, for "What it
  * knows": not yet, waiting (and why), reading what right now, when it last
  * did and how much it read, or that it could not and will try again.
  */
@@ -1784,7 +1677,7 @@ export function doppelHydrationLine(
 }
 
 /**
- * What the empty inbox says while Doppel gets to know the project: what it
+ * What the chat says while doppel gets to know the project: what it
  * is reading, or why it waits. `null` when it is not at it. An older backend
  * only reports the `studying` activity, whose detail stands in for the phase.
  */
@@ -1804,7 +1697,7 @@ export function doppelGettingToKnow(
   return doing ? `Getting to know this project — ${doing}…` : "Getting to know this project…";
 }
 
-/** The topics of what Doppel knows, in the order "What it knows" lists them,
+/** The topics of what doppel knows, in the order "What it knows" lists them,
  *  with their labels. Any other topic follows, notes last. */
 export const DOPPEL_FACT_TOPICS: { topic: string; label: string }[] = [
   { topic: "purpose", label: "What it is" },
@@ -1866,10 +1759,10 @@ export function doppelFactGroups(facts: DoppelFact[]): DoppelFactGroup[] {
 const isThinking = (view: DoppelView) => doppelActivities(view).length > 0;
 
 /** What the face shows for one project. Something new always wins: the
- *  perked-up state must not disappear just because Doppel is also busy. A
+ *  perked-up state must not disappear just because doppel is also busy. A
  *  watch or routine from the repository waiting for the user's OK counts as
  *  new until it is answered: it never runs before. A project file can switch
- *  Doppel off or pause it for this project alone. */
+ *  doppel off or pause it for this project alone. */
 export function doppelPresence(view: DoppelView | undefined): DoppelPresence {
   if (!view || !view.enabled || view.projectConfig?.enabled === false) return "off";
   if (view.unseen > 0 || doppelConsentRequests(view).length > 0) return "attention";
@@ -1880,16 +1773,17 @@ export function doppelPresence(view: DoppelView | undefined): DoppelPresence {
 
 /** The one card that needs the user, when exactly one does: an open card
  *  and nothing else waiting for an answer (a health check to allow, a
- *  repository watch to consent to). */
+ *  repository watch to consent to, a permission doppel asks for). */
 function onlyCard(view: DoppelView): DoppelItem | undefined {
   const open = view.items.filter((i) => i.status === "open");
   const asks =
     view.knowledge.probes.filter((p) => p.status === "proposed").length +
-    doppelConsentRequests(view).length;
+    doppelConsentRequests(view).length +
+    view.permissionOffers.length;
   return open.length === 1 && asks === 0 ? open[0] : undefined;
 }
 
-/** `withActivity: false` leaves out what Doppel is doing, for a surface that
+/** `withActivity: false` leaves out what doppel is doing, for a surface that
  *  says that on its own line. */
 function statusLine(
   view: DoppelView,
@@ -1919,15 +1813,13 @@ export function doppelStatusLine(view: DoppelView, opts: { headline?: boolean } 
   return statusLine(view, opts.headline ?? false).text;
 }
 
-/** Doppel is one thing to the user, however many projects it watches: the
+/** doppel is one thing to the user, however many projects it watches: the
  *  face and its few words speak for all of them, led by the active one.
  *  `activity` is the one thing it is doing across projects, for the face's
- *  posture. With `activityApart` the line leaves that out, for a surface that
- *  says it on a line of its own (the glance). */
+ *  posture. */
 export function doppelOverview(
   views: DoppelView[],
   activeSlug: string | undefined,
-  opts: { activityApart?: boolean } = {},
 ): {
   presence: DoppelPresence;
   line: string;
@@ -1949,26 +1841,28 @@ export function doppelOverview(
       : active
         ? doppelPresence(active)
         : "idle";
-  const saidApart = opts.activityApart === true && activity?.projectSlug === activeSlug;
-  const here = active ? statusLine(active, true, !saidApart) : { text: "all quiet", titled: false };
+  const here = active ? statusLine(active, true, true) : { text: "all quiet", titled: false };
   const parts = [here.text];
   if (elsewhere > 0) parts.push(`${elsewhere} new in other projects`);
   // What the repository asks to run blocks until answered: always said.
   const waiting = views.filter((v) => v.enabled).flatMap(doppelConsentRequests).length;
   if (waiting > 0) parts.push(`${waiting} waiting for your OK`);
-  // Stepping aside is a choice Doppel made for the user; say it where they
-  // look, not only in the inbox footer.
+  // Stepping aside is a choice doppel made for the user; say it where they
+  // look, not only under the message box.
   const holding = [...(active ? [active] : []), ...others].find(
     (v) => v.enabled && !v.paused && v.backingOff,
   );
-  if (holding) {
+  const spent = views.find((v) => v.enabled && v.budgetSpent);
+  if (spent) {
+    parts.push("holding back (today's budget is spent)");
+  } else if (holding) {
     const pct = holding.planUsedPercent;
     parts.push(`holding back (plan ${pct == null ? "nearly used" : `${pct}% used`})`);
   }
   // What it cannot see matters less than a card or holding back: only said
   // when neither is.
   const blind = active?.enabled && !active.paused ? Object.keys(active.blind).length : 0;
-  if (blind > 0 && !here.titled && !holding) {
+  if (blind > 0 && !here.titled && !holding && !spent) {
     parts.push(`can't see ${blind} ${blind === 1 ? "check" : "checks"}`);
   }
   return {
@@ -1979,7 +1873,7 @@ export function doppelOverview(
   };
 }
 
-/** Unsent text per project, so closing the inbox (Esc, a click outside)
+/** Unsent text per project, so closing the chat (Esc, a click outside)
  *  does not throw away a half-written message. */
 const drafts = new Map<string, string>();
 export const doppelDraft = (slug: string): string => drafts.get(slug) ?? "";
@@ -2008,28 +1902,42 @@ function compactTokens(n: number): string {
   return String(n);
 }
 
-/** What Doppel itself consumed in the last 24 h: cheap looks, stronger-agent
- *  investigations, tokens, and cost where the harness reports one. */
+const dollars = (usd: number): string => `$${usd > 0 && usd < 0.01 ? "<0.01" : usd.toFixed(2)}`;
+
+/**
+ * What everyone switching doppel on has to know about its cost. Said where
+ * it is switched on (the off screen, Settings, onboarding) and once in the
+ * chat to someone who switched it on without seeing it there.
+ */
+export const DOPPEL_USAGE_DISCLAIMER =
+  "doppel works in the background and uses your harness plan or API credit while it does. There are no estimates yet of how much, so watch your usage closely, and set a budget in Settings → doppel.";
+
+/**
+ * What doppel used in the last 24 h, in the terms its budget is set in:
+ * dollars where a harness prices its runs (of the day's budget when there is
+ * one), the share of the plan on a subscription, and tokens only when
+ * neither is known.
+ */
 export function doppelUsage(view: DoppelView): string {
-  // The cap is this project's share of the day's budget, by its tempo.
-  const parts = [`${view.runsToday}/${view.dailyRunCap} checks`];
-  if (view.scoutsToday > 0) parts.push(`${view.scoutsToday} researched`);
-  if (view.strongRunsToday > 0) {
-    parts.push(`${view.strongRunsToday}/${view.dailyStrongCap} investigations`);
+  const parts: string[] = [];
+  // The budget is shared by every project, so the spend said is too.
+  const spent = Math.max(view.spentTodayUsd, view.costTodayUsd ?? 0);
+  if (view.dailyBudgetCents > 0) {
+    parts.push(`${dollars(spent)} of $${(view.dailyBudgetCents / 100).toFixed(2)} today`);
+  } else if (spent > 0) {
+    parts.push(`${dollars(spent)} today`);
   }
-  const tokens = view.tokensToday + view.strongTokensToday;
-  if (tokens > 0) parts.push(`${compactTokens(tokens)} tokens`);
-  if (view.dispatchedTokensToday > 0) {
-    parts.push(`${compactTokens(view.dispatchedTokensToday)} in sessions it started`);
+  if (view.planUsedPercent != null) parts.push(`plan ${view.planUsedPercent}% used`);
+  if (parts.length === 0) {
+    const tokens = view.tokensToday + view.strongTokensToday + view.dispatchedTokensToday;
+    parts.push(tokens > 0 ? `${compactTokens(tokens)} tokens today` : "no usage yet today");
   }
-  if (view.costTodayUsd != null) {
-    parts.push(`$${view.costTodayUsd < 0.01 ? "<0.01" : view.costTodayUsd.toFixed(2)}`);
-  }
-  const today = `${parts.join(" · ")} today`;
-  if (view.backingOff) {
-    return `holding back — your plan is ${view.planUsedPercent ?? "nearly"}% used · ${today}`;
-  }
-  return view.planUsedPercent == null ? today : `${today} · plan ${view.planUsedPercent}% used`;
+  const usage = parts.join(" · ");
+  if (view.budgetSpent) return `holding back — today's budget is spent · ${usage}`;
+  if (view.backingOff) return `holding back · ${usage}`;
+  // The budget is all the user sets; this is what doppel makes of it.
+  if (view.pace === "low") return `only what is urgent — little budget left · ${usage}`;
+  return view.pace === "saving" ? `going easy — half the budget is used · ${usage}` : usage;
 }
 
 /** One-line transparency footer: when it last looked and on what. */
@@ -2053,21 +1961,25 @@ export function doppelFooter(view: DoppelView, now: number): string {
 export function doppelSkipLabel(skip: DoppelRunSkip): string {
   switch (skip) {
     case "already_running":
-      return "Doppel is already working on this project — try again in a moment";
+      return "doppel is already working on this project — try again in a moment";
     case "session_working":
       return "a project session is still working";
     case "no_harness":
       return "no harness (Claude Code, Codex or OpenCode) is installed";
     case "disabled":
-      return "Doppel is turned off";
+      return "doppel is turned off";
     case "daily_cap":
-      return "today's budget for this project is used up";
+      return "today's runs for this project are used up";
     case "paused":
-      return "Doppel is paused for this project";
+      return "doppel is paused for this project";
     case "nothing_new":
       return "nothing new to check";
     case "plan_nearly_used":
-      return "your plan is nearly used up, so Doppel is holding back";
+      return "your plan is nearly used up, so doppel is holding back";
+    case "saving_budget":
+      return "saving what is left of your budget";
+    case "budget_spent":
+      return "today's budget is spent, so doppel is holding back — change it in Settings → doppel";
     default:
       return "that did not work — see the raum log";
   }
@@ -2090,6 +2002,130 @@ export function doppelClosedLabel(item: DoppelItem): string {
     default:
       return item.status;
   }
+}
+
+// ── The chat ─────────────────────────────────────────────────────────────
+
+/** One thing in the conversation. Everything doppel has to say is a message:
+ *  what it wrote, a card it raised, a question it asks. */
+export type DoppelEntry = { key: string; atMs: number; slug: string } & (
+  | { kind: "message"; message: DoppelMessage }
+  | { kind: "card"; item: DoppelItem }
+  | { kind: "closed"; item: DoppelItem }
+  | { kind: "probe"; probe: DoppelProbe }
+  | { kind: "consent"; source: DoppelSource }
+  | { kind: "offer"; offer: DoppelPermissionOffer }
+);
+
+/** Who an entry is from, for grouping bubbles. */
+export const doppelEntrySide = (e: DoppelEntry): "user" | "doppel" | "event" =>
+  e.kind === "message" ? e.message.role : e.kind === "closed" ? "event" : "doppel";
+
+/**
+ * The conversation with one or more projects, oldest first: the thread, the
+ * live cards where they were raised, what was closed where it was closed,
+ * and the questions that wait for an answer (a health check, a watch from
+ * the repository) at the end, since they block until answered. The thread's
+ * "New: …" line for a card that is shown is left out: the card says it.
+ */
+export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
+  const entries: DoppelEntry[] = [];
+  const asks: DoppelEntry[] = [];
+  for (const view of views) {
+    const slug = view.projectSlug;
+    const shown = new Set([...view.items, ...view.closed].map((i) => i.id));
+    for (const message of view.thread) {
+      const announces =
+        message.role === "event" &&
+        message.itemId != null &&
+        shown.has(message.itemId) &&
+        message.text.startsWith("New: ");
+      if (announces) continue;
+      entries.push({
+        kind: "message",
+        key: `${slug}:m:${message.seq}`,
+        atMs: message.atMs,
+        slug,
+        message,
+      });
+    }
+    for (const item of view.items) {
+      entries.push({
+        kind: "card",
+        key: `${slug}:i:${item.id}`,
+        atMs: item.createdAtMs,
+        slug,
+        item,
+      });
+    }
+    for (const item of view.closed) {
+      entries.push({
+        kind: "closed",
+        key: `${slug}:i:${item.id}`,
+        atMs: item.updatedAtMs,
+        slug,
+        item,
+      });
+    }
+    for (const probe of view.knowledge.probes) {
+      if (probe.status !== "proposed") continue;
+      asks.push({
+        kind: "probe",
+        key: `${slug}:p:${probe.id}`,
+        atMs: Number.MAX_SAFE_INTEGER,
+        slug,
+        probe,
+      });
+    }
+    for (const offer of view.permissionOffers) {
+      asks.push({
+        kind: "offer",
+        key: `${slug}:o:${offer.capability}`,
+        atMs: Number.MAX_SAFE_INTEGER,
+        slug,
+        offer,
+      });
+    }
+    for (const source of doppelConsentRequests(view)) {
+      asks.push({
+        kind: "consent",
+        key: `${slug}:c:${source.id}`,
+        atMs: Number.MAX_SAFE_INTEGER,
+        slug,
+        source,
+      });
+    }
+  }
+  const rank = (e: DoppelEntry) => (e.kind === "message" ? e.message.seq : 0);
+  entries.sort((a, b) => a.atMs - b.atMs || rank(a) - rank(b));
+  // What the repository asks to run blocks everything else: last, so it is
+  // what the chat opens on.
+  asks.sort((a, b) => Number(a.kind === "consent") - Number(b.kind === "consent"));
+  return [...entries, ...asks];
+}
+
+/** "14:05". */
+export function doppelClock(atMs: number): string {
+  const d = new Date(atMs);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The day a message was sent, as a chat's separator says it: "Today",
+ *  "Yesterday", else "Mon 30 Nov" (with the year when it is another one). */
+export function doppelDay(atMs: number, now: number): string {
+  const day = (ms: number) => {
+    const d = new Date(ms);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const days = Math.round((day(now) - day(atMs)) / 86_400_000);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  const d = new Date(atMs);
+  const label = `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return d.getFullYear() === new Date(now).getFullYear() ? label : `${label} ${d.getFullYear()}`;
 }
 
 export function __resetDoppelForTests(): void {

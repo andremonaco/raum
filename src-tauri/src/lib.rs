@@ -305,7 +305,7 @@ pub fn run() {
             commands::github::review_gate_rerun,
             commands::github::review_gate_skip,
             commands::github::review_gate_log,
-            // Doppel — background observer + per-project gap ledger.
+            // doppel — background observer + per-project gap ledger.
             commands::doppel::doppel_get,
             commands::doppel::doppel_get_preferences,
             commands::doppel::doppel_set_enabled,
@@ -317,15 +317,11 @@ pub fn run() {
             commands::doppel::doppel_run_now,
             commands::doppel::doppel_send,
             commands::doppel::doppel_mark_seen,
-            commands::doppel::doppel_rule_add,
-            commands::doppel::doppel_rule_remove,
             commands::doppel::doppel_research,
             commands::doppel::doppel_configure,
             commands::doppel::doppel_source_consent,
-            commands::doppel::doppel_source_set_muted,
-            commands::doppel::doppel_global_rule_add,
-            commands::doppel::doppel_global_rule_remove,
             commands::doppel::doppel_probe_set,
+            commands::doppel::doppel_permission_set,
             commands::doppel::doppel_knowledge_forget,
             commands::doppel::doppel_lesson_forget,
             commands::doppel::doppel_knowledge_add,
@@ -622,7 +618,7 @@ fn bootstrap_event_socket(app: &mut tauri::App) {
         // socket events — otherwise early transitions emitted before the
         // first `agent_spawn` call would be lost on the broadcast bus.
         commands::agent::ensure_bridge_running(app.handle(), &state.agent_events);
-        // Doppel listens on the same buses to journal prompts / finished turns.
+        // doppel listens on the same buses to journal prompts / finished turns.
         let doppel = commands::doppel::DoppelService::new();
         doppel.start(
             app.handle(),

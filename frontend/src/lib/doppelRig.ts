@@ -1,7 +1,7 @@
 /**
- * Doppel's rig: a pure function from time to pose.
+ * doppel's rig: a pure function from time to pose.
  *
- * Doppel is an x² — a chunky x whose two lower strokes are legs and whose two
+ * doppel is an x² — a chunky x whose two lower strokes are legs and whose two
  * upper strokes are arms, wearing a small 2 as a cap on its upper-right arm
  * tip. The routine it loops through:
  *
@@ -15,7 +15,7 @@
  *   7.9 – 8.4   a pleased squint and a little wiggle
  *   8.5 – 9.7   hops home, the cap lagging behind each hop, and settles
  *
- * Over that routine sit the moods the face shows for Doppel's real state
+ * Over that routine sit the moods the face shows for doppel's real state
  * (`doppelMoodPose`): idle, thinking (looking around while a look runs),
  * attention (perked up, something new for you), asleep (off or paused),
  * reading (glasses on, studying the project), searching (a magnifier held
@@ -574,7 +574,7 @@ export function doppelPose(seconds: number): DoppelPose {
 
 // ── Moods ────────────────────────────────────────────────────────────────
 
-/** What Doppel is doing, as its posture shows it. */
+/** What doppel is doing, as its posture shows it. */
 export type DoppelMood =
   | "idle"
   | "thinking"

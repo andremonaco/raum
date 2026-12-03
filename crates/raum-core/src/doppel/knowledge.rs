@@ -1,11 +1,11 @@
-//! What Doppel knows about a project, and the probes it watches it with.
+//! What doppel knows about a project, and the probes it watches it with.
 //!
-//! Doppel studies a project the way a new colleague would: it reads what was
+//! doppel studies a project the way a new colleague would: it reads what was
 //! run in the project's sessions and the infrastructure files in the repo,
 //! and writes down where the project is deployed and which commands talk to
 //! it. From that it proposes **probes** — single read-only commands such as
 //! `fly status -a web` or `kubectl get pods -n prod` — which, once allowed,
-//! run on the heartbeat so Doppel can notice when the running system
+//! run on the heartbeat so doppel can notice when the running system
 //! changes.
 //!
 //! A probe is a command learned from chat logs, so it is treated as hostile
@@ -47,7 +47,7 @@ const MAX_PROBE_CHARS: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProbeStatus {
-    /// Doppel would like to run it; the user has not answered.
+    /// doppel would like to run it; the user has not answered.
     #[default]
     Proposed,
     /// Runs on every heartbeat.
@@ -56,7 +56,7 @@ pub enum ProbeStatus {
     Denied,
 }
 
-/// One thing Doppel knows about how the project is built, shipped or run.
+/// One thing doppel knows about how the project is built, shipped or run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct KnownFact {
@@ -67,13 +67,13 @@ pub struct KnownFact {
     pub at_ms: u64,
 }
 
-/// A read-only command Doppel runs to observe the running system.
+/// A read-only command doppel runs to observe the running system.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Probe {
     pub id: String,
     pub command: String,
-    /// What it tells Doppel, in a few words.
+    /// What it tells doppel, in a few words.
     pub purpose: String,
     pub status: ProbeStatus,
     pub created_at_ms: u64,
@@ -91,7 +91,7 @@ pub struct Probe {
 pub struct Knowledge {
     pub facts: Vec<KnownFact>,
     pub probes: Vec<Probe>,
-    /// When Doppel last studied the project (a hydration or its weekly
+    /// When doppel last studied the project (a hydration or its weekly
     /// refresh); what the next refresh is timed from. Set back after a
     /// failure, so it is retried in a day rather than a week.
     pub last_study_ms: u64,
@@ -165,9 +165,9 @@ impl Knowledge {
         before != self.facts.len() + self.probes.len()
     }
 
-    /// Record a probe Doppel would like to run. Rejected unless it passes
+    /// Record a probe doppel would like to run. Rejected unless it passes
     /// [`validate_probe`], is new, and there is room. `status` is `Allowed`
-    /// only when the user let Doppel observe on its own.
+    /// only when the user let doppel observe on its own.
     pub fn propose_probe(
         &mut self,
         id: String,
@@ -522,7 +522,7 @@ pub fn validate_probe(command: &str) -> Result<Vec<String>, String> {
     let program = argv[0].as_str();
     let Some((_, verbs)) = READ_ONLY.iter().find(|(name, _)| *name == program) else {
         return Err(format!(
-            "`{program}` is not an operations CLI Doppel may run"
+            "`{program}` is not an operations CLI doppel may run"
         ));
     };
     let args = &argv[1..];

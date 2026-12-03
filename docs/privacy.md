@@ -59,10 +59,10 @@ services over their own network paths. Those requests are originated by the
 harness binary, not by raum. Consult each harness' privacy policy for the
 specifics.
 
-## Doppel (preview; on by default, via your harness and gh)
+## doppel (preview; off until you switch it on, via your harness and gh)
 
-Doppel is **on unless you turn it off** (the inbox menu, or
-`[doppel] enabled = false`). raum runs one of your installed harnesses
+doppel does nothing until you switch it on (onboarding, Settings → doppel,
+or `[doppel] enabled = true`). Then raum runs one of your installed harnesses
 non-interactively (`claude -p`, `codex exec` or `opencode run`) as a
 subprocess — after a session finishes a turn, on a heartbeat, and when you
 write to it. raum still opens no socket of its own: the request is made by the
@@ -82,7 +82,7 @@ that harness already talks to.
   requests waiting on you, names of failing workflows and deployment
   environments, titles and labels of open issues, `cargo audit` / `npm audit`
   findings.
-- Doppel's ledger, the titles of what it reported before, your standing
+- doppel's ledger, the titles of what it reported before, your standing
   instructions and the last few messages of your conversation with it.
 - When it studies a project: the operations commands found in the project's
   Claude Code session transcripts (commands that call `fly`, `kubectl`, `aws`,
@@ -96,19 +96,19 @@ that harness already talks to.
 
 With Claude Code and Codex the harness may additionally read files in the
 repository through its read-only tools; the stronger agent may also search
-the web. A headless Doppel run cannot write files or run commands. Code is
+the web. A headless doppel run cannot write files or run commands. Code is
 only ever changed by a normal, visible harness pane — the one you (or, if you
-set *fix* to `auto`, Doppel) start in a worktree.
+set *fix* to `auto`, doppel) start in a worktree.
 
-**What Doppel runs on your machine.** Probes: read-only commands of
+**What doppel runs on your machine.** Probes: read-only commands of
 operations CLIs you already have (`kubectl get …`, `fly status …`, a `curl` of
 one URL). None runs until you allow it, unless you set *observe* to `auto`;
 each is checked against a fixed read-only allow-list and executed without a
 shell. They use whatever credentials those CLIs already have. To attribute
 usage, raum also reads token counts from the transcripts of sessions started
-from Doppel.
+from doppel.
 
-**What Doppel asks GitHub**, through `gh` exactly like the GitHub integration
+**What doppel asks GitHub**, through `gh` exactly like the GitHub integration
 below: the open Dependabot pull requests and alerts of the repository, pull
 requests that involve you, its default branch and recent workflow runs, its
 deployments and their latest status, and its open issues. If you enable
@@ -116,7 +116,7 @@ deployments and their latest status, and its open issues. If you enable
 requests.
 
 The ledger, journal and conversation are kept in a local SQLite database,
-`~/.config/raum/state/doppel/doppel.db`. See [Doppel](doppel.md).
+`~/.config/raum/state/doppel/doppel.db`. See [doppel](doppel.md).
 
 ## GitHub integration (opt-in, via gh)
 

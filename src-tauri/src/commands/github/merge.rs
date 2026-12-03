@@ -32,7 +32,7 @@ pub(crate) enum DependabotMergeOutcome {
     Merged,
 }
 
-/// Merge exactly the green head that Doppel polled, subject to the gate
+/// Merge exactly the green head that doppel polled, subject to the gate
 /// for that PR. If needed, first submit the head for review.
 pub(crate) async fn merge_dependabot_pr(
     state: &AppHandleState,

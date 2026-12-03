@@ -74,7 +74,7 @@ impl HeadlessHarness for ClaudeCode {
             "-p",
             // Streamed events rather than one envelope: the stream also
             // carries `rate_limit_event`, the real utilization of the user's
-            // plan windows, which Doppel paces itself by.
+            // plan windows, which doppel paces itself by.
             "--output-format",
             "stream-json",
             "--verbose",

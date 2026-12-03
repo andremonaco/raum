@@ -704,7 +704,7 @@ impl ReviewGateService {
         }
     }
 
-    /// Doppel has a green candidate but may have no worktree for its branch.
+    /// doppel has a green candidate but may have no worktree for its branch.
     /// Give that head the same gate decision and reviewers as a worktree PR.
     pub(super) async fn observe_dependabot(
         &self,

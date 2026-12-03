@@ -222,7 +222,7 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
     (
         "open-doppel",
         "CmdOrCtrl+Shift+L",
-        "Open Doppel's inbox and focus the message box",
+        "Open doppel's inbox and focus the message box",
     ),
     ("global-search", "CmdOrCtrl+F", "Global search"),
     ("spotlight", "CmdOrCtrl+.", "Open spotlight dock"),

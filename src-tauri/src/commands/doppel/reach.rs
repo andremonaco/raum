@@ -343,9 +343,9 @@ fn banner_for(mut arrived: Vec<Arrival>) -> Option<Banner> {
     let one_project = arrived.iter().all(|a| a.slug == top.slug);
     let more = arrived.len() - 1;
     let title = if one_project {
-        format!("Doppel · {}", top.project)
+        format!("doppel · {}", top.project)
     } else {
-        "Doppel".to_string()
+        "doppel".to_string()
     };
     let lead = if top.item.kind == ItemKind::Risk {
         format!("Risk: {}", top.item.title)
@@ -436,7 +436,7 @@ mod tests {
             item("pr0001", ItemKind::LooseEnd, Some("pull_requests"), 5),
         )])
         .unwrap();
-        assert_eq!(one.title, "Doppel · Project p");
+        assert_eq!(one.title, "doppel · Project p");
         assert_eq!(one.body, "title pr0001");
         assert_eq!(one.slug, "p");
 
@@ -460,7 +460,7 @@ mod tests {
             arrival("q", item("dep001", ItemKind::Gap, Some("deployments"), 5)),
         ])
         .unwrap();
-        assert_eq!(across.title, "Doppel");
+        assert_eq!(across.title, "doppel");
         assert_eq!(across.slug, "q", "operate before review");
         assert_eq!(across.body, "title dep001 (Project q) — and 1 more");
         assert_eq!(banner_for(Vec::new()), None);
