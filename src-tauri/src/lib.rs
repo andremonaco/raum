@@ -241,7 +241,7 @@ pub fn run() {
             commands::review::record_review_link,
             commands::review::clear_review_link,
             // Session references (clipboard half; `raum session` resolves them).
-            commands::session_ref::session_reference,
+            commands::session_ref::session_reference_copy,
             commands::agent::agent_list,
             commands::agent::agent_state,
             // Record that the user saw a completion (rail dismiss) so it

@@ -38,6 +38,8 @@ enum GridEvent {
     case dragEnd(committed: Bool)
     /// The header's review button: review that tab's session.
     case paneReview(pane: String, tab: String?)
+    /// The header's link button: copy that tab's session reference.
+    case paneReference(pane: String, tab: String?)
     /// The drag look turned on or off: the grid shrinks every pane but the
     /// dragged one; the web times its answers by it and shrinks what it
     /// draws under see-through bodies with them.
@@ -147,6 +149,8 @@ enum GridEvent {
             return ["type": "drag-end", "committed": committed]
         case let .paneReview(pane, tab):
             return ["type": "pane-review", "pane": pane, "tab": tab ?? NSNull()]
+        case let .paneReference(pane, tab):
+            return ["type": "pane-reference", "pane": pane, "tab": tab ?? NSNull()]
         case let .dragActive(active, kind, source, tab):
             var payload: [String: Any] = [
                 "type": "drag-active", "active": active, "kind": kind.rawValue, "source": source,

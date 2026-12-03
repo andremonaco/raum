@@ -6,7 +6,10 @@ import AppKit
 /// `+` and close still have web twins, in `terminal-grid/glyphs.tsx`). The
 /// review glyph is the eye of `native/PLAN.md` contract 5: the path
 /// `M1 6C2.4 3.6 4 2.5 6 2.5S9.6 3.6 11 6C9.6 8.4 8 9.5 6 9.5S2.4 8.4 1 6Z`
-/// and a circle of radius 1.5 at (6, 6), stroke 1.6, round joins.
+/// and a circle of radius 1.5 at (6, 6), stroke 1.6, round joins. The link
+/// glyph (copy session reference) is a chain link: two brackets of radius
+/// 2.5, `M4.5 8.5H3.5A2.5 2.5 0 0 1 3.5 3.5H4.5` and its mirror
+/// `M7.5 3.5H8.5A2.5 2.5 0 0 1 8.5 8.5H7.5`, joined by `M4 6H8`.
 @MainActor
 enum GridGlyphs {
     // MARK: Kind icons
@@ -90,7 +93,7 @@ enum GridGlyphs {
     // MARK: Chrome glyphs
 
     enum Chrome {
-        case plus, minus, maximize, restore, close, review, scrollToBottom
+        case plus, minus, maximize, restore, close, review, link, scrollToBottom
     }
 
     /// Stroke of every chrome glyph, in units of the 12×12 view box.
@@ -144,6 +147,21 @@ enum GridGlyphs {
             path.close()
             // The pupil.
             path.appendOval(in: CGRect(origin: point(4.5, 4.5), size: CGSize(width: 3 * scale, height: 3 * scale)))
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
+        case .link:
+            // Each bracket is a half circle (two quarter Béziers) with a
+            // short straight end above and below.
+            let k: CGFloat = 0.5523 * 2.5
+            path.move(to: point(4.5, 8.5)); path.line(to: point(3.5, 8.5))
+            path.curve(to: point(1, 6), controlPoint1: point(3.5 - k, 8.5), controlPoint2: point(1, 6 + k))
+            path.curve(to: point(3.5, 3.5), controlPoint1: point(1, 6 - k), controlPoint2: point(3.5 - k, 3.5))
+            path.line(to: point(4.5, 3.5))
+            path.move(to: point(7.5, 3.5)); path.line(to: point(8.5, 3.5))
+            path.curve(to: point(11, 6), controlPoint1: point(8.5 + k, 3.5), controlPoint2: point(11, 6 - k))
+            path.curve(to: point(8.5, 8.5), controlPoint1: point(11, 6 + k), controlPoint2: point(8.5 + k, 8.5))
+            path.line(to: point(7.5, 8.5))
+            path.move(to: point(4, 6)); path.line(to: point(8, 6))
             path.lineJoinStyle = .round
             path.lineCapStyle = .round
         }

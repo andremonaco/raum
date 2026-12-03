@@ -493,4 +493,27 @@ final class DragPreviewTests: XCTestCase {
         grid.apply(snapshot())
         XCTAssertTrue(a.headerView.reviewButton.isHidden, "gone when no longer reviewable")
     }
+
+    // MARK: Link button
+
+    func testAReviewablePaneHasALinkButtonBesideReview() throws {
+        grid.apply(snapshot(reviewable: true))
+        let a = try XCTUnwrap(grid.paneView("a"))
+        let b = try XCTUnwrap(grid.paneView("b"))
+        let link = a.headerView.linkButton
+        XCTAssertFalse(link.isHidden)
+        XCTAssertTrue(b.headerView.linkButton.isHidden, "b is not reviewable")
+        XCTAssertEqual(link.toolTip, "Copy session reference")
+        XCTAssertEqual(link.glyph, .link)
+        XCTAssertEqual(link.frame.size, CGSize(width: 16, height: 16))
+        XCTAssertEqual(link.frame.maxX + 4, a.headerView.reviewButton.frame.minX, "right before review")
+
+        link.onPress?()
+        XCTAssertEqual(types, ["pane-reference"])
+        XCTAssertEqual(events[0]["pane"] as? String, "a")
+        XCTAssertEqual(events[0]["tab"] as? String, "ta")
+
+        grid.apply(snapshot())
+        XCTAssertTrue(a.headerView.linkButton.isHidden, "gone when no longer reviewable")
+    }
 }

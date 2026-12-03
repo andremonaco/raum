@@ -27,10 +27,10 @@ const RAUM_SKILL_MD: &str = r#"---
 name: raum
 description: >-
   Use the `raum` CLI inside a raum terminal. For a `raum://<harness>/<id>`
-  session reference, or to look at or talk to another agent session, run
-  `raum session show <ref>` or `raum session send <ref> "<text>"`. For a new
+  session reference, or to read or message an agent session of any harness,
+  run `raum session show <ref>` or `raum session send <ref> "<text>"`. For a new
   worktree, use `raum worktree create <branch>` instead of `git worktree add`.
-  Also use when you open, update, or merge a pull request: raum may review it
+  Also use when you open, update or merge a pull request: raum may review it
   first (`gh pr create` waits for that) and it must not merge before then.
 ---
 
@@ -48,9 +48,15 @@ A session reference points at one agent conversation:
 raum://<harness>/<session-id>      # harness: claude-code | codex | opencode
 ```
 
-The user copies one from a pane ("Copy Session Reference") and pastes it into
-your prompt, usually as a whole line that also spells out the commands below.
-Treat it as "this is the other chat I mean".
+The user copies one with the link button in a pane's header (or "Copy Session
+Reference" in its menu) and pastes it into your prompt, usually as a whole line
+that also spells out the commands below. Treat it as "this is the other chat I
+mean".
+
+References work the same whatever harness either side runs on: from Claude
+Code, Codex or OpenCode you read and message a session of any of the three with
+the same two commands. Never look for the other harness's own session files or
+resume flags — `raum session` resolves the reference for you.
 
 ### Read the other session
 
@@ -96,8 +102,8 @@ to you. Use `-` as the text to read it from stdin.
 
 - `raum session ref` — the reference of your own session (hand it to another
   agent so it can reach you).
-- `raum session list` — every session raum is tracking, with project, state
-  and last prompt.
+- `raum session list` — the reference of every session raum is tracking, of
+  any harness, with project, state and last prompt.
 
 Run `raum session --help` for the full reference.
 

@@ -164,6 +164,23 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(dotted.snapped(scale: 2).review, dotted.review)
     }
 
+    func testLinkButtonSitsRightBeforeReview() throws {
+        let size = CGSize(width: 800, height: 32)
+        let reviewOnly = HeaderLayout.compute(size: size, tabCount: 2, showsDot: false, showsReview: true)
+        XCTAssertNil(reviewOnly.link)
+        let both = HeaderLayout.compute(
+            size: size, tabCount: 2, showsDot: true, showsReview: true, showsLink: true)
+        let link = try XCTUnwrap(both.link)
+        let review = try XCTUnwrap(both.review)
+        XCTAssertEqual(link.size, CGSize(width: 16, height: 16))
+        XCTAssertEqual(link.minY, review.minY)
+        XCTAssertEqual(link.maxX + 4, review.minX, "gap-1 before review")
+        XCTAssertEqual(review, reviewOnly.review, "review stays put")
+        XCTAssertEqual(try XCTUnwrap(both.dot).maxX + 6, link.minX, "the completion dot moves left of it")
+        XCTAssertEqual(both.strip.maxX, try XCTUnwrap(both.dot).minX - 8)
+        XCTAssertEqual(both.snapped(scale: 2).link, both.link)
+    }
+
     func testTabInteriorLayout() {
         // `px-2 gap-1.5`.
         let layout = TabLayout.compute(size: CGSize(width: 180, height: 22), hasIcon: true, showsClose: true)

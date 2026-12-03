@@ -2274,6 +2274,7 @@ describe("native terminals (contract 7)", () => {
         { type: "pane-maximize-toggle", pane },
         { type: "pane-close", pane },
         { type: "pane-review", pane, tab: "b1" },
+        { type: "pane-reference", pane, tab: "b1" },
         { type: "tab-rename", pane, tab: "b1", label: "renamed" },
       ]) {
         grid.emit(event);
@@ -2284,6 +2285,7 @@ describe("native terminals (contract 7)", () => {
       expect(JSON.stringify(runtimeLayoutStore.panes)).toBe(before);
       expect(maximizedPaneId()).toBeNull();
       expect(grid.calls.map(([command]) => command)).not.toContain("terminal_kill");
+      expect(grid.calls.map(([command]) => command)).not.toContain("session_reference_copy");
       expect(tabMenu()).toBeNull();
       expect(pendingReviewPicker()).toBeNull();
 
@@ -2292,6 +2294,23 @@ describe("native terminals (contract 7)", () => {
       await vi.waitFor(() => expect(grid.applied.at(-1)?.panes[0]?.spotlight).toBeUndefined());
       grid.emit({ type: "pane-maximize-toggle", pane: "b" });
       expect(maximizedPaneId()).toBe("b");
+    } finally {
+      grid.dispose();
+    }
+  });
+
+  it("copies the session reference of the tab the header's link button names", async () => {
+    const grid = await startGrid();
+    try {
+      grid.emit({ type: "pane-reference", pane: "b", tab: "b1" });
+      // No tab: the pane's active one.
+      grid.emit({ type: "pane-reference", pane: "b" });
+      await callsReturn();
+
+      expect(grid.calls.filter(([command]) => command === "session_reference_copy")).toEqual([
+        ["session_reference_copy", { sessionId: AGENT }],
+        ["session_reference_copy", { sessionId: AGENT }],
+      ]);
     } finally {
       grid.dispose();
     }

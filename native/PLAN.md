@@ -516,6 +516,7 @@ Events (contract 3):
 | `drag-hover` | `kind` (`pane` or `tab`), `source` (pane), `tab` (when `kind` is `tab`), `target` (pane or null), `zone` (`left`/`right`/`top`/`bottom`, or null for "no landing") | sets the same drag-preview state the web drag uses, so the layout projection yields the preview tree; publishes a snapshot with `animate` and `drag` set. `zone: null` restores the real layout. |
 | `drag-end` | `committed` (bool) | clears the drag-preview state. On `committed: true` the `pane-drop` / `tab-detach` that follows applies the change. |
 | `pane-review` | `pane`, `tab` | starts a review of that tab's session (see below) |
+| `pane-reference` | `pane`, `tab` | copies that tab's session reference (`session_reference_copy`; the backend writes the clipboard, as no webview click started it) |
 
 `pane-drop` and `tab-detach` no longer carry `zone: "center"`.
 
@@ -524,7 +525,8 @@ Snapshot (contract 1), optional and additive:
 - Top level: `"drag": { "source": "<pane id>" }` — a drag preview is showing.
   Every pane's `rect` is then its place in the *previewed* layout, including
   the source pane's own landing rect.
-- Pane: `"reviewable": true` — show the review button in this pane's header.
+- Pane: `"reviewable": true` — show the review button in this pane's header,
+  and the link button (copy session reference) right before it.
 
 Clarifications (grid-bridge-3), additive:
 
@@ -591,7 +593,12 @@ Clarifications (native-drag), additive:
 - A preview snapshot that arrives after a committed release is taken as the
   final layout; after a cancelled one its rects are ignored until a snapshot
   without `drag` arrives.
-- `pane-review` `tab` is the pane's active tab (null when it has none).
+- `pane-review` `tab` is the pane's active tab (null when it has none); so is
+  `pane-reference`'s.
+- Link button glyph: a chain link in the same 12 × 12 box, stroke 1.6, round
+  caps and joins: `M4.5 8.5H3.5A2.5 2.5 0 0 1 3.5 3.5H4.5`, its mirror
+  `M7.5 3.5H8.5A2.5 2.5 0 0 1 8.5 8.5H7.5` and `M4 6H8`. Tooltip: "Copy
+  session reference".
 - Keep-alive: while a landing stays engaged (the user holds the pane still on
   it), the grid sends the identical `drag-hover` again every 2 s, so the
   web's 5 s idle clear never drops a preview that is still held. The web
@@ -2463,7 +2470,7 @@ Frontend, as built (`p2-frontend`, 2026-12-02):
   panes), their tooltips' first line the project's name. The web drops every
   chrome event for one (`tab-select`, `tab-close`, `tab-new`,
   `pane-minimize`, `pane-maximize-toggle`, `pane-close`, `pane-review`,
-  `tab-rename`, a header `context-menu`), and for any pane while the
+  `pane-reference`, `tab-rename`, a header `context-menu`), and for any pane while the
   spotlight is on; `focus` focuses in place.
 - **Rename** from the tab menu is `native_grid_perform(sessionId, "rename")`
   (the grid's in-place editor); the web rename field is gone, and a tab
@@ -2509,8 +2516,8 @@ Swift, as built (`p2-swift`, 2026-12-02):
   activeTabId }`, and the web focuses the pane in place (the keyboard goes
   to that terminal, no jump to its project); `tab-select`,
   `tab-close`, `tab-new`, `pane-minimize`, `pane-maximize-toggle`,
-  `pane-close`, `pane-review`, `tab-rename` and the header `context-menu`
-  are never sent for it. The body's `context-menu` and `file-drop` are.
+  `pane-close`, `pane-review`, `pane-reference`, `tab-rename` and the header
+  `context-menu` are never sent for it. The body's `context-menu` and `file-drop` are.
 - **`raum_grid_perform` action `rename`** (by session id, like the others):
   the tab showing the session, if `renamable` and not in a spotlight pane,
   opens the native in-place label editor. The editor takes the keyboard (a

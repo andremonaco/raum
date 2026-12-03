@@ -315,6 +315,13 @@ final class ThemeAndEventTests: XCTestCase {
         XCTAssertEqual(review["tab"] as? String, "t")
         XCTAssertTrue(try decode(.paneReview(pane: "a", tab: nil))["tab"] is NSNull)
 
+        let reference = try decode(.paneReference(pane: "a", tab: "t"))
+        XCTAssertEqual(reference["type"] as? String, "pane-reference")
+        XCTAssertEqual(reference["pane"] as? String, "a")
+        XCTAssertEqual(reference["tab"] as? String, "t")
+        XCTAssertEqual(Set(reference.keys), ["type", "pane", "tab"])
+        XCTAssertTrue(try decode(.paneReference(pane: "a", tab: nil))["tab"] is NSNull)
+
         let look = try decode(.dragActive(active: true, kind: .pane, source: "a", tab: nil))
         XCTAssertEqual(look["type"] as? String, "drag-active")
         XCTAssertEqual(look["active"] as? Bool, true)

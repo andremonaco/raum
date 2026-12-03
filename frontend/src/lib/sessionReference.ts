@@ -1,18 +1,16 @@
 /**
- * "Copy Session Reference" — put a pasteable pointer to a pane's harness
+ * "Copy session reference" — put a pasteable pointer to a pane's harness
  * conversation on the clipboard.
  *
  * The backend builds the text (`raum://<harness>/<id>` plus the two
- * `raum session` commands an agent needs to act on it); pasting it into
- * another harness lets that agent read this session's messages or message it.
- * Shared by the pane right-click menu and the tab menu.
+ * `raum session` commands an agent needs to act on it) and writes it to the
+ * clipboard itself; pasting it into another harness lets that agent read this
+ * session's messages or message it. Shared by the pane header's link button
+ * (native grid), the pane right-click menu and the tab menu.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "solid-sonner";
-
-/** Marks a rejection that came from the backend rather than the clipboard. */
-class BackendError extends Error {}
 
 /**
  * Write text that is still being fetched.
@@ -39,8 +37,8 @@ export async function writePendingText(text: Promise<string>): Promise<void> {
  * common one is a session that has not received its first prompt yet, which
  * has no harness id to reference.
  *
- * Must be called synchronously from the click handler: the clipboard write has
- * to begin inside the user gesture (see {@link writePendingText}).
+ * The backend writes the clipboard (`session_reference_copy`), so this works
+ * from a click the webview never saw (the native grid's header button).
  */
 export async function copySessionReference(sessionId: string | null | undefined): Promise<boolean> {
   if (!sessionId) {
@@ -49,20 +47,11 @@ export async function copySessionReference(sessionId: string | null | undefined)
     });
     return false;
   }
-  const text = invoke<string>("session_reference", { sessionId }).catch((err: unknown) => {
-    throw new BackendError(typeof err === "string" ? err : String(err));
-  });
   try {
-    await writePendingText(text);
+    await invoke("session_reference_copy", { sessionId });
   } catch (err) {
-    // A backend failure also rejects the clipboard write that was waiting on
-    // it; ask the backend promise which of the two actually went wrong.
-    const backend = await text.then(
-      () => null,
-      (e: unknown) => (e instanceof BackendError ? e.message : null),
-    );
     toast.error("Could not copy session reference", {
-      description: backend ?? `Clipboard write failed: ${String(err)}`,
+      description: typeof err === "string" ? err : String(err),
     });
     return false;
   }

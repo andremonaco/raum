@@ -1,10 +1,12 @@
-//! "Copy Session Reference" — the clipboard half of session references.
+//! "Copy session reference" — the clipboard half of session references.
 //!
 //! Turns a pane into the pasteable `raum://<harness>/<id>` line defined in
 //! [`raum_core::session_ref`]. The other half — resolving a pasted reference —
 //! is the headless `raum session` CLI (`src-tauri/src/cli_session.rs`), which
 //! runs inside the receiving agent's pane.
 
+use objc2_app_kit::NSPasteboard;
+use objc2_foundation::NSString;
 use raum_core::AgentKind;
 use raum_core::config::TrackedSession;
 use raum_core::session_ref::{SessionRef, reference_text};
@@ -12,18 +14,22 @@ use tauri::State;
 
 use crate::state::AppHandleState;
 
-/// Clipboard text referencing the harness session running in pane
-/// `session_id`.
+/// Put the reference to the harness session running in pane `session_id` on
+/// the clipboard.
+///
+/// The backend writes the pasteboard itself, not the webview: the copy is
+/// started from the native grid's header button as well as from web menus,
+/// and WebKit refuses a clipboard write that no click in the webview started.
 ///
 /// # Errors
 /// Returns a user-facing sentence when the pane cannot be referenced: it is a
 /// shell, raum is not tracking it, or its harness has not reported a session
-/// id yet.
+/// id yet; or when the pasteboard refused the text.
 #[tauri::command]
-pub fn session_reference(
+pub fn session_reference_copy(
     state: State<'_, AppHandleState>,
     session_id: String,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let rows = state
         .config_store
         .lock()
@@ -31,7 +37,21 @@ pub fn session_reference(
         .read_sessions()
         .map_err(|e| format!("read session state: {e}"))?
         .sessions;
-    reference_for_pane(&rows, &session_id)
+    write_clipboard(&reference_for_pane(&rows, &session_id)?)
+}
+
+/// Replace the general pasteboard's contents with `text`.
+fn write_clipboard(text: &str) -> Result<(), String> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // `NSPasteboardTypeString`'s value, spelled out: the extern static can
+    // only be read in `unsafe`.
+    let plain_text = NSString::from_str("public.utf8-plain-text");
+    if pasteboard.setString_forType(&NSString::from_str(text), &plain_text) {
+        Ok(())
+    } else {
+        Err("The clipboard refused the text.".to_string())
+    }
 }
 
 fn reference_for_pane(rows: &[TrackedSession], session_id: &str) -> Result<String, String> {

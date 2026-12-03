@@ -152,8 +152,8 @@ enum GridGeometry {
 /// Where everything in a pane header goes, in header coordinates (top-left).
 /// A left strip (6 pt inset, 4 pt gaps) of tabs and the `+`, then a right
 /// cluster (8 pt inset, 4 pt gaps) of the hidden-completion dot,
-/// the review button (when the pane is reviewable) and the minimize,
-/// maximize and close buttons, all vertically centered.
+/// the link and review buttons (when the pane is reviewable) and the
+/// minimize, maximize and close buttons, all vertically centered.
 ///
 /// Tabs are chips that share the strip (`grow basis-[180px]`, 120…300 pt);
 /// a pane's only tab is a plain title that hugs its text (`min-w-0 shrink`,
@@ -168,6 +168,9 @@ struct HeaderLayout: Equatable {
     var dot: CGRect?
     var doppel: CGRect?
     var usage: CGRect?
+    /// The link button (copy session reference), right before review; nil
+    /// when not shown.
+    var link: CGRect?
     /// The review button, right before minimize; nil when not shown.
     var review: CGRect?
     var minimize: CGRect
@@ -191,6 +194,7 @@ struct HeaderLayout: Equatable {
     ///   - tabCount: tab slots in the strip.
     ///   - showsDot: a non-active tab has an unacknowledged completion.
     ///   - showsReview: the pane is reviewable (contract 5).
+    ///   - showsLink: the link button shows (left of review, when both do).
     ///   - soloWidth: the width the only tab's content asks for, when the
     ///     strip shows a pane's only tab as a plain title; nil for chips.
     static func compute(
@@ -198,6 +202,7 @@ struct HeaderLayout: Equatable {
         tabCount: Int,
         showsDot: Bool,
         showsReview: Bool = false,
+        showsLink: Bool = false,
         soloWidth: CGFloat? = nil,
         showsDoppel: Bool = false,
         usageWidth: CGFloat = 0
@@ -216,9 +221,17 @@ struct HeaderLayout: Equatable {
         var review: CGRect?
         if showsReview {
             let button = CGRect(
-                x: minimize.minX - clusterGap - buttonSize, y: centered(buttonSize),
+                x: clusterStart - clusterGap - buttonSize, y: centered(buttonSize),
                 width: buttonSize, height: buttonSize)
             review = button
+            clusterStart = button.minX
+        }
+        var link: CGRect?
+        if showsLink {
+            let button = CGRect(
+                x: clusterStart - clusterGap - buttonSize, y: centered(buttonSize),
+                width: buttonSize, height: buttonSize)
+            link = button
             clusterStart = button.minX
         }
         var dot: CGRect?
@@ -271,6 +284,7 @@ struct HeaderLayout: Equatable {
             dot: dot,
             doppel: doppel,
             usage: usage,
+            link: link,
             review: review,
             minimize: minimize,
             maximize: maximize,
@@ -292,6 +306,7 @@ extension HeaderLayout {
         copy.dot = dot.map(snap)
         copy.doppel = doppel.map(snap)
         copy.usage = usage.map(snap)
+        copy.link = link.map(snap)
         copy.review = review.map(snap)
         copy.minimize = snap(minimize)
         copy.maximize = snap(maximize)

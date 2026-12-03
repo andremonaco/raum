@@ -25,6 +25,8 @@ struct HeaderActions {
     var close: () -> Void = {}
     /// The review button (contract 5).
     var review: () -> Void = {}
+    /// The link button: copy the session reference.
+    var reference: () -> Void = {}
     /// (tab id or nil, event) — right click on the header or a tab.
     var contextMenu: (String?, NSEvent) -> Void = { _, _ in }
     /// (tab id or nil for the header's empty area, event) — a left press that
@@ -351,6 +353,7 @@ final class HeaderView: GridBaseView {
     let doppelMark = LabelView(frame: .zero)
     let contextRing = UsageIndicatorView(.ring)
     let usageMeter = UsageIndicatorView(.meter)
+    let linkButton = GlyphButton(glyph: .link, cornerRadius: 4)
     let reviewButton = GlyphButton(glyph: .review, cornerRadius: 4)
     private let minimizeButton = GlyphButton(glyph: .minus, cornerRadius: 4)
     private let maximizeButton = GlyphButton(glyph: .maximize, cornerRadius: 4)
@@ -398,11 +401,14 @@ final class HeaderView: GridBaseView {
         addSubview(doppelMark)
         addSubview(contextRing)
         addSubview(usageMeter)
+        linkButton.name = "Copy session reference"
         reviewButton.name = "Review this session"
         minimizeButton.name = "Minimize to dock"
         maximizeButton.name = "Maximize"
         closeButton.name = "Close"
+        linkButton.isHidden = true
         reviewButton.isHidden = true
+        addSubview(linkButton)
         addSubview(reviewButton)
         addSubview(minimizeButton)
         addSubview(maximizeButton)
@@ -412,6 +418,7 @@ final class HeaderView: GridBaseView {
         maximizeButton.onPress = { [weak self] in self?.actions.toggleMaximize() }
         closeButton.onPress = { [weak self] in self?.actions.close() }
         reviewButton.onPress = { [weak self] in self?.actions.review() }
+        linkButton.onPress = { [weak self] in self?.actions.reference() }
         for control in controls { control.alphaValue = HeaderView.controlsRestingOpacity }
         addTrackingArea(NSTrackingArea(
             rect: .zero,
@@ -422,7 +429,8 @@ final class HeaderView: GridBaseView {
 
     /// The window controls: the `+` and the right cluster, usage readouts included.
     private var controls: [NSView] {
-        [plusButton, dot, contextRing, usageMeter, reviewButton, minimizeButton, maximizeButton, closeButton]
+        [plusButton, dot, contextRing, usageMeter, linkButton, reviewButton, minimizeButton, maximizeButton,
+         closeButton]
     }
 
     /// The hidden-completion dot's tooltip and accessibility label.
@@ -482,9 +490,13 @@ final class HeaderView: GridBaseView {
         contextRing.configure(usage?.context, palette: palette)
         usageMeter.configure(usage?.consumption, palette: palette)
 
+        // Both act on the active tab's agent session: a reviewable pane has
+        // one (contract 5).
         showsReview = pane.reviewable && !readOnly
         reviewButton.isHidden = !showsReview
         reviewButton.colors = .resolve(palette, danger: false)
+        linkButton.isHidden = !showsReview
+        linkButton.colors = .resolve(palette, danger: false)
 
         for button in [plusButton, minimizeButton, maximizeButton, closeButton] {
             button.isHidden = readOnly
@@ -595,7 +607,8 @@ final class HeaderView: GridBaseView {
         // A pane's only tab is a title that hugs its text.
         let solo = tabViews.count == 1 && count == 1 ? tabViews[0].contentWidth : nil
         return HeaderLayout.compute(
-            size: size, tabCount: count, showsDot: showsDot, showsReview: showsReview, soloWidth: solo,
+            size: size, tabCount: count, showsDot: showsDot, showsReview: showsReview,
+            showsLink: showsReview, soloWidth: solo,
             showsDoppel: !doppelMark.text.isEmpty,
             usageWidth: showsUsage ? UsageIndicatorView.pairWidth : 0
         )
@@ -665,6 +678,7 @@ final class HeaderView: GridBaseView {
                 place(indicator, frame, animated: animated)
             }
         }
+        if let rect = layout.link { place(linkButton, rect, animated: animated) }
         if let rect = layout.review { place(reviewButton, rect, animated: animated) }
         place(minimizeButton, layout.minimize, animated: animated)
         place(maximizeButton, layout.maximize, animated: animated)

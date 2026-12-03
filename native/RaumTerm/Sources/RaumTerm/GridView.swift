@@ -559,6 +559,9 @@ final class GridView: CutoutView {
             review: { [weak self, weak view] in
                 self?.emitChrome(.paneReview(pane: id, tab: view?.model.activeTab?.id), pane: id)
             },
+            reference: { [weak self, weak view] in
+                self?.emitChrome(.paneReference(pane: id, tab: view?.model.activeTab?.id), pane: id)
+            },
             contextMenu: { [weak self, weak view] tab, event in
                 guard let self else { return }
                 let point = self.windowCSSPoint(event)

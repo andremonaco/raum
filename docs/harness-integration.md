@@ -274,7 +274,8 @@ to the worktree it left. Shell panes never move. Code:
 A session reference lets one agent look at, or talk to, another agent's
 conversation — across harnesses.
 
-**Copy.** Right-click a harness pane (or its tab) → **Copy Session
+**Copy.** Click the link button in a harness pane's header, next to the
+review button, or right-click the pane (or its tab) → **Copy Session
 Reference**. The clipboard gets one line:
 
 ```

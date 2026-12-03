@@ -81,6 +81,7 @@ import { doppelAttribution, doppelItemForSession } from "./doppel";
 import { paneUsage, type PaneUsage } from "./paneUsage";
 import { kindDisplayLabel, type AgentKind } from "./agentKind";
 import { pasteDroppedPaths } from "./fileDrop";
+import { copySessionReference } from "./sessionReference";
 import { WINDOW_RESIZE_ACTIVE_CLASS } from "./gridResizeClass";
 import { leafIds, projectToRects, type Axis, type Direction, type LayoutNode } from "./layoutTree";
 import {
@@ -212,7 +213,7 @@ export interface GridPane {
   draggable: boolean;
   /** Contract 4: absent when the pane is not highlighted. */
   highlight?: GridHighlight;
-  /** Contract 5: the header shows the review button. Absent when false. */
+  /** Contract 5: the header shows the review and link buttons. Absent when false. */
   reviewable?: boolean;
   /** Readouts for the active session in the project view. */
   doppelAttribution?: string;
@@ -505,7 +506,8 @@ export function tabTooltip(
  * (read-only chrome), whose tooltips name their project. Highlight: a review
  * link of the active session (project view only); the grid draws a file
  * drag's look itself. A layout agent pane whose active tab has a session is
- * `reviewable` in the project view (its header shows the review button).
+ * `reviewable` in the project view (its header shows the review and link
+ * buttons).
  */
 export function collectGridPanes(args: CollectGridPanesArgs): GridPaneInput[] {
   const groups = new Map<string, TerminalSurfaceDescriptor[]>();
@@ -2069,6 +2071,7 @@ type GridEvent =
   | ({ type: "drag-hover" } & DragHoverEvent)
   | { type: "drag-end"; committed?: unknown }
   | { type: "pane-review"; pane?: unknown; tab?: unknown }
+  | { type: "pane-reference"; pane?: unknown; tab?: unknown }
   | { type: "drag-active"; active?: unknown; kind?: unknown; source?: unknown; tab?: unknown };
 
 export interface PaneDropEvent {
@@ -3712,6 +3715,15 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
       case "pane-review": {
         const pane = idOf(event.pane);
         if (pane && chromeEditable(pane)) startReview(pane, idOf(event.tab) ?? undefined);
+        return;
+      }
+      case "pane-reference": {
+        // The header's link button: copy that tab's session reference. The
+        // backend writes the clipboard; this click never reached the webview.
+        const pane = idOf(event.pane);
+        if (pane && chromeEditable(pane)) {
+          void copySessionReference(snapshotTab(published, pane, idOf(event.tab))?.sessionId);
+        }
         return;
       }
       case "tab-rename": {

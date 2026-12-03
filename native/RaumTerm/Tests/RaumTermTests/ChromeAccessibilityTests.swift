@@ -71,14 +71,16 @@ final class ChromeAccessibilityTests: XCTestCase {
         let controls = try buttons("b")
         XCTAssertEqual(
             Set(controls.keys),
-            ["New tab", "Review this session", "Minimize to dock", "Maximize", "Close", "Close tab"]
+            ["New tab", "Copy session reference", "Review this session", "Minimize to dock", "Maximize",
+             "Close", "Close tab"]
         )
         for (name, button) in controls {
             XCTAssertEqual(button.accessibilityRole(), .button, name)
             XCTAssertEqual(button.toolTip, name, "every header control has its tooltip")
         }
-        // A pane that is not reviewable has no review button for VoiceOver.
+        // A pane that is not reviewable has no review or link button for VoiceOver.
         XCTAssertNil(try buttons("a")["Review this session"])
+        XCTAssertNil(try buttons("a")["Copy session reference"])
         XCTAssertTrue(try XCTUnwrap(controls["Minimize to dock"]).accessibilityPerformPress())
         XCTAssertTrue(try XCTUnwrap(controls["New tab"]).accessibilityPerformPress())
         XCTAssertEqual(types(), ["pane-minimize", "tab-new"])
@@ -216,10 +218,10 @@ final class ChromeAccessibilityTests: XCTestCase {
         let tabs = descendants(TabView.self, of: pane.headerView)
         XCTAssertEqual(tabs.map(\.tabId), ["tb"], "the active tab's title alone")
         XCTAssertTrue(pane.headerView.readOnly)
-        XCTAssertEqual(try buttons("b").keys.sorted(), [], "no `+`, review, minimize, maximize or close")
+        XCTAssertEqual(try buttons("b").keys.sorted(), [], "no `+`, link, review, minimize, maximize or close")
         // Back in the project view the controls return.
         grid.apply(snapshot())
-        XCTAssertEqual(try buttons("b").count, 6)
+        XCTAssertEqual(try buttons("b").count, 7)
     }
 
     func testASpotlightPaneReportsNothingButFocus() throws {
@@ -233,6 +235,7 @@ final class ChromeAccessibilityTests: XCTestCase {
         actions.toggleMaximize()
         actions.close()
         actions.review()
+        actions.reference()
         actions.renameTab("tb", "x")
         XCTAssertEqual(types(), [], "read-only chrome")
         // A press on its header never becomes a pane drag.

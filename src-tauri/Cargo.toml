@@ -63,7 +63,12 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSThread",
 ] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSResponder"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSDockTile",
+    "NSPasteboard",
+    "NSResponder",
+] }
 objc2-user-notifications = { version = "0.3", features = [
     "block2",
     "UNNotification",

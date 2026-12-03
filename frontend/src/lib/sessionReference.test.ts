@@ -12,130 +12,37 @@ vi.mock("solid-sonner", () => ({
   },
 }));
 
-import { copySessionReference } from "./sessionReference";
-
-const REFERENCE = "raum://codex/abc (Codex session in raum — read it with …)";
+import { copySessionReference, writePendingText } from "./sessionReference";
 
 describe("copySessionReference", () => {
-  const writeText = vi.fn();
-
   beforeEach(() => {
     invoke.mockReset();
     toastSuccess.mockReset();
     toastError.mockReset();
-    writeText.mockReset();
-    writeText.mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText },
-    });
   });
 
-  it("writes the backend's reference text to the clipboard", async () => {
-    invoke.mockResolvedValue(REFERENCE);
+  it("has the backend put the reference on the clipboard", async () => {
+    invoke.mockResolvedValue(undefined);
 
     await expect(copySessionReference("raum-codex-1")).resolves.toBe(true);
 
-    expect(invoke).toHaveBeenCalledWith("session_reference", { sessionId: "raum-codex-1" });
-    expect(writeText).toHaveBeenCalledWith(REFERENCE);
+    expect(invoke).toHaveBeenCalledWith("session_reference_copy", { sessionId: "raum-codex-1" });
     expect(toastSuccess).toHaveBeenCalledTimes(1);
     expect(toastError).not.toHaveBeenCalled();
   });
 
-  it("shows the backend's reason and leaves the clipboard alone when there is no id yet", async () => {
+  it("shows the backend's reason when the session cannot be referenced", async () => {
     invoke.mockRejectedValue(
-      "This session has no id yet. Send it a first prompt, then copy again.",
+      "This session has no id yet. Send a prompt and wait for the turn to finish, then copy again.",
     );
 
     await expect(copySessionReference("raum-codex-1")).resolves.toBe(false);
 
-    expect(writeText).not.toHaveBeenCalled();
     expect(toastSuccess).not.toHaveBeenCalled();
     expect(toastError).toHaveBeenCalledWith(
       "Could not copy session reference",
-      expect.objectContaining({ description: expect.stringContaining("first prompt") }),
+      expect.objectContaining({ description: expect.stringContaining("turn to finish") }),
     );
-  });
-
-  it("does not claim success when the clipboard write fails", async () => {
-    invoke.mockResolvedValue(REFERENCE);
-    writeText.mockRejectedValue(new Error("denied"));
-
-    await expect(copySessionReference("raum-codex-1")).resolves.toBe(false);
-
-    expect(toastSuccess).not.toHaveBeenCalled();
-    expect(toastError).toHaveBeenCalledTimes(1);
-  });
-
-  describe("where ClipboardItem is available (WebKit)", () => {
-    const write = vi.fn();
-
-    class FakeClipboardItem {
-      constructor(readonly items: Record<string, Promise<Blob>>) {}
-    }
-
-    beforeEach(() => {
-      write.mockReset();
-      // Like the real API, the write settles with its content promise.
-      write.mockImplementation(async (items: FakeClipboardItem[]) => {
-        await items[0].items["text/plain"];
-      });
-      vi.stubGlobal("ClipboardItem", FakeClipboardItem);
-      Object.defineProperty(navigator, "clipboard", {
-        configurable: true,
-        value: { write, writeText },
-      });
-    });
-
-    afterEach(() => {
-      vi.unstubAllGlobals();
-    });
-
-    it("starts the clipboard write inside the click, before the backend answers", async () => {
-      let answer: (text: string) => void = () => {};
-      invoke.mockReturnValue(new Promise<string>((resolve) => (answer = resolve)));
-
-      const done = copySessionReference("raum-codex-1");
-
-      // Still synchronous with the click: WebKit rejects a write that begins
-      // after an await.
-      expect(write).toHaveBeenCalledTimes(1);
-      expect(toastSuccess).not.toHaveBeenCalled();
-
-      answer(REFERENCE);
-      await expect(done).resolves.toBe(true);
-
-      const item = write.mock.calls[0][0][0] as FakeClipboardItem;
-      await expect((await item.items["text/plain"]).text()).resolves.toBe(REFERENCE);
-      expect(writeText).not.toHaveBeenCalled();
-      expect(toastSuccess).toHaveBeenCalledTimes(1);
-    });
-
-    it("reports the backend's reason, not a clipboard error, when there is no id yet", async () => {
-      invoke.mockRejectedValue(
-        "This session has no id yet. Send it a first prompt, then copy again.",
-      );
-
-      await expect(copySessionReference("raum-codex-1")).resolves.toBe(false);
-
-      expect(toastSuccess).not.toHaveBeenCalled();
-      expect(toastError).toHaveBeenCalledWith(
-        "Could not copy session reference",
-        expect.objectContaining({ description: expect.stringContaining("first prompt") }),
-      );
-    });
-
-    it("reports a clipboard refusal as such", async () => {
-      invoke.mockResolvedValue(REFERENCE);
-      write.mockRejectedValue(new Error("NotAllowedError"));
-
-      await expect(copySessionReference("raum-codex-1")).resolves.toBe(false);
-
-      expect(toastError).toHaveBeenCalledWith(
-        "Could not copy session reference",
-        expect.objectContaining({ description: expect.stringContaining("Clipboard write failed") }),
-      );
-    });
   });
 
   it("does not call the backend for a pane without a session", async () => {
@@ -143,5 +50,69 @@ describe("copySessionReference", () => {
 
     expect(invoke).not.toHaveBeenCalled();
     expect(toastError).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("writePendingText", () => {
+  const writeText = vi.fn();
+  const write = vi.fn();
+
+  class FakeClipboardItem {
+    constructor(readonly items: Record<string, Promise<Blob>>) {}
+  }
+
+  beforeEach(() => {
+    writeText.mockReset();
+    writeText.mockResolvedValue(undefined);
+    write.mockReset();
+    // Like the real API, the write settles with its content promise.
+    write.mockImplementation(async (items: FakeClipboardItem[]) => {
+      await items[0].items["text/plain"];
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("starts the write before the text is there where ClipboardItem exists (WebKit)", async () => {
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write, writeText },
+    });
+    let answer: (text: string) => void = () => {};
+
+    const done = writePendingText(new Promise<string>((resolve) => (answer = resolve)));
+
+    // Still synchronous with the click: WebKit rejects a write that begins
+    // after an await.
+    expect(write).toHaveBeenCalledTimes(1);
+    answer("all of it");
+    await done;
+    const item = write.mock.calls[0][0][0] as FakeClipboardItem;
+    await expect((await item.items["text/plain"]).text()).resolves.toBe("all of it");
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it("fetches first and writes the text where ClipboardItem is missing", async () => {
+    vi.stubGlobal("ClipboardItem", undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+
+    await writePendingText(Promise.resolve("all of it"));
+
+    expect(writeText).toHaveBeenCalledWith("all of it");
+  });
+
+  it("rejects when the text could not be produced", async () => {
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write, writeText },
+    });
+
+    await expect(writePendingText(Promise.reject(new Error("capture failed")))).rejects.toThrow(
+      "capture failed",
+    );
   });
 });
