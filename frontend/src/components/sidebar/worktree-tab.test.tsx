@@ -19,8 +19,21 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
 }));
 
 import { WorktreeTab } from "./worktree-tab";
+import { WorktreeAccordion } from "./worktree-accordion";
 import { __resetGithubStoreForTests, applyPrChanged } from "../../stores/githubStore";
-import type { Worktree } from "../../stores/worktreeStore";
+import {
+  __resetTerminalStoreForTests,
+  applyAgentStateToTerminal,
+  setTerminals,
+} from "../../stores/terminalStore";
+import {
+  __resetActiveWorktreeScopesForTests,
+  activeWorktreeStore,
+  cacheWorktreeList,
+  clearWorktreeListCache,
+  setActiveWorktree,
+  type Worktree,
+} from "../../stores/worktreeStore";
 
 const WT: Worktree = {
   branch: "feat/x",
@@ -40,7 +53,91 @@ const requestTab = (path: string) => {
 
 afterEach(() => {
   cleanup();
+  __resetTerminalStoreForTests();
   __resetGithubStoreForTests();
+  __resetActiveWorktreeScopesForTests();
+  clearWorktreeListCache("demo");
+});
+
+it("selects the root grid before opening the branch picker", () => {
+  const root = { ...WT, path: "/repo", branch: "dev" };
+  cacheWorktreeList("demo", [root, WT]);
+  render(() => (
+    <WorktreeAccordion
+      project={{
+        slug: "demo",
+        name: "Demo",
+        color: "",
+        sigil: "",
+        rootPath: root.path,
+        inRepoSettings: false,
+        hasRaumToml: false,
+        hidden: false,
+      }}
+      createOpen={false}
+      onRequestCreate={() => undefined}
+      onCreateClose={() => undefined}
+    />
+  ));
+
+  // The accordion opens the root detail on mount, independently of grid selection.
+  const rootRow = screen.getByRole("button", { name: "dev" });
+  rootRow.click();
+  expect(activeWorktreeStore.byProject.demo).toEqual({ mode: "worktree", path: root.path });
+  expect(screen.queryByRole("menu", { name: "Switch branch" })).toBeNull();
+
+  rootRow.click();
+  expect(screen.getByRole("menu", { name: "Switch branch" })).toBeTruthy();
+
+  setActiveWorktree("demo", WT.path);
+  expect(screen.queryByRole("menu", { name: "Switch branch" })).toBeNull();
+  rootRow.click();
+  expect(activeWorktreeStore.byProject.demo).toEqual({ mode: "worktree", path: root.path });
+  expect(screen.queryByRole("menu", { name: "Switch branch" })).toBeNull();
+});
+
+describe("<WorktreeTab> waiting sessions", () => {
+  const harness = (session_id: string, worktree_id: string) => ({
+    session_id,
+    project_slug: "demo",
+    worktree_id,
+    kind: "claude-code" as const,
+    created_unix: 1,
+  });
+
+  it("counts the worktree's own sessions waiting for input, and clears when answered", () => {
+    setTerminals([
+      harness("a-1", "/wt/a"),
+      harness("a-2", "/wt/a"),
+      harness("a-3", "/wt/a"),
+      harness("b-1", "/wt/b"),
+    ]);
+    applyAgentStateToTerminal("a-1", "waiting");
+    applyAgentStateToTerminal("a-2", "waiting");
+    applyAgentStateToTerminal("a-3", "working");
+    applyAgentStateToTerminal("b-1", "waiting");
+    render(() => (
+      <WorktreeTab
+        worktree={WT}
+        projectSlug="demo"
+        isActive={false}
+        isOpen={false}
+        isMain={false}
+        mainBranchFallback="main"
+        onToggle={() => undefined}
+      />
+    ));
+
+    // Two of its own waiting; the working one and the other worktree's don't count.
+    const badge = screen.getByText("2");
+    expect(badge.className).toContain("text-warning");
+
+    applyAgentStateToTerminal("a-1", "idle");
+    expect(screen.getByText("1")).toBeTruthy();
+
+    applyAgentStateToTerminal("a-2", "working");
+    expect(screen.queryByText("1")).toBeNull();
+  });
 });
 
 describe("<WorktreeTab> deep link", () => {

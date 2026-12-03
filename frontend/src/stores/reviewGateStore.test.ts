@@ -90,12 +90,12 @@ describe("gateBlocker", () => {
   });
 
   it("blocks an open pull request the gate has not looked at yet", () => {
-    applyGateSnapshot({ active: true, gates: [] });
+    applyGateSnapshot({ active: true, rerunOnPush: true, gates: [] });
     expect(gateBlocker(pr(), undefined)).toMatch(/has not run/);
   });
 
   it("blocks while running, failed or unfinished — and names who objected", () => {
-    applyGateSnapshot({ active: true, gates: [] });
+    applyGateSnapshot({ active: true, rerunOnPush: true, gates: [] });
     expect(gateBlocker(pr(), gate("running", ["passed", "running"]))).toMatch(/still running/);
     expect(gateBlocker(pr(), gate("failed", ["passed", "failed"]))).toBe(
       "The review gate asks for changes: Second opinion · Codex.",
@@ -106,16 +106,37 @@ describe("gateBlocker", () => {
   });
 
   it("lets passed, skipped and exempt pull requests through", () => {
-    applyGateSnapshot({ active: true, gates: [] });
+    applyGateSnapshot({ active: true, rerunOnPush: true, gates: [] });
     for (const status of ["passed", "overridden", "exempt"] as const) {
       expect(gateBlocker(pr(), gate(status))).toBeNull();
     }
   });
 
   it("leaves drafts and closed pull requests to GitHub", () => {
-    applyGateSnapshot({ active: true, gates: [] });
+    applyGateSnapshot({ active: true, rerunOnPush: true, gates: [] });
     expect(gateBlocker(pr({ isDraft: true }), undefined)).toBeNull();
     expect(gateBlocker(pr({ state: "MERGED" }), undefined)).toBeNull();
+  });
+
+  it("does not let a verdict about an earlier head clear a push", () => {
+    applyGateSnapshot({ active: true, rerunOnPush: true, gates: [] });
+    const pushed = pr({ headRefOid: "def456" });
+    for (const status of ["passed", "overridden"] as const) {
+      expect(gateBlocker(pushed, gate(status))).toMatch(/latest commit/);
+    }
+    // The reviewer's own pushed fix is what it vouched for.
+    expect(gateBlocker(pushed, { ...gate("passed"), reviewedSha: "def456" })).toBeNull();
+    // Exempt stays exempt; a run in flight is reported as running.
+    expect(gateBlocker(pushed, gate("exempt"))).toBeNull();
+    expect(gateBlocker(pushed, gate("running", ["running"]))).toMatch(/still running/);
+    // Without re-reviews on push the last verdict stands.
+    applyGateSnapshot({ active: true, rerunOnPush: false, gates: [] });
+    expect(gateBlocker(pushed, gate("passed"))).toBeNull();
+  });
+
+  it("never takes another pull request's verdict", () => {
+    applyGateSnapshot({ active: true, rerunOnPush: true, gates: [] });
+    expect(gateBlocker(pr({ number: 9 }), gate("passed"))).toMatch(/has not run/);
   });
 });
 
@@ -138,7 +159,11 @@ describe("summaries", () => {
 
 describe("events", () => {
   it("seeds from the snapshot, then follows per-path changes", async () => {
-    invokeMock.mockResolvedValue({ active: true, gates: [gate("running", ["running"])] });
+    invokeMock.mockResolvedValue({
+      active: true,
+      rerunOnPush: true,
+      gates: [gate("running", ["running"])],
+    });
     await subscribeReviewGateEvents();
     await Promise.resolve();
     await Promise.resolve();
@@ -147,11 +172,28 @@ describe("events", () => {
     expect(gateForPath(PATH)?.status).toBe("running");
 
     const emit = handlers.get("github-review-gate-changed");
-    emit?.({ payload: { path: PATH, gate: gate("passed") } });
+    const key = gate("passed").key;
+    emit?.({ payload: { key, path: PATH, gate: gate("passed") } });
     expect(gateForPath(PATH)?.status).toBe("passed");
 
     // The pull request merged: the backend forgets the record.
-    emit?.({ payload: { path: PATH, gate: null } });
+    emit?.({ payload: { key, path: PATH, gate: null } });
     expect(gateForPath(PATH)).toBeUndefined();
+  });
+
+  it("keeps the records of several pull requests on one path apart", () => {
+    const emit = (payload: unknown) => handlers.get("github-review-gate-changed")?.({ payload });
+    return subscribeReviewGateEvents().then(() => {
+      const old = { ...gate("passed"), key: "github.com/o/r#5", number: 5, startedAt: 1 };
+      const mine = { ...gate("failed"), startedAt: 2 };
+      emit({ key: old.key, path: PATH, gate: old });
+      emit({ key: mine.key, path: PATH, gate: mine });
+      expect(gateForPath(PATH, 5)?.status).toBe("passed");
+      expect(gateForPath(PATH, 42)?.status).toBe("failed");
+      // Forgetting one leaves the other.
+      emit({ key: old.key, path: PATH, gate: null });
+      expect(gateForPath(PATH, 42)?.status).toBe("failed");
+      expect(gateForPath(PATH, 5)).toBeUndefined();
+    });
   });
 });

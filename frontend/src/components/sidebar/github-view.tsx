@@ -43,6 +43,7 @@ import {
   gateBlocker,
   gateBucket,
   gateForPath,
+  gateForPr,
   gateLabel,
   gateLog,
   rerunGate,
@@ -389,11 +390,11 @@ const LOG_LINES = 80;
  * One reviewer of the gate. It runs in the background, not in a pane, so its
  * transcript is what unfolds here — re-read every few seconds while it runs.
  */
-const ReviewerRow: Component<{ path: string; run: ReviewerRun }> = (p) => {
+const ReviewerRow: Component<{ path: string; number: number; run: ReviewerRun }> = (p) => {
   const [open, setOpen] = createSignal(false);
   const [log, setLog] = createSignal<string | null>(null);
   const load = () => {
-    void gateLog(p.path, p.run.id)
+    void gateLog(p.path, p.run.id, p.number)
       .then((text) => setLog(text.trimEnd().split("\n").slice(-LOG_LINES).join("\n")))
       .catch(() => setLog(""));
   };
@@ -473,7 +474,9 @@ const GateBody: Component<{ path: string; gate: ReviewGate | undefined }> = (p) 
   return (
     <>
       <ul class="flex flex-col">
-        <For each={p.gate?.reviewers ?? []}>{(run) => <ReviewerRow path={p.path} run={run} />}</For>
+        <For each={p.gate?.reviewers ?? []}>
+          {(run) => <ReviewerRow path={p.path} number={p.gate?.number ?? 0} run={run} />}
+        </For>
       </ul>
       <div class="flex items-center pl-[22px]">
         <Show
@@ -574,7 +577,10 @@ const PrDetail: Component<{
 }> = (props) => {
   const groups = createMemo(() => groupChecks(props.pr.checks));
   const cells = createMemo(() => statusCells(props.pr));
-  const gate = createMemo(() => gateForPath(props.path));
+  /** This PR's record, and the part of it that answers for the PR's current
+   *  head — a verdict about an earlier push shows as waiting, not as passed. */
+  const record = createMemo(() => gateForPath(props.path, props.pr.number));
+  const gate = createMemo(() => gateForPr(props.pr, record()));
   /** Gated at all: the gate is on and this is a PR it reviews. */
   const gated = createMemo(() => gateActive() && props.pr.state === "OPEN" && !props.pr.isDraft);
   const gateCell = createMemo<Cell>(() => ({
@@ -582,7 +588,7 @@ const PrDetail: Component<{
     ...gateLabel(gate()),
     sub: "",
   }));
-  const action = createMemo(() => mergeAction(props.pr, gateBlocker(props.pr, gate())));
+  const action = createMemo(() => mergeAction(props.pr, gateBlocker(props.pr, record())));
   // Detail unfolds by itself only when it holds something to act on.
   const [checksOpen, toggleChecks] = createFold(() => cells().checks.bucket === "fail");
   const [gateOpen, toggleGate] = createFold(() => gateCell().bucket === "fail");

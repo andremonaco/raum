@@ -3,8 +3,9 @@
  *
  * The backend runs the gate on its own the moment a worktree's branch gets a
  * pull request; nothing here starts a review. This store only reflects it:
- * one record per worktree path, pushed by `github-review-gate-changed`, plus
- * whether the gate is switched on at all. The GitHub tab renders the record
+ * the records, filed by key (one worktree path can hold records of several
+ * pull requests — the main checkout switches branches) and pushed by
+ * `github-review-gate-changed`, plus whether the gate is switched on at all. The GitHub tab renders the record
  * and the merge button asks `gateBlocker` whether it may be pressed. The
  * backend enforces the same answer in `github_pr_merge`, so this is a
  * courtesy to the user, not the lock.
@@ -26,26 +27,56 @@ import {
 } from "../lib/githubTypes";
 
 const [gateActive, setGateActive] = createSignal(false);
-const [gateByPath, setGateByPath] = createSignal<Record<string, ReviewGate | undefined>>({});
+const [rerunOnPush, setRerunOnPush] = createSignal(true);
+const [gateByKey, setGateByKey] = createSignal<Record<string, ReviewGate>>({});
 
 /** True when the gate is switched on and has a reviewer to run. */
 export { gateActive };
 
-export function gateForPath(path: string): ReviewGate | undefined {
-  return gateByPath()[path];
+/**
+ * The gate record of the pull request on `path`: of PR `number` when given
+ * (a path can hold records of several), otherwise the newest.
+ */
+export function gateForPath(path: string, number?: number): ReviewGate | undefined {
+  let found: ReviewGate | undefined;
+  for (const gate of Object.values(gateByKey())) {
+    if (gate.path !== path || (number !== undefined && gate.number !== number)) continue;
+    if (!found || gate.startedAt > found.startedAt) found = gate;
+  }
+  return found;
 }
 
 /** Exported for tests; production goes through the Tauri event. */
 export function applyGateChanged(payload: GithubReviewGateChangedPayload): void {
-  setGateByPath((prev) => ({ ...prev, [payload.path]: payload.gate ?? undefined }));
+  setGateByKey((prev) => {
+    const next = { ...prev };
+    if (payload.gate) next[payload.key] = payload.gate;
+    else delete next[payload.key];
+    return next;
+  });
 }
 
 /** Exported for tests; production goes through `refreshReviewGates`. */
 export function applyGateSnapshot(snapshot: GateSnapshot): void {
   setGateActive(snapshot.active);
-  const next: Record<string, ReviewGate | undefined> = {};
-  for (const gate of snapshot.gates) next[gate.path] = gate;
-  setGateByPath(next);
+  setRerunOnPush(snapshot.rerunOnPush);
+  const next: Record<string, ReviewGate> = {};
+  for (const gate of snapshot.gates) next[gate.key] = gate;
+  setGateByKey(next);
+}
+
+/**
+ * `gate` if it answers for `pr` as it stands: the same pull request, and —
+ * while new commits are reviewed again — a head the gate was given or pushed
+ * itself. A verdict about the previous head says nothing about a push the
+ * gate has not picked up yet. Mirrors `worktree_merge_blocker`.
+ */
+export function gateForPr(pr: PullRequest, gate: ReviewGate | undefined): ReviewGate | undefined {
+  if (!gate || gate.number !== pr.number) return undefined;
+  if (!rerunOnPush() || gate.status === "running" || gate.status === "exempt") return gate;
+  const head = pr.headRefOid;
+  if (!head || head === gate.headSha || head === gate.reviewedSha) return gate;
+  return undefined;
 }
 
 /** Re-read every record and the on/off state — on launch and after the
@@ -75,8 +106,8 @@ export function skipGate(path: string): Promise<void> {
   return invoke<void>(GITHUB_COMMANDS.gateSkip, { path });
 }
 
-export function gateLog(path: string, reviewerId: string): Promise<string> {
-  return invoke<string>(GITHUB_COMMANDS.gateLog, { path, reviewerId });
+export function gateLog(path: string, reviewerId: string, number?: number): Promise<string> {
+  return invoke<string>(GITHUB_COMMANDS.gateLog, { path, reviewerId, number });
 }
 
 /* ---------- derived ---------- */
@@ -85,14 +116,19 @@ const BLOCKING: ReadonlySet<GateStatus> = new Set<GateStatus>(["running", "faile
 
 /**
  * Why `pr` may not merge yet, or null when the gate has no objection. Mirrors
- * `ReviewGateService::merge_blocker`: an open PR the gate has not looked at
+ * `ReviewGateService::merge_gate`: an open PR the gate has not looked at
  * yet is blocked too — "only mergeable afterwards" includes the seconds
  * before the first run starts. Drafts are not reviewed and cannot merge
  * anyway, so they are left to GitHub's own draft state.
  */
-export function gateBlocker(pr: PullRequest, gate: ReviewGate | undefined): string | null {
+export function gateBlocker(pr: PullRequest, record: ReviewGate | undefined): string | null {
   if (!gateActive() || pr.state !== "OPEN" || pr.isDraft) return null;
-  if (!gate) return "The review gate has not run for this pull request yet.";
+  const gate = gateForPr(pr, record);
+  if (!gate) {
+    return record?.number === pr.number
+      ? "The review gate has not reviewed the latest commit yet."
+      : "The review gate has not run for this pull request yet.";
+  }
   if (!BLOCKING.has(gate.status)) return null;
   if (gate.status === "running") return "The review gate is still running.";
   const names = gate.reviewers
@@ -153,5 +189,6 @@ export function gateLabel(gate: ReviewGate | undefined): { short: string; label:
 /** Test-only: drop every record so suites don't leak into one another. */
 export function __resetReviewGateStoreForTests(): void {
   setGateActive(false);
-  setGateByPath({});
+  setRerunOnPush(true);
+  setGateByKey({});
 }

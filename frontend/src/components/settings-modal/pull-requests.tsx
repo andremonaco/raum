@@ -281,13 +281,14 @@ export const PullRequestsSection: Component = () => {
       <SettingsPanel title="Review gate">
         <div class="settings-list">
           <p class="settings-description px-3.5 py-3">
-            When a worktree's branch gets a pull request, raum reviews it in the background with the
-            reviewers below, one after the other. The pull request can be merged only after they
-            have all passed. Progress shows in the worktree's GitHub tab.
+            Before a pull request is opened from a raum terminal, raum reviews the branch in the
+            background with the reviewers below, one after the other: <code>gh pr create</code> goes
+            through only once they have all passed. A pull request opened some other way is reviewed
+            once it is open, and none can be merged before the review passed.
           </p>
           <ToggleRow
-            label="Review every pull request before it can merge"
-            description="Starts automatically when a pull request is opened. Pull requests that are already open when you switch this on are exempt."
+            label="Review every pull request before it opens"
+            description="Starts when an agent or you run gh pr create in raum. Pull requests that are already open when you switch this on are exempt."
             checked={gate()?.enabled ?? false}
             disabled={disabled()}
             onChange={(enabled) => update({ enabled })}
@@ -298,13 +299,6 @@ export const PullRequestsSection: Component = () => {
             checked={gate()?.rerun_on_push ?? true}
             disabled={disabled()}
             onChange={(rerun_on_push) => update({ rerun_on_push })}
-          />
-          <ToggleRow
-            label="Report the verdict to GitHub"
-            description="Posts a raum/review-gate commit status, so it shows in gh pr checks and can be required by branch protection."
-            checked={gate()?.publish_status ?? true}
-            disabled={disabled()}
-            onChange={(publish_status) => update({ publish_status })}
           />
           <label class="settings-row">
             <div class="min-w-0 flex-1">

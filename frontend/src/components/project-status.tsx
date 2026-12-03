@@ -84,7 +84,10 @@ export const ProjectPulls: Component<{ projectSlug: string }> = (props) => {
               <TooltipPortal>
                 <TooltipContent class="flex flex-col gap-0.5 text-left">
                   <For
-                    each={prSummaryLines(entry.pr, gateBlocker(entry.pr, gateForPath(entry.path)))}
+                    each={prSummaryLines(
+                      entry.pr,
+                      gateBlocker(entry.pr, gateForPath(entry.path, entry.pr.number)),
+                    )}
                   >
                     {(line, i) => (
                       <span

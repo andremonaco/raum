@@ -222,6 +222,8 @@ export interface ReviewGate {
   number: number;
   /** Worktree the reviewers run in. */
   path: string;
+  /** The PR's head branch; null in records written before it was kept. */
+  branch?: string | null;
   status: GateStatus;
   headSha: string;
   reviewedSha: string | null;
@@ -232,6 +234,8 @@ export interface ReviewGate {
 
 /** `github-review-gate-changed` */
 export interface GithubReviewGateChangedPayload {
+  /** The record's `key`: one path can hold records of several PRs. */
+  key: string;
   path: string;
   gate: ReviewGate | null;
 }
@@ -239,6 +243,8 @@ export interface GithubReviewGateChangedPayload {
 export interface GateSnapshot {
   /** Switched on and has at least one reviewer to run. */
   active: boolean;
+  /** New commits are reviewed again: a verdict covers only its commits. */
+  rerunOnPush: boolean;
   gates: ReviewGate[];
 }
 
@@ -262,7 +268,6 @@ export interface GateReviewerConfig {
 export interface ReviewGateConfig {
   enabled: boolean;
   enabled_at_unix?: number | null;
-  publish_status: boolean;
   rerun_on_push: boolean;
   timeout_minutes: number;
   reviewers: GateReviewerConfig[];
@@ -289,7 +294,7 @@ export const GITHUB_COMMANDS = {
   gateRerun: "review_gate_rerun",
   /** { path: string } => void — let this head merge without a passing review */
   gateSkip: "review_gate_skip",
-  /** { path: string; reviewerId: string } => string — tail of the transcript */
+  /** { path: string; reviewerId: string; number?: number } => string — tail of the transcript */
   gateLog: "review_gate_log",
   /** { gate: ReviewGateConfig } => ReviewGateConfig */
   gateConfigSet: "config_set_review_gate",

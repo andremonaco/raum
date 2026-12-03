@@ -45,9 +45,10 @@ import {
   retainPrStream,
 } from "../../stores/githubStore";
 import { gateBlocker, gateForPath } from "../../stores/reviewGateStore";
+import { harnessCountsForWorktree } from "../../stores/terminalStore";
 import { prChipLabel, prNumberClass, prSummaryLines } from "../../lib/prChip";
 import { createCountUp } from "../../lib/createCountUp";
-import { GitMergeIcon, LoaderIcon, PlusIcon } from "../icons";
+import { GitBranchIcon, GitMergeIcon, LoaderIcon, PlusIcon } from "../icons";
 import { Hint } from "../ui/hint";
 import { Tooltip, TooltipContent, TooltipPortal, TooltipTrigger } from "../ui/tooltip";
 import { DeployMarks } from "./deploy-marks";
@@ -88,6 +89,9 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   // highlight); local to this tab so each worktree tracks its own.
   const [activeEditorPath, setActiveEditorPath] = createSignal<string | null>(null);
   const [branchesOpen, setBranchesOpen] = createSignal(false);
+  createEffect(() => {
+    if (!props.isActive) setBranchesOpen(false);
+  });
 
   // Which detail tab the next open should land on (the PR chip deep-links to
   // `github`), plus a handle on the mounted detail's tab selector so a chip
@@ -106,10 +110,15 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   const gateChip = createMemo(() => {
     const pr = pullRequest();
     if (!pr) return "";
-    const gate = gateForPath(props.worktree.path);
+    const gate = gateForPath(props.worktree.path, pr.number);
     if (gateBlocker(pr, gate) === null) return "";
     return !gate || gate.status === "running" ? "reviewing" : "gate \u2717";
   });
+
+  /** Sessions of this worktree blocked on the user. The same count the
+   *  project's tab carries in the top bar, one level down, so the way from
+   *  the project to the waiting pane is marked at every step. */
+  const waiting = createMemo(() => harnessCountsForWorktree(props.worktree.path).waiting);
 
   /** Deployments made from this worktree's branch. */
   const branchEnvs = createMemo(() => {
@@ -120,7 +129,7 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   /** The gate's objection in words, for the PR chip's tooltip. */
   const gateText = createMemo(() => {
     const pr = pullRequest();
-    return pr ? gateBlocker(pr, gateForPath(props.worktree.path)) : null;
+    return pr ? gateBlocker(pr, gateForPath(props.worktree.path, pr.number)) : null;
   });
 
   const status = createMemo(
@@ -172,7 +181,9 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   });
   const rowTitle = createMemo(() =>
     props.isMain
-      ? `${folderName()} \u2014 the project's main repo. Click to switch branch`
+      ? `${folderName()} \u2014 the project's main repo. ${
+          props.isActive ? "Click to switch branch" : "Click to show its terminals"
+        }`
       : folderName(),
   );
 
@@ -223,11 +234,9 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
       ? ({ kind: "commit", hash: target.hash, shortHash: target.shortHash } as const)
       : ({ kind: "worktree", staged: target.staged } as const);
 
-  /** A worktree row opens (or collapses) its detail. The main row is the
-   *  project's repo itself, so its click also unfolds the local branches to
-   *  switch to; once its detail is open, further clicks only fold that list. */
+  /** The main row selects its terminal scope before it can toggle the branch picker. */
   const onHeaderClick = () => {
-    if (!props.isMain) {
+    if (!props.isMain || !props.isActive) {
       props.onToggle();
       return;
     }
@@ -259,7 +268,8 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
 
   return (
     <li
-      class="group/wt diff-bar-host relative flex select-none flex-col"
+      // Each worktree and its sessions form one group, set apart from the next.
+      class="group/wt diff-bar-host relative flex select-none flex-col [&:not(:first-child)]:mt-2"
       classList={{
         "min-h-0 flex-1": props.isOpen && !props.detailMount,
         "shrink-0": !props.isOpen || !!props.detailMount,
@@ -287,6 +297,12 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
           data-branch-picker={props.isMain ? "" : undefined}
           onClick={onHeaderClick}
         >
+          {/* Marks the row as a worktree: sessions beneath carry their
+              harness's mark in the indented column, this one sits at the edge. */}
+          <GitBranchIcon
+            class="size-3.5 shrink-0"
+            classList={{ "text-foreground-dim": !props.isActive && !props.isOpen }}
+          />
           <Show when={baseLabel()}>
             {(base) => (
               <>
@@ -309,6 +325,17 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
             <DeployMarks envs={branchEnvs()} />
           </Show>
         </button>
+
+        {/* Sessions waiting for the user: the top bar's badge, first among
+            the row's status so it reads before the PR and the diffstat. */}
+        <Show when={waiting() > 0}>
+          <Hint
+            label={`${waiting()} session${waiting() === 1 ? " is" : "s are"} waiting for your input`}
+            class="shrink-0 rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+          >
+            {waiting()}
+          </Hint>
+        </Show>
 
         {/* Pull request: number, what blocks it (nothing when green), and the
             review gate while it objects. Opens the GitHub view. */}
