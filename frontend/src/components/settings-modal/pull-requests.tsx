@@ -18,7 +18,7 @@
  * other sections persist: no Save button, the backend echoes what it stored.
  */
 
-import { Component, For, Index, Show, createSignal } from "solid-js";
+import { Component, Index, Show, createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 
 import {
@@ -31,6 +31,8 @@ import {
 import { ghUsable } from "../../stores/githubStore";
 import { refreshReviewGates } from "../../stores/reviewGateStore";
 
+import { HARNESS_ICONS } from "../icons";
+import { Select, type SelectOption } from "../ui/select";
 import { SettingsPanel, ToggleRow } from "./shared";
 
 const HARNESSES: { id: ReviewerHarness; label: string; invocation: string }[] = [
@@ -45,7 +47,15 @@ const ROLES: { id: GateRole; label: string; description: string }[] = [
 ];
 
 const INPUT = "settings-control w-full placeholder:text-muted-foreground";
-const SELECT = "settings-control max-w-full shrink-0";
+const SELECT = "max-w-full shrink-0";
+const ANY_HARNESS = "any";
+const HARNESS_OPTIONS: SelectOption<ReviewerHarness | typeof ANY_HARNESS>[] = [
+  { value: ANY_HARNESS, label: "Any harness" },
+  ...HARNESSES.map((h) => {
+    const Icon = HARNESS_ICONS[h.id];
+    return { value: h.id, label: h.label, icon: () => <Icon mono /> };
+  }),
+];
 
 /** A reviewer id nobody else in `taken` uses: `reviewer`, `reviewer-2`, … */
 export function freshReviewerId(taken: readonly string[]): string {
@@ -90,30 +100,24 @@ const ReviewerCard: Component<{
           onInput={(e) => props.onChange({ label: e.currentTarget.value }, false)}
           onBlur={() => props.onCommit()}
         />
-        <select
+        <Select
           class={SELECT}
           aria-label="Role"
           value={props.reviewer.role}
           disabled={props.disabled}
-          onChange={(e) => props.onChange({ role: e.currentTarget.value as GateRole }, true)}
-        >
-          <For each={ROLES}>{(r) => <option value={r.id}>{r.label}</option>}</For>
-        </select>
-        <select
+          options={ROLES.map((r) => ({ value: r.id, label: r.label }))}
+          onChange={(role) => props.onChange({ role }, true)}
+        />
+        <Select
           class={`${SELECT} col-start-2 sm:col-start-auto`}
           aria-label="Harness"
-          value={props.reviewer.harness ?? ""}
+          value={props.reviewer.harness ?? ANY_HARNESS}
           disabled={props.disabled}
-          onChange={(e) =>
-            props.onChange(
-              { harness: (e.currentTarget.value || null) as ReviewerHarness | null },
-              true,
-            )
+          options={HARNESS_OPTIONS}
+          onChange={(harness) =>
+            props.onChange({ harness: harness === ANY_HARNESS ? null : harness }, true)
           }
-        >
-          <option value="">Any harness</option>
-          <For each={HARNESSES}>{(h) => <option value={h.id}>{h.label}</option>}</For>
-        </select>
+        />
         <label class="flex shrink-0 cursor-pointer items-center gap-1 text-xs text-muted-foreground">
           <input
             type="checkbox"

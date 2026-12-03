@@ -1141,6 +1141,13 @@ body,
   box-shadow: var(--shadow-lg);
 }
 
+/* A menu or list is mounted on the body, outside the surface that opened it.
+   One opened from a surface set in the system font (Settings, doppel's chat)
+   takes this to stay in it. */
+.ui-sans {
+  font-family: system-ui, sans-serif;
+}
+
 /*
  * §13.0 — Onboarding intro mock.
  *

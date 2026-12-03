@@ -175,6 +175,7 @@ binary's debug map still names, without causing a rebuild; `task dev` and
 
 - **Rust:** `rustfmt` (edition 2024, `max_width = 100`); clippy pedantic with `unsafe` denied globally
 - **TypeScript/JSX:** oxlint + oxfmt (print width 100, 2-space indent) — replaces ESLint/Prettier
+- **Dropdowns:** never a native `<select>` (its menu is drawn by the system); use `Select` from `frontend/src/components/ui/select.tsx`, and give harness options their monochrome icon (`HARNESS_ICONS`, `mono`)
 - **TOML:** taplo
 - **Spelling:** typos-cli (ignores hex/SHA patterns; project-specific allow-list in `_typos.toml`)
 - **Shell scripts / workflows:** shellcheck (`native/ghostty/*.sh`, `scripts/**/*.sh`) and actionlint (`.github/workflows/`), pinned with their archive sha256 in `scripts/lint-tools.env` and fetched into the git-ignored `scripts/.build/lint-tools` on first use (`scripts/lint-tools.sh`); nothing is installed globally

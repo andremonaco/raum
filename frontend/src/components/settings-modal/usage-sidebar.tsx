@@ -11,6 +11,7 @@ import {
 } from "~/lib/usage";
 import { updateUsageSidebarPreferences, usageSidebarPreferences } from "~/stores/usageStore";
 import { UsageSummary, sidebarUsageRows } from "../sidebar/usage-strip";
+import { Select } from "../ui/select";
 import { SettingsPanel } from "./shared";
 
 const ACTIVITY_PERIODS: UsageWindowId[] = ["five-hour", "today", "week"];
@@ -107,18 +108,15 @@ export const UsageSidebarSettings: Component<{ enabled: boolean; warnPercent: nu
           </label>
           <label class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span class="settings-row-title font-medium">Activity period</span>
-            <select
-              class="settings-control"
+            <Select
+              aria-label="Activity period"
               value={preferences().period}
-              onChange={(e) => {
-                const period = ACTIVITY_PERIODS.find((value) => value === e.currentTarget.value);
-                if (period) updateUsageSidebarPreferences({ period });
-              }}
-            >
-              <For each={ACTIVITY_PERIODS}>
-                {(period) => <option value={period}>{WINDOW_LONG_LABEL[period]}</option>}
-              </For>
-            </select>
+              options={ACTIVITY_PERIODS.map((period) => ({
+                value: period,
+                label: WINDOW_LONG_LABEL[period],
+              }))}
+              onChange={(period) => updateUsageSidebarPreferences({ period })}
+            />
           </label>
         </div>
 

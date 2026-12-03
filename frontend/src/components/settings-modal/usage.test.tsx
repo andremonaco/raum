@@ -17,6 +17,7 @@ import { UsageSection, parseBudgetInput } from "./usage";
 import { UsageStrip } from "../sidebar/usage-strip";
 import { __resetUsageStoreForTests } from "../../stores/usageStore";
 import { harness, planWindow, report, totals } from "../../lib/usage.fixtures";
+import { pickOption } from "../ui/select.testkit";
 
 afterEach(() => {
   cleanup();
@@ -87,9 +88,7 @@ describe("<UsageSection>", () => {
 
     fireEvent.click(codex);
     fireEvent.click(screen.getByRole("checkbox", { name: "Show reset times" }));
-    fireEvent.change(screen.getByRole("combobox", { name: "Activity period" }), {
-      target: { value: "week" },
-    });
+    await pickOption(screen.getByRole("button", { name: /Activity period/ }), "last 7 days");
     expect(sidebar.getByTestId("usage-row-codex")).toBeInTheDocument();
     expect(preview.getByTestId("usage-row-codex")).toBeInTheDocument();
     expect(sidebar.getByTestId("usage-row-claude-code")).not.toHaveTextContent("Resets at");
@@ -114,7 +113,9 @@ describe("<UsageSection>", () => {
     render(() => <UsageSection />);
     expect(screen.getByRole("checkbox", { name: "Codex" })).not.toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Show reset times" })).not.toBeChecked();
-    expect(screen.getByRole("combobox", { name: "Activity period" })).toHaveValue("week");
+    expect(screen.getByRole("button", { name: /Activity period/ })).toHaveTextContent(
+      "last 7 days",
+    );
   });
 
   it("loads [usage] and saves a budget without dropping other keys", async () => {

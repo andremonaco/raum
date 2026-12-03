@@ -1,5 +1,6 @@
 import { For, Show, createSignal, type Component } from "solid-js";
 import { Button } from "./ui/button";
+import { Select, type SelectOption } from "./ui/select";
 import { SettingsPanel } from "./settings-modal/shared";
 
 const PATH_ACTIONS = [
@@ -9,6 +10,10 @@ const PATH_ACTIONS = [
 ] as const;
 
 type PathAction = (typeof PATH_ACTIONS)[number]["key"];
+const COPYING_MODES: SelectOption<ProjectHydration["mode"]>[] = [
+  { value: "auto", label: "Automatic" },
+  { value: "manual", label: "Manual" },
+];
 
 export interface ProjectHydration {
   mode: "auto" | "manual";
@@ -114,23 +119,16 @@ export const ProjectHydrationSettings: Component<{
           <div class="flex flex-col gap-3 px-3.5 pb-3.5">
             <label class="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span>Copying mode</span>
-              <select
-                class="settings-control"
+              <Select
+                aria-label="Copying mode"
                 value={props.value.mode}
                 disabled={props.fromRepository}
-                onChange={(e) => {
-                  if (e.currentTarget.value === "manual" && action() === "exclude") {
-                    setAction("copy");
-                  }
-                  props.onChange({
-                    ...props.value,
-                    mode: e.currentTarget.value === "manual" ? "manual" : "auto",
-                  });
+                options={COPYING_MODES}
+                onChange={(mode) => {
+                  if (mode === "manual" && action() === "exclude") setAction("copy");
+                  props.onChange({ ...props.value, mode });
                 }}
-              >
-                <option value="auto">Automatic</option>
-                <option value="manual">Manual</option>
-              </select>
+              />
             </label>
             <Show
               when={ruleCount() > 0}
@@ -181,16 +179,12 @@ export const ProjectHydrationSettings: Component<{
                     setError("");
                   }}
                 />
-                <select
-                  class="settings-control"
+                <Select
                   aria-label="Path action"
                   value={action()}
-                  onChange={(e) => setAction(e.currentTarget.value as PathAction)}
-                >
-                  <For each={actions()}>
-                    {({ key, label }) => <option value={key}>{label}</option>}
-                  </For>
-                </select>
+                  options={actions().map(({ key, label }) => ({ value: key, label }))}
+                  onChange={setAction}
+                />
                 <Button type="submit" variant="outline" disabled={!path().trim()}>
                   Add rule
                 </Button>

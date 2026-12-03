@@ -98,7 +98,8 @@ export const DropdownMenuSeparator = <T extends ValidComponent = "hr">(
   return (
     <DropdownMenuPrimitive.Separator
       data-slot="dropdown-menu-separator"
-      class={cx("bg-border-subtle -mx-1 my-1 h-px", props.class)}
+      // `border-0`: an `<hr>` keeps a top border in the text colour otherwise.
+      class={cx("bg-border-subtle -mx-1 my-1 h-px border-0", props.class)}
       {...rest}
     />
   );

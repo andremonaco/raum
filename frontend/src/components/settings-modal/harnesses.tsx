@@ -47,9 +47,19 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 
+import { Select, type SelectOption } from "../ui/select";
 import { SettingsPanel, StatusPill, ToggleRow } from "./shared";
 import { HARNESS_ENTRIES, INSTALL_COMMANDS } from "./constants";
 import { copyToClipboard, pathsReady } from "./utils";
+
+const AUTO_HARNESS = "auto";
+const COMMIT_HARNESS_OPTIONS: SelectOption<CommitHarness | typeof AUTO_HARNESS>[] = [
+  { value: AUTO_HARNESS, label: "Automatic (first installed)" },
+  ...COMMIT_HARNESSES.map((kind) => {
+    const Icon = HARNESS_ICONS[kind];
+    return { value: kind, label: kindDisplayLabel(kind), icon: () => <Icon mono /> };
+  }),
+];
 
 /** Wire shape mirroring `raum_core::harness::HarnessModel`. */
 interface HarnessModel {
@@ -724,32 +734,25 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
         </td>
         <td class="py-2.5 pr-3.5">
           <Show when={efforts().length > 0} fallback={<span class="text-muted-foreground">—</span>}>
-            <select
-              class="settings-control w-full"
+            <Select
+              class="w-full"
               aria-label={`Commit model effort for ${harnessLabel}`}
               disabled={savingCommit()}
-              onChange={async (e) => {
-                const select = e.currentTarget;
+              value={currentEffort()}
+              // An effort the model does not list (or none) shows as it is.
+              placeholder={currentEffort() || "Default"}
+              options={efforts().map((effort) => ({
+                value: effort,
+                label:
+                  effort === "xhigh"
+                    ? "Extra high"
+                    : effort.charAt(0).toUpperCase() + effort.slice(1),
+              }))}
+              onChange={(effort) => {
                 const model = tier()?.model;
-                if (model) await pickCommitModel(kind, { model, effort: select.value });
-                select.value = currentEffort();
+                if (model) void pickCommitModel(kind, { model, effort });
               }}
-            >
-              <Show when={!efforts().includes(currentEffort())}>
-                <option value={currentEffort()} selected disabled>
-                  {currentEffort() || "Default"}
-                </option>
-              </Show>
-              <For each={efforts()}>
-                {(effort) => (
-                  <option value={effort} selected={currentEffort() === effort}>
-                    {effort === "xhigh"
-                      ? "Extra high"
-                      : effort.charAt(0).toUpperCase() + effort.slice(1)}
-                  </option>
-                )}
-              </For>
-            </select>
+            />
           </Show>
         </td>
       </tr>
@@ -766,22 +769,14 @@ export const HarnessesSection: Component<{ active: boolean }> = (props) => {
               Used by Commit &amp; push in the sidebar.
             </span>
           </span>
-          <select
-            class="settings-control w-full sm:w-auto"
+          <Select
+            class="w-full sm:w-56"
             aria-label="Preferred commit harness"
-            value={commitHarnessPreference() ?? ""}
+            value={commitHarnessPreference() ?? AUTO_HARNESS}
             disabled={savingCommit() || commitHarnessPreference() === undefined}
-            onChange={async (e) => {
-              const select = e.currentTarget;
-              await pickCommitHarness((select.value || null) as CommitHarness | null);
-              select.value = commitHarnessPreference() ?? "";
-            }}
-          >
-            <option value="">Automatic (first installed)</option>
-            <For each={COMMIT_HARNESSES}>
-              {(kind) => <option value={kind}>{kindDisplayLabel(kind)}</option>}
-            </For>
-          </select>
+            options={COMMIT_HARNESS_OPTIONS}
+            onChange={(kind) => void pickCommitHarness(kind === AUTO_HARNESS ? null : kind)}
+          />
         </label>
         <table class="w-full table-fixed border-t border-border-subtle text-left">
           <thead class="text-xs text-muted-foreground">
