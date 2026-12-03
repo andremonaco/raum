@@ -204,6 +204,21 @@ final class SnapshotDecodingTests: XCTestCase {
         XCTAssertEqual(snapshot.gap, 6)
     }
 
+    func testARepeatedIdKeepsItsFirstPaneAndTab() throws {
+        let snapshot = try XCTUnwrap(GridSnapshot.decode("""
+        { "panes": [
+            { "id": "a", "kind": "codex",
+              "tabs": [{ "id": "t", "label": "first" }, { "id": "u" }, { "id": "t", "label": "second" }] },
+            { "id": "a", "kind": "shell" },
+            { "id": "b" }
+        ] }
+        """))
+        XCTAssertEqual(snapshot.panes.map(\.id), ["a", "b"])
+        XCTAssertEqual(snapshot.panes[0].kind, "codex")
+        XCTAssertEqual(snapshot.panes[0].tabs.map(\.id), ["t", "u"])
+        XCTAssertEqual(snapshot.panes[0].tabs[0].label, "first")
+    }
+
     func testUnknownStateReadsAsIdle() throws {
         let snapshot = try XCTUnwrap(GridSnapshot.decode(
             #"{ "panes": [{ "id": "a", "tabs": [{ "id": "t", "state": "thinking" }] }] }"#))

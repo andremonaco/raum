@@ -183,8 +183,13 @@ export const ReviewBracesLayer: Component = () => {
       // Pull the *actually rendered* rects from the DOM. This bypasses
       // any layout-coord ↔ pixel translation we'd otherwise have to do,
       // and works regardless of pane-gap insets, scroll, or zoom.
-      const reviewerEl = document.querySelector<HTMLElement>(`[data-cell-id="${reviewerCellId}"]`);
-      const reviewedEl = document.querySelector<HTMLElement>(`[data-cell-id="${reviewedCellId}"]`);
+      // The pane's overlay frame: one per layout pane, always on its rect.
+      // Its terminal surfaces carry the same `data-cell-id`, one per tab, and
+      // a hidden tab's surface is `display: none` (a zero rect).
+      const frameOf = (cellId: string): HTMLElement | null =>
+        document.querySelector<HTMLElement>(`.pane-overlay-frame[data-cell-id="${cellId}"]`);
+      const reviewerEl = frameOf(reviewerCellId);
+      const reviewedEl = frameOf(reviewedCellId);
       if (!reviewerEl || !reviewedEl) continue;
 
       const rA = reviewedEl.getBoundingClientRect();

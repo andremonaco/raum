@@ -967,10 +967,13 @@ extension GridView {
             if let ghost, let landing {
                 ghost.animator().frame = self.convert(landing.tab.bounds, from: landing.tab)
             }
-        }, completion: { [weak self] in
+        }, completion: {
             ghost?.removeFromSuperview()
-            guard let self, let header = landing?.pane.headerView,
-                  header.stripDrag == .reorder(tab, gap: nil), self.drag == nil
+            // The tab is in its slot: show it, unless a tab drag has laid
+            // this strip out since (one in flight always gives it a gap).
+            // Also while a pane drag is in flight: one picked up before the
+            // tab landed must not leave that tab undrawn.
+            guard let header = landing?.pane.headerView, header.stripDrag == .reorder(tab, gap: nil)
             else { return }
             header.setStripDrag(nil, animated: false)
         })

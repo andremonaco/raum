@@ -666,6 +666,11 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
       options: { fallbackToSpawn: boolean; reason: "reattach" | "recover" },
     ): void => {
       if (!targetSessionId || disposed) return;
+      // This attach supersedes a `reattach-in-flight` retry still pending.
+      if (reattachInFlightTimer !== null) {
+        clearTimeout(reattachInFlightTimer);
+        reattachInFlightTimer = null;
+      }
       // Mark as spawned synchronously so a retrigger doesn't race into
       // trySpawn while we're still negotiating with the backend.
       hasSpawned = true;
@@ -730,10 +735,23 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
             }
             const message = String(e);
             if (message.includes("reattach-in-flight")) {
-              hasSpawned = false;
+              // `hasSpawned` stays latched while the retry is pending: the
+              // session is busy, not gone, and a show or a box change in the
+              // meantime must neither start a second reattach nor (for a pane
+              // whose session it spawned itself) spawn a fresh session in its
+              // place.
               setSessionId(targetSessionId);
               if (reattachInFlightRetries >= MAX_REATTACH_IN_FLIGHT_RETRIES) {
+                reattachInFlightRetries = 0;
                 setErrorMsg("Reattach is still busy; try reconnecting this pane again.");
+                if (options.fallbackToSpawn) {
+                  // The first reattach of the persisted session: a later show
+                  // or box change tries it again (`decideInitialSurface`).
+                  hasSpawned = false;
+                } else {
+                  // A bridge recovery: the Reconnect button tries it again.
+                  setBridgeRecoveryUiState("lost");
+                }
                 return;
               }
               reattachInFlightRetries += 1;

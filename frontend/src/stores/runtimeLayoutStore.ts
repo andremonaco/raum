@@ -1644,6 +1644,9 @@ export function setTabAutoLabel(
 export function setActiveTabId(cellId: string, tabId: string): void {
   const pane = runtimeLayoutStore.panes[cellId];
   if (!pane || pane.activeTabId === tabId) return;
+  // A tab that is not in the pane (closed or moved since the native grid drew
+  // it) would leave the pane with no active tab: none of its surfaces shown.
+  if (!pane.tabs.some((t) => t.id === tabId)) return;
   setRuntimeLayoutStore("panes", cellId, "activeTabId", tabId);
   // Mirror into the derived `cells` row directly instead of calling
   // `rebuildCells()`. The active tab is metadata, not geometry: a full rebuild

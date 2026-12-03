@@ -276,6 +276,28 @@ final class GridInteractionTests: XCTestCase {
         XCTAssertEqual(try self.tab("b", "tc").minX, tb.minX, accuracy: 0.5)
     }
 
+    func testAPaneDragPickedUpWhileATabLandsLeavesThatTabDrawn() throws {
+        grid.apply(snapshot())
+        let b = try XCTUnwrap(grid.paneView("b"))
+        let tb = try tab("b", "tb")
+        let tc = try tab("b", "tc")
+        grid.pressBegan(pane: "b", tab: "tc", at: CGPoint(x: tc.midX, y: tc.midY))
+        grid.pressMoved(to: CGPoint(x: tb.minX + 10, y: tc.midY))
+        grid.pressEnded(at: CGPoint(x: tb.minX + 10, y: tc.midY))
+        grid.apply(snapshot(bTabs: ["tc", "tb"]))
+        XCTAssertEqual(b.headerView.stripDrag, .reorder("tc", gap: nil))
+
+        // Before the floating tab is in its slot, a pane is picked up.
+        let ta = try tab("a", "ta")
+        grid.pressBegan(pane: "a", tab: nil, at: CGPoint(x: ta.maxX + 40, y: ta.midY))
+        grid.pressMoved(to: CGPoint(x: ta.maxX + 140, y: ta.midY + 200))
+        XCTAssertEqual(grid.drag?.kind, .pane)
+        RunLoop.main.run(until: Date().addingTimeInterval(GridView.settleDuration + 0.25))
+        XCTAssertNil(b.headerView.stripDrag, "the landed tab's slot opens")
+        XCTAssertEqual(try XCTUnwrap(b.headerView.tabView("tc")).alphaValue, 1)
+        grid.cancelDrag()
+    }
+
     func testATabLetGoWhereItWasIsNotAMove() throws {
         grid.apply(snapshot())
         let tc = try tab("b", "tc")

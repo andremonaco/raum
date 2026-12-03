@@ -155,13 +155,17 @@ How the native grid reads the theme (native-grid):
 - `pane` is the body fill behind a native terminal, `borderFocused` the inner
   1 px ring of the focused pane, `tabHover` the hovered inactive tab, `accent`
   the divider hover filament, `stateWaiting` / `stateCompleted` the tab tints
-  and the unread ring. `chromeFontSize` is the tab label size (web: 10).
+  and the waiting / unread rings. `chromeFontSize` is the tab label size (web: 10).
 - The grid does not paint `canvas`; the web canvas shows through the gutters.
 - Color strings may also be `#rgb[a]`, `#rrggbbaa`, `rgb[a]()`,
   `color(srgb …)`, `oklch()`, `oklab()` or `transparent`; an unparsable color
   falls back like a missing one.
 - A tab's `unread` is true while its completed or errored turn is
   unacknowledged (green tab tint, pane ring, hidden-completion dot).
+- A tab whose `state` is `waiting` tints its chip and pulses its logo; its
+  pane wears the unread ring's look in `stateWaiting` while the pane is not
+  focused (any tab of the pane, not only the active one; never a spotlight
+  pane). Waiting outranks the unread ring; focus outranks waiting.
 - Snapshots apply in arrival order. (The `generation` counter this contract
   first had was never read and was removed in phase 2, Contract 9.)
 

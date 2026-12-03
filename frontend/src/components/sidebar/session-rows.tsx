@@ -109,7 +109,12 @@ export const SessionRows: Component<{ projectSlug: string; worktreePath: string 
 
   return (
     <Show when={rows().length > 0}>
-      <ul class="mt-[3px] flex flex-col gap-px pl-3.5" aria-label="Sessions">
+      {/* A rule drops from the worktree's branch mark (its centre, 15px in)
+          down the side of its sessions, so they read as hanging off it. */}
+      <ul
+        class="mt-[3px] ml-[14px] flex flex-col gap-px border-l border-border pl-1.5"
+        aria-label="Sessions"
+      >
         <For each={rows()}>
           {(row) => {
             const state = () => agentStore.sessions[row.sessionId]?.state ?? null;

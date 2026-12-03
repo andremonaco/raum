@@ -108,7 +108,7 @@ export interface WorktreeTabProps {
    * `branch.<name>.raumBase` (or whose upstream is unset).
    */
   mainBranchFallback: string | null;
-  /** Toggle this tab open/closed; opening also focuses the worktree. */
+  /** Open and focus this worktree. On additional worktrees, an open tab collapses. */
   onToggle: () => void;
   /** Called when the user clicks the row-level delete icon (additional only;
    *  the main repo is unlinked from the project's settings instead). */
@@ -187,12 +187,6 @@ export interface DiscardConfirmDialogProps {
   error: string | null;
   onConfirm: () => void;
   onClose: () => void;
-}
-
-export interface AllTerminalsRowProps {
-  projectSlug: string;
-  projectName: string;
-  isActive: boolean;
 }
 
 export interface ResizeHandleProps {

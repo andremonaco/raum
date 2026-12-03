@@ -1,4 +1,5 @@
 import AppKit
+import GhosttyTerminal
 @testable import RaumTerm
 import XCTest
 
@@ -110,6 +111,40 @@ final class GridViewTests: XCTestCase {
         grid.apply(removed)
         XCTAssertNil(grid.paneView("a"))
         XCTAssertNil(a.superview)
+    }
+
+    func testARepeatedTabIdIsDrawnOnceAndSurvivesTheNextSnapshot() throws {
+        // The header keys its tab views by id: a repeated id once trapped on
+        // the second configure (any snapshot or chrome refresh after it).
+        let json = """
+        { "bounds": { "x": 0, "y": 100, "width": 800, "height": 600 },
+          "panes": [{ "id": "a", "rect": { "x": 0, "y": 0, "w": 10000, "h": 10000 }, "activeTabId": "t",
+                      "tabs": [{ "id": "t", "label": "one" }, { "id": "t", "label": "two" }, { "id": "u" }] }] }
+        """
+        let decoded = try XCTUnwrap(GridSnapshot.decode(json))
+        grid.apply(decoded)
+        grid.refreshChrome()
+        grid.apply(decoded)
+        let header = try XCTUnwrap(grid.paneView("a")?.headerView)
+        XCTAssertNotNil(header.tabView("t"))
+        XCTAssertNotNil(header.tabView("u"))
+        XCTAssertEqual(header.slotFrames(count: decoded.panes[0].tabs.count).count, 2)
+    }
+
+    func testTearDownReleasesSessionsItNeverShowed() {
+        gridSessions.setFactory { _ in InMemoryTerminalSession(write: { _ in }, resize: { _ in }) }
+        defer { gridSessions.setFactory(nil) }
+        // A native body on a pane with no room: the session is claimed (its
+        // output buffers), but no terminal is made for it.
+        let session = "teardown-unshown"
+        grid.apply(snapshot(panes: [
+            GridPane(id: "a", rect: LayoutRect(x: 0, y: 0, w: 0, h: 0), kind: "codex", activeTabId: "ta",
+                     tabs: [GridTab(id: "ta", sessionId: session, nativeBody: true)]),
+        ]))
+        XCTAssertTrue(gridSessions.holds(session))
+        XCTAssertNil(grid.terminal(for: session))
+        grid.tearDown()
+        XCTAssertFalse(gridSessions.holds(session))
     }
 
     func testWebBodiesAndGuttersPassThePointerThrough() throws {

@@ -183,6 +183,51 @@ describe("the chip of an exited orphan", () => {
     });
   });
 
+  it("places a session of a project raum does not know as one of no project", async () => {
+    const { Dock } = await import("./dock");
+    const { setProjects, setActiveProjectSlug, __resetProjectStoreForTests } =
+      await import("../stores/projectStore");
+    const { runtimeLayoutStore, __resetRuntimeLayoutForTests } =
+      await import("../stores/runtimeLayoutStore");
+    __resetRuntimeLayoutForTests();
+    setProjects([
+      {
+        slug: "alpha",
+        name: "Alpha",
+        color: "#ff0000",
+        sigil: "α",
+        rootPath: "/tmp/alpha",
+        inRepoSettings: false,
+        hasRaumToml: false,
+        hidden: false,
+      },
+    ]);
+    setActiveProjectSlug("alpha");
+    setTerminals([
+      {
+        session_id: "stray-1",
+        project_slug: "removed",
+        worktree_id: "/tmp/removed/wt",
+        kind: "claude-code",
+        created_unix: 1,
+      },
+    ]);
+    render(() => <Dock minimizedPanes={[]} onRestore={() => {}} />);
+
+    fireEvent.click(screen.getByTitle("Restore to grid"));
+    // Bound to the unknown project it would be pruned out of every view while
+    // counting as placed: neither in the grid nor in the dock.
+    const placed = Object.values(runtimeLayoutStore.panes).find((pane) =>
+      pane.tabs.some((tab) => tab.sessionId === "stray-1"),
+    );
+    expect(placed?.projectSlug).toBeUndefined();
+    expect(placed?.worktreeId).toBeUndefined();
+    expect(placed?.tabs[0].projectSlug).toBeUndefined();
+    expect(runtimeLayoutStore.cells.some((cell) => cell.id === placed?.id)).toBe(true);
+    __resetProjectStoreForTests();
+    __resetRuntimeLayoutForTests();
+  });
+
   it("says a reboot ghost whose conversation resumes is resumable", async () => {
     const { Dock } = await import("./dock");
     setTerminals([

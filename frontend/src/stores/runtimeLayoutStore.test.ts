@@ -324,6 +324,17 @@ describe("runtimeLayoutStore (BSP)", () => {
     expect(runtimeLayoutStore.cells[0].activeTabId).toBe(firstTabId);
   });
 
+  it("setActiveTabId ignores a tab the pane no longer has", () => {
+    splitPane(pane("a"), null, "right");
+    const firstTabId = runtimeLayoutStore.cells[0].tabs[0].id;
+    const secondTabId = addCellTab("a");
+    // The native grid reports a select on a tab closed since it drew it.
+    removeCellTab("a", secondTabId);
+    setActiveTabId("a", secondTabId);
+    expect(runtimeLayoutStore.panes.a.activeTabId).toBe(firstTabId);
+    expect(runtimeLayoutStore.cells[0].activeTabId).toBe(firstTabId);
+  });
+
   it("toggleMaximize flips and clearMaximize resets", () => {
     splitPane(pane("a"), null, "right");
     toggleMaximize("a");

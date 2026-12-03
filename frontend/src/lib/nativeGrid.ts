@@ -1831,7 +1831,12 @@ export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
     if (!verdict) {
       verdict = { solid: null, veil: null, settling: false };
       const base = baseOf(hit);
-      if (hit !== base && !hit.contains(base) && !base.contains(hit)) {
+      // Inside a pane body, what lies under the terminal place is content.
+      // The grid root holds everything inside it — its own overlays (the
+      // review picker, the review chips) included — so there only the root
+      // itself and what contains it are structure.
+      const content = base !== root && base.contains(hit);
+      if (hit !== base && !hit.contains(base) && !content) {
         let opacity = 1;
         const chain: Element[] = [];
         let e: Element | null = hit;

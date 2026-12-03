@@ -246,6 +246,15 @@ final class DragPreviewTests: XCTestCase {
         XCTAssertNil(grid.pendingDrop)
         XCTAssertEqual(frame("a"), aLandingFrame)
         XCTAssertEqual(frame("b"), bPreviewFrame)
+        // It is the real layout from now on: the next drag hit-tests against
+        // it and goes back to it, and nothing restores the old one.
+        XCTAssertNil(grid.snapshot?.drag)
+        XCTAssertEqual(grid.realSnapshot?.panes.map(\.rect), [aLanding, bPreview, cPreview])
+        XCTAssertEqual(grid.realSlot("a"), aLandingFrame)
+        grid.restoreIfPreviewing()
+        XCTAssertEqual(frame("a"), aLandingFrame)
+        XCTAssertEqual(frame("b"), bPreviewFrame)
+        XCTAssertEqual(frame("c"), cPreviewFrame)
     }
 
     // MARK: Un-snap, cancel

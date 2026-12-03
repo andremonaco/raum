@@ -18,8 +18,8 @@ struct PaneChrome: Equatable {
 /// soft drop shadow, floating on the app canvas. Focus is elevation (a firmer
 /// edge, a deeper shadow); unfocused panes recede to 60 % while some pane is
 /// focused. Its edge wears one look at a time (`PaneElevation`: resting,
-/// focused, unread, file drop, the drag looks, the maximize lift), and looks
-/// cross-fade.
+/// focused, unread, waiting, file drop, the drag looks, the maximize lift),
+/// and looks cross-fade.
 ///
 /// The body is transparent and click-through when the active tab's body is
 /// web; it is filled and hosts the tab's Ghostty terminal when it is native.
@@ -258,6 +258,14 @@ final class GridPaneView: GridBaseView {
         return tab.unread && (tab.agentState == .completed || tab.agentState == .errored)
     }
 
+    /// Whether a harness in any of the pane's tabs is blocked on the user
+    /// (its tab's tint says which). Not in the cross-project spotlight: its
+    /// awaiting view shows nothing but such panes, so a ring there would
+    /// single none of them out.
+    private var waiting: Bool {
+        !model.spotlight && model.tabs.contains { $0.agentState == .waiting }
+    }
+
     /// Show (or stop showing) the file-drop look for files dragged over the
     /// native body.
     func setFileDragHover(_ over: Bool) {
@@ -275,7 +283,7 @@ final class GridPaneView: GridBaseView {
     private func updateElevation(animated: Bool) {
         guard let palette else { return }
         let next = PaneElevation.resolve(
-            focused: chrome.focused, unread: unread, fileDrop: isFileDropTarget,
+            focused: chrome.focused, unread: unread, waiting: waiting, fileDrop: isFileDropTarget,
             shrunk: shrunk, lifted: lifted, snapped: snapped, zooming: zooming
         )
         let nextLook = PaneLook.of(next, palette: palette)

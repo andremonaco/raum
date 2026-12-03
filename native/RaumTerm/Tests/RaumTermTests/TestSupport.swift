@@ -8,7 +8,7 @@ extension PaneElevation {
     /// animation going on.
     var isResting: Bool {
         switch self {
-        case .rest, .focused, .unread, .fileDrop: true
+        case .rest, .focused, .unread, .waiting, .fileDrop: true
         case .shrunk, .lifted, .snapped, .zoom: false
         }
     }

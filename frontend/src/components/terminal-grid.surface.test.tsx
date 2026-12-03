@@ -504,6 +504,19 @@ describe("TerminalGrid persistent surfaces", () => {
     expect(maximizedPaneId()).toBeNull();
   });
 
+  it("cancels the review picker when its pane leaves the view", () => {
+    seedSiblings();
+    render(() => <TerminalGrid />);
+    expect(startReview("cell-source")).toBe(true);
+    expect(screen.getByTestId("review-picker-overlay")).toBeTruthy();
+
+    // Another project in front: the picker's pane is gone from the view, and
+    // a picker left pending would keep every terminal off the keyboard.
+    setActiveProjectSlug("beta");
+    expect(screen.queryByTestId("review-picker-overlay")).toBeNull();
+    expect(pendingReviewPicker()).toBeNull();
+  });
+
   it("derives pane-active state from focus without re-running the projector", () => {
     render(() => <TerminalGrid />);
 

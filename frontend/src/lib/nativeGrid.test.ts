@@ -3279,6 +3279,22 @@ describe("findGridOverlays", () => {
     });
   });
 
+  it("cuts out the grid's own overlays (the review picker), not the frames that hold them", () => {
+    document.body.style.opacity = "1";
+    const root = el(document.body);
+    const layer = el(root, "pane-overlay-layer");
+    const frame = el(layer, "leaf-frame pane-overlay-frame");
+    const picker = el(frame, "review-picker-overlay", { backgroundColor: "rgb(20, 20, 24)" });
+    at(picker, 40, 20, 120, 80);
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) =>
+        x >= 40 && x < 160 && y >= 20 && y < 100 ? picker : x < 200 ? frame : root,
+    });
+
+    expect(findGridOverlays(root, AREA)).toEqual({ holes: [40, 20, 121, 81], veils: [] });
+  });
+
   it("cuts out the part of a sidebar tooltip that crosses into the grid between sample rows", () => {
     const root = el(document.body);
     const tooltip = el(document.body, "", { backgroundColor: "rgb(30, 30, 30)" });

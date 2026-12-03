@@ -130,6 +130,9 @@ enum PaneElevation: Equatable, CaseIterable {
     /// An unacknowledged finished turn: inner and outer success rings and a
     /// glow.
     case unread
+    /// A harness blocked on the user, in a pane they are not in: the unread
+    /// look in the waiting colour.
+    case waiting
     /// Files dragged over it.
     case fileDrop
     /// Every other pane while one is dragged.
@@ -145,9 +148,16 @@ enum PaneElevation: Equatable, CaseIterable {
     /// card (0,3,0) over the lifted one; the drag-time shrink (0,5,0) over
     /// every resting state; the maximize lift (0,4,0); then the file drop,
     /// the unread ring and focus (all 0,2,0, later rules winning).
+    ///
+    /// Waiting has no web rule: it outranks the unread ring (a blocked
+    /// harness is the more urgent of the two) but gives way to focus. Unread
+    /// is acknowledged by focusing the pane; waiting lasts until the user
+    /// answers, so once they are in the pane its tab's tint says it and the
+    /// ring has done its work.
     static func resolve(
         focused: Bool,
         unread: Bool,
+        waiting: Bool,
         fileDrop: Bool,
         shrunk: Bool,
         lifted: Bool,
@@ -159,6 +169,7 @@ enum PaneElevation: Equatable, CaseIterable {
         if shrunk { return .shrunk }
         if zooming { return .zoom }
         if fileDrop { return .fileDrop }
+        if waiting && !focused { return .waiting }
         if unread { return .unread }
         if focused { return .focused }
         return .rest
@@ -183,16 +194,9 @@ struct PaneLook: Equatable {
         case .unread:
             // `inset 0 0 0 2px success, 0 0 0 1px success/55%, 0 0 18px -4px
             // success/60%`, pulsing between 14 px / 50 % and 22 px / 75 %.
-            let success = palette.stateCompleted
-            return PaneLook(
-                shadows: [OuterShadow(color: success.withAlpha(0.5), blur: 14, spread: -4)],
-                pulse: [OuterShadow(color: success.withAlpha(0.75), blur: 22, spread: -4)],
-                rings: [
-                    // Inside the 1 px border, as an inset shadow paints.
-                    PaneRing(inset: 1, width: 2, color: success, pulses: true),
-                    PaneRing(inset: -1, width: 1, color: success.withAlpha(0.55), pulses: true),
-                ]
-            )
+            return attention(palette.stateCompleted)
+        case .waiting:
+            return attention(palette.stateWaiting)
         case .fileDrop:
             // `outline: 3px solid fg/92%; outline-offset: -3px`, and
             // `0 0 0 1px accent/55%, 0 24px 58px -18px rgba(0,0,0,.78),
@@ -236,5 +240,19 @@ struct PaneLook: Equatable {
                 rings: [PaneRing(inset: -1, width: 1, color: palette.headerText.withAlpha(0.28))]
             )
         }
+    }
+
+    /// A pane that wants the user, in its state's colour: a 2 px ring inside
+    /// the border, a 1 px ring outside it and a glow, all pulsing.
+    private static func attention(_ color: RGBA) -> PaneLook {
+        PaneLook(
+            shadows: [OuterShadow(color: color.withAlpha(0.5), blur: 14, spread: -4)],
+            pulse: [OuterShadow(color: color.withAlpha(0.75), blur: 22, spread: -4)],
+            rings: [
+                // Inside the 1 px border, as an inset shadow paints.
+                PaneRing(inset: 1, width: 2, color: color, pulses: true),
+                PaneRing(inset: -1, width: 1, color: color.withAlpha(0.55), pulses: true),
+            ]
+        )
     }
 }

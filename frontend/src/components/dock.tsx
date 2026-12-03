@@ -406,12 +406,15 @@ const OrphanChip: Component<OrphanChipProps> = (props) => {
   const doppelItem = createMemo(() => doppelItemForSessions([props.record.session_id]));
 
   const onAdopt = (): void => {
-    const {
-      session_id: sessionId,
-      kind,
-      project_slug: slug,
-      worktree_id: worktreeId,
-    } = props.record;
+    const { session_id: sessionId, kind, project_slug: ownSlug } = props.record;
+    // A session of a project raum does not know (removed, hand-edited) is
+    // listed as one of no project (`selectOrphanRecords`), and is placed as
+    // one: a pane bound to that project would be pruned out of every view,
+    // and, counting as placed, out of the dock too — a live session nobody
+    // could see or close.
+    const known = !!ownSlug && (!projectStore.loaded || projectBySlug().has(ownSlug));
+    const slug = known ? ownSlug : null;
+    const worktreeId = known ? props.record.worktree_id : null;
     const newPaneId = adoptOrphanSession({
       sessionId,
       kind,

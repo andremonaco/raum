@@ -710,6 +710,54 @@ describe("TerminalPane", () => {
     expect(h.slots.held).toBe(0);
   });
 
+  it("starts no second reattach from a box change while a held-up one waits to retry", async () => {
+    let refusals = 1;
+    h.state.reattach = () => {
+      if (refusals-- > 0) return Promise.reject("reattach-in-flight");
+      return Promise.resolve({ sessionId: "sess-a", historyStatus: "live-bridge" });
+    };
+    renderPane();
+    await settle(160);
+    expect(calls("terminal_reattach").length).toBe(1);
+
+    // The box changes inside the retry window.
+    h.hostBox.width = 900;
+    fireResizeObservers();
+    await settle(1_000);
+
+    expect(calls("terminal_reattach").length).toBe(2);
+    expect(calls("terminal_spawn")).toEqual([]);
+  });
+
+  it("never spawns over its own session while a bridge recovery is held up", async () => {
+    const onSpawned = vi.fn();
+    const { getByText } = renderPane({ sessionId: undefined, onSpawned });
+    await settle();
+    expect(calls("terminal_spawn").length).toBe(1);
+    expect(onSpawned).toHaveBeenCalledWith("sess-new");
+
+    h.state.reattach = () => Promise.reject("reattach-in-flight");
+    emit("terminal:bridge-lost", { sessionId: "sess-new", exitCode: null });
+    await settle(100);
+    // A box change and a show while the recovery waits to retry.
+    h.hostBox.width = 900;
+    fireResizeObservers();
+    await settle(9_000);
+    h.hostBox.width = 1000;
+    fireResizeObservers();
+    await settle();
+
+    expect(calls("terminal_spawn").length).toBe(1);
+    expect(onSpawned).toHaveBeenCalledTimes(1);
+    // Given up for now: the Reconnect button tries again.
+    expect(getByText("Connection lost")).toBeTruthy();
+    h.state.reattach = null;
+    fireEvent.click(getByText("Reconnect"));
+    await settle();
+    expect(calls("terminal_reattach").at(-1)?.args).toMatchObject({ session_id: "sess-new" });
+    expect(calls("terminal_spawn").length).toBe(1);
+  });
+
   it("leaves the stores alone when its tab closed while the reattach ran", async () => {
     let finish: (value: unknown) => void = () => undefined;
     h.state.reattach = () => new Promise((resolve) => (finish = resolve));

@@ -176,9 +176,13 @@ final class GridView: CutoutView {
         // A drag preview (contract 5) is drawn only while the drag in flight
         // asked for it; otherwise its panes keep their real geometry.
         let role = snapshotRole(incoming)
-        let snap = role == .stalePreview ? withRealGeometry(incoming) : incoming
-        if incoming.drag == nil {
-            realSnapshot = incoming
+        var snap = role == .stalePreview ? withRealGeometry(incoming) : incoming
+        if role == .layout {
+            // A preview that answers a committed release is the layout the
+            // drop makes (contract 5): the real layout from now on, which
+            // the next drag hit-tests against and goes back to.
+            snap.drag = nil
+            realSnapshot = snap
             ignoresPreviews = false
             restoreTimer?.cancel()
             restoreTimer = nil
@@ -1025,6 +1029,12 @@ final class GridView: CutoutView {
             gridSessions.watchOutput(id, false)
             gridSessions.remove(id)
         }
+        // Named but never shown (no terminal yet): their buffered output goes
+        // too, or it would keep growing for a grid that is gone.
+        for id in claimedSessions where terminals[id] == nil {
+            gridSessions.remove(id)
+        }
+        claimedSessions.removeAll()
         keyboard = KeyboardHandoff()
         terminals.removeAll()
         deepControllers.removeAll()

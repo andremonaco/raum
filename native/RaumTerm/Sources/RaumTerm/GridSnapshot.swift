@@ -229,7 +229,9 @@ struct GridPane: Equatable, Decodable {
         kind = c.lenient(String.self, .kind) ?? "shell"
         visible = c.lenient(Bool.self, .visible) ?? true
         activeTabId = c.lenient(String.self, .activeTabId)
-        tabs = c.lenient(LossyArray<GridTab>.self, .tabs)?.elements ?? []
+        // A repeated tab id keeps its first tab: the header keys its tab
+        // views by id.
+        tabs = (c.lenient(LossyArray<GridTab>.self, .tabs)?.elements ?? []).uniqued(by: \.id)
         draggable = c.lenient(Bool.self, .draggable) ?? false
         highlight = c.lenient(String.self, .highlight).flatMap(PaneHighlight.init)
         reviewable = c.lenient(Bool.self, .reviewable) ?? false
@@ -481,7 +483,8 @@ struct GridSnapshot: Equatable, Decodable {
         maximized = c.lenient(String.self, .maximized)
         focused = c.lenient(String.self, .focused)
         animate = c.lenient(GridAnimation.self, .animate)
-        panes = c.lenient(LossyArray<GridPane>.self, .panes)?.elements ?? []
+        // A repeated pane id keeps its first pane, as the grid draws it.
+        panes = (c.lenient(LossyArray<GridPane>.self, .panes)?.elements ?? []).uniqued(by: \.id)
         dividers = c.lenient(LossyArray<GridDivider>.self, .dividers)?.elements ?? []
         theme = c.lenient(GridThemeSpec.self, .theme) ?? GridThemeSpec()
         dropTargets = c.lenient(Bool.self, .dropTargets) ?? false
@@ -556,6 +559,14 @@ struct LossyArray<Element: Decodable>: Decodable {
 
     private struct Discard: Decodable {
         init(from _: Decoder) throws {}
+    }
+}
+
+extension Array {
+    /// The elements in order, each `key` only at its first occurrence.
+    func uniqued(by key: (Element) -> String) -> [Element] {
+        var seen = Set<String>()
+        return filter { seen.insert(key($0)).inserted }
     }
 }
 

@@ -85,6 +85,13 @@ const PickerBody: Component<{ picker: PendingReviewPicker }> = (props) => {
     if (maximizedPaneId() === cellId) {
       forceMaximizedPane(prevMaxId);
     }
+    // The picker's pane left the view (closed, minimized, another project or
+    // the spotlight in front) with the picker still open: that cancels it.
+    // Left pending, it would keep the native grid without a focused pane
+    // (`nativeGrid.ts` hands the keyboard to the webview while a picker is
+    // pending), so no terminal could take the keyboard again. A new picker
+    // that replaced this one is left alone.
+    if (pendingReviewPicker() === props.picker) clearReviewPicker();
   });
 
   // Installed harnesses (`harnesses_check`); every reviewer harness when the

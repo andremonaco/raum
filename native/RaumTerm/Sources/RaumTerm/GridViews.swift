@@ -465,7 +465,7 @@ func wiggle(_ view: NSView) {
     view.layer?.add(animation, forKey: "raum.wiggle")
 }
 
-/// Pulse an unread pane ring's opacity (2.4 s a cycle).
+/// Pulse an unread or waiting pane ring's opacity (2.4 s a cycle).
 @MainActor
 func setRingPulse(_ view: NSView, on: Bool) {
     guard let layer = view.layer else { return }
