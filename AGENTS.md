@@ -68,7 +68,7 @@ task native:test    # swift test it (also part of test:all)
 task native:stage   # build + stage it for bundling (NATIVE_ARCH=arm64|x86_64)
 task native:load    # load a built library in a fresh process (LIB=…, NATIVE_ARCH=…)
 
-task check:all      # typecheck + cargo check + clippy + oxlint + taplo + typos + machete
+task check:all      # typecheck + cargo check + clippy + oxlint + taplo + shellcheck + actionlint + typos + machete
 task fmt            # rustfmt + oxfmt + taplo (write in place)
 task fmt:check      # same, CI read-only
 
@@ -80,6 +80,9 @@ task clippy         # cargo clippy -D warnings
 task typecheck      # tsc --noEmit (frontend)
 task lint           # oxlint (frontend)
 task lint:toml      # taplo format --check
+task lint:sh        # shellcheck native/ghostty/*.sh, scripts/**/*.sh
+task lint:actions   # actionlint .github/workflows (shellcheck on run: blocks)
+task lint:tools     # fetch the pinned shellcheck + actionlint (scripts/lint-tools.env, checksum-verified)
 
 task typos          # typos spell-check
 task deps:unused    # cargo-machete
@@ -92,35 +95,43 @@ task hooks          # run all prek hooks against every file (dry-run equivalent)
 ## Pull request workflow: the review gate
 
 Every pull request in this repo goes through raum's **review gate** before it
-may merge. It is one step, the same for every agent, and it runs by itself —
-do not start it, replace it, or work around it.
+opens. It is one step, the same for every agent, and it runs by itself — do
+not start it, replace it, or work around it.
 
-1. Open the pull request normally (`gh pr create`), not as a draft.
-2. raum notices it and runs the configured reviewers in the background, in
-   your worktree: by default one that ships (reviews, fixes, pushes) and a
-   read-only second opinion, on whichever agent harnesses are installed. A
-   reviewer may commit and push fixes — `git pull` before you keep working on
-   the branch.
+1. Open pull requests with `gh pr create` (in a raum terminal `gh` is raum's
+   wrapper), not as a draft, and not through the web UI or a raw API call.
+2. If the commit checked out has not been reviewed yet, `gh pr create` opens
+   nothing: it starts the review and exits non-zero. raum runs the configured
+   reviewers in the background, in your worktree: by default one that ships
+   (reviews, fixes, commits; pushes only a branch that already has an
+   upstream) and a read-only second opinion, on whichever agent harnesses are
+   installed. Their own commits count as reviewed — `git status` / `git pull`
+   before you keep working on the branch.
 3. `raum gate status --wait` blocks until the gate has finished. Exit `0`:
-   nothing blocks the merge. Exit `1`: it failed — the command prints each
-   reviewer's log file; read the findings, fix them, commit, push. The push
-   starts the gate again. Exit `3`: still running or not picked up yet.
-4. **Never merge while `raum gate status` exits non-zero**, and never set the
-   `raum/review-gate` commit status by hand. Only the user can skip the gate
+   nothing blocks — run the same `gh pr create` again. Exit `1`: it failed —
+   the command prints each reviewer's log file; read the findings, fix them,
+   commit, and run `gh pr create` again (it reviews the new commit). Exit
+   `3`: still running, or the commit checked out has not been reviewed yet.
+   Exit `2`: raum's config could not be read — tell the user, do not merge.
+4. Once the pull request is open, pushes are reviewed again; a pull request
+   opened some other way is reviewed once raum sees it. **Never merge while
+   `raum gate status` exits non-zero.** Only the user can skip the gate
    (GitHub tab in raum).
 
 If `RAUM_REVIEW_GATE=1` is in your environment you *are* a gate reviewer:
-review the pull request, do not open another one, and end with the
+review the branch, do not open a pull request, and end with the
 `RAUM_GATE: PASS` / `RAUM_GATE: FAIL` line you were asked for.
 
 Reviewers and behaviour are configured in **Settings → Pull requests**
-(`[pull_requests.review_gate]` in `config.toml`); the gate only exists while
-the GitHub integration is connected. See `docs/github-integration.md`,
-"Review gate". Code: `src-tauri/src/commands/github/review_gate.rs` (service),
-`crates/raum-core/src/review/gate.rs` (the ship/review instructions, verdict
-parsing), `crates/raum-core/src/doppel/harness/` (per-harness headless
-invocation and permissions: `gate_command` and `gate_flags` on the harness
-contract Doppel also runs on).
+(`[pull_requests.review_gate]` in `config.toml`). The review before the pull
+request needs no GitHub integration; the after-PR safety net does. See
+`docs/github-integration.md`, "Review gate". Code: `src-tauri/src/gh_wrapper/`
+(the `gh` wrapper: which calls open a pull request, fail-open, the zsh
+startup files that keep it first on `PATH`), `src-tauri/src/commands/github/
+review_gate.rs` (service), `crates/raum-core/src/review/gate.rs` (the
+ship/review instructions, verdict parsing), `crates/raum-core/src/doppel/
+harness/` (per-harness headless invocation and permissions: `gate_command`
+and `gate_flags` on the harness contract Doppel also runs on).
 
 The gate is harness-agnostic and must stay so: reviewers are roles, raum owns
 their instructions and passes them as the prompt. Never make it depend on a
@@ -153,13 +164,21 @@ When `target/` gets too large (Tauri is heavy; 10–30 GB is normal over
 months), `rm -rf target/<subdir>` freely — the subdirs are fully
 isolated, so nuking one doesn't disturb the others.
 
+Most of that growth is one leak: on macOS every incremental rebuild leaves
+the previous set of `.rcgu.o` files in `debug/deps` (split-debuginfo
+`unpacked`), gigabytes a day under agents that rebuild tests all day.
+`task target:prune` (`scripts/prune-stale-objects.sh`) deletes every object no
+binary's debug map still names, without causing a rebuild; `task dev` and
+`task test:rust` run it first.
+
 ## Code Quality & Formatting
 
 - **Rust:** `rustfmt` (edition 2024, `max_width = 100`); clippy pedantic with `unsafe` denied globally
 - **TypeScript/JSX:** oxlint + oxfmt (print width 100, 2-space indent) — replaces ESLint/Prettier
 - **TOML:** taplo
 - **Spelling:** typos-cli (ignores hex/SHA patterns; project-specific allow-list in `_typos.toml`)
-- **Pre-commit:** prek (Rust-native; configured in `prek.toml`) runs fmt, clippy, machete, deny, taplo, typos, oxlint, oxfmt
+- **Shell scripts / workflows:** shellcheck (`native/ghostty/*.sh`, `scripts/**/*.sh`) and actionlint (`.github/workflows/`), pinned with their archive sha256 in `scripts/lint-tools.env` and fetched into the git-ignored `scripts/.build/lint-tools` on first use (`scripts/lint-tools.sh`); nothing is installed globally
+- **Pre-commit:** prek (Rust-native; configured in `prek.toml`) runs fmt, clippy, machete, deny, taplo, shellcheck, actionlint, typos, oxlint, oxfmt
 
 Install hooks once with `task hooks:install` so the chain runs automatically on commit.
 
@@ -171,7 +190,7 @@ Install hooks once with `task hooks:install` so the chain runs automatically on 
 4. **Worktree hydration** (`raum-hydration`) — makes new git worktrees runnable: by default every gitignored path of the project root (dependencies, build output, env files) is cloned copy-on-write into the worktree (`plan.rs` builds the list, `hydrate.rs` applies it with one `clonefile` call per path); a project can adjust single paths or switch to manual copy/symlink lists. For what a clone cannot carry over (Python virtualenvs) an agent writes a `postCreate` script that raum activates and runs in the worktree that prompted it and rewrites when the project later needs more (next to the user's own hook, or a script they edited, it waits for approval instead): `raum-core/src/worktree_setup.rs` holds the instructions and reply parsing, `src-tauri/src/commands/worktree_setup.rs` runs the agent headless and read-only through the same per-harness entry point as the review gate (`HeadlessHarness::gate_command` with setup-specific flags). Worktree paths come from a path-pattern DSL; branch slugs derived from a configurable prefix (none / username / custom).
 5. **Tauri IPC** (`src-tauri/commands/`) — thin handlers that delegate to the four crates via `AppHandleState`. Frontend talks exclusively through `invoke()` calls. Commands an agent's final reply asks its user to run (`raum-core/src/suggested_commands.rs` parses the reply at each turn end) show as a card on its pane, run either through the harness's own `!` escape or in a shell pane below it whose output can go back to the agent (`commands/agent/suggest.rs`, screen-checked typing in `prompt_delivery.rs`; `docs/harness-integration.md`, "Suggested commands").
 6. **Frontend** (`frontend/`) — Solid.js stores mirror backend state. `TerminalGrid` is a custom BSP split-tree grid; the web layout store owns the layout, and `lib/nativeGrid.ts` publishes it to the native grid as snapshots and turns the grid's events (focus, tabs, splits, pane and tab drags, dividers, maximize) back into store calls. The native grid draws every pane's frame, header, tabs, dividers and terminal. The web keeps, per tab, a `TerminalPane` that draws no terminal but owns spawn, reattach and recovery and the pane's web overlays (find box, in-pane menu, exit and recovery overlays), and per pane an overlay frame (review picker). Files dropped from Finder are taken by the native grid and pasted into the pane's session. `app.tsx` asks `native_grid_status` first and shows the error screen instead of the app when the library did not load.
-7. **Doppel** (preview; `raum-core::doppel`, `src-tauri/commands/doppel/`) — the user's "second self". Marked "Preview" in the inbox header and docs until it has been proven in daily use; keep the mark when touching either. One thing to the user (the x² face in the top row, one inbox), one brain per project underneath (ledger, permanent memory, journal, thread, budget in `state/doppel/doppel.db`, SQLite; `doppel/store.rs`). Settings resolve per project through `config::resolve_doppel_config` (global, then the project's own `project.toml`, then the committed `.raum.toml`, which may only make Doppel do less). Journals prompts and finished turns, polls watches on a heartbeat across the lifecycle (`gh`: PRs waiting on the user, CI, security alerts, Dependabot, deployments, issues; local audits), and runs the default harness headless on a cheap model (read-only, outside tmux, never mid-turn) to keep a small ledger of what nobody is handling. Everything harness-specific goes through the harness contract (`doppel/harness/`: one `HeadlessHarness` impl per harness, `Capabilities` instead of matching on `AgentKind`; read-only is enforced by the harness, never by the prompt alone). Chat turns can record standing instructions; it learns per category from what the user dismisses or leaves alone and says so. It studies each project ("getting to know" in the UI, hydration in `doppel/hydrate.rs` — unrelated to worktree hydration in `raum-hydration`): on register, on switching Doppel on, on demand and weekly, one project at a time, raum itself reads docs, every harness's recent chats (`review/transcript/sessions.rs`), git/PR state and infra files (variable names only), redacts them, and hands them to `HeadlessMode::Digest` runs that have zero tools on every harness — keep it that way. From what it learned it runs allow-listed read-only probes (`doppel/knowledge.rs::validate_probe` — never loosen it without tests) against that infrastructure. Secrets: `doppel/secrets.rs` redacts what Doppel journals, learns and puts into prompts, names the credential files raum never reads (`is_secret_path`), and gives the same files as globs (`SECRET_PATH_GLOBS`) for harnesses to deny looks and research (`Capabilities::denies_secret_paths`: Claude Code yes, OpenCode `read` only, Codex no) — never loosen any of it without tests. What it is doing is an in-memory activity board (`doppel/activity.rs`) the face's moods and the inbox's "Working for you" show. Effort follows each project's tempo (`doppel/tempo.rs`: active / production / quiet) instead of timers, and cheap online scouts research the dependencies the code leans on (`doppel/deps.rs`). On by default (opt-out). It dispatches a stronger agent for read-only research and starts fixes from the backend (`commands/doppel/dispatch.rs`) as an ordinary visible session in a fresh worktree with least-privilege flags. Watches are a registry (`doppel/sources.rs`); projects can add their own watches and routines, and anything declared in a committed file runs only after the user allows it once. Items tick themselves: a `doppel:<id>` marker in a launch prompt claims an item, the session finishing lands it, the next look verifies it. See `docs/doppel.md`.
+7. **Doppel** (preview; `raum-core::doppel`, `src-tauri/commands/doppel/`) — the user's "second self". Marked "Preview" in the inbox header and docs until it has been proven in daily use; keep the mark when touching either. One thing to the user (the x² face in the top row, one inbox), one brain per project underneath (ledger, permanent memory, journal, thread, budget in `state/doppel/doppel.db`, SQLite; `doppel/store.rs`). Settings resolve per project through `config::resolve_doppel_config` (global, then the project's own `project.toml`, then the committed `.raum.toml`, which may only make Doppel do less). Journals prompts and finished turns, polls watches on a heartbeat across the lifecycle (`gh`: PRs waiting on the user, CI, security alerts, Dependabot, deployments, issues; local audits), and runs the default harness headless on a cheap model (read-only, outside tmux, never mid-turn) to keep a small ledger of what nobody is handling. Everything harness-specific goes through the harness contract (`doppel/harness/`: one `HeadlessHarness` impl per harness, `Capabilities` instead of matching on `AgentKind`; read-only is enforced by the harness, never by the prompt alone). Chat turns can record standing instructions; it learns per category from what the user dismisses or leaves alone and says so. It studies each project ("getting to know" in the UI, hydration in `doppel/hydrate.rs` — unrelated to worktree hydration in `raum-hydration`): on register, on switching Doppel on, on demand and weekly, one project at a time, raum itself reads docs, every harness's recent chats (`review/transcript/sessions.rs`), git/PR state and infra files (variable names only), redacts them, and hands them to `HeadlessMode::Digest` runs that have zero tools on every harness — keep it that way. From what it learned it runs allow-listed read-only probes (`doppel/knowledge.rs::validate_probe` — never loosen it without tests) against that infrastructure. Secrets: `doppel/secrets.rs` redacts what Doppel journals, learns and puts into prompts, names the credential files raum never reads (`is_secret_path`), and gives the same files as globs (`SECRET_PATH_GLOBS`) for harnesses to deny looks and research (`Capabilities::denies_secret_paths`: Claude Code yes, Codex yes through a per-run permission profile instead of `--sandbox`, OpenCode `read` only) — never loosen any of it without tests. What it is doing is an in-memory activity board (`doppel/activity.rs`) the face's moods and the inbox's "Working for you" show. Effort follows each project's tempo (`doppel/tempo.rs`: active / production / quiet) instead of timers, and cheap online scouts research the dependencies the code leans on (`doppel/deps.rs`). On by default (opt-out). It dispatches a stronger agent for read-only research and starts fixes from the backend (`commands/doppel/dispatch.rs`) as an ordinary visible session in a fresh worktree with least-privilege flags. Watches are a registry (`doppel/sources.rs`); projects can add their own watches and routines, and anything declared in a committed file runs only after the user allows it once. Items tick themselves: a `doppel:<id>` marker in a launch prompt claims an item, the session finishing lands it, the next look verifies it. See `docs/doppel.md`.
 
 ## CI
 
@@ -180,6 +199,8 @@ Install hooks once with `task hooks:install` so the chain runs automatically on 
 - **rust job** (`macos-26`, arm64): `cargo build --locked` + `cargo test`
 - **native job** (`macos-26`, Xcode pinned by `XCODE_VERSION`): builds Ghostty from source (`task native:ghostty`, cached under its build key: pins, scripts, licence texts, Xcode version and build), builds and tests `native/RaumTerm`, stages it for arm64 and x86_64 (`task native:stage`) and loads each staged library (`task native:load`, x86_64 under Rosetta). On pull requests it runs only when `native/`, `Taskfile.yml`, `ci.yml` or `src-tauri/src/native_term.rs` changed (the `changes` job); on pushes to `main` always
 - **frontend job** (ubuntu): `tsc --noEmit` + vitest
+
+Every action is pinned to a full commit SHA with its version as a trailing comment (`uses: <action>@<sha> # vX.Y.Z`; `dtolnay/rust-toolchain` pins a `stable` branch commit and passes `toolchain: stable`), and downloaded tools (Task, prek) are pinned by version and sha256. Never use a tag or branch ref; `.github/dependabot.yml` bumps the pins monthly in one `chore(ci)` PR.
 
 `propose-release.yml` opens (or refreshes) the `chore(release): vX.Y.Z` PR from the conventional commits since the last tag. Merging it makes `release.yml` tag the release (release-plz), build signed and notarized macOS bundles for arm64 and x86_64 with the native library inside, verify them (including loading the bundled library) before uploading anything, write `latest.json`, publish the GitHub Release and bump the Homebrew cask. `release.yml` run by hand with `dry_run` builds, signs, notarizes and verifies a branch without tagging or publishing. See `docs/release.md`.
 

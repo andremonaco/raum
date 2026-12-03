@@ -68,7 +68,6 @@ claude_statusline         = false
 # Absent until you touch Settings → Pull requests.
 # [pull_requests.review_gate]
 # enabled         = true
-# publish_status  = true
 # rerun_on_push   = true
 # timeout_minutes = 30
 #
@@ -139,15 +138,16 @@ claude_statusline         = false
 
 ### `[pull_requests.review_gate]`
 
-The automatic review a pull request must pass before raum lets it merge —
-see [Review gate](./github-integration.md#review-gate). Edited through
-Settings → Pull requests; only active while the GitHub integration is.
+The automatic review a branch must pass before `gh pr create` in a raum pane
+opens its pull request, and before raum lets a pull request merge — see
+[Review gate](./github-integration.md#review-gate). Edited through Settings →
+Pull requests. The run before the pull request needs no GitHub integration;
+the safety net for pull requests opened elsewhere does.
 
 | Key                | Default | Meaning |
 | ------------------ | ------- | ------- |
-| `enabled`          | `false` | Review every new pull request in the background and block its merge until the review passes. |
+| `enabled`          | `false` | Review each branch before `gh pr create` in a raum pane opens its pull request (and any pull request that skipped that), and block the merge until the review passes. |
 | `enabled_at_unix`  | _unset_ | Written by raum when the gate is switched on. Pull requests opened before this moment are exempt. |
-| `publish_status`   | `true`  | Post the verdict to GitHub as a `raum/review-gate` commit status. |
 | `rerun_on_push`    | `true`  | Review again when new commits reach an already reviewed pull request. |
 | `timeout_minutes`  | `30`    | Per-reviewer time limit (1–1440). A reviewer past it is stopped and the gate fails. |
 | `reviewers`        | `ship`, then `second-opinion` | Run in order, on whichever harness is installed. An empty list means nothing is gated. |

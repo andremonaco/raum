@@ -70,15 +70,51 @@ attention rail.
 
 ## Review gate
 
-The review gate is the one step every pull request goes through before raum
-lets it merge. It is the same step whichever agent or person opened the pull
-request, and it is **off until you switch it on** in **Settings → Pull
-requests** — it starts agent runs, and those cost money. Like everything on
-this page it only exists while `gh` is installed and logged in.
+The review gate is the one step every pull request out of raum goes through
+**before it opens**. It is the same step whichever agent or person opens the
+pull request, and it is **off until you switch it on** in **Settings → Pull
+requests** — it starts agent runs, and those cost money.
 
-**What happens.** When a worktree's branch gets a pull request, raum runs the
-reviewers you configured — one after the other, in that worktree, in the
-background. Nothing opens a pane.
+**What happens.** In every raum terminal — agent panes and shell panes, any
+harness — `gh` is raum's wrapper. `gh pr create` (in any spelling: flags
+before or after the subcommand, `--fill`, `--web`, `-R`, or a `gh api` call
+that POSTs to `repos/…/pulls` or runs GraphQL's `createPullRequest`) for a
+commit the gate has not passed opens nothing. Instead raum starts reviewing
+that commit against the base (`--base`/`-B`, else the repository's default
+branch) and `gh` exits at once, telling the caller to wait with
+`raum gate status --wait` and run the command again. It never blocks until
+the review ends, so a harness's shell timeout cannot cut it off. The
+reviewers you configured run one after the other, in that worktree, in the
+background; nothing opens a pane. Once they have passed, the same
+`gh pr create` goes through. If they failed, `gh` prints their log files.
+Every other `gh` command reaches the real `gh` untouched.
+
+The wrapper fails open: inside a gate reviewer (`RAUM_REVIEW_GATE=1`), with
+the gate off, with raum's config unreadable, with the app not running, outside
+a branch checkout, or on any other trouble, it runs the real `gh` as if it
+were not there. For the run before the pull request raum needs no GitHub
+integration at all.
+
+**The safety net.** A pull request opened some other way — the web UI, a
+terminal outside raum, a Bash or fish login shell that put another `gh`
+first — is reviewed once raum sees it (this needs `gh` installed and logged
+in): an open, non-draft pull request of a worktree's branch whose head
+commit nobody reviewed starts a run by itself. A commit that passed before its
+pull request existed is not reviewed again; the pull request takes that
+verdict over.
+
+How `gh` stays first: raum puts its `gh` at the front of each pane's `PATH`,
+and for zsh points `ZDOTDIR` at a few startup files of its own that source
+yours (from `$ZDOTDIR` or `~` as before, including a `ZDOTDIR` your
+`.zshenv` sets) and then put the wrapper back in front — a login shell's
+`path_helper` or `brew shellenv` would otherwise move Homebrew's `gh` ahead,
+and Codex runs its commands in a login shell. Your history file, key table
+and `ZDOTDIR` stay yours: an interactive pane hands your `ZDOTDIR` back once
+its startup is done, so installers that edit `~/.zshrc` edit yours. Only
+non-interactive shells (what harnesses run) keep raum's, so a harness you
+start by hand from a shell pane may find Homebrew's `gh` first in its login
+shells; the safety net covers that. Bash and fish get only the `PATH`
+prepend. Files: `~/.config/raum/state/gh-wrapper/`.
 
 **Any harness.** A reviewer is a *role*, not a feature of one harness. raum
 brings its own instructions and passes them as the prompt, so the gate behaves
@@ -87,7 +123,7 @@ that only one of them ships. Out of the box there are two reviewers:
 
 | Reviewer       | Role     | What it does |
 | -------------- | -------- | ------------ |
-| Ship           | `ship`   | Reads the diff against the base branch, fixes real problems with minimal changes, commits and pushes. Never merges. |
+| Ship           | `ship`   | Reads the diff against the base branch, fixes real problems with minimal changes, commits and pushes (before the pull request exists: pushes only a branch that already has an upstream). Never opens or merges a pull request. |
 | Second opinion | `review` | Reads the same diff and reports findings. Changes nothing. |
 
 Neither is tied to a harness. Each runs on whichever agent harness you have
@@ -98,9 +134,61 @@ GitHub tab shows which harness each reviewer landed on (`Ship · Claude Code`).
 
 | Harness     | Headless entry point | Ship permissions | Review permissions |
 | ----------- | -------------------- | ---------------- | ------------------ |
-| Claude Code | `claude -p`          | edits, `git`, `gh` (not `gh pr merge`) | read-only `git` / `gh pr view` |
-| Codex       | `codex exec`         | workspace-write sandbox plus the repo's `.git` dir and network | read-only sandbox |
-| OpenCode    | `opencode run`       | raum's `raum-gate-ship` agent: read and edit files, `git`, `gh` (not `gh pr merge`) | raum's `raum-gate-review` agent: read files, `git log/diff/show/status`, `gh pr view/diff` |
+| Claude Code | `claude -p`          | enforced by tool rules: edits outside `.git`; `git` and `gh` by subcommand only, plus plain file commands in the checkout (see below) | read-only `git` / `gh pr view` |
+| Codex       | `codex exec`         | workspace-write sandbox plus the repo's `.git` dir and network — **commands are not restricted**: the never-merge rule is only an instruction; credential files stay readable, since `git push` and `gh` need `~/.ssh`, `~/.git-credentials` and `~/.config/gh/hosts.yml` | raum's read-only permission profile (`raum_read`): reads the project, writes nothing, no network, and the credential files are denied in the sandbox |
+| OpenCode    | `opencode run`       | raum's `raum-gate-ship` agent, enforced by its rules: read files, edit outside `.git`; `git` and `gh` by subcommand only (see below) | raum's `raum-gate-review` agent: read files, `git log/diff/show/status`, `gh pr view/diff` |
+
+What "by subcommand only" means for a shipping reviewer on Claude Code and
+OpenCode: it may run `git status/diff/log/show/blame/grep/ls-files/rev-parse/
+rev-list/merge-base/describe/shortlog/branch/add/rm/mv/restore/commit/revert/
+cherry-pick/rebase/merge/fetch/pull/push`, `gh api`, `gh pr view/diff/checks/
+list/status`, `gh run view/list/watch`, `gh issue view/list`, `gh search`,
+`gh status`, `gh repo view`, `gh release view/list` and `gh workflow
+view/list` — not with a variable in front (`GH_REPO=… gh …`), not by absolute
+path. On GitHub it only reads; its fixes reach the pull request through `git
+push`. That leaves out `gh pr merge/close/ready/edit/comment`, `gh run
+cancel/rerun/delete`, git's global options (`git -c`, `--config-env`, `-C`),
+`git config`, `gh alias`, `gh extension`, `gh config` and `gh auth`. On top of
+that it never runs `gh pr merge`, a `gh pr`, `gh run`, `gh issue`, `gh
+release` or `gh workflow` command with a flag before the subcommand (`gh pr -R
+o/r merge 1`), `gh api` with `-X` / `--method`, a field (`-f`, `-F`,
+`--field`, `--raw-field`), `--input` or `graphql` (so `gh api` only reads),
+`git push --receive-pack` / `--exec`, `git fetch` / `git pull --upload-pack`,
+`git rebase -x` / `--exec`, or `git grep -O`. Nor does it force-push
+(`--force`, `--force-with-lease`, `--force-if-includes`, `-f`, a `+refspec`),
+push with `--mirror`, `--all` or `--prune`, delete a branch (`--delete`, `-d`,
+`:branch`) or name `main` or `master` as what it pushes to (`main`,
+`HEAD:main`, `refs/heads/main`). That is a second layer under branch
+protection, which is the real boundary: a plain `git push` or `git push
+origin HEAD` while the checkout is on `main`, a short-flag cluster longer
+than two letters (`-uvf`), and a branch whose name merely ends in `/main` are
+read by the text alone, so the first two get through and the last is refused.
+On Codex none of this applies (see the table). The source of truth is
+`SHIP_COMMANDS` and `SHIP_DENIED` in
+`crates/raum-core/src/doppel/harness/mod.rs`.
+
+What this guarantees: each command of a compound line (`&&`, `;`, `|`,
+`$( … )`) must match the list on its own, so no `sh -c`, `env`, `curl` or
+absolute path runs, and the denials match anywhere in a command's text and win
+over every allow. What it does not:
+
+- On Claude Code the ship reviewer runs with `--permission-mode acceptEdits`,
+  which also lets plain file commands inside the checkout (`touch`, `rm`,
+  `cp`, `mkdir`, `date`, …) run without an allow rule. They reach no network,
+  but the list above is not all that runs.
+- These are text patterns, not a sandbox. A spelling they do not anticipate
+  gets through, and so does anything a program on the list runs by itself —
+  above all a commit hook or build script the reviewer edited and then set off
+  with `git commit`.
+- OpenCode gets the same `SHIP_DENIED` patterns, but how it matches quoted
+  arguments (`gh api x '-X' PUT`) is untested.
+- On Codex nothing restricts commands: a Codex ship reviewer can do whatever
+  its sandbox allows, the network included, and never merging is only an
+  instruction.
+
+raum posts nothing to GitHub, so the merge guard outside raum — on every
+harness, and the only one on Codex — is GitHub's own: branch protection with
+required reviews or checks.
 
 OpenCode takes permissions from config, not flags, so raum defines a
 reviewer's agent for the run itself (`OPENCODE_CONFIG_CONTENT`) and selects it
@@ -129,24 +217,31 @@ verdict arrives as a notification like any other PR event.
 
 - the merge button reads *Review gate* and is disabled, including
   *Merge when green*;
-- the merge command itself refuses, so nothing inside raum merges around it;
-- with *Report the verdict to GitHub* on (the default), the pull request
-  carries a `raum/review-gate` commit status — pending while the reviewers
-  run, then success or failure. It shows up in `gh pr checks` and in the
-  checks list. **Add `raum/review-gate` as a required status check in the
-  branch protection rule** to make GitHub itself refuse the merge; without
-  that, someone can still merge on github.com or with `gh pr merge`.
+- the merge command itself refuses, so nothing inside raum merges around it.
+  It reads the pull request's head from GitHub first and pins the merge to
+  that commit, so a commit pushed after the gate passed is not merged
+  unreviewed (with *re-review on push* on);
+- `raum gate status` exits non-zero, which agents are told to respect.
+
+raum does not post a commit status, so someone can still merge on github.com
+or with `gh pr merge` outside raum; GitHub's branch protection is what stops
+that.
 
 **Run it again, or skip it.** *run* in the Review gate block starts the review
 from scratch. *skip…* (asks twice) lets this head merge without a passing
-review and reports the status as "Skipped by the user in raum". New commits
+review. New commits
 start the gate again when *Review again when new commits are pushed* is on; a
-fix a reviewer pushed itself does not count as new. With that toggle off, later
-commits are not reviewed — do not combine that with a required status check,
-because the new commit never gets a status.
+fix a reviewer pushed itself does not count as new — raum tells its commits
+from anyone else's in the shared worktree by a per-run marker in the reflog
+(`GIT_REFLOG_ACTION`), and a head it cannot prove the reviewer's own is
+reviewed again. Quitting raum stops running reviewers along with their tools;
+the next launch reviews those pull requests again (and `gh pr create` starts
+an interrupted pre-PR review again). With that toggle off, later commits are
+not reviewed: a passed branch stays passed.
 
-**Which pull requests.** Open, non-draft pull requests of a branch that is
-checked out in a worktree of the **active project**. Pull requests that were
+**Which pull requests.** Before opening: every `gh pr create` in a raum
+terminal, drafts included. Afterwards (the net): open, non-draft pull requests
+of a branch that is checked out in a worktree of the **active project**. Pull requests that were
 already open when you switched the gate on are exempt (marked *exempt*, with
 *run* to review them anyway), so the toggle never starts a review for
 everything at once. A pull request opened right after a push is picked up
@@ -166,15 +261,20 @@ A custom slash command only works on a harness that has it — pin the harness
 when you use one. See
 [`[pull_requests.review_gate]`](./config.md#pull_requestsreview_gate).
 
-**For agents.** raum's agent skill tells every harness about the gate, and
-`raum gate status [--wait] [--json]` reports it from inside a pane: exit code
-`0` nothing blocks the merge, `1` failed or unfinished, `3` still running. The
+**For agents.** raum's agent skill tells every harness: open pull requests
+with `gh pr create`; if it refuses, wait with `raum gate status --wait` and
+run it again. `raum gate status [--wait] [--json]` reports the gate from
+inside a pane: exit code `0` nothing blocks, `1` failed or unfinished, `2`
+raum's config could not be read, `3` still running or the commit checked out
+has not been reviewed yet. It answers for the branch checked out — its pull
+request, or before there is one, the review `gh pr create` started. The
 output lists each reviewer's log file, so the authoring agent can read the
-findings, fix them and push.
+findings, fix them, commit and try again.
 
 **Files.** Verdicts are kept in `~/.config/raum/state/review-gates.json`,
 transcripts in `~/.config/raum/state/review-gate-logs/` (one per reviewer and
-pull request, overwritten by the next run).
+pull request — or branch, before the pull request — overwritten by the next
+run).
 
 ## Refresh rate and API budget
 

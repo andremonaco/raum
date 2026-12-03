@@ -231,9 +231,8 @@ focused, on focus gain, and after every harness turn — only for harnesses on
   refresh picks it up, and fresh readings keep the probe from running.
 - `raum_core::usage::session_usage(kind, cwd, home_dir, harness_session_id) ->
   Option<UsageTotals>` — one harness session's totals (sub-agents included);
-  `session_usage_priced` applies price overrides. The Tauri command
-  `usage_session { kind, cwd, harnessSessionId }` wraps it; live panes are
-  also in `UsageReport.chats`.
+  `session_usage_priced` applies price overrides. Live panes are also in
+  `UsageReport.chats`.
 
 ## Prior art
 

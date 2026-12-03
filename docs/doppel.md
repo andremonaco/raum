@@ -367,10 +367,12 @@ the cheap model. A pass with nothing to read is skipped.
    and the **names** of the configuration variables the project expects —
    the keys of `.env.example`-style files, Compose `environment:` blocks,
    `fly.toml`'s `[env]`, `secrets.X` and `vars.X` in workflows. A value is
-   never read. It learns how the project is deployed, its services, URLs,
-   environments and variables, and may propose up to three
-   [probes](#observing-the-running-system), which follow your probe setting
-   like any other.
+   never read: environment values are blanked before a file is excerpted, and
+   Kubernetes `Secret` manifests are skipped. It learns how the project is
+   deployed, its services, URLs, environments and variables, and may propose
+   up to three [probes](#observing-the-running-system). A probe proposed by a
+   study always waits for your OK, whatever your probe setting, because a
+   study reads only files anyone with commit access can write.
 
 **raum reads; the model only sees what raum hands it.** raum does all the
 reading itself, skips credential files, and redacts every text before it
@@ -416,7 +418,8 @@ A probe is a command learned from chat logs, so it is treated as untrusted:
   and its credentials at another host (`--server`, `--endpoint-url`,
   `--hostname`), impersonate (`--as`), swap its config, or reach a
   destructive mode (`journalctl --vacuum-…`). An unknown flag refuses the
-  probe.
+  probe, as does a flag whose value starts with `-`, and before the command
+  words only the flags that take a value in that CLI are allowed.
 - **No shell.** No pipes, redirects, substitutions or chaining; the command is
   executed as an argument list.
 - **Nothing that prints secrets or never ends.** Commands naming secrets,
@@ -470,7 +473,7 @@ the harness has to enforce it:
 | ----------- | ------------------------------ |
 | Claude Code | The credential files above anywhere in the project — data files by their usual extensions (`credentials.json`, `secrets.yml`, `kubeconfig.yaml`, …) — and the usual ones in your home (`~/.ssh`, `~/.aws`, `~/.kube`, `~/.gnupg`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`): one `Read(…)` deny rule per pattern (`--disallowedTools "Read(**/.env),…"`). `Read` refuses the file, `Grep` leaves it out of a search, `Glob` out of a listing. Claude Code calls applying `Read` rules to `Grep` and `Glob` "best-effort"; a live test checks it (see [Code](#code)). |
 | OpenCode    | `read` is denied the same files in the project, and raum's agent refuses every file outside the project anyway. OpenCode cannot narrow `grep` by path (its rule matches the search pattern), so `grep` can still print lines of a credential file that is not git-ignored. |
-| Codex       | Nothing. The `read-only` sandbox stops writes and the network, not reads, and a look keeps its sandboxed shell. Codex's own deny-read rules belong to its permission profiles (beta), which cannot be combined with `--sandbox read-only` and give way to any `sandbox_mode` in your Codex config — so raum keeps the read-only sandbox and does not use them. |
+| Codex       | The same files, in the project and in your home, through a permission profile raum passes with each run (`-c` overrides, nothing written to your Codex config): it extends `:read-only` and sets every pattern to `"deny"`, `**/…` under `:workspace_roots`, `~/…` on its own. The sandbox enforces it (Seatbelt on macOS), so any command the look's shell runs gets "Operation not permitted", also for files created after the run started. raum passes no `--sandbox` flag, which would make Codex drop the profile; a `sandbox_mode` in your Codex config does not override it, and the project's own `.codex/config.toml` is not loaded (the run treats the project as untrusted). The image viewer, which opens files outside the sandbox, is off. |
 
 The deny rules lean toward the secret: they cannot carve out
 `.env.example`, so a look cannot read that either (a study still reads its
@@ -512,7 +515,11 @@ everyone who opens the project in raum.
 
 Every look, investigation and ideas run is shown the file (the first 6 000
 characters) after its standing instructions and lessons. It cannot grant
-Doppel anything: what Doppel may do on its own stays in your settings.
+Doppel anything: what Doppel may do on its own stays in your settings. The
+file counts as outside input, like an issue or a pull request: a look that
+read it starts no fix on its own, and a chat turn that read outside text
+stores no instruction at all: its reply says what it held back, and you add
+it yourself in the inbox if you want it.
 Settings, watches and routines a project wants to share go in `[doppel]` of
 its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
@@ -687,7 +694,7 @@ keeps).
 | Harness     | Command                          | Read-only posture                | Default model |
 | ----------- | -------------------------------- | -------------------------------- | ------------- |
 | Claude Code | `claude -p` (prompt on stdin)    | plan mode, `Read,Grep,Glob` only and denied the credential files, no MCP servers | `claude-haiku-5-5` |
-| Codex       | `codex exec -` (prompt on stdin) | `--sandbox read-only`; apps, plugins and MCP servers off | `gpt-6-luna`, reasoning `medium` |
+| Codex       | `codex exec -` (prompt on stdin) | raum's `raum_read` permission profile (`:read-only`, credential files denied), never asks; apps, plugins, MCP servers and the image viewer off | `gpt-6-luna`, reasoning `medium` |
 | OpenCode    | `opencode run` (prompt on stdin) | raum's own `raum-doppel` agent: everything denied, then reading tools allowed, `read` without the credential files | none — pin one |
 
 Claude Code runs with `--no-session-persistence`, Codex with `--ephemeral` and
@@ -749,9 +756,9 @@ impl provides:
 | ------------------- | ----------- | ----- | -------- |
 | structured output (schema enforced by the harness) | yes | yes | no — schema in the prompt |
 | web search / fetch  | yes / yes   | yes / yes | no¹ / yes |
-| read-only by        | tool allow-list | OS sandbox | tool allow-list |
+| read-only by        | tool allow-list | OS sandbox (permission profile) | tool allow-list |
 | reads the repository in a look | yes | yes | yes |
-| denies a look the credential files (`denies_secret_paths`) | yes | no | no³ |
+| denies a look the credential files (`denies_secret_paths`) | yes | yes | no³ |
 | leaves no session   | yes | yes | yes |
 | reports plan use    | yes | no² | no |
 | reports cost        | yes | no² | yes |
@@ -947,6 +954,13 @@ Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets Doppel for
 every project.
 
+Removing a project keeps its Doppel data. Adding the same checkout again (the
+same folder) takes it over: a re-added project gets a new slug, and what
+Doppel knew, its instructions, memory, lessons, thread and journal move to
+it. A different checkout with the same name starts fresh. Work the removed
+project still had running when it was removed does not write into the
+adopted data.
+
 `~/.config/raum/state/doppel/<project-slug>/` holds scratch directories of
 runs in progress and `sources.json`: your answers to watches and routines a
 committed `.raum.toml` declared, and when each custom watch last ran and
@@ -964,17 +978,18 @@ ledger that no longer parses is moved to the `quarantine` table.
   newest to find the project's, so older Codex sessions may be missed.
   OpenCode sessions are read from OpenCode 1.x's database; without one a
   study reads none.
-- On Codex a look's tools can still open a credential file in the project,
-  and on OpenCode `grep` can still search one that is not git-ignored (see
-  [Secrets](#secrets)); only the model's own judgement stands in the way.
-  For Codex the known way forward is a raum permission profile instead of
-  `--sandbox read-only`: `default_permissions` naming a profile that
-  `extends = ":read-only"` and sets credential globs to `"deny"` under
-  `filesystem.":workspace_roots"`. It is not used yet: profiles are beta,
-  and any `sandbox_mode` in the user's or the project's Codex config takes
-  their place, so the swap must first be proven to keep writes and the
-  network blocked exactly as the read-only sandbox does — never weaken
-  read-only to gain the deny.
+- On OpenCode `grep` can still search a credential file that is not
+  git-ignored (see [Secrets](#secrets)); only the model's own judgement
+  stands in the way.
+- The deny rules cover files on disk. A secret committed to git is still in
+  the repository's objects, and a look may read the history (`git show`,
+  `git log -p`) on every harness.
+- Codex's permission profiles are beta. Two `#[ignore]`d live tests in
+  `harness/codex.rs` (no model, no login) prove the profile against the
+  installed CLI: `codex sandbox` refuses a file for every pattern while
+  plain files read and writes fail, and `codex debug prompt-input` renders a
+  look's session read-only with the deny list over a config that asks for
+  `danger-full-access`. Rerun them after a Codex update.
 - What a run writes back — a card, a reply, an investigation report — is
   kept as the model wrote it; only the facts it writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
