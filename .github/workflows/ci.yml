@@ -30,10 +30,10 @@ jobs:
   # ---------------------------------------------------------------------------
   # What a pull request has to run. Only the native job is filtered: it is the
   # slowest macOS job, and its result depends on nothing outside `native/`,
-  # the Taskfile, this workflow and the Rust side of the library's C ABI
-  # (`src-tauri/src/native_term.rs`, whose function list `native:load`
-  # mirrors). Pushes to main always run it, and so does a pull request whose
-  # changes cannot be listed.
+  # the Taskfile, the load check (`scripts/native-load.sh`), this workflow and
+  # the Rust side of the library's C ABI (`src-tauri/src/native_term.rs`,
+  # whose function list `native:load` mirrors). Pushes to main always run it,
+  # and so does a pull request whose changes cannot be listed.
   # ---------------------------------------------------------------------------
   changes:
     name: changes
@@ -55,7 +55,7 @@ jobs:
           native=true
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             if changed="$(git diff --name-only HEAD^1 HEAD)"; then
-              grep -qE '^(native/|Taskfile\.yml$|\.github/workflows/ci\.yml$|src-tauri/src/native_term\.rs$)' <<<"$changed" \
+              grep -qE '^(native/|Taskfile\.yml$|scripts/native-load\.sh$|\.github/workflows/ci\.yml$|src-tauri/src/native_term\.rs$)' <<<"$changed" \
                 || native=false
             else
               echo "::warning::could not list the pull request's changes; running the native job"

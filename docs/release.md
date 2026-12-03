@@ -105,7 +105,12 @@ refuses a `Package.resolved` that pins a remote `libghostty-spm` (the
 prebuilt binary), builds the library, copies the native files to
 `native/RaumTerm/.build/bundle/` and writes a Tauri config
 overlay there, and `task native:load`, which loads the staged library in a
-separate process (the x86_64 one under Rosetta). The overlay's Tauri build
+separate process (the x86_64 one under Rosetta). After the build, the
+`intel-load` job mounts the verified x86_64 DMG on GitHub's `macos-26-intel`
+runner, checks its signature and loads the bundled library there
+(`scripts/native-load.sh`), so the Intel build runs on an Intel processor
+before anything is uploaded; that image retires in Fall 2027, and the job goes
+with it. The overlay's Tauri build
 hook verifies the pinned JetBrains Mono webfonts, builds the frontend and
 extends the native notices with the locked Rust dependency graph for that
 architecture and Vite's list of bundled modules. It adds notices for CSS,

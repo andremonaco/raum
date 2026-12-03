@@ -202,7 +202,7 @@ Install hooks once with `task hooks:install` so the chain runs automatically on 
 
 Every action is pinned to a full commit SHA with its version as a trailing comment (`uses: <action>@<sha> # vX.Y.Z`; `dtolnay/rust-toolchain` pins a `stable` branch commit and passes `toolchain: stable`), and downloaded tools (Task, prek) are pinned by version and sha256. Never use a tag or branch ref; `.github/dependabot.yml` bumps the pins monthly in one `chore(ci)` PR.
 
-`propose-release.yml` opens (or refreshes) the `chore(release): vX.Y.Z` PR from the conventional commits since the last tag. Merging it makes `release.yml` tag the release (release-plz), build signed and notarized macOS bundles for arm64 and x86_64 with the native library inside, verify them (including loading the bundled library) before uploading anything, write `latest.json`, publish the GitHub Release and bump the Homebrew cask. `release.yml` run by hand with `dry_run` builds, signs, notarizes and verifies a branch without tagging or publishing. See `docs/release.md`.
+`propose-release.yml` opens (or refreshes) the `chore(release): vX.Y.Z` PR from the conventional commits since the last tag. Merging it makes `release.yml` tag the release (release-plz), build signed and notarized macOS bundles for arm64 and x86_64 with the native library inside, verify them (including loading the bundled library, the x86_64 one also on an Intel runner) before uploading anything, write `latest.json`, publish the GitHub Release and bump the Homebrew cask. `release.yml` run by hand with `dry_run` builds, signs, notarizes and verifies a branch without tagging or publishing. See `docs/release.md`.
 
 ## Key constants
 

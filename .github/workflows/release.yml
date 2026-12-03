@@ -420,13 +420,76 @@ jobs:
         if: always()
         run: rm -rf "$RUNNER_TEMP/private_keys"
 
+  # The x86_64 bundle on a real Intel Mac. The build job cross-compiles it on
+  # Apple silicon and loads its library under Rosetta only, so this is the one
+  # place the Intel build meets an Intel processor before it ships: the DMG
+  # the build job verified is mounted, its signature checked, and the bundled
+  # native library loaded natively. `upload` needs it, so a release whose
+  # Intel build does not load publishes nothing.
+  #
+  # `macos-26-intel` is GitHub's last Intel image (retiring Fall 2027). When
+  # it goes, drop this job and its entry in `upload`'s needs.
+  intel-load:
+    name: load on Intel
+    needs: build
+    # `!cancelled()`: in a dry run the release job is skipped, which would
+    # otherwise skip this job too.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: macos-26-intel
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      # Only for scripts/native-load.sh; the app under test is the artifact.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # raum-release-macos-x86_64 in a release, raum-dry-run-macos-x86_64 in
+      # a dry run; both hold the DMG.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: raum-*-macos-x86_64
+          path: intel
+          merge-multiple: true
+      - name: load the bundled native library
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = x86_64 ] \
+            || { echo "::error::this runner is $(uname -m), not an Intel Mac" >&2; exit 1; }
+          sw_vers
+          shopt -s nullglob
+          dmgs=( intel/*.dmg )
+          if [ ${#dmgs[@]} -ne 1 ]; then
+            echo "::error::expected one x86_64 DMG, found ${#dmgs[@]}" >&2
+            exit 1
+          fi
+          mount="$RUNNER_TEMP/raum-dmg"
+          hdiutil attach "${dmgs[0]}" -nobrowse -readonly -mountpoint "$mount"
+          trap 'hdiutil detach "$mount" -force >/dev/null 2>&1 || true' EXIT
+          app="$mount/raum.app"
+          lib="$app/Contents/Frameworks/libRaumTerm.dylib"
+          test -f "$lib" || { echo "::error::$lib is missing" >&2; exit 1; }
+          for binary in "$app/Contents/MacOS/raum" "$lib"; do
+            lipo "$binary" -verify_arch x86_64 \
+              || { echo "::error::$binary is $(lipo -archs "$binary"), not x86_64" >&2; exit 1; }
+          done
+          # An unsigned build (no signing secrets) has nothing to verify.
+          if codesign -dv "$app" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]\{10\}$'; then
+            codesign --verify --deep --strict --verbose=2 "$app"
+            spctl --assess --type execute --verbose=2 "$app"
+          else
+            echo "::warning::raum.app is not signed with a Developer ID; skipping signature checks"
+          fi
+          bash scripts/native-load.sh "$lib" x86_64 \
+            || { echo "::error::the bundled libRaumTerm.dylib does not load on Intel" >&2; exit 1; }
+
   # The only job that writes release assets. It builds and runs nothing from
   # the repository: it takes the artifacts the build jobs verified, checks
   # them against the checksums those jobs recorded, and attaches them to the
   # draft release release-plz created, authenticating explicitly.
   upload:
     name: upload to the draft release
-    needs: [release, build]
+    needs: [release, build, intel-load]
     if: ${{ needs.release.outputs.released == 'true' }}
     runs-on: ubuntu-latest
     permissions:
