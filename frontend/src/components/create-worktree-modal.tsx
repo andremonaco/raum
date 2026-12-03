@@ -22,7 +22,7 @@ import {
 } from "solid-js";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { toast } from "solid-sonner";
-import { cacheWorktreeList, clearWorktreeListCache, type Worktree } from "../stores/worktreeStore";
+import { relistWorktrees } from "../lib/relistWorktrees";
 import { projectStore } from "../stores/projectStore";
 import { tildify } from "../lib/pathDisplay";
 import { openSettingsSection } from "../lib/settingsNav";
@@ -229,15 +229,7 @@ export function useWorktreeCreate(projectSlug: () => string): {
       // `worktree_list` reflects on-disk truth, so it's a no-op when nothing
       // was created (validate/pre-hook/git-add failures). The hook failure is
       // still surfaced via the re-thrown error + the progress panel. (#45)
-      clearWorktreeListCache(slug);
-      try {
-        const items = await invoke<Worktree[]>("worktree_list", {
-          projectSlug: slug,
-        });
-        cacheWorktreeList(slug, items);
-      } catch {
-        // Non-fatal — caller can retry.
-      }
+      await relistWorktrees(slug);
       setPending(false);
     }
   }

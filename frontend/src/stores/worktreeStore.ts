@@ -365,13 +365,32 @@ export function retainWorktreeStatusStream(path: string): void {
   if (refs === 0) pushStatusSubscriptions();
 }
 
+/**
+ * How long a released path stays subscribed. Re-listing a project's worktrees
+ * (after a create, delete or merge) unmounts and remounts every row; without
+ * this grace the backend would tear down and rebuild each row's working-tree
+ * watcher and recompute every status. A path retained again within the grace
+ * never leaves the pushed set. Explicit removal (`pruneWorktreeStatus`) does
+ * not wait.
+ */
+const RELEASE_GRACE_MS = 1000;
+let releasePushTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleReleasePush(): void {
+  if (releasePushTimer !== undefined) return;
+  releasePushTimer = setTimeout(() => {
+    releasePushTimer = undefined;
+    pushStatusSubscriptions();
+  }, RELEASE_GRACE_MS);
+}
+
 export function releaseWorktreeStatusStream(path: string): void {
   const refs = statusStreamRefs.get(path) ?? 0;
   if (refs > 1) {
     statusStreamRefs.set(path, refs - 1);
     return;
   }
-  if (statusStreamRefs.delete(path)) pushStatusSubscriptions();
+  if (statusStreamRefs.delete(path)) scheduleReleasePush();
 }
 
 /**

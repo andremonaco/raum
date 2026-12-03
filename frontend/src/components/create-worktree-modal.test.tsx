@@ -14,7 +14,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { CreateWorktreeModal, useWorktreeCreate } from "./create-worktree-modal";
-import { clearWorktreeListCache, worktreesByProject, type Worktree } from "../stores/worktreeStore";
+import {
+  cacheWorktreeList,
+  clearWorktreeListCache,
+  worktreesByProject,
+  type Worktree,
+} from "../stores/worktreeStore";
 import { Channel } from "@tauri-apps/api/core";
 import { createRoot } from "solid-js";
 
@@ -141,5 +146,66 @@ describe("<CreateWorktreeModal>", () => {
     });
 
     expect(worktreesByProject()[PROJECT_SLUG]).toEqual([created]);
+  });
+
+  it("keeps the listed worktrees on screen while it re-lists them", async () => {
+    const main: Worktree = {
+      branch: "main",
+      path: "/tmp/demo",
+      head: "abc123",
+      locked: false,
+      detached: false,
+      upstream: null,
+      baseBranch: null,
+    };
+    const created: Worktree = { ...main, branch: "feat/new", path: "/tmp/demo-worktrees/new" };
+    cacheWorktreeList(PROJECT_SLUG, [main]);
+    let listedDuringRelist: Worktree[] | undefined;
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "worktree_create":
+          return Promise.resolve({ path: created.path, branch: created.branch });
+        case "worktree_list":
+          // The sidebar reads this while the backend lists: an empty entry is
+          // its "No worktrees yet".
+          listedDuringRelist = worktreesByProject()[PROJECT_SLUG];
+          return Promise.resolve([main, created]);
+        default:
+          return Promise.resolve(null);
+      }
+    });
+
+    await createRoot(async (dispose) => {
+      const creator = useWorktreeCreate(() => PROJECT_SLUG);
+      await creator.create({ branch: "feat/new", baseBranch: "main" }, new Channel());
+      dispose();
+    });
+
+    expect(listedDuringRelist).toEqual([main]);
+    expect(worktreesByProject()[PROJECT_SLUG]).toEqual([main, created]);
+  });
+
+  it("drops the stale list when the re-list fails, so the sidebar lists again", async () => {
+    cacheWorktreeList(PROJECT_SLUG, []);
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "worktree_create":
+          return Promise.reject(new Error("hook:postCreate: exit code 1"));
+        case "worktree_list":
+          return Promise.reject(new Error("git: index.lock"));
+        default:
+          return Promise.resolve(null);
+      }
+    });
+
+    await createRoot(async (dispose) => {
+      const creator = useWorktreeCreate(() => PROJECT_SLUG);
+      await expect(
+        creator.create({ branch: "feat/hooked", baseBranch: "main" }, new Channel()),
+      ).rejects.toThrow(/postCreate/);
+      dispose();
+    });
+
+    expect(worktreesByProject()[PROJECT_SLUG]).toBeUndefined();
   });
 });

@@ -33,7 +33,6 @@ import {
 import {
   ALL_WORKTREES_SCOPE,
   activeWorktreeStore,
-  clearWorktreeListCache,
   pruneWorktreeStatus,
   refreshWorktreeList,
   refreshWorktreeStatuses,
@@ -45,7 +44,6 @@ import type { ProjectListItem } from "../../stores/projectStore";
 import { activateView } from "../../lib/viewActivation";
 import { PlusIcon } from "../icons";
 import { CreateWorktreeModal } from "../create-worktree-modal";
-import { AllTerminalsRow } from "./all-terminals-row";
 import { SIDEBAR_SECTION_CLASS } from "./constants";
 import { WorktreeTab } from "./worktree-tab";
 import type { WorktreeAccordionProps } from "./types";
@@ -102,7 +100,6 @@ const ProjectAccordion: Component<{
     const s = scope();
     return s.mode === "worktree" ? s.path : undefined;
   });
-  const isAllActive = createMemo(() => scope().mode === "all");
 
   // Main worktree = the one whose path equals the project root; pinned first.
   const mainWorktree = createMemo(
@@ -125,18 +122,21 @@ const ProjectAccordion: Component<{
     setOpenPath(untrack(() => activePath() ?? mainWorktree()?.path ?? all[0]?.path ?? null));
   });
 
+  const select = (path: string) => {
+    setOpenPath(path);
+    // Scope + focus land in one batch, restoring the last focused pane in this worktree.
+    activateView({
+      projectSlug: slug(),
+      scope: { mode: "worktree", path },
+      source: "mouse",
+    });
+  };
+
   const toggle = (path: string) => {
     if (openPath() === path) {
       setOpenPath(null); // collapse; the active scope is left untouched
     } else {
-      setOpenPath(path);
-      // Scope + focus land in one batch, and the helper restores the pane the
-      // user last had focused in THIS worktree (falling back to a live one).
-      activateView({
-        projectSlug: slug(),
-        scope: { mode: "worktree", path },
-        source: "mouse",
-      });
+      select(path);
     }
   };
 
@@ -155,16 +155,6 @@ const ProjectAccordion: Component<{
             when={items().length > 0}
             fallback={<li class="px-2 py-1 text-[11px] text-foreground-dim">No worktrees yet.</li>}
           >
-            {/* "All worktrees" scope — only worth a row once there is more
-                than one worktree to tell apart. */}
-            <Show when={items().length > 1}>
-              <AllTerminalsRow
-                projectSlug={slug()}
-                projectName={listProps.project.name}
-                isActive={isAllActive()}
-              />
-            </Show>
-
             {/* Main worktree — pinned first, tagged as the local base repo. */}
             <Show when={mainWorktree()}>
               {(main) => (
@@ -178,7 +168,7 @@ const ProjectAccordion: Component<{
                   projectSigil={listProps.project.sigil}
                   mainBranchFallback={main().branch}
                   detailMount={detailMount()}
-                  onToggle={() => toggle(main().path)}
+                  onToggle={() => select(main().path)}
                   onRequestCreate={() => listProps.onRequestCreate()}
                 />
               )}
@@ -257,7 +247,8 @@ const ProjectAccordion: Component<{
                 onClose={closeDeleteTarget}
                 onDeleted={() => {
                   pruneWorktreeStatus(target.path);
-                  clearWorktreeListCache(slug());
+                  // Replaced in place: clearing first would empty the list
+                  // (and unmount every row) for the length of the fetch.
                   void refreshWorktreeList(slug());
                 }}
               />
@@ -275,7 +266,6 @@ const ProjectAccordion: Component<{
               worktree={wt()}
               onClose={closeMergeTarget}
               onMerged={() => {
-                clearWorktreeListCache(slug());
                 void refreshWorktreeList(slug());
               }}
             />

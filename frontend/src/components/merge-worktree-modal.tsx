@@ -18,7 +18,8 @@
 import { Component, For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "solid-sonner";
-import { clearWorktreeListCache, type Worktree } from "../stores/worktreeStore";
+import { relistWorktrees } from "../lib/relistWorktrees";
+import { type Worktree } from "../stores/worktreeStore";
 import { createOperationProgress } from "../lib/operationProgress";
 import {
   AlertCircleIcon,
@@ -159,7 +160,7 @@ export const MergeWorktreeModal: Component<MergeWorktreeModalProps> = (props) =>
         onProgress: channel,
       });
 
-      clearWorktreeListCache(props.projectSlug);
+      void relistWorktrees(props.projectSlug);
       const sb = sourceBranch();
       const tb = targetBranch();
       toast.success("Merged", {
