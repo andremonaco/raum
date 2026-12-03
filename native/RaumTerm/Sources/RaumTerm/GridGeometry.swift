@@ -238,7 +238,7 @@ struct HeaderLayout: Equatable {
         var usage: CGRect?
         if usageWidth > 0, usageWidth <= maxUsage {
             clusterStart -= usageWidth + clusterGap
-            usage = CGRect(x: clusterStart, y: centered(tabHeight), width: usageWidth, height: tabHeight)
+            usage = CGRect(x: clusterStart, y: centered(buttonSize), width: usageWidth, height: buttonSize)
         }
         clusterStart -= clusterPadding
 

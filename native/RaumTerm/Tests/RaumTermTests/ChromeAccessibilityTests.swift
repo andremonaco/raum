@@ -123,7 +123,7 @@ final class ChromeAccessibilityTests: XCTestCase {
 
     func testActiveSessionReadoutsAreAccessibleAndFollowTheSnapshot() throws {
         var snap = snapshot()
-        let attribution = "Started by Doppel for: Update docs"
+        let attribution = "Started by doppel for: Update docs"
         let usage = GridPaneUsage(
             context: .init(percent: 90, tooltip: "Context window: 90% used", warning: true),
             consumption: .init(percent: nil, tooltip: "Session usage: 12k tokens")
@@ -135,10 +135,10 @@ final class ChromeAccessibilityTests: XCTestCase {
         XCTAssertEqual(header.doppelMark.text, "x²")
         XCTAssertEqual(header.doppelMark.toolTip, attribution)
         XCTAssertTrue(header.doppelMark.isAccessibilityElement())
-        XCTAssertEqual(header.contextRing.toolTip, usage.context.tooltip)
+        XCTAssertEqual(header.contextRing.tip, usage.context.tooltip)
         XCTAssertEqual(header.contextRing.accessibilityLabel(), usage.context.tooltip)
         XCTAssertEqual(header.contextRing.color, GridPalette(snap.theme).stateWaiting)
-        XCTAssertEqual(header.usageMeter.toolTip, usage.consumption.tooltip)
+        XCTAssertEqual(header.usageMeter.tip, usage.consumption.tooltip)
         XCTAssertEqual(header.usageMeter.accessibilityLabel(), usage.consumption.tooltip)
         XCTAssertTrue(header.contextRing.isAccessibilityElement())
         XCTAssertTrue(header.usageMeter.isAccessibilityElement())
@@ -148,15 +148,41 @@ final class ChromeAccessibilityTests: XCTestCase {
             let point = CGPoint(x: indicator.bounds.midX, y: indicator.bounds.midY)
             XCTAssertTrue(
                 grid.hitTest(indicator.convert(point, to: host)) === indicator,
-                "The pointer reaches each indicator's own tooltip"
+                "The pointer reaches each indicator"
             )
+            // One row with the window buttons: their slot, and their fade.
+            XCTAssertEqual(indicator.frame.size, CGSize(width: HeaderLayout.buttonSize, height: HeaderLayout.buttonSize))
+            XCTAssertEqual(indicator.alphaValue, header.controlsOpacity)
         }
+
+        // Hovering shows the grid's own tip, clear of the indicator and inside
+        // the grid; it follows its text and goes with the indicator.
+        header.contextRing.showTip()
+        let tip = try XCTUnwrap(grid.subviews.compactMap { $0 as? ChromeTipView }.first)
+        XCTAssertFalse(tip.isHidden)
+        XCTAssertEqual(tip.text, usage.context.tooltip)
+        XCTAssertTrue(grid.subviews.last === tip, "above every pane")
+        XCTAssertTrue(grid.bounds.contains(tip.frame))
+        let ring = grid.convert(header.contextRing.bounds, from: header.contextRing)
+        XCTAssertFalse(tip.frame.intersects(ring))
+        XCTAssertNil(grid.hitTest(grid.convert(CGPoint(x: tip.bounds.midX, y: tip.bounds.midY), from: tip)) as? ChromeTipView)
+        snap.panes[1].usage?.context.tooltip = "Context window: 91% used"
+        grid.apply(snap)
+        XCTAssertEqual(tip.text, "Context window: 91% used")
+        XCTAssertTrue(grid.subviews.last === tip)
+
+        XCTAssertEqual(UsageIndicatorView.litBars(percent: nil), 3)
+        XCTAssertEqual(UsageIndicatorView.litBars(percent: 0), 0)
+        XCTAssertEqual(UsageIndicatorView.litBars(percent: 0.4), 1)
+        XCTAssertEqual(UsageIndicatorView.litBars(percent: 34), 2)
+        XCTAssertEqual(UsageIndicatorView.litBars(percent: 100), 3)
 
         snap.panes[1].spotlight = true
         grid.apply(snap)
         XCTAssertTrue(header.doppelMark.isHidden)
         XCTAssertTrue(header.contextRing.isHidden)
         XCTAssertTrue(header.usageMeter.isHidden)
+        XCTAssertTrue(tip.isHidden, "no tip for a hidden indicator")
     }
 
     func testPanesAreGroupsNamedByTheirActiveTab() throws {

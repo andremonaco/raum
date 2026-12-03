@@ -154,92 +154,271 @@ final class LabelView: PassiveView {
 
 // MARK: - Usage indicators
 
+/// A session readout in the header's right cluster: the context ring or the
+/// usage bars. It is drawn as one of the chrome glyphs (the slot, glyph box,
+/// stroke and tone of a window button) and rests and comes up with them.
+/// Hovering it shows what it measures (`ChromeTipView`).
 @MainActor
 final class UsageIndicatorView: GridBaseView {
     enum Style {
         case ring, meter
     }
 
-    static let width: CGFloat = 18
+    /// The slot of a window button.
+    static let size = HeaderLayout.buttonSize
+    /// Both indicators and the gap between them.
+    static let pairWidth = size * 2 + HeaderLayout.clusterGap
+    /// Side of the glyph inside the slot, as a `GlyphButton`'s.
+    static let glyphSize: CGFloat = 10
+
     private let style: Style
     private var indicator: GridPaneUsage.Indicator?
+    private var palette: GridPalette?
     private(set) var color: RGBA = .white
+    private var hovered = false
+    private var pendingTip: DispatchWorkItem?
+    private weak var shownTip: ChromeTipView?
+
+    /// What hovering the indicator shows.
+    var tip: String? { indicator?.tooltip }
 
     init(_ style: Style) {
         self.style = style
         super.init(frame: .zero)
         isHidden = true
         setAccessibilityRole(.staticText)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
     }
 
     func configure(_ indicator: GridPaneUsage.Indicator?, palette: GridPalette) {
         let color = indicator?.warning == true ? palette.stateWaiting : palette.headerTextMuted
-        guard indicator != self.indicator || color != self.color else { return }
+        let changed = indicator != self.indicator || color != self.color || palette != self.palette
+        self.palette = palette
+        guard changed else { return }
         self.indicator = indicator
         self.color = color
-        toolTip = indicator?.tooltip
         setAccessibilityLabel(indicator?.tooltip)
+        needsDisplay = true
+        // A tip on screen follows the numbers it describes.
+        if shownTip != nil { showTip() }
+    }
+
+    /// How many of the three usage bars are lit: all without a plan share,
+    /// otherwise one per started third of it.
+    static func litBars(percent: Double?) -> Int {
+        guard let percent else { return 3 }
+        guard percent > 0 else { return 0 }
+        return min(3, Int((percent / 100 * 3).rounded(.up)))
+    }
+
+    // MARK: Hover
+
+    override func mouseEntered(with _: NSEvent) {
+        guard !hovered else { return }
+        hovered = true
+        needsDisplay = true
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.showTip() }
+        }
+        pendingTip = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + ChromeTipView.delay, execute: work)
+    }
+
+    override func mouseExited(with _: NSEvent) { endHover() }
+
+    /// Hidden under the pointer there is no `mouseExited`.
+    override func viewDidHide() {
+        super.viewDidHide()
+        endHover()
+    }
+
+    /// Show the tip now (the hover delay has passed, or its text changed).
+    func showTip() {
+        guard let palette, let tip, !tip.isEmpty, !isHiddenOrHasHiddenAncestor else {
+            hideTip()
+            return
+        }
+        shownTip = ChromeTipView.show(tip, for: self, palette: palette)
+    }
+
+    private func hideTip() {
+        pendingTip?.cancel()
+        pendingTip = nil
+        shownTip?.dismiss(for: self)
+        shownTip = nil
+    }
+
+    private func endHover() {
+        hideTip()
+        guard hovered else { return }
+        hovered = false
         needsDisplay = true
     }
 
-    // AppKit needs each indicator in the hit test to find its tooltip.
-    // Clicks, drags and scrolling still belong to the header.
-    override func mouseDown(with event: NSEvent) { superview?.mouseDown(with: event) }
+    // The indicators take the pointer for their hover only. Clicks, drags
+    // and scrolling still belong to the header.
+    override func mouseDown(with event: NSEvent) {
+        hideTip()
+        superview?.mouseDown(with: event)
+    }
+
     override func mouseDragged(with event: NSEvent) { superview?.mouseDragged(with: event) }
     override func mouseUp(with event: NSEvent) { superview?.mouseUp(with: event) }
-    override func rightMouseDown(with event: NSEvent) { superview?.rightMouseDown(with: event) }
+    override func rightMouseDown(with event: NSEvent) {
+        hideTip()
+        superview?.rightMouseDown(with: event)
+    }
+
     override func scrollWheel(with event: NSEvent) { superview?.scrollWheel(with: event) }
 
+    // MARK: Drawing
+
+    /// Drawn in the chrome glyphs' 12×12 view box with their stroke, so the
+    /// ring is as large as the maximize square and as heavy as every glyph.
     override func draw(_: NSRect) {
         guard let indicator, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let progress = indicator.percent.map { CGFloat(min(max($0 / 100, 0), 1)) }
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let track = color.withAlpha(0.35).cgColor
+        let side = min(UsageIndicatorView.glyphSize, bounds.width, bounds.height)
+        let unit = side / 12
+        let origin = CGPoint(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2)
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: origin.x + x * unit, y: origin.y + y * unit)
+        }
+        // A warning keeps its colour; otherwise the glyph lifts like a button's.
+        let ink = hovered && indicator.warning != true ? (palette?.headerText ?? color) : color
+        let track = ink.withAlpha(0.35).cgColor
+        ctx.setLineWidth(GridGlyphs.strokeWidth * unit)
+        ctx.setLineCap(.round)
         switch style {
         case .ring:
-            let radius: CGFloat = 5
-            ctx.setLineWidth(1.5)
-            ctx.setLineCap(.round)
+            let progress = indicator.percent.map { CGFloat(min(max($0 / 100, 0), 1)) }
+            let center = point(6, 6)
+            let radius = 4 * unit
             ctx.setStrokeColor(track)
             ctx.strokeEllipse(in: CGRect(
                 x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2
             ))
+            ctx.setStrokeColor(ink.cgColor)
             if let progress, progress > 0 {
-                ctx.setStrokeColor(color.cgColor)
                 ctx.addArc(center: center, radius: radius, startAngle: -.pi / 2,
                            endAngle: -.pi / 2 + 2 * .pi * progress, clockwise: false)
                 ctx.strokePath()
             } else if progress == nil {
-                ctx.setFillColor(color.cgColor)
-                ctx.fill(CGRect(x: center.x - 2, y: center.y - 0.5, width: 4, height: 1))
+                // Unknown fill: a dash in the ring.
+                ctx.move(to: point(5, 6))
+                ctx.addLine(to: point(7, 6))
+                ctx.strokePath()
             }
         case .meter:
-            ctx.setFillColor(color.cgColor)
-            if let progress {
-                let bar = CGRect(x: center.x - 6, y: center.y - 1.5, width: 12, height: 3)
-                ctx.addPath(CGPath(
-                    roundedRect: bar, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil
-                ))
-                ctx.clip()
-                ctx.setFillColor(track)
-                ctx.fill(bar)
-                if progress > 0 {
-                    ctx.setFillColor(color.cgColor)
-                    ctx.fill(CGRect(
-                        x: bar.minX, y: bar.minY, width: max(1.5, bar.width * progress), height: bar.height
-                    ))
-                }
-            } else {
-                // A chart glyph for token and dollar totals without a plan denominator.
-                let bars: [(offset: CGFloat, height: CGFloat)] = [(-4, 4), (0, 7), (4, 10)]
-                for (offset, height) in bars {
-                    let bar = CGRect(
-                        x: center.x + offset - 1, y: center.y + 5 - height, width: 2, height: height
-                    )
-                    ctx.fill(bar)
-                }
+            // Three rising bars; the share of the plan lights them from the left.
+            let lit = UsageIndicatorView.litBars(percent: indicator.percent)
+            let bars: [(x: CGFloat, top: CGFloat)] = [(2, 7.5), (6, 5), (10, 2)]
+            for (index, bar) in bars.enumerated() {
+                ctx.setStrokeColor(index < lit ? ink.cgColor : track)
+                ctx.move(to: point(bar.x, 10))
+                ctx.addLine(to: point(bar.x, bar.top))
+                ctx.strokePath()
             }
         }
+    }
+}
+
+// MARK: - Chrome tip
+
+/// The hover text of a piece of native chrome, drawn by the grid itself like
+/// the web's tooltips (popover fill, hairline border, 11 pt) instead of the
+/// system tooltip: it appears after a short rest, follows its text while
+/// shown, and never takes the pointer. One per grid, above everything.
+@MainActor
+final class ChromeTipView: PassiveView {
+    /// Rest of the pointer before the tip shows.
+    static let delay = 0.3
+    private static let padding = CGSize(width: 10, height: 5) // px-2.5, py-1 around the line box
+    private static let maxTextWidth: CGFloat = 340
+    private static let gap: CGFloat = 6
+    private static let margin: CGFloat = 4
+
+    private var content = NSAttributedString()
+    private(set) weak var anchor: NSView?
+    /// The text on screen (inspection for tests).
+    var text: String { content.string }
+
+    /// Show `text` under `anchor`, in the grid it belongs to.
+    @discardableResult
+    static func show(_ text: String, for anchor: NSView, palette: GridPalette) -> ChromeTipView? {
+        var ancestor = anchor.superview
+        while let view = ancestor, !(view is GridView) { ancestor = view.superview }
+        guard let grid = ancestor else { return nil }
+        let tip = grid.subviews.lazy.compactMap { $0 as? ChromeTipView }.first ?? {
+            let view = ChromeTipView(frame: .zero)
+            view.zRank = .max
+            view.layer?.cornerRadius = 6
+            view.layer?.borderWidth = 1
+            view.layer?.shadowOpacity = 0.3
+            view.layer?.shadowRadius = 6
+            view.layer?.shadowOffset = CGSize(width: 0, height: 2)
+            grid.addSubview(view)
+            return view
+        }()
+        tip.present(text, anchor: anchor, palette: palette, in: grid)
+        return tip
+    }
+
+    /// Hide the tip if it is still `anchor`'s.
+    func dismiss(for anchor: NSView) {
+        guard self.anchor === anchor else { return }
+        self.anchor = nil
+        isHidden = true
+    }
+
+    private func present(_ text: String, anchor: NSView, palette: GridPalette, in grid: NSView) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        content = NSAttributedString(string: text, attributes: [
+            .font: GridFonts.font(family: palette.chromeFontFamily, size: 11),
+            .foregroundColor: NSColor(cgColor: palette.headerText.cgColor) ?? .white,
+            .paragraphStyle: paragraph,
+        ])
+        let fill = palette.headerText.mixed(with: palette.pane, weight: 0.08)
+        layer?.backgroundColor = fill.cgColor
+        layer?.borderColor = palette.headerText.withAlpha(0.14).cgColor
+
+        let padding = ChromeTipView.padding
+        let measured = content.boundingRect(
+            with: CGSize(width: ChromeTipView.maxTextWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        ).size
+        let size = CGSize(
+            width: measured.width.rounded(.up) + padding.width * 2,
+            height: measured.height.rounded(.up) + padding.height * 2
+        )
+        // Centered under the anchor, kept inside the grid; above when there
+        // is no room below.
+        let target = grid.convert(anchor.bounds, from: anchor)
+        let margin = ChromeTipView.margin
+        let x = max(margin, min(target.midX - size.width / 2, grid.bounds.width - size.width - margin))
+        var y = target.maxY + ChromeTipView.gap
+        if y + size.height > grid.bounds.height - margin {
+            y = max(margin, target.minY - ChromeTipView.gap - size.height)
+        }
+        frame = GridGeometry.snap(
+            CGRect(origin: CGPoint(x: x, y: y), size: size), scale: window?.backingScaleFactor ?? 2
+        )
+        self.anchor = anchor
+        placed = true
+        isHidden = false
+        needsDisplay = true
+    }
+
+    override func draw(_: NSRect) {
+        let padding = ChromeTipView.padding
+        content.draw(
+            with: bounds.insetBy(dx: padding.width, dy: padding.height),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
     }
 }
 

@@ -420,8 +420,10 @@ final class HeaderView: GridBaseView {
         ))
     }
 
-    /// The window controls: the `+` and the right cluster.
-    private var controls: [NSView] { [plusButton, dot, reviewButton, minimizeButton, maximizeButton, closeButton] }
+    /// The window controls: the `+` and the right cluster, usage readouts included.
+    private var controls: [NSView] {
+        [plusButton, dot, contextRing, usageMeter, reviewButton, minimizeButton, maximizeButton, closeButton]
+    }
 
     /// The hidden-completion dot's tooltip and accessibility label.
     static let completedDotName = "Completed harness in this pane"
@@ -595,7 +597,7 @@ final class HeaderView: GridBaseView {
         return HeaderLayout.compute(
             size: size, tabCount: count, showsDot: showsDot, showsReview: showsReview, soloWidth: solo,
             showsDoppel: !doppelMark.text.isEmpty,
-            usageWidth: showsUsage ? UsageIndicatorView.width * 2 : 0
+            usageWidth: showsUsage ? UsageIndicatorView.pairWidth : 0
         )
         .snapped(scale: window?.backingScaleFactor ?? 2)
     }
@@ -655,9 +657,10 @@ final class HeaderView: GridBaseView {
             indicator.isHidden = layout.usage == nil
             indicator.setAccessibilityElement(layout.usage != nil)
             if let rect = layout.usage {
-                let width = UsageIndicatorView.width
+                let step = UsageIndicatorView.size + HeaderLayout.clusterGap
                 let frame = CGRect(
-                    x: rect.minX + CGFloat(index) * width, y: rect.minY, width: width, height: rect.height
+                    x: rect.minX + CGFloat(index) * step, y: rect.minY,
+                    width: UsageIndicatorView.size, height: rect.height
                 )
                 place(indicator, frame, animated: animated)
             }

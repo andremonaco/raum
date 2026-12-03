@@ -93,6 +93,9 @@ enum GridGlyphs {
         case plus, minus, maximize, restore, close, review, scrollToBottom
     }
 
+    /// Stroke of every chrome glyph, in units of the 12×12 view box.
+    static let strokeWidth: CGFloat = 1.6
+
     /// Strokes `glyph` (authored in a 12×12 viewBox, y down) into `rect` of a
     /// flipped view, the way the web's 10×10 SVGs render: stroke 1.6 units.
     static func draw(_ glyph: Chrome, in rect: CGRect, color: RGBA) {
@@ -144,7 +147,7 @@ enum GridGlyphs {
             path.lineJoinStyle = .round
             path.lineCapStyle = .round
         }
-        path.lineWidth = 1.6 * scale
+        path.lineWidth = strokeWidth * scale
         NSColor(cgColor: color.cgColor)?.setStroke()
         path.stroke()
     }
