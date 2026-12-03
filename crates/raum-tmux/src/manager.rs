@@ -28,6 +28,11 @@ pub const RAUM_TMUX_SOCKET: &str = "raum";
 /// exits. Portable — macOS's BSD `sleep` rejects `sleep infinity`.
 pub const PLACEHOLDER_COMMAND: &str = "tail -f /dev/null";
 
+/// Working directory of every tmux client raum starts, and so of the server
+/// the first of them starts: one that cannot be deleted under it. Panes get
+/// their own directory from `-c`.
+pub(crate) const SERVER_DIR: &str = "/";
+
 /// What a pane runs, from [`TmuxManager::pane_launch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneLaunch {
@@ -1635,6 +1640,12 @@ impl TmuxManager {
         let mut c = Command::new(&self.binary);
         c.arg("-L").arg(&self.socket);
         c.stdin(Stdio::null());
+        // The client that starts the server hands it its working directory
+        // for good. Once that directory is deleted (raum started from a
+        // worktree that was later removed), tmux starts every new pane in
+        // the dead directory whatever `-c` says, and a harness there exits
+        // at once ("No such file or directory").
+        c.current_dir(SERVER_DIR);
         c
     }
 }
@@ -3382,6 +3393,47 @@ mod tests {
             .map_or(0, |d| d.as_nanos());
         let mgr = TmuxManager::with_socket(format!("raum-cold-{}-{nanos}", std::process::id()));
         assert!(mgr.lead_panes().expect("cold server").is_empty());
+    }
+
+    #[test]
+    fn tmux_clients_never_start_in_raums_own_directory() {
+        let mgr = TmuxManager::with_socket("raum-cwd-test".to_string());
+        assert_eq!(
+            mgr.cmd().get_current_dir(),
+            Some(std::path::Path::new(SERVER_DIR))
+        );
+    }
+
+    /// A server whose start directory is deleted ignores `-c` from then on,
+    /// so the server must not live in the directory raum was started from.
+    #[test]
+    fn the_server_does_not_live_in_raums_own_directory() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mgr = TmuxManager::with_socket(format!("raum-cwd-{}-{nanos}", std::process::id()));
+        let _guard = KillServerOnDrop(mgr.clone());
+        let here = std::env::current_dir().expect("cwd");
+        mgr.new_session("pane", &here, Some("placeholder"), None)
+            .expect("new session");
+        let pid = mgr
+            .cmd()
+            .args(["display-message", "-p", "-t", "pane", "#{pid}"])
+            .output()
+            .expect("tmux");
+        let pid = String::from_utf8_lossy(&pid.stdout).trim().to_string();
+        let Ok(out) = Command::new("lsof")
+            .args(["-a", "-p", &pid, "-d", "cwd", "-Fn"])
+            .output()
+        else {
+            return;
+        };
+        let listing = String::from_utf8_lossy(&out.stdout);
+        let cwd = listing.lines().find_map(|line| line.strip_prefix('n'));
+        assert_eq!(cwd, Some(SERVER_DIR), "lsof: {listing}");
     }
 
     /// Kills the test's server however the test ends, so a failed assertion

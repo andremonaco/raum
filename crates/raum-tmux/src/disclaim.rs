@@ -71,7 +71,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     // SAFETY (whole block): these are libSystem spawn primitives. Every pointer
-    // handed to them (argv entries, `devnull`, `attr`, `fa`, `envp`) is derived
+    // handed to them (argv entries, `devnull`, `server_dir`, `attr`, `fa`, `envp`) is derived
     // from a local that outlives the `posix_spawn` call, which fully consumes
     // its inputs before returning. attr/fa are initialised before use and
     // destroyed after; setter failures we ignore degrade to "not disclaimed" /
@@ -93,6 +93,12 @@ mod imp {
         // environment byte-identical to a normal spawn (tmux seeds new sessions
         // from the server's start-time environment).
         fn _NSGetEnviron() -> *mut *const *const libc::c_char;
+
+        // macOS 10.15+; not in the `libc` crate for Apple targets.
+        fn posix_spawn_file_actions_addchdir_np(
+            file_actions: *mut libc::posix_spawn_file_actions_t,
+            path: *const libc::c_char,
+        ) -> libc::c_int;
     }
 
     pub fn birth_server(binary: &Path, socket: &str, budget: Duration) -> io::Result<()> {
@@ -103,6 +109,7 @@ mod imp {
         let arg_socket = CString::new(socket.as_bytes()).map_err(|_| nul("socket"))?;
         let arg_cmd = CString::new("start-server").expect("literal has no NUL");
         let devnull = CString::new("/dev/null").expect("literal has no NUL");
+        let server_dir = CString::new(crate::manager::SERVER_DIR).expect("literal has no NUL");
         // `start-server ; set-option -s exit-empty off` — the option keeps the
         // freshly born, session-less server from exiting before the caller's
         // `new-session` client can reach it. See the fn doc.
@@ -156,6 +163,10 @@ mod imp {
                     0 as libc::mode_t,
                 );
             }
+
+            // The server keeps the directory it is born in for good; see
+            // `SERVER_DIR`. Best-effort like the stdio detach above.
+            let _ = posix_spawn_file_actions_addchdir_np(&raw mut fa, server_dir.as_ptr());
 
             let envp = (*_NSGetEnviron()).cast::<*mut libc::c_char>();
 
