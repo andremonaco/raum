@@ -3678,7 +3678,7 @@ dependencies = [
 
 [[package]]
 name = "raum"
-version = "0.1.12"
+version = "0.1.23"
 dependencies = [
  "block2",
  "dirs 6.0.0",

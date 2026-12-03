@@ -7,6 +7,159 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23](https://github.com/andremonaco/raum/releases/tag/v0.1.23) - 2026-09-16
+
+### Added
+
+- feat(backend): add GitHub status monitoring to git_watcher
+- feat(github): GitHub PR/issue tracking and merge sheet
+
+### Fixed
+
+- fix(agent): satisfy clippy manual_is_variant_and on Rust 1.98
+
+### Other
+
+- refactor(github): polish PR service, types, and test suites
+- refactor(ui): update app root, spotlight, and terminal grid for GitHub integration
+- refactor(core): update config and worktree module setup
+
+
+## [0.1.22](https://github.com/andremonaco/raum/releases/tag/v0.1.22) - 2026-09-12
+
+
+## [0.1.21](https://github.com/andremonaco/raum/releases/tag/v0.1.21) - 2026-09-12
+
+### Fixed
+
+- fix(hooks): keep concurrent parked permission requests for one session
+- fix(harness): launch and resume Claude with --teammate-mode in-process
+
+### Other
+
+- test(tmux): wait for the first forwarded frame in the large-burst bridge test
+
+
+## [0.1.20](https://github.com/andremonaco/raum/releases/tag/v0.1.20) - 2026-09-11
+
+### Fixed
+
+- perf(boot): restore the focused pane first and bound the reattach stampede
+
+
+## [0.1.19](https://github.com/andremonaco/raum/releases/tag/v0.1.19) - 2026-09-11
+
+### Fixed
+
+- fix(clippy): is_ok_and over ok().is_some_and for the newer stable lint
+- fix(terminal): only a bare ESC aborts a waiting harness
+- fix(hooks): evict stale parked permission requests on a newer event
+- perf(scrollback): bounded xterm window, older history pulled from tmux on demand
+
+
+## [0.1.18](https://github.com/andremonaco/raum/releases/tag/v0.1.18) - 2026-08-08
+
+### Added
+
+- feat(notifications): Allow/Deny actions on macOS permission banners
+
+### Fixed
+
+- fix(tmux): separate batched pane fields with a tab, not \x1f
+- fix(tmux): narrow the batched pane listing in Rust, not via list-panes -f
+- perf(search): grep tmux scrollback in Rust instead of shipping it over IPC
+- fix(worktree): validate the project slug before writing a config fragment
+- fix(notifications): option-safe sound paths, reap detached children
+- perf(hydration): APFS clones, EOF-driven hook waits, bounded output tails
+- fix(hooks): harden the event socket
+- perf(review): cheaper transcript discovery, shared HTTP clients
+- fix(rehydrate): forget dead rows with no project and expired completed ones
+- perf(watchers): scope the live .git watcher to the active project
+- perf(ipc): move blocking command handlers off the main thread
+- perf(agent): lock-free per-session output clock, async state persistence
+- perf(tmux): run commands over the control client, stop forking for resize
+- perf(tmux): batch pane queries behind one list-panes call
+- fix(config-io): keep the user's JSON key order when installing managed hooks
+- perf(store): fingerprint-cache TOML reads, debounce display-only session writes
+- fix(opencode): make permission replies idempotent, keep the current route
+
+### Other
+
+- chore(tmux): drop the crate-wide truncation allow, tolerate poisoned mutexes
+- refactor(git): centralize git subprocesses, batch sidebar branch lookups
+
+
+## [0.1.17](https://github.com/andremonaco/raum/releases/tag/v0.1.17) - 2026-08-07
+
+### Added
+
+- feat(brand): new app mark — white tile, tilted corner-ray glyph
+- feat(codex): merge raum keys into user config instead of a managed block
+- feat(tmux): server-restart prompt and version health check
+
+### Fixed
+
+- fix(webview): reload the instant WebKit reports WebContent death
+- fix(tmux): isolate control-mode output to the session's own pane
+
+### Other
+
+- chore(icons): retilt the mark and regenerate every icon size
+- chore(icons): regenerate app icons from updated mark
+
+
+## [0.1.16](https://github.com/andremonaco/raum/releases/tag/v0.1.16) - 2026-08-04
+
+### Fixed
+
+- fix(homebrew): drop stale bin/raum symlink before linking the cask binary —
+  `brew upgrade --cask raum` failed with "It seems there is already a Binary at
+  '/opt/homebrew/bin/raum'" for anyone whose install predates 0.1.11
+
+
+## [0.1.15](https://github.com/andremonaco/raum/releases/tag/v0.1.15) - 2026-08-03
+
+### Fixed
+
+- fix(lint): drop redundant refs flagged by clippy 1.97
+- perf(snapshots): move terminal snapshots over raw-byte IPC
+- perf(wake): thin out the focus edge — throttle reconcile, stagger WebGL restore
+- fix(webview): probe patiently before reloading a page that may just be waking
+- fix(hooks): expire parked permission requests instead of leaking them
+- fix(agents): drop unroutable hook events instead of broadcasting them
+
+### Other
+
+- docs: correct stale constants and architecture notes
+
+
+## [0.1.14](https://github.com/andremonaco/raum/releases/tag/v0.1.14) - 2026-07-05
+
+### Fixed
+
+- fix(hooks): treat post-read peer close as delivered in reply()
+- fix(notifications): stop reload from replaying seen completions
+- fix(sidebar): self-heal frozen live git diffstat
+
+
+## [0.1.13](https://github.com/andremonaco/raum/releases/tag/v0.1.13) - 2026-06-28
+
+### Added
+
+- feat(app): nested worktree default, terminals auto-dock config, menu items
+- feat(worktree): per-worktree working-tree fs watcher for instant status
+- feat(cli): `raum worktree create` + raum Agent Skill
+
+### Fixed
+
+- fix(tmux): treat dead-server stderr as no live sessions
+
+### Other
+
+- refactor(watcher): share notify self-heal scaffolding via notify_watch
+- refactor(worktree): make working-tree fs watcher gitignore-aware and fd-bounded
+
+
 ## [0.1.12](https://github.com/andremonaco/raum/releases/tag/v0.1.12) - 2026-06-26
 
 
