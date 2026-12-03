@@ -1,7 +1,8 @@
 /**
  * Settings → doppel: the switch and what it costs, the harness it runs on,
- * how that harness is paid for, and the budget in those terms. Nothing about
- * pacing is set here any more; the rest is told to doppel in the chat.
+ * how that harness is paid for (read from the usage report, never asked), and
+ * the budget in those terms. Nothing about pacing is set here any more; the
+ * rest is told to doppel in the chat.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -13,6 +14,10 @@ import {
   __setDoppelViewForTests,
 } from "../../lib/doppel";
 import { doppelViewFixture as view } from "../../lib/doppel.testkit";
+import type { BillingInfo, UsageKind, UsageReport } from "../../lib/usage";
+import { harness as harnessUsage, report } from "../../lib/usage.fixtures";
+import { __resetUsageStoreForTests } from "../../stores/usageStore";
+import { optionLabels, pickOption } from "../ui/select.testkit";
 import { SettingsModal } from "./index";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -35,8 +40,15 @@ const defaults: DoppelPreferences = {
 };
 
 let preferences: DoppelPreferences;
+/** What the usage report says; `null` is a backend that reports nothing. */
+let usage: UsageReport | null;
+/** The usage report says `kind` is paid for this way. */
+const paidWith = (kind: UsageKind, mode: BillingInfo["mode"], plan?: string) => {
+  usage = report([harnessUsage(kind, { billing: { mode, plan, source: "test" } })]);
+};
 beforeEach(() => {
   preferences = { ...defaults };
+  usage = null;
   invoke.mockReset().mockImplementation(async (cmd: string, args) => {
     if (cmd === "doppel_get_preferences") return { ...preferences };
     if (cmd === "doppel_set_enabled") preferences.enabled = args.enabled;
@@ -47,6 +59,7 @@ beforeEach(() => {
       if (harness !== undefined) preferences.harness = harness === "auto" ? null : harness;
     }
     if (cmd === "config_get") return {};
+    if (cmd === "usage_report") return usage;
     return null;
   });
 });
@@ -54,12 +67,15 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   __resetDoppelForTests();
+  __resetUsageStoreForTests();
 });
 
 const HARNESS = "Harness doppel runs on";
-const BILLING = "You pay for it with";
-const PLAN_SHARE = "Share of your plan doppel may use up to";
-const DOLLARS = "Dollars doppel may spend per day";
+// A select is named by its label and the value it shows.
+const harnessPicker = () => screen.findByRole("button", { name: new RegExp(`^${HARNESS}`) });
+const billing = () => screen.getByTestId("doppel-budget");
+const PLAN_SHARE = "Plan limit";
+const DOLLARS = "Daily budget";
 const configured = () => invoke.mock.calls.filter((c) => c[0] === "doppel_configure");
 const open = () => render(() => <SettingsModal open initialSection="doppel" onClose={() => {}} />);
 
@@ -69,56 +85,56 @@ it("offers the global controls in Settings even with doppel off and no project s
 
   const enabled = await screen.findByRole("switch", { name: /Enable doppel/ });
   expect(enabled).toHaveAttribute("aria-checked", "false");
+  // The page is headed by doppel's face, not its name.
+  const heading = screen.getByRole("heading", { level: 2, name: "doppel" });
+  expect(heading.querySelector('[data-testid="doppel-figure"]')).toBeTruthy();
+  expect(heading.textContent).toBe("");
   fireEvent.click(enabled);
   await waitFor(() => expect(enabled).not.toBeDisabled());
   expect(enabled).toHaveAttribute("aria-checked", "true");
   expect(invoke).toHaveBeenCalledWith("doppel_set_enabled", { enabled: true });
 
-  const harness = screen.getByRole("combobox", { name: HARNESS });
-  expect(harness).toHaveValue("auto");
-  fireEvent.change(harness, { target: { value: "codex" } });
+  const harness = await harnessPicker();
+  expect(harness).toHaveTextContent("Same as the project");
+  await pickOption(harness, "Codex");
   await waitFor(() => expect(harness).not.toBeDisabled());
   expect(invoke).toHaveBeenCalledWith("doppel_configure", { patch: { harness: "codex" } });
 
   fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
   fireEvent.click(screen.getByRole("button", { name: "doppel" }));
-  expect(await screen.findByRole("combobox", { name: HARNESS })).toHaveValue("codex");
+  expect(await harnessPicker()).toHaveTextContent("Codex");
 });
 
 it("offers every harness doppel can run on, and unpins it again with the project's", async () => {
   preferences.harness = "opencode";
   open();
-  const harness = (await screen.findByRole("combobox", { name: HARNESS })) as HTMLSelectElement;
-  expect([...harness.options].map((o) => [o.value, o.textContent])).toEqual([
-    ["auto", "Same as the project"],
-    ["claude-code", "Claude"],
-    ["codex", "Codex"],
-    ["opencode", "OpenCode"],
+  const harness = await harnessPicker();
+  expect(await optionLabels(harness)).toEqual([
+    "Same as the project",
+    "Claude",
+    "Codex",
+    "OpenCode",
   ]);
-  expect(harness).toHaveValue("opencode");
+  // The harness picked shows with its icon; "same as the project" has none.
+  expect(harness).toHaveTextContent("OpenCode");
+  expect(harness.querySelectorAll("svg")).toHaveLength(2);
 
-  fireEvent.change(harness, { target: { value: "auto" } });
+  await pickOption(harness, "Same as the project");
   await waitFor(() => expect(harness).not.toBeDisabled());
   expect(configured()).toEqual([["doppel_configure", { patch: { harness: "auto" } }]]);
-  expect(harness).toHaveValue("auto");
+  expect(harness).toHaveTextContent("Same as the project");
   expect(preferences.harness).toBeNull();
-});
-
-it("says which harness it runs on right now", async () => {
-  __setDoppelViewForTests(view({ harness: "codex" }));
-  open();
-  const harness = await screen.findByRole("combobox", { name: HARNESS });
-  expect(harness.closest("label")!.textContent).toContain("Right now: Codex.");
 });
 
 it("restores the saved value if doppel settings fail to save", async () => {
   open();
-  const harness = await screen.findByRole("combobox", { name: HARNESS });
+  const harness = await harnessPicker();
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("usage_report", expect.anything()));
   invoke.mockRejectedValueOnce("Could not write config.toml");
-  fireEvent.change(harness, { target: { value: "claude-code" } });
+  await pickOption(harness, "Claude");
 
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not save doppel settings");
-  expect(harness).toHaveValue("auto");
+  expect(harness).toHaveTextContent("Same as the project");
   expect(harness).not.toBeDisabled();
 });
 
@@ -132,7 +148,7 @@ it("says what switching doppel on costs, right under the switch", async () => {
 
 it("switches urgent desktop notifications", async () => {
   open();
-  const banners = await screen.findByRole("switch", { name: /urgent desktop notifications/ });
+  const banners = await screen.findByRole("switch", { name: /urgent desktop notifications/i });
   expect(banners).toHaveAttribute("aria-checked", "true");
   fireEvent.click(banners);
   await waitFor(() => expect(banners).not.toBeDisabled());
@@ -140,38 +156,68 @@ it("switches urgent desktop notifications", async () => {
   expect(banners).toHaveAttribute("aria-checked", "false");
 });
 
-it("leaves everything else to the chat: no pacing, no caps, no permissions", async () => {
+it("sets nothing but the switch, the harness and the budget, and explains nothing", async () => {
   open();
-  const chatNote = (await screen.findByTestId("doppel-settings-chat")).textContent;
-  expect(chatNote).toContain("Everything else you tell doppel in the chat.");
-  // What it was told and may do is asked there too, not listed per project.
-  expect(chatNote).toContain("you can ask it any time what it was told and what it may do.");
-  expect(chatNote).not.toContain("per project");
-  // The only number on the page is the budget.
-  const page = screen.getByTestId("doppel-budget").closest<HTMLElement>(".settings-page-content")!;
+  const budget = await screen.findByTestId("doppel-budget");
+  const page = budget.closest<HTMLElement>(".settings-page-content")!;
+  // The only numbers on the page are the budget, in both units while raum
+  // has not found out how the harness is paid for.
   expect(
     within(page)
       .getAllByRole("spinbutton")
       .map((s) => s.getAttribute("aria-label")),
-  ).toEqual([PLAN_SHARE]);
+  ).toEqual([PLAN_SHARE, DOLLARS]);
   expect(screen.queryByText("What doppel may do")).toBeNull();
-  expect(screen.queryByRole("combobox", { name: /Merge Dependabot/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Merge Dependabot/ })).toBeNull();
+  // How it is paid for is found out, not asked or shown; how doppel paces
+  // itself and what to tell it in the chat is not explained here.
+  expect(page.textContent).not.toContain("You pay for it with");
+  expect(page.textContent).not.toContain("paces itself");
+  expect(screen.queryByTestId("doppel-settings-chat")).toBeNull();
 });
 
-it("counts the budget as a share of the plan without a dollar budget", async () => {
-  __setDoppelViewForTests(view({ planUsedPercent: 40 }));
+it("counts the budget as a share of the plan on a subscription, read from the harness", async () => {
+  paidWith("claude-code", "subscription", "Max 20x");
+  __setDoppelViewForTests(view({ harness: "claude-code", planUsedPercent: 40 }));
   open();
   const ceiling = await screen.findByRole("spinbutton", { name: PLAN_SHARE });
-  expect(screen.getByRole("combobox", { name: BILLING })).toHaveValue("plan");
-  expect(screen.getByTestId("doppel-budget")).toHaveAttribute("data-billing", "plan");
+  await waitFor(() => expect(billing()).toHaveAttribute("data-billing", "plan"));
   expect(screen.queryByRole("spinbutton", { name: DOLLARS })).toBeNull();
-  expect(screen.getByText(/Your plan is 40% used right now\./)).toBeTruthy();
 
   expect(ceiling).toHaveValue(85);
   fireEvent.change(ceiling, { target: { value: "70" } });
   await waitFor(() => expect(ceiling).not.toBeDisabled());
   expect(configured()).toEqual([["doppel_configure", { patch: { plan_ceiling_percent: 70 } }]]);
   expect(ceiling).toHaveValue(70);
+});
+
+it("follows the harness doppel is pinned to, not the one the project uses", async () => {
+  usage = report([
+    harnessUsage("claude-code", { billing: { mode: "subscription", source: "test" } }),
+    harnessUsage("codex", { billing: { mode: "api", source: "test" } }),
+  ]);
+  preferences.harness = "codex";
+  __setDoppelViewForTests(view({ harness: "claude-code" }));
+  open();
+  await screen.findByRole("spinbutton", { name: DOLLARS });
+  await waitFor(() => expect(billing()).toHaveAttribute("data-billing", "api"));
+  expect(screen.queryByRole("spinbutton", { name: PLAN_SHARE })).toBeNull();
+});
+
+it("offers both budgets when raum cannot tell how the harness is paid for", async () => {
+  __setDoppelViewForTests(view({ harness: "claude-code" }));
+  open();
+  await screen.findByRole("spinbutton", { name: PLAN_SHARE });
+  expect(screen.getByRole("spinbutton", { name: DOLLARS })).toHaveValue(0);
+  expect(billing()).toHaveAttribute("data-billing", "unknown");
+});
+
+it("counts OpenCode in dollars: it records each message's cost itself", async () => {
+  preferences.harness = "opencode";
+  open();
+  await screen.findByRole("spinbutton", { name: DOLLARS });
+  expect(billing()).toHaveAttribute("data-billing", "api");
+  expect(screen.queryByRole("spinbutton", { name: PLAN_SHARE })).toBeNull();
 });
 
 it("refuses a share above 100 or below 0 and keeps the saved one", async () => {
@@ -184,12 +230,15 @@ it("refuses a share above 100 or below 0 and keeps the saved one", async () => {
   expect(configured()).toEqual([]);
 });
 
-it("counts the budget in dollars once there is a dollar budget, and saves it in cents", async () => {
+it("counts the budget in dollars with an API key, and saves it in cents", async () => {
+  paidWith("claude-code", "api");
+  preferences.harness = "claude-code";
   preferences.daily_budget_cents = 500;
   open();
   const budget = await screen.findByRole("spinbutton", { name: DOLLARS });
-  expect(screen.getByRole("combobox", { name: BILLING })).toHaveValue("api");
-  expect(screen.getByTestId("doppel-budget")).toHaveAttribute("data-billing", "api");
+  await waitFor(() =>
+    expect(screen.getByTestId("doppel-budget")).toHaveAttribute("data-billing", "api"),
+  );
   expect(screen.queryByRole("spinbutton", { name: PLAN_SHARE })).toBeNull();
   expect(budget).toHaveValue(5);
 
@@ -201,39 +250,28 @@ it("counts the budget in dollars once there is a dollar budget, and saves it in 
   // 19.99 × 100 is 1998.9999… in floating point: rounded, not cut off.
   fireEvent.change(budget, { target: { value: "19.99" } });
   await waitFor(() => expect(preferences.daily_budget_cents).toBe(1999));
-});
 
-it("takes 0 dollars as no limit once an API key is picked", async () => {
-  open();
-  fireEvent.change(await screen.findByRole("combobox", { name: BILLING }), {
-    target: { value: "api" },
-  });
-  // Picking how it is paid for stores nothing.
-  expect(configured()).toEqual([]);
-  const budget = screen.getByRole("spinbutton", { name: DOLLARS });
-  expect(budget).toHaveValue(0);
-
-  fireEvent.change(budget, { target: { value: "3" } });
-  await waitFor(() => expect(preferences.daily_budget_cents).toBe(300));
+  // 0 dollars is no limit; the field stays, it is still an API key.
+  await waitFor(() => expect(budget).not.toBeDisabled());
   fireEvent.change(budget, { target: { value: "0" } });
   await waitFor(() => expect(preferences.daily_budget_cents).toBe(0));
-  await waitFor(() => expect(budget).not.toBeDisabled());
-  expect(invoke).toHaveBeenCalledWith("doppel_configure", { patch: { daily_budget_cents: 0 } });
-  // Still an API key: the dollar field stays.
-  expect(screen.getByTestId("doppel-budget")).toHaveAttribute("data-billing", "api");
+  expect(screen.getByRole("spinbutton", { name: DOLLARS })).toBeTruthy();
 });
 
-it("drops the dollar budget when switched to a subscription plan", async () => {
+it("keeps a dollar budget that is set in sight on a subscription, until it is cleared", async () => {
+  paidWith("claude-code", "subscription");
+  preferences.harness = "claude-code";
   preferences.daily_budget_cents = 500;
   open();
-  const billing = await screen.findByRole("combobox", { name: BILLING });
-  fireEvent.change(billing, { target: { value: "plan" } });
-  await waitFor(() => expect(preferences.daily_budget_cents).toBe(0));
-  expect(configured()).toEqual([["doppel_configure", { patch: { daily_budget_cents: 0 } }]]);
-  await waitFor(() => expect(billing).not.toBeDisabled());
-  expect(billing).toHaveValue("plan");
-  expect(screen.getByTestId("doppel-budget")).toHaveAttribute("data-billing", "plan");
+  const budget = await screen.findByRole("spinbutton", { name: DOLLARS });
+  await waitFor(() => expect(billing()).toHaveAttribute("data-billing", "plan"));
   expect(screen.getByRole("spinbutton", { name: PLAN_SHARE })).toHaveValue(85);
+  expect(budget).toHaveValue(5);
+
+  fireEvent.change(budget, { target: { value: "0" } });
+  await waitFor(() => expect(preferences.daily_budget_cents).toBe(0));
+  await waitFor(() => expect(screen.queryByRole("spinbutton", { name: DOLLARS })).toBeNull());
+  expect(configured()).toEqual([["doppel_configure", { patch: { daily_budget_cents: 0 } }]]);
 });
 
 it("refuses a negative budget and keeps the saved one", async () => {
@@ -245,20 +283,13 @@ it("refuses a negative budget and keeps the saved one", async () => {
   expect(configured()).toEqual([]);
 });
 
-it("says what was spent next to the dollar budget", async () => {
-  preferences.daily_budget_cents = 500;
-  __setDoppelViewForTests(view({ spentTodayUsd: 1.5 }));
-  open();
-  expect(await screen.findByText(/Spent in the last 24 hours: \$1\.50\./)).toBeTruthy();
-});
-
 it("warns that Codex reports no cost when a dollar budget is counted on it", async () => {
   preferences.daily_budget_cents = 500;
   preferences.harness = "codex";
   open();
   const budget = await screen.findByTestId("doppel-budget");
   expect(budget.querySelector('[role="note"]')!.textContent).toContain(
-    "Codex does not report what a run costs",
+    "Codex does not report costs",
   );
 });
 
@@ -278,8 +309,32 @@ it("has no Codex warning on a harness that reports cost, or on a plan", async ()
   expect((await screen.findByTestId("doppel-budget")).querySelector('[role="note"]')).toBeNull();
   cleanup();
 
+  // On a plan there is no dollar budget to count.
+  __resetUsageStoreForTests();
+  paidWith("codex", "subscription");
   preferences.daily_budget_cents = 0;
   preferences.harness = "codex";
   open();
-  expect((await screen.findByTestId("doppel-budget")).querySelector('[role="note"]')).toBeNull();
+  const budget = await screen.findByTestId("doppel-budget");
+  await waitFor(() => expect(budget).toHaveAttribute("data-billing", "plan"));
+  expect(budget.querySelector('[role="note"]')).toBeNull();
+});
+
+it("opens the keyboard shortcuts from the Settings header, where the chat's gear lands", async () => {
+  const onOpenShortcuts = vi.fn();
+  render(() => (
+    <SettingsModal
+      open
+      initialSection="doppel"
+      onClose={() => {}}
+      onOpenShortcuts={onOpenShortcuts}
+    />
+  ));
+  fireEvent.click(await screen.findByRole("button", { name: "Keyboard shortcuts" }));
+  expect(onOpenShortcuts).toHaveBeenCalledOnce();
+  cleanup();
+  // Not offered where nothing can open them.
+  open();
+  await screen.findByRole("switch", { name: /Enable doppel/ });
+  expect(screen.queryByRole("button", { name: "Keyboard shortcuts" })).toBeNull();
 });

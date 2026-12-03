@@ -7,10 +7,12 @@ import { PROJECT_SIGIL_PALETTE, SIGIL_RESET, deriveSigilFromSlug } from "../lib/
 import { removeProject, upsertProject, type ProjectListItem } from "../stores/projectStore";
 import { clearWorktreeListCache } from "../stores/worktreeStore";
 import { ProjectHydrationSettings, type ProjectHydration } from "./project-hydration-settings";
+import { DoppelProjectKnowledge } from "./settings-modal/doppel-project";
 import { SECTIONS } from "./settings-modal/nav";
 import { SettingsCloseIcon, SettingsPanel } from "./settings-modal/shared";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogPortal, DialogTitle } from "./ui/dialog";
+import { Select } from "./ui/select";
 import { UnlinkProjectModal } from "./unlink-project-modal";
 import { WorktreeSetupSection } from "./worktree-setup-section";
 import "./settings-modal/settings.css";
@@ -38,9 +40,10 @@ export interface ProjectSettingsDialogProps {
   onClose: () => void;
 }
 
-const projectSections = SECTIONS.filter(
-  ({ id }) => id === "worktrees" || id === "appearance",
-).reverse();
+const PROJECT_SECTION_IDS = ["worktrees", "appearance", "doppel"];
+const projectSections = SECTIONS.filter(({ id }) => PROJECT_SECTION_IDS.includes(id)).sort(
+  (a, b) => PROJECT_SECTION_IDS.indexOf(a.id) - PROJECT_SECTION_IDS.indexOf(b.id),
+);
 const projectName = (project: ProjectListItem) => project.name || project.slug;
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -180,16 +183,13 @@ const ProjectSettingsForm: Component<
   return (
     <>
       <div class="settings-compact-nav shrink-0 border-b border-border-subtle px-4 py-2">
-        <select
+        <Select
           aria-label="Project settings section"
-          class="settings-control w-full"
+          class="w-full"
           value={section()}
-          onChange={(e) => selectSection(e.currentTarget.value)}
-        >
-          <For each={projectSections}>
-            {(item) => <option value={item.id}>{item.label}</option>}
-          </For>
-        </select>
+          options={projectSections.map((item) => ({ value: item.id, label: item.label }))}
+          onChange={selectSection}
+        />
       </div>
 
       <div class="flex min-h-0 flex-1">
@@ -429,6 +429,21 @@ const ProjectSettingsForm: Component<
               </SettingsPanel>
             </div>
           </div>
+
+          <Show when={section() === "doppel"}>
+            <div class="settings-page">
+              <header class="mb-5">
+                <h2 class="settings-page-title">doppel</h2>
+                <p class="settings-description mt-1.5">
+                  What doppel knows about this project. Read it, correct it, or add to it; changes
+                  here apply at once.
+                </p>
+              </header>
+              <div class="settings-page-content">
+                <DoppelProjectKnowledge slug={props.project.slug} />
+              </div>
+            </div>
+          </Show>
         </div>
       </div>
 

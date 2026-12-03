@@ -1940,6 +1940,34 @@ export function doppelUsage(view: DoppelView): string {
   return view.pace === "saving" ? `going easy — half the budget is used · ${usage}` : usage;
 }
 
+/** How much of doppel's budget is used, for the bar next to
+ *  {@link doppelUsage}: the day's dollars when a dollar budget is set, the
+ *  plan otherwise. `null` when neither is known. */
+export interface DoppelUsageMeter {
+  /** 0–100. */
+  percent: number;
+  level: "ok" | "warn" | "over";
+}
+
+export function doppelUsageMeter(view: DoppelView): DoppelUsageMeter | null {
+  let used: number;
+  if (view.dailyBudgetCents > 0) {
+    const spent = Math.max(view.spentTodayUsd, view.costTodayUsd ?? 0);
+    used = (spent / (view.dailyBudgetCents / 100)) * 100;
+  } else if (view.planUsedPercent != null) {
+    used = view.planUsedPercent;
+  } else {
+    return null;
+  }
+  const level =
+    view.budgetSpent || view.pace === "spent"
+      ? "over"
+      : view.backingOff || view.pace === "low"
+        ? "warn"
+        : "ok";
+  return { percent: Math.round(Math.min(100, Math.max(0, used))), level };
+}
+
 /** One-line transparency footer: when it last looked and on what. */
 export function doppelFooter(view: DoppelView, now: number): string {
   if (!view.harness) return "no harness installed";

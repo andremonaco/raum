@@ -1176,8 +1176,10 @@ export const TopRow: Component = () => {
               <span class="tabular-nums">{broadcastMemberIds().length}</span>
             </button>
           </Show>
-          {/* doppel holds the app's own handles: settings, shortcuts, and in
-              dev the onboarding replay. */}
+          {/* While doppel is off or watches nothing, its popover holds the
+              app's own handles: settings, shortcuts, and in dev the onboarding
+              replay. Its chat has a gear to Settings instead, where the
+              shortcuts are a button in the header. */}
           <Doppel
             actions={[
               { label: "Settings", onSelect: () => openAppSettings() },
@@ -1280,6 +1282,10 @@ export const TopRow: Component = () => {
         open={appSettingsOpen()}
         initialSection={settingsInitialSection()}
         onClose={() => setAppSettingsOpen(false)}
+        onOpenShortcuts={() => {
+          setAppSettingsOpen(false);
+          setKeymapSettingsOpen(true);
+        }}
       />
 
       <KeymapSettingsModal

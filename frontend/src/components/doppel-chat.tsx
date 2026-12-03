@@ -46,6 +46,7 @@ import {
   type DoppelItem,
   type DoppelProbe,
   type DoppelSource,
+  type DoppelUsageMeter,
   type DoppelView,
   closeDoppelInbox,
   dismissDoppelItem,
@@ -79,6 +80,7 @@ import {
   doppelTempoLabel,
   doppelTimeline,
   doppelUsage,
+  doppelUsageMeter,
   DOPPEL_ACTION_COST,
   DOPPEL_ACTION_LABEL,
   doppelActionNote,
@@ -92,7 +94,6 @@ import {
   markDoppelIntroRead,
   markDoppelSeen,
   restoreDoppelItem,
-  runDoppelNow,
   sendToDoppel,
   setDoppelDraft,
   setDoppelProbe,
@@ -133,6 +134,13 @@ const RUN_MS = 5 * 60_000;
 /** How far from the end still counts as reading the newest message. */
 const NEAR_END_PX = 64;
 
+/** The usage bar's fill, in the tones of the sidebar's usage meters. */
+const USAGE_FILL: Record<DoppelUsageMeter["level"], string> = {
+  ok: "bg-foreground-subtle",
+  warn: "bg-warning",
+  over: "bg-destructive",
+};
+
 const ICON_BUTTON =
   "flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-hover hover:text-foreground focus-ring";
 const LINK = "underline decoration-dotted underline-offset-2 hover:text-foreground focus-ring";
@@ -144,6 +152,22 @@ const MoreGlyph: Component<{ class?: string }> = (p) => (
     <circle cx="5" cy="12" r="1.8" />
     <circle cx="12" cy="12" r="1.8" />
     <circle cx="19" cy="12" r="1.8" />
+  </svg>
+);
+
+const GearGlyph: Component = () => (
+  <svg
+    viewBox="0 0 24 24"
+    class="size-4"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+    <circle cx="12" cy="12" r="3" />
   </svg>
 );
 
@@ -215,12 +239,6 @@ const Inline: Component<{ text: string; projects?: readonly ProjectListItem[] }>
   </For>
 );
 
-/** A menu action the app hangs on doppel's chat (settings, shortcuts). */
-export interface DoppelChatAction {
-  label: string;
-  onSelect: () => void;
-}
-
 /** What a row of the conversation shows: a timeline entry, or one of the
  *  things only this opening of the chat has (the briefing, the return
  *  brief, the one-time note on what doppel costs). */
@@ -285,7 +303,7 @@ const Bubble: Component<{
             <MoreGlyph class="size-3.5" />
           </DropdownMenuTrigger>
           <DropdownMenuPortal>
-            <DropdownMenuContent class="min-w-52">{p.menu?.()}</DropdownMenuContent>
+            <DropdownMenuContent class="ui-sans min-w-56">{p.menu?.()}</DropdownMenuContent>
           </DropdownMenuPortal>
         </DropdownMenu>
       </Show>
@@ -369,7 +387,7 @@ const CardBubble: Component<{
   };
   const act = (action: DoppelAction, primary: boolean) => (
     <DropdownMenuItem
-      class="text-xs"
+      class="text-[13px]"
       disabled={held(action)}
       title={doppelActionTitle(action, p.item, p.view)}
       data-primary={primary ? "true" : undefined}
@@ -380,7 +398,7 @@ const CardBubble: Component<{
           ? "Investigating…"
           : DOPPEL_ACTION_LABEL[action]}
       </span>
-      <span class="ml-auto pl-3 text-muted-foreground">
+      <span class="ml-auto pl-4 text-[11px] text-foreground-subtle">
         {doppelActionNote(action, p.item) ?? DOPPEL_ACTION_COST[action]}
       </span>
     </DropdownMenuItem>
@@ -418,7 +436,7 @@ const CardBubble: Component<{
           {/* Work doppel started runs in the background; this brings it forward. */}
           <Show when={!live() && p.item.claimedBy}>
             <DropdownMenuItem
-              class="text-xs"
+              class="text-[13px]"
               onSelect={() => {
                 if (showDoppelSession(slug(), p.item)) closeDoppelInbox();
                 else p.onHint("That session is no longer running.");
@@ -429,7 +447,7 @@ const CardBubble: Component<{
           </Show>
           <Show when={!live()}>
             <DropdownMenuItem
-              class="text-xs"
+              class="text-[13px]"
               onSelect={() => change("put it back", restoreDoppelItem(slug(), p.item.id))}
             >
               Put back as open
@@ -437,7 +455,7 @@ const CardBubble: Component<{
             <DropdownMenuSeparator />
           </Show>
           <DropdownMenuItem
-            class="text-xs"
+            class="text-[13px]"
             onSelect={() =>
               change("mark it done", dismissDoppelItem(slug(), p.item.id, "already_done"))
             }
@@ -445,13 +463,13 @@ const CardBubble: Component<{
             Already done
           </DropdownMenuItem>
           <DropdownMenuItem
-            class="text-xs"
+            class="text-[13px]"
             onSelect={() => change("snooze it", snoozeDoppelItem(slug(), p.item.id, 24))}
           >
             Remind me tomorrow
           </DropdownMenuItem>
           <DropdownMenuItem
-            class="text-xs"
+            class="text-[13px]"
             onSelect={() =>
               change("dismiss it", dismissDoppelItem(slug(), p.item.id, "not_wanted"))
             }
@@ -459,7 +477,7 @@ const CardBubble: Component<{
             Dismiss — not interested
           </DropdownMenuItem>
           <DropdownMenuItem
-            class="text-xs"
+            class="text-[13px]"
             onSelect={() => change("dismiss it", dismissDoppelItem(slug(), p.item.id, "wrong"))}
           >
             Dismiss — it's wrong
@@ -837,8 +855,6 @@ export const DoppelChat: Component<{
   others?: { view: DoppelView; project: ProjectListItem }[];
   /** Put the cursor in the message box as the chat opens. */
   focusComposer?: boolean;
-  /** The app's own handles, listed in the chat's menu. */
-  actions?: readonly DoppelChatAction[];
 }> = (props) => {
   const [hint, setHint] = createSignal<string | null>(null);
   // oxlint-disable-next-line solid/reactivity
@@ -1185,11 +1201,6 @@ export const DoppelChat: Component<{
       setHint(`${name}${doppelSkipLabel(skip)}`);
     }
   };
-  const checkNow = async () => {
-    setHint("Checking…");
-    const skip = await runDoppelNow(slug());
-    setHint(skip ? doppelSkipLabel(skip) : null);
-  };
 
   const statusLine = () => {
     const at = busyAt();
@@ -1470,6 +1481,7 @@ export const DoppelChat: Component<{
     <div
       class="doppel-chat flex h-[76vh] max-h-[680px] w-[420px] max-w-[94vw] flex-col text-[13px]"
       data-testid="doppel-panel"
+      data-project={props.project.slug}
     >
       <header class="flex shrink-0 items-center gap-2.5 border-b border-border-subtle px-3 py-2">
         <span
@@ -1502,46 +1514,16 @@ export const DoppelChat: Component<{
             </Show>
           </p>
         </div>
-        <DropdownMenu placement="bottom-end">
-          <DropdownMenuTrigger
-            as="button"
-            type="button"
-            class={ICON_BUTTON}
-            aria-label="doppel options"
-          >
-            <MoreGlyph />
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent class="min-w-52">
-              <DropdownMenuItem
-                class="text-xs"
-                disabled={v().running}
-                onSelect={() => void checkNow()}
-              >
-                Check {props.project.name} now
-              </DropdownMenuItem>
-              <DropdownMenuItem class="text-xs" onSelect={openDoppelSettings}>
-                doppel settings
-              </DropdownMenuItem>
-              <Show when={props.actions?.length}>
-                <DropdownMenuSeparator />
-                <For each={props.actions}>
-                  {(action) => (
-                    <DropdownMenuItem
-                      class="text-xs"
-                      onSelect={() => {
-                        closeDoppelInbox();
-                        action.onSelect();
-                      }}
-                    >
-                      {action.label}
-                    </DropdownMenuItem>
-                  )}
-                </For>
-              </Show>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenu>
+        <button
+          type="button"
+          class={ICON_BUTTON}
+          aria-label="doppel settings"
+          title="doppel settings"
+          data-testid="doppel-settings"
+          onClick={openDoppelSettings}
+        >
+          <GearGlyph />
+        </button>
       </header>
 
       {/* What waits for you, pinned: a click brings the next one into view. */}
@@ -1788,15 +1770,31 @@ export const DoppelChat: Component<{
             <SendGlyph />
           </button>
         </div>
-        {/* What it used today, a click away from where its budget is set. */}
+        {/* What it used of its budget, a click away from where that is set. */}
         <button
           type="button"
-          class="mt-1 block w-full truncate text-left font-mono text-[10px] text-muted-foreground hover:text-foreground focus-ring"
+          class="mt-1.5 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:text-foreground focus-ring"
           title={`${doppelFooter(v(), now())} · ${doppelTempoLabel(v().tempo)}${v().lastRun?.error ? ` Last error: ${v().lastRun!.error}` : ""} Click to set a budget.`}
-          data-testid="doppel-usage"
           onClick={openDoppelSettings}
         >
-          {doppelUsage(v())}
+          <Show when={doppelUsageMeter(v())}>
+            {(meter) => (
+              <span
+                class="h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
+                data-testid="doppel-usage-meter"
+                data-level={meter().level}
+                aria-hidden="true"
+              >
+                <span
+                  class={`block h-full rounded-full ${USAGE_FILL[meter().level]}`}
+                  style={{ width: `${meter().percent}%` }}
+                />
+              </span>
+            )}
+          </Show>
+          <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
+            {doppelUsage(v())}
+          </span>
         </button>
       </footer>
     </div>

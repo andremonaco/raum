@@ -1,6 +1,9 @@
 import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ProjectSettingsDialog } from "./project-settings-dialog";
+import { pickOption } from "./ui/select.testkit";
+import { __resetDoppelForTests, __setDoppelViewForTests } from "../lib/doppel";
+import { doppelViewFixture } from "../lib/doppel.testkit";
 import { WORKTREE_SETUP_CHANGED, type WorktreeSetupStatus } from "../lib/worktreeSetup";
 
 const mockInvoke = vi.fn();
@@ -116,11 +119,11 @@ it("keeps the file rules collapsed and only sends the settings that were edited"
     "worktree_setup_status",
   ]);
   fireEvent.click(screen.getByText("Path rules"));
-  fireEvent.change(screen.getByLabelText("Copying mode"), { target: { value: "manual" } });
+  await pickOption(screen.getByLabelText("Copying mode"), "Manual");
   fireEvent.input(screen.getByLabelText("Project-relative path"), {
     target: { value: "./.cache/" },
   });
-  fireEvent.change(screen.getByLabelText("Path action"), { target: { value: "symlink" } });
+  await pickOption(screen.getByLabelText("Path action"), "Symlink");
   fireEvent.submit(screen.getByRole("button", { name: "Add rule" }).closest("form")!);
   expect(screen.getByRole("button", { name: "Remove symlink rule for .cache" })).toBeVisible();
 
@@ -155,4 +158,29 @@ it("identifies repository-owned rules and keeps them out of an appearance save",
       update: { slug: project.slug, color: "#22d3ee" },
     }),
   );
+});
+
+it("shows what doppel knows about the project under doppel, only once that is opened", async () => {
+  mockCommands();
+  __setDoppelViewForTests(
+    doppelViewFixture({
+      projectSlug: project.slug,
+      lessons: [{ id: "l1", text: "Small PRs", kind: "habit", createdAtMs: 1, updatedAtMs: 1 }],
+    }),
+  );
+  render(() => <ProjectSettingsDialog open project={project} onClose={() => undefined} />);
+  await screen.findByText("Automatic copying");
+  expect(screen.queryByTestId("doppel-project-section")).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "doppel" }));
+  expect(screen.getByTestId("doppel-lessons")).toHaveTextContent("Small PRs");
+  expect(screen.getByText("What it knows about this project")).toBeVisible();
+  // Read and taken back at once: nothing here waits for "Save changes".
+  fireEvent.click(screen.getByLabelText("Forget: Small PRs"));
+  expect(mockInvoke).toHaveBeenCalledWith("doppel_lesson_forget", {
+    projectSlug: project.slug,
+    id: "l1",
+  });
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  __resetDoppelForTests();
 });

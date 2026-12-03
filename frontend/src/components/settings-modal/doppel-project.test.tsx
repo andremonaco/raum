@@ -1,9 +1,9 @@
 /**
- * Settings → doppel, per project: the project picker (starting on the active
- * project), pausing doppel there, and what is only read and taken back here:
- * what it knows about the project and what it has learned about the user.
- * What the user told it or let it do on its own is not listed; that is asked
- * and changed in the chat. Every button changes exactly what it says.
+ * doppel per project: the list of projects with a switch each (Settings →
+ * doppel), and what doppel knows about one project (that project's own
+ * settings), which is only read and taken back there. What the user told it
+ * or let it do on its own is listed in neither; that is asked and changed in
+ * the chat. Every button changes exactly what it says.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,7 +16,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => undefined) }));
 
-import { DoppelProjectSection } from "./doppel-project";
+import { DoppelProjectKnowledge, DoppelProjectsPanel } from "./doppel-project";
 import { __resetDoppelForTests, __setDoppelViewForTests } from "../../lib/doppel";
 import type { DoppelView } from "../../lib/doppel";
 import {
@@ -43,14 +43,19 @@ const PROJECT: ProjectListItem = {
 const OTHER: ProjectListItem = { ...PROJECT, slug: "q", name: "Other" };
 
 const called = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd).map((c) => c[1]);
-/** The section, with these views loaded. */
-const section = (...views: DoppelView[]) => {
+/** The list of projects, with these views loaded. */
+const panel = (...views: DoppelView[]) => {
   for (const v of views) __setDoppelViewForTests(v);
-  return render(() => <DoppelProjectSection />);
+  return render(() => <DoppelProjectsPanel />);
 };
-/** The active project's setup. */
+/** What doppel knows about project `slug`, with these views loaded. */
+const knowledge = (slug: string, ...views: DoppelView[]) => {
+  for (const v of views) __setDoppelViewForTests(v);
+  return render(() => <DoppelProjectKnowledge slug={slug} />);
+};
+/** Project `p`'s setup. */
 const setup = (v = view()) => {
-  section(v);
+  knowledge("p", v);
   return screen.getByTestId("doppel-setup");
 };
 const probe = (over: object = {}) => ({
@@ -77,8 +82,75 @@ afterEach(() => {
   invoke.mockImplementation(async () => null);
 });
 
-describe("<DoppelProjectSection> which project", () => {
-  const picker = () => screen.getByTestId("doppel-project-picker") as HTMLSelectElement;
+describe("<DoppelProjectsPanel>", () => {
+  const rows = () => screen.getAllByTestId("doppel-project-row");
+  const watches = (name: string) => screen.getByRole("switch", { name: `doppel watches ${name}` });
+
+  it("lists every project with one switch, and nothing else about it", () => {
+    panel(view({ tempo: "quiet" }), view({ projectSlug: "q", paused: true }));
+    expect(rows().map((row) => row.textContent)).toEqual(["αProject", "αOther"]);
+    expect(watches("Project").getAttribute("aria-checked")).toBe("true");
+    expect(watches("Other").getAttribute("aria-checked")).toBe("false");
+    expect(screen.getAllByRole("switch")).toHaveLength(2);
+    // No picker to step through, and no models or watches to set.
+    expect(screen.queryByTestId("doppel-project-picker")).toBeNull();
+    expect(screen.queryByTestId("doppel-setup")).toBeNull();
+    expect(screen.queryByTestId("doppel-models")).toBeNull();
+    expect(screen.queryByTestId("doppel-watches")).toBeNull();
+  });
+
+  it("leaves hidden projects out, unless it is the active one", () => {
+    setProjects([{ ...PROJECT }, { ...OTHER, hidden: true }]);
+    panel(view());
+    expect(rows().map((row) => row.dataset.project)).toEqual(["p"]);
+    cleanup();
+    setActiveProjectSlug("q");
+    panel(view({ projectSlug: "q" }));
+    expect(rows().map((row) => row.dataset.project)).toEqual(["p", "q"]);
+  });
+
+  it("loads a project nobody opened yet, and holds its switch until then", async () => {
+    panel(view());
+    await waitFor(() => expect(called("doppel_get")).toEqual([{ projectSlug: "q" }]));
+    expect(watches("Other")).toBeDisabled();
+    __setDoppelViewForTests(view({ projectSlug: "q" }));
+    await waitFor(() => expect(watches("Other")).not.toBeDisabled());
+    expect(watches("Other").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("switches doppel off for that project and on again", async () => {
+    panel(view(), view({ projectSlug: "q" }));
+    await fireEvent.click(watches("Other"));
+    expect(called("doppel_set_paused")).toEqual([{ projectSlug: "q", paused: true }]);
+    // The backend says so once it is paused.
+    __setDoppelViewForTests(view({ projectSlug: "q", paused: true }));
+    expect(watches("Other").getAttribute("aria-checked")).toBe("false");
+    await fireEvent.click(watches("Other"));
+    expect(called("doppel_set_paused")[1]).toEqual({ projectSlug: "q", paused: false });
+  });
+
+  it("says so when the switch could not be saved", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_set_paused") throw "config.toml could not be parsed";
+      return null;
+    });
+    panel(view());
+    await fireEvent.click(watches("Project"));
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toBe(
+        "Could not pause it: config.toml could not be parsed",
+      ),
+    );
+  });
+
+  it("is not there without projects", () => {
+    setProjects([]);
+    panel();
+    expect(screen.queryByTestId("doppel-projects")).toBeNull();
+  });
+});
+
+describe("<DoppelProjectKnowledge> which project", () => {
   const lesson = (id: string, text: string) => ({
     id,
     text,
@@ -88,138 +160,35 @@ describe("<DoppelProjectSection> which project", () => {
   });
   const lessons = () => screen.getByTestId("doppel-lessons").textContent;
 
-  it("starts on the active project and switches with the picker", async () => {
-    section(
+  it("is about the project it is given, whichever is active", async () => {
+    knowledge(
+      "q",
       view({ lessons: [lesson("l1l1l1", "Here lesson")] }),
       view({ projectSlug: "q", lessons: [lesson("l2l2l2", "There lesson")] }),
     );
-    expect([...picker().options].map((o) => o.textContent)).toEqual(["Project", "Other"]);
-    expect(picker().value).toBe("p");
-    expect(lessons()).toContain("Here lesson");
-
-    await fireEvent.change(picker(), { target: { value: "q" } });
     expect(lessons()).toContain("There lesson");
     expect(lessons()).not.toContain("Here lesson");
-    // What is changed is the picked project's.
     await fireEvent.click(screen.getByLabelText("Forget: There lesson"));
     expect(called("doppel_lesson_forget")).toEqual([{ projectSlug: "q", id: "l2l2l2" }]);
-  });
-
-  it("starts on whichever project is active", () => {
-    setActiveProjectSlug("q");
-    section(view(), view({ projectSlug: "q" }));
-    expect(picker().value).toBe("q");
-  });
-
-  it("leaves hidden projects out, unless it is the active one", () => {
-    setProjects([{ ...PROJECT }, { ...OTHER, hidden: true }]);
-    section(view());
-    expect([...picker().options].map((o) => o.value)).toEqual(["p"]);
-    cleanup();
-    setActiveProjectSlug("q");
-    section(view({ projectSlug: "q" }));
-    expect([...picker().options].map((o) => o.value)).toEqual(["p", "q"]);
-    expect(picker().value).toBe("q");
+    // Only read and taken back here: nothing is switched.
+    expect(screen.getAllByRole("switch").map((s) => s.getAttribute("aria-label"))).toEqual([
+      "It is a health check",
+    ]);
   });
 
   it("loads a project nobody opened yet", async () => {
-    section(view());
-    expect(called("doppel_get")).toHaveLength(0);
-    await fireEvent.change(picker(), { target: { value: "q" } });
+    knowledge("q", view());
     expect(screen.getByRole("status").textContent).toBe("Loading this project…");
     expect(screen.queryByTestId("doppel-setup")).toBeNull();
-    expect(called("doppel_get")).toEqual([{ projectSlug: "q" }]);
+    await waitFor(() => expect(called("doppel_get")).toEqual([{ projectSlug: "q" }]));
     __setDoppelViewForTests(
       view({ projectSlug: "q", lessons: [lesson("l2l2l2", "There lesson")] }),
     );
     await waitFor(() => expect(lessons()).toContain("There lesson"));
   });
-
-  it("forgets what it said about one project when another is picked", async () => {
-    invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_lesson_forget") throw "ledger is locked";
-      return null;
-    });
-    section(view({ lessons: [lesson("l1l1l1", "Here lesson")] }), view({ projectSlug: "q" }));
-    await fireEvent.click(screen.getByLabelText("Forget: Here lesson"));
-    await waitFor(() =>
-      expect(screen.getByTestId("doppel-hint").textContent).toBe(
-        "Could not forget it: ledger is locked",
-      ),
-    );
-    await fireEvent.change(picker(), { target: { value: "q" } });
-    expect(screen.queryByTestId("doppel-hint")).toBeNull();
-  });
-
-  it("is not there without projects", () => {
-    setProjects([]);
-    section();
-    expect(screen.queryByTestId("doppel-project-section")).toBeNull();
-  });
 });
 
-describe("<DoppelProjectSection> this project", () => {
-  const pause = () => screen.getByRole("switch", { name: "Pause doppel for this project" });
-
-  it("pauses doppel for the project and resumes it", async () => {
-    section(view());
-    expect(pause().getAttribute("aria-checked")).toBe("false");
-    await fireEvent.click(pause());
-    expect(called("doppel_set_paused")).toEqual([{ projectSlug: "p", paused: true }]);
-    // The backend says so once it is paused.
-    __setDoppelViewForTests(view({ paused: true }));
-    expect(pause().getAttribute("aria-checked")).toBe("true");
-    await fireEvent.click(pause());
-    expect(called("doppel_set_paused")[1]).toEqual({ projectSlug: "p", paused: false });
-  });
-
-  it("pauses the picked project, not the active one", async () => {
-    section(view(), view({ projectSlug: "q" }));
-    await fireEvent.change(screen.getByTestId("doppel-project-picker"), {
-      target: { value: "q" },
-    });
-    await fireEvent.click(pause());
-    expect(called("doppel_set_paused")).toEqual([{ projectSlug: "q", paused: true }]);
-  });
-
-  it("says so when pausing could not be saved", async () => {
-    invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_set_paused") throw "config.toml could not be parsed";
-      return null;
-    });
-    section(view());
-    await fireEvent.click(pause());
-    await waitFor(() =>
-      expect(screen.getByTestId("doppel-hint").textContent).toBe(
-        "Could not pause it: config.toml could not be parsed",
-      ),
-    );
-  });
-
-  it("says how hard it works here, by the project's tempo", () => {
-    section(view({ tempo: "quiet" }));
-    const described = document.getElementById(pause().getAttribute("aria-describedby")!)!;
-    expect(described.textContent).toContain("only raises what cannot wait");
-  });
-
-  it("switches nothing per project but the pause: no models, no watches", () => {
-    section(
-      view({
-        strongHarness: "codex",
-        rules: [{ id: "m1m1m1", text: "Do not flag: CI", watch: "ci", createdAtMs: 1 }],
-      }),
-    );
-    expect(screen.queryByTestId("doppel-models")).toBeNull();
-    expect(screen.queryByTestId("doppel-watches")).toBeNull();
-    expect(document.querySelector("[data-watch]")).toBeNull();
-    expect(screen.getAllByRole("switch").map((s) => s.getAttribute("aria-label"))).toEqual([
-      "Pause doppel for this project",
-      "It is a health check",
-    ]);
-  });
-});
-
-describe("<DoppelProjectSection> setup", () => {
+describe("<DoppelProjectKnowledge> setup", () => {
   it("lists what it has learned about you, each forgettable", async () => {
     const el = setup();
     expect(within(el).getByTestId("doppel-lessons").textContent).toContain(
@@ -283,9 +252,8 @@ describe("<DoppelProjectSection> setup", () => {
       expect(screen.queryByTestId(id)).toBeNull();
     }
     const el = screen.getByTestId("doppel-project-section");
-    // Per project there is the pause, what it knows and what it learned; nothing else.
+    // About a project there is what it knows and what it learned; nothing else.
     expect([...el.querySelectorAll("h3")].map((h) => h.textContent)).toEqual([
-      "This project",
       "What it knows about this project",
       "What it has learned about you",
     ]);

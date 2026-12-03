@@ -49,15 +49,8 @@ const called = (cmd: string) => invoke.mock.calls.filter((c) => c[0] === cmd).ma
 const trigger = () => screen.getByTestId("doppel-trigger");
 const mood = (el: Element) =>
   el.querySelector('[data-testid="doppel-figure"]')!.getAttribute("data-mood");
-/** The project the chat is about: its menu offers to check that one now. */
-const chatProject = async () => {
-  await fireEvent.keyDown(screen.getByLabelText("doppel options"), { key: "Enter" });
-  const check = await screen.findByRole("menuitem", { name: /^Check .+ now$/ });
-  const text = check.textContent;
-  await fireEvent.keyDown(check, { key: "Escape" });
-  await waitFor(() => expect(screen.queryByRole("menuitem")).toBeNull());
-  return text;
-};
+/** The project the chat is about: what is written in it goes there. */
+const chatProject = () => screen.getByTestId("doppel-panel").dataset.project;
 
 // The chat is `lazy()`-loaded. Transforming it on first use can take longer
 // than a `findBy` waits on a busy machine, so the first test to open it
@@ -185,7 +178,7 @@ describe("<Doppel> the chat", () => {
     expect(within(panel).getByTestId("doppel-receipt").textContent).toBe(
       "All clear · checked CI just now",
     );
-    expect(await chatProject()).toBe("Check Project now");
+    expect(chatProject()).toBe(PROJECT.slug);
     expect(screen.queryByTestId("doppel-off")).toBeNull();
     expect(screen.queryByTestId("doppel-nothing")).toBeNull();
   });
@@ -228,7 +221,7 @@ describe("<Doppel> the chat", () => {
     __setDoppelViewForTests(view({ projectSlug: "q" }));
     await screen.findByTestId("doppel-panel");
     expect(screen.queryByTestId("doppel-nothing")).toBeNull();
-    expect(await chatProject()).toBe("Check Other now");
+    expect(chatProject()).toBe("q");
     expect(doppelInbox().open).toBe(true);
   });
 
@@ -241,32 +234,24 @@ describe("<Doppel> the chat", () => {
     // which would cut the 420px chat — and its menu — off.
     expect(popover.className).toContain("w-auto");
     expect(popover.className).not.toContain("w-72");
-    expect(within(popover).getByLabelText("doppel options")).toBeTruthy();
+    expect(within(popover).getByLabelText("doppel settings")).toBeTruthy();
   });
 
-  it("lists the app's actions in the chat's menu, and closes when one is picked", async () => {
+  it("keeps the app's actions out of the chat: its header has one gear, to doppel's settings", async () => {
     __setDoppelViewForTests(view());
     const openSettings = vi.fn();
-    const openShortcuts = vi.fn();
-    render(() => (
-      <Doppel
-        actions={[
-          { label: "Settings", onSelect: openSettings },
-          { label: "Keyboard shortcuts", onSelect: openShortcuts },
-        ]}
-      />
-    ));
+    const opened: unknown[] = [];
+    const onOpen = (e: Event) => opened.push((e as CustomEvent).detail);
+    window.addEventListener("raum:open-settings", onOpen);
+    render(() => <Doppel actions={[{ label: "Settings", onSelect: openSettings }]} />);
     await fireEvent.click(trigger());
-    await screen.findByTestId("doppel-panel");
-    // In the menu, not as buttons under the chat.
+    const panel = await screen.findByTestId("doppel-panel");
     expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
-    await fireEvent.keyDown(screen.getByLabelText("doppel options"), { key: "Enter" });
-    const settings = await screen.findByRole("menuitem", { name: "Settings" });
-    expect(screen.getByRole("menuitem", { name: "Keyboard shortcuts" })).toBeTruthy();
-    // Kobalte selects a menu item on Enter (or a primary pointer-up).
-    await fireEvent.keyDown(settings, { key: "Enter" });
-    expect(openSettings).toHaveBeenCalledOnce();
-    expect(openShortcuts).not.toHaveBeenCalled();
+    expect(within(panel).queryByRole("menuitem")).toBeNull();
+    await fireEvent.click(within(panel).getByLabelText("doppel settings"));
+    window.removeEventListener("raum:open-settings", onOpen);
+    expect(opened).toEqual([{ section: "doppel" }]);
+    expect(openSettings).not.toHaveBeenCalled();
     expect(doppelInbox().open).toBe(false);
   });
 

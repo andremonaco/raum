@@ -40,9 +40,11 @@ it on, and if you never went through onboarding doppel says it once as its
 first message in the chat.
 
 **Settings → doppel** holds only what cannot be said in a sentence: the
-switch, the harness doppel runs on, the budget it may use, and per project
-what it knows (to read and correct). What you told or allowed it is not
-listed there: you ask it. Everything else you tell doppel in the
+switch, the harness doppel runs on, the budget it may use, and a list of
+your projects with a switch each for whether doppel watches it. What it knows
+about a project (to read and correct) is in that project's own settings,
+under **doppel**. What you told or allowed it is not listed anywhere: you
+ask it. Everything else you tell doppel in the
 chat: it learns how you work by itself, and when it does something you do
 not want, you write it ("stop flagging Dependabot PRs") and it keeps to
 that. doppel only runs while raum is open. Fixes, health checks and merging wait for your
@@ -62,8 +64,9 @@ it already sees and lets everything else follow:
 Tempo also sets how often the watches are polled (the configured heartbeat,
 ×2 in production, ×16 when quiet) and how the daily budget of looks is split:
 an active project weighs six times a quiet one, with a small floor so a quiet
-project can still raise an alert. Settings → doppel shows each project's tempo
-next to its pause switch.
+project can still raise an alert. Tempo is doppel's own business and is not
+shown per project; the usage line under the chat's message box says why it
+works as much as it does when you rest the pointer on it.
 
 ## Research scouts
 
@@ -367,7 +370,7 @@ prepares a new worktree.)
 
 **When.** As soon as you add a project; for every project not studied yet
 when you switch doppel on; when you choose **study the project again** under
-*What it knows* (a full study, started at once); and every week after that,
+*What it knows* in the project's settings (a full study, started at once); and every week after that,
 as a refresh that reads only the chats since the last study and the
 infrastructure again. A study that failed is tried again a day later, and
 one interrupted by quitting raum starts over.
@@ -421,7 +424,8 @@ study only learns: it can add and correct facts, never add or change cards.
 at roughly 40 000 tokens together: a few cents per study. Studies do not
 count against `daily_run_cap`.
 
-What it learned is listed under **What it knows**, grouped by topic (what it
+What it learned is listed in the project's settings, under **doppel → What
+it knows**, grouped by topic (what it
 is, stack, conventions, commands, where things stand, history, deployment,
 services, URLs, environments, variables it needs), at most 120 facts and 20
 per topic; for where things stand and history the oldest make way. The
@@ -702,7 +706,7 @@ what cannot wait: a failing health check, deployment or build, an audit
 finding or a security alert is looked at right away, whatever the tempo. All
 projects share `daily_run_cap` background looks per 24 hours (default 96),
 split by tempo; the line under the chat's message box shows the project's share. Looks you ask for
-(a message, "Check this project now") and studies do not count against it. A look
+(a message in the chat) and studies do not count against it. A look
 takes the oldest 40 journal entries and works through a backlog look by look;
 urgent watch reports further back are shown ahead of their turn. When looks
 keep failing (an expired harness login), the session chatter is eventually
@@ -810,7 +814,9 @@ handing every credential pattern to every shape that reads the project.
 
 ## Usage
 
-doppel shows what it consumes itself, per project, under the chat's message box:
+doppel shows what it consumes itself under the chat's message box, as a bar
+of how much of its budget is used (the day's dollars, or the plan) next to the
+figure; a click opens Settings → doppel. It counts
 looks and investigations against their daily caps, the tokens those runs used,
 and their cost where the harness reports one (Claude Code and OpenCode do;
 Codex reports tokens only). The numbers come from each harness's own run
@@ -851,8 +857,10 @@ much that is for your projects. Until there are estimates, watch your usage
 closely for the first days, and set a budget in **Settings → doppel**.
 
 Under **Backend** you pick the harness doppel runs on (Claude Code, Codex,
-OpenCode, or the same one the project uses; `harness` in `config.toml`) and
-how you pay for it. That decides what the budget is counted in:
+OpenCode, or the same one the project uses; `harness` in `config.toml`). How
+you pay for it is not asked: raum reads it from the harness's own login, the
+same way the usage meters do. That decides what the budget is counted in
+(when raum cannot tell, both are offered):
 
 - **A subscription plan**: a share of your plan (`plan_ceiling_percent`,
   default 85). Above it doppel's background work waits (see "It steps aside
@@ -947,8 +955,8 @@ each logged in the thread.
 ## Configuration
 
 **Settings → doppel** has the global switch, desktop notifications, the
-harness, the budget and what doppel knows per project. Open it from the
-app's Settings (the chat's menu opens it). Everything else is said in the
+harness, the budget and the projects with a switch each. The gear in the
+chat's header opens it. Everything else is said in the
 chat or, for the advanced settings, set in `config.toml`.
 
 ```toml

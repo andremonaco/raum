@@ -196,7 +196,7 @@ export const SECTIONS: (Section & { group: GroupLabel })[] = [
     id: "doppel",
     group: "Activity",
     label: "doppel",
-    description: "Switch, the harness it runs on, its budget, and what it knows per project.",
+    description: "Your second self. It watches your projects in the background.",
     icon: () => (
       <span class="size-4 shrink-0 text-center font-mono leading-4" aria-hidden="true">
         x²

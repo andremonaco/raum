@@ -8,6 +8,8 @@ import { Component, For, Show, createEffect, createSignal, on } from "solid-js";
 import { Dialog as DialogPrimitive } from "@kobalte/core/dialog";
 
 import { cx } from "~/lib/cva";
+import { DoppelFigure } from "../doppel-figure";
+import { Select } from "../ui/select";
 
 import { AppearanceSection } from "./appearance";
 import { DoppelSection } from "./doppel";
@@ -82,6 +84,8 @@ export interface SettingsModalProps {
    *  section is kept (the plain gear / Cmd+, path). */
   initialSection?: SectionId;
   onClose: () => void;
+  /** Opens the keyboard shortcuts, which have their own window. */
+  onOpenShortcuts?: () => void;
 }
 
 export const SettingsModal: Component<SettingsModalProps> = (props) => {
@@ -128,8 +132,21 @@ export const SettingsModal: Component<SettingsModalProps> = (props) => {
               <path d="M4 6h3m4 0h9M4 12h10m4 0h2M4 18h5m4 0h7M8 3v6m8 0v6m-5 0v6" />
             </svg>
             <DialogPrimitive.Title class="settings-header-title">Settings</DialogPrimitive.Title>
+            <Show when={props.onOpenShortcuts}>
+              {(open) => (
+                <button
+                  type="button"
+                  class="focus-ring ml-auto rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-hover hover:text-foreground"
+                  data-testid="settings-shortcuts"
+                  onClick={() => open()()}
+                >
+                  Keyboard shortcuts
+                </button>
+              )}
+            </Show>
             <DialogPrimitive.CloseButton
-              class="focus-ring ml-auto grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
+              classList={{ "ml-auto": !props.onOpenShortcuts }}
+              class="focus-ring grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-hover hover:text-foreground"
               aria-label="Close settings"
             >
               <SettingsCloseIcon />
@@ -137,22 +154,13 @@ export const SettingsModal: Component<SettingsModalProps> = (props) => {
           </div>
 
           <div class="settings-compact-nav shrink-0 border-b border-border-subtle px-4 py-2">
-            <select
+            <Select
               aria-label="Settings section"
-              class="settings-control w-full"
+              class="w-full"
               value={activeSection()}
-              onChange={(e) => setActiveSection(e.currentTarget.value as SectionId)}
-            >
-              <For each={SECTION_GROUPS}>
-                {(group) => (
-                  <optgroup label={group.label}>
-                    <For each={group.items}>
-                      {(section) => <option value={section.id}>{section.label}</option>}
-                    </For>
-                  </optgroup>
-                )}
-              </For>
-            </select>
+              options={SECTIONS.map((section) => ({ value: section.id, label: section.label }))}
+              onChange={setActiveSection}
+            />
           </div>
 
           <div class="flex min-h-0 flex-1">
@@ -188,7 +196,15 @@ export const SettingsModal: Component<SettingsModalProps> = (props) => {
             >
               <div class="settings-page">
                 <header class="mb-5">
-                  <h2 class="settings-page-title">{activePage()?.label}</h2>
+                  <Show
+                    when={activeSection() === "doppel"}
+                    fallback={<h2 class="settings-page-title">{activePage()?.label}</h2>}
+                  >
+                    {/* doppel's page is headed by its face, not its name. */}
+                    <h2 class="settings-page-title" aria-label="doppel">
+                      <DoppelFigure class="size-10 text-foreground" mood="idle" greet="perk" />
+                    </h2>
+                  </Show>
                   <p class="settings-description mt-1.5">{activePage()?.description}</p>
                 </header>
                 <SectionContent section={activeSection()} open={props.open} />

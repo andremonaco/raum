@@ -1,12 +1,15 @@
 /**
- * Settings → doppel, the part that is about one project: what doppel knows
- * about it (to read, add to and take back), what it learned about the user,
- * and whether it is paused there. What the user told or allowed it is not
- * listed: they ask doppel, and tell it to change, in the chat.
+ * doppel, per project, in two places:
  *
- * The project is picked at the top; it starts on the active one. Nothing
- * else is configured here: what doppel should do or leave is written to it
- * in the chat.
+ *   • `DoppelProjectsPanel` — Settings → doppel: every project with a switch
+ *     for whether doppel watches it. A name and a switch, nothing else: how
+ *     hard doppel works on a project is its own business, not shown here.
+ *   • `DoppelProjectKnowledge` — the project's own settings, under doppel:
+ *     what doppel knows about it (to read, add to and take back) and what it
+ *     learned about the user there.
+ *
+ * What the user told or allowed doppel is listed in neither: they ask it,
+ * and tell it to change, in the chat.
  */
 
 import {
@@ -28,7 +31,6 @@ import {
   doppelHydration,
   doppelHydrationLine,
   doppelSkipLabel,
-  doppelTempoLabel,
   doppelView,
   forgetDoppelKnowledge,
   forgetDoppelLesson,
@@ -46,7 +48,7 @@ import {
   doppelReason,
   doppelTry,
 } from "../doppel-parts";
-import { SettingsPanel, ToggleRow } from "./shared";
+import { SettingsPanel } from "./shared";
 
 /** Facts a topic shows in "What it knows" before "show N more". */
 const FACTS_SHOWN = 3;
@@ -295,85 +297,108 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
   );
 };
 
-/** The project part of Settings → doppel. */
-export const DoppelProjectSection: Component = () => {
+/** A project nobody opened this session has no view yet. */
+function loadMissing(slug: string | undefined): void {
+  if (slug && !doppelView(slug)) void refreshDoppel(slug);
+}
+
+/** Settings → doppel: every project, and whether doppel watches it. */
+export const DoppelProjectsPanel: Component = () => {
   const projects = () =>
     projectStore.items.filter((p) => !p.hidden || p.slug === activeProjectSlug());
-  const [picked, setPicked] = createSignal<string | undefined>(activeProjectSlug());
-  const slug = () => (projects().some((p) => p.slug === picked()) ? picked() : projects()[0]?.slug);
-  const view = () => doppelView(slug());
   const [hint, setHint] = createSignal<string | null>(null);
-  // A project nobody opened this session has no view yet.
-  createEffect(() => {
-    const s = slug();
-    if (s && !doppelView(s)) void refreshDoppel(s);
-  });
-  createEffect(() => {
-    slug();
+  createEffect(() => projects().forEach((p) => loadMissing(p.slug)));
+  const watch = (slug: string, on: boolean) => {
     setHint(null);
-  });
-  const pause = (paused: boolean) => {
-    const s = slug();
-    if (!s) return;
-    setHint(null);
-    void setDoppelPaused(s, paused).catch((e: unknown) =>
-      setHint(`Could not ${paused ? "pause" : "resume"} it: ${doppelReason(e)}`),
+    void setDoppelPaused(slug, !on).catch((e: unknown) =>
+      setHint(`Could not ${on ? "resume" : "pause"} it: ${doppelReason(e)}`),
     );
   };
 
   return (
     <Show when={projects().length > 0}>
-      <div class="flex flex-col gap-5" data-testid="doppel-project-section">
-        <div class="flex items-center justify-between gap-3 pt-2">
-          <h2 class="text-sm font-semibold text-foreground">Per project</h2>
-          <select
-            class="settings-control max-w-[60%]"
-            aria-label="Project"
-            data-testid="doppel-project-picker"
-            onChange={(e) => setPicked(e.currentTarget.value)}
-          >
-            <For each={projects()}>
-              {(p) => (
-                <option value={p.slug} selected={p.slug === slug()}>
-                  {p.name}
-                </option>
-              )}
-            </For>
-          </select>
+      <SettingsPanel title="Projects">
+        <div class="settings-list" data-testid="doppel-projects">
+          <For each={projects()}>
+            {(project) => {
+              const view = () => doppelView(project.slug);
+              const on = () => view() !== undefined && !view()!.paused;
+              return (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={on()}
+                  aria-label={`doppel watches ${project.name}`}
+                  disabled={!view()}
+                  class="settings-row settings-toggle w-full text-left enabled:hover:bg-hover disabled:opacity-50"
+                  data-testid="doppel-project-row"
+                  data-project={project.slug}
+                  onClick={() => watch(project.slug, !on())}
+                >
+                  <span class="flex min-w-0 items-center gap-2.5">
+                    <span
+                      class="w-4 shrink-0 text-center font-mono text-[13px] font-semibold"
+                      style={{ color: project.color }}
+                      aria-hidden="true"
+                    >
+                      {project.sigil}
+                    </span>
+                    <span class="settings-row-title min-w-0 truncate font-medium">
+                      {project.name}
+                    </span>
+                  </span>
+                  <span class="settings-switch" aria-hidden="true" />
+                </button>
+              );
+            }}
+          </For>
+          <Show when={hint()}>
+            {(text) => (
+              <div class="settings-row">
+                <p class="text-xs text-foreground" role="status" data-testid="doppel-hint">
+                  {text()}
+                </p>
+              </div>
+            )}
+          </Show>
+          <div class="settings-row">
+            <p class="settings-description">
+              What you ask doppel in the chat runs for a project that is off, too. What it knows
+              about a project is in that project's own settings, under doppel.
+            </p>
+          </div>
         </div>
-        <Show when={hint()}>
-          {(text) => (
-            <p class="text-xs text-foreground" role="status" data-testid="doppel-hint">
-              {text()}
-            </p>
-          )}
-        </Show>
-        <Show
-          when={view()}
-          keyed={false}
-          fallback={
-            <p role="status" class="text-xs text-muted-foreground">
-              Loading this project…
-            </p>
-          }
-        >
-          {(v) => (
-            <>
-              <SettingsPanel title="This project">
-                <div class="settings-list">
-                  <ToggleRow
-                    label="Pause doppel for this project"
-                    description={`It stops looking and checking here until you resume it; what you ask it in the chat still runs. ${doppelTempoLabel(v().tempo)}`}
-                    checked={v().paused}
-                    onChange={pause}
-                  />
-                </div>
-              </SettingsPanel>
-              <ProjectSetup view={v()} onHint={setHint} />
-            </>
-          )}
-        </Show>
-      </div>
+      </SettingsPanel>
     </Show>
+  );
+};
+
+/** The project's settings → doppel: what doppel knows about this project. */
+export const DoppelProjectKnowledge: Component<{ slug: string }> = (props) => {
+  const view = () => doppelView(props.slug);
+  const [hint, setHint] = createSignal<string | null>(null);
+  createEffect(() => loadMissing(props.slug));
+
+  return (
+    <div class="flex flex-col gap-5" data-testid="doppel-project-section">
+      <Show when={hint()}>
+        {(text) => (
+          <p class="text-xs text-foreground" role="status" data-testid="doppel-hint">
+            {text()}
+          </p>
+        )}
+      </Show>
+      <Show
+        when={view()}
+        keyed={false}
+        fallback={
+          <p role="status" class="text-xs text-muted-foreground">
+            Loading this project…
+          </p>
+        }
+      >
+        {(v) => <ProjectSetup view={v()} onHint={setHint} />}
+      </Show>
+    </div>
   );
 };

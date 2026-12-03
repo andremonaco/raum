@@ -1453,9 +1453,9 @@ describe("<DoppelChat> header and footer", () => {
         costTodayUsd: 0.03,
       }),
     );
-    const usage = screen.getByTestId("doppel-usage");
     // Only what it used, not how often it looked.
-    expect(usage.textContent).toBe("$0.03 today");
+    expect(screen.getByTestId("doppel-usage").textContent).toBe("$0.03 today");
+    const usage = screen.getByTestId("doppel-usage").closest("button")!;
     // When it last looked, on what, and why it works as much as it does.
     expect(usage.getAttribute("title")).toContain("first check after your next finished turn");
     expect(usage.getAttribute("title")).toContain("claude-haiku-5-5");
@@ -1498,71 +1498,37 @@ describe("<DoppelChat> header and footer", () => {
     expect(screen.getByTestId("doppel-usage").textContent).toBe("no usage yet today");
   });
 
-  it("checks the project now from its menu, and says why it could not", async () => {
-    let refuse: (reason: string) => void = () => {};
-    invoke.mockImplementation((cmd: unknown) =>
-      cmd === "doppel_run_now"
-        ? new Promise((_, reject) => (refuse = reject))
-        : Promise.resolve(null),
-    );
-    chat();
-    await choose(screen.getByLabelText("doppel options"), "Check Project now");
-    expect(called("doppel_run_now")).toEqual([{ projectSlug: "p" }]);
-    expect(screen.getByTestId("doppel-hint").textContent).toContain("Checking…");
-    refuse("daily_cap");
-    await waitFor(() =>
-      expect(screen.getByTestId("doppel-hint").textContent).toContain(
-        "today's runs for this project are used up",
-      ),
-    );
+  it("draws how much of the budget is used as a bar, and none without a budget or a plan", () => {
+    const meter = () => screen.getByTestId("doppel-usage-meter");
+    const filled = () => (meter().firstElementChild as HTMLElement).style.width;
+    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 1.25 }));
+    expect([filled(), meter().dataset.level]).toEqual(["25%", "ok"]);
+    cleanup();
+    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 4.4, pace: "low" }));
+    expect([filled(), meter().dataset.level]).toEqual(["88%", "warn"]);
+    cleanup();
+    // Never wider than the bar.
+    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 7, budgetSpent: true }));
+    expect([filled(), meter().dataset.level]).toEqual(["100%", "over"]);
+    cleanup();
+    chat(view({ planUsedPercent: 43 }));
+    expect([filled(), meter().dataset.level]).toEqual(["43%", "ok"]);
+    cleanup();
+    chat(view({ planUsedPercent: 91, backingOff: true }));
+    expect([filled(), meter().dataset.level]).toEqual(["91%", "warn"]);
+    cleanup();
+    chat(view({ tokensToday: 42_000 }));
+    expect(screen.queryByTestId("doppel-usage-meter")).toBeNull();
   });
 
-  it("says a check was held back to save the rest of the budget", async () => {
-    invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_run_now") throw "saving_budget";
-      return null;
-    });
-    chat();
-    await choose(screen.getByLabelText("doppel options"), "Check Project now");
-    await waitFor(() =>
-      expect(screen.getByTestId("doppel-hint").textContent).toContain(
-        "saving what is left of your budget",
-      ),
-    );
-  });
-
-  it("clears “Checking…” once the check started", async () => {
-    chat();
-    await choose(screen.getByLabelText("doppel options"), "Check Project now");
-    await waitFor(() => expect(screen.queryByTestId("doppel-hint")).toBeNull());
-    expect(called("doppel_run_now")).toHaveLength(1);
-  });
-
-  it("does not offer a check while one runs", async () => {
-    chat(view({ running: true }));
-    await fireEvent.keyDown(screen.getByLabelText("doppel options"), { key: "Enter" });
-    const check = (await screen.findByText("Check Project now")).closest('[role="menuitem"]')!;
-    expect(check.getAttribute("aria-disabled")).toBe("true");
-    await fireEvent.keyDown(check, { key: "Enter" });
-    expect(called("doppel_run_now")).toHaveLength(0);
-  });
-
-  it("opens Settings → doppel from its menu", async () => {
+  it("has one button in its header: the gear to Settings → doppel", async () => {
     openDoppelInbox();
     chat();
+    expect(screen.queryByLabelText("doppel options")).toBeNull();
     const opened = await settingsOpened(() =>
-      choose(screen.getByLabelText("doppel options"), "doppel settings"),
+      fireEvent.click(screen.getByLabelText("doppel settings")),
     );
     expect(opened).toEqual([{ section: "doppel" }]);
-    expect(doppelInbox().open).toBe(false);
-  });
-
-  it("lists the app's own actions in its menu, and steps aside for them", async () => {
-    const onSelect = vi.fn();
-    openDoppelInbox();
-    chat(view(), { actions: [{ label: "Keyboard shortcuts", onSelect }] });
-    await choose(screen.getByLabelText("doppel options"), "Keyboard shortcuts");
-    expect(onSelect).toHaveBeenCalledTimes(1);
     expect(doppelInbox().open).toBe(false);
   });
 });

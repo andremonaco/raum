@@ -266,7 +266,6 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
                       project={inboxOf()!.project}
                       others={watched().filter((w) => w.project.slug !== inboxOf()!.project.slug)}
                       focusComposer={doppelInbox().focusComposer}
-                      actions={props.actions}
                     />
                   </Suspense>
                 )}
