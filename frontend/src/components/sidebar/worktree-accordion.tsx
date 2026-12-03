@@ -245,12 +245,8 @@ const ProjectAccordion: Component<{
                 projectSlug={slug()}
                 worktree={target}
                 onClose={closeDeleteTarget}
-                onDeleted={() => {
-                  pruneWorktreeStatus(target.path);
-                  // Replaced in place: clearing first would empty the list
-                  // (and unmount every row) for the length of the fetch.
-                  void refreshWorktreeList(slug());
-                }}
+                // The modal re-lists the project itself (`relistWorktrees`).
+                onDeleted={() => pruneWorktreeStatus(target.path)}
               />
             </Suspense>
           );
@@ -265,9 +261,8 @@ const ProjectAccordion: Component<{
               projectSlug={slug()}
               worktree={wt()}
               onClose={closeMergeTarget}
-              onMerged={() => {
-                void refreshWorktreeList(slug());
-              }}
+              // The modal re-lists the project itself (`relistWorktrees`).
+              onMerged={() => undefined}
             />
           </Suspense>
         )}

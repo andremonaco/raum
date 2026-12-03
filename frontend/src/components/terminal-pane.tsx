@@ -667,9 +667,13 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     ): void => {
       if (!targetSessionId || disposed) return;
       // This attach supersedes a `reattach-in-flight` retry still pending.
+      // A retry's own call clears the timer before it gets here, so a timer
+      // still set means a new attach (a Reconnect) took over: it starts its
+      // own retry budget instead of inheriting the one nearly spent.
       if (reattachInFlightTimer !== null) {
         clearTimeout(reattachInFlightTimer);
         reattachInFlightTimer = null;
+        reattachInFlightRetries = 0;
       }
       // Mark as spawned synchronously so a retrigger doesn't race into
       // trySpawn while we're still negotiating with the backend.

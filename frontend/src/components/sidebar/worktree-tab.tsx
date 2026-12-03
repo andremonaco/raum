@@ -44,7 +44,7 @@ import {
   releasePrStream,
   retainPrStream,
 } from "../../stores/githubStore";
-import { gateBlocker, gateForPath } from "../../stores/reviewGateStore";
+import { gateBlocker, gateForPath, gateForPr } from "../../stores/reviewGateStore";
 import { harnessCountsForWorktree } from "../../stores/terminalStore";
 import { prChipLabel, prNumberClass, prSummaryLines } from "../../lib/prChip";
 import { createCountUp } from "../../lib/createCountUp";
@@ -110,8 +110,11 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   const gateChip = createMemo(() => {
     const pr = pullRequest();
     if (!pr) return "";
-    const gate = gateForPath(props.worktree.path, pr.number);
-    if (gateBlocker(pr, gate) === null) return "";
+    const record = gateForPath(props.worktree.path, pr.number);
+    if (gateBlocker(pr, record) === null) return "";
+    // The part of the record that answers for the PR's current head: a
+    // verdict about an earlier push is not this head's failure.
+    const gate = gateForPr(pr, record);
     return !gate || gate.status === "running" ? "reviewing" : "gate \u2717";
   });
 

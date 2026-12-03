@@ -419,9 +419,15 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
   // of showing the one before. Keyed by slug, so another project always gets
   // a fresh panel, while the panel's props keep reading `inboxOf()`, which is
   // never empty once set, as the panel is torn down.
+  // Opened on every project (a toast or banner about another one), the inbox
+  // shows the last project it had while the active one has no view: that
+  // view may never arrive (`doppel_get` answered nothing), and "Loading" would
+  // then never end.
   const inboxSlug = () => {
     const w = inboxOf();
-    return w && w.project.slug === activeProjectSlug() ? w.project.slug : undefined;
+    if (!w) return undefined;
+    if (w.project.slug === activeProjectSlug()) return w.project.slug;
+    return doppelInbox().scope === "all" && !active() ? w.project.slug : undefined;
   };
   const overview = createMemo(() => {
     const list = watched();
