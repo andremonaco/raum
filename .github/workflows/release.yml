@@ -45,8 +45,11 @@ jobs:
   # git history directly and opens the bump PR from there.
   release:
     name: release-plz tag + GH release
-    # A dry run never tags or creates a release.
-    if: ${{ !inputs.dry_run }}
+    # A dry run never tags or creates a release, and neither does a run on
+    # any branch but main: a hand-started run of the release PR's branch
+    # with the dry_run box left unchecked would otherwise tag and publish
+    # that unmerged branch.
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -55,13 +58,15 @@ jobs:
       released: ${{ steps.release-plz.outputs.releases_created }}
       releases: ${{ steps.release-plz.outputs.releases }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (2026-11-15)
+        with:
+          toolchain: stable
       - id: release-plz
-        uses: release-plz/action@v0.5
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
         with:
           command: release
         env:
@@ -118,7 +123,7 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Check out the commit release-plz tagged, not the branch HEAD,
           # so the bundler sees the version strings that were released. A
@@ -137,11 +142,12 @@ jobs:
           sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
           xcodebuild -version
           swift --version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (2026-11-15)
         with:
+          toolchain: stable
           targets: ${{ matrix.target.triple }}
-      - uses: Swatinem/rust-cache@v2
-      - uses: oven-sh/setup-bun@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: install frontend
         working-directory: frontend
         run: bun install --frozen-lockfile
@@ -159,7 +165,7 @@ jobs:
       # This cache: SwiftPM's dependency state only (the MSDisplayLink
       # checkout). Ghostty is built from source below, not cached.
       - name: cache SwiftPM dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
@@ -224,7 +230,7 @@ jobs:
       # after the build, before the steps below could check the bundle. They
       # verify it, notarize the DMG and then upload, with tauri-action's
       # asset names.
-      - uses: tauri-apps/tauri-action@v0.6.2
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           # macOS Developer ID signing + notarization via the App Store
           # Connect API key path. APPLE_API_KEY_PATH is set by the
@@ -274,9 +280,9 @@ jobs:
             || { echo "::error::Contents/Resources/THIRD-PARTY-NOTICES is missing or empty" >&2; exit 1; }
           cmp -s "$notices" native/RaumTerm/.build/bundle/THIRD-PARTY-NOTICES \
             || { echo "::error::raum.app's THIRD-PARTY-NOTICES differs from the staged file" >&2; exit 1; }
-          grep -Fxq "Rust crates ($TRIPLE)" "$notices" \
+          { grep -Fxq "Rust crates ($TRIPLE)" "$notices" \
             && grep -Fxq 'Frontend packages and assets' "$notices" \
-            && grep -Fq 'JetBrains Mono webfonts — OFL-1.1' "$notices" \
+            && grep -Fq 'JetBrains Mono webfonts — OFL-1.1' "$notices"; } \
             || { echo "::error::THIRD-PARTY-NOTICES is missing Rust or frontend notices" >&2; exit 1; }
           python3 -I -B - "$notices" native/ghostty/.build/libghostty-spm/THIRD-PARTY-NOTICES.json native/ghostty/licenses <<'PY'
           import json, os, sys
@@ -392,7 +398,7 @@ jobs:
 
       - name: hand the assets to the upload job
         if: ${{ !inputs.dry_run }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: raum-release-${{ matrix.target.name }}
           path: ${{ env.ASSETS_DIR }}
@@ -401,7 +407,7 @@ jobs:
 
       - name: keep the dry-run DMG
         if: ${{ inputs.dry_run }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: raum-dry-run-${{ matrix.target.name }}
           path: target/${{ matrix.target.triple }}/release/bundle/dmg/*.dmg
@@ -438,7 +444,7 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: raum-release-*
           path: assets
@@ -601,14 +607,14 @@ jobs:
       # path with the tap token configured).
       - name: checkout raum at release tag
         if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ steps.tag.outputs.tag }}
           persist-credentials: false
 
       - name: checkout tap
         if: steps.gate.outputs.run == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: andremonaco/homebrew-raum
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}

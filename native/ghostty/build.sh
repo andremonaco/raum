@@ -183,7 +183,8 @@ python3 -I -B "$here/check-framedata.py" "$src/ghostty/src/build/framegen" >> "$
 git -C "$src/ghostty" apply "$here/optional-libintl.patch" >> "$log" 2>&1 \
   || fail "the optional-libintl patch does not apply to Ghostty $GHOSTTY_COMMIT (see $log)"
 
-export PATH="$(dirname "$zig"):$PATH"
+zig_bin="$(dirname "$zig")"
+export PATH="$zig_bin:$PATH"
 unset ZIG_LIB_DIR ZIG_LOCAL_CACHE_DIR
 # Zig's global cache starts empty every build: Zig hashes a dependency only
 # when it fetches it and trusts a p/<hash> directory that already exists, so
@@ -224,6 +225,8 @@ lib="$stage/BinaryTarget/GhosttyKit.xcframework/macos-arm64_x86_64/libghostty.a"
 # Third-party notices from the pinned sources' licence files, for exactly
 # what this library compiles and embeds (notices.py; notices.json claims
 # every component). `native:stage` completes them for raum.app.
+# notices.py reads all of $log before it prints anything that is appended to it.
+# shellcheck disable=SC2094
 python3 -I -B "$here/notices.py" ghostty --manifest "$here/notices.json" --licenses "$here/licenses" \
   --pins "$here/pins.env" --log "$log" --archive "$lib" --ghostty "$src/ghostty" --spm "$spm" \
   --packages "$ZIG_GLOBAL_CACHE_DIR/p" --ignore "$work/cache" \

@@ -1,0 +1,6 @@
+# shellcheck (task lint:sh, the prek hook, and actionlint's run: checks).
+# Follow `# shellcheck source=<file>` directives next to the script, so the
+# sourced pins (native/ghostty/pins.env, scripts/lint-tools.env) are checked
+# and their variables count as assigned.
+external-sources=true
+source-path=SCRIPTDIR

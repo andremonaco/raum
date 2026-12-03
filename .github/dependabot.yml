@@ -1,0 +1,16 @@
+# Every action in .github/workflows/ is pinned to a full commit SHA with its
+# version as a trailing comment. Dependabot moves those pins (SHA and comment)
+# once a month, all in one pull request. Cargo and bun dependencies are not
+# managed here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: chore(ci)

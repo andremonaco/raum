@@ -27,7 +27,7 @@ jobs:
     # picks it up from there.
     if: ${{ !startsWith(github.event.head_commit.message, 'chore(release):') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           # Use a non-default token so the PR-opening push triggers CI
@@ -39,7 +39,9 @@ jobs:
 
       # Needed solely so `cargo update -p raum` can rewrite Cargo.lock
       # after the version bump. No compilation happens in this workflow.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable (2026-11-15)
+        with:
+          toolchain: stable
 
       - name: compute bump
         id: bump
@@ -56,16 +58,18 @@ jobs:
             baseline_version="${last_tag#v}"
           fi
           current_version=$(awk -F'"' '/^version = / { print $2; exit }' src-tauri/Cargo.toml)
-          echo "current_version=${current_version}" >> "$GITHUB_OUTPUT"
-          echo "baseline_version=${baseline_version}" >> "$GITHUB_OUTPUT"
-          echo "last_tag=${last_tag}" >> "$GITHUB_OUTPUT"
+          {
+            echo "current_version=${current_version}"
+            echo "baseline_version=${baseline_version}"
+            echo "last_tag=${last_tag}"
+          } >> "$GITHUB_OUTPUT"
 
           # Classify commits since the last tag. The regex matches the
           # conventional-commits subject prefix; `!:` or `BREAKING
           # CHANGE:` in the body escalates to a major bump.
           commits=$(git log "${last_tag}..HEAD" --pretty=format:'%H%x09%s%x09%b%x1e')
           bump="none"
-          while IFS=$'\t' read -r -d $'\x1e' hash subject body; do
+          while IFS=$'\t' read -r -d $'\x1e' _hash subject body; do
             [ -z "$subject" ] && continue
             if echo "$subject" | grep -Eq '^(feat|fix|perf|revert)(\([^)]+\))?!:'; then
               bump="major"; break
@@ -131,7 +135,7 @@ jobs:
           added=""
           fixed=""
           other=""
-          while IFS=$'\t' read -r hash subject; do
+          while IFS=$'\t' read -r _hash subject; do
             [ -z "$subject" ] && continue
             line="- ${subject}"
             if echo "$subject" | grep -Eq '^feat(\([^)]+\))?!?:'; then
@@ -208,8 +212,10 @@ jobs:
           git push origin "${branch}" --force
 
           body=$(mktemp)
+          # The backticks are Markdown for the pull request body.
+          # shellcheck disable=SC2016
           {
-            printf '## Release PR\n\nBumps \`raum\` from \`%s\` to \`v%s\` (%s bump).\n\n' \
+            printf '## Release PR\n\nBumps `raum` from `%s` to `v%s` (%s bump).\n\n' \
               "${LAST_TAG}" "${NEXT_VERSION}" "${BUMP}"
             printf 'Merge to cut the release — this triggers `release.yml` which tags `v%s`, runs the build matrix, publishes the draft GH release, and bumps the Homebrew cask.\n\n' "${NEXT_VERSION}"
             printf 'Auto-generated from conventional commits since `%s`. Edit the version in `src-tauri/Cargo.toml` before merging if a narrower bump is desired — the push will reset the branch on next main push.\n' "${LAST_TAG}"

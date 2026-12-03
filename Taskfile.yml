@@ -48,6 +48,7 @@ tasks:
     env:
       RAUM_INSTANCE: dev
     cmds:
+      - task: target:prune
       # The dev app loads the library from the package's build output.
       - task: native:build
       - cargo tauri dev --config tauri.dev.conf.json
@@ -141,6 +142,20 @@ tasks:
     desc: Taplo format check (TOML files)
     cmd: taplo format --check
 
+  # shellcheck and actionlint are pinned in scripts/lint-tools.env and fetched
+  # (checksum-verified) into scripts/.build/lint-tools on first use.
+  lint:tools:
+    desc: Fetch the pinned shellcheck and actionlint (scripts/lint-tools.env, checksum-verified) into scripts/.build/lint-tools
+    cmd: bash scripts/lint-tools.sh install
+
+  lint:sh:
+    desc: shellcheck the build and helper scripts (native/ghostty/*.sh, scripts/**/*.sh)
+    cmd: bash scripts/lint-tools.sh run shellcheck native/ghostty/*.sh scripts/*.sh scripts/icon/*.sh
+
+  lint:actions:
+    desc: actionlint the GitHub workflows (.github/workflows/, with shellcheck on their run blocks)
+    cmd: bash scripts/lint-tools.sh run actionlint
+
   typos:
     desc: Spell check (all files)
     cmd: typos
@@ -154,13 +169,15 @@ tasks:
     cmd: cargo deny check
 
   check:all:
-    desc: Run every static check — typecheck, cargo check, clippy, lint, toml, typos, deps
+    desc: Run every static check — typecheck, cargo check, clippy, lint, toml, shell scripts, workflows, typos, deps
     cmds:
       - task: typecheck
       - task: check
       - task: clippy
       - task: lint
       - task: lint:toml
+      - task: lint:sh
+      - task: lint:actions
       - task: typos
       - task: deps:unused
 
@@ -190,7 +207,9 @@ tasks:
     desc: Run Rust tests (all workspace crates)
     env:
       CARGO_TARGET_DIR: target/test
-    cmd: cargo test --workspace --locked
+    cmds:
+      - task: target:prune
+      - cargo test --workspace --locked
 
   test:all:
     desc: Run frontend and Rust tests, and the native library's Swift tests
@@ -446,9 +465,14 @@ tasks:
     desc: Remove frontend/dist only
     cmd: rm -rf frontend/dist
 
+  target:prune:
+    desc: Delete the object files rebuilds leave behind in target/**/debug/deps (no rebuild; runs before `dev` and `test:rust`)
+    cmd: scripts/prune-stale-objects.sh
+
   target:sweep:
     desc: Prune stale artifacts from target/{debug,test,release} without forcing a full rebuild (requires cargo-sweep)
     cmds:
+      - task: target:prune
       - echo "Sweeping target/debug (keeping last 14 days)..."
       - CARGO_TARGET_DIR=target/debug cargo sweep --time 14
       - echo "Sweeping target/test (dropping non-current toolchains)..."

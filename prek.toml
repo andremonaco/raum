@@ -54,6 +54,26 @@ language = "system"
 files = "\\.toml$"
 
 # ---------------------------------------------------------------------------
+# Shell scripts and GitHub workflows. shellcheck and actionlint are the
+# exception to "managed globally": pinned in scripts/lint-tools.env and fetched
+# checksum-verified into scripts/.build/lint-tools on first use.
+# ---------------------------------------------------------------------------
+
+[[repos.hooks]]
+id = "shellcheck"
+name = "shellcheck"
+entry = "bash scripts/lint-tools.sh run shellcheck"
+language = "system"
+files = "^(native/ghostty|scripts)/.*\\.sh$"
+
+[[repos.hooks]]
+id = "actionlint"
+name = "actionlint"
+entry = "bash scripts/lint-tools.sh run actionlint"
+language = "system"
+files = "^\\.github/workflows/.*\\.ya?ml$"
+
+# ---------------------------------------------------------------------------
 # Spelling (everything)
 # ---------------------------------------------------------------------------
 

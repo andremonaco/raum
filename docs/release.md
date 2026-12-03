@@ -147,6 +147,13 @@ at the end of the job. `tauri-action` itself still runs the cargo and
 frontend builds in the step that holds the signing secrets; separating
 those needs a build-unsigned, sign-elsewhere pipeline (not done).
 
+**Pinned actions.** Every action in `.github/workflows/` is pinned to a full
+commit SHA with its version as a trailing comment
+(`uses: actions/checkout@<sha> # v4.4.0`), and the tools the workflows
+download (Task, prek) are pinned by version and sha256. Never go back to a tag
+or branch ref; `.github/dependabot.yml` moves the action pins once a month in
+one `chore(ci)` pull request.
+
 `task build` builds the same bundle locally (without a Developer ID
 signature unless `APPLE_SIGNING_IDENTITY` is set).
 
@@ -255,6 +262,9 @@ uploads and publishes nothing. The two notarized DMGs are kept as workflow
 artifacts (`raum-dry-run-macos-arm64`, `raum-dry-run-macos-x86_64`) for
 seven days: run the smoke test below on them. The version in their names is
 the branch's `src-tauri/Cargo.toml` version.
+
+A run started by hand without **dry_run** releases only from `main`; on any
+other branch it does nothing.
 
 ### Files updated per release
 
