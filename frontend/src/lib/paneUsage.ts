@@ -21,25 +21,20 @@ import {
 /** Context fill at which the chip turns to a warning. */
 const CONTEXT_WARN_PERCENT = 85;
 
+/** One line: what the session used, and what that is of the plan (on a
+ *  subscription) or what it cost. */
 function usageTitle(chat: ChatUsage, mode: BillingMode | undefined): string {
   const t = chat.totals;
-  const lines = [
-    `Session usage${chat.model ? ` · ${chat.model}` : ""}`,
-    `${formatTokens(t.freshTokens)} tokens (${formatTokens(t.totalTokens)} incl. cache reads), ${t.calls} calls`,
-  ];
-  if (t.costUsd > 0 || t.unpricedTokens < t.totalTokens) {
-    lines.push(
-      `${costPrefix(t)}${formatUsd(t.costUsd)}${t.costEstimated ? " at API list prices" : ""}`,
-    );
+  const parts = [`${formatTokens(t.freshTokens)} tokens`];
+  const share = mode === "subscription" || mode === "credits" ? chat.planShare[0] : undefined;
+  if (share) {
+    const [label, pct] = share;
+    const percent = pct < 1 ? "<1%" : formatPercent(pct);
+    parts.push(`${percent} of ${label === "spend" ? "the spend limit" : `the ${label} plan`}`);
+  } else if (t.costUsd > 0) {
+    parts.push(`${costPrefix(t)}${formatUsd(t.costUsd)}`);
   }
-  if (mode === "subscription" || mode === "credits") {
-    for (const [label, pct] of chat.planShare) {
-      const percent = pct < 1 ? "<1%" : formatPercent(pct);
-      const window = label === "spend" ? "spend limit" : `${label} plan window`;
-      lines.push(`${percent} of the ${window} (estimated)`);
-    }
-  }
-  return lines.join("\n");
+  return parts.join(" · ");
 }
 
 interface PaneUsageIndicator {
@@ -64,15 +59,13 @@ export function paneUsage(report: UsageReport | null, sessionId: string): PaneUs
     context: {
       percent: context?.usedPercent,
       tooltip: context
-        ? `Context window: ${formatPercent(context.usedPercent)} used (${formatTokens(context.usedTokens)} of ${formatTokens(context.windowTokens)} tokens)${
-            context.estimated ? "\nEstimated from the model's context window" : ""
-          }`
-        : "Context window size unavailable",
+        ? `${formatTokens(context.usedTokens)} of ${formatTokens(context.windowTokens)} tokens`
+        : "Context size unavailable",
       warning: (context?.usedPercent ?? 0) >= CONTEXT_WARN_PERCENT,
     },
     consumption: {
       percent: share?.[1],
-      tooltip: hasConsumption ? usageTitle(chat, mode) : "Session usage unavailable",
+      tooltip: hasConsumption ? usageTitle(chat, mode) : "Usage unavailable",
     },
   };
 }

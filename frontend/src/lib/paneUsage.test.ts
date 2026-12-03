@@ -39,9 +39,9 @@ describe("native pane usage", () => {
       "raum-1",
     );
     expect(usage?.context).toMatchObject({ percent: 5.79, warning: false });
-    expect(usage?.context.tooltip).toContain("5% used");
+    expect(usage?.context.tooltip).toBe("58k of 1.0M tokens");
     expect(usage?.consumption.percent).toBe(3.96);
-    expect(usage?.consumption.tooltip).toContain("3% of the 7d plan window (estimated)");
+    expect(usage?.consumption.tooltip).toMatch(/^\S+ tokens · 3% of the 7d plan$/);
   });
 
   it("shows dollars for an API chat, marks an estimated context, warns when nearly full", () => {
@@ -62,9 +62,9 @@ describe("native pane usage", () => {
       "raum-1",
     );
     expect(usage?.context).toMatchObject({ percent: 90, warning: true });
-    expect(usage?.context.tooltip).toContain("Estimated from the model");
+    expect(usage?.context.tooltip).toBe("900k of 1.0M tokens");
     expect(usage?.consumption.percent).toBeUndefined();
-    expect(usage?.consumption.tooltip).toContain("≈$76.83");
+    expect(usage?.consumption.tooltip).toMatch(/^\S+ tokens · ≈\$76\.83$/);
   });
 
   it("shows measured Codex context and estimated share of a credits limit", () => {
@@ -87,9 +87,9 @@ describe("native pane usage", () => {
       "raum-1",
     );
     expect(usage?.context.percent).toBe(4);
-    expect(usage?.context.tooltip).toContain("4% used");
+    expect(usage?.context.tooltip).toBe("19k of 475k tokens");
     expect(usage?.consumption.percent).toBe(0.5);
-    expect(usage?.consumption.tooltip).toContain("<1% of the spend limit (estimated)");
+    expect(usage?.consumption.tooltip).toMatch(/^\S+ tokens · <1% of the spend limit$/);
   });
 
   it("shows OpenCode totals and marks missing context data", () => {
@@ -105,10 +105,9 @@ describe("native pane usage", () => {
       "raum-1",
     );
     expect(usage?.context.percent).toBeUndefined();
-    expect(usage?.context.tooltip).toBe("Context window size unavailable");
+    expect(usage?.context.tooltip).toBe("Context size unavailable");
     expect(usage?.consumption.percent).toBeUndefined();
-    expect(usage?.consumption.tooltip).toContain("8.0k tokens");
-    expect(usage?.consumption.tooltip).toContain("$0.15");
+    expect(usage?.consumption.tooltip).toBe("8.0k tokens · $0.15");
   });
 
   it("renders nothing for a pane without usage", () => {
