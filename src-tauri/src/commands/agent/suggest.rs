@@ -21,6 +21,7 @@ use std::sync::{Mutex, PoisonError};
 
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::agent_state::{extract_harness_session_id, extract_last_assistant_message};
+use raum_core::provenance::PromptAuthor;
 use raum_core::review::{ConversationMessage, ConversationRole, read_opencode_conversation};
 use raum_core::suggested_commands::{self, SuggestedCommand, needs_terminal};
 use serde::Serialize;
@@ -361,6 +362,17 @@ pub async fn agent_run_suggested(
         ensure_agent_ready(&state, &session_id)?;
         let (kind, _) = agent_target(&state, &session_id)?;
         let (dir, launch) = agent_script(&commands)?;
+        // Typed after a `!`; a harness may report it with or without one.
+        // The invocation names a fresh script, so the record that goes
+        // unused can never match anything else.
+        for text in [launch.clone(), format!("!{launch}")] {
+            prompt_delivery::record_delivery(
+                &state.deliveries,
+                &session_id,
+                PromptAuthor::Raum,
+                &text,
+            );
+        }
         prompt_delivery::deliver_shell_escape(&state.tmux, &session_id, kind, &launch, || {
             ensure_agent_ready(&state, &session_id)
         })?;
@@ -429,6 +441,12 @@ pub async fn agent_send_shell_output(
         let tag = prompt_delivery::delivery_tag();
         let line = describe_commands(&run.request().commands);
         let message = output_message(&tag, &line, &output, run.exit_code()?);
+        prompt_delivery::record_delivery(
+            &state.deliveries,
+            &agent_session_id,
+            PromptAuthor::Raum,
+            &message,
+        );
         prompt_delivery::deliver_to_agent(
             &state.tmux,
             &agent_session_id,

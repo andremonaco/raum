@@ -1276,6 +1276,9 @@ export async function startDoppelItem(args: {
         projectSlug: args.slug,
         worktreeId: args.item.worktree || args.rootPath,
         initialPrompt: doppelLaunchPrompt(args.item),
+        // raum records it as doppel's launch prompt, so it is not taken
+        // for the developer's typing.
+        promptAuthor: "doppel",
       },
     }),
   );

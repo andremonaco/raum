@@ -20,6 +20,8 @@ use std::collections::HashSet;
 
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::config::TrackedSession;
+use raum_core::paths;
+use raum_core::provenance::{Deliveries, PromptAuthor};
 use raum_core::review::{read_conversation_from_disk, read_opencode_conversation};
 use raum_core::session_ref::{
     SessionRef, Window, compose_message, kind_label, reference_text, render_markdown,
@@ -238,6 +240,20 @@ fn send(args: &[String]) -> Result<(), CliError> {
         _ => Channel::TmuxPaste,
     };
 
+    // Recorded before it goes in, so the prompt it becomes is known to be
+    // this agent's message, not the user's typing. Without the record the
+    // message still goes; it is then of unknown origin.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    if let Err(e) = Deliveries::new(&paths::config_root()).expect(
+        &target.session_id,
+        PromptAuthor::Agent,
+        &message,
+        now_ms,
+    ) {
+        eprintln!("raum session: could not record the delivery ({e}); sending anyway");
+    }
     prompt_delivery::deliver(
         &tmux,
         &target.session_id,
@@ -475,6 +491,7 @@ mod tests {
             last_state_acked: false,
             last_prompt_text: None,
             last_prompt_at_unix_ms: None,
+            last_prompt_author: None,
             harness_session_id: harness_id.map(str::to_string),
         }
     }

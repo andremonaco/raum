@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use raum_core::AgentKind;
 use raum_core::harness::ModelOverride;
+use raum_core::provenance::PromptAuthor;
 use raum_tmux::{ControlBridgeHandle, PaneContext};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
@@ -89,6 +90,11 @@ pub struct SpawnArgs {
     /// passes this for user-driven spawns.
     #[serde(default)]
     pub initial_prompt: Option<String>,
+    /// Who wrote `initial_prompt`: `doppel` for a card's launch, otherwise
+    /// raum (a commit or review brief). Nothing the frontend sends makes it
+    /// the developer's typing.
+    #[serde(default)]
+    pub prompt_author: Option<PromptAuthor>,
     /// Optional one-shot model + effort override layered on top of the
     /// user's global `extra_flags`. Only set by the cross-review picker.
     /// User-pinned conflicting flags in `extra_flags` win.

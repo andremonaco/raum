@@ -8,6 +8,7 @@ use toml::Value;
 
 use crate::agent::{AgentKind, AgentState};
 use crate::harness::launch::ModelOverride;
+use crate::provenance::PromptAuthor;
 use crate::usage::UsageConfig;
 
 pub const DEFAULT_PATH_PATTERN: &str = "{parent-dir}/{base-folder}-worktrees/{branch-slug}";
@@ -1781,6 +1782,10 @@ pub struct TrackedSession {
     pub last_prompt_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt_at_unix_ms: Option<u64>,
+    /// Who wrote that prompt (`crate::provenance`). Missing on rows
+    /// written before authors were recorded, which reads as unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_author: Option<PromptAuthor>,
     /// The harness's *own* session id (Claude Code / Codex UUID),
     /// captured from the hook payload on the first `UserPromptSubmit`
     /// event. Persisted so post-restart pane overlays can disambiguate
@@ -2586,6 +2591,7 @@ mod tests {
                 last_state_acked: false,
                 last_prompt_text: None,
                 last_prompt_at_unix_ms: None,
+                last_prompt_author: None,
                 harness_session_id: None,
             }],
         };

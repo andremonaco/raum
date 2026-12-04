@@ -50,7 +50,7 @@ import { applyAgentStateToTerminal, isHarnessKind, terminalStore } from "../stor
 import { RaumCobweb } from "./icons/raum-cobweb";
 import { copySessionReference, writePendingText } from "../lib/sessionReference";
 import { type AgentState, seedAcknowledged, updateSessionState } from "../stores/agentStore";
-import { isTabAlive, placedSessionIds } from "../stores/runtimeLayoutStore";
+import { isTabAlive, placedSessionIds, type PromptAuthor } from "../stores/runtimeLayoutStore";
 import { type AttachPriority, acquireAttachSlot } from "../lib/attachScheduler";
 import { markBoot, registerPersistedPane, settlePersistedPane } from "../lib/bootTiming";
 import { attachPaneEvents, observePaneBox } from "../lib/paneEvents";
@@ -109,6 +109,9 @@ export interface TerminalPaneProps {
    *  first spawn. Used by the cross-harness review feature; ignored when the
    *  pane is reattaching to an existing session. */
   initialPrompt?: string;
+  /** Who wrote `initialPrompt` (`doppel` for a card's launch); forwarded as
+   *  `prompt_author`. Absent: raum. */
+  promptAuthor?: PromptAuthor;
   /** Optional one-shot model + effort override forwarded to `terminal_spawn`
    *  on first spawn. Used by the cross-harness review picker; ignored on
    *  reattach. */
@@ -177,6 +180,9 @@ interface SpawnArgs {
   /** Optional initial prompt appended to the harness launch command (cross-
    *  harness review feature). Backend ignores when undefined. */
   initial_prompt?: string;
+  /** Who wrote `initial_prompt`; the backend records it before the harness
+   *  starts. */
+  prompt_author?: PromptAuthor;
   /** Optional one-shot model + effort override (cross-harness review picker).
    *  Backend ignores when undefined; user-pinned conflicting flags in
    *  `extra_flags` win. */
@@ -976,6 +982,7 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
           cwd: props.cwd,
           ...sizeArgs(),
           initial_prompt: props.initialPrompt,
+          prompt_author: props.promptAuthor,
           model_override: props.modelOverride,
           initial_run: props.initialRun,
         };

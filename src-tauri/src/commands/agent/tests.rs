@@ -8,7 +8,7 @@ use super::persistence::seed_session_activity_for_persisted_state;
 use super::registry::AgentRegistry;
 use super::runtime::{
     agent_kind_from_wire, build_permission_notification_event, codex_notify_thread_id,
-    unverified_turn_end_applies,
+    settle_prompt_author, unverified_turn_end_applies,
 };
 
 /// A Codex turn end raum cannot tie to the pane's thread (its rollout lives
@@ -297,6 +297,61 @@ fn known_session_with_harness_mismatch_does_not_broadcast() {
             "{sid} must be untouched",
         );
     }
+}
+
+/// A re-arm after an unanswered permission request is not the developer
+/// pressing Enter: the next prompt stays unknown.
+#[test]
+fn the_permission_re_arm_is_not_the_developer_typing() {
+    use raum_core::provenance::PromptAuthor;
+    let mut r = AgentRegistry::with_defaults();
+    r.register_machine(AgentStateMachine::new(
+        SessionId::new("raum-live"),
+        AgentKind::ClaudeCode,
+    ));
+    assert!(r.arm_activity_for_permission_expiry(AgentKind::ClaudeCode, Some("raum-live")));
+    assert!(r.arm_activity_for_submit("raum-live"));
+    let update = r
+        .record_user_prompt("raum-live", "go on".into(), 1)
+        .unwrap();
+    assert_eq!(update.author, PromptAuthor::Unknown);
+    assert!(r.note_developer_enter("raum-live"));
+    let update = r
+        .record_user_prompt("raum-live", "go on".into(), 2)
+        .unwrap();
+    assert_eq!(update.author, PromptAuthor::Typed);
+    assert!(!r.note_developer_enter("raum-missing"));
+}
+
+/// What raum delivered is decided by its record, even when the developer
+/// pressed Enter in the pane meanwhile; the record is used once.
+#[test]
+fn a_delivery_record_decides_the_author() {
+    use raum_core::provenance::{Deliveries, PromptAuthor, prompt_digest};
+    use raum_core::session_ref::compose_message;
+    let dir = tempfile::tempdir().unwrap();
+    let deliveries = Deliveries::new(dir.path());
+    let mut r = AgentRegistry::with_defaults();
+    r.register_machine(AgentStateMachine::new(
+        SessionId::new("raum-live"),
+        AgentKind::Codex,
+    ));
+    let text = compose_message(None, "raum-msg-3fa91c", "are the tests green?");
+    let now = 1_700_000_000_000;
+    deliveries
+        .expect("raum-live", PromptAuthor::Agent, &text, now)
+        .unwrap();
+
+    let submit = |r: &mut AgentRegistry, at: u64| {
+        assert!(r.note_developer_enter("raum-live"));
+        let mut update = r.record_user_prompt("raum-live", text.clone(), at).unwrap();
+        settle_prompt_author(&deliveries, &mut update, &prompt_digest(&text));
+        update.author
+    };
+    assert_eq!(submit(&mut r, now + 500), PromptAuthor::Agent);
+    // Used up: the same text again matches nothing, and it looks delivered,
+    // so it is not taken for typing either.
+    assert_eq!(submit(&mut r, now + 900), PromptAuthor::Unknown);
 }
 
 /// Guards the `PermissionExpired` short-circuit in `drive_event_socket`:

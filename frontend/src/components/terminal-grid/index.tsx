@@ -91,6 +91,7 @@ import {
   undoLayout,
   type CellKind,
   type PaneContent,
+  type PromptAuthor,
 } from "../../stores/runtimeLayoutStore";
 import { toast } from "solid-sonner";
 import { listCrossProjectHarnessSessions, terminalStore } from "../../stores/terminalStore";
@@ -572,6 +573,7 @@ export const TerminalGrid: Component = () => {
           worktreeId?: string;
           splitDirection?: "right" | "bottom";
           initialPrompt?: string;
+          promptAuthor?: PromptAuthor;
           modelOverride?: { model: string; effort?: string };
         }>
       ).detail;
@@ -587,7 +589,12 @@ export const TerminalGrid: Component = () => {
         // Commit & push button) are forwarded to `terminal_spawn` so the
         // harness launches pre-loaded with a task at the requested tier.
         tabs: [
-          { id: tabId, initialPrompt: detail.initialPrompt, modelOverride: detail.modelOverride },
+          {
+            id: tabId,
+            initialPrompt: detail.initialPrompt,
+            promptAuthor: detail.promptAuthor,
+            modelOverride: detail.modelOverride,
+          },
         ],
         activeTabId: tabId,
         projectSlug: detail.projectSlug,

@@ -334,6 +334,17 @@ impl AgentRegistry {
         true
     }
 
+    /// The developer pressed Enter in this pane: the next prompt it submits
+    /// may be theirs ([`AgentStateMachine::note_developer_enter`]). Only the
+    /// developer's own keystrokes call this; nothing raum sends does.
+    pub fn note_developer_enter(&mut self, session_id: &str) -> bool {
+        let Some(machine) = self.machines.get_mut(session_id) else {
+            return false;
+        };
+        machine.note_developer_enter();
+        true
+    }
+
     /// Re-arm output-based recovery when a parked permission request expires
     /// unanswered (`PermissionExpired`): the user will answer in the
     /// harness's own TUI, so the resulting output burst must be able to

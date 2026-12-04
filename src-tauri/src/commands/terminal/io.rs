@@ -42,7 +42,8 @@ pub async fn terminal_send_keys<R: Runtime>(
 /// [`Keystrokes::read`]) and the native terminal's `input` events
 /// (`native_input.rs`, read across events by the session's [`KeyReader`]).
 ///
-/// * Enter arms output-based activity recovery (the prompt was submitted).
+/// * Enter arms output-based activity recovery (the prompt was submitted)
+///   and marks the next prompt as one the developer may have typed.
 /// * Ctrl-C, or the Escape key while the agent is `Waiting`, aborts the turn:
 ///   the machine goes `Idle`, parked permission writers for the session are
 ///   evicted (each reported as expired), and `agent-state-changed` is emitted.
@@ -58,6 +59,9 @@ pub(crate) fn before_keystrokes<R: Runtime>(
             .lock()
             .map_err(|e| format!("agent registry lock: {e}"))?;
         let _ = agents.arm_activity_for_submit(session_id);
+        // The developer's own Enter: only a prompt submitted with it can be
+        // theirs (`raum_core::provenance`).
+        let _ = agents.note_developer_enter(session_id);
     }
     if !keystrokes.interrupt && !keystrokes.escape {
         return Ok(());
