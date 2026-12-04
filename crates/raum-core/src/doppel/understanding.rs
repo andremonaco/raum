@@ -29,6 +29,7 @@ use super::situation::{Change, DAY_MS, clean_label, clean_text, clip, hex6};
 
 pub mod checks;
 pub mod state;
+pub mod survey;
 
 pub use checks::{CheckItem, CheckKind, CheckQuestion, Lookup};
 pub use state::{Sight, SightStatus, StageSight};

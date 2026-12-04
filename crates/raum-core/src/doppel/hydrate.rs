@@ -377,9 +377,9 @@ fn project_directory(root: &Path, rel: &Path) -> Option<OwnedFd> {
     Some(dir)
 }
 
-/// Read a small regular project file. Refuse credential paths, traversal,
-/// symlinks, and binary data before its contents can reach a prompt.
-pub fn read_project_file(root: &Path, rel: &Path) -> Option<Vec<u8>> {
+/// Open a regular project file the way [`read_project_file`] does: never a
+/// credential path, never through a symlink or out of the root.
+fn open_project_file(root: &Path, rel: &Path) -> Option<std::fs::File> {
     if is_secret_path(rel) {
         return None;
     }
@@ -392,6 +392,22 @@ pub fn read_project_file(root: &Path, rel: &Path) -> Option<Vec<u8>> {
     )
     .ok()?;
     let file = std::fs::File::from(fd);
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// The first `max` bytes of a project file of any size, opened like
+/// [`read_project_file`]; `None` for binary data in them.
+pub(crate) fn read_project_prefix(root: &Path, rel: &Path, max: u64) -> Option<Vec<u8>> {
+    let file = open_project_file(root, rel)?;
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    (!bytes.contains(&0)).then_some(bytes)
+}
+
+/// Read a small regular project file. Refuse credential paths, traversal,
+/// symlinks, and binary data before its contents can reach a prompt.
+pub fn read_project_file(root: &Path, rel: &Path) -> Option<Vec<u8>> {
+    let file = open_project_file(root, rel)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
@@ -410,22 +426,22 @@ fn read_text(root: &Path, rel: &str) -> Option<String> {
 }
 
 /// The lowercased file name of a relative path.
-fn file_name(rel: &str) -> String {
+pub(crate) fn file_name(rel: &str) -> String {
     rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase()
 }
 
 /// What follows the last dot of a [`file_name`] (already lowercased).
-fn extension(name: &str) -> &str {
+pub(crate) fn extension(name: &str) -> &str {
     name.rsplit_once('.').map_or("", |(_, ext)| ext)
 }
 
-fn depth(rel: &str) -> usize {
+pub(crate) fn depth(rel: &str) -> usize {
     rel.matches('/').count()
 }
 
 /// Rank of a root-level document, most useful first; `None` for anything
 /// else.
-fn root_doc_rank(rel: &str) -> Option<usize> {
+pub(crate) fn root_doc_rank(rel: &str) -> Option<usize> {
     if rel.contains('/') {
         return None;
     }
@@ -451,7 +467,7 @@ fn root_doc_rank(rel: &str) -> Option<usize> {
 
 /// Documentation worth reading under `docs/` (`doc/`): Markdown, not a
 /// changelog or licence.
-fn is_docs_page(rel: &str) -> bool {
+pub(crate) fn is_docs_page(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let name = file_name(rel);
     (lower.starts_with("docs/") || lower.starts_with("doc/"))
@@ -704,6 +720,17 @@ pub fn collect_infra(root: &Path, tracked: &[String]) -> (Vec<String>, Vec<DocEx
 /// `{{ .Values.x }}`) say where a value comes from, not what it is, and
 /// stay.
 fn blank_env_values(text: &str) -> String {
+    blank_env(text, false).join("\n")
+}
+
+/// [`blank_env_values`] line for line: a block value's lines become `…` at
+/// their indent (blank ones stay blank) instead of being dropped, so every
+/// line keeps its number.
+pub(crate) fn blank_env_lines(text: &str) -> Vec<String> {
+    blank_env(text, true)
+}
+
+fn blank_env(text: &str, keep_lines: bool) -> Vec<String> {
     const BLANK: &str = "…";
     let indent = |line: &str| line.len() - line.trim_start().len();
     let keeps = |value: &str| {
@@ -716,7 +743,15 @@ fn blank_env_values(text: &str) -> String {
     let mut after_name = false;
     for line in text.lines() {
         if let Some(at) = block {
-            if line.trim().is_empty() || indent(line) > at {
+            let blank = line.trim().is_empty();
+            if blank || indent(line) > at {
+                if keep_lines {
+                    out.push(if blank {
+                        String::new()
+                    } else {
+                        format!("{}{BLANK}", &line[..indent(line)])
+                    });
+                }
                 continue;
             }
             block = None;
@@ -745,7 +780,7 @@ fn blank_env_values(text: &str) -> String {
         after_name = ENV_NAME_LINE.is_match(line);
         out.push(line.to_string());
     }
-    out.join("\n")
+    out
 }
 
 /// `KEY: v`, `- KEY=v`, `KEY = v`, `export KEY=v`, `ENV KEY=v`, `ENV KEY v`:
@@ -770,7 +805,7 @@ static ENV_VALUE_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Configuration a deployment is described in (not a README or a script).
-fn is_config_file(rel: &str) -> bool {
+pub(crate) fn is_config_file(rel: &str) -> bool {
     let name = file_name(rel);
     matches!(
         extension(&name),
@@ -873,7 +908,7 @@ enum VariableSource {
 
 /// `.env.example`, `.env.production.sample`, `env.template`, `example.env`:
 /// a dotenv file meant to be committed.
-fn is_env_template(name: &str) -> bool {
+pub(crate) fn is_env_template(name: &str) -> bool {
     let templated = ["example", "sample", "template"]
         .iter()
         .any(|w| name.contains(w));
@@ -1949,6 +1984,37 @@ mod tests {
         let fence = fence_for("```");
         assert_eq!(fence, "````");
         assert!(prompt.contains("````\nFROM rust:1.90"), "{prompt}");
+    }
+
+    /// The survey's line-for-line blanking hides what the excerpts hide and
+    /// keeps every line where it was.
+    #[test]
+    fn blank_env_lines_keeps_line_numbers_and_hides_the_same_values() {
+        let text = "services:\n  web:\n    environment:\n      ADMIN_PW: hunter2\n      \
+            API_SIGNING: >-\n        abcd1234efgh\n\n        more5678text\n      \
+            FROM_ENV: ${FROM_ENV}\n      - DB_PASS=s3cret\n  - name: LICENSE\n    value: ABCD-1234\n\
+            after: yes\n";
+        let lines = blank_env_lines(text);
+        assert_eq!(lines.len(), text.lines().count());
+        let joined = lines.join("\n");
+        for value in [
+            "hunter2",
+            "abcd1234efgh",
+            "more5678text",
+            "s3cret",
+            "ABCD-1234",
+        ] {
+            assert!(!joined.contains(value), "{value} leaked:\n{joined}");
+            assert!(!blank_env_values(text).contains(value));
+        }
+        assert_eq!(lines[3], "      ADMIN_PW: …");
+        assert_eq!(lines[5], "        …");
+        assert_eq!(lines[6], "");
+        assert_eq!(lines[8], "      FROM_ENV: ${FROM_ENV}");
+        assert_eq!(lines[12], "after: yes");
+        // The excerpt form drops the block's lines instead.
+        let values = blank_env_values(text);
+        assert_eq!(values.lines().count(), text.lines().count() - 3);
     }
 
     #[test]
