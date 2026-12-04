@@ -61,23 +61,22 @@ impl PromptAuthor {
 }
 
 /// raum's delivery shapes: the trimmed text starts with `[raum-msg-` and
-/// contains `[/raum-msg-` ([`DELIVERY_TAG_PREFIX`]), or its last non-empty
-/// line, trimmed, is exactly `(doppel:<6 hex>)`. A card id quoted inside a
-/// sentence is not a shape. Only ever lowers trust.
+/// contains `[/raum-msg-` ([`DELIVERY_TAG_PREFIX`]), or its first or last
+/// non-empty line, trimmed, is exactly `(doppel:<6 hex>)` (doppel's launch
+/// prompts start with it; older ones ended with it). A card id quoted inside
+/// a sentence is not a shape. Only ever lowers trust.
 #[must_use]
 pub fn looks_delivered(text: &str) -> bool {
     let text = text.trim();
     let wrapped = text.starts_with(&format!("[{DELIVERY_TAG_PREFIX}"))
         && text.contains(&format!("[/{DELIVERY_TAG_PREFIX}"));
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     wrapped
-        || text
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .is_some_and(is_claim_line)
+        || lines.next().is_some_and(is_claim_line)
+        || lines.next_back().is_some_and(is_claim_line)
 }
 
-/// `(doppel:<6 hex>)`, the line doppel's launch prompts end with.
+/// `(doppel:<6 hex>)`, the line doppel's launch prompts start with.
 fn is_claim_line(line: &str) -> bool {
     line.strip_prefix("(doppel:")
         .and_then(|rest| rest.strip_suffix(')'))
@@ -384,6 +383,11 @@ mod tests {
         let claimed = "please look at the parser\n\n(doppel:ab12cd)\n  ";
         assert!(looks_delivered(claimed));
         assert_eq!(unmatched_author(true, claimed), PromptAuthor::Unknown);
+        // Launch prompts now start with the marker line.
+        let leading = "\n (doppel:ab12cd)\n\nplease look at the parser";
+        assert!(looks_delivered(leading));
+        assert_eq!(unmatched_author(true, leading), PromptAuthor::Unknown);
+        assert!(looks_delivered("(doppel:ab12cd)"));
 
         assert_eq!(
             unmatched_author(false, "fix the flaky test"),

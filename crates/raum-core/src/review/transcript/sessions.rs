@@ -57,7 +57,10 @@ impl Default for SessionLimits {
     fn default() -> Self {
         Self {
             max_sessions: 40,
-            max_codex_scanned: 400,
+            // Opening a rollout reads one line, and the scan stops once
+            // `max_sessions` are found: a quiet project's sessions are
+            // still found behind thousands of a busy one's.
+            max_codex_scanned: 5_000,
             since_ms: 0,
             max_prompts: 6,
             max_prompt_chars: 600,
@@ -599,6 +602,33 @@ mod tests {
         let closing = sessions[0].closing.as_deref().unwrap();
         assert!(closing.starts_with("[…] ") && closing.ends_with("THE END"));
         assert!(closing.chars().count() <= 20 + 4);
+    }
+
+    #[test]
+    fn a_quiet_projects_codex_sessions_are_found_behind_a_busy_one() {
+        let home = tempfile::tempdir().unwrap();
+        let body =
+            [r#"{"type":"event_msg","payload":{"type":"user_message","message":"tidy the docs"}}"#];
+        for i in 0..3 {
+            rollout(
+                home.path(),
+                "01",
+                &format!("quiet{i}"),
+                "/work/quiet",
+                &body,
+                T0 + i,
+            );
+        }
+        for i in 0..500 {
+            let name = format!("busy{i}");
+            rollout(home.path(), "02", &name, "/work/busy", &body, T0 + DAY + i);
+        }
+        let cwds = [PathBuf::from("/work/quiet")];
+        let sessions = project_sessions(&cwds, home.path(), SessionLimits::default());
+        let mut found: Vec<u64> = sessions.iter().map(|s| s.at_ms).collect();
+        found.sort_unstable();
+        assert_eq!(found, [T0, T0 + 1, T0 + 2]);
+        assert!(sessions.iter().all(|s| s.prompts == ["tidy the docs"]));
     }
 
     fn rollout(home: &Path, day: &str, name: &str, cwd: &str, body: &[&str], mtime: u64) {

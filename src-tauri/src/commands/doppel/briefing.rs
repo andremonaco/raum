@@ -35,6 +35,15 @@ pub struct BriefPr {
     pub title: String,
 }
 
+/// A watch in one project: what answered, or what could not be read. A
+/// watch blind in one project says nothing about another.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefWatch {
+    pub project_slug: String,
+    pub watch: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoppelBriefing {
@@ -53,9 +62,9 @@ pub struct DoppelBriefing {
     pub handled: Vec<BriefItem>,
     pub merged: Vec<BriefPr>,
     /// Watches that got an answer in the window, and the ones that cannot
-    /// be read right now.
-    pub checked: Vec<String>,
-    pub blind: Vec<String>,
+    /// be read right now, each in its project.
+    pub checked: Vec<BriefWatch>,
+    pub blind: Vec<BriefWatch>,
 }
 
 impl DoppelBriefing {
@@ -138,14 +147,18 @@ impl DoppelBriefing {
                     title: m.title.clone(),
                 }),
         );
+        let watch = |watch: &String| BriefWatch {
+            project_slug: slug.to_string(),
+            watch: watch.clone(),
+        };
         self.checked.extend(
             ledger
                 .checked_at_ms
                 .iter()
                 .filter(|(_, at)| within(**at))
-                .map(|(watch, _)| watch.clone()),
+                .map(|(w, _)| watch(w)),
         );
-        self.blind.extend(ledger.blind.keys().cloned());
+        self.blind.extend(ledger.blind.keys().map(watch));
     }
 
     /// Order what was gathered: risks first, then the newest.
@@ -379,8 +392,52 @@ mod tests {
         assert!(b.raised.iter().all(|r| r.why.is_none()));
         let merged: Vec<u64> = b.merged.iter().map(|m| m.number).collect();
         assert_eq!(merged, [12, 40]);
-        assert_eq!(b.checked, ["ci"]);
-        assert_eq!(b.blind, ["security_alerts"]);
+        let watches = |l: &[BriefWatch]| {
+            l.iter()
+                .map(|w| (w.project_slug.clone(), w.watch.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(watches(&b.checked), [("p".to_string(), "ci".to_string())]);
+        assert_eq!(
+            watches(&b.blind),
+            [("p".to_string(), "security_alerts".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_watch_blind_in_one_project_is_still_checked_in_another() {
+        let ledger = |checked: &[&str], blind: &[&str]| Ledger {
+            checked_at_ms: checked.iter().map(|w| ((*w).to_string(), 5)).collect(),
+            blind: blind
+                .iter()
+                .map(|w| ((*w).to_string(), "no permission".to_string()))
+                .collect(),
+            ..Ledger::default()
+        };
+        let b = briefing(
+            &[
+                ("shop".to_string(), ledger(&["issues"], &["ci"])),
+                ("raum".to_string(), ledger(&["ci", "issues"], &[])),
+                ("blog".to_string(), ledger(&["ci"], &["ci"])),
+            ],
+            1,
+            10,
+        );
+        let pairs = |l: &[BriefWatch]| {
+            l.iter()
+                .map(|w| format!("{}/{}", w.project_slug, w.watch))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(&b.checked),
+            ["blog/ci", "raum/ci", "raum/issues", "shop/issues"]
+        );
+        assert_eq!(pairs(&b.blind), ["blog/ci", "shop/ci"]);
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(
+            json["blind"][1],
+            serde_json::json!({ "projectSlug": "shop", "watch": "ci" })
+        );
     }
 
     #[test]

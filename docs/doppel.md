@@ -155,7 +155,8 @@ requests count as new, not only cards.
 focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
 with the face cheering), what is new and needs you (the most pressing with
-its one action), what it checked and could not see, and how many looks it
+its one action), what it checked and what it could not see, per project,
+and how many looks it
 took and what they cost. When nothing needed you it says so in one line and
 goes away by itself. The last briefing stays in the chat as a message.
 
@@ -192,12 +193,14 @@ only, back and forth: there are no suggested replies, and the only buttons
 are the answers under a question doppel asks. Everything it has to say is a message in it:
 
 - **What it writes**: answers to you, investigation reports, and short
-  system lines ("Merged Dependabot PR #12 …").
+  system lines ("Merged Dependabot PR #12 …"). **Reply** in the **⋯** menu
+  beside one of its messages answers that message: doppel then answers with
+  it in mind.
 - **Cards**: something nobody is handling, as a message with its stage and
   kind, a title and why it matters. What can be done about it is in the
-  quiet **⋯** menu beside the message: the recommended action first with
-  what it costs ("Investigate · read-only"), the others, and already done,
-  snooze or dismiss. **Details** unfolds the evidence,
+  quiet **⋯** menu beside the message: **Reply**, the recommended action
+  with what it costs ("Investigate · read-only"), the others, and already
+  done, snooze or dismiss. **Details** unfolds the evidence,
   an investigation's report and the exact text an agent would be told. A
   card a session is working on says so, with **Show the session**.
 - **Questions**: a health check it would like to run, or a watch or routine
@@ -216,15 +219,32 @@ works, the conversation ends in its typing dots with what it is doing.
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
 its project, in the project's colour. What you write goes to the active
-project unless you name another one: typing **@** lists the projects, and a
-message that names one (`@my-app is the release ready?`) goes to that
-project's doppel. A project counts as seen only for what was actually on
-screen: a card you did not scroll to was not seen.
+project, or to the one you reply to. To send it elsewhere, start the message
+with **@** and the project (`@my-app is the release ready?`) or pick one from
+the list that **@** opens; a name later in the text does not move it. Each
+answer is to one message: doppel answers the message you replied to, or the
+one you just wrote, not whatever came last. If your message could not be
+saved, it comes back to the message box and nothing is sent. A project
+counts as seen only for what was actually on screen: a card you did not
+scroll to was not seen.
+
+When a message changes something, doppel first says what it actually
+changed ("Noted for my-app: …", "Not added: … (you turned it down before)")
+and then answers. That line comes from what was stored, not from what the
+answer says: the change, that line and the record of it are saved together,
+or none of them is, and a message is never applied twice. A change to your
+settings (taking back a permission, an instruction for all projects) is
+finished after a restart if raum stopped in the middle; if you changed that
+setting yourself in the meantime, doppel leaves it alone and corrects the
+line to say nothing was saved. When doppel had no answer and nothing
+changed, it says so instead of a bare "Noted.".
 
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not
 see** and why (gh not signed in, a missing permission, a rate limit). A watch
-it cannot read never counts as checked.
+it cannot read never counts as checked. Each project is judged on its own:
+CI it cannot read in one project does not hide CI that answered in another,
+and with several projects each line names the project ("CI on shop").
 
 Under the message box one line says what doppel used today; a click opens
 its budget in Settings.
@@ -264,9 +284,9 @@ evidence is rejected before it reaches you. A card ticks itself:
 | State     | Meaning                                  | How it gets there |
 | --------- | ---------------------------------------- | ----------------- |
 | open      | Nobody is handling it.                   | doppel adds it. |
-| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt; only a launch raum recorded as doppel's, or a prompt you typed, counts, never another agent's message that quotes it), or doppel saw a running session take it up. |
+| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt; only a launch raum recorded as doppel's, or a prompt you typed, counts, never another agent's message that quotes it), or doppel saw a session that is working right now take it up. A session that finished, failed or sits idle covers nothing. |
 | landed    | That session finished its turn.          | Deterministic, no model involved. |
-| done      | Verified handled.                        | doppel's next look resolves it with a note — or reopens it if the session finished without handling it. |
+| done      | Verified handled.                        | doppel's next look resolves it with a note saying what it checked, or reopens it if the session finished without handling it. A card is never resolved while its watch or health check still reports the problem, or while its fix's pull request is open. |
 
 Each card has **one recommended action**, with what it costs on the button,
 and the others as quiet alternatives. The recommendation is the look's own
@@ -357,21 +377,29 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   you under *What it has learned about you*, where each can be forgotten. A
   lesson switches nothing off; it shifts what doppel looks for. When you
   give your agents the same correction three or more times and it is not
-  written down in the project, the reflection proposes recording it.
+  written down in the project, the reflection proposes recording it. A
+  reflection that fails is tried again a few hours later; only one that
+  worked waits for new verdicts.
 - **It remembers what you told it.** Background looks see what you wrote to
   doppel in the last two weeks, also when it did not become a standing
   instruction.
-- **Learning is never silent.** When that happens it writes itself a standing
-  instruction marked *learned* and tells you once in the thread. Tell it to
-  take the instruction back to get the category back; that also resets what
-  it had counted.
+- **Learning is never silent, and never final.** When that happens it tells
+  you once in the thread ("… I'll leave that alone for a month. Tell me if
+  you want them back."). It is doppel's own conclusion, not your
+  instruction, and doppel is never told it is yours. The watch is still
+  checked, so it stays current: doppel only stops raising what it finds, and
+  you can still ask about it in the chat. Tell doppel you want the category
+  back, or act on one of its reports again (start a session, have it
+  investigated, say it is done), and it raises them again; it tells you so.
+  That also resets what it had counted, and what is still reported is judged
+  afresh. A report you turned down stays turned down.
 
 **The conversation**: write to doppel like to a colleague:
 
 - "look into why the deploy workflow keeps failing" → it adds an item and, if
   it cannot judge it itself, escalates.
-- "stop flagging Dependabot PRs" → it records a **standing instruction** and
-  confirms what it will do differently.
+- "stop flagging Dependabot PRs" → it records a **standing instruction**, and
+  its answer starts with the instruction as it was stored.
 
 ## Getting to know a project
 
@@ -516,7 +544,7 @@ prompts and closing messages it journals, what you write to doppel on its
 way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
-gets, and probe and custom watch output (which also loses whole lines that
+gets, investigation reports, and probe and custom watch output (which also loses whole lines that
 name a credential). The thread keeps what you and doppel write with any
 credential replaced by `[redacted]`; long opaque words such as a full commit
 hash go too.
@@ -585,8 +613,8 @@ characters) after its standing instructions and lessons. It cannot grant
 doppel anything: what doppel may do on its own stays in your settings. The
 file counts as outside input, like an issue or a pull request: a look that
 read it starts no fix on its own, and a chat turn that read outside text
-stores no instruction at all: its reply says what it held back, and you add
-it yourself in the chat if you want it.
+stores no instruction at all: doppel says what it held back, and you add it
+yourself in the chat if you want it.
 Settings, watches and routines a project wants to share go in `[doppel]` of
 its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
@@ -594,7 +622,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 | Watch             | Stage   | What it reports                                           | Source |
 | ----------------- | ------- | --------------------------------------------------------- | ------ |
-| `ideas`           | ideate  | Three improvements with the best value-to-effort ratio    | the stronger agent, every `ideas_days` — off by default (`ideas_days = 0`) |
+| `ideas`           | ideate  | Up to three improvements with the best value-to-effort ratio, or none | the stronger agent, every `ideas_days` after one that worked (a failed one is retried in hours) — off by default (`ideas_days = 0`) |
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
@@ -939,7 +967,8 @@ there to ask again ("ask me before you fix anything"), which takes the
 permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
 only take a permission away, never grant one, so nothing an agent read can
-talk doppel into more autonomy. Merging Dependabot pull requests is never
+talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
+already asks, or the capability is off, doppel says so and changes nothing. Merging Dependabot pull requests is never
 learned.
 
 The same keys can be set by hand in `config.toml` (all projects) or a
@@ -1078,8 +1107,11 @@ every project, keyed by project slug:
 - `ledger` — standing instructions, permanent memory, what it knows and its
   probes, watch facts; its items and run history are rows of their own
   (`ledger_items`, `ledger_runs`).
-- `journal` — what happened, newest 400 to 600 entries.
+- `journal` — what happened, newest 400 to 600 entries; what you typed to
+  your coding agents is kept apart from that, for 120 days (at most 3 000).
 - `thread` — the conversation, newest 300 to 500 messages.
+- `message_effects`: what each of your messages changed (or was refused),
+  linked to the line in the thread that said so.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for
@@ -1105,8 +1137,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 - doppel does not use MCP servers or other connections configured in your
   harness; it observes through CLIs on your `PATH`.
-- Codex files its sessions by date, not by project: a study opens the 400
-  newest to find the project's, so older Codex sessions may be missed.
+- Codex files its sessions by date, not by project: a study opens the 5 000
+  newest to find the project's, so much older Codex sessions may be missed.
   OpenCode sessions are read from OpenCode 1.x's database; without one a
   study reads none.
 - On OpenCode `grep` can still search a credential file that is not
@@ -1121,8 +1153,6 @@ ledger that no longer parses is moved to the `quarantine` table.
   plain files read and writes fail, and `codex debug prompt-input` renders a
   look's session read-only with the deny list over a config that asks for
   `danger-full-access`. Rerun them after a Codex update.
-- An investigation report is kept on its card as the model wrote it. Cards,
-  the thread and the facts doppel writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - doppel does not run while raum is closed.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.

@@ -244,6 +244,15 @@ export interface DoppelMessage {
   role: "user" | "doppel" | "event";
   text: string;
   itemId?: string;
+  /** The seq of the message this one answers: on the user's message, the
+   *  doppel message they replied to; on what a chat turn posts, the user's
+   *  message it answers. */
+  replyTo?: number;
+  /** `explicit`: replied from the menu, or posted for that message;
+   *  `probable`: the newest doppel message before it. */
+  replyCertainty?: "explicit" | "probable";
+  /** The run that posted it. */
+  runId?: string;
 }
 
 export interface DoppelFact {
@@ -499,7 +508,8 @@ export type DoppelRunSkip =
   | "unknown_project"
   | "plan_nearly_used"
   | "budget_spent"
-  | "saving_budget";
+  | "saving_budget"
+  | "not_saved";
 
 /** What the face shows. `attention` is the only state with a coloured count. */
 export type DoppelPresence = "off" | "paused" | "thinking" | "attention" | "idle";
@@ -1233,9 +1243,15 @@ export async function runDoppelNow(
 }
 
 /** Write to doppel. Resolves once it has answered (or could not). */
-export async function sendToDoppel(slug: string, text: string): Promise<DoppelRunSkip | null> {
+/** Send the user's message. `replyTo`: the seq of the message they replied
+ *  to from its menu. */
+export async function sendToDoppel(
+  slug: string,
+  text: string,
+  replyTo?: number,
+): Promise<DoppelRunSkip | null> {
   try {
-    await invoke("doppel_send", { projectSlug: slug, text });
+    await invoke("doppel_send", { projectSlug: slug, text, replyTo: replyTo ?? null });
     return null;
   } catch (e) {
     return asSkip(e);
@@ -1252,15 +1268,16 @@ export async function researchDoppelItem(slug: string, id: string): Promise<Dopp
   }
 }
 
-/** The prompt a harness is launched with for `item`. The trailing marker is
- *  how the backend binds the resulting session to the item — keep the
- *  `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
+/** The prompt a harness is launched with for `item`. The leading marker line
+ *  is how the backend binds the resulting session to the item; it comes
+ *  first because raum keeps only the first 4 KB of a submitted prompt. Keep
+ *  the `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
 export function doppelLaunchPrompt(
   item: Pick<DoppelItem, "id" | "title" | "prompt" | "why">,
 ): string {
   const body = item.prompt.trim() || item.title.trim();
   const why = item.why.trim();
-  return [body, why ? `\nContext: ${why}` : "", `\n(doppel:${item.id})`].join("\n").trim();
+  return [`(doppel:${item.id})\n`, body, why ? `\nContext: ${why}` : ""].join("\n").trim();
 }
 
 /** Launch `harness` on `item` where it is (its worktree, or the project
@@ -1352,6 +1369,13 @@ export interface DoppelBriefPr {
   title: string;
 }
 
+/** A watch in one project. A watch blind in one project says nothing about
+ *  the same watch in another. */
+export interface DoppelBriefWatch {
+  projectSlug: string;
+  watch: string;
+}
+
 /** What happened between `sinceMs` (the user left) and `untilMs`. */
 export interface DoppelBriefing {
   sinceMs: number;
@@ -1362,10 +1386,10 @@ export interface DoppelBriefing {
   raised: DoppelBriefItem[];
   handled: DoppelBriefItem[];
   merged: DoppelBriefPr[];
-  /** Watch ids that answered. */
-  checked: string[];
-  /** Watch ids that could not be read. */
-  blind: string[];
+  /** Watches that answered, each in its project. */
+  checked: DoppelBriefWatch[];
+  /** Watches that could not be read, each in its project. */
+  blind: DoppelBriefWatch[];
 }
 
 /** How long the user has to be gone for a briefing to be worth showing. */
@@ -1469,8 +1493,13 @@ function usd(micros: number): string {
 
 /** The briefing in words, reward first. Every field is `null` when there is
  *  nothing to say about it; `quiet` is the one line for an absence where
- *  nothing needed the user. */
-export function doppelBriefingLines(b: DoppelBriefing): {
+ *  nothing needed the user. A watch counts as checked when it answered in a
+ *  project where it was not blind; what could not be seen is said per
+ *  project ("CI on shop"), unless only one project is involved. */
+export function doppelBriefingLines(
+  b: DoppelBriefing,
+  projectName: (slug: string) => string = (slug) => slug,
+): {
   away: string;
   handled: string | null;
   needs: string | null;
@@ -1482,9 +1511,12 @@ export function doppelBriefingLines(b: DoppelBriefing): {
   const away = doppelAge(b.sinceMs, b.untilMs);
   const done = doppelBriefingWins(b).count;
   const open = doppelBriefingOpen(b).length;
-  const checked = b.checked.filter((w) => !b.blind.includes(w));
+  const blindIn = (w: DoppelBriefWatch) =>
+    b.blind.some((x) => x.projectSlug === w.projectSlug && x.watch === w.watch);
+  const checked = [...new Set(b.checked.filter((w) => !blindIn(w)).map((w) => w.watch))];
   const checkedLine =
     checked.length > 0 ? `Checked ${listWords(inWatchOrder(checked).map(doppelWatchShort))}` : null;
+  const projects = new Set([...b.checked, ...b.blind].map((w) => w.projectSlug));
   const looks = b.looks > 0 ? `${b.looks} ${b.looks === 1 ? "look" : "looks"}` : null;
   const cost = b.costMicros > 0 ? usd(b.costMicros) : null;
   return {
@@ -1494,7 +1526,7 @@ export function doppelBriefingLines(b: DoppelBriefing): {
     checked: checkedLine,
     blind:
       b.blind.length > 0
-        ? `Could not see ${listWords(inWatchOrder(b.blind).map(doppelWatchShort))}`
+        ? `Could not see ${blindWords(b.blind, projects.size > 1, projectName)}`
         : null,
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
     quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
@@ -1559,6 +1591,29 @@ function listWords(words: string[]): string {
   return `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
 }
 
+/** Blind watches in words: "CI and audits", or per project ("CI on shop,
+ *  issues on raum") when `named`. */
+function blindWords(
+  blind: DoppelBriefWatch[],
+  named: boolean,
+  projectName: (slug: string) => string,
+): string {
+  if (!named) {
+    const watches = [...new Set(blind.map((w) => w.watch))];
+    return listWords(inWatchOrder(watches).map(doppelWatchShort));
+  }
+  const bySlug = new Map<string, string[]>();
+  for (const w of blind) bySlug.set(w.projectSlug, [...(bySlug.get(w.projectSlug) ?? []), w.watch]);
+  return [...bySlug]
+    .map(([slug, watches]) => ({ name: projectName(slug), watches }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(
+      ({ name, watches }) =>
+        `${listWords(inWatchOrder([...new Set(watches)]).map(doppelWatchShort))} on ${name}`,
+    )
+    .join(", ");
+}
+
 /** Watch ids in the order the watches are listed, unknown ones last. */
 function inWatchOrder(ids: string[]): string[] {
   const rank = (id: string) => {
@@ -1572,28 +1627,37 @@ function inWatchOrder(ids: string[]): string[] {
  * The honest empty state: what "nothing needs you" actually covers. The
  * first line names the watches that answered and when the newest did; the
  * second, when there is one, what could not be seen and why, grouped by
- * reason. A watch that could not be read is not counted as checked, however
- * recently it last answered.
+ * reason. Each project is judged on its own: a watch that could not be read
+ * there is not counted as checked there, however recently it last answered,
+ * and it says nothing about the same watch in another project. With more
+ * than one project, each watch that could not be seen names its project.
  */
 export function doppelReceipt(
-  views: Pick<DoppelView, "checkedAtMs" | "blind">[],
+  views: Pick<DoppelView, "projectSlug" | "checkedAtMs" | "blind">[],
   now: number,
+  projectName: (slug: string) => string = (slug) => slug,
 ): { line: string; blind: string | null } {
   const checked = new Map<string, number>();
-  const blind = new Map<string, string>();
-  for (const view of views) {
-    for (const [watch, reason] of Object.entries(view.blind)) blind.set(watch, reason);
-  }
   for (const view of views) {
     for (const [watch, at] of Object.entries(view.checkedAtMs)) {
-      if (blind.has(watch) || !(at > 0)) continue;
+      if (watch in view.blind || !(at > 0)) continue;
       checked.set(watch, Math.max(at, checked.get(watch) ?? 0));
     }
   }
+  const named = new Set(views.map((v) => v.projectSlug)).size > 1;
   const byReason = new Map<string, string[]>();
-  for (const watch of inWatchOrder([...blind.keys()])) {
-    const reason = blind.get(watch)!;
-    byReason.set(reason, [...(byReason.get(reason) ?? []), doppelWatchShort(watch)]);
+  const ordered = [...views].sort((a, b) =>
+    projectName(a.projectSlug).localeCompare(projectName(b.projectSlug)),
+  );
+  for (const view of ordered) {
+    for (const watch of inWatchOrder(Object.keys(view.blind))) {
+      const reason = view.blind[watch]!;
+      const label = named
+        ? `${doppelWatchShort(watch)} on ${projectName(view.projectSlug)}`
+        : doppelWatchShort(watch);
+      const labels = byReason.get(reason) ?? [];
+      if (!labels.includes(label)) byReason.set(reason, [...labels, label]);
+    }
   }
   const blindLine =
     byReason.size > 0
@@ -2021,6 +2085,8 @@ export function doppelSkipLabel(skip: DoppelRunSkip): string {
       return "saving what is left of your budget";
     case "budget_spent":
       return "today's budget is spent, so doppel is holding back — change it in Settings → doppel";
+    case "not_saved":
+      return "your message could not be saved, so nothing was sent";
     default:
       return "that did not work — see the raum log";
   }

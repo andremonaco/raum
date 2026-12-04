@@ -299,7 +299,7 @@ const briefing = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   raised: [],
   handled: [],
   merged: [],
-  checked: ["pull_requests", "ci", "issues"],
+  checked: ["pull_requests", "ci", "issues"].map((watch) => ({ projectSlug: "p", watch })),
   blind: [],
   ...over,
 });

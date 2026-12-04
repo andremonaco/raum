@@ -600,7 +600,7 @@ mod tests {
         // What "What the agent will be told" shows is what it is told.
         assert_eq!(Ok(job.prompt.clone()), prompt_for(&l, "ab12cd"));
         assert!(prompt_for(&l, "nosuch").is_err());
-        assert!(job.prompt.ends_with("(doppel:ab12cd)"));
+        assert!(job.prompt.starts_with("(doppel:ab12cd)\n"));
         assert!(job.prompt.contains("Do not merge it"));
     }
 
