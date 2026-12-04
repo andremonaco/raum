@@ -49,4 +49,6 @@ extend-exclude = [
     # Rendered doppel prompts, frozen as they were sent: a prompt cuts long
     # lines mid-word ("anythin […]"), and the cut is what is measured.
     "src-tauri/src/commands/doppel/service/replay_cases/snapshots/**",
+    # German stop words the chat's search leaves out ("ist", "oder").
+    "crates/raum-core/src/doppel/context/stop_words.rs",
 ]
