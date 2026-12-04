@@ -13,6 +13,7 @@
 //!   developer's message and the effect's place in the turn
 //!   ([`DoppelStore::commit_turn`]). Kept apart from the thread, so trimming
 //!   thread rows never loses one.
+//! * `duties` — what doppel owes, one row per duty (`store/duties.rs`).
 //! * `removed_projects` — projects removed from raum, by canonical root. Their
 //!   data stays; the next registration of the same root adopts it under its
 //!   new slug, and the old slug is retired: writes to it are refused.
@@ -56,6 +57,9 @@ use super::effects::{EffectState, MessageEffect};
 use super::model::{DoppelItem, JournalEntry, Ledger, RunRecord, ThreadMessage};
 use crate::store::StoreError;
 
+mod duties;
+pub use duties::DutyFilter;
+
 /// Journal entries kept. An observer run reads far fewer; the rest is
 /// headroom for a long quiet stretch between runs.
 pub const JOURNAL_KEEP: usize = 400;
@@ -88,6 +92,7 @@ const PROJECT_TABLES: &[&str] = &[
     "legacy_import",
     "quarantine",
     "message_effects",
+    "duties",
 ];
 
 /// Tables holding a project's doppel data. The `legacy_import` marker is not
@@ -100,6 +105,7 @@ const DATA_TABLES: &[&str] = &[
     "thread",
     "quarantine",
     "message_effects",
+    "duties",
 ];
 
 /// Schema migrations, in order; `PRAGMA user_version` counts those applied.
@@ -200,6 +206,27 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX message_effects_by_receipt ON message_effects (project, receipt_seq);
      CREATE INDEX message_effects_pending ON message_effects (project) WHERE pending_write = 1;",
+    // 5: what doppel owes, one row per duty. `body` holds the whole record
+    // as JSON; the other columns index it and are rewritten from it on every
+    // write.
+    "CREATE TABLE duties (
+        project TEXT NOT NULL,
+        id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        state TEXT NOT NULL,
+        next_actor TEXT NOT NULL,
+        due_ms INTEGER,
+        retry_at_ms INTEGER,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (project, id)
+     ) WITHOUT ROWID;
+     CREATE INDEX duties_by_subject ON duties (project, kind, subject, created_at_ms);
+     CREATE INDEX duties_by_update ON duties (project, updated_at_ms);
+     CREATE UNIQUE INDEX duties_live ON duties (project, kind, subject)
+        WHERE state IN ('open', 'waiting', 'blocked');",
 ];
 
 /// The migration after which the rows already stored are upgraded once, in
@@ -1911,6 +1938,7 @@ fn int(v: &Value, key: &str) -> Sql {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doppel::duty::{DutyKind, NewDuty, Opened};
     use crate::doppel::effects::{Effect, Lean};
     use crate::doppel::model::{
         DoppelItem, ItemStatus, JournalKind, MessageScope, ReplyCertainty, RunRecord, ThreadRole,
@@ -2615,6 +2643,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_old_database_gains_duties() {
+        for version in [2, 3, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            old_database_with_malformed_rows(dir.path(), version);
+            let store = DoppelStore::new(dir.path());
+            // Its rows read as they did; nothing was quarantined.
+            assert_eq!(seqs(&store.read_thread("a", 10)), vec![1, 2], "{version}");
+            assert_eq!(seqs(&store.read_thread("b", 10)), vec![1, 2], "{version}");
+            assert_eq!(store.read_journal("b").len(), 1, "{version}");
+            assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
+            let conn = raw(dir.path());
+            let version_now: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version_now, MIGRATIONS.len() as i64);
+            assert!(store.duties("a", DutyFilter::All).is_empty());
+            let indexes: Vec<String> = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master
+                     WHERE type = 'index' AND tbl_name = 'duties' AND sql IS NOT NULL
+                     ORDER BY name",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                indexes,
+                vec!["duties_by_subject", "duties_by_update", "duties_live"]
+            );
+            // A duty can be opened in it right away.
+            let opened = store.open_duty("a", duty_row("ci:build"), 5).unwrap();
+            assert!(matches!(opened, Opened::New(_)), "{version}");
+            assert_eq!(store.duties("a", DutyFilter::Live).len(), 1);
+        }
+    }
+
+    fn duty_row(subject: &str) -> NewDuty {
+        NewDuty {
+            kind: DutyKind::Condition,
+            subject: subject.into(),
+            title: "CI is red".into(),
+            ..NewDuty::default()
+        }
+    }
+
+    #[test]
+    fn forget_adopt_and_has_data_cover_duties() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        // A project whose only data is a duty has data: it is adopted.
+        store.open_duty("old", duty_row("ci:build"), 1).unwrap();
+        store
+            .note_removed("old", Path::new("/work/app"), 10)
+            .unwrap();
+        let adopted = store
+            .adopt_removed(Path::new("/work/app"), "new", &[])
+            .unwrap();
+        assert_eq!(adopted.as_deref(), Some("old"));
+        assert_eq!(store.duties("new", DutyFilter::Live).len(), 1);
+        assert!(store.duties("old", DutyFilter::All).is_empty());
+        // A retired slug takes no new duty.
+        assert!(store.open_duty("old", duty_row("ci:x"), 2).is_err());
+        // Forgetting the project clears its duties.
+        store.forget("new");
+        assert!(store.duties("new", DutyFilter::All).is_empty());
+        assert_eq!(count(&raw(dir.path()), "duties", "new"), 0);
+    }
+
     fn effect(ord: u32) -> MessageEffect {
         MessageEffect {
             ord,
@@ -3204,6 +3303,7 @@ mod tests {
             store.save_ledger(slug, &ledger).unwrap();
             store.append_journal(slug, entry("e")).unwrap();
             store.append_thread(slug, message("m")).unwrap();
+            store.open_duty(slug, duty_row("ci:build"), 1).unwrap();
         }
         fs::create_dir_all(store.project_dir("p").join("runs").join("1")).unwrap();
 
@@ -3221,6 +3321,7 @@ mod tests {
         assert_eq!(store.load_ledger("q"), ledger);
         assert_eq!(store.read_journal("q").len(), 1);
         assert_eq!(store.read_thread("q", 10).len(), 1);
+        assert_eq!(store.duties("q", DutyFilter::All).len(), 1);
     }
 
     fn full_ledger() -> Ledger {
@@ -3238,6 +3339,7 @@ mod tests {
         store.save_ledger(slug, &ledger).unwrap();
         store.append_journal(slug, entry(slug)).unwrap();
         store.append_thread(slug, message(slug)).unwrap();
+        store.open_duty(slug, duty_row("ci:build"), 1).unwrap();
         fs::create_dir_all(store.project_dir(slug).join("runs")).unwrap();
         fs::write(store.project_dir(slug).join("sources.json"), "{}").unwrap();
         store.note_removed(slug, Path::new(root), at).unwrap();
