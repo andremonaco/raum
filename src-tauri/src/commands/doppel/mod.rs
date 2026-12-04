@@ -654,17 +654,19 @@ pub async fn doppel_run_now<R: Runtime>(
 }
 
 /// The user wrote to doppel. Resolves once doppel has answered.
+/// `reply_to`: the seq of the message they replied to from its menu.
 #[tauri::command]
 pub async fn doppel_send<R: Runtime>(
     app: AppHandle<R>,
     project_slug: String,
     text: String,
+    reply_to: Option<u64>,
 ) -> Result<(), RunSkip> {
     if text.trim().is_empty() {
         return Ok(());
     }
     let svc = app.state::<DoppelService>().inner().clone();
-    svc.chat(&app, &project_slug, &text).await
+    svc.chat(&app, &project_slug, &text, reply_to).await
 }
 
 /// The user had the inbox open. `item_ids` are the cards that were on

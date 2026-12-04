@@ -244,6 +244,15 @@ export interface DoppelMessage {
   role: "user" | "doppel" | "event";
   text: string;
   itemId?: string;
+  /** The seq of the message this one answers: on the user's message, the
+   *  doppel message they replied to; on what a chat turn posts, the user's
+   *  message it answers. */
+  replyTo?: number;
+  /** `explicit`: replied from the menu, or posted for that message;
+   *  `probable`: the newest doppel message before it. */
+  replyCertainty?: "explicit" | "probable";
+  /** The run that posted it. */
+  runId?: string;
 }
 
 export interface DoppelFact {
@@ -497,7 +506,8 @@ export type DoppelRunSkip =
   | "unknown_project"
   | "plan_nearly_used"
   | "budget_spent"
-  | "saving_budget";
+  | "saving_budget"
+  | "not_saved";
 
 /** What the face shows. `attention` is the only state with a coloured count. */
 export type DoppelPresence = "off" | "paused" | "thinking" | "attention" | "idle";
@@ -1231,9 +1241,15 @@ export async function runDoppelNow(
 }
 
 /** Write to doppel. Resolves once it has answered (or could not). */
-export async function sendToDoppel(slug: string, text: string): Promise<DoppelRunSkip | null> {
+/** Send the user's message. `replyTo`: the seq of the message they replied
+ *  to from its menu. */
+export async function sendToDoppel(
+  slug: string,
+  text: string,
+  replyTo?: number,
+): Promise<DoppelRunSkip | null> {
   try {
-    await invoke("doppel_send", { projectSlug: slug, text });
+    await invoke("doppel_send", { projectSlug: slug, text, replyTo: replyTo ?? null });
     return null;
   } catch (e) {
     return asSkip(e);
@@ -2020,6 +2036,8 @@ export function doppelSkipLabel(skip: DoppelRunSkip): string {
       return "saving what is left of your budget";
     case "budget_spent":
       return "today's budget is spent, so doppel is holding back — change it in Settings → doppel";
+    case "not_saved":
+      return "your message could not be saved, so nothing was sent";
     default:
       return "that did not work — see the raum log";
   }

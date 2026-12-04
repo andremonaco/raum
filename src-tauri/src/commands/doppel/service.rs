@@ -32,12 +32,12 @@ use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::{
-    ActiveSession, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
+    ActiveSession, Addressed, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, ObserverContext,
-    RESEARCH_SYSTEM_PROMPT, RunOutcome, RunRecord, RunUsage, SYSTEM_PROMPT, ThreadMessage,
-    ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt,
-    build_prompt, build_research_prompt, default_observer_model, headless_spec, ops_schema,
-    parse_research,
+    RESEARCH_SYSTEM_PROMPT, ReplyCertainty, RunOutcome, RunRecord, RunUsage, SYSTEM_PROMPT,
+    ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS,
+    build_ideas_prompt, build_prompt, build_research_prompt, default_observer_model, headless_spec,
+    new_run_id, ops_schema, parse_research,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity};
 use raum_core::doppel::{
@@ -108,6 +108,9 @@ const PASS_GAP: Duration = Duration::from_secs(2);
 const MAX_MERGES_PER_BEAT: usize = 3;
 /// Thread messages handed to the triage model.
 const THREAD_CONTEXT: usize = 12;
+/// Newest thread messages searched for the one a new message probably
+/// answers.
+const PROBABLE_WINDOW: usize = 20;
 
 pub const DOPPEL_CHANGED_EVENT: &str = "doppel-changed";
 
@@ -135,6 +138,9 @@ pub enum RunSkip {
     BudgetSpent,
     /// Enough of the budget is gone that work which can wait does.
     SavingBudget,
+    /// The user's message could not be written to the thread, so nothing
+    /// was asked of a model.
+    NotSaved,
 }
 
 /// What made triage look.
@@ -426,6 +432,12 @@ impl DoppelService {
         self.store.read_thread(slug, limit)
     }
 
+    /// The thread message `seq`, while it is kept.
+    pub fn thread_message(&self, slug: &str, seq: u64) -> Option<ThreadMessage> {
+        let _io = self.inner.io.lock();
+        self.store.thread_message(slug, seq)
+    }
+
     /// Load → tick → `f` → learn → save when anything changed. Returns
     /// whether the ledger changed.
     ///
@@ -476,23 +488,79 @@ impl DoppelService {
         }
     }
 
-    /// Post one line into the project's thread.
-    pub fn post(&self, slug: &str, role: ThreadRole, text: &str, item_id: Option<&str>) {
-        let text = text.trim();
-        if text.is_empty() {
+    /// Append one message to the project's thread. Returns it as written
+    /// (with its seq, redacted).
+    pub fn append(
+        &self,
+        slug: &str,
+        message: ThreadMessage,
+    ) -> Result<ThreadMessage, raum_core::store::StoreError> {
+        let _io = self.inner.io.lock();
+        self.store.append_thread(slug, message)
+    }
+
+    /// Append `message` when it says something; a failure is logged.
+    fn post_message(&self, slug: &str, message: ThreadMessage) {
+        if message.text.trim().is_empty() {
             return;
         }
-        let _io = self.inner.io.lock();
-        let message = ThreadMessage {
-            at_ms: now_ms(),
-            role,
-            text: text.to_string(),
-            item_id: item_id.map(str::to_string),
-            ..ThreadMessage::default()
-        };
-        if let Err(e) = self.store.append_thread(slug, message) {
+        if let Err(e) = self.append(slug, message) {
             warn!(error = %e, project = slug, "doppel: thread append failed");
         }
+    }
+
+    /// Post one line into the project's thread.
+    pub fn post(&self, slug: &str, role: ThreadRole, text: &str, item_id: Option<&str>) {
+        self.post_message(
+            slug,
+            ThreadMessage {
+                at_ms: now_ms(),
+                role,
+                text: text.trim().to_string(),
+                item_id: item_id.map(str::to_string),
+                ..ThreadMessage::default()
+            },
+        );
+    }
+
+    /// Write the developer's message to the thread, bound to the message it
+    /// answers: `reply_to` when they replied to an answerable message
+    /// (explicit; its card comes along), else the newest answerable one of
+    /// doppel's since their previous message, when recent (probable).
+    /// `Err(NotSaved)` when it could not be written: nothing may then be
+    /// asked of a model about it.
+    fn take_message(
+        &self,
+        slug: &str,
+        text: &str,
+        reply_to: Option<u64>,
+        now: u64,
+    ) -> Result<ThreadMessage, RunSkip> {
+        let _io = self.inner.io.lock();
+        let mut message = ThreadMessage {
+            at_ms: now,
+            role: ThreadRole::User,
+            text: text.trim().to_string(),
+            ..ThreadMessage::default()
+        };
+        let target = reply_to
+            .and_then(|seq| self.store.thread_message(slug, seq))
+            .filter(raum_core::doppel::answerable);
+        if let Some(target) = target {
+            message.reply_to = Some(target.seq);
+            message.reply_certainty = Some(ReplyCertainty::Explicit);
+            message.item_id = target.item_id;
+        } else if let Some(seq) = raum_core::doppel::probable_reply_to(
+            &self.store.read_thread(slug, PROBABLE_WINDOW),
+            now,
+        ) {
+            message.reply_to = Some(seq);
+            message.reply_certainty = Some(ReplyCertainty::Probable);
+        }
+        self.store.append_thread(slug, message).map_err(|e| {
+            warn!(error = %e, project = slug, "doppel: the user's message could not be saved");
+            RunSkip::NotSaved
+        })
     }
 
     /// Subscribe to the agent event bus and start the heartbeat. Called once
@@ -2531,14 +2599,16 @@ impl DoppelService {
         ))
     }
 
-    /// The user wrote to doppel: record it and answer.
+    /// The user wrote to doppel: record it and answer. `reply_to`: the
+    /// message they replied to from its menu.
     pub async fn chat<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         slug: &str,
         text: &str,
+        reply_to: Option<u64>,
     ) -> Result<(), RunSkip> {
-        self.post(slug, ThreadRole::User, text, None);
+        let message = self.take_message(slug, text, reply_to, now_ms())?;
         self.append_journal(
             slug,
             JournalEntry {
@@ -2552,16 +2622,26 @@ impl DoppelService {
         // A look may be in flight; the answer has to wait for it.
         let deadline = Instant::now() + RUN_TIMEOUT;
         loop {
-            match self.run(app, slug, Trigger::Chat).await {
+            match self
+                .run_turn(app, slug, Trigger::Chat, Some(&message))
+                .await
+            {
                 Err(RunSkip::AlreadyRunning) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(750)).await;
                 }
                 Err(skip) => {
-                    self.post(
+                    self.post_message(
                         slug,
-                        ThreadRole::Event,
-                        &format!("doppel could not answer ({}).", skip_text(skip)),
-                        None,
+                        answering(
+                            ThreadMessage {
+                                at_ms: now_ms(),
+                                role: ThreadRole::Event,
+                                text: format!("doppel could not answer ({}).", skip_text(skip)),
+                                ..ThreadMessage::default()
+                            },
+                            Some(&message),
+                            None,
+                        ),
                     );
                     emit_changed(app, slug);
                     return Err(skip);
@@ -2578,10 +2658,26 @@ impl DoppelService {
         slug: &str,
         trigger: Trigger,
     ) -> Result<(), RunSkip> {
+        self.run_turn(app, slug, trigger, None).await
+    }
+
+    /// One triage run. `addressed`: in a chat turn, the developer's message
+    /// it answers; what the turn posts is bound to it.
+    async fn run_turn<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        trigger: Trigger,
+        addressed: Option<&ThreadMessage>,
+    ) -> Result<(), RunSkip> {
         let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
-        let plan = tauri::async_runtime::spawn_blocking(move || svc.plan(&handle, &owned, trigger))
-            .await
-            .map_err(|_| RunSkip::UnknownProject)??;
+        let message = addressed.cloned();
+        let plan = tauri::async_runtime::spawn_blocking(move || {
+            svc.plan(&handle, &owned, trigger, message.as_ref())
+        })
+        .await
+        .map_err(|_| RunSkip::UnknownProject)??;
+        let run_id = new_run_id(now_ms());
 
         if !self
             .inner
@@ -2647,6 +2743,7 @@ impl DoppelService {
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             duration_ms: started.elapsed().as_millis() as u64,
+            id: run_id.clone(),
             ..RunRecord::default()
         };
         let (max_open, outside_input) = (plan.max_open, plan.outside_input);
@@ -2739,25 +2836,43 @@ impl DoppelService {
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
         }
+        // What the run posts carries its id and, in a chat turn, answers the
+        // developer's message.
+        let row = |role: ThreadRole, text: String, item_id: Option<&str>| {
+            answering(
+                ThreadMessage {
+                    at_ms: now_ms(),
+                    role,
+                    text,
+                    item_id: item_id.map(str::to_string),
+                    ..ThreadMessage::default()
+                },
+                addressed,
+                Some(run_id.as_str()),
+            )
+        };
         for (id, title) in &outcome.added {
-            self.post(slug, ThreadRole::Event, &format!("New: {title}"), Some(id));
+            self.post_message(
+                slug,
+                row(ThreadRole::Event, format!("New: {title}"), Some(id)),
+            );
         }
         if trigger == Trigger::Chat {
-            match (&outcome.reply, &outcome.error) {
+            let answer = match (&outcome.reply, &outcome.error) {
                 (Some(reply), _) if !reply.trim().is_empty() => {
-                    self.post(slug, ThreadRole::Doppel, reply, None);
+                    row(ThreadRole::Doppel, reply.trim().to_string(), None)
                 }
-                (_, Some(error)) => self.post(
-                    slug,
+                (_, Some(error)) => row(
                     ThreadRole::Event,
-                    &format!(
+                    format!(
                         "I could not answer just now ({}). Nothing was lost; ask again.",
                         error.lines().next().unwrap_or("unknown error")
                     ),
                     None,
                 ),
-                _ => self.post(slug, ThreadRole::Doppel, "Noted.", None),
-            }
+                _ => row(ThreadRole::Doppel, "Noted.".to_string(), None),
+            };
+            self.post_message(slug, answer);
         }
         // Ending the activity tells the frontend, the new items and the
         // reply included.
@@ -2945,6 +3060,7 @@ impl DoppelService {
         app: &AppHandle<R>,
         slug: &str,
         trigger: Trigger,
+        addressed: Option<&ThreadMessage>,
     ) -> Result<RunPlan, RunSkip> {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let (cfg, project, sessions) = {
@@ -3075,6 +3191,16 @@ impl DoppelService {
             .cloned()
             .collect();
         said.drain(..said.len().saturating_sub(SAID_SHOWN));
+        // What the message answers, read now: it may be older than the
+        // thread rows shown.
+        let answers = addressed.and_then(|m| {
+            let seq = m.reply_to?;
+            thread
+                .iter()
+                .find(|t| t.seq == seq)
+                .cloned()
+                .or_else(|| self.thread_message(slug, seq))
+        });
         let prompt = build_prompt(&ObserverContext {
             project_name: &project.name,
             project_root: &root_str,
@@ -3096,6 +3222,14 @@ impl DoppelService {
                 &said
             },
             chat: trigger == Trigger::Chat,
+            addressed: addressed.map(|message| Addressed {
+                message,
+                answers: answers.as_ref(),
+                item: message
+                    .item_id
+                    .as_deref()
+                    .and_then(|id| ledger.items.iter().find(|i| i.id == id)),
+            }),
             may_research: cfg.research != Autonomy::Off && strong_left,
             may_fix: cfg.fix != Autonomy::Off,
             on_its_own: &Capability::ALL
@@ -3583,6 +3717,22 @@ struct Outcome {
     escalation: Option<raum_core::doppel::Escalation>,
     reply: Option<String>,
     error: Option<String>,
+}
+
+/// `message` as a run posts it: with the run's id and, in a chat turn,
+/// answering the developer's message it was asked about (explicitly: the
+/// turn was started for it).
+fn answering(
+    mut message: ThreadMessage,
+    addressed: Option<&ThreadMessage>,
+    run_id: Option<&str>,
+) -> ThreadMessage {
+    message.run_id = run_id.map(str::to_string);
+    if let Some(addressed) = addressed {
+        message.reply_to = Some(addressed.seq);
+        message.reply_certainty = Some(ReplyCertainty::Explicit);
+    }
+    message
 }
 
 /// A chat turn may record standing instructions, but one that was shown
@@ -4223,6 +4373,7 @@ pub(super) fn skip_text(skip: RunSkip) -> &'static str {
         RunSkip::PlanNearlyUsed => "your plan is nearly used up",
         RunSkip::BudgetSpent => "today's budget is spent",
         RunSkip::SavingBudget => "saving what is left of your budget",
+        RunSkip::NotSaved => "your message could not be saved",
     }
 }
 
@@ -4720,6 +4871,146 @@ mod tests {
             svc.thread("p", 10).is_empty(),
             "a rule that was not kept is not announced"
         );
+    }
+
+    #[test]
+    fn a_message_that_cannot_be_saved_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file is in the way of doppel's directory: nothing can be written.
+        let root = dir.path().join("doppel");
+        std::fs::write(&root, "").unwrap();
+        let svc = DoppelService::with_root(&root);
+        assert_eq!(
+            svc.take_message("p", "is CI red?", None, 1_000),
+            Err(RunSkip::NotSaved)
+        );
+        assert_eq!(
+            skip_text(RunSkip::NotSaved),
+            "your message could not be saved"
+        );
+        assert_eq!(
+            serde_json::to_value(RunSkip::NotSaved).unwrap(),
+            serde_json::json!("not_saved")
+        );
+    }
+
+    #[test]
+    fn a_reply_from_the_menu_binds_explicitly_and_carries_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let t = 1_700_000_000_000;
+        let posted = |role, text: &str, item: Option<&str>, at| {
+            svc.append(
+                "p",
+                ThreadMessage {
+                    at_ms: at,
+                    role,
+                    text: text.into(),
+                    item_id: item.map(str::to_string),
+                    ..ThreadMessage::default()
+                },
+            )
+            .unwrap()
+        };
+        let card = posted(ThreadRole::Event, "New: Fix the parser", Some("ab12cd"), t);
+        let answer = posted(ThreadRole::Doppel, "CI is green again.", None, t + 1);
+        let mine = posted(ThreadRole::User, "thanks", None, t + 2);
+
+        let reply = svc
+            .take_message("p", "  is it the flaky one?  ", Some(card.seq), t + 3)
+            .unwrap();
+        assert_eq!(reply.text, "is it the flaky one?");
+        assert_eq!(reply.reply_to, Some(card.seq));
+        assert_eq!(reply.reply_certainty, Some(ReplyCertainty::Explicit));
+        assert_eq!(reply.item_id.as_deref(), Some("ab12cd"));
+        // As stored, not only as returned.
+        assert_eq!(svc.thread_message("p", reply.seq), Some(reply.clone()));
+
+        // An explicit reply works whatever came in between.
+        let older = svc
+            .take_message("p", "and this?", Some(answer.seq), t + 4)
+            .unwrap();
+        assert_eq!(
+            (older.reply_to, older.reply_certainty, older.item_id),
+            (Some(answer.seq), Some(ReplyCertainty::Explicit), None)
+        );
+
+        // A target that is not doppel's (the developer's own message, or one
+        // that does not exist) is no explicit reply; nothing of doppel's is
+        // newer than the developer's last message, so none is probable either.
+        for target in [mine.seq, 999] {
+            let m = svc.take_message("p", "hm", Some(target), t + 5).unwrap();
+            assert_eq!((m.reply_to, m.reply_certainty), (None, None), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_message_without_a_reply_binds_to_the_recent_doppel_message_as_probable() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let t = 1_700_000_000_000;
+        let hour = 60 * 60 * 1000;
+        let doppel = svc
+            .append(
+                "p",
+                ThreadMessage {
+                    at_ms: t,
+                    role: ThreadRole::Doppel,
+                    text: "Two Dependabot PRs are waiting.".into(),
+                    ..ThreadMessage::default()
+                },
+            )
+            .unwrap();
+        // An event without a card is not something to answer.
+        svc.post("p", ThreadRole::Event, "Checked CI.", None);
+
+        let first = svc.take_message("p", "merge them", None, t + hour).unwrap();
+        assert_eq!(first.reply_to, Some(doppel.seq));
+        assert_eq!(first.reply_certainty, Some(ReplyCertainty::Probable));
+        assert_eq!(first.item_id, None);
+
+        // The developer has written since: the next message answers nothing.
+        let second = svc
+            .take_message("p", "and the third", None, t + hour + 1)
+            .unwrap();
+        assert_eq!((second.reply_to, second.reply_certainty), (None, None));
+
+        // Too old to be the one meant.
+        let other = svc
+            .append(
+                "q",
+                ThreadMessage {
+                    at_ms: t,
+                    role: ThreadRole::Doppel,
+                    text: "Yesterday's look.".into(),
+                    ..ThreadMessage::default()
+                },
+            )
+            .unwrap();
+        assert!(other.seq > 0);
+        let late = svc.take_message("q", "ok", None, t + 13 * hour).unwrap();
+        assert_eq!(late.reply_to, None);
+    }
+
+    #[test]
+    fn what_a_run_posts_carries_its_id_and_answers_the_message() {
+        let addressed = ThreadMessage {
+            seq: 7,
+            role: ThreadRole::User,
+            ..ThreadMessage::default()
+        };
+        let row = || ThreadMessage {
+            role: ThreadRole::Doppel,
+            text: "On it.".into(),
+            ..ThreadMessage::default()
+        };
+        let chat = answering(row(), Some(&addressed), Some("abc-0001"));
+        assert_eq!(chat.reply_to, Some(7));
+        assert_eq!(chat.reply_certainty, Some(ReplyCertainty::Explicit));
+        assert_eq!(chat.run_id.as_deref(), Some("abc-0001"));
+        let look = answering(row(), None, Some("abc-0002"));
+        assert_eq!((look.reply_to, look.reply_certainty), (None, None));
+        assert_eq!(look.run_id.as_deref(), Some("abc-0002"));
     }
 
     #[test]
@@ -5275,6 +5566,7 @@ mod tests {
                     repo_instructions: &[],
                     thread,
                     chat,
+                    addressed: None,
                     may_research: true,
                     may_fix: false,
                     on_its_own: &[],
@@ -5424,6 +5716,7 @@ mod tests {
             repo_instructions: &[],
             thread: &thread,
             chat: true,
+            addressed: None,
             may_research: false,
             may_fix: false,
             on_its_own: &[],

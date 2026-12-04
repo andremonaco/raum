@@ -194,6 +194,14 @@ function openDoppelSettings(): void {
 // A name may hold dots and dashes, but does not end in one: "@my-app." at
 // the end of a sentence names `my-app`.
 const MENTION = /@(\w+(?:[.-]\w+)*)/g;
+/** An `@name` the message starts with. */
+const LEADING_MENTION = /^\s*@(\w+(?:[.-]\w+)*)/;
+
+/** The start of `text` on one line, at most `max` characters. */
+function firstChars(text: string, max: number): string {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
+}
 
 /** The project an `@name` names: by slug, or by name written without spaces. */
 function mentionedProject(
@@ -348,6 +356,8 @@ const CardBubble: Component<{
   tail: boolean;
   now: number;
   onHint: (hint: string | null) => void;
+  /** Answer the card in the chat. Missing when its "New:" line is gone. */
+  onReply?: () => void;
 }> = (p) => {
   const [open, setOpen] = createSignal(false);
   const [pending, setPending] = createSignal<"start" | "fix" | null>(null);
@@ -428,6 +438,16 @@ const CardBubble: Component<{
       menuLabel={`Actions for: ${p.item.title}`}
       menu={() => (
         <div data-testid="doppel-actions">
+          <Show when={p.onReply}>
+            {(onReply) => (
+              <>
+                <DropdownMenuItem class="text-[13px]" onSelect={() => onReply()()}>
+                  Reply
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
+          </Show>
           <Show when={offers()}>
             <Show when={actions().primary}>{(action) => act(action(), true)}</Show>
             <For each={actions().others}>{(action) => act(action, false)}</For>
@@ -1000,6 +1020,42 @@ export const DoppelChat: Component<{
   // whatever is rendered counts as seen.
   const viewOf = (s: string) =>
     s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
+
+  // ── Reply ────────────────────────────────────────────────────────────
+  // Reply in a message's menu: what is written next answers that message,
+  // in its project, and doppel answers with it in mind.
+  const [replying, setReplying] = createSignal<{ slug: string; seq: number; text: string } | null>(
+    null,
+  );
+  /** Projects picked from the @ list for the message being written. */
+  const picked = new Set<string>();
+  const reply = (target: { slug: string; seq: number; text: string }) => {
+    setReplying(target);
+    queueMicrotask(() => composer?.focus());
+  };
+  /** Reply on a card answers the line that announced it. */
+  const cardReply = (s: string, view: DoppelView, card: DoppelItem) => {
+    const line = [...view.thread].reverse().find((m) => m.role === "event" && m.itemId === card.id);
+    return line ? () => reply({ slug: s, seq: line.seq, text: card.title }) : undefined;
+  };
+  /** The quote over the user's reply: what it answers, unless that is the
+   *  row right above it or the card the bubble names already. */
+  const replyQuote = (row: Row): string | null => {
+    if (row.kind !== "message") return null;
+    const m = row.message;
+    if (m.role !== "user" || m.replyCertainty !== "explicit" || m.replyTo == null) return null;
+    const view = viewOf(row.slug);
+    if (!view || (m.itemId && itemTitle(view, m.itemId))) return null;
+    const answered = view.thread.find((t) => t.seq === m.replyTo);
+    if (!answered) return null;
+    const all = rows();
+    const above = all[all.findIndex((r) => r.key === row.key) - 1];
+    if (above?.slug === row.slug) {
+      if (above.kind === "message" && above.message.seq === answered.seq) return null;
+      if (above.kind === "card" && above.item.id === answered.itemId) return null;
+    }
+    return firstChars(answered.text, 60);
+  };
   const sawCards = new Map<string, Set<string>>();
   const sawCard = new Set<string>();
   const marked = new Set<string>();
@@ -1147,6 +1203,7 @@ export const DoppelChat: Component<{
       .slice(0, 6);
   });
   const pickMention = (project: ProjectListItem) => {
+    picked.add(project.slug);
     const query = mentionQuery() ?? "";
     const start = caret() - query.length - 1;
     const text = `${draft().slice(0, start)}@${project.slug} ${draft().slice(caret())}`;
@@ -1158,11 +1215,19 @@ export const DoppelChat: Component<{
       composer?.setSelectionRange(at, at);
     });
   };
-  /** The project a message is for: the first one it names, else the active one. */
+  /** The project a message is for: the one of the message it replies to;
+   *  else the one it starts with (`@shop is CI red?`); else one picked from
+   *  the @ list that is still in it; else the active one. A name typed or
+   *  pasted later in the text does not move it. */
   const recipient = (text: string): string => {
+    const answering = replying();
+    if (answering) return answering.slug;
+    const lead = LEADING_MENTION.exec(text)?.[1];
+    const leading = lead ? mentionedProject(lead, projects()) : undefined;
+    if (leading) return leading.slug;
     for (const match of text.matchAll(MENTION)) {
       const project = mentionedProject(match[1]!, projects());
-      if (project) return project.slug;
+      if (project && picked.has(project.slug)) return project.slug;
     }
     return slug();
   };
@@ -1185,18 +1250,27 @@ export const DoppelChat: Component<{
     // the reply.
     const to = recipient(text);
     const from = slug();
+    const answering = replying();
+    const replyTo = answering && answering.slug === to ? answering.seq : undefined;
+    const pickedBefore = [...picked];
     setOutgoing({ text, to, afterSeq: lastSeq(to) });
     setDraft("");
+    setReplying(null);
+    picked.clear();
     setSending(true);
     setHint(null);
     toEnd();
-    const skip = await sendToDoppel(to, text);
+    const skip = await sendToDoppel(to, text, replyTo);
     setSending(false);
     setOutgoing(null);
     if (skip) {
-      // Nothing was sent to a model: give the text back, where it was written.
-      if (slug() === from) setDraft(text);
-      else setDoppelDraft(from, text);
+      // Nothing was sent to a model: give the text back, where it was
+      // written, still as the answer it was.
+      if (slug() === from) {
+        setDraft(text);
+        if (!replying()) setReplying(answering);
+        for (const s of pickedBefore) picked.add(s);
+      } else setDoppelDraft(from, text);
       const name = to === slug() ? "" : `${sourceOf(to)?.project.name ?? to}: `;
       setHint(`${name}${doppelSkipLabel(skip)}`);
     }
@@ -1271,7 +1345,34 @@ export const DoppelChat: Component<{
                     }
                   >
                     <div data-testid="doppel-message" data-role={m().role}>
-                      <Bubble side={m().role === "user" ? "user" : "doppel"} tail={row().tail}>
+                      <Bubble
+                        side={m().role === "user" ? "user" : "doppel"}
+                        tail={row().tail}
+                        menu={
+                          m().role === "doppel"
+                            ? () => (
+                                <DropdownMenuItem
+                                  class="text-[13px]"
+                                  onSelect={() =>
+                                    reply({ slug: row().slug, seq: m().seq, text: m().text })
+                                  }
+                                >
+                                  Reply
+                                </DropdownMenuItem>
+                              )
+                            : undefined
+                        }
+                      >
+                        <Show when={replyQuote(row())}>
+                          {(quote) => (
+                            <span
+                              class="mb-1 block truncate text-[11px] opacity-70"
+                              data-testid="doppel-reply-quote"
+                            >
+                              ↪ {quote()}
+                            </span>
+                          )}
+                        </Show>
                         <Show when={src() && itemTitle(src()!.view, m().itemId)}>
                           {(title) => (
                             <span
@@ -1303,6 +1404,7 @@ export const DoppelChat: Component<{
                         tail={row().tail}
                         now={now()}
                         onHint={setHint}
+                        onReply={cardReply(row().slug, s().view, r().item)}
                       />
                     </div>
                   )}
@@ -1715,6 +1817,24 @@ export const DoppelChat: Component<{
               )}
             </For>
           </ul>
+        </Show>
+        <Show when={replying()}>
+          {(r) => (
+            <p
+              class="mb-1 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground"
+              data-testid="doppel-replying"
+            >
+              <span class="min-w-0 flex-1 truncate">Replying to: {firstChars(r().text, 80)}</span>
+              <button
+                type="button"
+                class="shrink-0 px-0.5 text-muted-foreground hover:text-foreground focus-ring"
+                aria-label="Stop replying"
+                onClick={() => setReplying(null)}
+              >
+                ×
+              </button>
+            </p>
+          )}
         </Show>
         <div class="flex items-end gap-1.5 rounded-[20px] border border-border-subtle bg-surface-sunken py-1 pl-3 pr-1 focus-within:border-ring">
           <textarea

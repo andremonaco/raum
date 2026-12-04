@@ -155,7 +155,7 @@ pub use model::{
 };
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
-    ActiveSession, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
+    ActiveSession, Addressed, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
     RESEARCH_SYSTEM_PROMPT, SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt, build_prompt,
     build_research_prompt, ops_schema,
 };

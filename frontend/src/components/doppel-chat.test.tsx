@@ -263,7 +263,7 @@ describe("<DoppelChat> the conversation", () => {
     await fireEvent.input(box, { target: { value: "stop flagging dependabot PRs" } });
     await fireEvent.keyDown(box, { key: "Enter" });
     expect(called("doppel_send")).toEqual([
-      { projectSlug: "p", text: "stop flagging dependabot PRs" },
+      { projectSlug: "p", text: "stop flagging dependabot PRs", replyTo: null },
     ]);
     await waitFor(() => expect(box.value).toBe(""));
   });
@@ -341,6 +341,27 @@ describe("<DoppelChat> the conversation", () => {
     expect(box.value).toBe("hello");
     await fireEvent.click(screen.getByLabelText("Dismiss"));
     expect(screen.queryByTestId("doppel-hint")).toBeNull();
+  });
+
+  it("a message that could not be saved comes back to the composer with the reason", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_send") throw "not_saved";
+      return null;
+    });
+    chat(view({ thread: [message({ seq: 3, text: "Shall I look into it?" })] }));
+    await choose(screen.getByTestId("doppel-message-menu"), "Reply");
+    const box = screen.getByLabelText("Message doppel") as HTMLTextAreaElement;
+    await fireEvent.input(box, { target: { value: "yes please" } });
+    await fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "your message could not be saved, so nothing was sent",
+      ),
+    );
+    expect(called("doppel_send")).toEqual([{ projectSlug: "p", text: "yes please", replyTo: 3 }]);
+    // Back as it was: the text, and still as the answer it was.
+    expect(box.value).toBe("yes please");
+    expect(screen.getByTestId("doppel-replying").textContent).toContain("Shall I look into it?");
   });
 
   it("does not lose a half-written message when the chat closes", async () => {
@@ -1594,7 +1615,17 @@ describe("<DoppelChat> one chat for every project", () => {
     expect(screen.getByTestId("doppel-thread-busy").textContent).toBe("checking…");
   });
 
-  it("sends a message to the project it names with @, else to the one in front", async () => {
+  /** Send `text` and wait until doppel has taken it. */
+  const sendNow = async (text: string) => {
+    const before = called("doppel_send").length;
+    await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
+    await fireEvent.input(box(), { target: { value: text } });
+    await fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(called("doppel_send")).toHaveLength(before + 1));
+    return called("doppel_send")[before];
+  };
+
+  it("a leading mention sends it to that project", async () => {
     let answer: () => void = () => {};
     invoke.mockImplementation(async (cmd: unknown) =>
       cmd === "doppel_send" ? new Promise<void>((r) => (answer = r)) : null,
@@ -1602,35 +1633,115 @@ describe("<DoppelChat> one chat for every project", () => {
     both();
     await fireEvent.input(box(), { target: { value: "@q is CI red?" } });
     await fireEvent.keyDown(box(), { key: "Enter" });
-    expect(called("doppel_send")).toEqual([{ projectSlug: "q", text: "@q is CI red?" }]);
+    expect(called("doppel_send")).toEqual([
+      { projectSlug: "q", text: "@q is CI red?", replyTo: null },
+    ]);
     // What was sent names the project the way the conversation does.
     const out = screen.getByTestId("doppel-outgoing");
     expect(within(out).getByTestId("doppel-mention").textContent).toBe("α Other");
     answer();
     await waitFor(() => expect(screen.queryByTestId("doppel-outgoing")).toBeNull());
 
-    // A project's name works as well as its slug.
-    await fireEvent.input(box(), { target: { value: "and @Other?" } });
+    // A project's name works as well as its slug, after a space or two.
+    await fireEvent.input(box(), { target: { value: "  @Other and the deploy?" } });
     await fireEvent.keyDown(box(), { key: "Enter" });
     answer();
     await waitFor(() => expect(called("doppel_send")).toHaveLength(2));
-    expect(called("doppel_send")[1]).toEqual({ projectSlug: "q", text: "and @Other?" });
+    expect(called("doppel_send")[1]).toEqual({
+      projectSlug: "q",
+      text: "@Other and the deploy?",
+      replyTo: null,
+    });
+  });
 
-    // Without one it goes to the project in front, also when it names no project.
+  it("a mention inside the text does not change where the message goes", async () => {
+    both();
+    // Typed or pasted later in the text, a name goes to the project in front.
+    for (const text of ["and @Other?", "is CI red in @q.", "mail me @nobody", "@nobody look"]) {
+      expect(await sendNow(text)).toEqual({ projectSlug: "p", text, replyTo: null });
+    }
+    // One picked from the @ list goes where it says, wherever it stands.
     await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
-    await fireEvent.input(box(), { target: { value: "mail me @nobody" } });
+    await fireEvent.input(box(), { target: { value: "ask @oth" } });
+    await fireEvent.click(within(screen.getByTestId("doppel-mentions")).getByText("Other"));
+    expect(box().value).toBe("ask @q ");
+    await fireEvent.input(box(), { target: { value: "ask @q about CI" } });
     await fireEvent.keyDown(box(), { key: "Enter" });
-    answer();
-    await waitFor(() => expect(called("doppel_send")).toHaveLength(3));
-    expect(called("doppel_send")[2]).toEqual({ projectSlug: "p", text: "mail me @nobody" });
+    await waitFor(() => expect(called("doppel_send")).toHaveLength(5));
+    expect(called("doppel_send")[4]).toEqual({
+      projectSlug: "q",
+      text: "ask @q about CI",
+      replyTo: null,
+    });
+    // Picked for that message only.
+    expect(await sendNow("and @q again")).toEqual({
+      projectSlug: "p",
+      text: "and @q again",
+      replyTo: null,
+    });
+  });
 
-    // A name that ends the sentence is still that project.
-    await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
-    await fireEvent.input(box(), { target: { value: "is CI red in @q." } });
-    await fireEvent.keyDown(box(), { key: "Enter" });
-    answer();
-    await waitFor(() => expect(called("doppel_send")).toHaveLength(4));
-    expect(called("doppel_send")[3]).toEqual({ projectSlug: "q", text: "is CI red in @q." });
+  it("Reply sends the message as an answer to it", async () => {
+    markDoppelIntroRead();
+    both(view({ thread: [message({ seq: 3, atMs: 4, text: "Two Dependabot PRs wait." })] }));
+    const said = screen
+      .getAllByTestId("doppel-message")
+      .find((m) => m.textContent?.includes("Two Dependabot"))!;
+    await choose(within(rowOf(said)).getByTestId("doppel-message-menu"), "Reply");
+    expect(screen.getByTestId("doppel-replying").textContent).toContain(
+      "Replying to: Two Dependabot PRs wait.",
+    );
+    // It goes to the project of what it answers, whatever it names.
+    expect(await sendNow("unlike @q, merge them")).toEqual({
+      projectSlug: "p",
+      text: "unlike @q, merge them",
+      replyTo: 3,
+    });
+    expect(screen.queryByTestId("doppel-replying")).toBeNull();
+
+    // A card is answered through the line that announced it; × stops it.
+    await choose(screen.getByLabelText("Actions for: There"), "Reply");
+    expect(screen.getByTestId("doppel-replying").textContent).toContain("Replying to: There");
+    await fireEvent.click(screen.getByLabelText("Stop replying"));
+    expect(screen.queryByTestId("doppel-replying")).toBeNull();
+    expect(await sendNow("plain")).toEqual({ projectSlug: "p", text: "plain", replyTo: null });
+    await choose(screen.getByLabelText("Actions for: There"), "Reply");
+    expect(await sendNow("why is it red?")).toEqual({
+      projectSlug: "q",
+      text: "why is it red?",
+      replyTo: 1,
+    });
+  });
+
+  it("quotes what a reply answers when that is further up", () => {
+    markDoppelIntroRead();
+    chat(
+      view({
+        thread: [
+          message({ seq: 1, text: "Two Dependabot PRs wait for you." }),
+          message({ seq: 2, text: "CI is green again." }),
+          message({
+            seq: 3,
+            role: "user",
+            text: "merge them",
+            replyTo: 1,
+            replyCertainty: "explicit",
+          }),
+          message({ seq: 4, text: "Merged both." }),
+          message({ seq: 5, role: "user", text: "thanks", replyTo: 4, replyCertainty: "explicit" }),
+          message({
+            seq: 6,
+            role: "user",
+            text: "and CI?",
+            replyTo: 2,
+            replyCertainty: "probable",
+          }),
+        ],
+      }),
+    );
+    expect(screen.getAllByTestId("doppel-reply-quote").map((q) => q.textContent)).toEqual([
+      "↪ Two Dependabot PRs wait for you.",
+    ]);
   });
 
   it("suggests projects while an @ is typed, and picks one without sending", async () => {

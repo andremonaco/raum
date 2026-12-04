@@ -186,12 +186,14 @@ only, back and forth: there are no suggested replies, and the only buttons
 are the answers under a question doppel asks. Everything it has to say is a message in it:
 
 - **What it writes**: answers to you, investigation reports, and short
-  system lines ("Merged Dependabot PR #12 …").
+  system lines ("Merged Dependabot PR #12 …"). **Reply** in the **⋯** menu
+  beside one of its messages answers that message: doppel then answers with
+  it in mind.
 - **Cards**: something nobody is handling, as a message with its stage and
   kind, a title and why it matters. What can be done about it is in the
-  quiet **⋯** menu beside the message: the recommended action first with
-  what it costs ("Investigate · read-only"), the others, and already done,
-  snooze or dismiss. **Details** unfolds the evidence,
+  quiet **⋯** menu beside the message: **Reply**, the recommended action
+  with what it costs ("Investigate · read-only"), the others, and already
+  done, snooze or dismiss. **Details** unfolds the evidence,
   an investigation's report and the exact text an agent would be told. A
   card a session is working on says so, with **Show the session**.
 - **Questions**: a health check it would like to run, or a watch or routine
@@ -210,10 +212,14 @@ works, the conversation ends in its typing dots with what it is doing.
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
 its project, in the project's colour. What you write goes to the active
-project unless you name another one: typing **@** lists the projects, and a
-message that names one (`@my-app is the release ready?`) goes to that
-project's doppel. A project counts as seen only for what was actually on
-screen: a card you did not scroll to was not seen.
+project, or to the one you reply to. To send it elsewhere, start the message
+with **@** and the project (`@my-app is the release ready?`) or pick one from
+the list that **@** opens; a name later in the text does not move it. Each
+answer is to one message: doppel answers the message you replied to, or the
+one you just wrote, not whatever came last. If your message could not be
+saved, it comes back to the message box and nothing is sent. A project
+counts as seen only for what was actually on screen: a card you did not
+scroll to was not seen.
 
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not

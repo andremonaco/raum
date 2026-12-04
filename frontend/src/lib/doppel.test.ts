@@ -265,7 +265,21 @@ describe("backend skips", () => {
     expect(await runDoppelNow("p")).toBeNull();
     invoke.mockRejectedValueOnce("daily_cap");
     expect(await sendToDoppel("p", "hi")).toBe("daily_cap");
-    expect(invoke).toHaveBeenLastCalledWith("doppel_send", { projectSlug: "p", text: "hi" });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
+      projectSlug: "p",
+      text: "hi",
+      replyTo: null,
+    });
+    invoke.mockRejectedValueOnce("not_saved");
+    expect(await sendToDoppel("p", "yes", 7)).toBe("not_saved");
+    expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
+      projectSlug: "p",
+      text: "yes",
+      replyTo: 7,
+    });
+    expect(doppelSkipLabel("not_saved")).toBe(
+      "your message could not be saved, so nothing was sent",
+    );
   });
 });
 
