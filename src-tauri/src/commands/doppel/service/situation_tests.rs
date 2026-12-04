@@ -40,6 +40,7 @@ fn applying(selection: Option<Selection>, shown: Vec<String>) -> Applying {
         elective: selection.is_some(),
         selection,
         shown,
+        verify: super::verify::Verifying::default(),
     }
 }
 

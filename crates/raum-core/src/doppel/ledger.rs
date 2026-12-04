@@ -1276,6 +1276,7 @@ impl Ledger {
         // A clock that ran ahead and was set back.
         changed |= self.activity.clamp_future(now_ms);
         changed |= self.clamp_future_runs(now_ms);
+        changed |= !self.expire_unjudged(now_ms).is_empty();
         for item in &mut self.items {
             match item.status {
                 ItemStatus::Snoozed if item.snoozed_until_ms.is_none_or(|t| t <= now_ms) => {

@@ -1,0 +1,169 @@
+//! What a look and a chat turn are told about what doppel follows (plan 40,
+//! P4.3): finished turns by their entry, with where they left their work;
+//! turns earlier looks never judged; the `verify` op; what is owed.
+
+use super::*;
+use crate::doppel::duty::Revision;
+
+fn ctx<'a>(ledger: &'a Ledger, journal: &'a [JournalEntry]) -> ObserverContext<'a> {
+    ObserverContext {
+        project_name: "raum",
+        project_root: "/repo",
+        ledger,
+        sessions: &[],
+        journal,
+        urgent_journal: &[],
+        git: "",
+        max_open: 5,
+        can_read_repo: false,
+        global_instructions: &[],
+        repo_instructions: &[],
+        thread: &[],
+        chat: false,
+        addressed: None,
+        may_research: false,
+        may_fix: false,
+        on_its_own: &[],
+        now_ms: 0,
+        playbook: "",
+        selection: None,
+        situation: &[],
+        follows: Follows::default(),
+    }
+}
+
+fn finished(seq: u64, text: &str, revision: Option<Revision>) -> JournalEntry {
+    JournalEntry {
+        seq,
+        kind: JournalKind::Completed,
+        session: "raum-claude-1".into(),
+        text: text.into(),
+        revision,
+        ..JournalEntry::default()
+    }
+}
+
+#[test]
+fn render_journal_numbers_finished_turns() {
+    let head = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0".to_string();
+    let entries = [
+        finished(
+            41,
+            "I did not run cargo test.",
+            Some(Revision {
+                branch: "main".into(),
+                head: head.clone(),
+                dirty: false,
+            }),
+        ),
+        finished(
+            42,
+            "Left the e2e suite to CI.",
+            Some(Revision {
+                branch: "feat/x".into(),
+                head: head.clone(),
+                dirty: true,
+            }),
+        ),
+        finished(
+            43,
+            "Detached.",
+            Some(Revision {
+                branch: String::new(),
+                head,
+                dirty: false,
+            }),
+        ),
+        finished(44, "Outside git.", None),
+    ];
+    let mut p = String::new();
+    render_journal(&mut p, &entries);
+    assert!(
+        p.contains(
+            "- session raum-claude-1 (entry 41, on main at a1b2c3d) — agent finished; its final \
+             message:\n  I did not run cargo test.\n"
+        ),
+        "{p}"
+    );
+    assert!(
+        p.contains(
+            "- session raum-claude-1 (entry 42, on feat/x at a1b2c3d, with uncommitted changes) \
+             — agent finished;"
+        ),
+        "{p}"
+    );
+    assert!(
+        p.contains("(entry 43, at a1b2c3d) — agent finished;"),
+        "{p}"
+    );
+    assert!(p.contains("(entry 44) — agent finished;"), "{p}");
+}
+
+#[test]
+fn verify_op_in_schema() {
+    let schema = ops_schema();
+    let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(ops.iter().any(|o| o == "verify"));
+    let ledger = Ledger::default();
+    for chat in [false, true] {
+        let mut c = ctx(&ledger, &[]);
+        c.chat = chat;
+        let p = build_prompt(&c);
+        assert!(
+            p.contains(
+                "- `verify` — for each finished agent turn above that changed code, say whether \
+                 the checks for that change were run."
+            ),
+            "{p}"
+        );
+        assert!(
+            p.contains("for a check you reported with `verify`: doppel follows it up itself.\n")
+        );
+    }
+}
+
+#[test]
+fn unjudged_turns_come_before_the_new_entries() {
+    let ledger = Ledger::default();
+    let journal = [finished(50, "A new turn.", None)];
+    let unjudged = [finished(41, "An old turn nobody judged.", None)];
+    let mut c = ctx(&ledger, &journal);
+    let p = build_prompt(&c);
+    assert!(!p.contains("# Finished turns not judged yet"));
+    c.follows.unjudged = &unjudged;
+    let p = build_prompt(&c);
+    let old = p
+        .find("# Finished turns not judged yet")
+        .expect("the section");
+    let entry = p.find("(entry 41)").expect("the old turn");
+    let new = p.find("# What happened since your last look").unwrap();
+    assert!(old < entry && entry < new && new < p.find("(entry 50)").unwrap());
+}
+
+#[test]
+fn what_is_owed_reaches_a_chat_turn_and_followed_checks_a_look() {
+    let ledger = Ledger::default();
+    let owed = ["- doppel: cargo test not confirmed on main at a1b2c3d (since 3h)".to_string()];
+    let mut c = ctx(&ledger, &[]);
+    let p = build_prompt(&c);
+    assert!(!p.contains("already follows"), "nothing followed: no line");
+    c.follows.owed = &owed;
+    let look = build_prompt(&c);
+    assert!(look.contains(
+        "A session at rest covers nothing.\nChecks and fixes doppel already follows are not new \
+         items.\n- doppel: cargo test not confirmed on main at a1b2c3d (since 3h)\n2. Never add"
+    ));
+    assert!(!look.contains("# What is owed in this project"));
+    c.chat = true;
+    let chat = build_prompt(&c);
+    let owed_at = chat
+        .find("\n# What is owed in this project\n- doppel: cargo test not confirmed")
+        .expect("the chat's section");
+    assert!(
+        owed_at < chat.find("\n# Your job\n").unwrap(),
+        "before the job"
+    );
+    assert!(!chat.contains("already follows are not new items"));
+}

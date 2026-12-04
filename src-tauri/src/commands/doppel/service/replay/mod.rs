@@ -389,6 +389,7 @@ fn render_look(
         // The replay set has no elective case yet: no "# This run".
         selection: None,
         situation: &situation,
+        follows: raum_core::doppel::prompt::Follows::default(),
     })
 }
 
@@ -527,6 +528,7 @@ fn apply_answer(
         drop_tainted_rules(&mut ops);
     }
     take_ask_ops(&mut ops);
+    super::verify::take_verify_ops(&mut ops);
     take_invented_adds(&mut ops, |path| file_lines(root, path));
     let live: Vec<String> = case
         .sessions

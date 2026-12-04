@@ -762,6 +762,12 @@ pub struct Ledger {
     pub paused: bool,
     /// Sequence number of the last journal entry an observer run consumed.
     pub journal_cursor: u64,
+    /// Finished turns (journal seq → when kept) a look read but never
+    /// judged, because three looks in a row failed on them: shown again to
+    /// the next look until one judges them, for a week at most
+    /// ([`crate::doppel::duty::UNJUDGED_KEEP_MS`]).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unjudged_turns: std::collections::BTreeMap<u64, u64>,
     /// Newest last. Trimmed to [`crate::doppel::ledger::MAX_RUN_HISTORY`].
     pub runs: Vec<RunRecord>,
     /// Standing instructions for this project.
@@ -883,6 +889,12 @@ pub struct JournalEntry {
     /// were recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<PromptAuthor>,
+    /// For a finished turn: the branch and head of the directory the
+    /// session ran in, and whether it had uncommitted work (untracked files
+    /// count), when the turn ended. Missing outside git and on turns
+    /// journalled before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<crate::doppel::duty::Revision>,
 }
 
 impl JournalEntry {
@@ -902,7 +914,12 @@ impl JournalEntry {
 pub struct DoppelOp {
     /// `add` | `claim` | `resolve` | `reopen` | `retire` | `escalate` |
     /// `rule` | `unrule` | `know` | `forget` | `probe` | `ask` (handled
-    /// before the ledger: it changes the project's settings, not the ledger).
+    /// before the ledger: it changes the project's settings, not the ledger)
+    /// | `verify` (also handled before the ledger: whether a finished turn
+    /// ran its checks, which opens the duties doppel follows; `id` is the
+    /// turn's journal entry, `kind` one of `skipped`, `passed`, `failed`,
+    /// `unknown`, `note` the check, `evidence` one quote from the turn's
+    /// final message; `duty::verify::verify_claims`).
     pub op: String,
     pub id: Option<String>,
     pub title: Option<String>,

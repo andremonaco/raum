@@ -1076,6 +1076,10 @@ impl DoppelService {
             } else {
                 String::new()
             };
+            // Where it left its work: what a check it skipped is owed at.
+            let revision = completed
+                .then(|| verify::turn_revision(app, &slug, &session))
+                .flatten();
             self.append_journal(
                 &slug,
                 JournalEntry {
@@ -1089,6 +1093,7 @@ impl DoppelService {
                     harness: Some(change.harness),
                     worktree: session.worktree_id.clone(),
                     text,
+                    revision,
                     ..JournalEntry::default()
                 },
             );
@@ -3096,6 +3101,7 @@ impl DoppelService {
         // cards pointing at nothing), and owed to the config.
         let mut held_back: Vec<MessageEffect> = Vec::new();
         let mut owed: Vec<MessageEffect> = Vec::new();
+        let mut verify_ops = Vec::new();
         let result = result.map(|mut out| {
             // Only a chat turn may record instructions at all (see
             // `allow_rules`); from a steered one none is stored.
@@ -3118,6 +3124,9 @@ impl DoppelService {
             // The only way a model's answer touches a permission, and it can
             // only take one back; letting doppel do more is a click.
             let asked = take_ask_ops(&mut out.ops);
+            // What finished turns say about their checks goes to the
+            // duties doppel follows, not the ledger.
+            verify_ops = verify::take_verify_ops(&mut out.ops);
             if chat.is_some() {
                 let current = |c: Capability| match c {
                     Capability::Research => plan.research,
@@ -3189,6 +3198,7 @@ impl DoppelService {
             selection: plan.selection.clone(),
             elective: plan.elective,
             shown: plan.shown_subjects.clone(),
+            verify: std::mem::take(&mut plan.verify).with_ops(verify_ops),
         };
         let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
         let project_name = plan.project_name.clone();
@@ -3226,6 +3236,10 @@ impl DoppelService {
 
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
+        }
+        // What its claims owe the developer, bound to their duties.
+        for tell in &outcome.tells {
+            self.post_tell(slug, tell);
         }
         // A look posts its new cards as it always did; a chat turn's rows
         // were committed with it.
@@ -3607,6 +3621,8 @@ impl DoppelService {
                 watch::local_utc_offset() / 60,
             )
         };
+        let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
+        let owed = verify::owed(&self.store, slug, trigger == Trigger::Chat, look_at);
         let prompt = build_prompt(&ObserverContext {
             project_name: &project.name,
             project_root: &root_str,
@@ -3647,6 +3663,10 @@ impl DoppelService {
             playbook: &playbook,
             selection: selection.as_ref(),
             situation: &situation,
+            follows: raum_core::doppel::prompt::Follows {
+                unjudged: &verifying.unjudged,
+                owed: &owed,
+            },
         });
         let spec = headless_spec(
             harness,
@@ -3687,6 +3707,7 @@ impl DoppelService {
             max_open: cfg.max_open as usize,
             live_sessions: live_session_ids(&sessions, slug),
             journal_cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
+            verify: verifying,
             fact_keys: shown().filter_map(|e| e.key.clone()).collect(),
             shown_subjects: shown_subjects(&ledger, shown().filter_map(|e| e.key.as_deref())),
             elective: selection.is_some(),
@@ -4115,6 +4136,8 @@ struct RunPlan {
     /// claim an item for.
     live_sessions: Vec<String>,
     journal_cursor: u64,
+    /// The finished turns it is shown, for their `verify` claims.
+    verify: verify::Verifying,
     /// The look is shown text written outside the project.
     outside_input: bool,
     /// Keys of the watch reports this look is shown.
@@ -4171,6 +4194,8 @@ struct Applying {
     elective: bool,
     /// What the look was shown, as selection subjects.
     shown: Vec<String>,
+    /// The finished turns it was shown and its `verify` ops.
+    verify: verify::Verifying,
 }
 
 impl Applying {
@@ -4196,6 +4221,9 @@ impl Applying {
         };
         let report = match result {
             Ok(out) => {
+                // Its claims about finished turns open the duties doppel
+                // follows, before anything else in it is applied.
+                outcome.tells = self.verify.judge(ledger, slug, now).tells;
                 let report = ledger.apply_ops(&out.ops, limits, now);
                 // A card from a custom watch or routine sits in the stage
                 // that source declared.
@@ -4252,6 +4280,8 @@ impl Applying {
                     .filter(|r| r.outcome == RunOutcome::Failed)
                     .count();
                 if failing == 2 {
+                    // The finished turns it read wait for the next look.
+                    self.verify.keep(ledger, slug, now);
                     ledger.journal_cursor = ledger.journal_cursor.max(self.cursor);
                     // The chatter is given up; what the watches reported is
                     // not. Forgetting their digests has the next heartbeat
@@ -4277,6 +4307,10 @@ impl Applying {
         (outcome, report)
     }
 }
+
+mod verify;
+#[cfg(test)]
+mod verify_tests;
 
 /// A chat turn's run, ready to be committed.
 #[derive(Debug)]
@@ -4317,6 +4351,8 @@ struct Outcome {
     escalation: Option<raum_core::doppel::Escalation>,
     reply: Option<String>,
     error: Option<String>,
+    /// What the run's `verify` claims owe the developer.
+    tells: Vec<raum_core::doppel::duty::Tell>,
 }
 
 /// A chat turn may record standing instructions, but one that was shown
@@ -7180,6 +7216,7 @@ mod tests {
                     playbook: "",
                     selection: None,
                     situation: &[],
+                    follows: raum_core::doppel::prompt::Follows::default(),
                 })
             };
 
@@ -7332,6 +7369,7 @@ mod tests {
             playbook: "",
             selection: None,
             situation: &[],
+            follows: raum_core::doppel::prompt::Follows::default(),
         });
         let model = live_model(kind);
         let spec = headless_spec(

@@ -267,11 +267,12 @@ pub fn pairs_to_check(
     slug: &str,
     ci: &BTreeMap<String, Look<Vec<CiRun>>>,
 ) -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = store
-        .duties(slug, DutyFilter::Live)
+    let duties = store.duties(slug, DutyFilter::All);
+    let receipts = verify::receipts(&duties);
+    let mut pairs: Vec<(String, String)> = duties
         .iter()
-        .filter(|d| d.kind == DutyKind::Verify)
-        .flat_map(|d| verify::pairs(d, ci))
+        .filter(|d| d.kind == DutyKind::Verify && d.state.is_live())
+        .flat_map(|d| verify::pairs(d, ci, &receipts))
         .collect();
     pairs.sort();
     pairs.dedup();
@@ -295,12 +296,17 @@ pub fn advance(
     ledger: &Ledger,
     seen: &Seen,
 ) -> Result<Vec<Tell>, StoreError> {
-    advance_with(store, slug, ledger, seen, &step_kind)
+    let receipts = verify::receipts(&store.duties(slug, DutyFilter::All));
+    advance_with(store, slug, ledger, seen, &|duty, ledger, seen| {
+        step_kind(duty, ledger, seen, &receipts)
+    })
 }
 
-fn step_kind(duty: &Duty, ledger: &Ledger, seen: &Seen) -> Step {
+/// `receipts`: the settled verify duties a session's own words closed
+/// ([`verify::receipts`]).
+fn step_kind(duty: &Duty, ledger: &Ledger, seen: &Seen, receipts: &[Duty]) -> Step {
     match duty.kind {
-        DutyKind::Verify => verify::step(duty, ledger, seen),
+        DutyKind::Verify => verify::step(duty, ledger, seen, receipts),
         DutyKind::Fix => fix::step(duty, ledger, seen),
         DutyKind::Decision => decision::step(duty, ledger, seen),
         DutyKind::Condition | DutyKind::Other => Step::Stay,

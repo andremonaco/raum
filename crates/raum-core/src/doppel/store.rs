@@ -459,6 +459,18 @@ impl DoppelStore {
         self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::After(cursor)))
     }
 
+    /// The entries with these seqs that the journal still keeps, oldest
+    /// first. Unparsable rows are skipped.
+    pub fn journal_entries(&self, slug: &str, seqs: &[u64]) -> Vec<JournalEntry> {
+        let Some(&first) = seqs.iter().min() else {
+            return Vec::new();
+        };
+        self.journal_since(slug, first.saturating_sub(1))
+            .into_iter()
+            .filter(|e| seqs.contains(&e.seq))
+            .collect()
+    }
+
     /// Append one message to the project's conversation, assigning its
     /// sequence number. Returns the message as written.
     pub fn append_thread(

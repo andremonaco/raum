@@ -31,7 +31,6 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Bring the project's duties up to this beat: answers → conditions →
 /// reads → step → tells. Called once per heartbeat after the probes ran.
 /// `probes`: each probe that ran this beat and its exit code.
-#[allow(clippy::unused_async)] // the reads it gathers come with the kinds (P4.3 on)
 pub(super) async fn after_beat<R: Runtime>(
     svc: &DoppelService,
     _app: &AppHandle<R>,
@@ -41,11 +40,11 @@ pub(super) async fn after_beat<R: Runtime>(
     report: &WatchReport,
     probes: &[(String, Option<i32>)],
 ) {
-    follow(svc, slug, root, cfg, report, probes, now_ms());
+    follow(svc, slug, root, cfg, report, probes, now_ms()).await;
 }
 
 /// [`after_beat`] at `now`, without the app handle.
-fn follow(
+async fn follow(
     svc: &DoppelService,
     slug: &str,
     root: &Path,
@@ -78,12 +77,12 @@ fn follow(
     };
     let reads = engine::reads(store, slug, &ledger, &seen.outcomes, now);
     if !reads.is_empty() {
-        ci::gather(root, &reads, &mut seen);
+        ci::gather(root, &reads, &mut seen).await;
         fix::gather(root, &reads, &mut seen);
     }
     let pairs = engine::pairs_to_check(store, slug, &seen.ci);
     if !pairs.is_empty() {
-        ci::gather_pairs(root, &pairs, &mut seen);
+        ci::gather_pairs(root, &pairs, &mut seen).await;
     }
     let tells = match engine::advance(store, slug, &ledger, &seen) {
         Ok(tells) => tells,

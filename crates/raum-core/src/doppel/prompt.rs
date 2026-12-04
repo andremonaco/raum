@@ -130,6 +130,22 @@ pub struct ObserverContext<'a> {
     /// (`Situation::prompt_lines`), set for every look. Empty renders no
     /// section.
     pub situation: &'a [String],
+    /// What doppel follows itself (`duty`): finished turns still to judge,
+    /// and what is owed.
+    pub follows: Follows<'a>,
+}
+
+/// What doppel follows itself, for a look or a chat turn.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Follows<'a> {
+    /// Finished turns earlier looks read but never judged
+    /// (`Ledger::unjudged_turns`), oldest first: shown before the new
+    /// entries, under "# Finished turns not judged yet".
+    pub unjudged: &'a [JournalEntry],
+    /// `duty::owed_lines`: in a chat turn every live duty, under "# What is
+    /// owed in this project"; in a look only the checks and fixes, after
+    /// the first rule.
+    pub owed: &'a [String],
 }
 
 /// The developer's message a chat turn answers, with what it is bound to.
@@ -371,6 +387,13 @@ pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
 
     // Keep both journal sections ahead of the variable-size context so the
     // overall prompt cap cannot cut entries from the cursor window.
+    if !ctx.follows.unjudged.is_empty() {
+        p.push_str("\n# Finished turns not judged yet (from earlier looks, oldest first)\n");
+        render_journal(
+            &mut p,
+            &ctx.follows.unjudged[..ctx.follows.unjudged.len().min(MAX_JOURNAL_ENTRIES)],
+        );
+    }
     p.push_str("\n# What happened since your last look (oldest first)\n");
     if ctx.journal.is_empty() {
         p.push_str("(nothing)\n");
@@ -576,6 +599,12 @@ was said at the time shown.\n"
     {
         addressed_section(&mut tail, a);
     }
+    if ctx.chat && !ctx.follows.owed.is_empty() {
+        tail.push_str("\n# What is owed in this project\n");
+        for line in ctx.follows.owed {
+            let _ = writeln!(tail, "{}", one_line(&redact_text(line), 300));
+        }
+    }
     job_section(&mut tail, ctx, live.len());
 
     let mut p = clip_within(&p, MAX_PROMPT_CHARS.saturating_sub(tail.chars().count()));
@@ -684,6 +713,16 @@ use it only for a well-understood, self-contained change. "
             }
         );
     }
+    p.push_str(
+        "- `verify` — for each finished agent turn above that changed code, say whether the checks for \
+that change were run. Needs `id` (the id shown on that turn), `kind`: `skipped` (its final \
+message says a check was not run, was skipped, or is left to someone else), `passed` (it says \
+a check ran and passed and names it), `failed` (it says a check failed and was left failing) \
+or `unknown` (it says a check could not be run); `note` (the check as the message names it: \
+the command when it gives one, e.g. \"cargo test\", \"bun run test:e2e\"); and `evidence` (one \
+quote copied exactly from that final message). One `verify` per check. Do not `add` an item \
+for a check you reported with `verify`: doppel follows it up itself.\n",
+    );
     if ctx.chat {
         p.push_str(
             "- `rule` — the developer told you how to behave from now on (\"stop flagging X\", \
@@ -717,6 +756,7 @@ waits for the developer's click. Say so when they ask what you are allowed to do
 Rules:\n\
 1. Never add something a session under \"Sessions working now\" is working on or was just asked \
 to do. That work is covered. A session at rest covers nothing.\n\
+{}\
 2. Never add something that resembles a closed item or that a standing instruction rules out.\n\
 3. An `add` must be specific to THIS repository and backed by evidence above{}. No generic \
 advice (\"add more tests\", \"improve docs\").\n\
@@ -725,6 +765,7 @@ the developer's attention today. Whether it interrupts them is raum's decision, 
 related reports (several alerts in one package, several Dependabot PRs) into ONE item.\n\
 5. Every LANDED item needs a verdict from you: `resolve` or `reopen`.\n\
 6. When a watch reports something is no longer the case, `resolve` the item it belonged to.\n",
+        followed_lines(ctx),
         if ctx.can_read_repo {
             " or found by reading the repository with your read-only tools (use them sparingly)"
         } else {
@@ -758,6 +799,20 @@ stored."
 {\"reply\": null, \"ops\": []}. That is the normal answer.\n",
         );
     }
+}
+
+/// In a look, after the first rule: the checks and fixes doppel already
+/// follows, which are not new items. Empty when it follows none, and in a
+/// chat turn (which is shown every duty before the job).
+fn followed_lines(ctx: &ObserverContext<'_>) -> String {
+    if ctx.chat || ctx.follows.owed.is_empty() {
+        return String::new();
+    }
+    let mut p = String::from("Checks and fixes doppel already follows are not new items.\n");
+    for line in ctx.follows.owed {
+        let _ = writeln!(p, "{}", one_line(&redact_text(line), 300));
+    }
+    p
 }
 
 /// Characters of knowledge a look, a chat turn or a scout is shown. With
@@ -1089,7 +1144,7 @@ pub fn ops_schema() -> Value {
                             "enum": [
                                 "add", "claim", "resolve", "reopen", "retire", "escalate",
                                 "rule", "unrule", "know", "forget", "probe", "lesson",
-                                "unlesson", "ask", "focus"
+                                "unlesson", "ask", "focus", "verify"
                             ]
                         },
                         "id": nullable_string,
@@ -1273,6 +1328,27 @@ fn indent(s: &str) -> String {
     s.replace('\n', "\n  ")
 }
 
+/// Where a finished turn left its work: `, on {branch} at {short}`, with
+/// `, with uncommitted changes` when it left any. Empty outside git.
+fn revision_words(revision: Option<&crate::doppel::duty::Revision>) -> String {
+    let Some(r) = revision else {
+        return String::new();
+    };
+    let branch = clip_chars(&r.branch, 120);
+    let on = if branch.is_empty() {
+        String::new()
+    } else {
+        format!(", on {branch}")
+    };
+    let at = if on.is_empty() { ", at" } else { " at" };
+    let dirty = if r.dirty {
+        ", with uncommitted changes"
+    } else {
+        ""
+    };
+    format!("{on}{at} {}{dirty}", r.short())
+}
+
 fn render_journal(p: &mut String, entries: &[JournalEntry]) {
     for e in entries {
         let session = clip_chars(&e.session, 240);
@@ -1305,7 +1381,9 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
             }
             JournalKind::Completed => writeln!(
                 p,
-                "- session {session} — agent finished; its final message:\n  {text}"
+                "- session {session} (entry {}{}) — agent finished; its final message:\n  {text}",
+                e.seq,
+                revision_words(e.revision.as_ref())
             ),
             JournalKind::Errored => writeln!(p, "- session {session} — agent turn failed"),
             JournalKind::Fact => {
@@ -1321,6 +1399,8 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
     }
 }
 
+#[cfg(test)]
+mod follows_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1416,6 +1496,7 @@ mod tests {
             playbook: "",
             selection: None,
             situation: &[],
+            follows: Follows::default(),
         }
     }
 

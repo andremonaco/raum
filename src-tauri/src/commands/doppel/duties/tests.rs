@@ -43,7 +43,15 @@ fn failing_in_ledger(svc: &DoppelService, key: &str) {
 
 fn beat(svc: &DoppelService, report: &WatchReport, at: u64) {
     let root = std::env::temp_dir();
-    follow(svc, SLUG, &root, &DoppelConfig::default(), report, &[], at);
+    tauri::async_runtime::block_on(follow(
+        svc,
+        SLUG,
+        &root,
+        &DoppelConfig::default(),
+        report,
+        &[],
+        at,
+    ));
 }
 
 fn duties(svc: &DoppelService) -> Vec<raum_core::doppel::Duty> {
@@ -179,7 +187,7 @@ fn muted_watch_drops_its_condition_through_the_beat() {
         ..DoppelConfig::default()
     };
     let root = std::env::temp_dir();
-    follow(
+    tauri::async_runtime::block_on(follow(
         &svc,
         SLUG,
         &root,
@@ -187,7 +195,7 @@ fn muted_watch_drops_its_condition_through_the_beat() {
         &WatchReport::default(),
         &[],
         NOW + MINUTE,
-    );
+    ));
     assert_eq!(duties(&svc)[0].state, DutyState::Dropped);
 }
 
