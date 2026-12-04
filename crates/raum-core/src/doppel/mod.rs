@@ -48,6 +48,7 @@ pub mod sources;
 pub mod store;
 pub mod tempo;
 pub mod trust;
+pub mod understanding;
 
 /// Names of the watches doppel knows. A standing instruction may switch any
 /// of them off; the collectors live in `src-tauri` (they shell out to `gh`
