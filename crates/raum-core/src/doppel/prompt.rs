@@ -851,9 +851,12 @@ size (hours / days). Under 400 words in total.\n"
 }
 
 /// Launch prompt for a visible harness session that fixes `item` in its own
-/// worktree. Ends with the claim marker so the session binds to the item.
+/// worktree. Starts with the claim marker line so the session binds to the
+/// item: raum keeps only the first [`crate::agent_state::MAX_PROMPT_BYTES`]
+/// of a submitted prompt, and a long one (a research report attached) would
+/// lose a marker at its end.
 pub fn build_fix_prompt(item: &DoppelItem) -> String {
-    let mut p = String::new();
+    let mut p = format!("({})\n\n", claim_marker(&item.id));
     let body = item.prompt.trim();
     p.push_str(if body.is_empty() {
         item.title.trim()
@@ -876,13 +879,11 @@ pub fn build_fix_prompt(item: &DoppelItem) -> String {
             report.trim()
         );
     }
-    let _ = write!(
-        p,
+    p.push_str(
         "\nYou are in a fresh git worktree created for this. Make the change, run the project's \
 checks, commit, push the branch and open a pull request that explains what and why. Do not \
 merge it: the developer reviews it. If the change turns out to be wrong or unnecessary, stop and \
-say so instead of forcing it.\n\n({})",
-        claim_marker(&item.id)
+say so instead of forcing it.",
     );
     p
 }
@@ -1592,7 +1593,7 @@ mod tests {
     }
 
     #[test]
-    fn fix_prompt_carries_research_and_ends_with_the_claim_marker() {
+    fn fix_prompt_carries_research_and_starts_with_the_claim_marker() {
         let item = DoppelItem {
             id: "ab12cd".into(),
             title: "Upgrade lodash".into(),
@@ -1603,11 +1604,39 @@ mod tests {
             ..DoppelItem::default()
         };
         let p = build_fix_prompt(&item);
-        assert!(p.starts_with("Bump lodash to 4.17.21.\n\nContext: CVE"));
+        assert!(p.starts_with("(doppel:ab12cd)\n\nBump lodash to 4.17.21.\n\nContext: CVE"));
         assert!(p.contains("- package.json:12"));
         assert!(p.contains("Reachable via src/merge.ts:8."));
         assert!(p.contains("open a pull request"));
-        assert!(p.ends_with("(doppel:ab12cd)"));
+        assert_eq!(p.matches("doppel:ab12cd").count(), 1);
+    }
+
+    #[test]
+    fn a_long_launch_prompt_cut_for_storage_still_claims_its_card() {
+        use crate::agent_state::{MAX_PROMPT_BYTES, truncate_prompt};
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            prompt: "Bump lodash to 4.17.21.".into(),
+            status: ItemStatus::Open,
+            research: Some("Reachable via src/merge.ts:8. ".repeat(300)),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item);
+        assert!(p.len() > MAX_PROMPT_BYTES);
+        // What raum keeps of the submission, and what `note_prompt` reads.
+        let kept = truncate_prompt(&p);
+        assert!(kept.len() < p.len());
+        let mut ledger = Ledger {
+            items: vec![item],
+            ..Ledger::default()
+        };
+        assert!(ledger.note_prompt("raum-claude-1", None, &kept, 1_000));
+        assert_eq!(ledger.items[0].status, ItemStatus::Claimed);
+        assert_eq!(ledger.items[0].claimed_by.as_deref(), Some("raum-claude-1"));
+        // The full text still reads as one of raum's deliveries.
+        assert!(crate::provenance::looks_delivered(&p));
+        assert!(crate::provenance::looks_delivered(&kept));
     }
 
     #[test]

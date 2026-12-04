@@ -1250,15 +1250,16 @@ export async function researchDoppelItem(slug: string, id: string): Promise<Dopp
   }
 }
 
-/** The prompt a harness is launched with for `item`. The trailing marker is
- *  how the backend binds the resulting session to the item — keep the
- *  `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
+/** The prompt a harness is launched with for `item`. The leading marker line
+ *  is how the backend binds the resulting session to the item; it comes
+ *  first because raum keeps only the first 4 KB of a submitted prompt. Keep
+ *  the `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
 export function doppelLaunchPrompt(
   item: Pick<DoppelItem, "id" | "title" | "prompt" | "why">,
 ): string {
   const body = item.prompt.trim() || item.title.trim();
   const why = item.why.trim();
-  return [body, why ? `\nContext: ${why}` : "", `\n(doppel:${item.id})`].join("\n").trim();
+  return [`(doppel:${item.id})\n`, body, why ? `\nContext: ${why}` : ""].join("\n").trim();
 }
 
 /** Launch `harness` on `item` where it is (its worktree, or the project

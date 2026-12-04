@@ -976,9 +976,10 @@ impl Ledger {
         true
     }
 
-    /// A prompt was submitted to `session`. A `doppel:<id>` marker — which
-    /// raum appends when the user starts an item from the UI — is an exact
-    /// claim, no inference involved. Returns `true` when an item changed.
+    /// A prompt was submitted to `session`. A `doppel:<id>` marker — the
+    /// first line of doppel's launch prompts, where raum's 4 KB cut of a
+    /// stored prompt cannot remove it — is an exact claim, no inference
+    /// involved. Returns `true` when an item changed.
     pub fn note_prompt(
         &mut self,
         session: &str,

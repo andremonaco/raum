@@ -110,16 +110,17 @@ afterEach(() => {
 });
 
 describe("doppelLaunchPrompt", () => {
-  it("ends with the claim marker the backend binds the session with", () => {
+  it("starts with the claim marker the backend binds the session with", () => {
     const prompt = doppelLaunchPrompt(item());
-    expect(prompt.startsWith("Add a test for retry backoff")).toBe(true);
+    // First, so the 4 KB raum keeps of a long prompt still holds it.
+    expect(prompt.startsWith("(doppel:ab12cd)\n\nAdd a test for retry backoff")).toBe(true);
     expect(prompt).toContain("Context: The agent said it did not run the e2e suite.");
-    expect(prompt.endsWith("(doppel:ab12cd)")).toBe(true);
+    expect(prompt.match(/doppel:ab12cd/g)).toHaveLength(1);
   });
 
   it("falls back to the title when there is no prompt", () => {
     expect(doppelLaunchPrompt(item({ prompt: "  ", why: "" }))).toBe(
-      "Cover the retry path with a test\n\n\n(doppel:ab12cd)",
+      "(doppel:ab12cd)\n\nCover the retry path with a test",
     );
   });
 });
