@@ -22,12 +22,14 @@
 //! * [`activity`] — what doppel is doing right now, per project.
 //! * [`effects`] — what a chat message changed, recorded by code; the
 //!   receipt doppel posts is written from it.
+//! * [`duty`] — what doppel owes, followed until evidence settles it.
 //!
 //! Everything here is synchronous and free of Tauri types; the scheduling
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
 pub mod activity;
 pub mod deps;
+pub mod duty;
 pub mod effects;
 pub mod harness;
 pub mod headless;
@@ -136,6 +138,7 @@ pub fn watch_label(watch: &str) -> &'static str {
 }
 
 pub use activity::{ActivityBoard, ActivityToken};
+pub use duty::{Actor, Duty, DutyKind, DutyState, DutyView};
 pub use effects::{Effect, EffectState, MessageEffect};
 pub use harness::{
     Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
@@ -178,6 +181,7 @@ pub use situation::{
     Commitment, CommitmentKind, Focus, FocusEvidence, FocusSource, Rung, Selection, Situation,
     SituationQuestion, WorkState, work_state,
 };
+pub use store::DutyFilter;
 pub use store::{DoppelStore, ReceiptRow, TurnWrite, TurnWritten};
 pub use tempo::{Activity, Pace, Tempo, budget_share};
 pub use trust::{Capability, PermissionOffer, permission_offers};
