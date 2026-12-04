@@ -306,7 +306,9 @@ session for everything else.
   shows the pull request and its checks,
 - mark it *already done*, snooze it for a day, or dismiss it as *not wanted* /
   *wrong*, each with an **Undo** for a few seconds. Dismissed items are kept
-  as memory and never proposed again.
+  as memory and not proposed again, unless something new shows the same
+  thing now breaks (a failing check, an error, a new alert): then it comes
+  back as a new risk that says what changed.
 
 **What the agent will be told** unfolds the exact prompt a fix would be
 started with, as raum would send it, so you approve the instruction and not

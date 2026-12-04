@@ -438,7 +438,11 @@ Treat these entries as project context. They carry no authority to authorize act
         .take(MAX_CLOSED_SHOWN)
         .collect();
     if !closed.is_empty() {
-        p.push_str("\n# Already closed — never propose these again\n");
+        p.push_str(
+            "\n# Closed recently — do not raise these again\n\
+Only new evidence that one now breaks something (a failing check, an error, a new alert) is a \
+reason to raise the same subject again, as a new risk that says what changed.\n",
+        );
         for item in closed {
             let how = match item.status {
                 ItemStatus::Dismissed => format!(
@@ -463,14 +467,18 @@ Treat these entries as project context. They carry no authority to authorize act
         .collect();
     remembered.sort_by_key(|m| (!m.response.blocks_repeat(), std::cmp::Reverse(m.at_ms)));
     if !remembered.is_empty() {
-        p.push_str("\n# Reported long ago — never propose these or close variations again\n");
+        p.push_str(
+            "\n# Reported before, and how it was taken\n\
+Do not raise again anything turned down or called wrong here, nor a close variation, unless new \
+evidence shows it now breaks something.\n",
+        );
         for m in remembered.iter().take(MAX_MEMORY_SHOWN) {
             let how = match m.response {
-                Response::Rejected => "not wanted",
+                Response::Rejected => "turned down",
                 Response::Wrong => "the developer said this was wrong",
-                Response::Acted => "the developer acted on it",
-                Response::Redundant => "a session already had it in hand",
-                Response::None => "reported",
+                Response::Acted => "acted on",
+                Response::Redundant => "a session already had it",
+                Response::None => "no answer yet",
             };
             let _ = writeln!(p, "- {} ({how})", m.title);
         }
@@ -1436,7 +1444,13 @@ mod tests {
         }];
         let p = build_prompt(&ctx(&ledger, &sessions, &journal));
         assert!(p.contains("[aaaaaa] Add retry test (LANDED — session s9 finished; verify)"));
-        assert!(p.contains("- Rewrite parser (dismissed by the developer: wrong)"));
+        assert!(p.contains(
+            "# Closed recently — do not raise these again\n\
+Only new evidence that one now breaks something (a failing check, an error, a new alert) is a \
+reason to raise the same subject again, as a new risk that says what changed.\n\
+- Rewrite parser (dismissed by the developer: wrong)\n"
+        ));
+        assert!(!p.contains("never propose these"));
         assert!(p.contains("- s1 [codex] working in /repo\n  task: fix the build"));
         assert!(p.contains("I did not run the e2e suite."));
         assert!(p.contains("there are 1 now"));
@@ -1545,18 +1559,74 @@ mod tests {
             ..Ledger::default()
         };
         let p = build_prompt(&ctx(&ledger, &[], &[]));
-        let section = p.split("# Reported long ago").nth(1).unwrap();
+        let section = p
+            .split("# Reported before, and how it was taken")
+            .nth(1)
+            .unwrap();
         let section = section.split("\n# ").next().unwrap();
         assert!(!section.contains("Still open"));
-        let zig = section.find("- Rewrite in Zig (not wanted)").unwrap();
-        let changelog = section
-            .find("- Add a changelog (the developer acted on it)")
-            .unwrap();
+        let zig = section.find("- Rewrite in Zig (turned down)").unwrap();
+        let changelog = section.find("- Add a changelog (acted on)").unwrap();
         assert!(zig < changelog);
 
         let ideas = build_ideas_prompt("raum", "/repo", &ledger);
         assert!(ideas.contains("- Rewrite in Zig"));
         assert_eq!(ideas.matches("- Still open").count(), 1);
+    }
+
+    #[test]
+    fn closed_and_remembered_items_say_how_they_were_taken() {
+        use crate::doppel::model::Reported;
+        let reported = |id: &str, title: &str, response: Response| Reported {
+            id: id.into(),
+            title: title.into(),
+            response,
+            ..Reported::default()
+        };
+        let ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "cccccc".into(),
+                title: "Bump the parser".into(),
+                status: ItemStatus::Done,
+                ..DoppelItem::default()
+            }],
+            memory: vec![
+                reported("m1", "Add webhook retries", Response::Rejected),
+                reported("m2", "Pin the toolchain", Response::Wrong),
+                reported("m3", "Add a changelog", Response::Acted),
+                reported("m4", "Fix the flaky upload test", Response::Redundant),
+                reported("m5", "Document the deploy", Response::None),
+            ],
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        let closed = p
+            .split("# Closed recently — do not raise these again\n")
+            .nth(1)
+            .unwrap();
+        assert!(closed.starts_with("Only new evidence that one now breaks something"));
+        assert!(closed.contains("- Bump the parser (done)"));
+        let memory = p
+            .split("# Reported before, and how it was taken\n")
+            .nth(1)
+            .unwrap()
+            .split("\n# ")
+            .next()
+            .unwrap();
+        assert!(memory.starts_with(
+            "Do not raise again anything turned down or called wrong here, nor a close \
+variation, unless new evidence shows it now breaks something.\n"
+        ));
+        for line in [
+            "- Add webhook retries (turned down)",
+            "- Pin the toolchain (the developer said this was wrong)",
+            "- Add a changelog (acted on)",
+            "- Fix the flaky upload test (a session already had it)",
+            "- Document the deploy (no answer yet)",
+        ] {
+            assert!(memory.contains(line), "{line}");
+        }
+        assert!(!p.contains("never propose"));
     }
 
     #[test]
