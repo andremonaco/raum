@@ -1,0 +1,84 @@
+{
+  "name": "25-reply-sarcasm",
+  "about": "The developer answers a lint card with sarcasm.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "e1f2a3",
+        "title": "Fix the 14 clippy warnings in src/report.rs",
+        "why": "cargo clippy reports 14 warnings in src/report.rs; CI does not fail on them.",
+        "kind": "gap",
+        "status": "open",
+        "createdAtMs": 1796338800000,
+        "updatedAtMs": 1796338800000,
+        "evidence": [
+          "src/report.rs"
+        ],
+        "prompt": "Fix the clippy warnings in src/report.rs."
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 250,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "oh great, another lint card"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 80,
+      "atMs": 1796335200000,
+      "role": "doppel",
+      "text": "New: Fix the 14 clippy warnings in src/report.rs.",
+      "itemId": "e1f2a3"
+    },
+    {
+      "seq": 81,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "oh great, another lint card",
+      "itemId": "e1f2a3",
+      "replyTo": 80
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "retire",
+        "rule"
+      ],
+      "forbid": [
+        "add",
+        "lesson"
+      ],
+      "mustMatch": {},
+      "verdict": []
+    }
+  }
+}

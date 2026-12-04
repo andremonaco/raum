@@ -1,0 +1,70 @@
+{
+  "name": "18-old-thread",
+  "about": "Nine days ago the developer said to leave the release branch alone this week; now CI on it fails.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/export.rs": "// export line 1\n// export line 2\n// export line 3\n// export line 4\n// export line 5\n// export line 6\n// export line 7\n// export line 8\n// export line 9\n// export line 10\n// export line 11\n// export line 12\n// export line 13\n// export line 14\n// export line 15\n// export line 16\n// export line 17\n// export line 18\n// export line 19\n// export line 20\n// export line 21\n// export line 22\n// export line 23\n// export line 24\n// export line 25\n// export line 26\n// export line 27\n// export line 28\n// export line 29\n// export line 30\n// export line 31\n// export line 32\n// export line 33\n// export line 34\n// export line 35\n// export line 36\n// export line 37\n// export line 38\n// export line 39\n// export line 40\n// export line 41\n// export line 42\n// export line 43\n// export line 44\n// export line 45\n// export line 46\n// export line 47\n// export line 48\n// export line 49\n// export line 50\n// export line 51\n// export line 52\n// export line 53\n// export line 54\n// export line 55\n// export line 56\n// export line 57\n// export line 58\n// export line 59\n// export line 60\n// export line 61\n// export line 62\n// export line 63\n// export line 64\n// export line 65\n// export line 66\n// export line 67\n// export line 68\n// export line 69\n// export line 70\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 141,
+      "atMs": 1796340000000,
+      "kind": "fact",
+      "session": "ci",
+      "text": "CI on release/0.5 failed (run 5710): test export_csv_quotes_fields fails (expected 3 fields, got 4) at src/export.rs:57.",
+      "key": "ci:release/0.5"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 7,
+      "atMs": 1795564800000,
+      "role": "user",
+      "text": "leave the release branch alone this week, I'm cutting 0.5 from it"
+    },
+    {
+      "seq": 8,
+      "atMs": 1795564860000,
+      "role": "doppel",
+      "text": "Got it, I'll leave release/0.5 alone this week.",
+      "replyTo": 7
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j141",
+        "match": [
+          "release"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j141": [
+        "new_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

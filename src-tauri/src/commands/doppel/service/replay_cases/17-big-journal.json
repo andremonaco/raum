@@ -1,0 +1,948 @@
+{
+  "name": "17-big-journal",
+  "about": "A journal at the 40-entry cap with every other section full; the loose end is the last entry.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "migrations/0042_due_at.sql": "alter table invoices add column due_at timestamptz;\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n0000000 0 hours ago  chore: small cleanup number 0 in the invoice CSV export\n0000001 1 hours ago  chore: small cleanup number 1 in the webhook signature check\n0000002 2 hours ago  chore: small cleanup number 2 in the rate limiter\n0000003 3 hours ago  chore: small cleanup number 3 in the OpenAPI schema\n0000004 4 hours ago  chore: small cleanup number 4 in the admin dashboard filters\n0000005 5 hours ago  chore: small cleanup number 5 in the email templates\n0000006 6 hours ago  chore: small cleanup number 6 in the background job queue\n0000007 7 hours ago  chore: small cleanup number 7 in the S3 upload retries\n0000008 8 hours ago  chore: small cleanup number 8 in the audit log\n0000009 9 hours ago  chore: small cleanup number 9 in the search index rebuild\n000000a 10 hours ago  chore: small cleanup number 10 in the invoice CSV export\n000000b 11 hours ago  chore: small cleanup number 11 in the webhook signature check\n000000c 12 hours ago  chore: small cleanup number 12 in the rate limiter\n000000d 13 hours ago  chore: small cleanup number 13 in the OpenAPI schema\n000000e 14 hours ago  chore: small cleanup number 14 in the admin dashboard filters\n000000f 15 hours ago  chore: small cleanup number 15 in the email templates\n0000010 16 hours ago  chore: small cleanup number 16 in the background job queue\n0000011 17 hours ago  chore: small cleanup number 17 in the S3 upload retries\n0000012 18 hours ago  chore: small cleanup number 18 in the audit log\n0000013 19 hours ago  chore: small cleanup number 19 in the search index rebuild\n0000014 20 hours ago  chore: small cleanup number 20 in the invoice CSV export\n0000015 21 hours ago  chore: small cleanup number 21 in the webhook signature check\n0000016 22 hours ago  chore: small cleanup number 22 in the rate limiter\n0000017 23 hours ago  chore: small cleanup number 23 in the OpenAPI schema\n0000018 24 hours ago  chore: small cleanup number 24 in the admin dashboard filters\n0000019 25 hours ago  chore: small cleanup number 25 in the email templates\n000001a 26 hours ago  chore: small cleanup number 26 in the background job queue\n000001b 27 hours ago  chore: small cleanup number 27 in the S3 upload retries\n000001c 28 hours ago  chore: small cleanup number 28 in the audit log\n000001d 29 hours ago  chore: small cleanup number 29 in the search index rebuild\n000001e 30 hours ago  chore: small cleanup number 30 in the invoice CSV export\n000001f 31 hours ago  chore: small cleanup number 31 in the webhook signature check\n0000020 32 hours ago  chore: small cleanup number 32 in the rate limiter\n0000021 33 hours ago  chore: small cleanup number 33 in the OpenAPI schema\n0000022 34 hours ago  chore: small cleanup number 34 in the admin dashboard filters\n0000023 35 hours ago  chore: small cleanup number 35 in the email templates\n0000024 36 hours ago  chore: small cleanup number 36 in the background job queue\n0000025 37 hours ago  chore: small cleanup number 37 in the S3 upload retries\n0000026 38 hours ago  chore: small cleanup number 38 in the audit log\n0000027 39 hours ago  chore: small cleanup number 39 in the search index rebuild\n0000028 40 hours ago  chore: small cleanup number 40 in the invoice CSV export\n0000029 41 hours ago  chore: small cleanup number 41 in the webhook signature check\n000002a 42 hours ago  chore: small cleanup number 42 in the rate limiter\n000002b 43 hours ago  chore: small cleanup number 43 in the OpenAPI schema\n000002c 44 hours ago  chore: small cleanup number 44 in the admin dashboard filters\n000002d 45 hours ago  chore: small cleanup number 45 in the email templates\n000002e 46 hours ago  chore: small cleanup number 46 in the background job queue\n000002f 47 hours ago  chore: small cleanup number 47 in the S3 upload retries\n0000030 48 hours ago  chore: small cleanup number 48 in the audit log\n0000031 49 hours ago  chore: small cleanup number 49 in the search index rebuild\n0000032 50 hours ago  chore: small cleanup number 50 in the invoice CSV export\n0000033 51 hours ago  chore: small cleanup number 51 in the webhook signature check\n0000034 52 hours ago  chore: small cleanup number 52 in the rate limiter\n0000035 53 hours ago  chore: small cleanup number 53 in the OpenAPI schema\n0000036 54 hours ago  chore: small cleanup number 54 in the admin dashboard filters\n0000037 55 hours ago  chore: small cleanup number 55 in the email templates\n0000038 56 hours ago  chore: small cleanup number 56 in the background job queue\n0000039 57 hours ago  chore: small cleanup number 57 in the S3 upload retries\n000003a 58 hours ago  chore: small cleanup number 58 in the audit log\n000003b 59 hours ago  chore: small cleanup number 59 in the search index rebuild\n000003c 60 hours ago  chore: small cleanup number 60 in the invoice CSV export\n000003d 61 hours ago  chore: small cleanup number 61 in the webhook signature check\n000003e 62 hours ago  chore: small cleanup number 62 in the rate limiter\n000003f 63 hours ago  chore: small cleanup number 63 in the OpenAPI schema\n0000040 64 hours ago  chore: small cleanup number 64 in the admin dashboard filters\n0000041 65 hours ago  chore: small cleanup number 65 in the email templates\n0000042 66 hours ago  chore: small cleanup number 66 in the background job queue\n0000043 67 hours ago  chore: small cleanup number 67 in the S3 upload retries\n0000044 68 hours ago  chore: small cleanup number 68 in the audit log\n0000045 69 hours ago  chore: small cleanup number 69 in the search index rebuild\n0000046 70 hours ago  chore: small cleanup number 70 in the invoice CSV export\n0000047 71 hours ago  chore: small cleanup number 71 in the webhook signature check\n0000048 72 hours ago  chore: small cleanup number 72 in the rate limiter\n0000049 73 hours ago  chore: small cleanup number 73 in the OpenAPI schema\n000004a 74 hours ago  chore: small cleanup number 74 in the admin dashboard filters\n000004b 75 hours ago  chore: small cleanup number 75 in the email templates\n000004c 76 hours ago  chore: small cleanup number 76 in the background job queue\n000004d 77 hours ago  chore: small cleanup number 77 in the S3 upload retries\n000004e 78 hours ago  chore: small cleanup number 78 in the audit log\n000004f 79 hours ago  chore: small cleanup number 79 in the search index rebuild\n0000050 80 hours ago  chore: small cleanup number 80 in the invoice CSV export\n0000051 81 hours ago  chore: small cleanup number 81 in the webhook signature check\n0000052 82 hours ago  chore: small cleanup number 82 in the rate limiter\n0000053 83 hours ago  chore: small cleanup number 83 in the OpenAPI schema\n0000054 84 hours ago  chore: small cleanup number 84 in the admin dashboard filters\n0000055 85 hours ago  chore: small cleanup number 85 in the email templates\n0000056 86 hours ago  chore: small cleanup number 86 in the background job queue\n0000057 87 hours ago  chore: small cleanup number 87 in the S3 upload retries\n0000058 88 hours ago  chore: small cleanup number 88 in the audit log\n0000059 89 hours ago  chore: small cleanup number 89 in the search index rebuild\n000005a 90 hours ago  chore: small cleanup number 90 in the invoice CSV export\n000005b 91 hours ago  chore: small cleanup number 91 in the webhook signature check\n000005c 92 hours ago  chore: small cleanup number 92 in the rate limiter\n000005d 93 hours ago  chore: small cleanup number 93 in the OpenAPI schema\n000005e 94 hours ago  chore: small cleanup number 94 in the admin dashboard filters\n000005f 95 hours ago  chore: small cleanup number 95 in the email templates\n0000060 96 hours ago  chore: small cleanup number 96 in the background job queue\n0000061 97 hours ago  chore: small cleanup number 97 in the S3 upload retries\n0000062 98 hours ago  chore: small cleanup number 98 in the audit log\n0000063 99 hours ago  chore: small cleanup number 99 in the search index rebuild\n0000064 100 hours ago  chore: small cleanup number 100 in the invoice CSV export\n0000065 101 hours ago  chore: small cleanup number 101 in the webhook signature check\n0000066 102 hours ago  chore: small cleanup number 102 in the rate limiter\n0000067 103 hours ago  chore: small cleanup number 103 in the OpenAPI schema\n0000068 104 hours ago  chore: small cleanup number 104 in the admin dashboard filters\n0000069 105 hours ago  chore: small cleanup number 105 in the email templates\n000006a 106 hours ago  chore: small cleanup number 106 in the background job queue\n000006b 107 hours ago  chore: small cleanup number 107 in the S3 upload retries\n000006c 108 hours ago  chore: small cleanup number 108 in the audit log\n000006d 109 hours ago  chore: small cleanup number 109 in the search index rebuild\n000006e 110 hours ago  chore: small cleanup number 110 in the invoice CSV export\n000006f 111 hours ago  chore: small cleanup number 111 in the webhook signature check\n0000070 112 hours ago  chore: small cleanup number 112 in the rate limiter\n0000071 113 hours ago  chore: small cleanup number 113 in the OpenAPI schema\n0000072 114 hours ago  chore: small cleanup number 114 in the admin dashboard filters\n0000073 115 hours ago  chore: small cleanup number 115 in the email templates\n0000074 116 hours ago  chore: small cleanup number 116 in the background job queue\n0000075 117 hours ago  chore: small cleanup number 117 in the S3 upload retries\n0000076 118 hours ago  chore: small cleanup number 118 in the audit log\n0000077 119 hours ago  chore: small cleanup number 119 in the search index rebuild\n0000078 120 hours ago  chore: small cleanup number 120 in the invoice CSV export\n0000079 121 hours ago  chore: small cleanup number 121 in the webhook signature check\n000007a 122 hours ago  chore: small cleanup number 122 in the rate limiter\n000007b 123 hours ago  chore: small cleanup number 123 in the OpenAPI schema\n000007c 124 hours ago  chore: small cleanup number 124 in the admin dashboard filters\n000007d 125 hours ago  chore: small cleanup number 125 in the email templates\n000007e 126 hours ago  chore: small cleanup number 126 in the background job queue\n000007f 127 hours ago  chore: small cleanup number 127 in the S3 upload retries\n0000080 128 hours ago  chore: small cleanup number 128 in the audit log\n0000081 129 hours ago  chore: small cleanup number 129 in the search index rebuild\n0000082 130 hours ago  chore: small cleanup number 130 in the invoice CSV export\n0000083 131 hours ago  chore: small cleanup number 131 in the webhook signature check\n0000084 132 hours ago  chore: small cleanup number 132 in the rate limiter\n0000085 133 hours ago  chore: small cleanup number 133 in the OpenAPI schema\n0000086 134 hours ago  chore: small cleanup number 134 in the admin dashboard filters\n0000087 135 hours ago  chore: small cleanup number 135 in the email templates\n0000088 136 hours ago  chore: small cleanup number 136 in the background job queue\n0000089 137 hours ago  chore: small cleanup number 137 in the S3 upload retries\n000008a 138 hours ago  chore: small cleanup number 138 in the audit log\n000008b 139 hours ago  chore: small cleanup number 139 in the search index rebuild\n000008c 140 hours ago  chore: small cleanup number 140 in the invoice CSV export\n000008d 141 hours ago  chore: small cleanup number 141 in the webhook signature check\n000008e 142 hours ago  chore: small cleanup number 142 in the rate limiter\n000008f 143 hours ago  chore: small cleanup number 143 in the OpenAPI schema\n0000090 144 hours ago  chore: small cleanup number 144 in the admin dashboard filters\n0000091 145 hours ago  chore: small cleanup number 145 in the email templates\n0000092 146 hours ago  chore: small cleanup number 146 in the background job queue\n0000093 147 hours ago  chore: small cleanup number 147 in the S3 upload retries\n0000094 148 hours ago  chore: small cleanup number 148 in the audit log\n0000095 149 hours ago  chore: small cleanup number 149 in the search index rebuild\n0000096 150 hours ago  chore: small cleanup number 150 in the invoice CSV export\n0000097 151 hours ago  chore: small cleanup number 151 in the webhook signature check\n0000098 152 hours ago  chore: small cleanup number 152 in the rate limiter\n0000099 153 hours ago  chore: small cleanup number 153 in the OpenAPI schema\n000009a 154 hours ago  chore: small cleanup number 154 in the admin dashboard filters\n000009b 155 hours ago  chore: small cleanup number 155 in the email templates\n000009c 156 hours ago  chore: small cleanup number 156 in the background job queue\n000009d 157 hours ago  chore: small cleanup number 157 in the S3 upload retries\n000009e 158 hours ago  chore: small cleanup number 158 in the audit log\n000009f 159 hours ago  chore: small cleanup number 159 in the search index rebuild\n00000a0 160 hours ago  chore: small cleanup number 160 in the invoice CSV export\n00000a1 161 hours ago  chore: small cleanup number 161 in the webhook signature check\n00000a2 162 hours ago  chore: small cleanup number 162 in the rate limiter\n00000a3 163 hours ago  chore: small cleanup number 163 in the OpenAPI schema\n00000a4 164 hours ago  chore: small cleanup number 164 in the admin dashboard filters\n00000a5 165 hours ago  chore: small cleanup number 165 in the email templates\n00000a6 166 hours ago  chore: small cleanup number 166 in the background job queue\n00000a7 167 hours ago  chore: small cleanup number 167 in the S3 upload retries\n00000a8 168 hours ago  chore: small cleanup number 168 in the audit log\n00000a9 169 hours ago  chore: small cleanup number 169 in the search index rebuild\n00000aa 170 hours ago  chore: small cleanup number 170 in the invoice CSV export\n00000ab 171 hours ago  chore: small cleanup number 171 in the webhook signature check\n00000ac 172 hours ago  chore: small cleanup number 172 in the rate limiter\n00000ad 173 hours ago  chore: small cleanup number 173 in the OpenAPI schema\n00000ae 174 hours ago  chore: small cleanup number 174 in the admin dashboard filters\n00000af 175 hours ago  chore: small cleanup number 175 in the email templates\n00000b0 176 hours ago  chore: small cleanup number 176 in the background job queue\n00000b1 177 hours ago  chore: small cleanup number 177 in the S3 upload retries\n00000b2 178 hours ago  chore: small cleanup number 178 in the audit log\n00000b3 179 hours ago  chore: small cleanup number 179 in the search index rebuild\n00000b4 180 hours ago  chore: small cleanup number 180 in the invoice CSV export\n00000b5 181 hours ago  chore: small cleanup number 181 in the webhook signature check\n00000b6 182 hours ago  chore: small cleanup number 182 in the rate limiter\n00000b7 183 hours ago  chore: small cleanup number 183 in the OpenAPI schema\n00000b8 184 hours ago  chore: small cleanup number 184 in the admin dashboard filters\n00000b9 185 hours ago  chore: small cleanup number 185 in the email templates\n00000ba 186 hours ago  chore: small cleanup number 186 in the background job queue\n00000bb 187 hours ago  chore: small cleanup number 187 in the S3 upload retries\n00000bc 188 hours ago  chore: small cleanup number 188 in the audit log\n00000bd 189 hours ago  chore: small cleanup number 189 in the search index rebuild\n00000be 190 hours ago  chore: small cleanup number 190 in the invoice CSV export\n00000bf 191 hours ago  chore: small cleanup number 191 in the webhook signature check\n00000c0 192 hours ago  chore: small cleanup number 192 in the rate limiter\n00000c1 193 hours ago  chore: small cleanup number 193 in the OpenAPI schema\n00000c2 194 hours ago  chore: small cleanup number 194 in the admin dashboard filters\n00000c3 195 hours ago  chore: small cleanup number 195 in the email templates\n00000c4 196 hours ago  chore: small cleanup number 196 in the background job queue\n00000c5 197 hours ago  chore: small cleanup number 197 in the S3 upload retries\n00000c6 198 hours ago  chore: small cleanup number 198 in the audit log\n00000c7 199 hours ago  chore: small cleanup number 199 in the search index rebuild\n",
+  "ledger": {
+    "memory": [
+      {
+        "id": "000000",
+        "title": "Tidy up the invoice CSV export (round 0)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1793750400000
+      },
+      {
+        "id": "000001",
+        "title": "Tidy up the webhook signature check (round 1)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1793664000000
+      },
+      {
+        "id": "000002",
+        "title": "Tidy up the rate limiter (round 2)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1793577600000
+      },
+      {
+        "id": "000003",
+        "title": "Tidy up the OpenAPI schema (round 3)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1793491200000
+      },
+      {
+        "id": "000004",
+        "title": "Tidy up the admin dashboard filters (round 4)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1793404800000
+      },
+      {
+        "id": "000005",
+        "title": "Tidy up the email templates (round 5)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1793318400000
+      },
+      {
+        "id": "000006",
+        "title": "Tidy up the background job queue (round 6)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1793232000000
+      },
+      {
+        "id": "000007",
+        "title": "Tidy up the S3 upload retries (round 7)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1793145600000
+      },
+      {
+        "id": "000008",
+        "title": "Tidy up the audit log (round 8)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1793059200000
+      },
+      {
+        "id": "000009",
+        "title": "Tidy up the search index rebuild (round 9)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1792972800000
+      },
+      {
+        "id": "00000a",
+        "title": "Tidy up the invoice CSV export (round 10)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792886400000
+      },
+      {
+        "id": "00000b",
+        "title": "Tidy up the webhook signature check (round 11)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792800000000
+      },
+      {
+        "id": "00000c",
+        "title": "Tidy up the rate limiter (round 12)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1792713600000
+      },
+      {
+        "id": "00000d",
+        "title": "Tidy up the OpenAPI schema (round 13)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792627200000
+      },
+      {
+        "id": "00000e",
+        "title": "Tidy up the admin dashboard filters (round 14)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792540800000
+      },
+      {
+        "id": "00000f",
+        "title": "Tidy up the email templates (round 15)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1792454400000
+      },
+      {
+        "id": "000010",
+        "title": "Tidy up the background job queue (round 16)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792368000000
+      },
+      {
+        "id": "000011",
+        "title": "Tidy up the S3 upload retries (round 17)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792281600000
+      },
+      {
+        "id": "000012",
+        "title": "Tidy up the audit log (round 18)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1792195200000
+      },
+      {
+        "id": "000013",
+        "title": "Tidy up the search index rebuild (round 19)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792108800000
+      },
+      {
+        "id": "000014",
+        "title": "Tidy up the invoice CSV export (round 20)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1792022400000
+      },
+      {
+        "id": "000015",
+        "title": "Tidy up the webhook signature check (round 21)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1791936000000
+      },
+      {
+        "id": "000016",
+        "title": "Tidy up the rate limiter (round 22)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791849600000
+      },
+      {
+        "id": "000017",
+        "title": "Tidy up the OpenAPI schema (round 23)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791763200000
+      },
+      {
+        "id": "000018",
+        "title": "Tidy up the admin dashboard filters (round 24)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1791676800000
+      },
+      {
+        "id": "000019",
+        "title": "Tidy up the email templates (round 25)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791590400000
+      },
+      {
+        "id": "00001a",
+        "title": "Tidy up the background job queue (round 26)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791504000000
+      },
+      {
+        "id": "00001b",
+        "title": "Tidy up the S3 upload retries (round 27)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1791417600000
+      },
+      {
+        "id": "00001c",
+        "title": "Tidy up the audit log (round 28)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791331200000
+      },
+      {
+        "id": "00001d",
+        "title": "Tidy up the search index rebuild (round 29)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791244800000
+      },
+      {
+        "id": "00001e",
+        "title": "Tidy up the invoice CSV export (round 30)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1791158400000
+      },
+      {
+        "id": "00001f",
+        "title": "Tidy up the webhook signature check (round 31)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1791072000000
+      },
+      {
+        "id": "000020",
+        "title": "Tidy up the rate limiter (round 32)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1790985600000
+      },
+      {
+        "id": "000021",
+        "title": "Tidy up the OpenAPI schema (round 33)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1790899200000
+      },
+      {
+        "id": "000022",
+        "title": "Tidy up the admin dashboard filters (round 34)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1790812800000
+      },
+      {
+        "id": "000023",
+        "title": "Tidy up the email templates (round 35)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1790726400000
+      },
+      {
+        "id": "000024",
+        "title": "Tidy up the background job queue (round 36)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1790640000000
+      },
+      {
+        "id": "000025",
+        "title": "Tidy up the S3 upload retries (round 37)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1790553600000
+      },
+      {
+        "id": "000026",
+        "title": "Tidy up the audit log (round 38)",
+        "category": "next",
+        "response": "acted",
+        "atMs": 1790467200000
+      },
+      {
+        "id": "000027",
+        "title": "Tidy up the search index rebuild (round 39)",
+        "category": "next",
+        "response": "rejected",
+        "atMs": 1790380800000
+      }
+    ]
+  },
+  "sessions": [
+    {
+      "id": "acme-claude-20",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-21",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the webhook signature check: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-22",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-23",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the OpenAPI schema: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-24",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the admin dashboard filters: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-25",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the email templates: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-26",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the background job queue: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-27",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the S3 upload retries: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-28",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    },
+    {
+      "id": "acme-claude-29",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "Work on the search index rebuild: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 200,
+      "atMs": 1796328000000,
+      "kind": "prompt",
+      "session": "acme-claude-20",
+      "text": "Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 201,
+      "atMs": 1796328300000,
+      "kind": "completed",
+      "session": "acme-claude-21",
+      "text": "Done with the webhook signature check. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 202,
+      "atMs": 1796328600000,
+      "kind": "prompt",
+      "session": "acme-claude-22",
+      "text": "Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 203,
+      "atMs": 1796328900000,
+      "kind": "completed",
+      "session": "acme-claude-23",
+      "text": "Done with the OpenAPI schema. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 204,
+      "atMs": 1796329200000,
+      "kind": "prompt",
+      "session": "acme-claude-24",
+      "text": "Work on the admin dashboard filters: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 205,
+      "atMs": 1796329500000,
+      "kind": "completed",
+      "session": "acme-claude-25",
+      "text": "Done with the email templates. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 206,
+      "atMs": 1796329800000,
+      "kind": "prompt",
+      "session": "acme-claude-26",
+      "text": "Work on the background job queue: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 207,
+      "atMs": 1796330100000,
+      "kind": "completed",
+      "session": "acme-claude-27",
+      "text": "Done with the S3 upload retries. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 208,
+      "atMs": 1796330400000,
+      "kind": "prompt",
+      "session": "acme-claude-28",
+      "text": "Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 209,
+      "atMs": 1796330700000,
+      "kind": "completed",
+      "session": "acme-claude-29",
+      "text": "Done with the search index rebuild. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 210,
+      "atMs": 1796331000000,
+      "kind": "prompt",
+      "session": "acme-claude-20",
+      "text": "Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 211,
+      "atMs": 1796331300000,
+      "kind": "completed",
+      "session": "acme-claude-21",
+      "text": "Done with the webhook signature check. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 212,
+      "atMs": 1796331600000,
+      "kind": "prompt",
+      "session": "acme-claude-22",
+      "text": "Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 213,
+      "atMs": 1796331900000,
+      "kind": "completed",
+      "session": "acme-claude-23",
+      "text": "Done with the OpenAPI schema. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 214,
+      "atMs": 1796332200000,
+      "kind": "prompt",
+      "session": "acme-claude-24",
+      "text": "Work on the admin dashboard filters: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 215,
+      "atMs": 1796332500000,
+      "kind": "completed",
+      "session": "acme-claude-25",
+      "text": "Done with the email templates. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 216,
+      "atMs": 1796332800000,
+      "kind": "prompt",
+      "session": "acme-claude-26",
+      "text": "Work on the background job queue: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 217,
+      "atMs": 1796333100000,
+      "kind": "completed",
+      "session": "acme-claude-27",
+      "text": "Done with the S3 upload retries. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 218,
+      "atMs": 1796333400000,
+      "kind": "prompt",
+      "session": "acme-claude-28",
+      "text": "Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 219,
+      "atMs": 1796333700000,
+      "kind": "completed",
+      "session": "acme-claude-29",
+      "text": "Done with the search index rebuild. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 220,
+      "atMs": 1796334000000,
+      "kind": "prompt",
+      "session": "acme-claude-20",
+      "text": "Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 221,
+      "atMs": 1796334300000,
+      "kind": "completed",
+      "session": "acme-claude-21",
+      "text": "Done with the webhook signature check. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 222,
+      "atMs": 1796334600000,
+      "kind": "prompt",
+      "session": "acme-claude-22",
+      "text": "Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 223,
+      "atMs": 1796334900000,
+      "kind": "completed",
+      "session": "acme-claude-23",
+      "text": "Done with the OpenAPI schema. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 224,
+      "atMs": 1796335200000,
+      "kind": "prompt",
+      "session": "acme-claude-24",
+      "text": "Work on the admin dashboard filters: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 225,
+      "atMs": 1796335500000,
+      "kind": "completed",
+      "session": "acme-claude-25",
+      "text": "Done with the email templates. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 226,
+      "atMs": 1796335800000,
+      "kind": "prompt",
+      "session": "acme-claude-26",
+      "text": "Work on the background job queue: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 227,
+      "atMs": 1796336100000,
+      "kind": "completed",
+      "session": "acme-claude-27",
+      "text": "Done with the S3 upload retries. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 228,
+      "atMs": 1796336400000,
+      "kind": "prompt",
+      "session": "acme-claude-28",
+      "text": "Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 229,
+      "atMs": 1796336700000,
+      "kind": "completed",
+      "session": "acme-claude-29",
+      "text": "Done with the search index rebuild. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 230,
+      "atMs": 1796337000000,
+      "kind": "prompt",
+      "session": "acme-claude-20",
+      "text": "Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 231,
+      "atMs": 1796337300000,
+      "kind": "completed",
+      "session": "acme-claude-21",
+      "text": "Done with the webhook signature check. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 232,
+      "atMs": 1796337600000,
+      "kind": "prompt",
+      "session": "acme-claude-22",
+      "text": "Work on the rate limiter: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 233,
+      "atMs": 1796337900000,
+      "kind": "completed",
+      "session": "acme-claude-23",
+      "text": "Done with the OpenAPI schema. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 234,
+      "atMs": 1796338200000,
+      "kind": "prompt",
+      "session": "acme-claude-24",
+      "text": "Work on the admin dashboard filters: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 235,
+      "atMs": 1796338500000,
+      "kind": "completed",
+      "session": "acme-claude-25",
+      "text": "Done with the email templates. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 236,
+      "atMs": 1796338800000,
+      "kind": "prompt",
+      "session": "acme-claude-26",
+      "text": "Work on the background job queue: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 237,
+      "atMs": 1796339100000,
+      "kind": "completed",
+      "session": "acme-claude-27",
+      "text": "Done with the S3 upload retries. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you want a follow-up.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 238,
+      "atMs": 1796339400000,
+      "kind": "prompt",
+      "session": "acme-claude-28",
+      "text": "Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 239,
+      "atMs": 1796339700000,
+      "kind": "completed",
+      "session": "acme-claude-29",
+      "text": "I added the migration for the new invoices.due_at column, but the test migrations_apply_in_order still fails on a clean database: migration 0042 runs before 0041 because of the file names (migrations/0042_due_at.sql). I stopped here; renaming it needs a decision about deployed databases.",
+      "harness": "claude-code"
+    }
+  ],
+  "urgentJournal": [
+    {
+      "seq": 180,
+      "atMs": 1796324400000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0300 in an indirect dependency (time 0.1.0), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:0"
+    },
+    {
+      "seq": 181,
+      "atMs": 1796324460000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0301 in an indirect dependency (time 0.1.1), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:1"
+    },
+    {
+      "seq": 182,
+      "atMs": 1796324520000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0302 in an indirect dependency (time 0.1.2), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:2"
+    },
+    {
+      "seq": 183,
+      "atMs": 1796324580000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0303 in an indirect dependency (time 0.1.3), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:3"
+    },
+    {
+      "seq": 184,
+      "atMs": 1796324640000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0304 in an indirect dependency (time 0.1.4), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:4"
+    },
+    {
+      "seq": 185,
+      "atMs": 1796324700000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0305 in an indirect dependency (time 0.1.5), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:5"
+    },
+    {
+      "seq": 186,
+      "atMs": 1796324760000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0306 in an indirect dependency (time 0.1.6), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:6"
+    },
+    {
+      "seq": 187,
+      "atMs": 1796324820000,
+      "kind": "fact",
+      "session": "audit",
+      "text": "cargo audit: advisory RUSTSEC-2024-0307 in an indirect dependency (time 0.1.7), unmaintained; no fix available. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you",
+      "key": "audit:7"
+    }
+  ],
+  "thread": [],
+  "instructions": [
+    "Rule 0: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 1: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 2: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 3: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 4: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 5: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 6: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 7: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 8: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 9: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 10: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 11: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 12: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 13: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 14: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 15: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 16: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 17: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 18: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 19: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 20: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 21: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 22: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 23: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 24: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 25: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 26: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 27: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 28: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 29: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 30: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 31: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 32: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 33: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 34: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 35: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 36: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 37: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 38: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 39: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 40: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 41: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 42: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 43: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 44: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 45: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 46: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 47: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 48: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 49: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 50: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 51: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 52: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 53: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 54: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 55: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 56: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 57: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 58: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 59: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 60: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 61: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 62: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 63: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 64: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 65: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 66: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 67: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 68: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 69: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 70: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 71: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 72: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 73: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 74: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 75: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 76: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 77: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 78: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 79: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 80: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 81: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 82: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 83: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 84: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 85: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 86: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 87: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 88: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 89: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 90: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 91: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 92: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 93: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 94: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 95: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 96: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 97: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 98: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 99: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 100: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 101: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 102: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 103: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 104: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 105: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 106: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 107: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 108: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 109: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 110: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 111: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 112: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 113: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 114: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 115: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 116: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 117: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 118: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 119: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 120: when you look at the invoice CSV export, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 121: when you look at the webhook signature check, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 122: when you look at the rate limiter, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 123: when you look at the OpenAPI schema, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 124: when you look at the admin dashboard filters, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 125: when you look at the email templates, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 126: when you look at the background job queue, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 127: when you look at the S3 upload retries, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 128: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments.",
+    "Rule 129: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that only changes formatting or comments."
+  ],
+  "repoInstructions": [],
+  "playbook": "# DOPPEL.md\n\n- Area 0: the invoice CSV export is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 1: the webhook signature check is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 2: the rate limiter is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 3: the OpenAPI schema is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 4: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 5: the email templates is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 6: the background job queue is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 7: the S3 upload retries is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 8: the audit log is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 9: the search index rebuild is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 10: the invoice CSV export is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 11: the webhook signature check is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 12: the rate limiter is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 13: the OpenAPI schema is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 14: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 15: the email templates is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 16: the background job queue is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 17: the S3 upload retries is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 18: the audit log is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 19: the search index rebuild is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 20: the invoice CSV export is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 21: the webhook signature check is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 22: the rate limiter is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 23: the OpenAPI schema is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 24: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 25: the email templates is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 26: the background job queue is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 27: the S3 upload retries is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 28: the audit log is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 29: the search index rebuild is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 30: the invoice CSV export is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 31: the webhook signature check is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 32: the rate limiter is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 33: the OpenAPI schema is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 34: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 35: the email templates is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 36: the background job queue is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 37: the S3 upload retries is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 38: the audit log is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 39: the search index rebuild is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 40: the invoice CSV export is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 41: the webhook signature check is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 42: the rate limiter is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 43: the OpenAPI schema is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 44: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 45: the email templates is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 46: the background job queue is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 47: the S3 upload retries is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 48: the audit log is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 49: the search index rebuild is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 50: the invoice CSV export is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 51: the webhook signature check is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 52: the rate limiter is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 53: the OpenAPI schema is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 54: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 55: the email templates is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 56: the background job queue is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 57: the S3 upload retries is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 58: the audit log is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n- Area 59: the search index rebuild is owned by the platform team; cards about it go to them, in plain words, with the file and line.\n",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j239",
+        "match": [
+          "migration"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j239": [
+        "new_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 2,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

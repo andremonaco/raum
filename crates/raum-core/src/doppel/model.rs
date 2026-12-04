@@ -199,6 +199,11 @@ pub struct DoppelItem {
     /// When the item last went from live to closed. 0 = live, or closed
     /// before this was recorded (then `updated_at_ms` stands in).
     pub closed_at_ms: u64,
+    /// Why the run that added this was started, when selection started it
+    /// on its own (`Selection::reason`, made by code): what the card's
+    /// "Why this?" shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub because: Option<String>,
 }
 
 /// Where in the software lifecycle something sits. doppel is meant to keep
@@ -731,6 +736,13 @@ pub struct RunRecord {
     pub resolved: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What selection picked for this run (`select::rank_work`), when it
+    /// was started for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<super::situation::Selection>,
+    /// Selection alone started this run: nothing new had happened.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub elective: bool,
 }
 
 /// A new run id: the time in hex and a counter, unique within this process

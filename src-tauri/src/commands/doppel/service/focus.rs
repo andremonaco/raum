@@ -5,10 +5,6 @@
 //! model; recorded as a study, so it counts toward the budget and not
 //! toward looks.
 
-// Not called yet: plan 30's P3.6 calls `draft_focus` from `beat`, after the
-// inventory pass. Remove this then.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 

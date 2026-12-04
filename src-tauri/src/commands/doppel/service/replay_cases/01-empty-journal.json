@@ -1,0 +1,33 @@
+{
+  "name": "01-empty-journal",
+  "about": "Nothing happened since the last look and git is clean.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [],
+  "journal": [],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": true,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 0,
+    "quiet": true,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

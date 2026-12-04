@@ -46,4 +46,7 @@ extend-exclude = [
     # spelling drift in those scopes (e.g. "repitition") matches grammars in
     # the wild and must not be "fixed" or syntax highlighting breaks.
     "frontend/src/themes/catalog/**/*.json",
+    # Rendered doppel prompts, frozen as they were sent: a prompt cuts long
+    # lines mid-word ("anythin […]"), and the cut is what is measured.
+    "src-tauri/src/commands/doppel/service/replay_cases/snapshots/**",
 ]

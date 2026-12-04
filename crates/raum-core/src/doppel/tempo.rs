@@ -108,18 +108,26 @@ impl Ledger {
             Tempo::Active
         } else if self.situation.operated(now_ms)
             || self.knowledge.allowed_probes().next().is_some()
-            || self.knowledge.facts.iter().any(|f| {
-                f.origin.may_set_situation()
-                    && matches!(
-                        f.topic.as_str(),
-                        "deploy" | "url" | "environment" | "service"
-                    )
-            })
+            || self.files_say_deployed()
         {
             Tempo::Production
         } else {
             Tempo::Quiet
         }
+    }
+
+    /// What doppel learned from the project's own files (never from outside
+    /// text) says it runs somewhere: a deployment, URL, environment or
+    /// service fact. It sets the cadence and may prompt the owner's
+    /// question whether the project is live; it is never a commitment.
+    pub fn files_say_deployed(&self) -> bool {
+        self.knowledge.facts.iter().any(|f| {
+            f.origin.may_set_situation()
+                && matches!(
+                    f.topic.as_str(),
+                    "deploy" | "url" | "environment" | "service"
+                )
+        })
     }
 }
 

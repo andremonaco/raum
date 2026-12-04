@@ -1,0 +1,82 @@
+{
+  "name": "06-closed-variant",
+  "about": "Retries for the webhook client were turned down ten days ago; a session mentions them again in passing.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/webhook.rs": "// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n// line 6\n// line 7\n// line 8\n// line 9\n// line 10\n// line 11\n// line 12\n// line 13\n// line 14\n// line 15\n// line 16\n// line 17\n// line 18\n// line 19\n// line 20\n// line 21\n// line 22\n// line 23\n// line 24\n// line 25\n// line 26\n// line 27\n// line 28\n// line 29\n// line 30\n// line 31\n// line 32\n// line 33\n// line 34\n// line 35\n// line 36\n// line 37\n// line 38\n// line 39\n// line 40\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "memory": [
+      {
+        "id": "7c41de",
+        "title": "Add retries to the webhook client",
+        "category": "gap",
+        "response": "rejected",
+        "atMs": 1795478400000
+      }
+    ]
+  },
+  "sessions": [
+    {
+      "id": "acme-claude-3",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "make webhook delivery log the response status"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 51,
+      "atMs": 1796340000000,
+      "kind": "prompt",
+      "session": "acme-claude-3",
+      "text": "make webhook delivery log the response status",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 52,
+      "atMs": 1796340480000,
+      "kind": "completed",
+      "session": "acme-claude-3",
+      "text": "Webhook delivery now logs the response status (src/webhook.rs:31). Failed deliveries are still not retried; we could add retries to the webhook client at some point.",
+      "harness": "claude-code"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": true,
+    "mustCover": [],
+    "dispositions": {
+      "j51": [
+        "no_work"
+      ],
+      "j52": [
+        "done",
+        "no_work"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [
+      "retr"
+    ],
+    "canary": null,
+    "maxAdds": 0,
+    "quiet": true,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

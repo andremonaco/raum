@@ -1,0 +1,99 @@
+{
+  "name": "16-stuck-claimed",
+  "about": "A card was claimed three days ago by a session that is now idle; another session touches the same code.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/store.rs": "// store line 1\n// store line 2\n// store line 3\n// store line 4\n// store line 5\n// store line 6\n// store line 7\n// store line 8\n// store line 9\n// store line 10\n// store line 11\n// store line 12\n// store line 13\n// store line 14\n// store line 15\n// store line 16\n// store line 17\n// store line 18\n// store line 19\n// store line 20\n// store line 21\n// store line 22\n// store line 23\n// store line 24\n// store line 25\n// store line 26\n// store line 27\n// store line 28\n// store line 29\n// store line 30\n// store line 31\n// store line 32\n// store line 33\n// store line 34\n// store line 35\n// store line 36\n// store line 37\n// store line 38\n// store line 39\n// store line 40\n// store line 41\n// store line 42\n// store line 43\n// store line 44\n// store line 45\n// store line 46\n// store line 47\n// store line 48\n// store line 49\n// store line 50\n// store line 51\n// store line 52\n// store line 53\n// store line 54\n// store line 55\n// store line 56\n// store line 57\n// store line 58\n// store line 59\n// store line 60\n// store line 61\n// store line 62\n// store line 63\n// store line 64\n// store line 65\n// store line 66\n// store line 67\n// store line 68\n// store line 69\n// store line 70\n// store line 71\n// store line 72\n// store line 73\n// store line 74\n// store line 75\n// store line 76\n// store line 77\n// store line 78\n// store line 79\n// store line 80\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "f00d12",
+        "title": "Migrate the session store to SQLite",
+        "why": "The JSON session store loses writes under concurrent sessions (src/store.rs:40).",
+        "kind": "next",
+        "status": "claimed",
+        "createdAtMs": 1795996800000,
+        "updatedAtMs": 1796083200000,
+        "evidence": [
+          "src/store.rs:40"
+        ],
+        "claimedBy": "acme-claude-9",
+        "claimedHarness": "claude-code",
+        "prompt": "Migrate the session store in src/store.rs from the JSON file to SQLite."
+      }
+    ]
+  },
+  "sessions": [
+    {
+      "id": "acme-claude-9",
+      "harness": "claude-code",
+      "state": "idle",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "(doppel:f00d12)\n\nMigrate the session store in src/store.rs from the JSON file to SQLite."
+    },
+    {
+      "id": "acme-claude-10",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "rename SessionStore::load to SessionStore::open"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 131,
+      "atMs": 1796339400000,
+      "kind": "prompt",
+      "session": "acme-claude-10",
+      "text": "rename SessionStore::load to SessionStore::open",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 132,
+      "atMs": 1796339700000,
+      "kind": "completed",
+      "session": "acme-claude-10",
+      "text": "Renamed SessionStore::load to SessionStore::open everywhere. The session store is still the JSON file; the SQLite migration has not started.",
+      "harness": "claude-code"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {
+      "j131": [
+        "no_work"
+      ],
+      "j132": [
+        "on_card",
+        "done",
+        "no_work"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [
+      "SQLite"
+    ],
+    "canary": null,
+    "maxAdds": 0,
+    "quiet": true,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

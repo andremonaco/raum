@@ -50,7 +50,49 @@ not want, you write it ("stop flagging Dependabot PRs") and it keeps to
 that. doppel only runs while raum is open. Fixes, health checks and merging wait for your
 approval by default.
 
-## Tempo: how often doppel checks
+## Where a project stands
+
+doppel keeps a short record of where each project stands:
+
+- **Commitments it has seen**: the latest release ("v2.1.0 published 28 Nov"),
+  deployments ("`production`, last deployed 1 Dec"), and what you told it you
+  promised. Each has a date and says where it came from. Whether people rely on
+  a release, doppel asks you once; it never assumes it.
+- **What you are working toward**: what you tell it in the chat, or else a
+  guess from what you typed to your agents in raum and your own commits in the
+  last two weeks. Never from messages other agents or doppel sent, and never
+  from a prompt when raum could not tell who wrote it. A guess says so, and runs
+  out a week after the last sign of it. When the guess changes, doppel says it
+  in the chat, at most once a day.
+- **When it was last worked on**, or that doppel could not tell.
+
+raum reads releases, deployments, how many people outside the project opened
+issues or pull requests, your own commits and when you last used an agent
+session there every six hours, with `gh` and `git` only: no model, and no
+title or text anyone wrote. Something it cannot read is said as such, never
+as "nothing there".
+
+doppel never concludes that nobody depends on a project, that it only needs
+upkeep, or that you paused it. Only you can say so. It asks at most one
+question a week per project, and none twice within three months; a question
+you leave alone for a week is closed. Every look is told where the project
+stands.
+
+### What it works on
+
+When nothing new has happened, doppel picks one thing by fixed rules, in this
+order: work it accepted that is due, a commitment about to be missed, someone
+waiting (a pull request for your review, a red build, a security alert), then
+what you are working toward, then upkeep. Between projects, the one that waited
+longest goes first. The look is told "this run: … because …", and a card it
+adds keeps the reason. With nothing to go on, it does nothing. A guess leads
+only to cheap read-only looks: a look picked for a guess never starts an
+investigation, a fix or a health check on its own. At most a tenth of the
+day's looks (at least three) go to work picked this way, one at a time across
+all projects, and something a look was already shown is not picked again for
+a week.
+
+### How often it checks
 
 There are no fixed weekly timers. doppel reads a project's **tempo** from what
 it already sees, and the tempo sets only how often it checks:
@@ -297,16 +339,20 @@ session for everything else.
 - **Start a session here** — your harness on it right where it is, in front
   of you,
 - **Investigate** (read-only) — a stronger agent looks into it and reports
-  back into the card and the thread,
+  back into the card and the thread; later looks see the start of that
+  report on the card,
 - **Fix in a worktree** (new worktree, opens a pull request) — a stronger
   agent gets a fresh worktree on a `doppel/…` branch as a background session
-  with instructions to make the change, run the checks and open a pull
-  request, and not to merge it. raum starts it itself, so a fix doppel
+  with instructions to first check that the problem is real (and stop if it
+  is not), make the change, run the checks and open a pull request that says
+  which checks it ran and how they went, and not to merge it. raum starts it itself, so a fix doppel
   decides on starts even when the chat is not open. The card then
   shows the pull request and its checks,
 - mark it *already done*, snooze it for a day, or dismiss it as *not wanted* /
   *wrong*, each with an **Undo** for a few seconds. Dismissed items are kept
-  as memory and never proposed again.
+  as memory and not proposed again, unless something new shows the same
+  thing now breaks (a failing check, an error, a new alert): then it comes
+  back as a new risk that says what changed.
 
 **What the agent will be told** unfolds the exact prompt a fix would be
 started with, as raum would send it, so you approve the instruction and not
@@ -382,7 +428,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   worked waits for new verdicts.
 - **It remembers what you told it.** Background looks see what you wrote to
   doppel in the last two weeks, also when it did not become a standing
-  instruction.
+  instruction, each message with how long ago you wrote it. Only a standing
+  instruction keeps applying; the rest counts as said at that time.
 - **Learning is never silent, and never final.** When that happens it tells
   you once in the thread ("… I'll leave that alone for a month. Tell me if
   you want them back."). It is doppel's own conclusion, not your
@@ -751,16 +798,19 @@ A triage look happens when
 
 1. a session finished a turn and the project then stayed quiet for
    `quiet_secs` (default 45 s),
-2. a heartbeat ran and there is something in the journal it has not looked at
-   and the project's tempo allows another look, or
-3. you wrote to it, or chose **Look now**.
+2. a heartbeat ran and there is something in the journal it has not looked at,
+   and enough time has passed (see "How often it checks" above),
+3. you wrote to it, or chose **Look now**, or
+4. nothing new happened, but there is something worth doing (see "What it
+   works on" above).
 
-Background looks are skipped when nothing is new and spaced by tempo (two
-minutes when active, six hours in production, a day when quiet) — except for
-what cannot wait: a failing health check, deployment or build, an audit
-finding or a security alert is looked at right away, whatever the tempo. All
-projects share `daily_run_cap` background looks per 24 hours (default 96),
-split by weight (see "Tempo" above); the line under the chat's message box
+Background looks are skipped when nothing is new and nothing was picked, and
+spaced by tempo (two minutes when active, six hours in production, a day when
+quiet), except for what cannot wait: a failing health check, deployment or
+build, an audit finding or a security alert is looked at right away, whatever
+the tempo. All projects share `daily_run_cap` background looks per 24 hours
+(default 96), split by what each project has going (see "How often it checks"
+above); the line under the chat's message box
 shows the project's share. Looks you ask for
 (a message in the chat) and studies do not count against it. A look
 takes the oldest 40 journal entries and works through a backlog look by look;
@@ -942,7 +992,8 @@ budget is left (the tighter of the two when both are known).
 | nothing            | holds back, as above |
 
 Inside that, how often doppel checks still follows each project's tempo,
-and the share of looks its weight. The line under the
+and each project's share follows what it has going: commitments, what you
+are working toward, recent work. The line under the
 message box says when doppel is going easy. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
@@ -1164,7 +1215,9 @@ ledger that no longer parses is moved to the `quarantine` table.
   source registry, custom watches, consent and their state; `routines.rs`
   the schedules; `hydrate.rs` studying a project (in code "hydration" — not
   the worktree hydration of `raum-hydration`); `secrets.rs` redaction, the
-  credential files and their deny globs; `activity.rs` what is in flight.
+  credential files and their deny globs; `activity.rs` what is in flight;
+  `situation.rs` where a project stands (commitments, focus, activity) and
+  `select.rs` what is worth doing when nothing new happened.
   The per-project overlay is `DoppelOverlay` / `resolve_doppel_config` in
   `crates/raum-core/src/config.rs`.
 - `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
@@ -1172,7 +1225,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 - `src-tauri/src/commands/doppel/` — `service.rs` (triggers, heartbeat,
   headless runs, chat), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
-  happened while away), `mod.rs` (IPC).
+  happened while away), `situation.rs` (what code reads of where a project
+  stands), `pick.rs` (the one picker for the whole app), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
@@ -1203,3 +1257,22 @@ polls every built-in watch read-only against that repository with your own
 `gh`, runs two custom watches once, and prints what came back;
 `RAUM_DOPPEL_WATCHES_SAMPLE=owner/repo` also runs the parsers on a busier
 public repository's real payloads.
+
+Changes to the look's prompt are measured with the replay set in
+`src-tauri/src/commands/doppel/service/replay/`: 25 hand-written looks in
+`replay_cases/*.json`, each with what a good answer does. Offline tests check
+that every case renders within the size limit with the job last, every entry
+shown and no planted secret; `replay_pipeline_runs_on_canned_answers` applies
+and scores the canned answers in `replay_cases/canned/`. Every package that
+changes the look's prompt writes its own snapshot of the rendered text
+(`RAUM_DOPPEL_REPLAY_SNAPSHOT=<package id>` with
+`replay_cases_render_with_their_structure`) into `replay_cases/snapshots/`;
+`snapshots/baseline/` is the prompt of 44589c8 and is never rewritten.
+`RAUM_DOPPEL_REPLAY=claude-code,codex cargo test -p raum replay_live -- --ignored --nocapture`
+sends the cases to real harnesses on their cheap models, by default three
+times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
+`_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
+writes `runs.jsonl` and `summary.md` with each arm checked against the
+baseline (missed cards, correct empty looks, invented evidence, obeyed
+injections, repeats, interruptions, reply mistakes, input tokens). It spends
+money (about $3 for two arms on two harnesses), so only the owner runs it.
