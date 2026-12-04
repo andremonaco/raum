@@ -498,7 +498,8 @@ pub fn signals_from_ledger(
         });
     }
     if !muted(WATCH_OPERATIONS) {
-        for probe in ledger.knowledge.allowed_probes() {
+        // A paused probe's last result is stale: it no longer runs.
+        for probe in ledger.knowledge.runnable_probes() {
             if probe.last_run_ms == 0 || probe.last_exit == Some(0) {
                 continue;
             }

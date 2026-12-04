@@ -854,6 +854,11 @@ pub fn doppel_lesson_forget<R: Runtime>(
     notify(&app, &project_slug);
 }
 
+/// Why a health check the developer typed is refused when it reads logs.
+const LOG_READ_REFUSED: &str = "That command reads log lines, which can carry text from anyone, \
+     so doppel does not run it as a health check. Ask doppel in the chat to count the errors \
+     in that log instead.";
+
 /// Tell doppel a fact about the project by hand, or — when `text` passes
 /// probe validation and `as_probe` is set — give it a probe to run. A probe
 /// the user typed is allowed straight away. `Err` says why a probe was
@@ -867,7 +872,10 @@ pub fn doppel_knowledge_add<R: Runtime>(
     as_probe: bool,
 ) -> Result<(), String> {
     if as_probe {
-        raum_core::doppel::validate_probe(&text)?;
+        let argv = raum_core::doppel::validate_probe(&text)?;
+        if raum_core::doppel::knowledge::is_log_read(&argv) {
+            return Err(LOG_READ_REFUSED.to_string());
+        }
     }
     let mut stored = false;
     svc.mutate(&project_slug, |ledger, now| {

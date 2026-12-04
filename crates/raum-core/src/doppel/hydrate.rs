@@ -1308,8 +1308,8 @@ with its real names) and `kind`, one of:\n",
             p,
             "- `probe` — a READ-ONLY command to run on every heartbeat to see whether the running \
 system is healthy. Needs `prompt` (the exact command — one program, concrete names taken from \
-the evidence above, no pipes, no shell syntax, nothing that writes, deploys, streams or prints \
-secrets) and `note` (what it tells you). At most {MAX_PROBES_PROPOSED}, and only for \
+the evidence above, no pipes, no shell syntax, nothing that writes, deploys, streams, reads log \
+lines or prints secrets) and `note` (what it tells you). At most {MAX_PROBES_PROPOSED}, and only for \
 infrastructure the evidence shows this project really uses."
         );
     }

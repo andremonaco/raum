@@ -273,6 +273,8 @@ export interface DoppelProbe {
   lastRunMs: number;
   lastExit?: number;
   lastOutput: string;
+  /** Why it no longer runs, whatever its status: it reads log lines. */
+  paused?: string;
 }
 
 /** Where doppel is in getting to know a project. `waiting` and `failed` say
@@ -1788,7 +1790,7 @@ export function doppelPresence(view: DoppelView | undefined): DoppelPresence {
 function onlyCard(view: DoppelView): DoppelItem | undefined {
   const open = view.items.filter((i) => i.status === "open");
   const asks =
-    view.knowledge.probes.filter((p) => p.status === "proposed").length +
+    view.knowledge.probes.filter((p) => p.status === "proposed" && !p.paused).length +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
   return open.length === 1 && asks === 0 ? open[0] : undefined;
@@ -2107,7 +2109,8 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
       });
     }
     for (const probe of view.knowledge.probes) {
-      if (probe.status !== "proposed") continue;
+      // A paused probe is no longer offered: it reads log lines.
+      if (probe.status !== "proposed" || probe.paused) continue;
       asks.push({
         kind: "probe",
         key: `${slug}:p:${probe.id}`,

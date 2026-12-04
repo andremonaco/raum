@@ -526,7 +526,8 @@ month; never secrets.\n\
 - `probe` — one READ-ONLY command you would like to run on every heartbeat to observe the \
 running system (for example `fly status -a <app>`, `kubectl get pods -n <ns>`, \
 `curl -fsS -m 5 https://<host>/healthz`). Needs `prompt` (the exact command: one program, no \
-pipes, no shell syntax, nothing that writes, deploys, streams or prints secrets) and `note` \
+pipes, no shell syntax, nothing that writes, deploys, streams, reads log lines or prints \
+secrets) and `note` \
 (what it tells you). Only propose a probe for infrastructure you KNOW this project uses.\n"
     );
     if !escalate.is_empty() {
@@ -650,9 +651,12 @@ pub(crate) fn render_knowledge(p: &mut String, k: &Knowledge, budget: usize, fir
     let mut lines: Vec<String> = Vec::with_capacity(k.probes.len() + facts.len());
     for probe in &k.probes {
         let state = match probe.status {
+            ProbeStatus::Denied => "the developer said no — do not propose it again",
+            _ if probe.paused.is_some() => {
+                "paused: it reads log lines, so it no longer runs as a probe"
+            }
             ProbeStatus::Allowed => "you run it every heartbeat",
             ProbeStatus::Proposed => "proposed, waiting for the developer",
-            ProbeStatus::Denied => "the developer said no — do not propose it again",
         };
         lines.push(format!(
             "- probe `{}` — {} ({state})",
@@ -1347,6 +1351,31 @@ mod tests {
         ));
         assert!(p.contains("the developer said no — do not propose it again"));
         assert!(p.contains("- `probe` — one READ-ONLY command"));
+    }
+
+    #[test]
+    fn a_paused_probe_is_not_said_to_run() {
+        use crate::doppel::knowledge::{Knowledge, Probe};
+        let ledger = Ledger {
+            knowledge: Knowledge {
+                probes: vec![Probe {
+                    command: "kubectl logs web".into(),
+                    purpose: "errors".into(),
+                    status: ProbeStatus::Allowed,
+                    paused: Some("reads log lines".into()),
+                    ..Probe::default()
+                }],
+                ..Knowledge::default()
+            },
+            ..Ledger::default()
+        };
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(p.contains(
+            "- probe `kubectl logs web` — errors (paused: it reads log lines, so it no longer \
+             runs as a probe)"
+        ));
+        assert!(!p.contains("you run it every heartbeat"));
+        assert!(p.contains("reads log lines or prints secrets"));
     }
 
     #[test]

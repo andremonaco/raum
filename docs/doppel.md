@@ -476,9 +476,17 @@ A probe is a command learned from chat logs, so it is treated as untrusted:
 - **Nothing that prints secrets or never ends.** Commands naming secrets,
   tokens, keys or app settings are refused, as are config dumps
   (`kubectl describe`, `kubectl … -o yaml`, `docker inspect`, `helm get`,
-  `terraform show`) and log tails. Before output is stored or shown to a
-  model, lines naming a credential are dropped together with the value line
-  after them, and any long opaque token or `user:pass@host` URL is replaced.
+  `terraform show`) and log tails that never end (`fly logs` only with
+  `--no-tail`). Before output is stored or shown to a model, lines naming a
+  credential are dropped together with the value line after them, and any
+  long opaque token or `user:pass@host` URL is replaced.
+- **No log lines.** A command that reads log lines (`kubectl logs`,
+  `fly logs`, `journalctl`, `gh run view --log-failed`) is never a probe.
+  Log lines can carry text from anyone, such as a request path, and a look
+  reads a probe's output as it is. doppel does not propose one, and refuses
+  one you type. A probe like that you allowed earlier is paused: it no
+  longer runs, doppel says so once in the chat, and the project's settings
+  under doppel show it as paused.
 - 20 seconds and 1 500 characters per run.
 
 You can type a probe yourself; it is checked by the same rules and tells you
@@ -646,7 +654,8 @@ stage         = "operate"          # plan / build / review / ship / operate
   the chat to stop it.
 - **What it prints counts as outside-written** unless you set
   `outside_written = false` in `config.toml` or `project.toml`: a look that
-  was shown it will not start a fix on its own.
+  was shown it will not start a fix on its own. A command that reads log
+  lines always counts as outside-written, whatever you set.
 
 ### Routines
 

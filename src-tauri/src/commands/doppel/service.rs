@@ -1339,7 +1339,7 @@ impl DoppelService {
         // running system looks different from last time.
         let mut observed = false;
         if cfg.observe != Autonomy::Off && !muted(WATCH_OPERATIONS) {
-            let probes: Vec<Probe> = before.knowledge.allowed_probes().cloned().collect();
+            let probes = self.probes_to_run(slug);
             // Shown only while allowed probes run.
             let activity = (!probes.is_empty()).then(|| {
                 self.begin_activity(app, slug, ActivityKind::Probing, None, None, !manual)
@@ -1348,55 +1348,7 @@ impl DoppelService {
                 if let Some(activity) = &activity {
                     activity.set_detail(Some(probe.command.clone()));
                 }
-                let Some(result) = run_probe(root, &probe).await else {
-                    continue;
-                };
-                let first_run = probe.last_run_ms == 0;
-                let changed = result.digest != probe.last_digest;
-                // The first run only sets the baseline — unless it fails.
-                let report = changed && (!first_run || result.exit != Some(0));
-                self.mutate(slug, |ledger, now| {
-                    let Some(p) = ledger
-                        .knowledge
-                        .probes
-                        .iter_mut()
-                        .find(|p| p.id == probe.id)
-                    else {
-                        return false;
-                    };
-                    p.last_run_ms = now;
-                    p.last_exit = result.exit;
-                    p.last_digest.clone_from(&result.digest);
-                    p.last_output.clone_from(&result.output);
-                    if result.exit == Some(0) {
-                        // Healthy again: if it fails later, that is news,
-                        // whatever the user said about the last failure.
-                        ledger.end_occurrence(&format!("{WATCH_OPERATIONS}:{}", probe.id));
-                    }
-                    true
-                });
-                if report {
-                    observed = true;
-                    self.append_journal(
-                        slug,
-                        JournalEntry {
-                            at_ms: now_ms(),
-                            kind: JournalKind::Fact,
-                            session: WATCH_OPERATIONS.to_string(),
-                            key: Some(format!("{WATCH_OPERATIONS}:{}", probe.id)),
-                            text: format!(
-                                "`{}` ({}) now exits with {} and prints:\n{}",
-                                probe.command,
-                                probe.purpose,
-                                result
-                                    .exit
-                                    .map_or("a signal".to_string(), |c| c.to_string()),
-                                result.output
-                            ),
-                            ..JournalEntry::default()
-                        },
-                    );
-                }
+                observed |= self.observe_probe(slug, root, &probe).await;
             }
         }
 
@@ -3842,6 +3794,91 @@ fn last_developer_activity(sessions: &[TrackedSession], ledger: &Ledger, slug: &
         .unwrap_or(0)
 }
 
+impl DoppelService {
+    /// The probes this heartbeat runs. First every probe that reads log
+    /// lines is paused, and doppel says once for each allowed one that it
+    /// stopped running it: log lines carry text anyone can write, and a
+    /// probe's output goes into a look as it is.
+    fn probes_to_run(&self, slug: &str) -> Vec<Probe> {
+        let mut stopped = Vec::new();
+        self.mutate(slug, |ledger, _| {
+            stopped = ledger.knowledge.pause_log_reads();
+            !stopped.is_empty()
+        });
+        for command in &stopped {
+            info!(project = slug, probe = %command, "doppel: paused a probe that reads logs");
+            self.post(
+                slug,
+                ThreadRole::Event,
+                &raum_core::doppel::knowledge::log_read_paused_line(command),
+                None,
+            );
+        }
+        self.ledger(slug)
+            .knowledge
+            .runnable_probes()
+            .cloned()
+            .collect()
+    }
+
+    /// Run one probe and record its result; journal it when the running
+    /// system looks different from last time. Returns whether it did.
+    async fn observe_probe(&self, slug: &str, root: &Path, probe: &Probe) -> bool {
+        let Some(result) = run_probe(root, probe).await else {
+            return false;
+        };
+        let first_run = probe.last_run_ms == 0;
+        let changed = result.digest != probe.last_digest;
+        // The first run only sets the baseline — unless it fails.
+        let report = changed && (!first_run || result.exit != Some(0));
+        self.mutate(slug, |ledger, now| {
+            let Some(p) = ledger
+                .knowledge
+                .probes
+                .iter_mut()
+                .find(|p| p.id == probe.id)
+            else {
+                return false;
+            };
+            p.last_run_ms = now;
+            p.last_exit = result.exit;
+            p.last_digest.clone_from(&result.digest);
+            p.last_output.clone_from(&result.output);
+            if result.exit == Some(0) {
+                // Healthy again: if it fails later, that is news,
+                // whatever the user said about the last failure.
+                ledger.end_occurrence(&format!("{WATCH_OPERATIONS}:{}", probe.id));
+            }
+            true
+        });
+        if report {
+            self.append_journal(
+                slug,
+                JournalEntry {
+                    at_ms: now_ms(),
+                    kind: JournalKind::Fact,
+                    session: WATCH_OPERATIONS.to_string(),
+                    key: Some(format!("{WATCH_OPERATIONS}:{}", probe.id)),
+                    text: format!(
+                        "`{}` ({}) now exits with {} and prints:\n{}",
+                        probe.command,
+                        probe.purpose,
+                        result
+                            .exit
+                            .map_or("a signal".to_string(), |c| c.to_string()),
+                        result.output
+                    ),
+                    ..JournalEntry::default()
+                },
+            );
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod probe_tests;
+
 /// What one probe run produced.
 struct ProbeResult {
     exit: Option<i32>,
@@ -3851,9 +3888,16 @@ struct ProbeResult {
 
 /// Run one allowed probe: re-validated, as an argv (never a shell), bounded
 /// in time and output. Lines that look like credentials are dropped before
-/// anything is stored or shown to a model.
+/// anything is stored or shown to a model. A paused probe, or one that
+/// reads log lines, never runs.
 async fn run_probe(root: &Path, probe: &Probe) -> Option<ProbeResult> {
+    if probe.paused.is_some() {
+        return None;
+    }
     let argv = validate_probe(&probe.command).ok()?;
+    if raum_core::doppel::knowledge::is_log_read(&argv) {
+        return None;
+    }
     // The same runner as custom watches: argv, scrubbed env, 20 s, capped
     // and redacted output.
     let (exit, output) = watch::run_readonly(root, &argv).await.ok()?;

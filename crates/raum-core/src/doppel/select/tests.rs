@@ -935,6 +935,14 @@ fn a_failing_health_check_is_a_signal_a_passing_one_is_not() {
     assert_eq!(keys, ["operations:down", "operations:killed"]);
     assert!(signals.iter().all(|s| s.kind == SignalKind::ProbeChanged));
     assert_eq!(signals[0].digest, "down-digest");
+
+    // A paused probe no longer runs: its last failure is no signal.
+    ledger.knowledge.probes[3].paused = Some("reads log lines".into());
+    let keys: Vec<String> = signals_from_ledger(&ledger, |_| false, |_| false)
+        .into_iter()
+        .map(|s| s.key)
+        .collect();
+    assert_eq!(keys, ["operations:killed"]);
 }
 
 #[test]
