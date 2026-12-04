@@ -334,11 +334,11 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             .count(),
         strong_runs_today: todays.iter().filter(|r| r.strong).count(),
         cost_today_usd: (!costs.is_empty()).then(|| costs.iter().sum()),
-        // This project's share of the shared budget, by tempo.
+        // This project's share of the shared budget, by what it has going.
         daily_run_cap: raum_core::doppel::budget_share(
             cfg.daily_run_cap,
-            ledger.tempo(now),
-            &svc.tempos(state, now),
+            ledger.budget_weight(now),
+            &svc.weights(state, now),
             3,
         ),
         daily_strong_cap: cfg.daily_strong_cap,
@@ -948,7 +948,7 @@ pub fn doppel_configure<R: Runtime>(
             .heartbeat_minutes
             .map_or(cfg.heartbeat_minutes, |v| v.min(24 * 60));
         cfg.daily_run_cap = patch.daily_run_cap.map_or(cfg.daily_run_cap, |v| {
-            v.min(u32::MAX / Tempo::Active.weight())
+            v.min(u32::MAX / raum_core::doppel::situation::MAX_WEIGHT)
         });
         cfg.daily_strong_cap = patch.daily_strong_cap.unwrap_or(cfg.daily_strong_cap);
         cfg.daily_scout_cap = patch.daily_scout_cap.unwrap_or(cfg.daily_scout_cap);

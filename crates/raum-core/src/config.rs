@@ -250,12 +250,13 @@ impl Default for GateReviewer {
 pub const DEFAULT_DOPPEL_MAX_OPEN: u32 = 5;
 pub const DEFAULT_DOPPEL_QUIET_SECS: u32 = 45;
 /// Background looks per day across all projects. A look costs about a
-/// cent; an active project gets most of them.
+/// cent; a project with more going on (a focus, a commitment, recent work)
+/// gets more of them.
 pub const DEFAULT_DOPPEL_DAILY_RUN_CAP: u32 = 96;
 pub const DEFAULT_DOPPEL_DAILY_STRONG_CAP: u32 = 6;
 pub const DEFAULT_DOPPEL_HEARTBEAT_MINUTES: u32 = 30;
 /// The timed "ideas" look is off by default: proactive research is the
-/// scouts' job and follows a project's tempo, not a calendar.
+/// scouts' job and follows a project's situation, not a calendar.
 pub const DEFAULT_DOPPEL_IDEAS_DAYS: u32 = 0;
 pub const DEFAULT_DOPPEL_DAILY_SCOUT_CAP: u32 = 12;
 
@@ -344,7 +345,8 @@ pub struct DoppelConfig {
     /// Seconds of quiet after a session finishes before doppel looks.
     pub quiet_secs: u32,
     /// Triage looks per rolling 24 h across all projects; each project gets
-    /// a share by its tempo (`doppel::tempo::budget_share`).
+    /// a share by its weight (`doppel::tempo::budget_share`,
+    /// `doppel::situation::Situation::weight`).
     pub daily_run_cap: u32,
     /// Stronger-agent (research) runs per project per rolling 24 h.
     pub daily_strong_cap: u32,

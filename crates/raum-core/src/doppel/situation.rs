@@ -63,8 +63,8 @@ const PROMISE_KEPT_PAST_DUE_MS: u64 = 30 * DAY_MS;
 const PICKED_KEPT_MS: u64 = 30 * DAY_MS;
 /// People outside the project are counted over this window.
 const OUTSIDE_WINDOW_MS: u64 = 90 * DAY_MS;
-/// Work this recent makes a project active. Same as `tempo.rs`, which P3.3
-/// moves onto [`work_state`].
+/// Work this recent makes a project active, here and for its cadence
+/// (`Ledger::tempo` reads [`work_state`]).
 const ACTIVE_WITHIN_MS: u64 = 36 * HOUR_MS;
 /// …or this many turns over the last four day buckets.
 const ACTIVE_TURNS: u32 = 6;

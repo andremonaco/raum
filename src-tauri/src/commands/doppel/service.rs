@@ -1151,17 +1151,11 @@ impl DoppelService {
             }
         }
         let before = self.ledger(slug);
-        let tempo = before.tempo(now_ms());
         let observer = observer_harness(app, slug, cfg);
         let merge_policy = dependabot_policy(cfg, &before);
         let merging = merge_policy != DependabotMerge::Off;
-        let muted = |w: &str| {
-            if w == WATCH_DEPENDABOT_PRS && merging {
-                // Needed for merging even when it is not being flagged.
-                return false;
-            }
-            before.is_muted(w) || cfg.is_muted(w) || !tempo.runs(w)
-        };
+        // Every watch runs at every tempo; quiet only means less often.
+        let muted = |w: &str| watch_skipped(&before, cfg, merging, w);
         let watching = self.begin_activity(app, slug, ActivityKind::Watching, None, None, !manual);
         let mut report = watch::collect(root, muted).await;
         // The user's own watches run whatever the tempo; a mute stops them,
@@ -1398,16 +1392,20 @@ impl DoppelService {
                 }
             });
         }
-        // Research the project's dependencies: a few per heartbeat, by tempo.
+        // Research the project's dependencies: a few per heartbeat, by what
+        // the project has going (a supported release, a focus, a
+        // commitment), again after a cooldown that follows its cadence.
+        let batch = before.situation.scout_batch(now_ms());
         if scheduled
-            && tempo.scout_batch() > 0
+            && batch > 0
             && cfg.daily_scout_cap > 0
             && !muted(WATCH_DEPENDENCIES)
             && self
                 .pace(&app.state::<AppHandleState>(), cfg, observer)
                 .optional()
         {
-            self.scout(app, slug, root, cfg, tempo).await;
+            let cooldown_ms = before.tempo(now_ms()).scout_cooldown_ms();
+            self.scout(app, slug, root, cfg, batch, cooldown_ms).await;
         }
 
         debug!(
@@ -1462,8 +1460,9 @@ impl DoppelService {
         ok
     }
 
-    /// Tempo of every visible project, for splitting the daily budget.
-    pub(crate) fn tempos(&self, state: &AppHandleState, now: u64) -> Vec<Tempo> {
+    /// Weight of every visible project (`Ledger::budget_weight`: its focus,
+    /// commitments and recent work), for splitting the daily budget.
+    pub(crate) fn weights(&self, state: &AppHandleState, now: u64) -> Vec<u32> {
         let slugs = state
             .config_store
             .lock()
@@ -1472,7 +1471,7 @@ impl DoppelService {
             .unwrap_or_default();
         slugs
             .iter()
-            .map(|slug| self.ledger(slug).tempo(now))
+            .map(|slug| self.ledger(slug).budget_weight(now))
             .collect()
     }
 
@@ -1503,14 +1502,16 @@ impl DoppelService {
     }
 
     /// Send cheap research agents online for the dependencies that are due:
-    /// the ones the code leans on most, a few per heartbeat.
+    /// the ones the code leans on most, `batch` per heartbeat, each again
+    /// after `cooldown_ms`.
     async fn scout<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         slug: &str,
         root: &Path,
         cfg: &DoppelConfig,
-        tempo: Tempo,
+        batch: usize,
+        cooldown_ms: u64,
     ) {
         let (project_name, default_harness) = {
             let state: tauri::State<'_, AppHandleState> = app.state();
@@ -1558,13 +1559,7 @@ impl DoppelService {
         if ledger.live_count() >= cfg.max_open as usize {
             return;
         }
-        let due = due_for_scouting(
-            &ranked,
-            &ledger.scouted,
-            now_ms(),
-            tempo.scout_cooldown_ms(),
-            tempo.scout_batch(),
-        );
+        let due = due_for_scouting(&ranked, &ledger.scouted, now_ms(), cooldown_ms, batch);
         let Some(first) = due.first() else {
             return;
         };
@@ -1655,7 +1650,7 @@ impl DoppelService {
                 let last_ms = if result.is_ok() {
                     now
                 } else {
-                    now.saturating_sub(tempo.scout_cooldown_ms().saturating_sub(DAY_MS))
+                    now.saturating_sub(cooldown_ms.saturating_sub(DAY_MS))
                 };
                 ledger.scouted.insert(
                     key.clone(),
@@ -2994,7 +2989,12 @@ impl DoppelService {
             if !urgent && !self.pace(&state, &cfg, observer).routine() {
                 return Err(RunSkip::SavingBudget);
             }
-            let share = budget_share(cfg.daily_run_cap, tempo, &self.tempos(&state, now), 3);
+            let share = budget_share(
+                cfg.daily_run_cap,
+                ledger.budget_weight(now),
+                &self.weights(&state, now),
+                3,
+            );
             if runs_today(&ledger, false) >= share as usize {
                 return Err(RunSkip::DailyCap);
             }
@@ -3793,6 +3793,21 @@ fn last_developer_activity(sessions: &[TrackedSession], ledger: &Ledger, slug: &
         .max()
         .unwrap_or(0)
 }
+
+/// Whether a heartbeat skips the built-in watch `w`: only when it is muted,
+/// in the settings or by a standing instruction. Every watch runs at every
+/// tempo; a quiet project is only polled less often. Dependabot pull
+/// requests are polled while merging them is on, muted or not.
+fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) -> bool {
+    if w == WATCH_DEPENDABOT_PRS && merging {
+        // Needed for merging even when it is not being flagged.
+        return false;
+    }
+    ledger.is_muted(w) || cfg.is_muted(w)
+}
+
+#[cfg(test)]
+mod cadence_tests;
 
 impl DoppelService {
     /// The probes this heartbeat runs. First every probe that reads log
