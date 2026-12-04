@@ -3808,6 +3808,7 @@ fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) ->
 
 #[cfg(test)]
 mod cadence_tests;
+mod focus;
 
 impl DoppelService {
     /// The probes this heartbeat runs. First every probe that reads log

@@ -918,7 +918,7 @@ pub fn ops_schema() -> Value {
                             "enum": [
                                 "add", "claim", "resolve", "reopen", "retire", "escalate",
                                 "rule", "unrule", "know", "forget", "probe", "lesson",
-                                "unlesson", "ask"
+                                "unlesson", "ask", "focus"
                             ]
                         },
                         "id": nullable_string,
@@ -1618,6 +1618,26 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.ops[0].note.as_deref(), Some("merged in abc"));
         assert_eq!(parsed.reply.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn focus_schema_has_focus_op() {
+        let schema = ops_schema();
+        let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(ops.iter().any(|op| op == "focus"));
+        // A focus draft's answer parses with the shared type.
+        let parsed: DoppelOps = serde_json::from_value(json!({
+            "reply": null,
+            "ops": [{ "op": "focus", "id": null, "title": null, "why": null,
+                      "kind": "evolve", "evidence": ["p1", "c2"], "prompt": null,
+                      "worktree": null, "session": null, "note": "Ship the importer",
+                      "mode": null, "watch": null, "sources": null }]
+        }))
+        .unwrap();
+        assert_eq!(parsed.ops[0].op, "focus");
+        assert_eq!(parsed.ops[0].evidence.as_deref().unwrap(), ["p1", "c2"]);
     }
 
     #[test]

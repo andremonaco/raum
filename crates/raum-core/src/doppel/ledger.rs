@@ -1858,6 +1858,29 @@ mod tests {
     }
 
     #[test]
+    fn apply_ops_ignores_focus_op() {
+        // Only the focus draft reads a `focus` op (`situation::
+        // accept_focus_draft`); a look or a chat turn that emits one sets
+        // nothing.
+        let mut l = Ledger::default();
+        let before = l.clone();
+        let ops = DoppelOps {
+            reply: None,
+            ops: vec![DoppelOp {
+                op: "focus".into(),
+                note: Some("Ship the importer".into()),
+                kind: Some("evolve".into()),
+                evidence: Some(vec!["p1".into()]),
+                ..DoppelOp::default()
+            }],
+        };
+        let report = l.apply_ops(&ops, LedgerLimits::default(), 10);
+        assert!(!report.changed());
+        assert!(l.situation.focus.is_none());
+        assert_eq!(l, before);
+    }
+
+    #[test]
     fn since_falls_back_to_first_seen() {
         let mut l = Ledger::default();
         l.reconcile_facts(&["ci"], &[fact("ci:build", "red")], 40);
