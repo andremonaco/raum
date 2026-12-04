@@ -340,8 +340,11 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 - **It keeps lessons about you.** Once a few reports have a verdict, a cheap
   reflection run looks back at what you acted on, turned down and called
   wrong, at what you wrote to doppel, and at what you typed to your coding
-  agents (not messages between agents or doppel's own launch prompts; what
-  you typed is kept for 30 days for this), and keeps at most ten
+  agents. raum knows what it sent itself (messages between agents, command
+  output, commit and review briefs, doppel's own launch prompts), and only a
+  prompt you submitted with your own Enter counts as yours; anything it
+  cannot tell is left out. What you typed is kept for 120 days for this. It
+  keeps at most ten
   one-sentence lessons current ("acts on
   backend reliability; ignores frontend refactors"). Lessons are shown to
   every later run — looks, research scouts, ideas, investigations — and to

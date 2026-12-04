@@ -17,8 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::hydrate::Hydration;
+use super::model::Refusal;
 use super::origin::Origin;
-use super::receipt::Refusal;
 use super::secrets::{is_opaque, redact_text};
 
 /// Facts kept per project.

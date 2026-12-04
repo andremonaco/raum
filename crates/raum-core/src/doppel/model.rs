@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::origin::{Origin, PromptAuthor, prompt_author};
-use super::receipt::Effect;
+use super::origin::{Origin, PromptAuthor};
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -496,33 +495,81 @@ pub struct ThreadMessage {
     /// The run that posted it ([`RunRecord::id`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-    /// What the chat turn behind this answer actually changed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub effects: Vec<Effect>,
 }
 
 impl ThreadMessage {
-    /// Replace every credential in what this message says, its effects
-    /// included. Done before a message is written; redacting twice changes
-    /// nothing.
+    /// Replace every credential in what this message says. Done before a
+    /// message is written; redacting twice changes nothing.
     pub fn scrub(&mut self) {
-        let redact = |s: &mut String| {
-            if !s.is_empty() {
-                *s = redact_text(s);
-            }
-        };
-        redact(&mut self.text);
-        for effect in &mut self.effects {
-            redact(&mut effect.subject);
-            redact(&mut effect.line);
-            for state in [&mut effect.before, &mut effect.after]
-                .into_iter()
-                .flatten()
-            {
-                redact(state);
-            }
+        if !self.text.is_empty() {
+            self.text = redact_text(&self.text);
         }
     }
+}
+
+/// How long after doppel's message the developer's next one is taken as
+/// probably answering it.
+pub const PROBABLE_REPLY_MS: u64 = 12 * 60 * 60 * 1000;
+
+/// A message the developer can answer: one of doppel's, or an event about a
+/// card.
+#[must_use]
+pub fn answerable(m: &ThreadMessage) -> bool {
+    match m.role {
+        ThreadRole::Doppel => true,
+        ThreadRole::Event => m.item_id.is_some(),
+        ThreadRole::User => false,
+    }
+}
+
+/// The message a developer's new message most likely answers: the newest
+/// answerable one posted after their previous message, when it is younger
+/// than [`PROBABLE_REPLY_MS`]. `None` when they have written since it.
+#[must_use]
+pub fn probable_reply_to(thread: &[ThreadMessage], now_ms: u64) -> Option<u64> {
+    thread
+        .iter()
+        .rev()
+        .take_while(|m| m.role != ThreadRole::User)
+        .find(|m| answerable(m))
+        .filter(|m| now_ms.saturating_sub(m.at_ms) < PROBABLE_REPLY_MS)
+        .map(|m| m.seq)
+}
+
+/// Why code did not apply an op. Code only, never stored; it becomes an
+/// effect's note once effects are recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// This kind of run may not do that (a rule outside a chat turn).
+    NotHere,
+    /// The run read text from outside the developer's team.
+    OutsideText,
+    /// An add without evidence that holds up.
+    NoEvidence,
+    /// Already there.
+    Duplicate,
+    /// The developer turned it down before.
+    TurnedDown,
+    /// The developer switched that category off.
+    SwitchedOff,
+    /// No room left.
+    Full,
+    /// No such item, rule, fact or probe.
+    NotFound,
+    /// The item is not in a state the op applies to.
+    WrongState,
+    /// A resolve while its watch still reports it.
+    StillReported,
+    /// A resolve while its fix's pull request is open.
+    PrOpen,
+    /// A resolve without saying what was checked.
+    NoCheck,
+    /// The developer's own, or not this run's to remove.
+    Protected,
+    /// Asking again about a capability that is already off.
+    AlreadyOff,
+    /// Not a valid op, or empty.
+    Invalid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -778,19 +825,19 @@ pub struct JournalEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub text: String,
-    /// For prompts: who wrote it. Missing on prompts journalled before this
-    /// was recorded; [`JournalEntry::prompt_author`] reads it off the text.
+    /// For prompts: who wrote it, as decided where raum delivered it
+    /// (`crate::provenance`). Missing on prompts journalled before authors
+    /// were recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<PromptAuthor>,
 }
 
 impl JournalEntry {
-    /// Who wrote this prompt: the recorded author, else read off its text.
-    /// `None` for anything that is not a prompt.
+    /// Who wrote this prompt; `Unknown` when nobody recorded it. Never read
+    /// from the text. `None` for anything that is not a prompt.
     #[must_use]
     pub fn prompt_author(&self) -> Option<PromptAuthor> {
-        self.author
-            .or_else(|| (self.kind == JournalKind::Prompt).then(|| prompt_author(&self.text)))
+        (self.kind == JournalKind::Prompt).then(|| self.author.unwrap_or_default())
     }
 }
 
@@ -940,10 +987,9 @@ mod tests {
             (3, Some("ab12cd"), None)
         );
         assert!(message.reply_certainty.is_none() && message.run_id.is_none());
-        assert!(message.effects.is_empty());
         // Nothing new is written for it either.
         let json = serde_json::to_value(&message).unwrap();
-        for key in ["replyTo", "replyCertainty", "runId", "effects"] {
+        for key in ["replyTo", "replyCertainty", "runId"] {
             assert!(json.get(key).is_none(), "{key}");
         }
 
@@ -952,7 +998,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entry.author, None);
-        assert_eq!(entry.prompt_author(), Some(PromptAuthor::Agent));
+        // Nobody recorded who wrote it, so it is unknown, whatever it says.
+        assert_eq!(entry.prompt_author(), Some(PromptAuthor::Unknown));
+        let plain = JournalEntry {
+            text: "fix the flaky test".into(),
+            ..entry.clone()
+        };
+        assert_eq!(plain.prompt_author(), Some(PromptAuthor::Unknown));
         assert!(
             serde_json::to_value(&entry)
                 .unwrap()
@@ -983,16 +1035,10 @@ mod tests {
     }
 
     #[test]
-    fn scrub_redacts_the_text_and_the_effects() {
+    fn scrub_redacts_the_text() {
         let key = "sk-ant-api03-abcdefghijklmnop1234";
         let mut message = ThreadMessage {
             text: format!("my key is {key}"),
-            effects: vec![Effect {
-                subject: key.into(),
-                line: format!("Saved instruction: use {key}"),
-                before: Some(key.into()),
-                ..Effect::default()
-            }],
             ..ThreadMessage::default()
         };
         message.scrub();
@@ -1002,6 +1048,52 @@ mod tests {
         let once = message.clone();
         message.scrub();
         assert_eq!(message, once);
+    }
+
+    #[test]
+    fn probable_reply_is_the_newest_doppel_message_of_the_last_hours() {
+        const HOUR: u64 = 60 * 60 * 1000;
+        let row = |seq: u64, at_ms: u64, role: ThreadRole, item: Option<&str>| ThreadMessage {
+            seq,
+            at_ms,
+            role,
+            text: format!("m{seq}"),
+            item_id: item.map(str::to_string),
+            ..ThreadMessage::default()
+        };
+        let now = 100 * HOUR;
+        let thread = [
+            row(1, now - 3 * HOUR, ThreadRole::Doppel, None),
+            row(2, now - HOUR, ThreadRole::Doppel, None),
+        ];
+        assert_eq!(probable_reply_to(&thread, now), Some(2));
+
+        let old = [row(1, now - 13 * HOUR, ThreadRole::Doppel, None)];
+        assert_eq!(probable_reply_to(&old, now), None);
+
+        // An event without a card is nothing to answer; one with a card is.
+        let events = [
+            row(1, now - 2 * HOUR, ThreadRole::Doppel, None),
+            row(2, now - HOUR, ThreadRole::Event, None),
+        ];
+        assert_eq!(probable_reply_to(&events, now), Some(1));
+        let card = [
+            row(1, now - 2 * HOUR, ThreadRole::Doppel, None),
+            row(2, now - HOUR, ThreadRole::Event, Some("ab12cd")),
+        ];
+        assert_eq!(probable_reply_to(&card, now), Some(2));
+        assert!(answerable(&card[1]) && !answerable(&events[1]));
+
+        // The developer wrote since doppel's message: the new one answers
+        // nothing in particular.
+        let since = [
+            row(1, now - 2 * HOUR, ThreadRole::Doppel, None),
+            row(2, now - HOUR, ThreadRole::User, None),
+        ];
+        assert_eq!(probable_reply_to(&since, now), None);
+        assert!(!answerable(&since[1]));
+
+        assert_eq!(probable_reply_to(&[], now), None);
     }
 
     #[test]

@@ -1310,7 +1310,7 @@ pub fn claim_marker(id: &str) -> String {
 }
 
 /// Every `doppel:<6 hex>` marker in `text`.
-pub(crate) fn marker_ids(text: &str) -> Vec<String> {
+fn marker_ids(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find("doppel:") {

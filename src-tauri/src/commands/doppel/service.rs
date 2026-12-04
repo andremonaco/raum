@@ -22,6 +22,7 @@ use raum_core::agent_state::{AgentStateChanged, PromptUpdated};
 use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, TrackedSession, resolve_doppel_config,
 };
+use raum_core::doppel::PromptAuthor;
 use raum_core::doppel::deps::{
     Dep, Ecosystem, RankedDep, ScoutState, due_for_scouting, parse_bun_lock, parse_cargo_lock,
     parse_cargo_toml, parse_go_mod, parse_package_json, parse_package_lock, parse_pyproject,
@@ -50,10 +51,10 @@ use raum_core::doppel::{
 };
 use raum_core::doppel::{NEVER_AUTO_MUTED, WATCH_ISSUES, plan_utilization};
 use raum_core::doppel::{Probe, WATCH_OPERATIONS, build_reflect_prompt, validate_probe};
-use raum_core::doppel::{PromptAuthor, build_fix_prompt, prompt_author};
 use raum_core::doppel::{is_secret_path, redact_text};
 use raum_core::harness::ModelOverride;
 use raum_core::paths;
+use raum_core::provenance::unmatched_author;
 use raum_core::review::transcript::{
     SessionDigest, SessionLimits, project_sessions, read_last_assistant_message,
 };
@@ -568,10 +569,11 @@ impl DoppelService {
         // The claim marker binds a session to an item even when the
         // `sessions` watch is muted — that is bookkeeping, not flagging.
         let mut journal = true;
-        let mut author = PromptAuthor::Typed;
+        // Until raum records its own deliveries, a prompt that does not look
+        // like one of them is taken as typed.
+        let author = unmatched_author(true, &update.text);
         let changed = self.mutate(&slug, |ledger, now| {
             journal = !ledger.is_muted(WATCH_SESSIONS) && !cfg.is_muted(WATCH_SESSIONS);
-            author = session_prompt_author(ledger, &session.session_id, &update.text);
             note_session_prompt(
                 ledger,
                 &session.session_id,
@@ -633,7 +635,7 @@ impl DoppelService {
             let last_author = session
                 .last_prompt_text
                 .as_deref()
-                .map(|text| session_prompt_author(ledger, &session.session_id, text));
+                .map(|text| unmatched_author(true, text));
             note_session_turn(ledger, &session.session_id, last_author, now);
             let mut changed = true;
             if let Some(tokens) = tokens {
@@ -4088,20 +4090,15 @@ fn note_session_prompt(
 }
 
 /// A turn ended in `session`, started by a prompt by `last_author` (`None`
-/// when raum did not keep it): the developer is working, unless doppel runs
-/// the session or the turn answered something another session or doppel
-/// sent.
+/// when raum did not keep it): the developer is working only when they typed
+/// that prompt, in a session doppel does not run.
 fn note_session_turn(
     ledger: &mut Ledger,
     session: &str,
     last_author: Option<PromptAuthor>,
     now: u64,
 ) {
-    let sent = matches!(
-        last_author,
-        Some(PromptAuthor::Agent | PromptAuthor::Doppel)
-    );
-    if !run_by_doppel(ledger, session) && !sent {
+    if last_author == Some(PromptAuthor::Typed) && !run_by_doppel(ledger, session) {
         ledger.activity.record_turn(now);
     }
 }
@@ -4116,30 +4113,6 @@ fn run_by_doppel(ledger: &Ledger, session: &str) -> bool {
             && i.dispatched
             && (i.dispatch_auto || i.fix_branch.is_some())
     })
-}
-
-/// Who wrote a prompt submitted in `session`. Read off its markers
-/// ([`prompt_author`]), and also recognised when raum kept only the head of
-/// doppel's own launch prompt: a prompt is cut at 4 KB, which can take the
-/// claim marker at its end with it.
-fn session_prompt_author(ledger: &Ledger, session: &str, text: &str) -> PromptAuthor {
-    let author = prompt_author(text);
-    if author != PromptAuthor::Typed {
-        return author;
-    }
-    let Some(head) = text.strip_suffix('…').filter(|h| h.len() >= 64) else {
-        return author;
-    };
-    let launched = ledger.items.iter().any(|i| {
-        i.claimed_by.as_deref() == Some(session)
-            && i.dispatched
-            && build_fix_prompt(i).starts_with(head)
-    });
-    if launched {
-        PromptAuthor::Doppel
-    } else {
-        author
-    }
 }
 
 /// The newest `n` prompts the developer typed, oldest first: what a
@@ -5045,8 +5018,7 @@ mod tests {
         note_session_turn(&mut ledger, "raum-codex-1", typed, day);
         note_session_turn(&mut ledger, "raum-claude-4", typed, day);
         let launch = "Fix it. doppel:ab12cd";
-        let author = session_prompt_author(&ledger, "raum-codex-9", launch);
-        assert_eq!(author, PromptAuthor::Doppel);
+        let author = PromptAuthor::Doppel;
         let codex = Some(AgentKind::Codex);
         note_session_prompt(&mut ledger, "raum-codex-9", codex, launch, author, day);
         assert_eq!(ledger.items[2].claimed_by.as_deref(), Some("raum-codex-9"));
@@ -5055,8 +5027,7 @@ mod tests {
         // either, in any session.
         let delivered =
             "[raum-msg-1a2b3c Message from another agent session]\nhi\n[/raum-msg-1a2b3c]";
-        let author = session_prompt_author(&ledger, "raum-claude-2", delivered);
-        assert_eq!(author, PromptAuthor::Agent);
+        let author = PromptAuthor::Agent;
         note_session_prompt(&mut ledger, "raum-claude-2", None, delivered, author, day);
         note_session_turn(&mut ledger, "raum-claude-2", Some(author), day);
         assert_eq!(turns(&ledger), 0);
@@ -5073,7 +5044,7 @@ mod tests {
         );
         assert_eq!(turns(&ledger), 1);
         // Their sessions' turns count, a session they started from a card
-        // included, and so does a turn whose prompt raum did not keep.
+        // included; a turn whose prompt nobody can vouch for does not.
         note_session_prompt(
             &mut ledger,
             "raum-claude-2",
@@ -5084,46 +5055,10 @@ mod tests {
         );
         note_session_turn(&mut ledger, "raum-claude-2", typed, day + 2);
         note_session_turn(&mut ledger, "raum-shell-3", None, day + 3);
-        assert_eq!(turns(&ledger), 4);
-        assert_eq!(ledger.activity.last_turn_ms, day + 3);
-    }
-
-    #[test]
-    fn a_launch_prompt_cut_short_is_still_doppels() {
-        use raum_core::doppel::DoppelItem;
-        let item = DoppelItem {
-            id: "ab12cd".into(),
-            title: "Fix the flaky test".into(),
-            research: Some("found it ".repeat(800)),
-            dispatched: true,
-            dispatch_auto: true,
-            claimed_by: Some("raum-codex-1".into()),
-            fix_branch: Some("doppel/a".into()),
-            ..DoppelItem::default()
-        };
-        let ledger = Ledger {
-            items: vec![item.clone()],
-            ..Ledger::default()
-        };
-        let cut = raum_core::agent_state::truncate_prompt(&build_fix_prompt(&item));
-        assert_eq!(
-            prompt_author(&cut),
-            PromptAuthor::Typed,
-            "the marker was cut"
-        );
-        assert_eq!(
-            session_prompt_author(&ledger, "raum-codex-1", &cut),
-            PromptAuthor::Doppel
-        );
-        // In another session, or typed in full, it is not.
-        assert_eq!(
-            session_prompt_author(&ledger, "raum-claude-2", &cut),
-            PromptAuthor::Typed
-        );
-        assert_eq!(
-            session_prompt_author(&ledger, "raum-codex-1", "go on"),
-            PromptAuthor::Typed
-        );
+        let unknown = Some(PromptAuthor::Unknown);
+        note_session_turn(&mut ledger, "raum-claude-2", unknown, day + 3);
+        assert_eq!(turns(&ledger), 3);
+        assert_eq!(ledger.activity.last_turn_ms, day + 2);
     }
 
     #[test]
@@ -5143,20 +5078,21 @@ mod tests {
                 "[raum-msg-1a2b3c Message]\nship it\n[/raum-msg-1a2b3c]",
                 Some(PromptAuthor::Agent),
             ),
-            // From before authors were recorded: read off the text.
-            prompt(4, "[raum-msg-2b3c4d Message]\nhi\n[/raum-msg-2b3c4d]", None),
-            prompt(5, "an old prompt they typed", None),
+            prompt(4, "$ cargo test\nok", Some(PromptAuthor::Raum)),
+            prompt(5, "go on", Some(PromptAuthor::Unknown)),
+            // From before authors were recorded: nobody can vouch for it.
+            prompt(6, "an old prompt they typed", None),
             JournalEntry {
-                seq: 6,
+                seq: 7,
                 kind: JournalKind::Fact,
                 text: "CI is red".into(),
                 ..JournalEntry::default()
             },
-            prompt(7, "again: bun", Some(PromptAuthor::Typed)),
+            prompt(8, "again: bun", Some(PromptAuthor::Typed)),
         ];
         let seqs = |n| -> Vec<u64> { typed_prompts(&entries, n).iter().map(|e| e.seq).collect() };
-        assert_eq!(seqs(10), [1, 5, 7]);
-        assert_eq!(seqs(2), [5, 7]);
+        assert_eq!(seqs(10), [1, 8]);
+        assert_eq!(seqs(1), [8]);
     }
 
     #[test]

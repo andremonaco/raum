@@ -973,15 +973,21 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
         let text = clip_chars(&text, MAX_JOURNAL_TEXT_CHARS);
         let _ = match e.kind {
             JournalKind::Prompt => {
-                let who = match e.prompt_author() {
-                    Some(PromptAuthor::Agent) => {
-                        "message delivered from another agent session or a command's output \
-                         (not the developer's words)"
+                let who = match e.prompt_author().unwrap_or_default() {
+                    PromptAuthor::Typed => "developer prompt",
+                    PromptAuthor::Agent => {
+                        "message from another agent session (not the developer's words)"
                     }
-                    Some(PromptAuthor::Doppel) => {
+                    PromptAuthor::Doppel => {
                         "doppel's own launch prompt (not the developer's words)"
                     }
-                    Some(PromptAuthor::Typed) | None => "developer prompt",
+                    PromptAuthor::Raum => {
+                        "text raum sent for the developer, such as a command's output or a \
+                         commit brief (not the developer's words)"
+                    }
+                    PromptAuthor::Unknown => {
+                        "prompt of unknown origin (not known to be the developer's words)"
+                    }
                 };
                 writeln!(p, "- session {session} — {who}:\n  {text}")
             }
@@ -1021,22 +1027,29 @@ mod tests {
             prompt("fix the flaky test", Some(PromptAuthor::Typed)),
             prompt(
                 "[raum-msg-1a2b3c Message]\nare the tests green?\n[/raum-msg-1a2b3c]",
-                None,
+                Some(PromptAuthor::Agent),
             ),
             prompt("Add a test.", Some(PromptAuthor::Doppel)),
+            prompt("$ cargo test\nok", Some(PromptAuthor::Raum)),
             prompt("an old prompt", None),
+            prompt("hm", Some(PromptAuthor::Unknown)),
         ];
         let mut p = String::new();
         render_journal(&mut p, &entries);
         let lines: Vec<&str> = p.lines().filter(|l| l.starts_with("- session")).collect();
+        let unknown = "- session raum-claude-1 — prompt of unknown origin (not known to be the developer's \
+             words):";
         assert_eq!(
             lines,
             [
                 "- session raum-claude-1 — developer prompt:",
-                "- session raum-claude-1 — message delivered from another agent session or a \
-                 command's output (not the developer's words):",
+                "- session raum-claude-1 — message from another agent session (not the \
+                 developer's words):",
                 "- session raum-claude-1 — doppel's own launch prompt (not the developer's words):",
-                "- session raum-claude-1 — developer prompt:",
+                "- session raum-claude-1 — text raum sent for the developer, such as a command's \
+                 output or a commit brief (not the developer's words):",
+                unknown,
+                unknown,
             ]
         );
     }

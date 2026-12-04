@@ -11,6 +11,7 @@ pub mod logging;
 pub mod paths;
 pub mod prereqs;
 pub mod project;
+pub mod provenance;
 pub mod review;
 pub mod session_ref;
 pub mod sigil;
