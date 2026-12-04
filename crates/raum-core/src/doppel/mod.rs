@@ -171,7 +171,7 @@ pub use prompt::{
 };
 pub use prompt::{
     PLAYBOOK_FILE, SCOUT_SYSTEM_PROMPT, build_reflect_prompt, build_scout_prompt, lessons_section,
-    playbook_section,
+    nothing_warranted, playbook_section,
 };
 pub use secrets::{REDACTED, is_secret_path, redact_text};
 pub use situation::{

@@ -281,9 +281,9 @@ evidence is rejected before it reaches you. A card ticks itself:
 | State     | Meaning                                  | How it gets there |
 | --------- | ---------------------------------------- | ----------------- |
 | open      | Nobody is handling it.                   | doppel adds it. |
-| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt; only a launch raum recorded as doppel's, or a prompt you typed, counts, never another agent's message that quotes it), or doppel saw a running session take it up. |
+| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt; only a launch raum recorded as doppel's, or a prompt you typed, counts, never another agent's message that quotes it), or doppel saw a session that is working right now take it up. A session that finished, failed or sits idle covers nothing. |
 | landed    | That session finished its turn.          | Deterministic, no model involved. |
-| done      | Verified handled.                        | doppel's next look resolves it with a note — or reopens it if the session finished without handling it. |
+| done      | Verified handled.                        | doppel's next look resolves it with a note saying what it checked, or reopens it if the session finished without handling it. A card is never resolved while its watch or health check still reports the problem, or while its fix's pull request is open. |
 
 Each card has **one recommended action**, with what it costs on the button,
 and the others as quiet alternatives. The recommendation is the look's own
@@ -619,7 +619,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 | Watch             | Stage   | What it reports                                           | Source |
 | ----------------- | ------- | --------------------------------------------------------- | ------ |
-| `ideas`           | ideate  | Three improvements with the best value-to-effort ratio    | the stronger agent, every `ideas_days` after one that worked (a failed one is retried in hours) — off by default (`ideas_days = 0`) |
+| `ideas`           | ideate  | Up to three improvements with the best value-to-effort ratio, or none | the stronger agent, every `ideas_days` after one that worked (a failed one is retried in hours) — off by default (`ideas_days = 0`) |
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |

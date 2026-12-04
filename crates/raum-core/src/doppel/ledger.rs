@@ -1112,6 +1112,9 @@ impl Ledger {
         to: ItemStatus,
         now_ms: u64,
     ) -> Result<String, Refusal> {
+        if to == ItemStatus::Done {
+            self.resolvable(op)?;
+        }
         let item = self.op_item(op)?;
         if !matches!(
             item.status,
@@ -1123,6 +1126,60 @@ impl Ledger {
         item.note = non_empty(op.note.as_deref()).map(|n| clip(&redact_text(&n), MAX_NOTE_CHARS));
         item.updated_at_ms = now_ms;
         Ok(item.id.clone())
+    }
+
+    /// Whether a `resolve` may close the item `op` names: the run says what
+    /// it checked, nothing that raised the item still reports it, and the
+    /// pull request of its fix is not open. A model's word alone closes
+    /// nothing that a watch, a health check or a pull request contradicts.
+    fn resolvable(&self, op: &DoppelOp) -> Result<(), Refusal> {
+        let id = op.id.as_deref().map(str::trim).unwrap_or_default();
+        if id.is_empty() {
+            return Err(Refusal::Invalid);
+        }
+        let item = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or(Refusal::NotFound)?;
+        if !matches!(
+            item.status,
+            ItemStatus::Open | ItemStatus::Claimed | ItemStatus::Landed
+        ) {
+            return Err(Refusal::WrongState);
+        }
+        if non_empty(op.note.as_deref()).is_none() {
+            return Err(Refusal::NoCheck);
+        }
+        if item
+            .sources
+            .iter()
+            .any(|key| !key.ends_with(":open") && self.still_reported(key))
+        {
+            return Err(Refusal::StillReported);
+        }
+        if item.pr.as_ref().is_some_and(|pr| pr.state == "open") {
+            return Err(Refusal::PrOpen);
+        }
+        Ok(())
+    }
+
+    /// Whether the report under `key` is still current: a watch fact that
+    /// has not cleared, or a health check (`operations:<probe id>`) whose
+    /// last run failed. Probe results are journalled under that key but
+    /// never become a fact, so they are read from the probe itself. A
+    /// paused probe no longer runs, so its last result says nothing.
+    fn still_reported(&self, key: &str) -> bool {
+        if self.facts.contains_key(key) {
+            return true;
+        }
+        key.strip_prefix(super::WATCH_OPERATIONS)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|probe_id| {
+                self.knowledge
+                    .runnable_probes()
+                    .any(|p| p.id == probe_id && p.last_run_ms > 0 && p.last_exit != Some(0))
+            })
     }
 
     fn apply_reopen(&mut self, op: &DoppelOp, now_ms: u64) -> Result<String, Refusal> {
@@ -3431,5 +3488,96 @@ mod tests {
     fn clip_never_splits_chars() {
         assert_eq!(clip("äöüß", 3), "äö…");
         assert_eq!(clip("  ok  ", 10), "ok");
+    }
+
+    fn resolve(id: &str, note: Option<&str>) -> DoppelOps {
+        one(DoppelOp {
+            op: "resolve".into(),
+            id: Some(id.into()),
+            note: note.map(Into::into),
+            ..DoppelOp::default()
+        })
+    }
+
+    fn outcome(l: &mut Ledger, ops: &DoppelOps) -> Result<String, Refusal> {
+        l.apply_ops(ops, LedgerLimits::default(), 5).outcomes[0]
+            .result
+            .clone()
+    }
+
+    #[test]
+    fn resolve_needs_a_check_and_a_report_that_is_over() {
+        let mut l = ledger_with(&["Fix the red build"]);
+        let id = l.items[0].id.clone();
+        l.item_mut(&id).unwrap().sources = vec!["ci:build".into(), "issues:open".into()];
+        l.facts.insert("ci:build".into(), FactState::default());
+        // An aggregate never clears, so it never holds an item open.
+        l.facts.insert("issues:open".into(), FactState::default());
+
+        assert_eq!(outcome(&mut l, &resolve(&id, None)), Err(Refusal::NoCheck));
+        assert_eq!(
+            outcome(&mut l, &resolve(&id, Some("  "))),
+            Err(Refusal::NoCheck)
+        );
+        let checked = resolve(&id, Some("CI on main passed in run 812"));
+        assert_eq!(outcome(&mut l, &checked), Err(Refusal::StillReported));
+        assert_eq!(l.items[0].status, ItemStatus::Open);
+
+        // The watch stopped reporting it, but the fix's pull request is open.
+        l.facts.remove("ci:build");
+        l.item_mut(&id).unwrap().pr = Some(FixPr {
+            number: 3,
+            url: String::new(),
+            state: "open".into(),
+            checks: "green".into(),
+        });
+        assert_eq!(outcome(&mut l, &checked), Err(Refusal::PrOpen));
+        assert_eq!(l.items[0].status, ItemStatus::Open);
+
+        l.item_mut(&id).unwrap().pr.as_mut().unwrap().state = "merged".into();
+        assert_eq!(outcome(&mut l, &checked), Ok(id.clone()));
+        assert_eq!(l.items[0].status, ItemStatus::Done);
+        assert_eq!(
+            l.items[0].note.as_deref(),
+            Some("CI on main passed in run 812")
+        );
+        // `retire` keeps needing nothing of this.
+        let mut l = ledger_with(&["Fix the red build"]);
+        let id = l.items[0].id.clone();
+        l.item_mut(&id).unwrap().sources = vec!["ci:build".into()];
+        l.facts.insert("ci:build".into(), FactState::default());
+        let retire = one(DoppelOp {
+            op: "retire".into(),
+            id: Some(id.clone()),
+            ..DoppelOp::default()
+        });
+        assert_eq!(outcome(&mut l, &retire), Ok(id));
+    }
+
+    #[test]
+    fn resolve_waits_for_a_failing_health_check_to_pass() {
+        let mut l = ledger_with(&["Bring the API back"]);
+        let id = l.items[0].id.clone();
+        l.item_mut(&id).unwrap().sources = vec![format!("{}:p1", crate::doppel::WATCH_OPERATIONS)];
+        l.knowledge.probes.push(crate::doppel::knowledge::Probe {
+            id: "p1".into(),
+            command: "curl -fsS -m 5 https://api.example/healthz".into(),
+            status: ProbeStatus::Allowed,
+            last_run_ms: 3,
+            last_exit: Some(1),
+            ..crate::doppel::knowledge::Probe::default()
+        });
+        let checked = resolve(&id, Some("the health check answers again"));
+        assert_eq!(outcome(&mut l, &checked), Err(Refusal::StillReported));
+        // A paused probe no longer runs: its old failure holds nothing open.
+        l.knowledge.probes[0].paused = Some("paused".into());
+        let mut paused = l.clone();
+        assert_eq!(outcome(&mut paused, &checked), Ok(id.clone()));
+        l.knowledge.probes[0].paused = None;
+        // The next run passed.
+        l.knowledge.probes[0].last_run_ms = 4;
+        l.knowledge.probes[0].last_exit = Some(0);
+        assert_eq!(outcome(&mut l, &checked), Ok(id));
+        assert_eq!(l.items[0].status, ItemStatus::Done);
     }
 }

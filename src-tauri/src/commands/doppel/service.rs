@@ -3228,7 +3228,14 @@ impl DoppelService {
             Research::Item(id) => Some(id.clone()),
             Research::Ideas => None,
         };
+        // An ideas look that found nothing worth the developer's time
+        // worked: it waits its days like any other, and says nothing.
+        let nothing = item_id.is_none()
+            && result
+                .as_deref()
+                .is_ok_and(raum_core::doppel::nothing_warranted);
         match &result {
+            Ok(_) if nothing => record.outcome = RunOutcome::Nothing,
             Ok(report) => {
                 record.outcome = RunOutcome::Changed;
                 // The full report lives on the card; the thread gets the
@@ -3295,7 +3302,7 @@ impl DoppelService {
         }
         // Ending the activity tells the frontend, the report included.
         drop(activity);
-        if item_id.is_none() {
+        if item_id.is_none() && !nothing {
             self.schedule(app, slug, Duration::from_secs(1));
         }
         Ok(())
@@ -5432,14 +5439,28 @@ fn project_session_working(
     })
 }
 
-/// The project's tracked agent sessions (never a shell): the only sessions
-/// a look may claim an item for, so a made-up id cannot hide an item.
+/// The project's agent sessions (never a shell) that are working or
+/// waiting on the developer mid-task: the only sessions a look may claim an
+/// item for, so neither a made-up id nor a session at rest can hide one.
 fn live_session_ids(sessions: &[TrackedSession], slug: &str) -> Vec<String> {
     sessions
         .iter()
-        .filter(|s| s.project_slug.as_deref() == Some(slug) && s.kind != AgentKind::Shell)
+        .filter(|s| {
+            s.project_slug.as_deref() == Some(slug)
+                && s.kind != AgentKind::Shell
+                && covers_its_task(s)
+        })
         .map(|s| s.session_id.clone())
         .collect()
+}
+
+/// Working, or waiting on the developer mid-task: the session's task is in
+/// hand. Finished, errored and idle sessions cover nothing.
+fn covers_its_task(s: &TrackedSession) -> bool {
+    matches!(
+        s.last_state,
+        Some(AgentState::Working | AgentState::Waiting)
+    )
 }
 
 fn active_session(s: &TrackedSession) -> ActiveSession {
@@ -5456,6 +5477,7 @@ fn active_session(s: &TrackedSession) -> ActiveSession {
         worktree: s.worktree_id.clone().filter(|w| !w.is_empty()),
         state: state.to_string(),
         last_prompt: s.last_prompt_text.as_deref().map(redact_text),
+        covered: covers_its_task(s),
     }
 }
 
@@ -5609,6 +5631,7 @@ mod tests {
                 "project_slug": project,
                 "kind": kind,
                 "created_at_unix_ms": 1,
+                "last_state": "working",
             }))
             .unwrap()
         };
@@ -5648,6 +5671,84 @@ mod tests {
         let mut ledger = open();
         ledger.apply_ops(&claim("raum-codex-1"), limits, 5);
         assert_eq!(ledger.items[0].status, ItemStatus::Claimed);
+    }
+
+    #[test]
+    fn only_working_sessions_can_take_an_item() {
+        use raum_core::doppel::{DoppelItem, DoppelOp};
+        let session = |id: &str, state: Option<&str>| -> TrackedSession {
+            let mut v = serde_json::json!({
+                "session_id": id,
+                "project_slug": "mine",
+                "kind": "claude-code",
+                "created_at_unix_ms": 1,
+                "last_prompt_text": format!("task of {id}"),
+            });
+            if let Some(state) = state {
+                v["last_state"] = state.into();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let sessions = [
+            session("working", Some("working")),
+            session("waiting", Some("waiting")),
+            session("done", Some("completed")),
+            session("broke", Some("errored")),
+            session("idle", Some("idle")),
+            session("unknown", None),
+        ];
+        assert_eq!(
+            live_session_ids(&sessions, "mine"),
+            vec!["working".to_string(), "waiting".to_string()]
+        );
+        let covered: Vec<(String, bool)> = sessions
+            .iter()
+            .map(active_session)
+            .map(|s| (s.id, s.covered))
+            .collect();
+        assert_eq!(
+            covered,
+            [
+                ("working", true),
+                ("waiting", true),
+                ("done", false),
+                ("broke", false),
+                ("idle", false),
+                ("unknown", false),
+            ]
+            .map(|(id, c)| (id.to_string(), c))
+        );
+
+        let live = live_session_ids(&sessions, "mine");
+        let limits = LedgerLimits {
+            live_sessions: &live,
+            ..LedgerLimits::default()
+        };
+        for (session, taken) in [("done", false), ("idle", false), ("working", true)] {
+            let mut ledger = Ledger {
+                items: vec![DoppelItem {
+                    id: "aa0001".into(),
+                    ..DoppelItem::default()
+                }],
+                ..Ledger::default()
+            };
+            let report = ledger.apply_ops(
+                &DoppelOps {
+                    ops: vec![DoppelOp {
+                        op: "claim".into(),
+                        id: Some("aa0001".into()),
+                        session: Some(session.into()),
+                        ..DoppelOp::default()
+                    }],
+                    ..DoppelOps::default()
+                },
+                limits,
+                5,
+            );
+            assert_eq!(report.claimed == 1, taken, "{session}");
+            let status = ledger.items[0].status;
+            assert_eq!(status == ItemStatus::Claimed, taken, "{session}");
+        }
     }
 
     #[test]
