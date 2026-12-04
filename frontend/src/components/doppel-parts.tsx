@@ -41,6 +41,15 @@ const SOLID_BUTTON =
 export const DOPPEL_SECTION_LABEL =
   "font-mono text-[9px] uppercase tracking-wide text-muted-foreground";
 
+/** The ⋯ of a quiet menu beside a message or a row. */
+export const DoppelMoreGlyph: Component<{ class?: string }> = (p) => (
+  <svg viewBox="0 0 24 24" class={p.class ?? "size-4"} fill="currentColor" aria-hidden="true">
+    <circle cx="5" cy="12" r="1.8" />
+    <circle cx="12" cy="12" r="1.8" />
+    <circle cx="19" cy="12" r="1.8" />
+  </svg>
+);
+
 /** Why a backend call failed, in words. */
 export const doppelReason = (e: unknown): string =>
   typeof e === "string" ? e : e instanceof Error ? e.message : "see the raum log";

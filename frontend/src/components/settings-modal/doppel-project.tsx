@@ -5,8 +5,9 @@
  *     for whether doppel watches it. A name and a switch, nothing else: how
  *     hard doppel works on a project is its own business, not shown here.
  *   • `DoppelProjectKnowledge` — the project's own settings, under doppel:
- *     what doppel knows about it (to read, add to and take back) and what it
- *     learned about the user there.
+ *     where the project stands (`DoppelProjectSituation`), what doppel knows
+ *     about it (to read, add to and take back) and what it learned about the
+ *     user there.
  *
  * What the user told or allowed doppel is listed in neither: they ask it,
  * and tell it to change, in the chat.
@@ -48,6 +49,7 @@ import {
   doppelReason,
   doppelTry,
 } from "../doppel-parts";
+import { DoppelProjectSituation } from "./doppel-situation";
 import { SettingsPanel } from "./shared";
 
 /** Facts a topic shows in "What it knows" before "show N more". */
@@ -399,6 +401,7 @@ export const DoppelProjectKnowledge: Component<{ slug: string }> = (props) => {
 
   return (
     <div class="flex flex-col gap-5" data-testid="doppel-project-section">
+      <DoppelProjectSituation slug={props.slug} />
       <Show when={hint()}>
         {(text) => (
           <p class="text-xs text-foreground" role="status" data-testid="doppel-hint">

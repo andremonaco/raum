@@ -78,6 +78,17 @@ question a week per project, and none twice within three months; a question
 you leave alone for a week is closed. Every look is told where the project
 stands.
 
+The project's own settings, under doppel, show it under **Where this
+project stands**: what it is working toward and who said so, each release,
+deployment and promise with its date, how many people outside the project
+opened issues or pull requests, when it was last worked on, what doppel
+could not check, and what it picks on its own next and picked last. Beside
+the focus and each commitment, **⋯** has **Not right**, which drops it (a
+guess dropped this way is not guessed again; dropping something you said
+people rely on asks first), and **Why?** on the focus lists the lines it
+came from, with their dates. There is nothing to switch there: to change
+anything else, tell doppel in the chat.
+
 ### What it works on
 
 When nothing new has happened, doppel picks one thing by fixed rules, in this
@@ -244,11 +255,15 @@ are the answers under a question doppel asks. Everything it has to say is a mess
   with what it costs ("Investigate · read-only"), the others, and already
   done, snooze or dismiss. **Details** unfolds the evidence,
   an investigation's report and the exact text an agent would be told. A
-  card a session is working on says so, with **Show the session**.
+  card a session is working on says so, with **Show the session**. A card
+  from a look doppel started on its own has **Why this?**, which says what
+  it picked and why.
 - **Questions**: a health check it would like to run, or a watch or routine
   the repository asks to run, each with the exact command or instruction;
   a question is the one message with buttons under it: **Allow** and
-  **Not this one**.
+  **Not this one**. A question about where a project stands ("v2.1.0 was
+  published on 28 Nov. Do people rely on it?") has **Yes** and **No**, sits
+  where it was asked, and doppel says in the chat what your answer changed.
 - **Closed cards** stay as a quiet line where they were closed, with
   **restore**.
 - **The briefing** from your last return, and once the note on what doppel
@@ -1233,7 +1248,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   face's poses, moods and reactions as plain math).
 - `frontend/src/components/doppel.tsx` (the face and its popover),
   `doppel-chat.tsx` (the chat), `settings-modal/doppel.tsx` and
-  `settings-modal/doppel-project.tsx` (every setting), `doppel-root.tsx` (listener, shortcut,
+  `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-situation.tsx`
+  (where a project stands), `doppel-root.tsx` (listener, shortcut,
   toasts, briefing, first look), `doppel-parts.tsx` (what they share),
   `doppel-sources.tsx` (custom watches, routines, consent, project settings),
   `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.
