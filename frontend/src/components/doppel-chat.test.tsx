@@ -1477,10 +1477,12 @@ describe("<DoppelChat> header and footer", () => {
     // Only what it used, not how often it looked.
     expect(screen.getByTestId("doppel-usage").textContent).toBe("$0.03 today");
     const usage = screen.getByTestId("doppel-usage").closest("button")!;
-    // When it last looked, on what, and why it works as much as it does.
+    // When it last looked, on what, and how often it checks.
     expect(usage.getAttribute("title")).toContain("first check after your next finished turn");
     expect(usage.getAttribute("title")).toContain("claude-haiku-5-5");
-    expect(usage.getAttribute("title")).toContain("operating and researching");
+    expect(usage.getAttribute("title")).toContain(
+      "It runs where people use it, so doppel checks it regularly.",
+    );
     const opened = await settingsOpened(() => fireEvent.click(usage));
     expect(opened).toEqual([{ section: "doppel" }]);
     expect(doppelInbox().open).toBe(false);

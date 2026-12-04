@@ -135,6 +135,9 @@ export interface DoppelItem {
   /** The stage a custom watch or routine that raised this card declared;
    *  wins over the stage derived from its watch and kind. */
   sourceStage?: DoppelStage;
+  /** Why the look that raised this was started, when doppel picked the work
+   *  on its own: what the card's "Why this?" shows. */
+  because?: string;
 }
 
 /** Mirror of `raum_core::doppel::FixPr`. */
@@ -187,6 +190,10 @@ export interface DoppelRun {
   scout?: boolean;
   /** Started by a click, not on its own. */
   manual?: boolean;
+  /** What doppel picked this run for, when it picked the work on its own. */
+  selection?: DoppelSelection;
+  /** doppel started it because something was worth doing, with nothing new. */
+  elective?: boolean;
 }
 
 /** What doppel can be doing right now. Mirror of
@@ -261,14 +268,18 @@ export interface DoppelFact {
   text: string;
   atMs: number;
   /** Who stands behind it (`doppel/origin.rs`). Missing from older builds. */
-  origin?:
-    | "developer_typed"
-    | "developer_click"
-    | "observed_by_code"
-    | "model_from_project"
-    | "model_from_outside_text"
-    | "unknown";
+  origin?: DoppelKnowledgeOrigin;
 }
+
+/** Who stands behind a fact, a commitment or a focus. Mirror of
+ *  `raum_core::doppel::Origin`. */
+export type DoppelKnowledgeOrigin =
+  | "developer_typed"
+  | "developer_click"
+  | "observed_by_code"
+  | "model_from_project"
+  | "model_from_outside_text"
+  | "unknown";
 
 export type DoppelProbeStatus = "proposed" | "allowed" | "denied";
 
@@ -382,7 +393,7 @@ export interface DoppelView {
    *  {@link doppelActivity} for the one the face shows. Absent from older
    *  backends, which only say `running` and `researching`. */
   activity?: DoppelActivity[];
-  /** How the project is being worked on — doppel's effort follows it. */
+  /** How often doppel checks the project. */
   tempo: DoppelTempo;
   /** Percent of the plan in use, as a harness last reported it. */
   planUsedPercent: number | null;
@@ -438,6 +449,8 @@ export interface DoppelView {
   /** The settings in force for this project and which file set them;
    *  `settings` and `enabled` above are the global ones. */
   projectConfig?: DoppelProjectConfig;
+  /** doppel's one open question about where the project stands. */
+  situationQuestion?: DoppelSituationQuestion;
 }
 
 /** Where a custom source, or a project setting, was declared. */
@@ -483,17 +496,164 @@ export interface DoppelProjectConfig {
   ignored: string[];
 }
 
+// ── Where a project stands ───────────────────────────────────────────────
+// Mirrors of `raum_core::doppel::situation` and `commands::doppel::picture`.
+
+export type DoppelWorkKind = "tidy" | "maintain" | "respond" | "evolve" | "operate";
+export type DoppelRung = "due" | "commitment" | "demand" | "focus" | "upkeep";
+/** What a selection starts: a look, or one step of a duty. (`DoppelAction`
+ *  is a card's action.) */
+export type DoppelSelectionAction = { action: "look" } | { action: "duty_step"; dutyId: string };
+
+/** What doppel picked to work on with nothing new to go on. */
+export interface DoppelSelection {
+  rung: DoppelRung;
+  kind: DoppelWorkKind;
+  action: DoppelSelectionAction;
+  subject: string;
+  /** One line in the user's voice, made by code. */
+  reason: string;
+  /** The same line as the look was told it. */
+  because: string;
+  evidenceAtMs: number;
+  /** Picked for a focus doppel guessed. */
+  guess: boolean;
+}
+
+/** Whether people rely on a release or a service. Only the user says so. */
+export type DoppelSupport =
+  | { state: "unasked" }
+  | { state: "asked"; atMs: number }
+  | { state: "confirmed"; atMs: number }
+  | { state: "declined"; atMs: number };
+
+export interface DoppelCommitment {
+  /** `release`, `service:<env>`, `service:files` or `promise:<id>`. */
+  id: string;
+  kind: "release" | "service" | "promise";
+  /** The tag, the environment, or the promise in the user's words. */
+  subject: string;
+  atMs: number;
+  seenMs: number;
+  dueMs?: number;
+  about?: string;
+  origin: DoppelKnowledgeOrigin;
+  support: DoppelSupport;
+}
+
+export interface DoppelFocusEvidence {
+  kind: "prompt" | "commit" | "message";
+  atMs: number;
+  excerpt: string;
+  reference?: string;
+}
+
+/** What the user is working toward: said by them, or guessed by doppel. */
+export interface DoppelFocus {
+  id: string;
+  text: string;
+  kind: DoppelWorkKind;
+  setBy: "owner" | "drafted";
+  origin: DoppelKnowledgeOrigin;
+  evidence: DoppelFocusEvidence[];
+  atMs: number;
+  dueMs?: number;
+  expiresMs: number;
+}
+
+/** How the project is being worked on. `unknown` (could not read) is never
+ *  idle. */
+export type DoppelWorkState =
+  | { state: "active"; lastWorkMs: number }
+  | { state: "idle"; lastWorkMs: number }
+  | { state: "none_seen" }
+  | { state: "unknown" };
+
+export interface DoppelSituation {
+  commitments: DoppelCommitment[];
+  focus?: DoppelFocus;
+  state: DoppelWorkState;
+  outside?: { people: number; sinceMs: number; newestMs: number; newestNumber: number };
+  /** `releases`, `deployments`, `authors`, `git`, `sessions` → why it could
+   *  not be read. */
+  blind: Record<string, string>;
+  /** What doppel would pick here on its own now. */
+  next?: DoppelSelection;
+  /** What it last picked here on its own. */
+  last?: DoppelSelection & { atMs: number };
+}
+
+/** doppel's one open question about a project (Yes or No in the chat). */
+export interface DoppelSituationQuestion {
+  id: string;
+  text: string;
+  askedMs: number;
+}
+
+/** What doppel holds about one project, for its settings. */
+export interface DoppelProjectPicture {
+  projectSlug: string;
+  situation: DoppelSituation;
+}
+
+export const doppelProjectPicture = (slug: string) =>
+  invoke<DoppelProjectPicture>("doppel_project_picture", { projectSlug: slug });
+
+/** The user's Yes or No under doppel's question. Rejects with why it could
+ *  not be taken (already answered, not saved). */
+export async function doppelSituationAnswer(
+  projectSlug: string,
+  questionId: string,
+  yes: boolean,
+): Promise<void> {
+  await invoke("doppel_situation_answer", { projectSlug, questionId, yes });
+}
+
+/** "Not right" on the focus (`focus`) or a commitment (its id). */
+export async function doppelSituationForget(projectSlug: string, id: string): Promise<void> {
+  await invoke("doppel_situation_forget", { projectSlug, id });
+}
+
+/** "2 Dec", with the year when it is not this year's. */
+export function doppelDate(atMs: number, now: number): string {
+  const d = new Date(atMs);
+  const label = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return d.getFullYear() === new Date(now).getFullYear() ? label : `${label} ${d.getFullYear()}`;
+}
+
+const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString();
+
+/** When the project was last worked on, as its settings say it. */
+export function doppelWorkStateLabel(s: DoppelWorkState, now: number): string {
+  switch (s.state) {
+    case "active":
+    case "idle":
+      return sameDay(s.lastWorkMs, now)
+        ? "Worked on: today"
+        : `Last worked on: ${doppelDate(s.lastWorkMs, now)}`;
+    case "none_seen":
+      return "No work seen yet.";
+    case "unknown":
+      return "Could not tell when it was last worked on.";
+  }
+}
+
+/** What doppel picked, in one line: its reason, made by code. */
+export function doppelSelectionLine(s: DoppelSelection): string {
+  return s.reason.trim();
+}
+
 export type DoppelTempo = "active" | "production" | "quiet";
 
-/** What a tempo means, in the words shown next to the project name. */
+/** How often doppel checks a project, and why. */
 export function doppelTempoLabel(tempo: DoppelTempo): string {
   switch (tempo) {
     case "active":
-      return "You are working on this project, so doppel keeps up with you.";
+      return "You are working on this project, so doppel checks it often.";
     case "production":
-      return "Not being worked on but deployed, so doppel is operating and researching it.";
+      return "It runs where people use it, so doppel checks it regularly.";
     case "quiet":
-      return "Not being worked on, so doppel only raises what cannot wait.";
+      return "Not being worked on, so doppel checks it a few times a day.";
   }
 }
 
@@ -2122,6 +2282,7 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | { kind: "probe"; probe: DoppelProbe }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
+  | { kind: "situation_question"; question: DoppelSituationQuestion }
 );
 
 /** Who an entry is from, for grouping bubbles. */
@@ -2172,6 +2333,17 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
         atMs: item.updatedAtMs,
         slug,
         item,
+      });
+    }
+    // doppel's question about where the project stands: where it was asked.
+    const question = view.situationQuestion;
+    if (question) {
+      entries.push({
+        kind: "situation_question",
+        key: `${slug}:q:${question.id}`,
+        atMs: question.askedMs,
+        slug,
+        question,
       });
     }
     for (const probe of view.knowledge.probes) {

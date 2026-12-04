@@ -144,19 +144,21 @@ fn walk(
 }
 
 /// One project's ranking (`select::rank_work`): signals from its built-in
-/// watches (none from a muted one), its situation, and its duties.
-fn rank(
+/// watches (none from a muted one), its situation, and its duties. Also
+/// what the project's settings show as next (`super::picture`).
+pub(super) fn rank(
     ledger: &Ledger,
     cfg: &DoppelConfig,
     live_duties: &[String],
     now_ms: u64,
+    offset_min: i32,
 ) -> Vec<Selection> {
     let muted = |w: &str| ledger.is_muted(w) || cfg.is_muted(w);
     // What an open duty follows is plan 60's `work::covers`; none yet.
     let signals = select::signals_from_ledger(ledger, muted, |_| false);
     select::rank_work(&SelectInput {
         now_ms,
-        utc_offset_minutes: watch::local_utc_offset() / 60,
+        utc_offset_minutes: offset_min,
         // Duty candidates come from plan 60's `work::candidates` (P6.0).
         duties: &[],
         live_duty_subjects: live_duties,
@@ -182,9 +184,12 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
         })
         .filter(|(_, _, ledger)| !ledger.paused)
         .collect();
+    let offset_min = watch::local_utc_offset() / 60;
     let ranked: Vec<Vec<Selection>> = ledgers
         .iter()
-        .map(|(slug, cfg, ledger)| rank(ledger, cfg, &svc.live_duty_subjects(slug), now))
+        .map(|(slug, cfg, ledger)| {
+            rank(ledger, cfg, &svc.live_duty_subjects(slug), now, offset_min)
+        })
         .collect();
     if ranked.iter().all(Vec::is_empty) {
         return None;
@@ -477,13 +482,13 @@ mod tests {
             },
         );
         let cfg = DoppelConfig::default();
-        let ranked = rank(&ledger, &cfg, &[], NOW);
+        let ranked = rank(&ledger, &cfg, &[], NOW, 0);
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].rung, Rung::Demand);
         let muted = DoppelConfig {
             muted: vec!["pull_requests".into()],
             ..DoppelConfig::default()
         };
-        assert!(rank(&ledger, &muted, &[], NOW).is_empty());
+        assert!(rank(&ledger, &muted, &[], NOW, 0).is_empty());
     }
 }

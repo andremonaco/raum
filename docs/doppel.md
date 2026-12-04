@@ -1226,7 +1226,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   headless runs, chat), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
   happened while away), `situation.rs` (what code reads of where a project
-  stands), `pick.rs` (the one picker for the whole app), `mod.rs` (IPC).
+  stands), `pick.rs` (the one picker for the whole app), `picture.rs` (what a
+  project's settings show of it), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
