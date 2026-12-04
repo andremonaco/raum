@@ -334,11 +334,11 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             .count(),
         strong_runs_today: todays.iter().filter(|r| r.strong).count(),
         cost_today_usd: (!costs.is_empty()).then(|| costs.iter().sum()),
-        // This project's share of the shared budget, by tempo.
+        // This project's share of the shared budget, by what it has going.
         daily_run_cap: raum_core::doppel::budget_share(
             cfg.daily_run_cap,
-            ledger.tempo(now),
-            &svc.tempos(state, now),
+            ledger.budget_weight(now),
+            &svc.weights(state, now),
             3,
         ),
         daily_strong_cap: cfg.daily_strong_cap,
@@ -856,6 +856,11 @@ pub fn doppel_lesson_forget<R: Runtime>(
     notify(&app, &project_slug);
 }
 
+/// Why a health check the developer typed is refused when it reads logs.
+const LOG_READ_REFUSED: &str = "That command reads log lines, which can carry text from anyone, \
+     so doppel does not run it as a health check. Ask doppel in the chat to count the errors \
+     in that log instead.";
+
 /// Tell doppel a fact about the project by hand, or — when `text` passes
 /// probe validation and `as_probe` is set — give it a probe to run. A probe
 /// the user typed is allowed straight away. `Err` says why a probe was
@@ -869,7 +874,10 @@ pub fn doppel_knowledge_add<R: Runtime>(
     as_probe: bool,
 ) -> Result<(), String> {
     if as_probe {
-        raum_core::doppel::validate_probe(&text)?;
+        let argv = raum_core::doppel::validate_probe(&text)?;
+        if raum_core::doppel::knowledge::is_log_read(&argv) {
+            return Err(LOG_READ_REFUSED.to_string());
+        }
     }
     let mut stored = false;
     svc.mutate(&project_slug, |ledger, now| {
@@ -942,7 +950,7 @@ pub fn doppel_configure<R: Runtime>(
             .heartbeat_minutes
             .map_or(cfg.heartbeat_minutes, |v| v.min(24 * 60));
         cfg.daily_run_cap = patch.daily_run_cap.map_or(cfg.daily_run_cap, |v| {
-            v.min(u32::MAX / Tempo::Active.weight())
+            v.min(u32::MAX / raum_core::doppel::situation::MAX_WEIGHT)
         });
         cfg.daily_strong_cap = patch.daily_strong_cap.unwrap_or(cfg.daily_strong_cap);
         cfg.daily_scout_cap = patch.daily_scout_cap.unwrap_or(cfg.daily_scout_cap);

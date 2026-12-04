@@ -173,9 +173,15 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
                         </span>
                         <span class="block">
                           {probe.purpose}
-                          {probe.status === "proposed" && " · waiting for your answer"}
+                          {probe.status !== "denied" &&
+                            probe.paused &&
+                            ` · paused: ${probe.paused}`}
+                          {probe.status === "proposed" &&
+                            !probe.paused &&
+                            " · waiting for your answer"}
                           {probe.status === "denied" && " · you said no"}
                           {probe.status === "allowed" &&
+                            !probe.paused &&
                             (probe.lastRunMs > 0
                               ? probe.lastExit === 0
                                 ? " · last run fine"
@@ -183,7 +189,7 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
                               : " · runs soon")}
                         </span>
                       </button>
-                      <Show when={probe.status !== "allowed"}>
+                      <Show when={probe.status !== "allowed" && !probe.paused}>
                         <button
                           type="button"
                           class={TEXT_BUTTON}

@@ -1513,11 +1513,11 @@ impl DoppelService {
             }
         }
         let before = self.ledger(slug);
-        let tempo = before.tempo(now_ms());
         let observer = observer_harness(app, slug, cfg);
         let merge_policy = dependabot_policy(cfg, &before);
         let merging = merge_policy != DependabotMerge::Off;
-        let muted = |w: &str| !collects(&before, cfg, tempo, merging, w);
+        // Every watch runs at every tempo; quiet only means less often.
+        let muted = |w: &str| !collects(&before, cfg, merging, w);
         let watching = self.begin_activity(app, slug, ActivityKind::Watching, None, None, !manual);
         let mut report = watch::collect(root, muted).await;
         // The user's own watches run whatever the tempo; a mute stops them,
@@ -1710,7 +1710,7 @@ impl DoppelService {
         // running system looks different from last time.
         let mut observed = false;
         if cfg.observe != Autonomy::Off && !muted(WATCH_OPERATIONS) {
-            let probes: Vec<Probe> = before.knowledge.allowed_probes().cloned().collect();
+            let probes = self.probes_to_run(slug);
             // Shown only while allowed probes run.
             let activity = (!probes.is_empty()).then(|| {
                 self.begin_activity(app, slug, ActivityKind::Probing, None, None, !manual)
@@ -1719,55 +1719,7 @@ impl DoppelService {
                 if let Some(activity) = &activity {
                     activity.set_detail(Some(probe.command.clone()));
                 }
-                let Some(result) = run_probe(root, &probe).await else {
-                    continue;
-                };
-                let first_run = probe.last_run_ms == 0;
-                let changed = result.digest != probe.last_digest;
-                // The first run only sets the baseline — unless it fails.
-                let report = changed && (!first_run || result.exit != Some(0));
-                self.mutate(slug, |ledger, now| {
-                    let Some(p) = ledger
-                        .knowledge
-                        .probes
-                        .iter_mut()
-                        .find(|p| p.id == probe.id)
-                    else {
-                        return false;
-                    };
-                    p.last_run_ms = now;
-                    p.last_exit = result.exit;
-                    p.last_digest.clone_from(&result.digest);
-                    p.last_output.clone_from(&result.output);
-                    if result.exit == Some(0) {
-                        // Healthy again: if it fails later, that is news,
-                        // whatever the user said about the last failure.
-                        ledger.end_occurrence(&format!("{WATCH_OPERATIONS}:{}", probe.id));
-                    }
-                    true
-                });
-                if report {
-                    observed = true;
-                    self.append_journal(
-                        slug,
-                        JournalEntry {
-                            at_ms: now_ms(),
-                            kind: JournalKind::Fact,
-                            session: WATCH_OPERATIONS.to_string(),
-                            key: Some(format!("{WATCH_OPERATIONS}:{}", probe.id)),
-                            text: format!(
-                                "`{}` ({}) now exits with {} and prints:\n{}",
-                                probe.command,
-                                probe.purpose,
-                                result
-                                    .exit
-                                    .map_or("a signal".to_string(), |c| c.to_string()),
-                                result.output
-                            ),
-                            ..JournalEntry::default()
-                        },
-                    );
-                }
+                observed |= self.observe_probe(slug, root, &probe).await;
             }
         }
 
@@ -1817,9 +1769,12 @@ impl DoppelService {
                 }
             });
         }
-        // Research the project's dependencies: a few per heartbeat, by tempo.
+        // Research the project's dependencies: a few per heartbeat, by what
+        // the project has going (a supported release, a focus, a
+        // commitment), again after a cooldown that follows its cadence.
+        let batch = before.situation.scout_batch(now_ms());
         if scheduled
-            && tempo.scout_batch() > 0
+            && batch > 0
             && cfg.daily_scout_cap > 0
             && generates(&before, cfg, WATCH_DEPENDENCIES)
             && !muted(WATCH_DEPENDENCIES)
@@ -1827,7 +1782,8 @@ impl DoppelService {
                 .pace(&app.state::<AppHandleState>(), cfg, observer)
                 .optional()
         {
-            self.scout(app, slug, root, cfg, tempo).await;
+            let cooldown_ms = before.tempo(now_ms()).scout_cooldown_ms();
+            self.scout(app, slug, root, cfg, batch, cooldown_ms).await;
         }
 
         debug!(
@@ -1882,8 +1838,9 @@ impl DoppelService {
         ok
     }
 
-    /// Tempo of every visible project, for splitting the daily budget.
-    pub(crate) fn tempos(&self, state: &AppHandleState, now: u64) -> Vec<Tempo> {
+    /// Weight of every visible project (`Ledger::budget_weight`: its focus,
+    /// commitments and recent work), for splitting the daily budget.
+    pub(crate) fn weights(&self, state: &AppHandleState, now: u64) -> Vec<u32> {
         let slugs = state
             .config_store
             .lock()
@@ -1892,7 +1849,7 @@ impl DoppelService {
             .unwrap_or_default();
         slugs
             .iter()
-            .map(|slug| self.ledger(slug).tempo(now))
+            .map(|slug| self.ledger(slug).budget_weight(now))
             .collect()
     }
 
@@ -1923,14 +1880,16 @@ impl DoppelService {
     }
 
     /// Send cheap research agents online for the dependencies that are due:
-    /// the ones the code leans on most, a few per heartbeat.
+    /// the ones the code leans on most, `batch` per heartbeat, each again
+    /// after `cooldown_ms`.
     async fn scout<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         slug: &str,
         root: &Path,
         cfg: &DoppelConfig,
-        tempo: Tempo,
+        batch: usize,
+        cooldown_ms: u64,
     ) {
         let (project_name, default_harness) = {
             let state: tauri::State<'_, AppHandleState> = app.state();
@@ -1978,13 +1937,7 @@ impl DoppelService {
         if ledger.live_count() >= cfg.max_open as usize {
             return;
         }
-        let due = due_for_scouting(
-            &ranked,
-            &ledger.scouted,
-            now_ms(),
-            tempo.scout_cooldown_ms(),
-            tempo.scout_batch(),
-        );
+        let due = due_for_scouting(&ranked, &ledger.scouted, now_ms(), cooldown_ms, batch);
         let Some(first) = due.first() else {
             return;
         };
@@ -2075,7 +2028,7 @@ impl DoppelService {
                 let last_ms = if result.is_ok() {
                     now
                 } else {
-                    now.saturating_sub(tempo.scout_cooldown_ms().saturating_sub(DAY_MS))
+                    now.saturating_sub(cooldown_ms.saturating_sub(DAY_MS))
                 };
                 ledger.scouted.insert(
                     key.clone(),
@@ -3453,7 +3406,12 @@ impl DoppelService {
             if !urgent && !self.pace(&state, &cfg, observer).routine() {
                 return Err(RunSkip::SavingBudget);
             }
-            let share = budget_share(cfg.daily_run_cap, tempo, &self.tempos(&state, now), 3);
+            let share = budget_share(
+                cfg.daily_run_cap,
+                ledger.budget_weight(now),
+                &self.weights(&state, now),
+                3,
+            );
             if runs_today(&ledger, false) >= share as usize {
                 return Err(RunSkip::DailyCap);
             }
@@ -4771,6 +4729,108 @@ fn last_developer_activity(sessions: &[TrackedSession], ledger: &Ledger, slug: &
         .unwrap_or(0)
 }
 
+/// Whether a heartbeat skips the built-in watch `w`: only when it is muted,
+/// in the settings or by a standing instruction. Every watch runs at every
+/// tempo; a quiet project is only polled less often. Dependabot pull
+/// requests are polled while merging them is on, muted or not.
+fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) -> bool {
+    if w == WATCH_DEPENDABOT_PRS && merging {
+        // Needed for merging even when it is not being flagged.
+        return false;
+    }
+    // A mute doppel learned keeps the watch polled; only the developer's
+    // own mute stops it.
+    ledger.switched_off(w) || cfg.is_muted(w)
+}
+
+#[cfg(test)]
+mod cadence_tests;
+
+impl DoppelService {
+    /// The probes this heartbeat runs. First every probe that reads log
+    /// lines is paused, and doppel says once for each allowed one that it
+    /// stopped running it: log lines carry text anyone can write, and a
+    /// probe's output goes into a look as it is.
+    fn probes_to_run(&self, slug: &str) -> Vec<Probe> {
+        let mut stopped = Vec::new();
+        self.mutate(slug, |ledger, _| {
+            stopped = ledger.knowledge.pause_log_reads();
+            !stopped.is_empty()
+        });
+        for command in &stopped {
+            info!(project = slug, probe = %command, "doppel: paused a probe that reads logs");
+            self.post(
+                slug,
+                ThreadRole::Event,
+                &raum_core::doppel::knowledge::log_read_paused_line(command),
+                None,
+            );
+        }
+        self.ledger(slug)
+            .knowledge
+            .runnable_probes()
+            .cloned()
+            .collect()
+    }
+
+    /// Run one probe and record its result; journal it when the running
+    /// system looks different from last time. Returns whether it did.
+    async fn observe_probe(&self, slug: &str, root: &Path, probe: &Probe) -> bool {
+        let Some(result) = run_probe(root, probe).await else {
+            return false;
+        };
+        let first_run = probe.last_run_ms == 0;
+        let changed = result.digest != probe.last_digest;
+        // The first run only sets the baseline — unless it fails.
+        let report = changed && (!first_run || result.exit != Some(0));
+        self.mutate(slug, |ledger, now| {
+            let Some(p) = ledger
+                .knowledge
+                .probes
+                .iter_mut()
+                .find(|p| p.id == probe.id)
+            else {
+                return false;
+            };
+            p.last_run_ms = now;
+            p.last_exit = result.exit;
+            p.last_digest.clone_from(&result.digest);
+            p.last_output.clone_from(&result.output);
+            if result.exit == Some(0) {
+                // Healthy again: if it fails later, that is news,
+                // whatever the user said about the last failure.
+                ledger.end_occurrence(&format!("{WATCH_OPERATIONS}:{}", probe.id));
+            }
+            true
+        });
+        if report {
+            self.append_journal(
+                slug,
+                JournalEntry {
+                    at_ms: now_ms(),
+                    kind: JournalKind::Fact,
+                    session: WATCH_OPERATIONS.to_string(),
+                    key: Some(format!("{WATCH_OPERATIONS}:{}", probe.id)),
+                    text: format!(
+                        "`{}` ({}) now exits with {} and prints:\n{}",
+                        probe.command,
+                        probe.purpose,
+                        result
+                            .exit
+                            .map_or("a signal".to_string(), |c| c.to_string()),
+                        result.output
+                    ),
+                    ..JournalEntry::default()
+                },
+            );
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod probe_tests;
+
 /// What one probe run produced.
 struct ProbeResult {
     exit: Option<i32>,
@@ -4780,9 +4840,16 @@ struct ProbeResult {
 
 /// Run one allowed probe: re-validated, as an argv (never a shell), bounded
 /// in time and output. Lines that look like credentials are dropped before
-/// anything is stored or shown to a model.
+/// anything is stored or shown to a model. A paused probe, or one that
+/// reads log lines, never runs.
 async fn run_probe(root: &Path, probe: &Probe) -> Option<ProbeResult> {
+    if probe.paused.is_some() {
+        return None;
+    }
     let argv = validate_probe(&probe.command).ok()?;
+    if raum_core::doppel::knowledge::is_log_read(&argv) {
+        return None;
+    }
     // The same runner as custom watches: argv, scrubbed env, 20 s, capped
     // and redacted output.
     let (exit, output) = watch::run_readonly(root, &argv).await.ok()?;
@@ -4865,11 +4932,8 @@ fn fix_pr_line(
 /// watch doppel only stopped raising itself still is, so its facts stay
 /// current for when the mute ends and for the chat. Dependabot pull
 /// requests are collected while doppel merges them, flagged or not.
-fn collects(before: &Ledger, cfg: &DoppelConfig, tempo: Tempo, merging: bool, watch: &str) -> bool {
-    if watch == WATCH_DEPENDABOT_PRS && merging {
-        return true;
-    }
-    !before.switched_off(watch) && !cfg.is_muted(watch) && tempo.runs(watch)
+fn collects(before: &Ledger, cfg: &DoppelConfig, merging: bool, watch: &str) -> bool {
+    !watch_skipped(before, cfg, merging, watch)
 }
 
 /// Whether what `watch` reports goes into the journal, where a look sees
@@ -6989,19 +7053,15 @@ mod tests {
         };
         let mut cfg = DoppelConfig::default();
         cfg.muted.push(WATCH_DEPLOYMENTS.into());
-        let collects = |watch, tempo, merging| collects(&ledger, &cfg, tempo, merging, watch);
+        let collects = |watch, merging| collects(&ledger, &cfg, merging, watch);
         // Learned: polled, kept current, kept out of the journal.
-        assert!(collects(WATCH_ISSUES, Tempo::Active, false));
+        assert!(collects(WATCH_ISSUES, false));
         assert!(!journals(&ledger, WATCH_ISSUES));
         // The developer's mute, here or in the settings: not polled at all.
-        assert!(!collects(WATCH_CI, Tempo::Active, false));
-        assert!(!collects(WATCH_DEPLOYMENTS, Tempo::Active, false));
-        // Nothing muted: polled and journalled, as the tempo allows.
-        assert!(collects(WATCH_PULL_REQUESTS, Tempo::Quiet, false));
-        assert!(
-            !collects(WATCH_ISSUES, Tempo::Quiet, false),
-            "the tempo still rests it"
-        );
+        assert!(!collects(WATCH_CI, false));
+        assert!(!collects(WATCH_DEPLOYMENTS, false));
+        // Nothing muted: polled and journalled, at every tempo.
+        assert!(collects(WATCH_PULL_REQUESTS, false));
         assert!(journals(&ledger, WATCH_PULL_REQUESTS));
         assert!(journals(&ledger, WATCH_CI));
         // Dependabot pull requests are read while doppel merges them.
@@ -7029,7 +7089,7 @@ mod tests {
     }
 
     fn collects_for(ledger: &Ledger, cfg: &DoppelConfig, watch: &str, merging: bool) -> bool {
-        collects(ledger, cfg, Tempo::Active, merging, watch)
+        collects(ledger, cfg, merging, watch)
     }
 
     #[test]

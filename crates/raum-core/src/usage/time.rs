@@ -139,6 +139,24 @@ pub fn local_day_label(ts_ms: i64, utc_offset_minutes: i32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// A local date as people say it: `2 Dec`, or `2 Dec 2025` when its year is
+/// not the year of `now_ms`.
+#[must_use]
+pub fn short_day_label(ts_ms: i64, now_ms: i64, utc_offset_minutes: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let offset = i64::from(utc_offset_minutes) * MS_PER_MINUTE;
+    let (y, m, d) = civil_from_days((ts_ms + offset).div_euclid(MS_PER_DAY));
+    let (now_y, _, _) = civil_from_days((now_ms + offset).div_euclid(MS_PER_DAY));
+    let month = MONTHS[(m - 1).clamp(0, 11) as usize];
+    if y == now_y {
+        format!("{d} {month}")
+    } else {
+        format!("{d} {month} {y}")
+    }
+}
+
 /// Local time as the frontend sees it: the UTC offset in force at each
 /// instant, from a list of `(from unix ms, offset minutes)` transitions the
 /// frontend computes with the JS engine's timezone database (the backend
@@ -323,6 +341,34 @@ pub(crate) mod tests {
             local_day_start_ms(ts, -480),
             parse_rfc3339_ms("2026-12-01T08:00:00Z").unwrap()
         );
+    }
+
+    #[test]
+    fn short_day_label_formats() {
+        let at = |s: &str| parse_rfc3339_ms(s).unwrap();
+        let now = at("2026-12-04T12:00:00Z");
+        assert_eq!(short_day_label(at("2026-12-02T10:00:00Z"), now, 0), "2 Dec");
+        assert_eq!(
+            short_day_label(at("2026-01-31T10:00:00Z"), now, 0),
+            "31 Jan"
+        );
+        assert_eq!(
+            short_day_label(at("2025-12-02T10:00:00Z"), now, 0),
+            "2 Dec 2025"
+        );
+        // The local day, not the UTC one: 23:30 UTC is already the 3rd in CET.
+        assert_eq!(
+            short_day_label(at("2026-12-02T23:30:00Z"), now, 60),
+            "3 Dec"
+        );
+        assert_eq!(
+            short_day_label(at("2026-12-03T05:00:00Z"), now, -480),
+            "2 Dec"
+        );
+        // New Year's Eve in UTC is already next year in Tokyo.
+        let new_year = at("2026-12-31T20:00:00Z");
+        assert_eq!(short_day_label(new_year, now, 0), "31 Dec");
+        assert_eq!(short_day_label(new_year, now, 540), "1 Jan 2027");
     }
 
     /// Europe/Berlin around the end of summer time 2026 (Sun 25 Oct, 03:00

@@ -787,6 +787,9 @@ pub struct Ledger {
     /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<MergedPr>,
+    /// Where the project stands: commitments, focus, what was observed.
+    #[serde(skip_serializing_if = "crate::doppel::situation::Situation::is_empty")]
+    pub situation: crate::doppel::situation::Situation,
 }
 
 /// A pull request doppel merged by itself.
@@ -903,6 +906,51 @@ pub struct DoppelOps {
     /// What doppel says in the thread. Only used when the user wrote to it.
     pub reply: Option<String>,
     pub ops: Vec<DoppelOp>,
+}
+
+/// The five kinds of work doppel does, none privileged. A focus, a selection
+/// and a duty each name one.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    /// Clean up, remove, simplify.
+    Tidy,
+    /// Keep it working: updates, builds, security.
+    Maintain,
+    /// Help someone who is waiting or stuck.
+    Respond,
+    /// Build something new or change how it works.
+    #[default]
+    Evolve,
+    /// Keep what is running healthy.
+    Operate,
+}
+
+impl WorkKind {
+    pub const ALL: [Self; 5] = [
+        Self::Tidy,
+        Self::Maintain,
+        Self::Respond,
+        Self::Evolve,
+        Self::Operate,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tidy => "tidy",
+            Self::Maintain => "maintain",
+            Self::Respond => "respond",
+            Self::Evolve => "evolve",
+            Self::Operate => "operate",
+        }
+    }
+
+    /// Exact lowercase names only: a model's "Respond" or "fix" is not a kind.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
 }
 
 #[cfg(test)]

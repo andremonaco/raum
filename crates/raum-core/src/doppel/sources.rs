@@ -32,7 +32,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::knowledge::{ProbeStatus, normalise_output, validate_probe};
+use super::knowledge::{ProbeStatus, is_log_read, normalise_output, validate_probe};
 use super::model::{Fact, Stage};
 use super::routines::Schedule;
 use super::{
@@ -367,8 +367,12 @@ impl CustomWatch {
     }
 
     /// Whether its output may carry text people outside the project wrote.
+    /// A command that reads log lines always may, whatever the file says:
+    /// nobody can vouch for what strangers' requests put into a log.
     pub fn is_outside_written(&self) -> bool {
-        self.origin == SourceOrigin::Repo || self.outside_written.unwrap_or(true)
+        self.origin == SourceOrigin::Repo
+            || self.outside_written.unwrap_or(true)
+            || validate_probe(&self.command).is_ok_and(|argv| is_log_read(&argv))
     }
 
     /// The argv to run when the watch is well-formed and its command passes
@@ -1274,6 +1278,28 @@ mod tests {
         assert!(outside_written("issues", &cfg));
         assert!(!outside_written("ci", &cfg));
         assert!(is_routine("routine.own") && !is_routine("custom.mine"));
+    }
+
+    #[test]
+    fn a_custom_watch_that_reads_logs_is_always_outside_written() {
+        for command in [
+            "fly logs --no-tail -a web",
+            "kubectl -n app logs deploy/web --tail=200",
+            "gh run view 1 --log-failed",
+        ] {
+            let mut w = watch("logs", command, "change", SourceOrigin::Project);
+            w.outside_written = Some(false);
+            assert!(w.check().is_ok(), "{command}");
+            assert!(w.is_outside_written(), "{command}");
+        }
+        let mut status = watch(
+            "status",
+            "fly status -a web",
+            "change",
+            SourceOrigin::Project,
+        );
+        status.outside_written = Some(false);
+        assert!(!status.is_outside_written());
     }
 
     #[test]

@@ -34,11 +34,14 @@ pub mod headless;
 pub mod hydrate;
 pub mod knowledge;
 pub mod ledger;
+pub mod logs;
 pub mod model;
 pub mod origin;
 pub mod prompt;
 pub mod routines;
 pub mod secrets;
+pub mod select;
+pub mod situation;
 pub mod sources;
 pub mod store;
 pub mod tempo;
@@ -152,6 +155,7 @@ pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{
     ApplyReport, LEARN_WINDOW_MS, LedgerLimits, OpOutcome, evidence_path, verify_evidence,
 };
+pub use model::WorkKind;
 pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
     EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
@@ -170,6 +174,10 @@ pub use prompt::{
     playbook_section,
 };
 pub use secrets::{REDACTED, is_secret_path, redact_text};
+pub use situation::{
+    Commitment, CommitmentKind, Focus, FocusEvidence, FocusSource, Rung, Selection, Situation,
+    SituationQuestion, WorkState, work_state,
+};
 pub use store::{DoppelStore, ReceiptRow, TurnWrite, TurnWritten};
 pub use tempo::{Activity, Pace, Tempo, budget_share};
 pub use trust::{Capability, PermissionOffer, permission_offers};

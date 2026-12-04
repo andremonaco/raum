@@ -1,30 +1,28 @@
-//! How hard doppel works on a project follows how the project is being
-//! worked on. There are no fixed timers: a project's **tempo** is read from
-//! what doppel already sees, and everything else — how often the watches are
-//! polled, which of them run, how often it speaks, how much of the daily
-//! budget the project gets, how many dependencies it researches — follows.
+//! How often doppel checks a project follows how the project is being
+//! worked on and whether it runs for others. A project's **tempo** is that
+//! cadence and nothing else: how often the watches are polled and how soon
+//! a look may follow the last one. Every watch runs at every tempo; quiet
+//! only means less often. What doppel works on, how much of the daily
+//! budget a project gets and how many dependencies it researches follow the
+//! project's situation (`doppel/situation.rs`), not its tempo.
 //!
-//! | Tempo        | When                                         | What doppel does |
-//! |--------------|----------------------------------------------|------------------|
-//! | `Active`     | sessions ran in the last day or so           | everything, at turn boundaries |
-//! | `Production` | quiet, but known to be deployed              | operates: probes, deployments, issues, security, dependency drift; slow research; speaks in batches |
-//! | `Quiet`      | quiet and not known to be deployed           | security alerts and pull requests waiting on the user, rarely |
+//! | Tempo        | When                                                          | Checks |
+//! |--------------|---------------------------------------------------------------|--------|
+//! | `Active`     | worked on in the last day and a half, or a lot in the last days | at the configured interval |
+//! | `Production` | otherwise, when it runs for others or doppel knows it is deployed | half as often |
+//! | `Quiet`      | otherwise                                                     | a few times a day |
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::model::Ledger;
+use super::situation::{WorkState, work_state};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 /// Days of activity history kept.
 const KEEP_DAYS: u64 = 21;
-/// A session turn this recent makes a project active.
-const ACTIVE_WITHIN_MS: u64 = 36 * HOUR_MS;
-/// …or this many turns over the last three days (a weekend gap must not
-/// demote a project that was busy on Friday).
-const ACTIVE_TURNS_3D: u32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -87,12 +85,29 @@ impl Activity {
 }
 
 impl Ledger {
-    /// Does doppel know this project runs somewhere? True once it has
-    /// learned a deployment fact or is allowed to probe the running system.
-    /// A fact read in outside text (an issue, a web page) does not count:
-    /// anyone can write one.
-    pub fn is_deployed(&self) -> bool {
-        self.knowledge.allowed_probes().next().is_some()
+    /// How the project is being worked on ([`work_state`]).
+    pub fn work_state(&self, now_ms: u64) -> WorkState {
+        work_state(&self.activity, &self.situation.inventory, now_ms)
+    }
+
+    /// The project's weight when the daily budget is split between
+    /// projects ([`super::situation::Situation::weight`]).
+    pub fn budget_weight(&self, now_ms: u64) -> u32 {
+        self.situation.weight(now_ms, self.work_state(now_ms))
+    }
+
+    /// How often doppel checks the project. `Active` while it is being
+    /// worked on; else `Production` when something runs for others
+    /// ([`super::situation::Situation::operated`]), a health check is
+    /// allowed, or doppel learned a deployment fact it may trust (one read
+    /// in outside text does not count: anyone can write one); else `Quiet`.
+    /// A learned fact sets only the cadence, never a commitment, a weight
+    /// or a rung.
+    pub fn tempo(&self, now_ms: u64) -> Tempo {
+        if matches!(self.work_state(now_ms), WorkState::Active { .. }) {
+            Tempo::Active
+        } else if self.situation.operated(now_ms)
+            || self.knowledge.allowed_probes().next().is_some()
             || self.knowledge.facts.iter().any(|f| {
                 f.origin.may_set_situation()
                     && matches!(
@@ -100,16 +115,7 @@ impl Ledger {
                         "deploy" | "url" | "environment" | "service"
                     )
             })
-    }
-
-    pub fn tempo(&self, now_ms: u64) -> Tempo {
-        let a = &self.activity;
-        let recent =
-            a.last_turn_ms > 0 && now_ms.saturating_sub(a.last_turn_ms) <= ACTIVE_WITHIN_MS;
-        // Four day buckets cover "the last three days" whatever the time of day.
-        if recent || a.turns_since(now_ms, 4) >= ACTIVE_TURNS_3D {
-            Tempo::Active
-        } else if self.is_deployed() {
+        {
             Tempo::Production
         } else {
             Tempo::Quiet
@@ -137,21 +143,13 @@ impl Tempo {
         }
     }
 
-    /// Share of the daily budget, relative to the other projects.
-    pub fn weight(self) -> u32 {
+    /// The cooldown between two looks selection starts for a focus the
+    /// owner set (`select::SelectInput::owner_focus_gap_ms`).
+    pub fn elective_gap_ms(self) -> u64 {
         match self {
-            Self::Active => 6,
-            Self::Production => 2,
-            Self::Quiet => 1,
-        }
-    }
-
-    /// Dependencies researched per heartbeat.
-    pub fn scout_batch(self) -> usize {
-        match self {
-            Self::Active => 2,
-            Self::Production => 1,
-            Self::Quiet => 0,
+            Self::Active => 4 * HOUR_MS,
+            Self::Production => 12 * HOUR_MS,
+            Self::Quiet => 24 * HOUR_MS,
         }
     }
 
@@ -160,18 +158,6 @@ impl Tempo {
         match self {
             Self::Active => 10 * DAY_MS,
             Self::Production | Self::Quiet => 30 * DAY_MS,
-        }
-    }
-
-    /// Whether `watch` runs at this tempo. A quiet project that is not
-    /// deployed is only watched for what cannot wait: vulnerabilities and
-    /// people waiting on the user.
-    pub fn runs(self, watch: &str) -> bool {
-        use crate::doppel as d;
-        match self {
-            Self::Active => true,
-            Self::Production => watch != d::WATCH_IDEAS,
-            Self::Quiet => matches!(watch, d::WATCH_SECURITY_ALERTS | d::WATCH_PULL_REQUESTS),
         }
     }
 
@@ -253,18 +239,19 @@ impl Pace {
     }
 }
 
-/// Split a daily budget between projects by tempo. Every project keeps at
-/// least `floor` so a quiet one can still raise a security alert, and none
-/// more than `total` (`all` should hold `mine`; when it does not, the share
-/// still stays within the budget). Computed wide: `total` comes from a
-/// hand-editable config.
-pub fn budget_share(total: u32, mine: Tempo, all: &[Tempo], floor: u32) -> u32 {
-    let weights: u64 = all.iter().map(|t| u64::from(t.weight())).sum();
-    let weights = weights.max(u64::from(mine.weight()));
+/// Split a daily budget between projects by weight
+/// ([`Ledger::budget_weight`]). Every project keeps at least `floor` so a
+/// quiet one can still raise a security alert, and none more than `total`
+/// (`all` should hold `mine`; when it does not, the share still stays
+/// within the budget). Computed wide: `total` comes from a hand-editable
+/// config.
+pub fn budget_share(total: u32, mine: u32, all: &[u32], floor: u32) -> u32 {
+    let weights: u64 = all.iter().copied().map(u64::from).sum();
+    let weights = weights.max(u64::from(mine));
     if weights == 0 {
         return total;
     }
-    let share = u64::from(total) * u64::from(mine.weight()) / weights;
+    let share = u64::from(total) * u64::from(mine) / weights;
     u32::try_from(share)
         .unwrap_or(u32::MAX)
         .max(floor)
@@ -399,15 +386,135 @@ mod tests {
     }
 
     #[test]
-    fn effort_follows_tempo() {
+    fn elective_gap_by_cadence() {
         assert!(Tempo::Active.look_gap_ms() < Tempo::Production.look_gap_ms());
         assert!(Tempo::Production.look_gap_ms() < Tempo::Quiet.look_gap_ms());
-        assert_eq!(Tempo::Quiet.scout_batch(), 0);
-        assert!(Tempo::Active.runs("ideas") && Tempo::Active.runs("issues"));
-        assert!(Tempo::Production.runs("operations") && Tempo::Production.runs("dependencies"));
-        assert!(!Tempo::Production.runs("ideas"));
-        assert!(Tempo::Quiet.runs("security_alerts") && Tempo::Quiet.runs("pull_requests"));
-        assert!(!Tempo::Quiet.runs("ci") && !Tempo::Quiet.runs("dependencies"));
+        assert_eq!(Tempo::Active.elective_gap_ms(), 4 * HOUR_MS);
+        assert_eq!(Tempo::Production.elective_gap_ms(), 12 * HOUR_MS);
+        assert_eq!(Tempo::Quiet.elective_gap_ms(), 24 * HOUR_MS);
+    }
+
+    fn deployed(environment: &str, at_ms: u64) -> crate::doppel::situation::ObservedDeployment {
+        crate::doppel::situation::ObservedDeployment {
+            environment: environment.into(),
+            state: "success".into(),
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn production_from_observed_deployment() {
+        let mut l = worked(&[(200, 3)]);
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        assert!(
+            l.situation
+                .observe_deployments(&[deployed("production", T0 - DAY_MS)], T0)
+        );
+        assert_eq!(l.tempo(T0), Tempo::Production);
+        // A deployment counts for 30 days, then the project is quiet again.
+        assert_eq!(l.tempo(T0 + 31 * DAY_MS), Tempo::Quiet);
+        // The owner said nobody uses it: it no longer runs for others.
+        l.situation
+            .set_support("service:production", false, Origin::DeveloperClick, T0);
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        // A preview deployment never counts.
+        let mut preview = worked(&[(200, 3)]);
+        preview
+            .situation
+            .observe_deployments(&[deployed("pr-41-preview", T0 - DAY_MS)], T0);
+        assert_eq!(preview.tempo(T0), Tempo::Quiet);
+    }
+
+    #[test]
+    fn knowledge_fact_sets_cadence_only() {
+        let plain = worked(&[(200, 3)]);
+        let mut l = plain.clone();
+        l.knowledge.learn(
+            "f1".into(),
+            "deploy",
+            "Deployed to Fly.io as shop-web",
+            Origin::ModelFromProject,
+            T0,
+        );
+        assert_eq!(l.tempo(T0), Tempo::Production);
+        assert!(!l.situation.operated(T0));
+        assert!(l.situation.commitments.is_empty());
+        assert_eq!(l.budget_weight(T0), plain.budget_weight(T0));
+    }
+
+    #[test]
+    fn outside_text_knowledge_does_not_set_cadence() {
+        let mut l = worked(&[(200, 3)]);
+        for (i, topic) in ["deploy", "url", "environment", "service"]
+            .into_iter()
+            .enumerate()
+        {
+            l.knowledge.learn(
+                format!("f{i}"),
+                topic,
+                &format!("{topic} read in an issue"),
+                Origin::ModelFromOutsideText,
+                T0,
+            );
+        }
+        assert_eq!(l.knowledge.facts.len(), 4);
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        assert!(l.situation.commitments.is_empty());
+        assert_eq!(l.budget_weight(T0), 1);
+    }
+
+    #[test]
+    fn active_from_commit_outside_raum() {
+        let mut l = Ledger::default();
+        l.situation.inventory.newest_commit_ms = T0 - 2 * HOUR_MS;
+        assert_eq!(l.tempo(T0), Tempo::Active);
+        let mut session = Ledger::default();
+        session.situation.inventory.newest_session_ms = T0 - 30 * HOUR_MS;
+        assert_eq!(session.tempo(T0), Tempo::Active);
+        // Older than a day and a half: no longer active.
+        assert_eq!(l.tempo(T0 + 2 * DAY_MS), Tempo::Quiet);
+    }
+
+    #[test]
+    fn allowed_probe_still_means_production() {
+        let mut l = worked(&[(200, 3)]);
+        l.knowledge.probes.push(Probe {
+            status: ProbeStatus::Proposed,
+            ..Probe::default()
+        });
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        l.knowledge.probes[0].status = ProbeStatus::Allowed;
+        assert_eq!(l.tempo(T0), Tempo::Production);
+        // Paused because it reads logs, it is still the developer's yes.
+        l.knowledge.probes[0].paused = Some("reads log lines".into());
+        assert_eq!(l.tempo(T0), Tempo::Production);
+        // Production is cadence only: nothing counts, no extra weight.
+        assert!(!l.situation.operated(T0));
+        assert_eq!(l.budget_weight(T0), 1);
+    }
+
+    #[test]
+    fn weight_follows_the_situation_not_the_cadence() {
+        use crate::doppel::situation::{FocusEvidence, FocusSource};
+        let mut l = worked(&[(2, 1)]);
+        assert_eq!(l.tempo(T0), Tempo::Active);
+        assert_eq!(l.budget_weight(T0), 2, "1, plus 1 while worked on");
+        l.situation.set_owner_focus(
+            "ship the installer",
+            None,
+            None,
+            Origin::DeveloperTyped,
+            FocusEvidence::default(),
+            T0,
+        );
+        assert_eq!(
+            l.situation.focus.as_ref().map(|f| f.set_by),
+            Some(FocusSource::Owner)
+        );
+        assert_eq!(l.budget_weight(T0), 5);
+        l.situation
+            .observe_deployments(&[deployed("production", T0 - DAY_MS)], T0);
+        assert_eq!(l.budget_weight(T0), 7);
     }
 
     /// Turns and runs recorded while the clock ran a month ahead: once the
@@ -446,24 +553,30 @@ mod tests {
     }
 
     #[test]
-    fn the_daily_budget_is_split_by_tempo_with_a_floor() {
-        let all = [Tempo::Active, Tempo::Production, Tempo::Quiet, Tempo::Quiet];
-        // weights 6 + 2 + 1 + 1 = 10
-        assert_eq!(budget_share(40, Tempo::Active, &all, 2), 24);
-        assert_eq!(budget_share(40, Tempo::Production, &all, 2), 8);
-        assert_eq!(budget_share(40, Tempo::Quiet, &all, 2), 4);
-        assert_eq!(budget_share(10, Tempo::Quiet, &all, 2), 2, "the floor");
-        assert_eq!(budget_share(40, Tempo::Active, &[Tempo::Active], 2), 40);
+    fn budget_share_by_weight() {
+        // Ported from the split by tempo (6/2/1): weights now come from the
+        // situation, 1 to 7.
+        let all = [7, 3, 1, 1];
+        assert_eq!(budget_share(48, 7, &all, 2), 28);
+        assert_eq!(budget_share(48, 3, &all, 2), 12);
+        assert_eq!(budget_share(48, 1, &all, 2), 4);
+        assert_eq!(budget_share(40, 7, &[7], 2), 40);
+    }
+
+    #[test]
+    fn budget_share_floor_and_total() {
+        let all = [7, 3, 1, 1];
+        assert_eq!(budget_share(10, 1, &all, 2), 2, "the floor");
         // A huge hand-edited cap does not overflow.
-        assert_eq!(
-            budget_share(u32::MAX, Tempo::Active, &[Tempo::Active], 2),
-            u32::MAX
-        );
+        assert_eq!(budget_share(u32::MAX, 7, &[7], 2), u32::MAX);
         // Missing from the list, or a floor above the cap: never more than
         // the whole budget.
-        assert_eq!(budget_share(40, Tempo::Active, &[Tempo::Quiet], 2), 40);
-        assert_eq!(budget_share(1, Tempo::Quiet, &all, 3), 1);
+        assert_eq!(budget_share(40, 7, &[1], 2), 40);
+        assert_eq!(budget_share(1, 1, &all, 3), 1);
+        // No weight anywhere: the whole budget.
+        assert_eq!(budget_share(40, 0, &[], 2), 40);
     }
+
     #[test]
     fn pace_follows_what_is_left_of_the_budget() {
         assert_eq!(Pace::from_left(1.0), Pace::Full);

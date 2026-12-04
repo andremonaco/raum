@@ -1491,7 +1491,7 @@ fn marker_ids(text: &str) -> Vec<String> {
 
 /// Case/punctuation-insensitive title identity, so the observer cannot
 /// re-propose a dismissed item by rewording its capitalisation.
-fn title_key(title: &str) -> String {
+pub(crate) fn title_key(title: &str) -> String {
     title
         .chars()
         .filter(|c| c.is_alphanumeric())

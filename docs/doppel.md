@@ -50,23 +50,28 @@ not want, you write it ("stop flagging Dependabot PRs") and it keeps to
 that. doppel only runs while raum is open. Fixes, health checks and merging wait for your
 approval by default.
 
-## Tempo: effort follows how you work
+## Tempo: how often doppel checks
 
 There are no fixed weekly timers. doppel reads a project's **tempo** from what
-it already sees and lets everything else follow:
+it already sees, and the tempo sets only how often it checks:
 
-| Tempo        | When                                             | What doppel does | How often it speaks |
-| ------------ | ------------------------------------------------ | ---------------- | ------------------- |
-| active       | you typed to an agent in the last day and a half, or six or more of your prompts and the turns they started in the last few days (sessions doppel started do not count) | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
-| production   | quiet, but doppel knows it is deployed (a deployment fact from the project or from you, not one read in an issue or a web page, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
-| quiet        | quiet and not known to be deployed               | Only security alerts and pull requests waiting on you | at most once a day |
+| Tempo        | When                                             | Watches polled | Looks at most |
+| ------------ | ------------------------------------------------ | -------------- | ------------- |
+| active       | you worked on it in the last day and a half: you typed to an agent (sessions doppel started do not count), committed, or used an agent session there outside raum; or six or more of your prompts and the turns they started in the last few days | every heartbeat | every few minutes, at turn boundaries |
+| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a deployment fact from the project or from you (not one read in an issue or a web page) | every second heartbeat | every 6 hours |
+| quiet        | anything else                                    | every 16th heartbeat | once a day |
 
-Tempo also sets how often the watches are polled (the configured heartbeat,
-×2 in production, ×16 when quiet) and how the daily budget of looks is split:
-an active project weighs six times a quiet one, with a small floor so a quiet
-project can still raise an alert. Tempo is doppel's own business and is not
-shown per project; the usage line under the chat's message box says why it
-works as much as it does when you rest the pointer on it.
+Every watch runs in every tempo; quiet only means less often. What doppel
+works on, how much of the daily budget of looks a project gets and how many
+of its dependencies are researched follow where the project stands, not its
+tempo: the budget is split by weight (1, plus 3 for a focus you set or 2 for
+one doppel guessed, plus 2 when something runs for others, a release people
+rely on or a promise is open, plus 1 while you work on it; at most 7), with a
+small floor so every project can still raise an alert. A fact doppel learned
+from the project's files only sets the tempo: it never counts as something
+running for others. Tempo is doppel's own business and is not shown per
+project; the usage line under the chat's message box says why it works as
+much as it does when you rest the pointer on it.
 
 ## Research scouts
 
@@ -92,9 +97,10 @@ so doppel does it with many cheap agents instead of one expensive one.
 4. **A card in the plan stage**, with the URL it read and the `path:line` it
    applies to, and a ready instruction including the target version.
 
-Two packages per heartbeat on an active project, one in production, none when
-quiet. A package is researched again after 10 days (active) or 30 days, or
-when the project moves to another version of it. All projects share
+Two packages per heartbeat when people rely on the project's releases or the
+focus is keeping it up to date, one when anything else counts (a focus, a
+service, a promise), none otherwise. A package is researched again after 10
+days (active) or 30 days, or when the project moves to another version of it. All projects share
 `daily_scout_cap` scouts per day (default 12; `0` switches scouting off). A
 scout that failed is tried again a day later, not on every heartbeat.
 Findings go through the same memory and learning as everything else: rejected
@@ -501,9 +507,17 @@ A probe is a command learned from chat logs, so it is treated as untrusted:
 - **Nothing that prints secrets or never ends.** Commands naming secrets,
   tokens, keys or app settings are refused, as are config dumps
   (`kubectl describe`, `kubectl … -o yaml`, `docker inspect`, `helm get`,
-  `terraform show`) and log tails. Before output is stored or shown to a
-  model, lines naming a credential are dropped together with the value line
-  after them, and any long opaque token or `user:pass@host` URL is replaced.
+  `terraform show`) and log tails that never end (`fly logs` only with
+  `--no-tail`). Before output is stored or shown to a model, lines naming a
+  credential are dropped together with the value line after them, and any
+  long opaque token or `user:pass@host` URL is replaced.
+- **No log lines.** A command that reads log lines (`kubectl logs`,
+  `fly logs`, `journalctl`, `gh run view --log-failed`) is never a probe.
+  Log lines can carry text from anyone, such as a request path, and a look
+  reads a probe's output as it is. doppel does not propose one, and refuses
+  one you type. A probe like that you allowed earlier is paused: it no
+  longer runs, doppel says so once in the chat, and the project's settings
+  under doppel show it as paused.
 - 20 seconds and 1 500 characters per run.
 
 You can type a probe yourself; it is checked by the same rules and tells you
@@ -671,7 +685,8 @@ stage         = "operate"          # plan / build / review / ship / operate
   the chat to stop it.
 - **What it prints counts as outside-written** unless you set
   `outside_written = false` in `config.toml` or `project.toml`: a look that
-  was shown it will not start a fix on its own.
+  was shown it will not start a fix on its own. A command that reads log
+  lines always counts as outside-written, whatever you set.
 
 ### Routines
 
@@ -742,7 +757,8 @@ minutes when active, six hours in production, a day when quiet) — except for
 what cannot wait: a failing health check, deployment or build, an audit
 finding or a security alert is looked at right away, whatever the tempo. All
 projects share `daily_run_cap` background looks per 24 hours (default 96),
-split by tempo; the line under the chat's message box shows the project's share. Looks you ask for
+split by weight (see "Tempo" above); the line under the chat's message box
+shows the project's share. Looks you ask for
 (a message in the chat) and studies do not count against it. A look
 takes the oldest 40 journal entries and works through a backlog look by look;
 urgent watch reports further back are shown ahead of their turn. When looks
@@ -922,7 +938,8 @@ budget is left (the tighter of the two when both are known).
 | under a fifth      | only what is urgent; the watches a quarter as often; no investigations of its own |
 | nothing            | holds back, as above |
 
-Inside that, effort still follows each project's tempo. The line under the
+Inside that, how often doppel checks still follows each project's tempo,
+and the share of looks its weight. The line under the
 message box says when doppel is going easy. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not

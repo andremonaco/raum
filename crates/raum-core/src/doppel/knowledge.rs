@@ -89,7 +89,14 @@ pub struct Probe {
     pub last_digest: String,
     /// Tail of the last output, for the UI.
     pub last_output: String,
+    /// Why doppel no longer runs it, whatever its status: set by
+    /// [`Knowledge::pause_log_reads`] on a probe that reads log lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
 }
+
+/// Why a probe that reads log lines no longer runs.
+pub const LOG_READ_PAUSED: &str = "reads log lines; waiting to become a log target";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -205,7 +212,8 @@ impl Knowledge {
     }
 
     /// Record a probe doppel would like to run. Rejected unless it passes
-    /// [`validate_probe`], is new, and there is room. `status` is `Allowed`
+    /// [`validate_probe`], does not read log lines ([`is_log_read`]: those
+    /// become log targets), is new, and there is room. `status` is `Allowed`
     /// only when the user let doppel observe on its own.
     pub fn propose_probe(
         &mut self,
@@ -216,7 +224,9 @@ impl Knowledge {
         now_ms: u64,
     ) -> Option<String> {
         let command = clip(command, MAX_PROBE_CHARS);
-        validate_probe(&command).ok()?;
+        if is_log_read(&validate_probe(&command).ok()?) {
+            return None;
+        }
         // Denied probes are kept as memory (so they are not proposed again)
         // but must not use up the room for new ones.
         let live = self
@@ -261,6 +271,117 @@ impl Knowledge {
             .iter()
             .filter(|p| p.status == ProbeStatus::Allowed)
     }
+
+    /// The probes a heartbeat runs: allowed and not paused.
+    pub fn runnable_probes(&self) -> impl Iterator<Item = &Probe> {
+        self.allowed_probes().filter(|p| p.paused.is_none())
+    }
+
+    /// Pause every probe that reads log lines ([`is_log_read`]), allowed or
+    /// still proposed, so that none of them runs again: log lines carry text
+    /// anyone can write, and a probe's output goes into a look as it is.
+    /// The probe keeps its status (P6.5a turns an allowed one into a log
+    /// target with the same consent). Returns the commands of the allowed
+    /// probes paused by this call, the ones that had been running. Calling
+    /// it again changes nothing.
+    pub fn pause_log_reads(&mut self) -> Vec<String> {
+        let mut stopped = Vec::new();
+        for probe in &mut self.probes {
+            if probe.paused.is_some() || probe.status == ProbeStatus::Denied {
+                continue;
+            }
+            // A command that no longer passes never runs anyway; one that
+            // reads logs is paused.
+            if validate_probe(&probe.command).is_ok_and(|argv| is_log_read(&argv)) {
+                probe.paused = Some(LOG_READ_PAUSED.to_string());
+                if probe.status == ProbeStatus::Allowed {
+                    stopped.push(probe.command.clone());
+                }
+            }
+        }
+        stopped
+    }
+}
+
+/// What doppel says once when it pauses an allowed probe that reads logs.
+pub fn log_read_paused_line(command: &str) -> String {
+    format!(
+        "I stopped running `{command}`: it reads log lines, which can carry text from anyone. \
+         Before I count its errors instead, I will ask you."
+    )
+}
+
+/// Whether an argv (one that passed [`validate_probe`]) reads log lines:
+/// `kubectl logs`, `fly logs` / `flyctl logs` (and any other CLI's `logs`
+/// or `tail` command), `docker compose logs`, `journalctl`, `gh run view
+/// --log` / `--log-failed`, `gh api` on a path with a `logs` segment, and
+/// anything under the cloud CLIs' log services. Log lines carry text anyone
+/// can write (a request path, a user agent, an error message), so such a
+/// command never runs as a probe, whose output a look reads as it is: it
+/// becomes a log target, reduced to counts and signatures by code
+/// (`doppel/logs.rs`). Errs on the side of yes: a command wrongly taken for
+/// a log read is only paused and asked about.
+pub fn is_log_read(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    let words = command_words(program, args);
+    let first = words.first().copied().unwrap_or_default();
+    match program.as_str() {
+        "journalctl" => true,
+        "gh" => {
+            (words.starts_with(&["run", "view"])
+                && args.iter().any(|a| {
+                    let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+                    matches!(flag, "--log" | "--log-failed")
+                }))
+                || (first == "api"
+                    && words
+                        .get(1)
+                        .is_some_and(|path| path.split(['/', '?']).any(|s| s == "logs")))
+        }
+        // Their log reads are a service, not a verb: every `aws logs …`
+        // (`list-anomalies` carries sample lines), `gcloud logging …`,
+        // `gcloud app logs …`, `az monitor log-analytics …`, `az webapp log …`.
+        "aws" => first == "logs",
+        "gcloud" => words.iter().any(|w| matches!(*w, "logging" | "logs")),
+        "az" => words
+            .iter()
+            .any(|w| matches!(*w, "log" | "logs" | "log-analytics")),
+        _ => {
+            first == "logs"
+                || first.starts_with("logs:")
+                || first == "tail"
+                || words.starts_with(&["compose", "logs"])
+        }
+    }
+}
+
+/// The command words of a probe's arguments as [`validate_probe`] reads
+/// them: flags dropped, and with them the value of a flag that takes one
+/// (written apart, not as `--flag=value`).
+fn command_words<'a>(program: &str, args: &'a [String]) -> Vec<&'a str> {
+    let cloud = matches!(program, "aws" | "gcloud" | "az");
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if !arg.starts_with('-') {
+            words.push(arg);
+            continue;
+        }
+        let takes_value = !arg.contains('=')
+            && if cloud && arg.starts_with("--") {
+                args.get(i).is_some_and(|next| !next.starts_with('-'))
+            } else {
+                !(program == "docker" && arg == "-a") && VALUE_FLAGS.contains(&arg)
+            };
+        if takes_value {
+            i += 1;
+        }
+    }
+    words
 }
 
 /// Operations CLIs a probe may call, each with the verbs that only read
@@ -268,7 +389,9 @@ impl Knowledge {
 /// `<program> [flags] <verb…>`; its non-flag words must start with one of
 /// the listed verb sequences. Deliberately absent: anything that prints
 /// configuration (`docker inspect`, `helm get`, `terraform show/output`,
-/// `supabase status`) and log tails that never end (`fly logs`, …).
+/// `supabase status`) and log tails that never end (`fly logs` is listed,
+/// but only with `--no-tail`: [`REQUIRED_FLAGS`]). A command that reads log
+/// lines passes here and is still never a probe ([`is_log_read`]).
 const READ_ONLY: &[(&str, &[&[&str]])] = &[
     (
         // No `describe`: it prints the literal environment of a pod.
@@ -296,6 +419,7 @@ const READ_ONLY: &[(&str, &[&[&str]])] = &[
             &["machines", "list"],
             &["apps", "list"],
             &["volumes", "list"],
+            &["logs"],
         ],
     ),
     (
@@ -307,6 +431,7 @@ const READ_ONLY: &[(&str, &[&[&str]])] = &[
             &["machine", "list"],
             &["machines", "list"],
             &["apps", "list"],
+            &["logs"],
         ],
     ),
     ("vercel", &[&["ls"], &["list"], &["inspect"]]),
@@ -433,6 +558,21 @@ const BOOL_FLAGS: &[&str] = &[
     "-b",
     "--boot",
     "--failed",
+];
+
+/// Flags without a value that only one program may use: what they mean
+/// elsewhere is not known, so they are not in [`BOOL_FLAGS`].
+const PROGRAM_BOOL_FLAGS: &[(&str, &[&str])] = &[
+    ("gh", &["--log-failed"]),
+    ("fly", &["--no-tail"]),
+    ("flyctl", &["--no-tail"]),
+];
+
+/// A command that only ends with a flag: `(program, verb, flag)`. Without
+/// it `fly logs` streams forever.
+const REQUIRED_FLAGS: &[(&str, &[&str], &str)] = &[
+    ("fly", &["logs"], "--no-tail"),
+    ("flyctl", &["logs"], "--no-tail"),
 ];
 
 /// The only flags a probe may put before its command words (`kubectl -n
@@ -603,7 +743,13 @@ pub fn validate_probe(command: &str) -> Result<Vec<String>, String> {
             false
         } else if VALUE_FLAGS.contains(&flag) {
             inline.is_none()
-        } else if BOOL_FLAGS.contains(&flag) && inline.is_none() {
+        } else if inline.is_none()
+            && (BOOL_FLAGS.contains(&flag)
+                || PROGRAM_BOOL_FLAGS
+                    .iter()
+                    .any(|(name, own)| *name == program && own.contains(&flag)))
+        {
+            // A switch takes no value, and is refused with one.
             false
         } else {
             return Err(format!("`{flag}` is not a flag a probe may use"));
@@ -676,6 +822,16 @@ pub fn validate_probe(command: &str) -> Result<Vec<String>, String> {
     {
         return Err(format!(
             "`{flag}` may not come before the `{program}` command in a probe"
+        ));
+    }
+    if let Some((_, verb, required)) = REQUIRED_FLAGS
+        .iter()
+        .find(|(name, verb, _)| *name == program && words[..head] == **verb)
+        && !flags.iter().any(|(_, flag)| flag == required)
+    {
+        return Err(format!(
+            "`{program} {}` never ends without `{required}`",
+            verb.join(" ")
         ));
     }
     Ok(argv)
@@ -1345,6 +1501,244 @@ mod tests {
         ] {
             assert!(validate_probe(bad).is_err(), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn log_reads_that_end_are_accepted() {
+        for ok in [
+            "fly logs --no-tail -a web",
+            "fly logs -a web --no-tail",
+            "flyctl logs --no-tail --app web",
+            "gh run view 123 --log-failed",
+            "gh -R o/r run view 123 --log-failed",
+            "kubectl --context prod -n app logs deploy/web --since=3600s --tail=5000 --timestamps",
+        ] {
+            assert!(validate_probe(ok).is_ok(), "{ok}: {:?}", validate_probe(ok));
+        }
+    }
+
+    #[test]
+    fn log_reads_that_stream_or_hide_a_flag_are_refused() {
+        for bad in [
+            "fly logs",
+            "fly logs -a web",
+            "flyctl logs --app web",
+            "fly logs --no-tail=false -a web",
+            "fly --no-tail logs -a web",
+            "gh run view 1 --log",
+            "gh run view 1 --log-failed --web",
+            "gh run rerun 1 --log-failed",
+            "kubectl logs web --log-failed",
+            "docker logs --no-tail web",
+            "kubectl logs deploy/web -f",
+        ] {
+            assert!(validate_probe(bad).is_err(), "{bad} must be rejected");
+        }
+        assert_eq!(
+            validate_probe("fly logs -a web").unwrap_err(),
+            "`fly logs` never ends without `--no-tail`"
+        );
+    }
+
+    #[test]
+    fn program_only_flags_do_not_leak_to_other_programs() {
+        for bad in [
+            "kubectl get pods --no-tail",
+            "helm status web --log-failed",
+            "vercel ls --no-tail",
+            "flyctl status --log-failed",
+            "gh run list --no-tail",
+        ] {
+            assert!(validate_probe(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    fn argv(command: &str) -> Vec<String> {
+        validate_probe(command).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+
+    #[test]
+    fn log_reads_are_told_from_status_reads() {
+        for log in [
+            "kubectl logs web",
+            "kubectl -n logs logs web",
+            "kubectl --context prod -n app logs deploy/web --since=3600s --tail=5000 --timestamps",
+            "journalctl -u web",
+            "journalctl -u nginx -n 50",
+            "fly logs --no-tail -a web",
+            "fly -a logs logs --no-tail",
+            "flyctl logs --no-tail --app web",
+            "gh run view 1 --log-failed",
+            "gh -R o/r run view 123 --log-failed",
+            "gh api repos/o/r/actions/jobs/1/logs",
+            "aws logs describe-log-groups",
+            "aws --region eu-west-1 logs list-anomalies",
+            "gcloud logging logs list",
+        ] {
+            assert!(is_log_read(&argv(log)), "{log} reads log lines");
+        }
+        for status in [
+            "kubectl get pods -n logs",
+            "kubectl get pods -l app=logs",
+            "fly status -a logs",
+            "gh run view 1",
+            "gh run list --limit 5",
+            "gh api repos/o/r/deployments",
+            "gh api repos/o/r/logsearch",
+            "aws ecs describe-services --cluster logs --services web",
+            "curl -fsS -m 5 https://example.com/logs",
+            "helm status logs -n prod",
+            "docker ps -a",
+        ] {
+            assert!(!is_log_read(&argv(status)), "{status} reads no log lines");
+        }
+        assert!(!is_log_read(&[]));
+    }
+
+    #[test]
+    fn new_log_read_probes_are_refused() {
+        use crate::doppel::Ledger;
+        use crate::doppel::ledger::LedgerLimits;
+        use crate::doppel::model::{DoppelOp, DoppelOps};
+        let logs = [
+            "kubectl logs web",
+            "journalctl -u web",
+            "fly logs --no-tail -a web",
+            "gh run view 1 --log-failed",
+        ];
+        let mut k = Knowledge::default();
+        for (n, command) in logs.iter().enumerate() {
+            let refused =
+                k.propose_probe(format!("p{n}"), command, "errors", ProbeStatus::Allowed, 1);
+            assert_eq!(refused, None, "{command} must not become a probe");
+        }
+        // The same through a look's op, with doppel allowed to observe on
+        // its own.
+        let mut ledger = Ledger::default();
+        let ops = DoppelOps {
+            ops: logs
+                .iter()
+                .map(|command| DoppelOp {
+                    op: "probe".into(),
+                    prompt: Some((*command).to_string()),
+                    note: Some("errors".into()),
+                    ..DoppelOp::default()
+                })
+                .collect(),
+            ..DoppelOps::default()
+        };
+        let limits = LedgerLimits {
+            observe_auto: true,
+            ..LedgerLimits::default()
+        };
+        let report = ledger.apply_ops(&ops, limits, 1);
+        assert_eq!(report.knowledge, 0);
+        assert!(k.probes.is_empty() && ledger.knowledge.probes.is_empty());
+        // A status read still goes through.
+        assert!(
+            k.propose_probe(
+                "ok".into(),
+                "fly status -a web",
+                "",
+                ProbeStatus::Allowed,
+                1
+            )
+            .is_some()
+        );
+    }
+
+    /// Probes as an older build stored them: allowed log reads among them.
+    fn with_old_probes() -> Knowledge {
+        let mut k = Knowledge::default();
+        for (id, command, status) in [
+            (
+                "logs",
+                "kubectl -n app logs deploy/web --tail=200",
+                ProbeStatus::Allowed,
+            ),
+            ("journal", "journalctl -u web", ProbeStatus::Proposed),
+            ("status", "fly status -a web", ProbeStatus::Allowed),
+            (
+                "health",
+                "curl -fsS -m 5 https://example.com/healthz",
+                ProbeStatus::Allowed,
+            ),
+            ("no", "kubectl logs api", ProbeStatus::Denied),
+        ] {
+            k.probes.push(Probe {
+                id: id.into(),
+                command: command.into(),
+                status,
+                ..Probe::default()
+            });
+        }
+        k
+    }
+
+    #[test]
+    fn allowed_log_read_probes_are_paused_and_not_run() {
+        let mut k = with_old_probes();
+        assert_eq!(
+            k.pause_log_reads(),
+            vec!["kubectl -n app logs deploy/web --tail=200".to_string()]
+        );
+        let paused = |id: &str| k.probes.iter().find(|p| p.id == id).unwrap().paused.clone();
+        assert_eq!(paused("logs").as_deref(), Some(LOG_READ_PAUSED));
+        // A proposed one is paused too, so allowing it later runs nothing;
+        // a denied one is left as the developer's no.
+        assert_eq!(paused("journal").as_deref(), Some(LOG_READ_PAUSED));
+        assert_eq!(paused("no"), None);
+        // Status and consent are kept: the conversion to a log target needs them.
+        assert_eq!(k.probes[0].status, ProbeStatus::Allowed);
+        let runnable: Vec<&str> = k.runnable_probes().map(|p| p.id.as_str()).collect();
+        assert_eq!(runnable, ["status", "health"]);
+        // Allowing a paused probe does not make it run.
+        assert!(k.set_probe_status("journal", ProbeStatus::Allowed));
+        assert!(k.runnable_probes().all(|p| p.id != "journal"));
+        assert_eq!(
+            log_read_paused_line("kubectl logs web"),
+            "I stopped running `kubectl logs web`: it reads log lines, which can carry text \
+             from anyone. Before I count its errors instead, I will ask you."
+        );
+    }
+
+    #[test]
+    fn other_probes_still_run() {
+        let mut k = with_old_probes();
+        k.pause_log_reads();
+        for id in ["status", "health"] {
+            let probe = k.probes.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(probe.paused, None, "{id}");
+            assert!(k.runnable_probes().any(|p| p.id == id), "{id}");
+        }
+    }
+
+    #[test]
+    fn pausing_twice_changes_nothing() {
+        let mut k = with_old_probes();
+        assert_eq!(k.pause_log_reads().len(), 1);
+        let once = k.clone();
+        assert!(k.pause_log_reads().is_empty());
+        assert_eq!(k, once);
+    }
+
+    #[test]
+    fn an_old_ledger_without_paused_loads() {
+        let old: Knowledge = serde_json::from_str(
+            r#"{"facts":[],"probes":[{"id":"p1","command":"kubectl logs web","purpose":"errors",
+                "status":"allowed","createdAtMs":1,"lastRunMs":2,"lastExit":0,
+                "lastDigest":"ab","lastOutput":"GET / 200"}],"lastStudyMs":5}"#,
+        )
+        .unwrap();
+        assert_eq!(old.probes[0].paused, None);
+        assert_eq!(old.probes[0].status, ProbeStatus::Allowed);
+        // Nothing is written for a probe that is not paused.
+        let json = serde_json::to_value(&old.probes[0]).unwrap();
+        assert!(json.get("paused").is_none());
+        let mut paused = old;
+        paused.pause_log_reads();
+        let json = serde_json::to_value(&paused.probes[0]).unwrap();
+        assert_eq!(json["paused"], LOG_READ_PAUSED);
     }
 
     #[test]

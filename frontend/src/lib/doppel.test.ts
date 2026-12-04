@@ -1602,6 +1602,14 @@ describe("the conversation", () => {
     ).toEqual(["p:p:p1"]);
   });
 
+  it("no longer offers a health check that is paused because it reads logs", () => {
+    const paused = { ...probe("p1", "proposed"), paused: "reads log lines" };
+    const t = doppelTimeline([
+      view({ knowledge: { facts: [], lastStudyMs: 0, probes: [paused, probe("p2", "proposed")] } }),
+    ]);
+    expect(t.map((e) => e.key)).toEqual(["p:p:p2"]);
+  });
+
   it("asks whether it may do something on its own among the questions, before the repository's", () => {
     const a = view({
       projectSlug: "a",

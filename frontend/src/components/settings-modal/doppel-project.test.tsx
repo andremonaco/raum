@@ -313,6 +313,41 @@ describe("<DoppelProjectKnowledge> setup", () => {
     expect(called("doppel_knowledge_forget")).toEqual([{ projectSlug: "p", id: "f1f1f1" }]);
   });
 
+  it("shows a health check paused because it reads logs, with the reason and no Allow", () => {
+    setup(
+      view({
+        knowledge: {
+          lastStudyMs: 5,
+          facts: [],
+          probes: [
+            probe({
+              id: "l1l1l1",
+              command: "kubectl logs web",
+              purpose: "errors",
+              status: "allowed",
+              lastRunMs: 9,
+              lastExit: 0,
+              paused: "reads log lines; waiting to become a log target",
+            }),
+            probe({
+              id: "l2l2l2",
+              command: "journalctl -u web",
+              purpose: "journal",
+              paused: "reads log lines; waiting to become a log target",
+            }),
+          ],
+        },
+      }),
+    );
+    const probes = screen.getAllByTestId("doppel-probe");
+    expect(probes[0]!.textContent).toContain(
+      "paused: reads log lines; waiting to become a log target",
+    );
+    expect(probes[0]!.textContent).not.toContain("last run fine");
+    expect(probes[1]!.textContent).not.toContain("waiting for your answer");
+    expect(screen.queryByLabelText("Allow health check: journalctl -u web")).toBeNull();
+  });
+
   it("marks a fact read in outside text as unverified, and only that one", () => {
     setup(
       view({
