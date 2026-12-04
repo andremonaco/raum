@@ -28,6 +28,7 @@ fn ctx<'a>(ledger: &'a Ledger, journal: &'a [JournalEntry]) -> ObserverContext<'
         playbook: "",
         selection: None,
         situation: &[],
+        understanding: &[],
         follows: Follows::default(),
     }
 }

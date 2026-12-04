@@ -1674,6 +1674,7 @@ impl DoppelService {
             }
             ledger.blind = report.blind.iter().cloned().collect();
             ideas_due = scheduled
+                && elective(ledger, cfg, now).ideas
                 && can_wait_runs
                 && cfg.ideas_days > 0
                 && cfg.research == Autonomy::Auto
@@ -1847,9 +1848,10 @@ impl DoppelService {
             let offset_min = watch::local_utc_offset() / 60;
             self.mutate(slug, |ledger, now| {
                 let files = ledger.files_say_deployed();
-                settle_question(&mut ledger.situation, files, now, offset_min)
+                let ask = elective(ledger, cfg, now).situation_question;
+                settle_question(&mut ledger.situation, files, ask, now, offset_min)
             });
-            if !look_requested {
+            if !look_requested && elective(&self.ledger(slug), cfg, now_ms()).focus_draft {
                 self.draft_focus(app, slug, root, cfg).await;
             }
         }
@@ -1902,7 +1904,7 @@ impl DoppelService {
         // Read after the inventory and the focus draft above, which are
         // what fill the situation.
         let now_ledger = self.ledger(slug);
-        let batch = scout_batch(&now_ledger, cfg, now_ms());
+        let batch = elective(&now_ledger, cfg, now_ms()).scouts;
         if scheduled
             && batch > 0
             && !muted(WATCH_DEPENDENCIES)
@@ -3637,6 +3639,8 @@ impl DoppelService {
                 watch::local_utc_offset() / 60,
             )
         };
+        // How the project works, in every look and chat turn.
+        let understanding = understanding_lines(&ledger, look_at);
         let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
         let owed = verify::owed(&self.store, slug, trigger == Trigger::Chat, look_at);
         let prompt = build_prompt(&ObserverContext {
@@ -3679,6 +3683,7 @@ impl DoppelService {
             playbook: &playbook,
             selection: selection.as_ref(),
             situation: &situation,
+            understanding: &understanding,
             follows: raum_core::doppel::prompt::Follows {
                 unjudged: &verifying.unjudged,
                 owed: &owed,
@@ -5009,21 +5014,68 @@ pub(super) fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, 
     ledger.switched_off(w) || cfg.is_muted(w)
 }
 
-/// Close a question nobody answered for a week, then ask the next one, if
-/// any (`Situation::next_question`: one a week at most). Code only: no
-/// model output can raise a question. Returns whether anything changed.
+/// Close a question nobody answered for a week, then, when `ask`, ask the
+/// next one, if any (`Situation::next_question`: one a week at most). Code
+/// only: no model output can raise a question. Returns whether anything
+/// changed.
 fn settle_question(
     situation: &mut raum_core::doppel::Situation,
     files_say_deployed: bool,
+    ask: bool,
     now: u64,
     offset_min: i32,
 ) -> bool {
     let mut changed = situation.close_stale_question(now);
+    if !ask {
+        return changed;
+    }
     if let Some(question) = situation.next_question(now, files_say_deployed, offset_min) {
         situation.put_question(question);
         changed = true;
     }
     changed
+}
+
+/// What a heartbeat may start on its own in a project (plan 25 §3.13).
+/// Before doppel has shown its overview of the project, nothing elective:
+/// no dependency scouts, no ideas look, no focus draft and no situation
+/// question. The situation question also waits a day after the overview,
+/// so the owner is not asked two things the same day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Elective {
+    /// Dependencies to research ([`scout_batch`]).
+    pub scouts: usize,
+    pub ideas: bool,
+    pub focus_draft: bool,
+    pub situation_question: bool,
+}
+
+pub(super) fn elective(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> Elective {
+    let model = &ledger.understanding;
+    if !model.ready() {
+        return Elective {
+            scouts: 0,
+            ideas: false,
+            focus_draft: false,
+            situation_question: false,
+        };
+    }
+    Elective {
+        scouts: scout_batch(ledger, cfg, now),
+        ideas: true,
+        focus_draft: true,
+        situation_question: now.saturating_sub(model.overview.shown_ms) >= DAY_MS,
+    }
+}
+
+/// The lines of "# How this project works" for a look or a chat turn
+/// (`Understanding::prompt_lines`).
+pub(super) fn understanding_lines(ledger: &Ledger, now: u64) -> Vec<String> {
+    ledger.understanding.prompt_lines(
+        &[],
+        &raum_core::doppel::understanding::Hints::default(),
+        now,
+    )
 }
 
 /// Dependencies to research on this heartbeat: what the situation asks for
@@ -7239,6 +7291,7 @@ mod tests {
                     playbook: "",
                     selection: None,
                     situation: &[],
+                    understanding: &[],
                     follows: raum_core::doppel::prompt::Follows::default(),
                 })
             };
@@ -7392,6 +7445,7 @@ mod tests {
             playbook: "",
             selection: None,
             situation: &[],
+            understanding: &[],
             follows: raum_core::doppel::prompt::Follows::default(),
         });
         let model = live_model(kind);

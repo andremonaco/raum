@@ -334,7 +334,7 @@ fn scouts_run_again_once_the_situation_has_something() {
 fn the_heartbeat_asks_one_question_and_closes_it_after_a_week() {
     let mut situation = Situation::default();
     assert!(
-        !settle_question(&mut situation, false, NOW, 0),
+        !settle_question(&mut situation, false, true, NOW, 0),
         "nothing to ask"
     );
     report(
@@ -347,18 +347,106 @@ fn the_heartbeat_asks_one_question_and_closes_it_after_a_week() {
         Vec::new(),
     )
     .apply(&mut situation);
-    assert!(settle_question(&mut situation, false, NOW, 0));
+    assert!(settle_question(&mut situation, false, true, NOW, 0));
     let question = situation.question.clone().unwrap();
     assert_eq!(question.about, QuestionAbout::Release);
     assert!(question.text.starts_with("v2.1.0 was published on 28 Nov."));
     // Asked: nothing more this week.
-    assert!(!settle_question(&mut situation, true, NOW + DAY_MS, 0));
+    assert!(!settle_question(
+        &mut situation,
+        true,
+        true,
+        NOW + DAY_MS,
+        0
+    ));
     assert_eq!(situation.question.as_ref(), Some(&question));
     // Unanswered for a week: closed, and the next one may be asked.
-    assert!(settle_question(&mut situation, true, NOW + 7 * DAY_MS, 0));
+    assert!(settle_question(
+        &mut situation,
+        true,
+        true,
+        NOW + 7 * DAY_MS,
+        0
+    ));
     assert_ne!(situation.question.as_ref(), Some(&question));
     assert_eq!(
         situation.question.as_ref().map(|q| &q.about),
         Some(&QuestionAbout::FilesSayDeployed)
     );
+}
+
+fn released(published_ms: u64) -> Ledger {
+    let mut ledger = Ledger::default();
+    report(
+        vec![ObservedRelease {
+            tag: "v2.1.0".into(),
+            published_ms,
+            draft: false,
+            prerelease: false,
+        }],
+        Vec::new(),
+    )
+    .apply(&mut ledger.situation);
+    ledger
+}
+
+#[test]
+fn nothing_elective_starts_before_the_overview() {
+    let cfg = DoppelConfig::default();
+    // The owner relies on the releases: scouts would run, and a question
+    // about the release is waiting to be asked.
+    let mut ledger = released(NOW - DAY_MS);
+    let mut supported = ledger.clone();
+    supported.situation.set_support(
+        "release",
+        true,
+        raum_core::doppel::Origin::DeveloperClick,
+        NOW,
+    );
+    assert_eq!(scout_batch(&supported, &cfg, NOW), 2);
+    let none = Elective {
+        scouts: 0,
+        ideas: false,
+        focus_draft: false,
+        situation_question: false,
+    };
+    assert_eq!(elective(&supported, &cfg, NOW), none);
+    assert_eq!(elective(&ledger, &cfg, NOW), none);
+    // Not asked: no question is put.
+    let ask = elective(&ledger, &cfg, NOW).situation_question;
+    assert!(!settle_question(&mut ledger.situation, false, ask, NOW, 0));
+    assert_eq!(ledger.situation.question, None);
+
+    // Two days after the overview all of it may start.
+    supported.understanding.overview.shown_ms = NOW - 2 * DAY_MS;
+    assert_eq!(
+        elective(&supported, &cfg, NOW),
+        Elective {
+            scouts: 2,
+            ideas: true,
+            focus_draft: true,
+            situation_question: true,
+        }
+    );
+}
+
+#[test]
+fn the_situation_question_waits_a_day_after_the_overview() {
+    let cfg = DoppelConfig::default();
+    let mut ledger = released(NOW - DAY_MS);
+    ledger.understanding.overview.shown_ms = NOW;
+    for (at, asks) in [
+        (NOW, false),
+        (NOW + DAY_MS - 1, false),
+        (NOW + DAY_MS, true),
+    ] {
+        let mut situation = ledger.situation.clone();
+        let ask = elective(&ledger, &cfg, at).situation_question;
+        assert_eq!(ask, asks, "at {at}");
+        assert_eq!(settle_question(&mut situation, false, ask, at, 0), asks);
+        assert_eq!(
+            situation.question.map(|q| q.about),
+            asks.then_some(QuestionAbout::Release)
+        );
+    }
 }

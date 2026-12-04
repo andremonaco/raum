@@ -106,8 +106,18 @@ a week.
 doppel understands a project before it does anything of its own there. Until
 it has shown you its first overview of the project, it picks only work that
 is due, and no look starts an investigation, a fix or a health check on its
-own: it recommends them instead. Looks that something new started, chat
-turns and your clicks work as before.
+own: it recommends them instead. It also researches no dependencies, looks
+for no improvement ideas, makes no guess at what you are working toward and
+asks you nothing about where the project stands; that question waits until a
+day after the overview, so you are not asked two things the same day. Looks
+that something new started, chat turns and your clicks work as before.
+
+Every look and chat turn is told how the project works (what it is, what it
+is built with, how it is built, released, run and watched), and what of that
+nobody has found yet. Once the overview is shown, that picture is where
+doppel keeps what a project is and how it runs: a look, a chat turn or a
+scout no longer notes such facts, and whether the files say the project runs
+somewhere comes from it.
 
 ### How often it checks
 
