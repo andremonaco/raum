@@ -1166,7 +1166,10 @@ every project, keyed by project slug:
   (`ledger_items`, `ledger_runs`).
 - `journal` — what happened, newest 400 to 600 entries; what you typed to
   your coding agents is kept apart from that, for 120 days (at most 3 000).
-- `thread` — the conversation, newest 300 to 500 messages.
+- `thread`: the conversation. Your messages and doppel's are all kept; of
+  the activity lines, the newest 300 to 500. `thread_fts` indexes the words
+  of your messages and doppel's (after secrets are removed), so earlier ones
+  can be found again.
 - `message_effects`: what each of your messages changed (or was refused),
   linked to the line in the thread that said so.
 

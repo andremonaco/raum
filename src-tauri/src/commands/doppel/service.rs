@@ -641,6 +641,7 @@ impl DoppelService {
                 ledger: changed.then_some(&ledger),
                 effects: effects.clone(),
                 receipts,
+                ingest: None,
             },
         ) {
             Ok(written) => {

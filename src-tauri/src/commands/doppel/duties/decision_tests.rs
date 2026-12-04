@@ -158,6 +158,7 @@ fn probable_thanks_does_not_settle() {
                     now_ms(),
                 )],
                 receipts: Vec::new(),
+                ingest: None,
             },
         )
         .unwrap();

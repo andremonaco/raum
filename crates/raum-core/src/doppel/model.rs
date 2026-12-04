@@ -520,6 +520,29 @@ pub struct ThreadMessage {
     /// A duty's tell that stays pinned until the developer answers it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
+    /// Which projects the message is about: the one it was written to, or
+    /// every project (`@all`). Only the developer's messages set it.
+    #[serde(skip_serializing_if = "MessageScope::is_project")]
+    pub scope: MessageScope,
+    /// How far raum got with a developer's message ([`IngestState`]); `None`
+    /// on doppel's rows, events and messages from before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestState>,
+}
+
+/// Where a developer's message to doppel stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestState {
+    /// Nothing committed yet.
+    Pending,
+    /// Its effects and receipt are committed and a reply is owed.
+    Answering,
+    /// The turn is complete.
+    Done,
+    /// Ingesting it or committing what it changed failed; the message offers
+    /// Send again.
+    Failed,
 }
 
 impl ThreadMessage {

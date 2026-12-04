@@ -23,11 +23,15 @@
 //! * [`effects`] — what a chat message changed, recorded by code; the
 //!   receipt doppel posts is written from it.
 //! * [`duty`] — what doppel owes, followed until evidence settles it.
+//! * [`context`] — what a chat answer is shown of the kept conversation.
+//! * [`chat_prompt`] — the prompts of the two chat runs.
 //!
 //! Everything here is synchronous and free of Tauri types; the scheduling
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
 pub mod activity;
+pub mod chat_prompt;
+pub mod context;
 pub mod deps;
 pub mod duty;
 pub mod effects;
@@ -139,7 +143,7 @@ pub fn watch_label(watch: &str) -> &'static str {
 
 pub use activity::{ActivityBoard, ActivityToken};
 pub use duty::{Actor, Duty, DutyKind, DutyState, DutyView};
-pub use effects::{Effect, EffectState, MessageEffect};
+pub use effects::{Effect, EffectState, MessageEffect, SaidVerdict};
 pub use harness::{
     Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
 };
@@ -161,8 +165,8 @@ pub use ledger::{
 pub use model::WorkKind;
 pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
-    EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
-    JournalKind, Ledger, Lesson, MergedPr, MessageScope, PROBABLE_REPLY_MS, Refusal,
+    EscalationMode, Fact, FactState, FixPr, FixPrEvent, IngestState, ItemKind, ItemStatus,
+    JournalEntry, JournalKind, Ledger, Lesson, MergedPr, MessageScope, PROBABLE_REPLY_MS, Refusal,
     ReplyCertainty, Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage,
     ThreadRole, answerable, new_run_id, probable_reply_to,
 };

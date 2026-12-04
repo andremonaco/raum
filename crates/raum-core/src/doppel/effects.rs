@@ -62,6 +62,9 @@ pub enum Choice {
     Decline,
 }
 
+/// One change a chat message asked for. Flattened into [`MessageEffect`]:
+/// no variant may have a field named `kind` (the tag) or like a field of
+/// `MessageEffect`, or it would not read back as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
@@ -93,10 +96,13 @@ pub enum Effect {
         capability: Capability,
         scope: MessageScope,
     },
+    /// What the developer said of the message they answered. `correction`,
+    /// not `note`: the effect is flattened into [`MessageEffect`], which has
+    /// its own `note`.
     Verdict {
         verdict: VerdictKind,
         item_id: Option<String>,
-        note: Option<String>,
+        correction: Option<String>,
         certainty: ReplyCertainty,
     },
     /// doppel muted a category by itself; attached to its own notice row.
@@ -105,6 +111,12 @@ pub enum Effect {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEffect {
+    /// Its row in `message_effects`: filled by every store read and by
+    /// `commit_turn`, `0` until then. Confirm and Undo address an effect by
+    /// it; `(project, message_seq, ord)` stays the key that keeps a retry
+    /// from writing it twice.
+    #[serde(skip)]
+    pub id: u64,
     pub message_seq: u64,
     pub ord: u32,
     #[serde(flatten)]
@@ -125,6 +137,8 @@ pub struct MessageEffect {
 /// What the UI gets; all wording made here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectView {
+    /// The effect's row id, for Confirm and Undo.
+    pub id: u64,
     pub message_seq: u64,
     pub ord: u32,
     pub kind: &'static str,
@@ -141,6 +155,24 @@ pub struct EffectView {
 pub struct EffectChoice {
     pub choice: Choice,
     pub label: String,
+}
+
+/// A verdict the developer gave in the chat, as learning reads it
+/// ([`super::store::DoppelStore::verdicts_since`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaidVerdict {
+    /// The developer's message.
+    pub message_seq: u64,
+    /// The message it answered (that message's `reply_to`).
+    pub answered_seq: Option<u64>,
+    pub item_id: Option<String>,
+    pub at_ms: u64,
+    pub verdict: VerdictKind,
+    /// The correction it carries.
+    pub note: Option<String>,
+    pub certainty: ReplyCertainty,
+    pub state: EffectState,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -172,6 +204,7 @@ impl MessageEffect {
     #[must_use]
     pub fn new(message_seq: u64, effect: Effect, state: EffectState, now_ms: u64) -> Self {
         Self {
+            id: 0,
             message_seq,
             ord: 0,
             effect,
