@@ -7,7 +7,9 @@
 //!   covers that), at most once per item, and arrivals close together —
 //!   one heartbeat's, or several projects' — share one banner. It reads
 //!   ledgers after every `doppel-changed`, so every way an item can arrive
-//!   (a look, a scout, a reflection) is covered without hooks in each.
+//!   (a look, a scout, a reflection) is covered without hooks in each. A
+//!   duty about to miss its date (its urgent tell set `notified_at_ms`)
+//!   arrives the same way, and leads the banner.
 //! * **Presence.** When the user left (the window lost focus, or raum quit
 //!   while they were in it), kept across restarts, so the frontend can ask
 //!   for a briefing of what happened since.
@@ -18,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use raum_core::doppel::{DoppelItem, ItemKind, ItemStatus, Ledger, Stage};
+use raum_core::doppel::{DoppelItem, Duty, DutyFilter, ItemKind, ItemStatus, Ledger, Stage};
 use raum_core::paths;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Listener, Manager, Runtime, WindowEvent};
@@ -204,11 +206,17 @@ impl Reach {
             let mut announced = self.inner.announced.lock().ok()?;
             for (slug, name) in slugs.iter().zip(names) {
                 let ledger = svc.ledger(slug);
-                for item in fresh_arrivals(&ledger, slug, self.inner.started_ms, &mut announced) {
+                let duties = svc.store().duties(slug, DutyFilter::Live);
+                let started = self.inner.started_ms;
+                let items = fresh_arrivals(&ledger, slug, started, &mut announced)
+                    .into_iter()
+                    .map(|item| Arrived::Item(Box::new(item)));
+                let due = fresh_duty_arrivals(&duties, slug, started, &mut announced);
+                for what in items.chain(due) {
                     arrived.push(Arrival {
                         slug: slug.clone(),
                         project: name.clone(),
-                        item,
+                        what,
                     });
                 }
             }
@@ -289,7 +297,15 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) {
 struct Arrival {
     slug: String,
     project: String,
-    item: DoppelItem,
+    what: Arrived,
+}
+
+/// What arrived: a card, or a duty about to miss its date (by its title;
+/// it was considered under its id).
+#[derive(Debug, Clone)]
+enum Arrived {
+    Item(Box<DoppelItem>),
+    Duty { title: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,9 +334,33 @@ fn fresh_arrivals(
         .collect()
 }
 
-/// Most pressing first: risks, then the stage nearest production, newest
-/// first — the order the in-app toast picks by.
-fn urgency(item: &DoppelItem) -> (bool, u8, std::cmp::Reverse<u64>) {
+/// Live duties of `slug` whose urgent tell went out since `started_ms` and
+/// that were not considered yet; marks them considered.
+fn fresh_duty_arrivals(
+    duties: &[Duty],
+    slug: &str,
+    started_ms: u64,
+    announced: &mut HashSet<(String, String)>,
+) -> Vec<Arrived> {
+    duties
+        .iter()
+        .filter(|d| d.state.is_live())
+        .filter(|d| d.notified_at_ms.is_some_and(|at| at >= started_ms))
+        .filter(|d| announced.insert((slug.to_string(), format!("duty:{}", d.id))))
+        .map(|d| Arrived::Duty {
+            title: d.title.clone(),
+        })
+        .collect()
+}
+
+/// Most pressing first: a duty about to miss its date, then risks, then the
+/// stage nearest production, newest first — the order the in-app toast
+/// picks by.
+fn urgency(what: &Arrived) -> (bool, bool, u8, std::cmp::Reverse<u64>) {
+    let item = match what {
+        Arrived::Duty { .. } => return (false, false, 0, std::cmp::Reverse(u64::MAX)),
+        Arrived::Item(item) => item,
+    };
     let stage = match item.stage() {
         Stage::Operate => 0,
         Stage::Ship => 1,
@@ -330,6 +370,7 @@ fn urgency(item: &DoppelItem) -> (bool, u8, std::cmp::Reverse<u64>) {
         Stage::Ideate => 5,
     };
     (
+        true,
         item.kind != ItemKind::Risk,
         stage,
         std::cmp::Reverse(item.created_at_ms),
@@ -338,7 +379,7 @@ fn urgency(item: &DoppelItem) -> (bool, u8, std::cmp::Reverse<u64>) {
 
 /// One banner for everything that arrived together.
 fn banner_for(mut arrived: Vec<Arrival>) -> Option<Banner> {
-    arrived.sort_by_key(|a| urgency(&a.item));
+    arrived.sort_by_key(|a| urgency(&a.what));
     let top = arrived.first()?;
     let one_project = arrived.iter().all(|a| a.slug == top.slug);
     let more = arrived.len() - 1;
@@ -347,10 +388,10 @@ fn banner_for(mut arrived: Vec<Arrival>) -> Option<Banner> {
     } else {
         "doppel".to_string()
     };
-    let lead = if top.item.kind == ItemKind::Risk {
-        format!("Risk: {}", top.item.title)
-    } else {
-        top.item.title.clone()
+    let lead = match &top.what {
+        Arrived::Duty { title, .. } => format!("Due soon: {title}"),
+        Arrived::Item(item) if item.kind == ItemKind::Risk => format!("Risk: {}", item.title),
+        Arrived::Item(item) => item.title.clone(),
     };
     let body = match (more, one_project) {
         (0, _) => lead,
@@ -429,7 +470,7 @@ mod tests {
         let arrival = |slug: &str, item: DoppelItem| Arrival {
             slug: slug.into(),
             project: format!("Project {slug}"),
-            item,
+            what: Arrived::Item(Box::new(item)),
         };
         let one = banner_for(vec![arrival(
             "p",
@@ -464,6 +505,54 @@ mod tests {
         assert_eq!(across.slug, "q", "operate before review");
         assert_eq!(across.body, "title dep001 (Project q) — and 1 more");
         assert_eq!(banner_for(Vec::new()), None);
+    }
+
+    #[test]
+    fn urgent_duty_banner_comes_first() {
+        use raum_core::doppel::{DutyKind, DutyState};
+        let duty = |id: &str, state, notified: Option<u64>| Duty {
+            id: id.into(),
+            kind: DutyKind::Fix,
+            state,
+            title: format!("Fix: {id}"),
+            notified_at_ms: notified,
+            ..Duty::default()
+        };
+        let duties = [
+            duty("d_due", DutyState::Blocked, Some(150)),
+            duty("d_before", DutyState::Blocked, Some(50)), // told before raum started
+            duty("d_quiet", DutyState::Blocked, None),      // never urgent
+            duty("d_closed", DutyState::Done, Some(150)),
+        ];
+        let mut announced = HashSet::new();
+        let fresh = fresh_duty_arrivals(&duties, "q", 100, &mut announced);
+        assert_eq!(fresh.len(), 1);
+        assert!(matches!(&fresh[0], Arrived::Duty { title } if title == "Fix: d_due"));
+        assert!(
+            fresh_duty_arrivals(&duties, "q", 100, &mut announced).is_empty(),
+            "at most once"
+        );
+
+        let banner = banner_for(vec![
+            Arrival {
+                slug: "p".into(),
+                project: "Project p".into(),
+                what: Arrived::Item(Box::new(item(
+                    "risk01",
+                    ItemKind::Risk,
+                    Some("sessions"),
+                    9,
+                ))),
+            },
+            Arrival {
+                slug: "q".into(),
+                project: "Project q".into(),
+                what: fresh.into_iter().next().unwrap(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(banner.slug, "q", "the due duty leads, even before a risk");
+        assert_eq!(banner.body, "Due soon: Fix: d_due (Project q) — and 1 more");
     }
 
     #[test]

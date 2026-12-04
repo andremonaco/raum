@@ -329,6 +329,8 @@ pub fn run() {
             commands::doppel::dispatch::doppel_fix,
             commands::doppel::dispatch::doppel_fix_prompt,
             commands::doppel::briefing::doppel_briefing,
+            commands::doppel::picture::doppel_project_picture,
+            commands::doppel::picture::doppel_duty_settle,
             commands::doppel::reach::doppel_presence,
             commands::doppel::reach::doppel_briefing_since,
             commands::git_log,
