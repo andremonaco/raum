@@ -29,6 +29,7 @@ use super::situation::{Change, DAY_MS, clean_label, clean_text, clip, hex6};
 
 pub mod checks;
 pub mod state;
+pub mod study;
 pub mod survey;
 
 pub use checks::{CheckItem, CheckKind, CheckQuestion, Lookup};
@@ -749,6 +750,10 @@ pub struct Understanding {
     pub last_gap_question_ms: u64,
     /// Entry id → what the developer called wrong.
     pub rejected: BTreeMap<String, Rejected>,
+    /// Stages the last freshness check wants studied again
+    /// ([`study::Freshen::restudy`]); cleared by the study that does.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub restudy: BTreeSet<LifeStage>,
 }
 
 /// What a pass, the survey or the owner wants to note.

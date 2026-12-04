@@ -1197,7 +1197,7 @@ pub fn ops_schema() -> Value {
                             "enum": [
                                 "add", "claim", "resolve", "reopen", "retire", "escalate",
                                 "rule", "unrule", "know", "forget", "probe", "lesson",
-                                "unlesson", "ask", "focus", "verify"
+                                "unlesson", "ask", "focus", "verify", "entry", "absent"
                             ]
                         },
                         "id": nullable_string,

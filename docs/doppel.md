@@ -494,10 +494,12 @@ prepares a new worktree.)
 
 **When.** As soon as you add a project; for every project not studied yet
 when you switch doppel on; when you choose **study the project again** under
-*What it knows* in the project's settings (a full study, started at once); and every week after that,
-as a refresh that reads only the chats since the last study and the
-infrastructure again. A study that failed is tried again a day later, and
-one interrupted by quitting raum starts over.
+*What it knows* in the project's settings (a full study, started at once). A
+project studied before doppel kept notes on how it works is studied in full
+once more. After that, a check by code alone runs once a day (see *Staying
+current* below), and every week a refresh reads the chats since the last
+study, when there are any. A study that failed is tried again a day later,
+and one interrupted by quitting raum starts over.
 
 **One project at a time.** Studies run one after another across all
 projects, the active project first. A project waiting its turn, or one that
@@ -508,44 +510,75 @@ first."). A study you ask for yourself is not held back by a pause, a hidden
 project or the plan back-off. Between its passes a look or a chat turn can
 take the project.
 
-**What it reads.** Three passes, one after the other, each a single run on
-the cheap model. A pass with nothing to read is skipped.
+**What it reads.** First raum surveys the repository itself, with no
+model: one `git ls-files -s`, then at most 400 files and 8 MiB, picked for
+each stage of the project's life (what it is, stack, build, workflow,
+release, deploy, observe, dependencies, security): docs and manifests, CI
+workflows, release and deploy files (`*.bicep`, `*.tf`, `fly.toml`, Helm
+charts, …), monitoring and dependency-update settings. Every line it keeps is
+numbered and redacted, with environment values blanked. What code can tell on
+its own (the languages from the manifests, the CI from the workflows) is
+noted at once. Then up to six runs on the cheap model, one after the other. A
+pass with nothing to read is skipped.
 
-1. **Docs** — `AGENTS.md`, `CLAUDE.md`, `README`, `ARCHITECTURE`,
-   `CONTRIBUTING` and `DOPPEL.md` at the root, then Markdown under `docs/`,
-   and which build manifests exist. A long document is cut down to its
-   outline: every heading and the first paragraph under it. It learns what
-   the project is, its stack, its conventions and its commands.
-2. **Chats** — the newest sessions of every harness in the project and its
-   worktrees (up to 40 per harness): what was asked and how each session
+1. **Docs** fills what the project is, its stack, how it is built, tested
+   and run, how work flows in it and how it is released, from `AGENTS.md`,
+   `CLAUDE.md`, `README`, `ARCHITECTURE`, `CONTRIBUTING`, `DOPPEL.md`, the
+   Markdown under `docs/`, the manifests and the other files of those
+   stages. A long document is cut down to its outline: every heading and the
+   first paragraph under it.
+2. **Chats** reads the newest sessions of every harness in the project and
+   its worktrees (up to 40 per harness): what was asked and how each session
    ended. Claude Code and Codex sessions come from their transcripts,
    OpenCode's from its own database, opened read-only. Also where the
    repository stands: the current branch, recent branches and commits,
    worktrees, and open pull requests (with `gh`, when it is signed in). It
-   learns where things stand and the project's recent history.
-3. **Infrastructure** — the operations commands those sessions ran (`fly`,
-   `kubectl`, `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host, …)
-   with how often each was used, the infrastructure files (`Dockerfile`,
-   `fly.toml`, `vercel.json`, `.github/workflows/`, `k8s/`, `terraform/`, …),
-   and the **names** of the configuration variables the project expects —
-   the keys of `.env.example`-style files, Compose `environment:` blocks,
-   `fly.toml`'s `[env]`, `secrets.X` and `vars.X` in workflows. A value is
-   never read: environment values are blanked before a file is excerpted, and
-   Kubernetes `Secret` manifests are skipped. It learns how the project is
-   deployed, its services, URLs, environments and variables, and may propose
-   up to three [probes](#observing-the-running-system). A probe proposed by a
-   study always waits for your OK, whatever your probe setting, because a
-   study reads only files anyone with commit access can write.
+   learns where things stand and the project's recent history, and may note
+   how the project works from a chat; such a note stays unconfirmed until a
+   file says the same.
+3. **Infrastructure** fills where it runs, how it is watched, how its
+   dependencies are kept up to date and how its secrets are kept, from those
+   files, the operations commands the sessions ran (`fly`, `kubectl`,
+   `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host, …) with how
+   often each was used, and the **names** of the configuration variables the
+   project expects: the keys of `.env.example`-style files, Compose
+   `environment:` blocks, `fly.toml`'s `[env]`, `secrets.X` and `vars.X` in
+   workflows. A value is never read, and Kubernetes `Secret` manifests are
+   skipped. It proposes no [probes](#observing-the-running-system): checks are
+   built by code.
+4. **Looking again at what is unclear**: up to three short passes, each on
+   at most four things still unclear and only the files that bear on them,
+   the ones not shown yet first. Nothing is asked twice about the same files.
+   When no such pass is left the study is done, and what is still unclear
+   stays a gap.
+
+**Every note is checked.** Each note says where it is written: a file and
+line with a few words copied from that line, or a chat the pass was shown.
+raum checks each quote against the lines it showed (within three lines) and
+drops a citation that does not match; a note with none left is not kept. The
+name of a deployed app, and a value such as a resource group, must be on a
+cited line too, so the model cannot invent one.
+
+**Staying current.** Once a day code compares the files the notes cite with
+what is there now. A quote that moved is followed (within 20 lines), one that
+is gone marks its note stale, and a note whose files are all gone is removed.
+Your own notes are never changed by code. A stage whose files changed (a new
+workflow, a new manifest) is studied again in one short pass, at most once a
+day. When nothing changed, no model runs.
 
 **raum reads; the model only sees what raum hands it.** raum does all the
 reading itself, skips credential files, and redacts every text before it
 goes into a prompt (see [Secrets](#secrets)). The study's runs have no tools
 at all — no file, shell, web or MCP tool, on every harness — and work in an
 empty directory, so nothing reaches the model that did not pass redaction. A
-study only learns: it can add and correct facts, never add or change cards.
+study only learns: it can add and correct notes and facts, never add or
+change cards, and it cannot propose a probe.
 
-**What it costs.** At most three runs on the cheap model, the prompts capped
-at roughly 40 000 tokens together: a few cents per study. Studies do not
+**What it costs.** At most six runs on the cheap model, the prompts capped at
+roughly 64 000 tokens together (40 000 for the first three passes, 8 000 for
+each pass that looks again): a few cents per study. Every pass, those that
+look again included, waits while today's budget is spent or doppel is saving
+what is left of it; a study that waited goes on another day. Studies do not
 count against `daily_run_cap`.
 
 What it learned is listed in the project's settings, under **doppel → What
@@ -555,10 +588,9 @@ services, URLs, environments, variables it needs), at most 120 facts and 20
 per topic; for where things stand and history the oldest make way. The
 line above them says when
 it last studied the project and how much it read, what it is reading right
-now, or why it waits or failed. When a study is done the thread gets one
-message: what it read, what it learned, and the probes it would like to run;
-a weekly refresh only speaks when it learned something new. doppel also
-picks facts up from ordinary looks and from what you tell it in the thread.
+now, or why it waits or failed. A study posts nothing in the thread itself.
+doppel also picks facts up from ordinary looks and from what you tell it in
+the thread.
 You can add a fact by hand, and forget any of them.
 
 A fact read in text anyone can write (an issue, a pull request, a web page)

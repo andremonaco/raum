@@ -303,7 +303,7 @@ export type DoppelHydrationState = "pending" | "waiting" | "running" | "done" | 
 
 /** What a hydration run reads at the moment: the docs, the past chats of
  *  every harness, or where and how the project runs. */
-export type DoppelHydrationPhase = "docs" | "chats" | "infra";
+export type DoppelHydrationPhase = "docs" | "chats" | "infra" | "gaps";
 
 /** doppel getting to know a project: reading its docs, past chats and
  *  infrastructure files once, then refreshing. Mirror of `Knowledge.hydration`
@@ -1870,6 +1870,7 @@ const HYDRATION_PHASE: Record<DoppelHydrationPhase, string> = {
   docs: "reading its docs",
   chats: "reading its chats",
   infra: "looking at where it runs",
+  gaps: "looking again at what is unclear",
 };
 
 /** A backend reason as a clause that can sit inside a sentence. */

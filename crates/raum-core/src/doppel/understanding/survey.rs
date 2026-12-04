@@ -896,6 +896,32 @@ pub fn survey(root: &Path, ls_files_stage: &str) -> Survey {
     survey
 }
 
+/// Outside git: the files today's readers look at, as a listing without
+/// blob ids (`-`), so the survey reads them all the same. The freshness
+/// check, which needs blob ids, does not run on it.
+pub fn listing_without_git(root: &Path) -> String {
+    crate::doppel::hydrate::fallback_tracked(root)
+        .into_iter()
+        .fold(String::new(), |mut out, path| {
+            let _ = writeln!(out, "100644 {NO_BLOB} 0\t{path}");
+            out
+        })
+}
+
+/// The blob id of a file listed without git.
+pub const NO_BLOB: &str = "-";
+
+/// A file's lines now, as the survey keeps them (redacted, values blanked,
+/// one per line of the file): what the freshness check looks for a moved
+/// quote in. `None` for a file that cannot or must not be read.
+pub fn current_lines(root: &Path, rel: &str) -> Option<Vec<String>> {
+    if is_secret_path(Path::new(rel)) {
+        return None;
+    }
+    let bytes = read_project_file(root, Path::new(rel))?;
+    clean_lines(rel, &String::from_utf8_lossy(&bytes))
+}
+
 /// `  41| name: 'web-ai'` lines, `…` between windows, within `max_chars`.
 pub fn excerpt(m: &Material, max_chars: usize) -> String {
     let mut out = String::new();
