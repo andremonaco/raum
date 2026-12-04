@@ -301,8 +301,9 @@ session for everything else.
   report on the card,
 - **Fix in a worktree** (new worktree, opens a pull request) — a stronger
   agent gets a fresh worktree on a `doppel/…` branch as a background session
-  with instructions to make the change, run the checks and open a pull
-  request, and not to merge it. raum starts it itself, so a fix doppel
+  with instructions to first check that the problem is real (and stop if it
+  is not), make the change, run the checks and open a pull request that says
+  which checks it ran and how they went, and not to merge it. raum starts it itself, so a fix doppel
   decides on starts even when the chat is not open. The card then
   shows the pull request and its checks,
 - mark it *already done*, snooze it for a day, or dismiss it as *not wanted* /

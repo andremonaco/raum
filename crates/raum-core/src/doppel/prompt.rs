@@ -1010,10 +1010,12 @@ pub fn build_fix_prompt(item: &DoppelItem) -> String {
         );
     }
     p.push_str(
-        "\nYou are in a fresh git worktree created for this. Make the change, run the project's \
-checks, commit, push the branch and open a pull request that explains what and why. Do not \
-merge it: the developer reviews it. If the change turns out to be wrong or unnecessary, stop and \
-say so instead of forcing it.",
+        "\nYou are in a fresh git worktree created for this. Before changing anything, check that \
+the problem described above is real in this code; if it is not, stop and say so. Then make the \
+change, run the project's checks, commit, push the branch and open a pull request that says what \
+you changed, why, and which checks you ran with their results. Do not merge it: the developer \
+reviews it. If the change turns out to be wrong or unnecessary, stop and say so instead of \
+forcing it.",
     );
     p
 }
@@ -2301,6 +2303,27 @@ was said at the time shown.\n\
         assert!(p.contains("Reachable via src/merge.ts:8."));
         assert!(p.contains("open a pull request"));
         assert_eq!(p.matches("doppel:ab12cd").count(), 1);
+    }
+
+    #[test]
+    fn fix_prompt_checks_the_premise_and_reports_its_checks() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            prompt: "Bump lodash to 4.17.21.".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item);
+        assert!(p.ends_with(
+            "You are in a fresh git worktree created for this. Before changing anything, check \
+that the problem described above is real in this code; if it is not, stop and say so. Then make \
+the change, run the project's checks, commit, push the branch and open a pull request that says \
+what you changed, why, and which checks you ran with their results. Do not merge it: the \
+developer reviews it. If the change turns out to be wrong or unnecessary, stop and say so \
+instead of forcing it."
+        ));
+        // The claim marker stays the first line (a long brief is cut at its end).
+        assert!(p.starts_with("(doppel:ab12cd)\n\n"));
     }
 
     #[test]
