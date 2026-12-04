@@ -46,7 +46,7 @@ pub(crate) const DIALOG_SCAN_LINES: usize = 16;
 
 /// A short token unique to one delivery, e.g. `raum-msg-3fa91c`.
 pub(crate) fn delivery_tag() -> String {
-    tag_with("raum-msg")
+    tag_with(raum_core::session_ref::DELIVERY_TAG_PREFIX)
 }
 
 fn tag_with(prefix: &str) -> String {
@@ -54,7 +54,7 @@ fn tag_with(prefix: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     format!(
-        "{prefix}-{:06x}",
+        "{prefix}{:06x}",
         (nanos ^ std::process::id().rotate_left(12)) & 0x00ff_ffff
     )
 }
@@ -1123,7 +1123,8 @@ mod tests {
     #[test]
     fn tags_have_a_fixed_recognisable_shape() {
         let tag = delivery_tag();
-        let prefix = "raum-msg-";
+        let prefix = raum_core::session_ref::DELIVERY_TAG_PREFIX;
+        assert_eq!(prefix, "raum-msg-");
         assert!(tag.starts_with(prefix), "{tag}");
         assert_eq!(tag.len(), prefix.len() + 6);
         assert!(tag[prefix.len()..].chars().all(|c| c.is_ascii_hexdigit()));

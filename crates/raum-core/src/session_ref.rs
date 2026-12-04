@@ -143,6 +143,12 @@ pub fn reference_text(reference: &SessionRef) -> String {
     )
 }
 
+/// How every tag raum wraps a delivery in starts: `raum-msg-3fa91c`. What a
+/// session receives this way (another session's message, the output of a
+/// command its user ran) is not the user's typing; doppel tells the two
+/// apart by it (`doppel::origin::prompt_author`).
+pub const DELIVERY_TAG_PREFIX: &str = "raum-msg-";
+
 /// Wrap `text` for delivery into another session's prompt.
 ///
 /// The header tells the receiving agent the message came from a peer session

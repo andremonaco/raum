@@ -1,8 +1,13 @@
 //! Persisted doppel types. The ledger is JSON (not TOML): it is machine-owned
 //! state the user never hand-edits, and items carry free-form multi-line text.
 
+use std::sync::atomic::{AtomicU16, Ordering};
+
 use serde::{Deserialize, Serialize};
 
+use super::origin::{PromptAuthor, prompt_author};
+use super::receipt::Effect;
+use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
 /// What sort of gap an item describes. Drives the row glyph only.
@@ -450,7 +455,18 @@ pub enum ThreadRole {
     Event,
 }
 
-/// One line of `thread.jsonl` — the per-project conversation with doppel.
+/// How sure raum is about which message a developer's message answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyCertainty {
+    /// They picked Reply on it, or doppel posted it answering them.
+    Explicit,
+    /// It was doppel's newest message when they wrote.
+    Probable,
+}
+
+/// One message of the per-project conversation with doppel. A message is
+/// identified by `(project, seq)`; trimming the thread never renumbers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ThreadMessage {
@@ -461,6 +477,43 @@ pub struct ThreadMessage {
     /// Ledger item this message is about, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    /// The `seq` of the message this one answers. On a developer's message:
+    /// the doppel message they replied to. On what a chat turn posts: the
+    /// developer's message it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_certainty: Option<ReplyCertainty>,
+    /// The run that posted it ([`RunRecord::id`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// What the chat turn behind this answer actually changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<Effect>,
+}
+
+impl ThreadMessage {
+    /// Replace every credential in what this message says, its effects
+    /// included. Done before a message is written; redacting twice changes
+    /// nothing.
+    pub fn scrub(&mut self) {
+        let redact = |s: &mut String| {
+            if !s.is_empty() {
+                *s = redact_text(s);
+            }
+        };
+        redact(&mut self.text);
+        for effect in &mut self.effects {
+            redact(&mut effect.subject);
+            redact(&mut effect.line);
+            for state in [&mut effect.before, &mut effect.after]
+                .into_iter()
+                .flatten()
+            {
+                redact(state);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,6 +605,10 @@ pub struct DoppelActivity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RunRecord {
+    /// Names the run on what it posts ([`ThreadMessage::run_id`]). Empty on
+    /// runs recorded before runs had ids. See [`new_run_id`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub at_ms: u64,
     /// What sort of run this was. `None` on runs recorded before this was;
     /// the flags below still tell looks, studies, scouts and research apart.
@@ -586,6 +643,15 @@ pub struct RunRecord {
     pub resolved: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A new run id: the time in hex and a counter, unique within this process
+/// and practically across restarts.
+#[must_use]
+pub fn new_run_id(now_ms: u64) -> String {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{now_ms:x}-{n:04x}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -701,6 +767,20 @@ pub struct JournalEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub text: String,
+    /// For prompts: who wrote it. Missing on prompts journalled before this
+    /// was recorded; [`JournalEntry::prompt_author`] reads it off the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<PromptAuthor>,
+}
+
+impl JournalEntry {
+    /// Who wrote this prompt: the recorded author, else read off its text.
+    /// `None` for anything that is not a prompt.
+    #[must_use]
+    pub fn prompt_author(&self) -> Option<PromptAuthor> {
+        self.author
+            .or_else(|| (self.kind == JournalKind::Prompt).then(|| prompt_author(&self.text)))
+    }
 }
 
 /// One ledger operation emitted by the observer. A single flat shape (every
@@ -787,6 +867,81 @@ mod tests {
                 .get("fixWorktree")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn old_rows_load_without_the_new_fields() {
+        let message: ThreadMessage = serde_json::from_str(
+            r#"{"seq":3,"atMs":9,"role":"user","text":"hi","itemId":"ab12cd"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (message.seq, message.item_id.as_deref(), message.reply_to),
+            (3, Some("ab12cd"), None)
+        );
+        assert!(message.reply_certainty.is_none() && message.run_id.is_none());
+        assert!(message.effects.is_empty());
+        // Nothing new is written for it either.
+        let json = serde_json::to_value(&message).unwrap();
+        for key in ["replyTo", "replyCertainty", "runId", "effects"] {
+            assert!(json.get(key).is_none(), "{key}");
+        }
+
+        let entry: JournalEntry = serde_json::from_str(
+            r#"{"seq":1,"atMs":2,"kind":"prompt","session":"s","text":"[raum-msg-1a2b3c Message]\nhi\n[/raum-msg-1a2b3c]"}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.author, None);
+        assert_eq!(entry.prompt_author(), Some(PromptAuthor::Agent));
+        assert!(
+            serde_json::to_value(&entry)
+                .unwrap()
+                .get("author")
+                .is_none()
+        );
+        let fact: JournalEntry =
+            serde_json::from_str(r#"{"seq":2,"kind":"fact","session":"ci","text":"red"}"#).unwrap();
+        assert_eq!(fact.prompt_author(), None);
+        let recorded = JournalEntry {
+            author: Some(PromptAuthor::Typed),
+            ..entry
+        };
+        assert_eq!(recorded.prompt_author(), Some(PromptAuthor::Typed));
+
+        let run: RunRecord =
+            serde_json::from_str(r#"{"atMs":5,"model":"m","outcome":"nothing"}"#).unwrap();
+        assert!(run.id.is_empty());
+        assert!(serde_json::to_value(&run).unwrap().get("id").is_none());
+    }
+
+    #[test]
+    fn run_ids_are_distinct() {
+        let a = new_run_id(0x1234);
+        let b = new_run_id(0x1234);
+        assert_ne!(a, b);
+        assert!(a.starts_with("1234-"), "{a}");
+    }
+
+    #[test]
+    fn scrub_redacts_the_text_and_the_effects() {
+        let key = "sk-ant-api03-abcdefghijklmnop1234";
+        let mut message = ThreadMessage {
+            text: format!("my key is {key}"),
+            effects: vec![Effect {
+                subject: key.into(),
+                line: format!("Saved instruction: use {key}"),
+                before: Some(key.into()),
+                ..Effect::default()
+            }],
+            ..ThreadMessage::default()
+        };
+        message.scrub();
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(!json.contains(key), "{json}");
+        assert!(message.text.starts_with("my key is "));
+        let once = message.clone();
+        message.scrub();
+        assert_eq!(message, once);
     }
 
     #[test]

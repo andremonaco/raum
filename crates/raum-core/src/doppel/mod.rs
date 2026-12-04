@@ -32,7 +32,9 @@ pub mod hydrate;
 pub mod knowledge;
 pub mod ledger;
 pub mod model;
+pub mod origin;
 pub mod prompt;
+pub mod receipt;
 pub mod routines;
 pub mod secrets;
 pub mod sources;
@@ -148,9 +150,10 @@ pub use ledger::{ApplyReport, LEARN_WINDOW_MS, LedgerLimits, evidence_path, veri
 pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
     EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
-    JournalKind, Ledger, Lesson, MergedPr, Reported, Response, Rule, RunOutcome, RunRecord, Stage,
-    ThreadMessage, ThreadRole,
+    JournalKind, Ledger, Lesson, MergedPr, ReplyCertainty, Reported, Response, Rule, RunOutcome,
+    RunRecord, Stage, ThreadMessage, ThreadRole, new_run_id,
 };
+pub use origin::{Origin, PromptAuthor, prompt_author};
 pub use prompt::{
     ActiveSession, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
     RESEARCH_SYSTEM_PROMPT, SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt, build_prompt,
@@ -160,6 +163,7 @@ pub use prompt::{
     PLAYBOOK_FILE, SCOUT_SYSTEM_PROMPT, build_reflect_prompt, build_scout_prompt, lessons_section,
     playbook_section,
 };
+pub use receipt::{Effect, PROBABLE_REPLY_MS, Refusal};
 pub use secrets::{REDACTED, is_secret_path, redact_text};
 pub use store::DoppelStore;
 pub use tempo::{Activity, Pace, Tempo, budget_share};

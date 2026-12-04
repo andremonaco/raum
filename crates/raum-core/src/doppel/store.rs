@@ -17,6 +17,11 @@
 //! an index over it, so a field added to a model type needs no migration.
 //! Schema changes are numbered `MIGRATIONS` tracked in `PRAGMA user_version`.
 //!
+//! Thread text is redacted before it is written ([`ThreadMessage::scrub`]).
+//! The journal keeps what the developer typed to their agents for
+//! [`TYPED_PROMPT_KEEP_MS`] (up to [`TYPED_PROMPTS_MAX`]) whatever watches
+//! report meanwhile; everything else shares [`JOURNAL_KEEP`].
+//!
 //! Per-run scratch directories stay plain directories under
 //! `state/doppel/<slug>/`. A project that still has the older `ledger.json` /
 //! `journal.jsonl` / `thread.jsonl` files there is imported in one
@@ -43,7 +48,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use super::model::{DoppelItem, JournalEntry, Ledger, RunRecord, ThreadMessage};
+use super::model::{DoppelItem, JournalEntry, JournalKind, Ledger, RunRecord, ThreadMessage};
+use super::origin::prompt_author;
 use crate::store::StoreError;
 
 /// Journal entries kept. An observer run reads far fewer; the rest is
@@ -53,6 +59,11 @@ pub const JOURNAL_KEEP: usize = 400;
 pub const THREAD_KEEP: usize = 300;
 /// Trim when the journal (or thread) has grown this far past its keep.
 const JOURNAL_SLACK: usize = 200;
+/// Prompts the developer typed stay in the journal this long, however much
+/// else is journalled meanwhile: reflection learns from them.
+pub const TYPED_PROMPT_KEEP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// At most this many typed prompts are kept per project.
+pub const TYPED_PROMPTS_MAX: usize = 1000;
 
 /// The database file inside the store root.
 pub const DB_FILE: &str = "doppel.db";
@@ -158,7 +169,19 @@ const MIGRATIONS: &[&str] = &[
         retired INTEGER NOT NULL DEFAULT 0
      ) WITHOUT ROWID;
      CREATE INDEX removed_projects_by_root ON removed_projects (root, removed_at_ms);",
+    // 3: reply binding, run ids, prompt authors. Existing rows are brought
+    // up to it by `upgrade_rows` (see `ROWS_UPGRADED_AT`).
+    "ALTER TABLE thread ADD COLUMN reply_to INTEGER;
+     ALTER TABLE thread ADD COLUMN reply_certainty TEXT;
+     ALTER TABLE thread ADD COLUMN run_id TEXT;
+     CREATE INDEX thread_by_run ON thread (project, run_id) WHERE run_id IS NOT NULL;
+     ALTER TABLE journal ADD COLUMN author TEXT;
+     CREATE INDEX journal_by_author ON journal (project, author, id);",
 ];
+
+/// The migration after which the rows already stored are upgraded once, in
+/// the same transaction: thread text redacted, prompt authors recorded.
+const ROWS_UPGRADED_AT: usize = 3;
 
 /// Cheap to clone; clones share one connection.
 #[derive(Debug, Clone)]
@@ -375,6 +398,27 @@ impl DoppelStore {
     /// The newest `limit` messages, oldest first.
     pub fn read_thread(&self, slug: &str, limit: usize) -> Vec<ThreadMessage> {
         self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::Newest(limit)))
+    }
+
+    /// The message `seq` of the project's conversation, while it is kept.
+    pub fn thread_message(&self, slug: &str, seq: u64) -> Option<ThreadMessage> {
+        let seq = i64::try_from(seq).ok()?;
+        let body = self
+            .with_db(Some(slug), |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT body FROM thread WHERE project = ?1 AND seq = ?2
+                         ORDER BY id DESC LIMIT 1",
+                        params![slug, seq],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap_or_else(|e| {
+                warn!(project = slug, error = %e, "doppel: read failed");
+                None
+            })?;
+        serde_json::from_str(&body).ok()
     }
 
     /// Remember that `slug`, registered at `root` (canonical, as the caller
@@ -659,12 +703,16 @@ impl DoppelStore {
             }
         }
         let journal: Vec<JournalEntry> = read_legacy_lines(&dir.join(LEGACY_JOURNAL))?;
-        for entry in &journal {
-            insert_seq(&tx, slug, entry)?;
+        for mut entry in journal.iter().cloned() {
+            if entry.kind == JournalKind::Prompt && entry.author.is_none() {
+                entry.author = Some(prompt_author(&entry.text));
+            }
+            insert_seq(&tx, slug, &entry)?;
         }
         let thread: Vec<ThreadMessage> = read_legacy_lines(&dir.join(LEGACY_THREAD))?;
-        for message in &thread {
-            insert_seq(&tx, slug, message)?;
+        for mut message in thread.iter().cloned() {
+            message.prepare();
+            insert_seq(&tx, slug, &message)?;
         }
         tx.execute(
             "INSERT INTO legacy_import (project, at_ms) VALUES (?1, ?2)",
@@ -813,11 +861,64 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
                 e.into()
             }
         })?;
+        // An error here is an ordinary one: the transaction rolls back, the
+        // database stays at its old version and the next open retries.
+        if i + 1 == ROWS_UPGRADED_AT {
+            upgrade_rows(&tx)?;
+        }
     }
     if applied < MIGRATIONS.len() {
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Bring rows written before migration [`ROWS_UPGRADED_AT`] up to it: thread
+/// text redacted, every journalled prompt's author recorded. Unparsable
+/// bodies are left alone (reading skips them anyway).
+fn upgrade_rows(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let rows = |sql: &str| -> Result<Vec<(i64, String)>, DbError> {
+        let mut stmt = tx.prepare(sql)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
+    };
+    let mut redacted = 0usize;
+    for (id, body) in rows("SELECT id, body FROM thread")? {
+        let Ok(mut message) = serde_json::from_str::<ThreadMessage>(&body) else {
+            continue;
+        };
+        let before = message.clone();
+        message.scrub();
+        if message != before {
+            tx.execute(
+                "UPDATE thread SET body = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&message)?, id],
+            )?;
+            redacted += 1;
+        }
+    }
+    let mut prompts = 0usize;
+    for (id, body) in rows("SELECT id, body FROM journal WHERE kind = 'prompt'")? {
+        let Ok(mut entry) = serde_json::from_str::<JournalEntry>(&body) else {
+            continue;
+        };
+        let author = entry.author.unwrap_or_else(|| prompt_author(&entry.text));
+        entry.author = Some(author);
+        tx.execute(
+            "UPDATE journal SET author = ?1, body = ?2 WHERE id = ?3",
+            params![label(&author), serde_json::to_string(&entry)?, id],
+        )?;
+        prompts += 1;
+    }
+    if redacted + prompts > 0 {
+        info!(
+            redacted,
+            prompts, "doppel: upgraded stored rows to the current schema"
+        );
+    }
     Ok(())
 }
 
@@ -1203,11 +1304,39 @@ trait SeqRecord: Serialize + DeserializeOwned {
     fn seq(&self) -> u64;
     fn set_seq(&mut self, seq: u64);
     fn columns(&self) -> Vec<Sql>;
+    /// Make the record ready to be written.
+    fn prepare(&mut self) {}
+    /// Drop the oldest rows of `slug` once there are too many; `appended`
+    /// was just inserted. By default: once the project holds more than
+    /// `keep + JOURNAL_SLACK` rows, the oldest go so `keep` remain.
+    fn trim(
+        tx: &Transaction<'_>,
+        slug: &str,
+        keep: usize,
+        _appended: &Self,
+    ) -> Result<(), DbError> {
+        let t = Self::TABLE;
+        let count: i64 = tx.query_row(
+            &format!("SELECT COUNT(*) FROM {t} WHERE project = ?1"),
+            [slug],
+            |r| r.get(0),
+        )?;
+        if count as usize > keep + JOURNAL_SLACK {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {t} WHERE project = ?1 AND id <
+                       (SELECT id FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)"
+                ),
+                params![slug, (keep - 1) as i64],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl SeqRecord for JournalEntry {
     const TABLE: &'static str = "journal";
-    const COLUMNS: &'static [&'static str] = &["at_ms", "kind", "session", "key"];
+    const COLUMNS: &'static [&'static str] = &["at_ms", "kind", "session", "key", "author"];
     fn seq(&self) -> u64 {
         self.seq
     }
@@ -1220,13 +1349,55 @@ impl SeqRecord for JournalEntry {
             Sql::Text(label(&self.kind)),
             Sql::Text(self.session.clone()),
             self.key.clone().map_or(Sql::Null, Sql::Text),
+            self.author.map_or(Sql::Null, |a| Sql::Text(label(&a))),
         ]
+    }
+    /// Prompts the developer typed in the last [`TYPED_PROMPT_KEEP_MS`] are
+    /// kept apart from the rest: watch reports and turn ends cannot push
+    /// them out. They go once they are older than that, or past the newest
+    /// [`TYPED_PROMPTS_MAX`]. Everything else is trimmed as by default.
+    fn trim(tx: &Transaction<'_>, slug: &str, keep: usize, appended: &Self) -> Result<(), DbError> {
+        let cutoff =
+            i64::try_from(appended.at_ms.saturating_sub(TYPED_PROMPT_KEEP_MS)).unwrap_or(i64::MAX);
+        let (evictable, typed): (i64, i64) = tx.query_row(
+            "SELECT
+               COALESCE(SUM(CASE WHEN author IS NOT 'typed' OR at_ms < ?2 THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN author = 'typed' THEN 1 ELSE 0 END), 0)
+             FROM journal WHERE project = ?1",
+            params![slug, cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if evictable as usize > keep + JOURNAL_SLACK {
+            tx.execute(
+                "DELETE FROM journal WHERE project = ?1 AND (author IS NOT 'typed' OR at_ms < ?3)
+                   AND id < (SELECT id FROM journal
+                             WHERE project = ?1 AND (author IS NOT 'typed' OR at_ms < ?3)
+                             ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![slug, (keep - 1) as i64, cutoff],
+            )?;
+        }
+        if typed as usize > TYPED_PROMPTS_MAX {
+            tx.execute(
+                "DELETE FROM journal WHERE project = ?1 AND author = 'typed'
+                   AND id < (SELECT id FROM journal WHERE project = ?1 AND author = 'typed'
+                             ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![slug, (TYPED_PROMPTS_MAX - 1) as i64],
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl SeqRecord for ThreadMessage {
     const TABLE: &'static str = "thread";
-    const COLUMNS: &'static [&'static str] = &["at_ms", "role", "item_id"];
+    const COLUMNS: &'static [&'static str] = &[
+        "at_ms",
+        "role",
+        "item_id",
+        "reply_to",
+        "reply_certainty",
+        "run_id",
+    ];
     fn seq(&self) -> u64 {
         self.seq
     }
@@ -1238,41 +1409,44 @@ impl SeqRecord for ThreadMessage {
             Sql::Integer(self.at_ms as i64),
             Sql::Text(label(&self.role)),
             self.item_id.clone().map_or(Sql::Null, Sql::Text),
+            self.reply_to.map_or(Sql::Null, |s| {
+                Sql::Integer(i64::try_from(s).unwrap_or(i64::MAX))
+            }),
+            self.reply_certainty
+                .map_or(Sql::Null, |c| Sql::Text(label(&c))),
+            self.run_id.clone().map_or(Sql::Null, Sql::Text),
         ]
+    }
+    /// Thread text loses its credentials before it is written.
+    fn prepare(&mut self) {
+        self.scrub();
     }
 }
 
 /// Append `record` with the next sequence number (one past the newest
-/// row's). Once the project holds `keep + JOURNAL_SLACK` rows, the oldest are
-/// dropped so `keep` remain, the newest included.
+/// row's), prepared for writing ([`SeqRecord::prepare`]: what is returned
+/// is what was stored), then trim the oldest rows ([`SeqRecord::trim`]).
 fn append_seq<T: SeqRecord>(
     conn: &mut Connection,
     slug: &str,
     keep: usize,
     record: &mut T,
 ) -> Result<(), DbError> {
+    record.prepare();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (count, last): (i64, Option<i64>) = tx.query_row(
-        &format!(
-            "SELECT COUNT(*), (SELECT seq FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1)
-             FROM {t} WHERE project = ?1",
-            t = T::TABLE
-        ),
-        [slug],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    record.set_seq(last.map_or(1, |s| s as u64 + 1));
-    insert_seq(&tx, slug, record)?;
-    if count as usize >= keep + JOURNAL_SLACK {
-        tx.execute(
+    let last: Option<i64> = tx
+        .query_row(
             &format!(
-                "DELETE FROM {t} WHERE project = ?1 AND id <
-                   (SELECT id FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                "SELECT seq FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1",
                 t = T::TABLE
             ),
-            params![slug, (keep - 1) as i64],
-        )?;
-    }
+            [slug],
+            |r| r.get(0),
+        )
+        .optional()?;
+    record.set_seq(last.map_or(1, |s| s as u64 + 1));
+    insert_seq(&tx, slug, record)?;
+    T::trim(&tx, slug, keep, record)?;
     tx.commit()?;
     Ok(())
 }
@@ -1446,7 +1620,14 @@ fn int(v: &Value, key: &str) -> Sql {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doppel::model::{DoppelItem, ItemStatus, JournalKind, RunRecord, ThreadRole};
+    use crate::doppel::model::{
+        DoppelItem, ItemStatus, JournalKind, ReplyCertainty, RunRecord, ThreadRole,
+    };
+    use crate::doppel::origin::PromptAuthor;
+    use crate::doppel::receipt::{Effect, Refusal};
+
+    const KEY: &str = "sk-ant-api03-abcdefghijklmnop1234";
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
     fn entry(text: &str) -> JournalEntry {
         JournalEntry {
@@ -1786,6 +1967,296 @@ mod tests {
             all.last().unwrap().seq,
             (THREAD_KEEP + JOURNAL_SLACK + 1) as u64
         );
+    }
+
+    #[test]
+    fn thread_text_is_redacted_before_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let written = store
+            .append_thread("p", message(&format!("use the key {KEY} please")))
+            .unwrap();
+        assert!(!written.text.contains(KEY), "{}", written.text);
+        assert!(written.text.starts_with("use the key "));
+        let stored: String = raw(dir.path())
+            .query_row("SELECT body FROM thread WHERE project = 'p'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!stored.contains(KEY), "{stored}");
+        assert_eq!(store.read_thread("p", 1), vec![written]);
+    }
+
+    #[test]
+    fn legacy_thread_import_is_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdir = dir.path().join("p");
+        fs::create_dir_all(&pdir).unwrap();
+        let thread = [ThreadMessage {
+            seq: 1,
+            role: ThreadRole::User,
+            ..message(&format!("token {KEY}"))
+        }];
+        write_jsonl(&pdir.join(LEGACY_THREAD), &thread);
+        let journal = [JournalEntry {
+            seq: 1,
+            ..entry("[raum-msg-1a2b3c Message]\nhi\n[/raum-msg-1a2b3c]")
+        }];
+        write_jsonl(&pdir.join(LEGACY_JOURNAL), &journal);
+        let store = DoppelStore::new(dir.path());
+
+        let read = store.read_thread("p", 10);
+        assert_eq!(read.len(), 1);
+        assert!(!read[0].text.contains(KEY), "{}", read[0].text);
+        // An imported prompt records who wrote it.
+        assert_eq!(store.read_journal("p")[0].author, Some(PromptAuthor::Agent));
+        let author: Option<String> = raw(dir.path())
+            .query_row("SELECT author FROM journal WHERE project = 'p'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(author.as_deref(), Some("agent"));
+    }
+
+    /// A database as raum wrote it before migration 3.
+    fn v2_database(dir: &Path) {
+        let conn = raw(dir);
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        let thread = [
+            serde_json::json!({"seq": 1, "atMs": 5, "role": "user", "text": format!("my key {KEY}")}),
+            serde_json::json!({"seq": 2, "atMs": 6, "role": "doppel", "text": "Got it."}),
+        ];
+        for (i, body) in thread.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO thread (project, seq, at_ms, role, body) VALUES ('p', ?1, 0, 'user', ?2)",
+                params![i as i64 + 1, body.to_string()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO thread (project, seq, at_ms, role, body) VALUES ('p', 3, 0, 'user', '{broken')",
+            [],
+        )
+        .unwrap();
+        let journal = [
+            (
+                "prompt",
+                "[raum-msg-1a2b3c Message]\nhi\n[/raum-msg-1a2b3c]",
+            ),
+            ("prompt", "fix the flaky test"),
+            ("prompt", "Add a test.\n\n(doppel:ab12cd)"),
+            ("fact", "CI is red"),
+        ];
+        for (i, (kind, text)) in journal.iter().enumerate() {
+            let body =
+                serde_json::json!({"seq": i + 1, "kind": kind, "session": "s", "text": text});
+            conn.execute(
+                "INSERT INTO journal (project, seq, at_ms, kind, session, body)
+                 VALUES ('p', ?1, 0, ?2, 's', ?3)",
+                params![i as i64 + 1, kind, body.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    fn snapshot(conn: &Connection) -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT 'thread', body, NULL FROM thread ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        out.extend(
+            conn.prepare("SELECT 'journal', body, author FROM journal ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        );
+        out
+    }
+
+    #[test]
+    fn an_old_database_upgrades_its_rows_once() {
+        let dir = tempfile::tempdir().unwrap();
+        v2_database(dir.path());
+        let store = DoppelStore::new(dir.path());
+
+        let thread = store.read_thread("p", 10);
+        assert_eq!(seqs(&thread), vec![1, 2]);
+        assert!(!thread[0].text.contains(KEY), "{}", thread[0].text);
+        assert!(thread[0].text.starts_with("my key "));
+        assert_eq!(thread[1].text, "Got it.");
+
+        let conn = raw(dir.path());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        let authors: Vec<Option<String>> = conn
+            .prepare("SELECT author FROM journal WHERE project = 'p' ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            authors,
+            [Some("agent"), Some("typed"), Some("doppel"), None].map(|a| a.map(String::from))
+        );
+        let journal = store.read_journal("p");
+        assert_eq!(journal[0].author, Some(PromptAuthor::Agent));
+        assert_eq!(journal[3].author, None);
+        // The unparsable row is left as it was.
+        let broken: String = conn
+            .query_row("SELECT body FROM thread WHERE seq = 3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(broken, "{broken");
+
+        // Opening it again changes nothing.
+        let before = snapshot(&conn);
+        drop(store);
+        let again = DoppelStore::new(dir.path());
+        assert_eq!(again.read_thread("p", 10), thread);
+        assert_eq!(snapshot(&conn), before);
+    }
+
+    #[test]
+    fn reply_binding_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let written = store
+            .append_thread(
+                "p",
+                ThreadMessage {
+                    role: ThreadRole::Doppel,
+                    reply_to: Some(4),
+                    reply_certainty: Some(ReplyCertainty::Probable),
+                    run_id: Some("r1".into()),
+                    effects: vec![
+                        Effect::applied("add", "ab12cd", "Fix the flaky test"),
+                        Effect::refused("forget", "f1", "Deploys to Fly", Refusal::Protected),
+                    ],
+                    ..message("Done.")
+                },
+            )
+            .unwrap();
+        assert_eq!(store.read_thread("p", 1), vec![written.clone()]);
+        assert_eq!(store.thread_message("p", written.seq), Some(written));
+        let columns: (Option<i64>, Option<String>, Option<String>) = raw(dir.path())
+            .query_row(
+                "SELECT reply_to, reply_certainty, run_id FROM thread WHERE project = 'p'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            columns,
+            (Some(4), Some("probable".into()), Some("r1".into()))
+        );
+    }
+
+    #[test]
+    fn thread_message_reads_one_row_by_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        for t in ["one", "two", "three"] {
+            store.append_thread("p", message(t)).unwrap();
+        }
+        store.append_thread("q", message("elsewhere")).unwrap();
+        assert_eq!(store.thread_message("p", 2).unwrap().text, "two");
+        assert_eq!(store.thread_message("q", 1).unwrap().text, "elsewhere");
+        assert_eq!(store.thread_message("p", 9), None);
+        assert_eq!(store.thread_message("other", 1), None);
+    }
+
+    fn typed(at_ms: u64, text: &str) -> JournalEntry {
+        JournalEntry {
+            at_ms,
+            author: Some(PromptAuthor::Typed),
+            ..entry(text)
+        }
+    }
+
+    fn fact(at_ms: u64, text: &str) -> JournalEntry {
+        JournalEntry {
+            at_ms,
+            kind: JournalKind::Fact,
+            session: "ci".into(),
+            ..entry(text)
+        }
+    }
+
+    fn kinds(store: &DoppelStore) -> (usize, usize) {
+        let all = store.read_journal("p");
+        let typed = all
+            .iter()
+            .filter(|e| e.author == Some(PromptAuthor::Typed))
+            .count();
+        (typed, all.len() - typed)
+    }
+
+    #[test]
+    fn typed_prompts_outlive_watch_chatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let now = 40 * DAY_MS;
+        for i in 0..5 {
+            store
+                .append_journal("p", typed(now - DAY_MS, &format!("prompt {i}")))
+                .unwrap();
+        }
+        // Enough reports for the rest to be trimmed three times, the last
+        // trim on the last append.
+        let reports = JOURNAL_KEEP + JOURNAL_SLACK + 1 + 2 * (JOURNAL_SLACK + 1);
+        for i in 0..reports {
+            store
+                .append_journal("p", fact(now, &i.to_string()))
+                .unwrap();
+        }
+        assert_eq!(kinds(&store), (5, JOURNAL_KEEP));
+        let all = store.read_journal("p");
+        assert!(all[..5].iter().all(|e| e.text.starts_with("prompt ")));
+        // Sequence numbers still only grow.
+        assert!(all.windows(2).all(|w| w[1].seq > w[0].seq));
+    }
+
+    #[test]
+    fn typed_prompts_go_after_thirty_days_or_past_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let start = 10 * DAY_MS;
+        for i in 0..3 {
+            store
+                .append_journal("p", typed(start, &format!("old {i}")))
+                .unwrap();
+        }
+        // A month later they count with the rest, and go with the oldest.
+        let later = start + TYPED_PROMPT_KEEP_MS + DAY_MS;
+        for i in 0..=JOURNAL_KEEP + JOURNAL_SLACK - 3 {
+            store
+                .append_journal("p", fact(later, &i.to_string()))
+                .unwrap();
+        }
+        assert_eq!(kinds(&store), (0, JOURNAL_KEEP));
+
+        // However recent, no more than the cap are kept: the newest.
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let total = TYPED_PROMPTS_MAX + 5;
+        for i in 0..total {
+            store
+                .append_journal("p", typed(start, &format!("p{i}")))
+                .unwrap();
+        }
+        let all = store.read_journal("p");
+        assert_eq!(all.len(), TYPED_PROMPTS_MAX);
+        assert_eq!(all[0].text, "p5");
+        assert_eq!(all.last().unwrap().text, format!("p{}", total - 1));
     }
 
     #[test]

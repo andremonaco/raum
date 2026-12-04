@@ -5557,7 +5557,7 @@ mod tests {
             text: "I mostly care about things that can break production".into(),
             seq: 1,
             at_ms: now,
-            item_id: None,
+            ..ThreadMessage::default()
         }];
         let prompt = build_reflect_prompt("shop-api", &ledger, &said, &prompts, now);
         let scratch = tempfile::tempdir().unwrap();
