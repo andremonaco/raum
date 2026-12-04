@@ -37,6 +37,7 @@ pub mod prompt;
 pub mod receipt;
 pub mod routines;
 pub mod secrets;
+pub mod select;
 pub mod situation;
 pub mod sources;
 pub mod store;

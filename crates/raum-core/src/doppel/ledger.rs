@@ -390,20 +390,7 @@ impl Ledger {
             // going on. Once the occurrence ends ([`Self::end_occurrence`])
             // the same source may be raised again — a deploy that fails
             // again next month is news.
-            let known = |source: &String| {
-                self.items
-                    .iter()
-                    .any(|i| i.status.is_live() && i.sources.contains(source))
-                    || self
-                        .memory
-                        .iter()
-                        .any(|m| m.response.blocks_repeat() && m.sources.contains(source))
-                    || self
-                        .items
-                        .iter()
-                        .any(|i| i.response().blocks_repeat() && i.sources.contains(source))
-            };
-            if sources.iter().any(known) {
+            if sources.iter().any(|s| self.source_known(s)) {
                 return None;
             }
         }
