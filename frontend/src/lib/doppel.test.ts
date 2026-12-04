@@ -87,6 +87,12 @@ import {
   doppelTimeline,
   DOPPEL_CAPABILITY_LABEL,
   setDoppelPermission,
+  type DoppelSelection,
+  doppelProjectPicture,
+  doppelSelectionLine,
+  doppelSituationAnswer,
+  doppelSituationForget,
+  doppelWorkStateLabel,
 } from "./doppel";
 import {
   NOW,
@@ -714,10 +720,16 @@ describe("text helpers", () => {
 });
 
 describe("tempo", () => {
-  it("is explained in plain words", () => {
-    expect(doppelTempoLabel("active")).toContain("keeps up with you");
-    expect(doppelTempoLabel("production")).toContain("operating");
-    expect(doppelTempoLabel("quiet")).toContain("cannot wait");
+  it("says only how often doppel checks, in plain words", () => {
+    expect(doppelTempoLabel("active")).toBe(
+      "You are working on this project, so doppel checks it often.",
+    );
+    expect(doppelTempoLabel("production")).toBe(
+      "It runs where people use it, so doppel checks it regularly.",
+    );
+    expect(doppelTempoLabel("quiet")).toBe(
+      "Not being worked on, so doppel checks it a few times a day.",
+    );
   });
 
   it("puts dependency research in the plan stage", () => {
@@ -1695,6 +1707,30 @@ describe("the conversation", () => {
     expect(doppelTimeline([view()])).toEqual([]);
   });
 
+  it("places doppel's question about where a project stands where it was asked", () => {
+    const a = view({
+      projectSlug: "a",
+      thread: [
+        { seq: 1, atMs: NOW - 3000, role: "doppel", text: "Before." },
+        { seq: 2, atMs: NOW - 1000, role: "doppel", text: "After." },
+      ],
+      permissionOffers: [{ capability: "research", times: 4 }],
+      situationQuestion: {
+        id: "q1",
+        text: "v2.1.0 was published on 28 Nov. Do people rely on it?",
+        askedMs: NOW - 2000,
+      },
+    });
+    const t = doppelTimeline([a]);
+    expect(t.map((e) => e.key)).toEqual(["a:m:1", "a:q:q1", "a:m:2", "a:o:research"]);
+    const asked = t[1];
+    expect(asked.atMs).toBe(NOW - 2000);
+    expect(asked.kind === "situation_question" && asked.question.id).toBe("q1");
+    expect(doppelEntrySide(asked)).toBe("doppel");
+    // Answered (or closed): gone.
+    expect(doppelTimeline([view({ projectSlug: "a" })])).toEqual([]);
+  });
+
   it("says the time of a message on the clock", () => {
     expect(doppelClock(new Date(2026, 11, 3, 9, 5).getTime())).toBe("09:05");
     expect(doppelClock(new Date(2026, 11, 3, 23, 59, 59).getTime())).toBe("23:59");
@@ -1715,5 +1751,71 @@ describe("the conversation", () => {
     expect(
       doppelDay(new Date(2026, 2, 28, 23, 0).getTime(), new Date(2026, 2, 30, 0, 30).getTime()),
     ).toBe("Sat 28 Mar");
+  });
+});
+
+describe("where a project stands", () => {
+  const selection = (over: Partial<DoppelSelection> = {}): DoppelSelection => ({
+    rung: "demand",
+    kind: "respond",
+    action: { action: "look" },
+    subject: "pull_requests:review:41#d41",
+    reason: "pull request #41, opened on 2 Dec, waits for your review",
+    because: "pull request #41, opened on 2 Dec, waits for the developer's review",
+    evidenceAtMs: NOW,
+    guess: false,
+    ...over,
+  });
+
+  it("doppelSelectionLine formats reason", () => {
+    expect(doppelSelectionLine(selection())).toBe(
+      "pull request #41, opened on 2 Dec, waits for your review",
+    );
+    // The user's words, never the prompt's, and no internal names.
+    const line = doppelSelectionLine(
+      selection({ reason: "  a security alert has been open since 1 Dec " }),
+    );
+    expect(line).toBe("a security alert has been open since 1 Dec");
+    expect(line).not.toContain("—");
+    expect(line).not.toContain("demand");
+  });
+
+  it("doppelWorkStateLabel distinguishes unknown from idle", () => {
+    const now = new Date(2026, 11, 4, 12, 0).getTime();
+    const dec2 = new Date(2026, 11, 2, 9, 0).getTime();
+    expect(doppelWorkStateLabel({ state: "unknown" }, now)).toBe(
+      "Could not tell when it was last worked on.",
+    );
+    expect(doppelWorkStateLabel({ state: "idle", lastWorkMs: dec2 }, now)).toBe(
+      "Last worked on: 2 Dec",
+    );
+    expect(doppelWorkStateLabel({ state: "none_seen" }, now)).toBe("No work seen yet.");
+    expect(doppelWorkStateLabel({ state: "active", lastWorkMs: now - 3_600_000 }, now)).toBe(
+      "Worked on: today",
+    );
+    expect(doppelWorkStateLabel({ state: "active", lastWorkMs: dec2 }, now)).toBe(
+      "Last worked on: 2 Dec",
+    );
+    const lastYear = new Date(2025, 10, 30, 9, 0).getTime();
+    expect(doppelWorkStateLabel({ state: "idle", lastWorkMs: lastYear }, now)).toBe(
+      "Last worked on: 30 Nov 2025",
+    );
+  });
+
+  it("reads the picture and sends answers to the backend", async () => {
+    invoke.mockClear();
+    invoke.mockResolvedValueOnce({ projectSlug: "p", situation: { commitments: [] } });
+    await expect(doppelProjectPicture("p")).resolves.toMatchObject({ projectSlug: "p" });
+    await doppelSituationAnswer("p", "q1", true);
+    await doppelSituationForget("p", "focus");
+    expect(invoke.mock.calls).toEqual([
+      ["doppel_project_picture", { projectSlug: "p" }],
+      ["doppel_situation_answer", { projectSlug: "p", questionId: "q1", yes: true }],
+      ["doppel_situation_forget", { projectSlug: "p", id: "focus" }],
+    ]);
+    invoke.mockRejectedValueOnce("That question was already answered.");
+    await expect(doppelSituationAnswer("p", "q1", false)).rejects.toBe(
+      "That question was already answered.",
+    );
   });
 });

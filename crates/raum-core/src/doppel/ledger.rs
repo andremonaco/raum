@@ -266,6 +266,17 @@ impl Ledger {
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     }
                 }
+                // Once the overview is shown, how the project works lives in
+                // the project model, which only a study writes: no look,
+                // chat turn or scout adds a fact about it.
+                "know"
+                    if self.understanding.ready()
+                        && super::knowledge::is_model_topic(
+                            op.kind.as_deref().unwrap_or_default(),
+                        ) =>
+                {
+                    Err(Refusal::NotHere)
+                }
                 "know" => {
                     let note = op.note.as_deref().unwrap_or_default();
                     let id = self.fresh_id(note, now_ms);
@@ -3618,6 +3629,67 @@ mod tests {
         // Outside a chat turn rules are not this run's to change.
         let r = l.apply_ops(&one(op("rule", "x")), LedgerLimits::default(), 11);
         assert_eq!(r.outcomes[0].result, Err(Refusal::NotHere));
+    }
+
+    #[test]
+    fn model_topic_know_is_refused_after_the_overview_for_every_caller() {
+        let know = |topic: &str, note: &str| {
+            DoppelOp {
+                kind: Some(topic.into()),
+                note: Some(note.into()),
+                ..DoppelOp::default()
+            }
+            .with_op("know")
+        };
+        let ops = DoppelOps {
+            ops: vec![
+                know("deploy", "Runs on Fly.io"),
+                know(" Stack ", "Rust and Solid"),
+                know("URL", "https://shop.example"),
+                know("history", "Worked on the importer"),
+                know("state", "The parser is half done"),
+                know("note", "Prefers short reports"),
+            ],
+            ..DoppelOps::default()
+        };
+        let look = LedgerLimits::default();
+        let chat = LedgerLimits {
+            allow_rules: true,
+            ..LedgerLimits::default()
+        };
+        let scout = LedgerLimits {
+            outside_input: true,
+            ..LedgerLimits::default()
+        };
+        let results = |l: &mut Ledger, limits| {
+            l.apply_ops(&ops, limits, 10)
+                .outcomes
+                .iter()
+                .map(|o| o.result.as_ref().map(|_| ()).map_err(|e| *e))
+                .collect::<Vec<_>>()
+        };
+        for limits in [look, chat, scout] {
+            // Before the overview every topic is learned.
+            let mut l = Ledger::default();
+            assert!(results(&mut l, limits).iter().all(Result::is_ok));
+            assert_eq!(l.knowledge.facts.len(), 6);
+            // After it, what the project is and how it runs is the model's.
+            let mut l = Ledger::default();
+            l.understanding.overview.shown_ms = 5;
+            assert_eq!(
+                results(&mut l, limits),
+                vec![
+                    Err(Refusal::NotHere),
+                    Err(Refusal::NotHere),
+                    Err(Refusal::NotHere),
+                    Ok(()),
+                    Ok(()),
+                    Ok(()),
+                ]
+            );
+            let topics: Vec<&str> = l.knowledge.facts.iter().map(|f| f.topic.as_str()).collect();
+            assert_eq!(topics, ["history", "state", "note"]);
+        }
     }
 
     #[test]

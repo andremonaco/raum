@@ -38,6 +38,14 @@ pub const OPERATIONS_TOPICS: &[&str] = &[
 ];
 /// What the project is and how work is done in it.
 pub const PROJECT_TOPICS: &[&str] = &["purpose", "stack", "convention"];
+
+/// A topic the project model holds once doppel has shown its overview
+/// ([`PROJECT_TOPICS`], [`OPERATIONS_TOPICS`]), read as
+/// [`Knowledge::learn`] stores it.
+pub fn is_model_topic(topic: &str) -> bool {
+    let topic = clip(topic, 24).to_ascii_lowercase();
+    PROJECT_TOPICS.contains(&topic.as_str()) || OPERATIONS_TOPICS.contains(&topic.as_str())
+}
 /// What was worked on and what was left open. Time-bound: when a topic is
 /// full the oldest fact makes way, instead of the newest being refused.
 pub const HISTORY_TOPICS: &[&str] = &["state", "history"];

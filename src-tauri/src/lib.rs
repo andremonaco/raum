@@ -322,6 +322,8 @@ pub fn run() {
             commands::doppel::doppel_source_consent,
             commands::doppel::doppel_probe_set,
             commands::doppel::doppel_permission_set,
+            commands::doppel::doppel_situation_answer,
+            commands::doppel::doppel_situation_forget,
             commands::doppel::doppel_knowledge_forget,
             commands::doppel::doppel_lesson_forget,
             commands::doppel::doppel_knowledge_add,

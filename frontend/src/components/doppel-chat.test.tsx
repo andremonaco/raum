@@ -1477,10 +1477,12 @@ describe("<DoppelChat> header and footer", () => {
     // Only what it used, not how often it looked.
     expect(screen.getByTestId("doppel-usage").textContent).toBe("$0.03 today");
     const usage = screen.getByTestId("doppel-usage").closest("button")!;
-    // When it last looked, on what, and why it works as much as it does.
+    // When it last looked, on what, and how often it checks.
     expect(usage.getAttribute("title")).toContain("first check after your next finished turn");
     expect(usage.getAttribute("title")).toContain("claude-haiku-5-5");
-    expect(usage.getAttribute("title")).toContain("operating and researching");
+    expect(usage.getAttribute("title")).toContain(
+      "It runs where people use it, so doppel checks it regularly.",
+    );
     const opened = await settingsOpened(() => fireEvent.click(usage));
     expect(opened).toEqual([{ section: "doppel" }]);
     expect(doppelInbox().open).toBe(false);
@@ -1951,5 +1953,80 @@ describe("<DoppelChat> what was seen", () => {
     await waitFor(() =>
       expect(called("doppel_mark_seen")[1]).toEqual({ projectSlug: "q", itemIds: ["ffffff"] }),
     );
+  });
+});
+
+describe("<DoppelChat> where a project stands", () => {
+  const question = {
+    id: "q1q1q1",
+    text: "v2.1.0 was published on 28 Nov. Do people rely on it?",
+    askedMs: 50,
+  };
+
+  it("situation question shows Yes and No and calls answer", async () => {
+    markDoppelIntroRead();
+    chat(
+      view({
+        thread: [message({ seq: 1, atMs: 10 }), message({ seq: 2, atMs: 90 })],
+        situationQuestion: question,
+      }),
+    );
+    // Where it was asked, between the messages around it.
+    expect(rowKinds()).toEqual(["message", "situation_question", "message"]);
+    const asked = screen.getByTestId("doppel-situation-question");
+    expect(asked.textContent).toContain("v2.1.0 was published on 28 Nov. Do people rely on it?");
+    // Answered with the buttons under it, not from a menu.
+    expect(within(asked).queryByTestId("doppel-message-menu")).toBeNull();
+    const buttons = within(within(asked).getByTestId("doppel-choices")).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual(["Yes", "No"]);
+    await fireEvent.click(buttons[0]!);
+    await fireEvent.click(buttons[1]!);
+    expect(called("doppel_situation_answer")).toEqual([
+      { projectSlug: "p", questionId: "q1q1q1", yes: true },
+      { projectSlug: "p", questionId: "q1q1q1", yes: false },
+    ]);
+  });
+
+  it("says so when an answer is not taken", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_situation_answer") throw "That question was already answered.";
+      return null;
+    });
+    chat(view({ situationQuestion: question }));
+    await fireEvent.click(screen.getByLabelText(`No: ${question.text}`));
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "Could not record your answer: That question was already answered.",
+      ),
+    );
+  });
+
+  it("Why this shows item.because", async () => {
+    chat(
+      view({
+        items: [
+          item({
+            id: "aaaaaa",
+            title: "Review pull request #41",
+            because: "pull request #41, opened on 2 Dec, waits for your review",
+          }),
+          item({ id: "bbbbbb", title: "Without a reason" }),
+        ],
+      }),
+    );
+    const card = (title: string) =>
+      screen.getAllByTestId("doppel-item").find((el) => el.textContent?.includes(title))!;
+    expect(within(card("Review pull request #41")).queryByTestId("doppel-why")).toBeNull();
+    await choose(screen.getByLabelText("Actions for: Review pull request #41"), "Why this?");
+    expect(within(card("Review pull request #41")).getByTestId("doppel-why").textContent).toBe(
+      "Picked on its own: pull request #41, opened on 2 Dec, waits for your review.",
+    );
+    // A card doppel did not pick on its own has no such entry.
+    await fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await fireEvent.keyDown(screen.getByLabelText("Actions for: Without a reason"), {
+      key: "Enter",
+    });
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((el) => el.textContent)).not.toContain("Why this?");
   });
 });

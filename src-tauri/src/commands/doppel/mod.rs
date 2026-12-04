@@ -24,6 +24,7 @@ use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
 };
 use raum_core::doppel::harness::HARNESSES;
+use raum_core::doppel::situation::{AnswerError, SituationQuestion};
 use raum_core::doppel::sources::{SourceState, SourceView};
 use raum_core::doppel::{Actor, Duty, DutyFilter, DutyState};
 use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo, permission_offers};
@@ -168,6 +169,10 @@ pub struct DoppelView {
     pub project_config: ProjectDoppel,
     /// What doppel owes in this project now (live duties).
     pub duties: Vec<raum_core::doppel::DutyView>,
+    /// The one open question doppel asks about where the project stands
+    /// (shown in the chat with Yes and No).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub situation_question: Option<SituationQuestion>,
 }
 
 /// The settings in force for one project after its overlays.
@@ -375,6 +380,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             overlay,
         },
         duties: picture::duty_views(&live_duties),
+        situation_question: ledger.situation.question.clone(),
     }
 }
 
@@ -889,6 +895,88 @@ pub enum PermissionAnswer {
     KeepAsking,
 }
 
+/// What is said when an answer or a "Not right" could not be saved.
+const SITUATION_NOT_SAVED: &str = "doppel could not save that. Try again.";
+
+/// The developer clicked Yes or No under doppel's question about where the
+/// project stands. Only ever called from a click: the answer is theirs. The
+/// receipt goes into the chat once the change is saved.
+#[tauri::command(async)]
+pub fn doppel_situation_answer<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    question_id: String,
+    yes: bool,
+) -> Result<(), String> {
+    let answered = answer_situation(&svc, &project_slug, &question_id, yes);
+    notify(&app, &project_slug);
+    answered
+}
+
+/// [`doppel_situation_answer`] without the app. A question about something
+/// that is gone is closed all the same.
+fn answer_situation(
+    svc: &DoppelService,
+    slug: &str,
+    question_id: &str,
+    yes: bool,
+) -> Result<(), String> {
+    let offset_min = watch::local_utc_offset() / 60;
+    let mut answered = Err(AnswerError::NotOpen);
+    svc.mutate(slug, |ledger, now| {
+        answered = ledger.situation.answer(question_id, yes, now, offset_min);
+        answered != Err(AnswerError::NotOpen)
+    });
+    let change = answered.map_err(|e| e.message().to_string())?;
+    // Still open after the save: it was not kept, so no receipt.
+    if svc
+        .ledger(slug)
+        .situation
+        .question
+        .is_some_and(|q| q.id == question_id)
+    {
+        return Err(SITUATION_NOT_SAVED.to_string());
+    }
+    svc.post(slug, ThreadRole::Event, &change.line, None);
+    Ok(())
+}
+
+/// The developer said an entry of where the project stands is wrong ("Not
+/// right" in the project's settings): `focus` or a commitment id.
+#[tauri::command(async)]
+pub fn doppel_situation_forget<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+) -> Result<(), String> {
+    let forgot = forget_situation(&svc, &project_slug, &id);
+    notify(&app, &project_slug);
+    forgot
+}
+
+/// [`doppel_situation_forget`] without the app.
+fn forget_situation(svc: &DoppelService, slug: &str, id: &str) -> Result<(), String> {
+    let mut forgot = None;
+    svc.mutate(slug, |ledger, _| {
+        forgot = ledger.situation.forget(id);
+        forgot.is_some()
+    });
+    let change = forgot.ok_or_else(|| "That is no longer there.".to_string())?;
+    let situation = svc.ledger(slug).situation;
+    let still_there = if id == raum_core::doppel::situation::FOCUS_ID {
+        situation.focus.is_some()
+    } else {
+        situation.commitment(id).is_some()
+    };
+    if still_there {
+        return Err(SITUATION_NOT_SAVED.to_string());
+    }
+    svc.post(slug, ThreadRole::Event, &change.line, None);
+    Ok(())
+}
+
 /// Forget a fact or drop a probe.
 #[tauri::command(async)]
 pub fn doppel_knowledge_forget<R: Runtime>(
@@ -1225,5 +1313,96 @@ mod tests {
         let long = fix_branch(&item(&"word ".repeat(40)));
         assert!(long.len() <= "doppel/".len() + 40 + 1 + 6, "{long}");
         assert!(!long.contains("--"));
+    }
+
+    /// A project with a release and doppel's open question about it.
+    fn asked(svc: &DoppelService) -> String {
+        use raum_core::doppel::situation::ObservedRelease;
+        let mut id = String::new();
+        svc.mutate("p", |ledger, now| {
+            let situation = &mut ledger.situation;
+            situation.observe_releases(
+                &[ObservedRelease {
+                    tag: "v2.1.0".into(),
+                    published_ms: now - 6 * DAY_MS,
+                    draft: false,
+                    prerelease: false,
+                }],
+                now,
+            );
+            let question = situation.next_question(now, false, 0).unwrap();
+            id.clone_from(&question.id);
+            situation.put_question(question);
+            true
+        });
+        id
+    }
+
+    #[test]
+    fn answer_command_rejects_stale_question() {
+        use raum_core::doppel::situation::Support;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let id = asked(&svc);
+        assert_eq!(
+            svc.ledger("p")
+                .situation
+                .question
+                .as_ref()
+                .map(|q| q.id.as_str()),
+            Some(id.as_str())
+        );
+        answer_situation(&svc, "p", &id, true).unwrap();
+        let situation = svc.ledger("p").situation;
+        assert_eq!(situation.question, None);
+        assert!(matches!(
+            situation.commitment("release").unwrap().support,
+            Support::Confirmed { .. }
+        ));
+        let receipts = svc.thread("p", 10);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].role, ThreadRole::Event);
+        // Clicked again (a second window, a double click): refused, nothing
+        // changes and nothing more is said.
+        assert_eq!(
+            answer_situation(&svc, "p", &id, false),
+            Err("That question was already answered.".to_string())
+        );
+        assert!(matches!(
+            svc.ledger("p")
+                .situation
+                .commitment("release")
+                .unwrap()
+                .support,
+            Support::Confirmed { .. }
+        ));
+        assert_eq!(svc.thread("p", 10).len(), 1);
+        // Neither is an id that was never asked.
+        assert_eq!(
+            answer_situation(&svc, "p", "nope", true),
+            Err("That question was already answered.".to_string())
+        );
+    }
+
+    #[test]
+    fn not_right_drops_the_entry_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        asked(&svc);
+        forget_situation(&svc, "p", "release").unwrap();
+        let situation = svc.ledger("p").situation;
+        assert!(situation.commitments.is_empty());
+        assert_eq!(situation.question, None, "its question goes with it");
+        let receipts = svc.thread("p", 10);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].text,
+            "Noted: doppel will not keep track of this project's releases."
+        );
+        assert_eq!(
+            forget_situation(&svc, "p", "release"),
+            Err("That is no longer there.".to_string())
+        );
+        assert_eq!(svc.thread("p", 10).len(), 1);
     }
 }

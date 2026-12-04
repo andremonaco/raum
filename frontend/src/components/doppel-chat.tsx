@@ -88,6 +88,8 @@ import {
   DOPPEL_CAPABILITY_LABEL,
   type DoppelCapability,
   type DoppelPermissionOffer,
+  type DoppelSituationQuestion,
+  doppelSituationAnswer,
   setDoppelPermission,
   loadDoppelFixPrompt,
   performDoppelAction,
@@ -108,6 +110,7 @@ import {
   DoppelBriefingView,
   DoppelDisclaimer,
   DoppelElapsed,
+  DoppelMoreGlyph as MoreGlyph,
   DoppelPreviewTag,
   doppelReason,
   doppelTry,
@@ -146,14 +149,6 @@ const ICON_BUTTON =
 const LINK = "underline decoration-dotted underline-offset-2 hover:text-foreground focus-ring";
 const CODE_BLOCK =
   "max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-sunken px-2 py-1.5 font-mono text-[11px] leading-snug";
-
-const MoreGlyph: Component<{ class?: string }> = (p) => (
-  <svg viewBox="0 0 24 24" class={p.class ?? "size-4"} fill="currentColor" aria-hidden="true">
-    <circle cx="5" cy="12" r="1.8" />
-    <circle cx="12" cy="12" r="1.8" />
-    <circle cx="19" cy="12" r="1.8" />
-  </svg>
-);
 
 const GearGlyph: Component = () => (
   <svg
@@ -360,6 +355,7 @@ const CardBubble: Component<{
   onReply?: () => void;
 }> = (p) => {
   const [open, setOpen] = createSignal(false);
+  const [why, setWhy] = createSignal(false);
   const [pending, setPending] = createSignal<"start" | "fix" | null>(null);
   const slug = () => p.project.slug;
   const investigating = () => p.view.researching.includes(p.item.id);
@@ -447,6 +443,13 @@ const CardBubble: Component<{
                 <DropdownMenuSeparator />
               </>
             )}
+          </Show>
+          {/* Work doppel picked on its own says why it picked it. */}
+          <Show when={p.item.because}>
+            <DropdownMenuItem class="text-[13px]" onSelect={() => setWhy((v) => !v)}>
+              Why this?
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
           </Show>
           <Show when={offers()}>
             <Show when={actions().primary}>{(action) => act(action(), true)}</Show>
@@ -580,6 +583,14 @@ const CardBubble: Component<{
             The last fix could not start (
             {doppelAge(at(), p.now) === "now" ? "just now" : `${doppelAge(at(), p.now)} ago`}); see
             above for why.
+          </p>
+        )}
+      </Show>
+
+      <Show when={why() && p.item.because}>
+        {(because) => (
+          <p class="mt-1.5 text-[12px] text-muted-foreground" data-testid="doppel-why">
+            Picked on its own: {because().replace(/[.\s]+$/, "")}.
           </p>
         )}
       </Show>
@@ -722,6 +733,55 @@ const ProbeBubble: Component<{
         Read-only. Runs on this computer with your own login, about every{" "}
         {(p.view.projectConfig?.settings ?? p.view.settings).heartbeatMinutes || 30} minutes, and I
         only speak up when the result changes.
+      </p>
+    </Bubble>
+  );
+};
+
+/** doppel's question about where a project stands (whether people rely on a
+ *  release, whether a focus is still right). The answer is the user's own
+ *  click, Yes or No under it; what it changed is said in the chat. */
+const SituationQuestionBubble: Component<{
+  question: DoppelSituationQuestion;
+  view: DoppelView;
+  tail: boolean;
+  projects: readonly ProjectListItem[];
+  onHint: (hint: string | null) => void;
+}> = (p) => {
+  const answer = (yes: boolean) =>
+    doppelTry(
+      doppelSituationAnswer(p.view.projectSlug, p.question.id, yes),
+      "record your answer",
+      p.onHint,
+    );
+  return (
+    <Bubble
+      side="doppel"
+      tail={p.tail}
+      wide
+      choices={
+        <>
+          <button
+            type="button"
+            class="doppel-chip focus-ring"
+            aria-label={`Yes: ${p.question.text}`}
+            onClick={() => answer(true)}
+          >
+            Yes
+          </button>
+          <button
+            type="button"
+            class="doppel-chip focus-ring"
+            aria-label={`No: ${p.question.text}`}
+            onClick={() => answer(false)}
+          >
+            No
+          </button>
+        </>
+      }
+    >
+      <p class="whitespace-pre-wrap break-words">
+        <Inline text={p.question.text} projects={p.projects} />
       </p>
     </Bubble>
   );
@@ -997,7 +1057,8 @@ export const DoppelChat: Component<{
         (r.kind === "card" && r.item.status === "open") ||
         r.kind === "probe" ||
         r.kind === "consent" ||
-        r.kind === "offer",
+        r.kind === "offer" ||
+        r.kind === "situation_question",
     ),
   );
   const pinTitle = (r: Row): string =>
@@ -1009,7 +1070,9 @@ export const DoppelChat: Component<{
           ? `The repository asks to run “${r.source.label}”`
           : r.kind === "offer"
             ? `May I ${DOPPEL_CAPABILITY_LABEL[r.offer.capability].replace(" it proposes", " I propose")} on my own?`
-            : "";
+            : r.kind === "situation_question"
+              ? r.question.text
+              : "";
   const itemTitle = (view: DoppelView, id: string | undefined) =>
     id ? [...view.items, ...view.closed].find((i) => i.id === id)?.title : undefined;
 
@@ -1114,6 +1177,7 @@ export const DoppelChat: Component<{
       case "probe":
       case "consent":
       case "offer":
+      case "situation_question":
         return { card: true };
       case "message":
       case "brief":
@@ -1482,6 +1546,23 @@ export const DoppelChat: Component<{
                         offer={r().offer}
                         view={s().view}
                         tail={row().tail}
+                        onHint={setHint}
+                      />
+                    </div>
+                  )}
+                </Show>
+              )}
+            </Match>
+            <Match when={as("situation_question")}>
+              {(r) => (
+                <Show when={src()}>
+                  {(s) => (
+                    <div data-testid="doppel-situation-question" data-question={r().question.id}>
+                      <SituationQuestionBubble
+                        question={r().question}
+                        view={s().view}
+                        tail={row().tail}
+                        projects={projects()}
                         onHint={setHint}
                       />
                     </div>

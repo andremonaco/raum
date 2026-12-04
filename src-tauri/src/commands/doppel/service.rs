@@ -1687,6 +1687,7 @@ impl DoppelService {
             }
             ledger.blind = report.blind.iter().cloned().collect();
             ideas_due = scheduled
+                && elective(ledger, cfg, now).ideas
                 && can_wait_runs
                 && cfg.ideas_days > 0
                 && cfg.research == Autonomy::Auto
@@ -1860,9 +1861,10 @@ impl DoppelService {
             let offset_min = watch::local_utc_offset() / 60;
             self.mutate(slug, |ledger, now| {
                 let files = ledger.files_say_deployed();
-                settle_question(&mut ledger.situation, files, now, offset_min)
+                let ask = elective(ledger, cfg, now).situation_question;
+                settle_question(&mut ledger.situation, files, ask, now, offset_min)
             });
-            if !look_requested {
+            if !look_requested && elective(&self.ledger(slug), cfg, now_ms()).focus_draft {
                 self.draft_focus(app, slug, root, cfg).await;
             }
         }
@@ -1915,7 +1917,7 @@ impl DoppelService {
         // Read after the inventory and the focus draft above, which are
         // what fill the situation.
         let now_ledger = self.ledger(slug);
-        let batch = scout_batch(&now_ledger, cfg, now_ms());
+        let batch = elective(&now_ledger, cfg, now_ms()).scouts;
         if scheduled
             && batch > 0
             && !muted(WATCH_DEPENDENCIES)
@@ -3193,15 +3195,21 @@ impl DoppelService {
             id: run_id.clone(),
             ..RunRecord::default()
         };
-        // A look that read outside text, or was started for a guessed
-        // focus, starts nothing on its own: it recommends.
-        let held = plan.outside_input || plan.guess;
+        // A look that read outside text, was started for a guessed focus,
+        // or runs before the project's overview starts nothing on its own:
+        // it recommends.
+        let held = plan.outside_input || plan.guess || !plan.understood;
         let applying = Applying {
             max_open: plan.max_open,
             allow_rules: chat.is_some(),
             // A probe proposed by a look that read outside text waits for
             // the user even when probes are otherwise run unasked.
-            observe_auto: runs_on_its_own(plan.observe, plan.outside_input, plan.guess),
+            observe_auto: runs_on_its_own(
+                plan.observe,
+                plan.outside_input,
+                plan.guess,
+                plan.understood,
+            ),
             outside_input: plan.outside_input,
             // A look may claim an item only for a session that exists.
             live_sessions: plan.live_sessions.clone(),
@@ -3281,7 +3289,12 @@ impl DoppelService {
         if let Some(escalation) = outcome.escalation {
             match escalation.mode {
                 EscalationMode::Research
-                    if runs_on_its_own(plan.research, plan.outside_input, plan.guess) =>
+                    if runs_on_its_own(
+                        plan.research,
+                        plan.outside_input,
+                        plan.guess,
+                        plan.understood,
+                    ) =>
                 {
                     let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
                     tauri::async_runtime::spawn(async move {
@@ -3292,8 +3305,12 @@ impl DoppelService {
                     });
                 }
                 EscalationMode::Fix
-                    if runs_on_its_own(plan.fix, plan.outside_input, plan.guess)
-                        && self.may_auto_fix(slug, &escalation.item_id) =>
+                    if runs_on_its_own(
+                        plan.fix,
+                        plan.outside_input,
+                        plan.guess,
+                        plan.understood,
+                    ) && self.may_auto_fix(slug, &escalation.item_id) =>
                 {
                     super::dispatch::spawn_auto_fix(app, slug, &escalation.item_id);
                 }
@@ -3635,6 +3652,8 @@ impl DoppelService {
                 watch::local_utc_offset() / 60,
             )
         };
+        // How the project works, in every look and chat turn.
+        let understanding = understanding_lines(&ledger, look_at);
         let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
         let owed = verify::owed(&self.store, slug, trigger == Trigger::Chat, look_at);
         let prompt = build_prompt(&ObserverContext {
@@ -3677,6 +3696,7 @@ impl DoppelService {
             playbook: &playbook,
             selection: selection.as_ref(),
             situation: &situation,
+            understanding: &understanding,
             follows: raum_core::doppel::prompt::Follows {
                 unjudged: &verifying.unjudged,
                 owed: &owed,
@@ -3726,6 +3746,7 @@ impl DoppelService {
             shown_subjects: shown_subjects(&ledger, shown().filter_map(|e| e.key.as_deref())),
             elective: selection.is_some(),
             guess: selection.as_ref().is_some_and(|s| s.guess),
+            understood: ledger.understanding.ready(),
             selection,
             // Built-ins by the registry; a custom watch unless the user vouched
             // for it in their own config; a routine from `.raum.toml`.
@@ -4166,6 +4187,9 @@ struct RunPlan {
     /// It was started for a guessed focus: nothing starts on its own from
     /// it (`select::may_start_on_its_own`).
     guess: bool,
+    /// The project's overview was shown (`Understanding::ready`). Before
+    /// it, nothing starts on its own from a run (plan 25 §3.13).
+    understood: bool,
     research: Autonomy,
     fix: Autonomy,
     observe: Autonomy,
@@ -4186,10 +4210,10 @@ fn shown_subjects<'a>(ledger: &Ledger, keys: impl Iterator<Item = &'a str>) -> V
 }
 
 /// Whether an escalation at `autonomy` starts by itself: only when allowed
-/// on its own, from a look that read no outside text and was not started
-/// for a guessed focus.
-fn runs_on_its_own(autonomy: Autonomy, outside_input: bool, guess: bool) -> bool {
-    autonomy == Autonomy::Auto && !outside_input && !guess
+/// on its own, from a look that read no outside text, was not started for a
+/// guessed focus, and runs after the project's overview (`understood`).
+fn runs_on_its_own(autonomy: Autonomy, outside_input: bool, guess: bool, understood: bool) -> bool {
+    autonomy == Autonomy::Auto && !outside_input && !guess && understood
 }
 
 /// What applying a triage run to the ledger needs, taken from its plan.
@@ -4994,21 +5018,68 @@ pub(super) fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, 
     ledger.switched_off(w) || cfg.is_muted(w)
 }
 
-/// Close a question nobody answered for a week, then ask the next one, if
-/// any (`Situation::next_question`: one a week at most). Code only: no
-/// model output can raise a question. Returns whether anything changed.
+/// Close a question nobody answered for a week, then, when `ask`, ask the
+/// next one, if any (`Situation::next_question`: one a week at most). Code
+/// only: no model output can raise a question. Returns whether anything
+/// changed.
 fn settle_question(
     situation: &mut raum_core::doppel::Situation,
     files_say_deployed: bool,
+    ask: bool,
     now: u64,
     offset_min: i32,
 ) -> bool {
     let mut changed = situation.close_stale_question(now);
+    if !ask {
+        return changed;
+    }
     if let Some(question) = situation.next_question(now, files_say_deployed, offset_min) {
         situation.put_question(question);
         changed = true;
     }
     changed
+}
+
+/// What a heartbeat may start on its own in a project (plan 25 §3.13).
+/// Before doppel has shown its overview of the project, nothing elective:
+/// no dependency scouts, no ideas look, no focus draft and no situation
+/// question. The situation question also waits a day after the overview,
+/// so the owner is not asked two things the same day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Elective {
+    /// Dependencies to research ([`scout_batch`]).
+    pub scouts: usize,
+    pub ideas: bool,
+    pub focus_draft: bool,
+    pub situation_question: bool,
+}
+
+pub(super) fn elective(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> Elective {
+    let model = &ledger.understanding;
+    if !model.ready() {
+        return Elective {
+            scouts: 0,
+            ideas: false,
+            focus_draft: false,
+            situation_question: false,
+        };
+    }
+    Elective {
+        scouts: scout_batch(ledger, cfg, now),
+        ideas: true,
+        focus_draft: true,
+        situation_question: now.saturating_sub(model.overview.shown_ms) >= DAY_MS,
+    }
+}
+
+/// The lines of "# How this project works" for a look or a chat turn
+/// (`Understanding::prompt_lines`).
+pub(super) fn understanding_lines(ledger: &Ledger, now: u64) -> Vec<String> {
+    ledger.understanding.prompt_lines(
+        &[],
+        &raum_core::doppel::understanding::Hints::default(),
+        now,
+    )
 }
 
 /// Dependencies to research on this heartbeat: what the situation asks for
@@ -7224,6 +7295,7 @@ mod tests {
                     playbook: "",
                     selection: None,
                     situation: &[],
+                    understanding: &[],
                     follows: raum_core::doppel::prompt::Follows::default(),
                 })
             };
@@ -7377,6 +7449,7 @@ mod tests {
             playbook: "",
             selection: None,
             situation: &[],
+            understanding: &[],
             follows: raum_core::doppel::prompt::Follows::default(),
         });
         let model = live_model(kind);

@@ -165,6 +165,7 @@ fn unjudged_turns_survive_cursor_skip() {
         playbook: "",
         selection: None,
         situation: &[],
+        understanding: &[],
         follows,
     });
     assert!(prompt.contains("# Finished turns not judged yet"));

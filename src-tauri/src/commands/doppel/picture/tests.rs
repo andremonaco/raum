@@ -141,7 +141,7 @@ fn picture_orders_developer_first_then_due() {
         .blind
         .insert("deployments".into(), "rate limited".into());
     let duties = store.duties(SLUG, DutyFilter::All);
-    let p = picture(SLUG, &ledger, &duties, NOW);
+    let p = picture(SLUG, &ledger, &DoppelConfig::default(), &duties, NOW, 0);
     let ids = |v: &[DutyView]| v.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
     assert_eq!(
         ids(&p.owed),

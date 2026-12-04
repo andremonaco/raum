@@ -116,11 +116,17 @@ impl Ledger {
         }
     }
 
-    /// What doppel learned from the project's own files (never from outside
-    /// text) says it runs somewhere: a deployment, URL, environment or
-    /// service fact. It sets the cadence and may prompt the owner's
-    /// question whether the project is live; it is never a commitment.
+    /// The project's own files (never outside text) say it runs somewhere.
+    /// Once doppel has shown its overview of the project, that is the
+    /// project model's word ([`super::understanding::Understanding::says_deployed`]:
+    /// a verified target); before it, a deployment, URL, environment or
+    /// service fact doppel learned. It sets the cadence and may prompt the
+    /// owner's question whether the project is live; it is never a
+    /// commitment.
     pub fn files_say_deployed(&self) -> bool {
+        if self.understanding.ready() {
+            return self.understanding.says_deployed();
+        }
         self.knowledge.facts.iter().any(|f| {
             f.origin.may_set_situation()
                 && matches!(
@@ -295,6 +301,86 @@ mod tests {
         assert_eq!(worked(&[(50, 8)]).tempo(T0), Tempo::Active);
         // Busy two weeks ago: not.
         assert_eq!(worked(&[(14 * 24, 30)]).tempo(T0), Tempo::Quiet);
+    }
+
+    /// A deploy target the files name, as a study notes it.
+    fn fly_target() -> crate::doppel::understanding::EntryDraft {
+        use crate::doppel::understanding::{Cite, EntryDraft, Part, parse_slot};
+        EntryDraft {
+            slot: parse_slot("deploy.targets").unwrap(),
+            text: "Runs on Fly.io as shop-web".into(),
+            absent: false,
+            cites: vec![Cite::File {
+                path: "fly.toml".into(),
+                line: 1,
+                quote: "app = \"shop-web\"".into(),
+                blob: "b1".into(),
+            }],
+            part: Some(Part {
+                provider: "fly".into(),
+                name: "shop-web".into(),
+                ..Part::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn tempo_reads_the_model_after_the_overview_and_facts_before() {
+        // Before the overview a deploy fact sets the cadence.
+        let mut l = worked(&[(200, 3)]);
+        l.knowledge
+            .learn(
+                "f1".into(),
+                "deploy",
+                "On Fly.io",
+                Origin::ModelFromProject,
+                T0,
+            )
+            .unwrap();
+        assert_eq!(l.tempo(T0), Tempo::Production);
+        // After it only the model counts: no target, quiet.
+        l.understanding.overview.shown_ms = T0 - DAY_MS;
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        l.understanding
+            .add(fly_target(), Origin::ModelFromProject, T0)
+            .unwrap();
+        assert_eq!(l.tempo(T0), Tempo::Production);
+        // A target in a model not shown yet is not read.
+        let mut reading = worked(&[(200, 3)]);
+        reading
+            .understanding
+            .add(fly_target(), Origin::ModelFromProject, T0)
+            .unwrap();
+        assert_eq!(reading.tempo(T0), Tempo::Quiet);
+    }
+
+    #[test]
+    fn files_say_deployed_comes_from_the_model() {
+        let mut l = Ledger::default();
+        l.understanding.overview.shown_ms = T0;
+        // A fact the old way says so; the model does not.
+        l.knowledge
+            .learn(
+                "f1".into(),
+                "url",
+                "https://shop.example",
+                Origin::ModelFromProject,
+                T0,
+            )
+            .unwrap();
+        assert!(!l.files_say_deployed());
+        // A target read in outside text is not the files' word.
+        let mut outside = l.clone();
+        outside
+            .understanding
+            .add(fly_target(), Origin::ModelFromOutsideText, T0)
+            .unwrap();
+        assert!(!outside.files_say_deployed());
+        // One the files show is.
+        l.understanding
+            .add(fly_target(), Origin::ObservedByCode, T0)
+            .unwrap();
+        assert!(l.files_say_deployed());
     }
 
     #[test]

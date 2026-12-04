@@ -636,6 +636,8 @@ pub enum Refusal {
     AlreadyOff,
     /// Not a valid op, or empty.
     Invalid,
+    /// Nothing to note: the text is empty.
+    Empty,
 }
 
 /// Which projects a message, or what it changed, is about.
@@ -869,6 +871,10 @@ pub struct Ledger {
     /// Where the project stands: commitments, focus, what was observed.
     #[serde(skip_serializing_if = "crate::doppel::situation::Situation::is_empty")]
     pub situation: crate::doppel::situation::Situation,
+    /// How the project works, stage by stage (plan 25). Empty until the
+    /// study fills it; an old ledger loads with an empty model.
+    #[serde(skip_serializing_if = "crate::doppel::understanding::Understanding::is_empty")]
+    pub understanding: crate::doppel::understanding::Understanding,
 }
 
 /// A pull request doppel merged by itself.

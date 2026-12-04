@@ -1,12 +1,15 @@
 //! One project's picture (gap 12): what doppel owes there, who acts next,
-//! by when and since when, and what was settled this week. Read by the
-//! project's own settings under doppel; the chat's ⋯ entries **Already
-//! done** and **Not needed** settle a duty through [`doppel_duty_settle`].
+//! by when and since when, and what was settled this week, and where the
+//! project stands (plan 30: [`SituationView`]). Read by the project's own
+//! settings under doppel; the chat's ⋯ entries **Already done** and **Not
+//! needed** settle a duty through [`doppel_duty_settle`].
 
 use std::collections::BTreeMap;
 
+use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, covering};
 use raum_core::doppel::duty::{Evidence, EvidenceSource};
+use raum_core::doppel::situation::{Commitment, Focus, OutsideAuthors, Selection, WorkState};
 use raum_core::doppel::{
     Actor, DoppelStore, Duty, DutyFilter, DutyState, DutyView, Ledger, Origin,
 };
@@ -15,6 +18,8 @@ use tauri::{AppHandle, Runtime, State};
 use tracing::warn;
 
 use super::service::{DoppelService, now_ms};
+use super::{pick, watch};
+use crate::state::AppHandleState;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Settled duties shown in the picture: those of the last week, at most
@@ -34,6 +39,71 @@ pub struct ProjectPicture {
     /// When each watch last answered, and the ones that cannot be read now.
     pub checked_at_ms: BTreeMap<String, u64>,
     pub blind: BTreeMap<String, String>,
+    /// Where the project stands.
+    pub situation: SituationView,
+}
+
+/// Where a project stands, as its settings show it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SituationView {
+    pub commitments: Vec<Commitment>,
+    /// The focus while it lasts (an expired guess is not shown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Focus>,
+    pub state: WorkState,
+    /// People outside the project who opened issues or pull requests; absent
+    /// when none were seen or the count was never read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<OutsideAuthors>,
+    /// What the last inventory pass could not read, and why.
+    pub blind: BTreeMap<String, String>,
+    /// What doppel would pick here on its own now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Selection>,
+    /// What it last picked here on its own, and when.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastSelection {
+    #[serde(flatten)]
+    pub selection: Selection,
+    pub at_ms: u64,
+}
+
+/// Build the view from the ledger: `next` is what the picker ranks first for
+/// this project (`pick::rank`, the project's mutes applied), `last` the
+/// newest run that had a selection.
+pub(super) fn situation_view(
+    ledger: &Ledger,
+    cfg: &DoppelConfig,
+    live_duties: &[String],
+    now_ms: u64,
+    offset_min: i32,
+) -> SituationView {
+    let situation = &ledger.situation;
+    SituationView {
+        commitments: situation.commitments.clone(),
+        focus: situation.live_focus(now_ms).cloned(),
+        state: ledger.work_state(now_ms),
+        outside: situation.inventory.outside.filter(|o| o.people > 0),
+        blind: situation.inventory.blind.clone(),
+        next: pick::understood_only(
+            pick::rank(ledger, cfg, live_duties, now_ms, offset_min),
+            ledger.understanding.ready(),
+        )
+        .into_iter()
+        .next(),
+        last: ledger.runs.iter().rev().find_map(|run| {
+            run.selection.clone().map(|selection| LastSelection {
+                selection,
+                at_ms: run.at_ms,
+            })
+        }),
+    }
 }
 
 /// When what settles a duty was last looked at: for a standing failure,
@@ -59,7 +129,19 @@ pub(super) fn duty_views(duties: &[Duty]) -> Vec<DutyView> {
 
 /// The picture from a ledger and the project's duties (live and lately
 /// settled; anything else in `duties` is left out).
-fn picture(slug: &str, ledger: &Ledger, duties: &[Duty], now: u64) -> ProjectPicture {
+fn picture(
+    slug: &str,
+    ledger: &Ledger,
+    cfg: &DoppelConfig,
+    duties: &[Duty],
+    now: u64,
+    offset_min: i32,
+) -> ProjectPicture {
+    let live_subjects: Vec<String> = duties
+        .iter()
+        .filter(|d| d.state.is_live())
+        .map(|d| d.subject.clone())
+        .collect();
     let mut owed: Vec<&Duty> = duties.iter().filter(|d| d.state.is_live()).collect();
     owed.sort_by(|a, b| {
         (a.next_actor != Actor::Developer)
@@ -100,17 +182,25 @@ fn picture(slug: &str, ledger: &Ledger, duties: &[Duty], now: u64) -> ProjectPic
         settled: settled.into_iter().map(view_of).collect(),
         checked_at_ms: ledger.checked_at_ms.clone(),
         blind: ledger.blind.clone(),
+        situation: situation_view(ledger, cfg, &live_subjects, now, offset_min),
     }
 }
 
-/// What one project owes, who acts next, by when, and what was settled in
-/// the last week.
+/// What one project owes, who acts next, by when, what was settled in the
+/// last week, and where it stands.
 #[tauri::command(async)]
 pub fn doppel_project_picture(
+    state: State<'_, AppHandleState>,
     svc: State<'_, DoppelService>,
     project_slug: String,
 ) -> ProjectPicture {
     let now = now_ms();
+    let cfg = state
+        .config_store
+        .lock()
+        .ok()
+        .map(|store| super::config_for_project(&store, &project_slug))
+        .unwrap_or_default();
     let ledger = svc.ledger(&project_slug);
     let store = svc.store();
     let mut duties = store.duties(&project_slug, DutyFilter::Live);
@@ -118,7 +208,14 @@ pub fn doppel_project_picture(
         &project_slug,
         DutyFilter::ClosedSince(now.saturating_sub(SETTLED_SHOWN_MS)),
     ));
-    picture(&project_slug, &ledger, &duties, now)
+    picture(
+        &project_slug,
+        &ledger,
+        &cfg,
+        &duties,
+        now,
+        watch::local_utc_offset() / 60,
+    )
 }
 
 /// The developer settles a duty from a message's ⋯ menu: `done` (Already
@@ -203,5 +300,7 @@ fn settle(
     }
 }
 
+#[cfg(test)]
+mod situation_tests;
 #[cfg(test)]
 mod tests;
