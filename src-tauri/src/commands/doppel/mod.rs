@@ -12,6 +12,7 @@ pub mod dispatch;
 mod process;
 pub mod reach;
 pub mod service;
+mod situation;
 pub mod watch;
 
 use raum_core::ConfigStore;

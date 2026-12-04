@@ -50,7 +50,7 @@ pub use conversation::{
     ConversationMessage, ConversationRole, read_conversation_from_disk, read_opencode_conversation,
 };
 pub use opencode::discover_opencode_session_id_via_cli;
-pub use sessions::{SessionDigest, SessionLimits, project_sessions};
+pub use sessions::{SessionDigest, SessionLimits, newest_session_ms, project_sessions};
 
 /// Best-effort transcript-file discovery, used by the review brief's
 /// "pointer to the full conversation" line. Returns the absolute path of

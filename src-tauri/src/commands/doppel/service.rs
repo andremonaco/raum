@@ -6540,6 +6540,7 @@ mod tests {
             watch: "ci".into(),
             summary: format!("workflow `{workflow}` is failing on `main`"),
             detail: String::new(),
+            since_ms: 0,
         };
         let mut ledger = Ledger::default();
         let first = watch::WatchReport {

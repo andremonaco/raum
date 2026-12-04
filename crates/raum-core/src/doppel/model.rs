@@ -416,6 +416,10 @@ pub struct Rule {
 pub struct FactState {
     pub digest: String,
     pub first_seen_ms: u64,
+    /// Since when it is the case: the source's own date when it gave one
+    /// (`Fact::since_ms`), else when doppel first saw it. 0 on facts
+    /// stored before the source's date was kept.
+    pub since_ms: u64,
     /// The fact's one-line summary, kept so "no longer the case" can say
     /// what is no longer the case.
     pub summary: String,
@@ -432,6 +436,10 @@ pub struct Fact {
     pub summary: String,
     /// Extra lines: URL, affected package, failing job.
     pub detail: String,
+    /// When the source says it started (a pull request opened, a
+    /// deployment failed), unix ms; 0 when it gave no date. Not part of the
+    /// fact's digest: a date alone is never news.
+    pub since_ms: u64,
 }
 
 impl Fact {
