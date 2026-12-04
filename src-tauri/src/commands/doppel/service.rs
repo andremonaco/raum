@@ -3376,24 +3376,20 @@ impl DoppelService {
             && result
                 .as_deref()
                 .is_ok_and(raum_core::doppel::nothing_warranted);
+        let mut decided = None;
         match &result {
             Ok(_) if nothing => record.outcome = RunOutcome::Nothing,
             Ok(report) => {
                 record.outcome = RunOutcome::Changed;
                 // The full report lives on the card; the thread gets the
-                // gist, so the same wall of text is not shown twice.
-                let said = match &item_id {
-                    Some(_) => {
-                        let gist: String = report.chars().take(280).collect();
-                        if gist.len() < report.len() {
-                            format!("Investigation finished. {gist}… (full report on the card)")
-                        } else {
-                            format!("Investigation finished. {gist}")
-                        }
+                // decision and the gist, in the one message that carries
+                // the decision duty (`duties/decision.rs`).
+                match &item_id {
+                    Some(id) => {
+                        decided = Some(self.record_decision(slug, id, report, now_ms()));
                     }
-                    None => report.clone(),
-                };
-                self.post(slug, ThreadRole::Doppel, &said, item_id.as_deref());
+                    None => self.post(slug, ThreadRole::Doppel, report, None),
+                }
                 if item_id.is_none() {
                     // Ideas become ledger items through the normal triage
                     // path, with its cap and its memory of what was rejected.
@@ -3428,6 +3424,11 @@ impl DoppelService {
             svc.mutate(&owned, |ledger, now| {
                 if let Some((id, report)) = &attach {
                     ledger.set_research(id, report, now);
+                    // A fix it recommends is only marked: the developer
+                    // starts it. "Not a real problem" closes the card.
+                    if let Some(decision) = &decided {
+                        raum_core::doppel::duty::decision::apply(ledger, id, decision, now);
+                    }
                 }
                 // Only an ideas look that worked waits its days.
                 if let Some(ok) = ideas_ok {
@@ -5642,6 +5643,9 @@ async fn execute_in(job: &Job, timeout: Duration) -> Result<(String, Option<Stri
 }
 
 fn emit_changed<R: Runtime>(app: &AppHandle<R>, slug: &str) {
+    // A decision whose card was just acted on stops waiting before the
+    // frontend reads the change.
+    super::duties::decision::settle_now(app, slug);
     if let Err(e) = app.emit(DOPPEL_CHANGED_EVENT, DoppelChanged { project_slug: slug }) {
         warn!(error = %e, "doppel-changed emit failed");
     }

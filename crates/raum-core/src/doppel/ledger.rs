@@ -1077,6 +1077,27 @@ impl Ledger {
         true
     }
 
+    /// An investigation found the item is not a real problem here: retire
+    /// it the way a `retire` does, with the reason as its note. Restorable
+    /// ([`Self::restore`]). Returns whether it was live and is closed now.
+    pub fn close_unfounded(&mut self, id: &str, line: &str, now_ms: u64) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        if !item.status.is_live() {
+            return false;
+        }
+        let line = line.trim().trim_end_matches('.').trim_end();
+        item.status = ItemStatus::Retired;
+        item.snoozed_until_ms = None;
+        item.note = Some(clip(
+            &redact_text(&format!("Investigated: not a real problem. {line}.")),
+            MAX_NOTE_CHARS,
+        ));
+        item.updated_at_ms = now_ms;
+        true
+    }
+
     /// Open items the user has not seen yet — what lights the dot.
     pub fn unseen_count(&self) -> usize {
         self.items

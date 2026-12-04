@@ -1011,7 +1011,10 @@ pub fn build_research_prompt(project_name: &str, project_root: &str, item: &Dopp
     p.push_str(
         "\nInvestigate, do not fix. Establish whether this is real and how much it matters \
 here (is the affected code reachable? is the failure reproducible? what is the smallest safe \
-change?). Report in under 300 words.\n",
+change?).\nReport in under 300 words. End with one line on its own, exactly one of:\n\
+DECISION: fix — <the change to make, in one line>\n\
+DECISION: ask — <one question for the developer that a sentence can answer>\n\
+DECISION: unfounded — <why it is not a real problem here, in one line>\n",
     );
     p
 }
@@ -2498,6 +2501,36 @@ instead of forcing it."
         };
         let p = build_ideas_prompt("raum", "/repo", &ledger);
         assert!(p.contains("- Is CVE-1 reachable?"));
+    }
+
+    #[test]
+    fn research_prompt_asks_for_decision_line() {
+        let item = DoppelItem {
+            title: "Is CVE-1 reachable?".into(),
+            why: "alert opened".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_research_prompt("raum", "/repo", &item);
+        assert!(p.contains("Report in under 300 words. End with one line on its own"));
+        for verdict in ["fix", "ask", "unfounded"] {
+            assert!(p.contains(&format!("\nDECISION: {verdict} — <")), "{p}");
+        }
+        // The last line of the brief is the last option, so nothing follows
+        // the instruction to end with a decision.
+        assert!(
+            p.trim_end().ends_with(
+                "DECISION: unfounded — <why it is not a real problem here, in one line>"
+            )
+        );
+        // What the prompt asks for is what code reads.
+        let report = "It is reachable from the API.\nDECISION: fix — bump the crate to 1.2";
+        assert_eq!(
+            crate::doppel::duty::decision::parse_decision(report),
+            Some((
+                crate::doppel::duty::decision::Verdict::Fix,
+                "bump the crate to 1.2".into()
+            ))
+        );
     }
 
     #[test]

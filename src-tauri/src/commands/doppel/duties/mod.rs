@@ -5,7 +5,9 @@
 //! hear is posted. Free: no model and no budget check.
 
 mod ci;
-mod decision;
+pub(super) mod decision;
+#[cfg(test)]
+mod decision_tests;
 mod fix;
 #[cfg(test)]
 mod fix_tests;
@@ -66,6 +68,7 @@ async fn follow(
         Ok(Seen {
             now_ms: now,
             outcomes,
+            replied: decision::replied(store, slug),
             due_for: due_for(store, slug, &ledger, now),
             ..Seen::default()
         })

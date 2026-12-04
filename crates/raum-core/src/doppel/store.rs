@@ -512,6 +512,29 @@ impl DoppelStore {
         serde_json::from_str(&body).ok()
     }
 
+    /// The rows that answer message `seq` (their `reply_to`), any role,
+    /// oldest first. Unparsable rows are skipped.
+    pub fn answers_to(&self, slug: &str, seq: u64) -> Vec<ThreadMessage> {
+        let Ok(seq) = i64::try_from(seq) else {
+            return Vec::new();
+        };
+        self.read_or_empty(slug, |conn| {
+            let bodies: Vec<Option<String>> = conn
+                .prepare_cached(
+                    "SELECT body FROM thread WHERE project = ?1 AND reply_to = ?2 ORDER BY seq, id",
+                )?
+                .query_map(params![slug, seq], |r| {
+                    Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(bodies
+                .into_iter()
+                .flatten()
+                .filter_map(|b| serde_json::from_str(&b).ok())
+                .collect())
+        })
+    }
+
     /// Write one chat turn: the ledger as it changed, the rows it posts and
     /// the effects of the developer's message, each effect linked to the row
     /// that reports it — all in one transaction, so a restart can never
