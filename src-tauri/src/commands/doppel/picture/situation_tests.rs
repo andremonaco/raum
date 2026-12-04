@@ -64,6 +64,9 @@ fn picture_has_situation_and_next() {
         ..RunRecord::default()
     });
     let cfg = DoppelConfig::default();
+    // Before the project's overview only due work would start: nothing next.
+    assert_eq!(situation_view(&ledger, &cfg, &[], NOW, 0).next, None);
+    ledger.understanding.overview.shown_ms = NOW - 2 * DAY_MS;
     let view = situation_view(&ledger, &cfg, &[], NOW, 0);
 
     assert_eq!(view.commitments.len(), 1);

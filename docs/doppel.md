@@ -103,6 +103,12 @@ day's looks (at least three) go to work picked this way, one at a time across
 all projects, and something a look was already shown is not picked again for
 a week.
 
+doppel understands a project before it does anything of its own there. Until
+it has shown you its first overview of the project, it picks only work that
+is due, and no look starts an investigation, a fix or a health check on its
+own: it recommends them instead. Looks that something new started, chat
+turns and your clicks work as before.
+
 ### How often it checks
 
 There are no fixed weekly timers. doppel reads a project's **tempo** from what

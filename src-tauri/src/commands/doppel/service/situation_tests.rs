@@ -185,18 +185,25 @@ fn shown_facts_are_not_reelected_for_seven_days() {
 
 #[test]
 fn guess_run_never_auto_researches() {
-    // Allowed on its own, from a look on nothing outside: it runs.
-    assert!(runs_on_its_own(Autonomy::Auto, false, false));
+    // Allowed on its own, from a look on nothing outside, after the
+    // project's overview: it runs.
+    assert!(runs_on_its_own(Autonomy::Auto, false, false, true));
     // Started for a guess: never on its own; it recommends instead.
-    assert!(!runs_on_its_own(Autonomy::Auto, false, true));
+    assert!(!runs_on_its_own(Autonomy::Auto, false, true, true));
     let (outside_input, guess) = (false, true);
     assert!(recommends(Autonomy::Auto, outside_input || guess));
     // Outside text holds it back the same way.
-    assert!(!runs_on_its_own(Autonomy::Auto, true, false));
+    assert!(!runs_on_its_own(Autonomy::Auto, true, false, true));
+    // Before the overview (not understood yet) the same: it recommends.
+    assert!(!runs_on_its_own(Autonomy::Auto, false, false, false));
+    let understood = false;
+    assert!(recommends(Autonomy::Auto, outside_input || !understood));
     // On ask (the default) nothing runs either way.
     for guess in [false, true] {
-        assert!(!runs_on_its_own(Autonomy::Ask, false, guess));
-        assert!(!runs_on_its_own(Autonomy::Off, false, guess));
+        for understood in [false, true] {
+            assert!(!runs_on_its_own(Autonomy::Ask, false, guess, understood));
+            assert!(!runs_on_its_own(Autonomy::Off, false, guess, understood));
+        }
     }
     assert!(!recommends(Autonomy::Off, true));
     assert!(!raum_core::doppel::select::may_start_on_its_own(Some(

@@ -3171,15 +3171,21 @@ impl DoppelService {
             id: run_id.clone(),
             ..RunRecord::default()
         };
-        // A look that read outside text, or was started for a guessed
-        // focus, starts nothing on its own: it recommends.
-        let held = plan.outside_input || plan.guess;
+        // A look that read outside text, was started for a guessed focus,
+        // or runs before the project's overview starts nothing on its own:
+        // it recommends.
+        let held = plan.outside_input || plan.guess || !plan.understood;
         let applying = Applying {
             max_open: plan.max_open,
             allow_rules: chat.is_some(),
             // A probe proposed by a look that read outside text waits for
             // the user even when probes are otherwise run unasked.
-            observe_auto: runs_on_its_own(plan.observe, plan.outside_input, plan.guess),
+            observe_auto: runs_on_its_own(
+                plan.observe,
+                plan.outside_input,
+                plan.guess,
+                plan.understood,
+            ),
             outside_input: plan.outside_input,
             // A look may claim an item only for a session that exists.
             live_sessions: plan.live_sessions.clone(),
@@ -3254,7 +3260,12 @@ impl DoppelService {
         if let Some(escalation) = outcome.escalation {
             match escalation.mode {
                 EscalationMode::Research
-                    if runs_on_its_own(plan.research, plan.outside_input, plan.guess) =>
+                    if runs_on_its_own(
+                        plan.research,
+                        plan.outside_input,
+                        plan.guess,
+                        plan.understood,
+                    ) =>
                 {
                     let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
                     tauri::async_runtime::spawn(async move {
@@ -3265,8 +3276,12 @@ impl DoppelService {
                     });
                 }
                 EscalationMode::Fix
-                    if runs_on_its_own(plan.fix, plan.outside_input, plan.guess)
-                        && self.may_auto_fix(slug, &escalation.item_id) =>
+                    if runs_on_its_own(
+                        plan.fix,
+                        plan.outside_input,
+                        plan.guess,
+                        plan.understood,
+                    ) && self.may_auto_fix(slug, &escalation.item_id) =>
                 {
                     super::dispatch::spawn_auto_fix(app, slug, &escalation.item_id);
                 }
@@ -3691,6 +3706,7 @@ impl DoppelService {
             shown_subjects: shown_subjects(&ledger, shown().filter_map(|e| e.key.as_deref())),
             elective: selection.is_some(),
             guess: selection.as_ref().is_some_and(|s| s.guess),
+            understood: ledger.understanding.ready(),
             selection,
             // Built-ins by the registry; a custom watch unless the user vouched
             // for it in their own config; a routine from `.raum.toml`.
@@ -4129,6 +4145,9 @@ struct RunPlan {
     /// It was started for a guessed focus: nothing starts on its own from
     /// it (`select::may_start_on_its_own`).
     guess: bool,
+    /// The project's overview was shown (`Understanding::ready`). Before
+    /// it, nothing starts on its own from a run (plan 25 §3.13).
+    understood: bool,
     research: Autonomy,
     fix: Autonomy,
     observe: Autonomy,
@@ -4149,10 +4168,10 @@ fn shown_subjects<'a>(ledger: &Ledger, keys: impl Iterator<Item = &'a str>) -> V
 }
 
 /// Whether an escalation at `autonomy` starts by itself: only when allowed
-/// on its own, from a look that read no outside text and was not started
-/// for a guessed focus.
-fn runs_on_its_own(autonomy: Autonomy, outside_input: bool, guess: bool) -> bool {
-    autonomy == Autonomy::Auto && !outside_input && !guess
+/// on its own, from a look that read no outside text, was not started for a
+/// guessed focus, and runs after the project's overview (`understood`).
+fn runs_on_its_own(autonomy: Autonomy, outside_input: bool, guess: bool, understood: bool) -> bool {
+    autonomy == Autonomy::Auto && !outside_input && !guess && understood
 }
 
 /// What applying a triage run to the ledger needs, taken from its plan.

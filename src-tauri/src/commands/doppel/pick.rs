@@ -17,7 +17,7 @@ use raum_core::doppel::select::{
     self, LookCheck, ProjectRanking, SelectInput, elective_cap, look_allowed, pick_order,
 };
 use raum_core::doppel::situation::Action;
-use raum_core::doppel::{Ledger, Pace, Selection, budget_share};
+use raum_core::doppel::{Ledger, Pace, Rung, Selection, budget_share};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info};
 
@@ -168,6 +168,16 @@ pub(super) fn rank(
     })
 }
 
+/// doppel understands a project first (plan 25 §3.13): until its overview
+/// was shown (`Understanding::ready`) only due work stays, so no elective
+/// look and no duty step starts there.
+pub(super) fn understood_only(ranked: Vec<Selection>, ready: bool) -> Vec<Selection> {
+    if ready {
+        return ranked;
+    }
+    ranked.into_iter().filter(|s| s.rung == Rung::Due).collect()
+}
+
 /// Rank every project and choose the one entry to start, if any.
 fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, Selection)> {
     let projects = svc.active_projects(app);
@@ -188,7 +198,10 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
     let ranked: Vec<Vec<Selection>> = ledgers
         .iter()
         .map(|(slug, cfg, ledger)| {
-            rank(ledger, cfg, &svc.live_duty_subjects(slug), now, offset_min)
+            understood_only(
+                rank(ledger, cfg, &svc.live_duty_subjects(slug), now, offset_min),
+                ledger.understanding.ready(),
+            )
         })
         .collect();
     if ranked.iter().all(Vec::is_empty) {
@@ -267,9 +280,9 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
 
 #[cfg(test)]
 mod tests {
+    use raum_core::doppel::Situation;
     use raum_core::doppel::WorkKind;
     use raum_core::doppel::select::{Candidate, Signal, SignalKind, rank_work};
-    use raum_core::doppel::{Rung, Situation};
 
     use super::*;
 
@@ -402,6 +415,65 @@ mod tests {
         let chosen = walk(order, |_, _| true, |_, _, _| false).unwrap();
         assert_eq!(chosen.0, "beta");
         assert_eq!(chosen.1.action, Action::Look);
+    }
+
+    #[test]
+    fn picker_waits_for_the_overview() {
+        let duty = |id: &str, rung: Rung| Candidate {
+            duty_id: id.into(),
+            rung,
+            kind: WorkKind::Maintain,
+            reason: format!("duty {id} is open"),
+            because: format!("duty {id} is open"),
+            due_ms: None,
+            since_ms: NOW - 2 * DAY_MS,
+        };
+        let ranked = rank_work(&SelectInput {
+            now_ms: NOW,
+            utc_offset_minutes: 0,
+            duties: &[duty("d1", Rung::Commitment), duty("due", Rung::Due)],
+            live_duty_subjects: &[],
+            situation: &Situation::default(),
+            signals: &[Signal {
+                key: "pull_requests:review:41".into(),
+                kind: SignalKind::ReviewWaiting,
+                since_ms: NOW - 2 * DAY_MS,
+                dated_by_source: true,
+                digest: "d41".into(),
+                label: "#41".into(),
+            }],
+            owner_focus_gap_ms: DAY_MS,
+        });
+        assert!(
+            ranked
+                .iter()
+                .any(|s| s.rung == Rung::Demand && s.action == Action::Look)
+        );
+        assert_eq!(ranked.len(), 3);
+
+        // Before the overview: the demand look and the duty step are
+        // dropped; the due one stays.
+        let waiting = understood_only(ranked.clone(), false);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].rung, Rung::Due);
+        assert_eq!(
+            waiting[0].action,
+            Action::DutyStep {
+                duty_id: "due".into()
+            }
+        );
+        let order = pick_order(&[ProjectRanking {
+            slug: "alpha",
+            ranked: &waiting,
+            last_elective_ms: 0,
+        }]);
+        let chosen = walk(order, |_, _| true, |_, _, _| true).unwrap();
+        assert_eq!(chosen.1.subject, "duty:due");
+        // Nothing due: nothing at all.
+        assert!(understood_only(vec![look("a", Rung::Focus)], false).is_empty());
+
+        // After it, everything ranked stays, in order.
+        assert_eq!(understood_only(ranked.clone(), true), ranked);
     }
 
     #[test]

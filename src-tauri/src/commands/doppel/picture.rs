@@ -91,9 +91,12 @@ pub(super) fn situation_view(
         state: ledger.work_state(now_ms),
         outside: situation.inventory.outside.filter(|o| o.people > 0),
         blind: situation.inventory.blind.clone(),
-        next: pick::rank(ledger, cfg, live_duties, now_ms, offset_min)
-            .into_iter()
-            .next(),
+        next: pick::understood_only(
+            pick::rank(ledger, cfg, live_duties, now_ms, offset_min),
+            ledger.understanding.ready(),
+        )
+        .into_iter()
+        .next(),
         last: ledger.runs.iter().rev().find_map(|run| {
             run.selection.clone().map(|selection| LastSelection {
                 selection,
