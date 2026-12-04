@@ -313,6 +313,45 @@ describe("<DoppelProjectKnowledge> setup", () => {
     expect(called("doppel_knowledge_forget")).toEqual([{ projectSlug: "p", id: "f1f1f1" }]);
   });
 
+  it("marks a fact read in outside text as unverified, and only that one", () => {
+    setup(
+      view({
+        knowledge: {
+          facts: [
+            {
+              id: "f1f1f1",
+              topic: "deploy",
+              text: "Runs on Fly.io",
+              atMs: 1,
+              origin: "model_from_outside_text",
+            },
+            {
+              id: "f2f2f2",
+              topic: "deploy",
+              text: "Deploys from main",
+              atMs: 2,
+              origin: "unknown",
+            },
+            { id: "f3f3f3", topic: "deploy", text: "Uses Postgres", atMs: 3 },
+          ],
+          probes: [],
+          lastStudyMs: 0,
+        },
+      }),
+    );
+    const facts = screen.getAllByTestId("doppel-fact");
+    const mark = within(facts[0]!).getByTestId("doppel-fact-unverified");
+    expect(mark.textContent).toBe("(unverified)");
+    expect(mark.getAttribute("title")).toBe(
+      "Read in text anyone can write. It does not change how doppel works here.",
+    );
+    expect(facts[0]!.textContent).toContain("Runs on Fly.io (unverified)");
+    expect(within(facts[1]!).queryByTestId("doppel-fact-unverified")).toBeNull();
+    expect(within(facts[2]!).queryByTestId("doppel-fact-unverified")).toBeNull();
+    // Still forgotten by the same button.
+    expect(screen.getByLabelText("Forget: Runs on Fly.io")).toBeTruthy();
+  });
+
   it("says so when a fact could not be forgotten", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
       if (cmd === "doppel_knowledge_forget") throw "ledger is locked";

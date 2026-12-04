@@ -113,7 +113,19 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
                     <For each={shownFacts()}>
                       {(f) => (
                         <li class="flex items-start gap-1" data-testid="doppel-fact">
-                          <span class="min-w-0 flex-1 break-words">{f.text}</span>
+                          <span class="min-w-0 flex-1 break-words">
+                            {f.text}
+                            <Show when={f.origin === "model_from_outside_text"}>
+                              {" "}
+                              <span
+                                class="text-muted-foreground/70"
+                                title="Read in text anyone can write. It does not change how doppel works here."
+                                data-testid="doppel-fact-unverified"
+                              >
+                                (unverified)
+                              </span>
+                            </Show>
+                          </span>
                           <button
                             type="button"
                             class={QUIET_BUTTON}

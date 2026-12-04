@@ -17,6 +17,7 @@ use super::model::{
     FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Reported, Response, Rule,
     RunRecord,
 };
+use super::origin::Origin;
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -205,12 +206,15 @@ impl Ledger {
                 }
                 "know" => {
                     let id = self.fresh_id(op.note.as_deref().unwrap_or_default(), now_ms);
+                    // What a run that read outside text learns is marked so:
+                    // it never sets the project's tempo.
                     let ok = self
                         .knowledge
                         .learn(
                             id,
                             op.kind.as_deref().unwrap_or_default(),
                             op.note.as_deref().unwrap_or_default(),
+                            Origin::of_run(limits.outside_input),
                             now_ms,
                         )
                         .is_some();
@@ -218,7 +222,10 @@ impl Ledger {
                     ok
                 }
                 "lesson" if limits.allow_lessons => {
-                    let text = clip(op.note.as_deref().unwrap_or_default(), MAX_LESSON_CHARS);
+                    let text = clip(
+                        &redact_text(op.note.as_deref().unwrap_or_default()),
+                        MAX_LESSON_CHARS,
+                    );
                     let ok = self.write_lesson(
                         op.id.as_deref(),
                         op.kind.as_deref().unwrap_or_default(),
@@ -239,11 +246,14 @@ impl Ledger {
                     report.lessons += u32::from(ok);
                     ok
                 }
+                // Facts only, and never the developer's: a probe, or a fact
+                // they added, goes only when they remove it.
                 "forget" => {
+                    let by = Origin::of_run(limits.outside_input);
                     let ok = op
                         .id
                         .as_deref()
-                        .is_some_and(|id| self.knowledge.forget(id.trim()));
+                        .is_some_and(|id| self.knowledge.forget_fact(id.trim(), by).is_ok());
                     report.knowledge += u32::from(ok);
                     ok
                 }
@@ -480,11 +490,13 @@ impl Ledger {
         Some(id)
     }
 
-    /// Add a standing instruction. `watch`, when it names a source (a
-    /// built-in watch, a custom watch or a routine), switches it off. Returns the rule id; `None` for empty text,
-    /// a duplicate, or a full rule list.
+    /// Add a standing instruction the developer gave in the chat. `watch`,
+    /// when it names a source (a built-in watch, a custom watch or a
+    /// routine), switches it off. Returns the rule id; `None` for empty
+    /// text, a duplicate, or a full rule list. Credentials in the text are
+    /// redacted before it is stored.
     pub fn add_rule(&mut self, text: &str, watch: Option<&str>, now_ms: u64) -> Option<String> {
-        let text = clip(text, MAX_RULE_CHARS);
+        let text = clip(&redact_text(text), MAX_RULE_CHARS);
         let key = title_key(&text);
         if text.is_empty()
             || self.rules.len() >= MAX_RULES
@@ -499,6 +511,7 @@ impl Ledger {
             watch: non_empty(watch).filter(|w| super::sources::is_source_id(w)),
             created_at_ms: now_ms,
             learned: false,
+            origin: Origin::DeveloperTyped,
         });
         Some(id)
     }
@@ -508,7 +521,8 @@ impl Ledger {
     /// reword or drop one first, so the list stays a short, current picture
     /// instead of an ever-growing log.
     fn write_lesson(&mut self, id: Option<&str>, kind: &str, text: &str, now_ms: u64) -> bool {
-        let text = text.trim();
+        let text = redact_text(text.trim());
+        let text = text.as_str();
         if text.is_empty() {
             return false;
         }
@@ -543,6 +557,7 @@ impl Ledger {
             kind: kind.to_string(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            origin: Origin::ModelFromProject,
         });
         true
     }
@@ -758,6 +773,7 @@ impl Ledger {
                 watch: Some(category.to_string()),
                 created_at_ms: now_ms,
                 learned: true,
+                origin: Origin::ObservedByCode,
             };
             self.rules.push(rule.clone());
             learned.push(rule);
@@ -2063,6 +2079,168 @@ mod tests {
         assert_eq!(l.responses("pull_requests", 21), (0, 0));
     }
 
+    fn know(topic: &str, text: &str) -> DoppelOp {
+        DoppelOp {
+            op: "know".into(),
+            kind: Some(topic.into()),
+            note: Some(text.into()),
+            ..DoppelOp::default()
+        }
+    }
+
+    fn forget(id: &str) -> DoppelOp {
+        DoppelOp {
+            op: "forget".into(),
+            id: Some(id.into()),
+            ..DoppelOp::default()
+        }
+    }
+
+    const OUTSIDE: LedgerLimits<'static> = LedgerLimits {
+        max_open: 5,
+        allow_rules: false,
+        observe_auto: false,
+        allow_lessons: false,
+        outside_input: true,
+        live_sessions: &[],
+    };
+
+    #[test]
+    fn forget_op_cannot_remove_a_probe() {
+        let mut l = Ledger::default();
+        l.knowledge.propose_probe(
+            "p1".into(),
+            "fly status -a web",
+            "",
+            ProbeStatus::Allowed,
+            1,
+        );
+        let r = l.apply_ops(&one(forget("p1")), LedgerLimits::default(), 2);
+        assert_eq!(l.knowledge.allowed_probes().count(), 1);
+        assert_eq!((r.knowledge, r.rejected), (0, 1));
+        assert!(!r.changed());
+    }
+
+    #[test]
+    fn forget_op_cannot_remove_what_the_developer_added() {
+        let mut l = Ledger::default();
+        l.knowledge.learn(
+            "f1".into(),
+            "deploy",
+            "On Fly.io",
+            Origin::DeveloperTyped,
+            1,
+        );
+        l.knowledge.learn(
+            "f2".into(),
+            "deploy",
+            "Uses Postgres",
+            Origin::ModelFromProject,
+            1,
+        );
+        let ops = DoppelOps {
+            ops: vec![forget("f1"), forget("f2")],
+            ..DoppelOps::default()
+        };
+        // Not a study, a look, or a chat turn: none of them.
+        let chat = LedgerLimits {
+            allow_rules: true,
+            ..LedgerLimits::default()
+        };
+        let r = l.apply_ops(&ops, chat, 2);
+        assert_eq!((r.knowledge, r.rejected), (1, 1));
+        let ids: Vec<&str> = l.knowledge.facts.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["f1"]);
+    }
+
+    #[test]
+    fn an_outside_run_may_forget_only_outside_facts() {
+        let mut l = Ledger::default();
+        for (id, origin) in [
+            ("proj", Origin::ModelFromProject),
+            ("old", Origin::Unknown),
+            ("out", Origin::ModelFromOutsideText),
+        ] {
+            l.knowledge
+                .learn(id.into(), "deploy", &format!("fact {id}"), origin, 1);
+        }
+        let ops = DoppelOps {
+            ops: vec![forget("proj"), forget("old"), forget("out")],
+            ..DoppelOps::default()
+        };
+        let r = l.apply_ops(&ops, OUTSIDE, 2);
+        assert_eq!((r.knowledge, r.rejected), (1, 2));
+        let ids: Vec<&str> = l.knowledge.facts.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["proj", "old"]);
+        // A run that read only the project may forget the older one.
+        let r = l.apply_ops(&one(forget("old")), LedgerLimits::default(), 3);
+        assert_eq!(r.knowledge, 1);
+    }
+
+    #[test]
+    fn know_from_an_outside_run_is_marked_outside() {
+        let mut l = Ledger::default();
+        l.apply_ops(&one(know("url", "Runs at https://a.example")), OUTSIDE, 1);
+        l.apply_ops(
+            &one(know("stack", "Built with Rust")),
+            LedgerLimits::default(),
+            2,
+        );
+        let origins: Vec<Origin> = l.knowledge.facts.iter().map(|f| f.origin).collect();
+        assert_eq!(
+            origins,
+            [Origin::ModelFromOutsideText, Origin::ModelFromProject]
+        );
+    }
+
+    #[test]
+    fn rules_and_lessons_are_redacted_and_carry_their_origin() {
+        let key = "sk-ant-api03-abcdefghijklmnop1234";
+        let mut l = Ledger::default();
+        let chat = LedgerLimits {
+            allow_rules: true,
+            ..LedgerLimits::default()
+        };
+        let rule = DoppelOp {
+            op: "rule".into(),
+            note: Some(format!("Never print the key {key}")),
+            ..DoppelOp::default()
+        };
+        assert_eq!(l.apply_ops(&one(rule), chat, 1).rules, 1);
+        assert!(!l.rules[0].text.contains(key), "{}", l.rules[0].text);
+        assert_eq!(l.rules[0].origin, Origin::DeveloperTyped);
+
+        let lesson = DoppelOp {
+            op: "lesson".into(),
+            kind: Some("habit".into()),
+            note: Some(format!("Pastes keys like {key} into prompts")),
+            ..DoppelOp::default()
+        };
+        let reflecting = LedgerLimits {
+            allow_lessons: true,
+            ..LedgerLimits::default()
+        };
+        let r = l.apply_ops(&one(lesson), reflecting, 2);
+        assert!(!l.lessons[0].text.contains(key), "{}", l.lessons[0].text);
+        assert!(r.learned.iter().all(|t| !t.contains(key)));
+        assert_eq!(l.lessons[0].origin, Origin::ModelFromProject);
+
+        // What doppel learned itself is raum's own observation.
+        let mut quiet = Ledger::default();
+        for n in 0..LEARN_REJECTED {
+            quiet.items.push(DoppelItem {
+                id: format!("i{n}"),
+                watch: Some(crate::doppel::WATCH_ISSUES.into()),
+                status: ItemStatus::Dismissed,
+                updated_at_ms: 10,
+                ..DoppelItem::default()
+            });
+        }
+        let learned = quiet.learn(20);
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].origin, Origin::ObservedByCode);
+    }
+
     #[test]
     fn lessons_are_written_only_by_a_run_allowed_to_and_stay_few() {
         let lesson = |id: Option<&str>, text: &str| DoppelOp {
@@ -2427,6 +2605,7 @@ mod tests {
             watch: Some("ideas".into()),
             created_at_ms: 1000,
             learned: true,
+            origin: Origin::ObservedByCode,
         };
         let chosen = Rule {
             id: "r2".into(),

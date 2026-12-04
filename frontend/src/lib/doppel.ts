@@ -251,6 +251,14 @@ export interface DoppelFact {
   topic: string;
   text: string;
   atMs: number;
+  /** Who stands behind it (`doppel/origin.rs`). Missing from older builds. */
+  origin?:
+    | "developer_typed"
+    | "developer_click"
+    | "observed_by_code"
+    | "model_from_project"
+    | "model_from_outside_text"
+    | "unknown";
 }
 
 export type DoppelProbeStatus = "proposed" | "allowed" | "denied";

@@ -1718,6 +1718,7 @@ mod tests {
     fn hydration_progress_round_trips_with_the_knowledge() {
         use crate::doppel::hydrate::{Hydration, HydrationPhase, HydrationState};
         use crate::doppel::knowledge::Knowledge;
+        use crate::doppel::origin::Origin;
         let dir = tempfile::tempdir().unwrap();
         let store = DoppelStore::new(dir.path());
         let mut ledger = Ledger {
@@ -1736,9 +1737,13 @@ mod tests {
             },
             ..Ledger::default()
         };
-        ledger
-            .knowledge
-            .learn("f1".into(), "deploy", "Deployed to Fly.io", 41);
+        ledger.knowledge.learn(
+            "f1".into(),
+            "deploy",
+            "Deployed to Fly.io",
+            Origin::ModelFromProject,
+            41,
+        );
         store.save_ledger("p", &ledger).unwrap();
         assert_eq!(store.load_ledger("p"), ledger);
 

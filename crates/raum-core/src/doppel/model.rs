@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::origin::{PromptAuthor, prompt_author};
+use super::origin::{Origin, PromptAuthor, prompt_author};
 use super::receipt::Effect;
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
@@ -399,6 +399,9 @@ pub struct Rule {
     /// unanswered. Shown as such; removing it resets what it learned.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub learned: bool,
+    /// Who stands behind it: the developer (a chat `rule` op), or raum's
+    /// own learning (`observed_by_code`). `unknown` on rules from before.
+    pub origin: Origin,
 }
 
 /// What a watch last reported under one key, so a heartbeat only journals
@@ -730,6 +733,8 @@ pub struct Lesson {
     pub kind: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// Who stands behind it: the reflection run (`model_from_project`).
+    pub origin: Origin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

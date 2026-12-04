@@ -21,6 +21,7 @@ use super::model::{
     DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Response, ThreadMessage, ThreadRole,
     redact_fact_key,
 };
+use super::origin::Origin;
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -659,7 +660,15 @@ pub(crate) fn render_knowledge(p: &mut String, k: &Knowledge, budget: usize, fir
         ));
     }
     for fact in facts {
-        lines.push(format!("- [{}] ({}) {}", fact.id, fact.topic, fact.text));
+        let unverified = if fact.origin == Origin::ModelFromOutsideText {
+            " — from outside text, unverified"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- [{}] ({}) {}{unverified}",
+            fact.id, fact.topic, fact.text
+        ));
     }
     let header = "# What you know about this project\n";
     let mut used = header.chars().count();
@@ -989,6 +998,29 @@ mod tests {
     use super::*;
     use crate::doppel::model::{DismissReason, DoppelOps, Rule};
 
+    #[test]
+    fn outside_facts_are_marked_unverified() {
+        let mut k = Knowledge::default();
+        let outside = Origin::ModelFromOutsideText;
+        k.learn("f1".into(), "url", "Runs at https://a.example", outside, 1);
+        k.learn(
+            "f2".into(),
+            "stack",
+            "Built with Rust",
+            Origin::ModelFromProject,
+            1,
+        );
+        k.learn("f3".into(), "deploy", "On Fly.io", Origin::Unknown, 1);
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &[]);
+        assert!(
+            p.contains("- [f1] (url) Runs at https://a.example — from outside text, unverified"),
+            "{p}"
+        );
+        assert!(p.contains("- [f2] (stack) Built with Rust\n"), "{p}");
+        assert!(!p.contains("On Fly.io — from outside"), "{p}");
+    }
+
     fn ctx<'a>(
         ledger: &'a Ledger,
         sessions: &'a [ActiveSession],
@@ -1120,6 +1152,7 @@ mod tests {
                 watch: Some("dependabot_prs".into()),
                 created_at_ms: 1,
                 learned: false,
+                origin: Origin::DeveloperTyped,
             }],
             ..Ledger::default()
         };
@@ -1231,6 +1264,7 @@ mod tests {
                     topic: "deploy".into(),
                     text: "Deployed to Fly.io as raum-web".into(),
                     at_ms: 1,
+                    origin: Origin::ModelFromProject,
                 }],
                 probes: vec![
                     Probe {
@@ -1267,6 +1301,7 @@ mod tests {
             topic: topic.into(),
             text: format!("{topic} fact number {n} {}", "x".repeat(150)),
             at_ms: u64::try_from(n).unwrap(),
+            origin: Origin::ModelFromProject,
         };
         // History learned first, operations last: order of learning does
         // not decide what survives the cut.
@@ -1357,13 +1392,18 @@ mod tests {
         assert!(p.contains("AT MOST ONE `add`"));
         // What the project is built with, yes; where it runs, no.
         let mut knows = Ledger::default();
-        knows
-            .knowledge
-            .learn("f1".into(), "stack", "Built with Solid.js", 1);
+        knows.knowledge.learn(
+            "f1".into(),
+            "stack",
+            "Built with Solid.js",
+            Origin::Unknown,
+            1,
+        );
         knows.knowledge.learn(
             "f2".into(),
             "url",
             "Admin panel at https://admin.internal.example",
+            Origin::Unknown,
             1,
         );
         let p = build_scout_prompt("raum", "/repo", &knows, &dep, 3, "");

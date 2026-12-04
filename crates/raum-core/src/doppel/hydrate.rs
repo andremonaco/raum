@@ -1580,6 +1580,7 @@ mod tests {
 
     use super::*;
     use crate::doppel::knowledge::ops_commands;
+    use crate::doppel::origin::Origin;
     use crate::review::transcript::{SessionLimits, project_sessions};
 
     const NOW: u64 = 1_780_000_000_000;
@@ -2187,12 +2188,20 @@ mod tests {
     #[test]
     fn each_pass_states_its_topics_shows_what_is_known_and_ends_with_the_contract() {
         let mut ledger = Ledger::default();
-        ledger
-            .knowledge
-            .learn("f1".into(), "deploy", "Deployed to Fly.io as shop-web", 1);
-        ledger
-            .knowledge
-            .learn("f2".into(), "history", "Added a checkout page", 1);
+        ledger.knowledge.learn(
+            "f1".into(),
+            "deploy",
+            "Deployed to Fly.io as shop-web",
+            Origin::ModelFromProject,
+            1,
+        );
+        ledger.knowledge.learn(
+            "f2".into(),
+            "history",
+            "Added a checkout page",
+            Origin::ModelFromProject,
+            1,
+        );
         let reading = ProjectReading {
             manifests: vec!["Cargo.toml".into(), "frontend/package.json".into()],
             ..ProjectReading::default()

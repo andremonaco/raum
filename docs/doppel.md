@@ -58,7 +58,7 @@ it already sees and lets everything else follow:
 | Tempo        | When                                             | What doppel does | How often it speaks |
 | ------------ | ------------------------------------------------ | ---------------- | ------------------- |
 | active       | sessions ran in the last day and a half, or six or more turns in the last few days | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
-| production   | quiet, but doppel knows it is deployed (a deployment fact, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
+| production   | quiet, but doppel knows it is deployed (a deployment fact from the project or from you, not one read in an issue or a web page, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
 | quiet        | quiet and not known to be deployed               | Only security alerts and pull requests waiting on you | at most once a day |
 
 Tempo also sets how often the watches are polled (the configured heartbeat,
@@ -437,6 +437,11 @@ a weekly refresh only speaks when it learned something new. doppel also
 picks facts up from ordinary looks and from what you tell it in the thread.
 You can add a fact by hand, and forget any of them.
 
+A fact read in text anyone can write (an issue, a pull request, a web page)
+is kept marked as unverified and never makes doppel treat the project as
+running in production. doppel itself only forgets facts it learned; a probe,
+or a fact you added, goes only when you remove it.
+
 ## Observing the running system
 
 From what it knows, doppel proposes **probes**: single read-only commands such
@@ -492,8 +497,9 @@ way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
 gets, and probe and custom watch output (which also loses whole lines that
-name a credential). What you write stays as you wrote it in the thread
-itself.
+name a credential). The thread keeps what you and doppel write with any
+credential replaced by `[redacted]`; long opaque words such as a full commit
+hash go too.
 
 **Credential files are not read.** Files that hold credentials by
 convention — `.env` and `.env.*` (not `.env.example`, `.sample` or
@@ -1092,8 +1098,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   plain files read and writes fail, and `codex debug prompt-input` renders a
   look's session read-only with the deny list over a config that asks for
   `danger-full-access`. Rerun them after a Codex update.
-- What a run writes back — a card, a reply, an investigation report — is
-  kept as the model wrote it; only the facts it writes down are redacted.
+- An investigation report is kept on its card as the model wrote it. Cards,
+  the thread and the facts doppel writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - doppel does not run while raum is closed.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.
