@@ -482,6 +482,13 @@ impl DoppelService {
         changed
     }
 
+    /// The store, for the duty engine (`super::duties`). A duty row is
+    /// written in its own transaction, so it is used without the io lock,
+    /// and inside a `mutate` closure as well.
+    pub(super) fn store(&self) -> &DoppelStore {
+        &self.store
+    }
+
     fn append_journal(&self, slug: &str, entry: JournalEntry) {
         let _io = self.inner.io.lock();
         if let Err(e) = self.store.append_journal(slug, entry) {
@@ -1709,6 +1716,7 @@ impl DoppelService {
         // Operate: run the probes the user allowed and tell triage when the
         // running system looks different from last time.
         let mut observed = false;
+        let probes_from = now_ms();
         if cfg.observe != Autonomy::Off && !muted(WATCH_OPERATIONS) {
             let probes = self.probes_to_run(slug);
             // Shown only while allowed probes run.
@@ -1722,6 +1730,16 @@ impl DoppelService {
                 observed |= self.observe_probe(slug, root, &probe).await;
             }
         }
+        // What doppel follows, from what this beat's watches and the probes
+        // that ran answered.
+        let probe_exits: Vec<(String, Option<i32>)> = self
+            .ledger(slug)
+            .knowledge
+            .runnable_probes()
+            .filter(|p| p.last_run_ms >= probes_from)
+            .map(|p| (p.id.clone(), p.last_exit))
+            .collect();
+        super::duties::after_beat(self, app, slug, root, cfg, &report, &probe_exits).await;
 
         // Polled: a look the user asked for meanwhile goes ahead now rather
         // than after the upkeep below (scouts alone can take minutes).
@@ -4740,7 +4758,7 @@ fn last_developer_activity(sessions: &[TrackedSession], ledger: &Ledger, slug: &
 /// in the settings or by a standing instruction. Every watch runs at every
 /// tempo; a quiet project is only polled less often. Dependabot pull
 /// requests are polled while merging them is on, muted or not.
-fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) -> bool {
+pub(super) fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) -> bool {
     if w == WATCH_DEPENDABOT_PRS && merging {
         // Needed for merging even when it is not being flagged.
         return false;
@@ -4753,6 +4771,8 @@ fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) ->
 #[cfg(test)]
 mod cadence_tests;
 mod focus;
+#[cfg(test)]
+mod spend_tests;
 
 impl DoppelService {
     /// The probes this heartbeat runs. First every probe that reads log
@@ -5163,21 +5183,28 @@ fn is_look(run: &RunRecord) -> bool {
 
 /// Reported cost since `since`, in millionths of a dollar: the ledger's own
 /// runs plus the sessions started from its cards.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
-    let runs: f64 = ledger
+    spends_since(ledger, since)
+        .iter()
+        .map(|(_, micros)| micros)
+        .sum()
+}
+
+/// Each spend since `since`: `(at_ms, millionths of a dollar)`, the
+/// ledger's own runs and the sessions started from its cards.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(super) fn spends_since(ledger: &Ledger, since: u64) -> Vec<(u64, u64)> {
+    let runs = ledger
         .runs
         .iter()
         .filter(|r| r.at_ms >= since)
-        .filter_map(|r| r.cost_usd)
-        .sum();
-    let dispatched: u64 = ledger
+        .filter_map(|r| Some((r.at_ms, (r.cost_usd?.max(0.0) * 1e6).round() as u64)));
+    let dispatched = ledger
         .items
         .iter()
         .filter(|i| i.dispatched && i.dispatch_at_ms >= since)
-        .map(|i| i.dispatch_cost_micros)
-        .sum();
-    (runs.max(0.0) * 1e6).round() as u64 + dispatched
+        .map(|i| (i.dispatch_at_ms, i.dispatch_cost_micros));
+    runs.chain(dispatched).collect()
 }
 
 fn runs_today(ledger: &Ledger, strong: bool) -> usize {

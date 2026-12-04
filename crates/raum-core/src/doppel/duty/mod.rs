@@ -11,7 +11,9 @@
 //! [`DoppelStore::update_duty`], [`DoppelStore::duties`]); this module holds
 //! the types and the pure rules: subjects and ids, the revision of a
 //! worktree, check keys, when a duty tells the developer, and the spending
-//! gate for paid steps.
+//! gate for paid steps. [`engine`] steps the live duties once a beat;
+//! [`condition`] keeps the standing failures (gap 1); [`verify`], [`fix`]
+//! and [`decision`] are the per-kind steps.
 //!
 //! [`DoppelStore::open_duty`]: super::store::DoppelStore::open_duty
 //! [`DoppelStore::update_duty`]: super::store::DoppelStore::update_duty
@@ -27,6 +29,12 @@ use super::origin::Origin;
 use super::select::Candidate;
 use super::situation::Rung;
 use super::tempo::Pace;
+
+pub mod condition;
+pub mod decision;
+pub mod engine;
+pub mod fix;
+pub mod verify;
 
 #[cfg(test)]
 mod tests;
@@ -466,6 +474,8 @@ pub struct NewDuty {
     /// When it started, if before now (a condition: when its fact was
     /// first seen).
     pub created_at_ms: Option<u64>,
+    /// When what it is about was last seen as it is (a condition: failing).
+    pub observed_at_ms: u64,
 }
 
 impl NewDuty {
@@ -495,6 +505,7 @@ impl NewDuty {
             detail: self.detail,
             follows,
             closed_at_ms: closed.then_some(now_ms),
+            observed_at_ms: self.observed_at_ms,
             ..Duty::default()
         };
         duty.trim_evidence();

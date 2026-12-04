@@ -1,0 +1,209 @@
+//! What doppel follows, after each heartbeat (`raum_core::doppel::duty`):
+//! the beat's watch report and the probes that ran become one answer per
+//! subject, standing failures are kept current, the live duties due now
+//! are stepped with what `git` and `gh` show, and what the developer must
+//! hear is posted. Free: no model and no budget check.
+
+mod ci;
+mod decision;
+mod fix;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use raum_core::config::{Autonomy, DoppelConfig};
+use raum_core::doppel::duty::condition::sync_conditions;
+use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
+use raum_core::doppel::duty::{Tell, budget_frees_at};
+use raum_core::doppel::{DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_OPERATIONS};
+use raum_core::store::StoreError;
+use tauri::{AppHandle, Runtime};
+use tracing::warn;
+
+use super::service::{DoppelService, now_ms, spends_since, watch_skipped};
+use super::watch::WatchReport;
+use crate::state::AppHandleState;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Bring the project's duties up to this beat: answers → conditions →
+/// reads → step → tells. Called once per heartbeat after the probes ran.
+/// `probes`: each probe that ran this beat and its exit code.
+#[allow(clippy::unused_async)] // the reads it gathers come with the kinds (P4.3 on)
+pub(super) async fn after_beat<R: Runtime>(
+    svc: &DoppelService,
+    _app: &AppHandle<R>,
+    slug: &str,
+    root: &Path,
+    cfg: &DoppelConfig,
+    report: &WatchReport,
+    probes: &[(String, Option<i32>)],
+) {
+    follow(svc, slug, root, cfg, report, probes, now_ms());
+}
+
+/// [`after_beat`] at `now`, without the app handle.
+fn follow(
+    svc: &DoppelService,
+    slug: &str,
+    root: &Path,
+    cfg: &DoppelConfig,
+    report: &WatchReport,
+    probes: &[(String, Option<i32>)],
+    now: u64,
+) {
+    let ledger = svc.ledger(slug);
+    let store = svc.store();
+    let answers = answers(report);
+    let muted = |w: &str| switched_off(&ledger, cfg, w);
+    let first = || -> Result<Seen, StoreError> {
+        let live = store.duties(slug, DutyFilter::Live);
+        let outcomes = engine::outcomes(&answers, probes, &engine::wanted(&live), now);
+        sync_conditions(store, slug, &ledger, &outcomes, &muted, now)?;
+        Ok(Seen {
+            now_ms: now,
+            outcomes,
+            due_for: due_for(store, slug, &ledger, now),
+            ..Seen::default()
+        })
+    };
+    let mut seen = match first() {
+        Ok(seen) => seen,
+        Err(e) => {
+            warn!(error = %e, project = slug, "doppel: duties not brought up to date");
+            return;
+        }
+    };
+    let reads = engine::reads(store, slug, &ledger, &seen.outcomes, now);
+    if !reads.is_empty() {
+        ci::gather(root, &reads, &mut seen);
+        fix::gather(root, &reads, &mut seen);
+    }
+    let pairs = engine::pairs_to_check(store, slug, &seen.ci);
+    if !pairs.is_empty() {
+        ci::gather_pairs(root, &pairs, &mut seen);
+    }
+    let tells = match engine::advance(store, slug, &ledger, &seen) {
+        Ok(tells) => tells,
+        Err(e) => {
+            warn!(error = %e, project = slug, "doppel: duties not stepped");
+            Vec::new()
+        }
+    };
+    decision::settle_from_items(store, slug, &ledger);
+    for tell in &tells {
+        svc.post_tell(slug, tell);
+    }
+}
+
+/// The beat's report as one answer per watch: `complete` when it ran and
+/// returned everything it covers, the keys it could judge when it saw only
+/// part, and every key it reported (a blind watch's included: what it did
+/// report is still failing).
+fn answers(report: &WatchReport) -> Vec<WatchAnswer> {
+    fn answer<'a>(
+        by_watch: &'a mut BTreeMap<String, WatchAnswer>,
+        watch: &str,
+    ) -> &'a mut WatchAnswer {
+        by_watch
+            .entry(watch.to_string())
+            .or_insert_with(|| WatchAnswer {
+                watch: watch.to_string(),
+                ..WatchAnswer::default()
+            })
+    }
+    let mut by_watch = BTreeMap::new();
+    for watch in &report.collected {
+        answer(&mut by_watch, watch).complete = !report.capped.contains(watch);
+    }
+    for (watch, keys) in &report.judged {
+        answer(&mut by_watch, watch)
+            .judged
+            .extend(keys.iter().cloned());
+    }
+    for fact in &report.facts {
+        answer(&mut by_watch, &fact.watch)
+            .failing
+            .push(fact.key.clone());
+    }
+    by_watch.into_values().collect()
+}
+
+/// Whether the developer switched the check behind a watch off: its mute
+/// (as for polling, [`watch_skipped`]), or `observe = off` for the health
+/// checks. A mute doppel learned does not count: that watch is still read.
+fn switched_off(ledger: &Ledger, cfg: &DoppelConfig, watch: &str) -> bool {
+    watch_skipped(ledger, cfg, false, watch)
+        || (watch == WATCH_OPERATIONS && cfg.observe == Autonomy::Off)
+}
+
+/// The date a promise in the situation gives each live duty without one.
+fn due_for(
+    store: &raum_core::doppel::DoppelStore,
+    slug: &str,
+    ledger: &Ledger,
+    now: u64,
+) -> BTreeMap<String, u64> {
+    store
+        .duties(slug, DutyFilter::Live)
+        .into_iter()
+        .filter(|d| d.due_ms.is_none())
+        .filter_map(|d| {
+            Some((
+                d.subject.clone(),
+                ledger.situation.due_for(&d.subject, now)?,
+            ))
+        })
+        .collect()
+}
+
+impl DoppelService {
+    /// Post what a duty owes the developer, bound to that duty. An urgent
+    /// one stays pinned until they answer it.
+    pub(super) fn post_tell(&self, slug: &str, tell: &Tell) {
+        let text = tell.text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let message = ThreadMessage {
+            at_ms: now_ms(),
+            role: ThreadRole::Doppel,
+            text: text.to_string(),
+            item_id: tell.item_id.clone(),
+            duty_id: Some(tell.duty_id.clone()),
+            urgent: tell.urgent,
+            ..ThreadMessage::default()
+        };
+        if let Err(e) = self.append(slug, message) {
+            warn!(error = %e, project = slug, "doppel: thread append failed");
+        }
+    }
+
+    /// When the day's dollar budget has room again: the oldest spends of
+    /// the last 24 hours, across projects, age out. `None` when it is not
+    /// spent, or the budget is a share of the plan (or there is none).
+    #[allow(dead_code)] // first caller: the paid steps (P4.4 on)
+    pub(super) fn budget_frees_at(
+        &self,
+        state: &AppHandleState,
+        cfg: &DoppelConfig,
+    ) -> Option<u64> {
+        if cfg.daily_budget_cents == 0 {
+            return None;
+        }
+        let now = now_ms();
+        let slugs = state
+            .config_store
+            .lock()
+            .ok()
+            .and_then(|s| s.list_project_slugs().ok())
+            .unwrap_or_default();
+        let spends: Vec<(u64, u64)> = slugs
+            .iter()
+            .flat_map(|slug| spends_since(&self.ledger(slug), now.saturating_sub(DAY_MS)))
+            .collect();
+        budget_frees_at(&spends, u64::from(cfg.daily_budget_cents) * 10_000, now)
+    }
+}

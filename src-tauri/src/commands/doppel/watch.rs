@@ -52,6 +52,9 @@ use tracing::debug;
 
 use crate::commands::github::gh;
 
+#[cfg(test)]
+mod answer_tests;
+
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Ceiling on one run of a probe or a custom watch.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
@@ -104,6 +107,10 @@ pub struct WatchReport {
     /// workflows with a finished run in its window): a fact of the watch is
     /// cleared only when its key is listed and it was not reported.
     pub judged: Vec<(String, Vec<String>)>,
+    /// Watches that ran but dropped some of what they found past their
+    /// cap: listed in `judged` with exactly the keys they returned, so
+    /// nothing they left out reads as gone.
+    pub capped: Vec<String>,
     pub dependabot: Vec<DependabotPr>,
 }
 
@@ -120,6 +127,11 @@ impl WatchReport {
     fn record_poll(&mut self, id: &str, polled: Polled) {
         if let Some(why) = polled.incomplete {
             self.blind.push((id.to_string(), why));
+        } else if polled.capped {
+            // Only what it returned is judged: what it dropped is unknown.
+            let keys = polled.facts.iter().map(|f| f.key.clone()).collect();
+            self.judged.push((id.to_string(), keys));
+            self.capped.push(id.to_string());
         } else if let Some(keys) = polled.judged {
             self.judged.push((id.to_string(), keys));
         } else {
@@ -141,6 +153,9 @@ struct Polled {
     /// the fact keys it could judge. A fact of this watch not among them
     /// keeps its last state — absent is unknown, not cleared.
     judged: Option<Vec<String>>,
+    /// It found more than it reports (past [`MAX_FACTS_PER_WATCH`]): only
+    /// the keys it returned are judged.
+    capped: bool,
 }
 
 impl Polled {
@@ -387,6 +402,7 @@ async fn poll_security_alerts(root: &Path) -> Result<Option<Polled>, String> {
 /// alert pushed to the second page by newer ones is not "cleared".
 fn security_alerts_polled(json: &Value) -> Polled {
     let mut polled = Polled::facts(parse_security_alerts(json));
+    polled.capped = severe_alerts(json) > MAX_FACTS_PER_WATCH;
     if json.as_array().is_some_and(|a| a.len() >= ALERTS_LISTED) {
         polled.incomplete = Some(format!(
             "{ALERTS_LISTED} or more open alerts; only the newest {ALERTS_LISTED} were read"
@@ -498,7 +514,10 @@ async fn poll_pull_requests(root: &Path) -> Result<Option<Polled>, String> {
     )
     .await;
     let (waiting, mine) = (gh_json(waiting)?, gh_json(mine)?);
-    Ok(Some(Polled::facts(parse_pull_requests(&waiting, &mine))))
+    Ok(Some(Polled {
+        capped: waiting_pull_requests(&waiting, &mine) > MAX_FACTS_PER_WATCH,
+        ..Polled::facts(parse_pull_requests(&waiting, &mine))
+    }))
 }
 
 async fn poll_deployments(root: &Path) -> Result<Option<Polled>, String> {
@@ -513,12 +532,27 @@ async fn poll_deployments(root: &Path) -> Result<Option<Polled>, String> {
     // otherwise a rate-limited call would make a known failure look
     // cleared.
     let mut facts = Vec::new();
+    let mut read = Vec::new();
     for (environment, id) in newest_per_environment(&list) {
         let path = format!("repos/{{owner}}/{{repo}}/deployments/{id}/statuses?per_page=1");
         let statuses = gh_json(gh::run(root, &["api", &path]).await)?;
         facts.extend(parse_deployment_status(&environment, &statuses));
+        read.push(environment);
     }
-    Ok(Some(Polled::facts(facts)))
+    Ok(Some(deployments_polled(facts, &read)))
+}
+
+/// Each environment whose newest status was read is judged, failing or
+/// not; one past the listed deployments stays unknown.
+fn deployments_polled(facts: Vec<Fact>, read: &[String]) -> Polled {
+    Polled {
+        judged: Some(
+            read.iter()
+                .map(|environment| format!("{WATCH_DEPLOYMENTS}:{environment}"))
+                .collect(),
+        ),
+        ..Polled::facts(facts)
+    }
 }
 
 async fn poll_issues(root: &Path) -> Result<Option<Polled>, String> {
@@ -543,19 +577,21 @@ async fn poll_issues(root: &Path) -> Result<Option<Polled>, String> {
 /// but the watch needs all applicable reports before it can clear them.
 async fn poll_audit(root: &Path) -> Result<Option<Polled>, String> {
     let mut reports = Vec::new();
+    let mut capped = false;
     if root.join("Cargo.lock").is_file() {
         let json = if which::which("cargo-audit").is_ok() {
             run_json(root, "cargo", &["audit", "--json"]).await
         } else {
             None
         };
+        capped |= json.as_ref().is_some_and(cargo_audit_capped);
         reports.push(("cargo audit", json.as_ref().and_then(parse_cargo_audit)));
     }
     if root.join("package-lock.json").is_file() {
         let json = run_json(root, "npm", &["audit", "--json"]).await;
         reports.push(("npm audit", json.as_ref().and_then(parse_npm_audit)));
     }
-    Ok(audit_reports(reports))
+    Ok(audit_reports(reports).map(|polled| Polled { capped, ..polled }))
 }
 
 fn audit_reports(reports: Vec<(&str, Option<Vec<Fact>>)>) -> Option<Polled> {
@@ -932,6 +968,18 @@ fn severity_rank(severity: &str) -> u8 {
     }
 }
 
+/// Open critical and high alerts with a number: more than
+/// [`MAX_FACTS_PER_WATCH`] and [`parse_security_alerts`] folds the rest
+/// into the summary line.
+fn severe_alerts(json: &Value) -> usize {
+    json.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| severity_rank(str_at(a, &["security_advisory", "severity"])) <= 1)
+        .filter(|a| a.get("number").and_then(Value::as_u64).is_some())
+        .count()
+}
+
 /// Critical and high alerts become one fact each; the rest one summary line.
 pub fn parse_security_alerts(json: &Value) -> Vec<Fact> {
     let mut alerts: Vec<&Value> = json.as_array().into_iter().flatten().collect();
@@ -1024,6 +1072,14 @@ pub fn parse_ci_runs(json: &Value, branch: &str) -> Vec<Fact> {
     facts
 }
 
+/// Whether `cargo audit` found more than [`parse_cargo_audit`] reports.
+fn cargo_audit_capped(json: &Value) -> bool {
+    json.get("vulnerabilities")
+        .and_then(|v| v.get("list"))
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.len() > MAX_FACTS_PER_WATCH)
+}
+
 fn parse_cargo_audit(json: &Value) -> Option<Vec<Fact>> {
     json.get("vulnerabilities")?
         .get("list")?
@@ -1075,6 +1131,25 @@ fn parse_npm_audit(json: &Value) -> Option<Vec<Fact>> {
         detail: format!("affected: {}", packages.join(", ")),
         since_ms: 0,
     }])
+}
+
+/// How many pull requests wait on the user, before
+/// [`parse_pull_requests`] keeps [`MAX_FACTS_PER_WATCH`] of them.
+fn waiting_pull_requests(review_requested: &Value, mine: &Value) -> usize {
+    let numbered = |pr: &&Value| pr.get("number").and_then(Value::as_u64).is_some();
+    review_requested
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(numbered)
+        .count()
+        + mine
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(numbered)
+            .filter(|pr| str_at(pr, &["reviewDecision"]) == "CHANGES_REQUESTED")
+            .count()
 }
 
 /// One fact per pull request that waits on the user: a review they were

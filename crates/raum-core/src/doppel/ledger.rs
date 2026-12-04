@@ -1180,7 +1180,7 @@ impl Ledger {
     /// last run failed. Probe results are journalled under that key but
     /// never become a fact, so they are read from the probe itself. A
     /// paused probe no longer runs, so its last result says nothing.
-    fn still_reported(&self, key: &str) -> bool {
+    pub(crate) fn still_reported(&self, key: &str) -> bool {
         if self.facts.contains_key(key) {
             return true;
         }
