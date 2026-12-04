@@ -9,9 +9,6 @@
 //! and says why in `Inventory::blind`. "Nothing there" is never said about
 //! something doppel could not see.
 
-// Not called yet: plan 30's P3.6 runs the pass from `beat`. Remove this then.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;

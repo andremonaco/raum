@@ -350,6 +350,15 @@ fn render_look(
         .and_then(|m| m.reply_to)
         .and_then(|seq| case.thread.iter().find(|t| t.seq == seq));
     let on_its_own: Vec<&str> = case.on_its_own.iter().map(String::as_str).collect();
+    // Where the project stands, as every look but a chat turn is told; in
+    // UTC so a snapshot does not depend on where it was rendered.
+    let situation = if case.chat() {
+        Vec::new()
+    } else {
+        case.ledger
+            .situation
+            .prompt_lines(case.ledger.work_state(case.now_ms), case.now_ms, 0)
+    };
     build_prompt(&ObserverContext {
         project_name: &case.project,
         project_root: &root_str,
@@ -377,6 +386,9 @@ fn render_look(
         on_its_own: &on_its_own,
         now_ms: case.now_ms,
         playbook: &case.playbook,
+        // The replay set has no elective case yet: no "# This run".
+        selection: None,
+        situation: &situation,
     })
 }
 

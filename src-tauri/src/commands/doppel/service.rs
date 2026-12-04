@@ -43,7 +43,7 @@ use raum_core::doppel::{
     build_research_prompt, default_observer_model, headless_spec, new_run_id, ops_schema,
     parse_research,
 };
-use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity};
+use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
 use raum_core::doppel::{
     Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share,
     build_scout_prompt,
@@ -159,11 +159,15 @@ pub enum Trigger {
     Manual,
     /// The user wrote to doppel. Like `Manual`, and doppel must reply.
     Chat,
+    /// Selection picked work for this project while nothing new happened
+    /// ([`super::pick::pick_and_start`]). Every background gate applies but
+    /// "nothing new"; the look is told what it is for.
+    Elective,
 }
 
 impl Trigger {
     fn is_background(self) -> bool {
-        matches!(self, Self::Background | Self::FirstLook)
+        matches!(self, Self::Background | Self::FirstLook | Self::Elective)
     }
 }
 
@@ -281,6 +285,12 @@ struct Inner {
     /// What doppel is doing right now, per project — what the face and the
     /// inbox show. The sets above stay the locks; this is only the telling.
     activity: ActivityBoard,
+    /// The selection a look started by the picker is for, per project,
+    /// until its plan takes it ([`Trigger::Elective`]).
+    elective: Mutex<HashMap<String, Selection>>,
+    /// A look the picker started is in flight somewhere: at most one
+    /// across the app.
+    elective_look: std::sync::atomic::AtomicBool,
 }
 
 /// One entry on the activity board, ended when this is dropped — however
@@ -434,6 +444,17 @@ impl DoppelService {
     pub fn thread(&self, slug: &str, limit: usize) -> Vec<ThreadMessage> {
         let _io = self.inner.io.lock();
         self.store.read_thread(slug, limit)
+    }
+
+    /// The subject of every live duty (`issue:12`): a promise about one of
+    /// them leaves its date to that duty.
+    pub(super) fn live_duty_subjects(&self, slug: &str) -> Vec<String> {
+        let _io = self.inner.io.lock();
+        self.store
+            .duties(slug, raum_core::doppel::DutyFilter::Live)
+            .into_iter()
+            .map(|d| d.subject)
+            .collect()
     }
 
     /// The thread message `seq`, while it is kept.
@@ -1131,9 +1152,75 @@ impl DoppelService {
                 if look && let Err(skip) = svc.run(&handle, &slug, Trigger::Background).await {
                     debug!(project = %slug, ?skip, "doppel: heartbeat look skipped");
                 }
+                // Then the one picker for the whole app: at most one thing
+                // worth doing that nothing new asked for.
+                super::pick::pick_and_start(&svc, &handle).await;
             });
         }
         self.routines_tick(app).await;
+    }
+
+    /// A look the picker started is in flight somewhere in the app.
+    pub(super) fn elective_in_flight(&self) -> bool {
+        self.inner
+            .elective_look
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hand `selection` to the look the picker is about to start in
+    /// `slug`. `false` when one is in flight already: at most one across
+    /// the app.
+    pub(super) fn begin_elective(&self, slug: &str, selection: Selection) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .inner
+            .elective_look
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if let Ok(mut map) = self.inner.elective.lock() {
+            map.insert(slug.to_string(), selection);
+        }
+        true
+    }
+
+    /// The picker's look in `slug` ended, whatever came of it.
+    pub(super) fn end_elective(&self, slug: &str) {
+        if let Ok(mut map) = self.inner.elective.lock() {
+            map.remove(slug);
+        }
+        self.inner
+            .elective_look
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The selection an elective look in `slug` is for, taken once.
+    fn take_elective(&self, slug: &str) -> Option<Selection> {
+        self.inner.elective.lock().ok()?.remove(slug)
+    }
+
+    /// Take the project's inventory when it is due (every six hours) and
+    /// fold it into its situation. Code only: no model runs and nothing is
+    /// journalled; a source that cannot be read says why and keeps what
+    /// was seen before.
+    async fn take_inventory(&self, slug: &str, root: &Path) {
+        let ledger = self.ledger(slug);
+        let now = now_ms();
+        if !super::situation::inventory_due(&ledger.situation.inventory, now) {
+            return;
+        }
+        let cwds = super::situation::project_session_cwds(root).await;
+        // Commits only on doppel's own fix branches are not the developer's.
+        let fixes: Vec<String> = ledger
+            .items
+            .iter()
+            .filter_map(|i| i.fix_branch.clone())
+            .collect();
+        let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        let report = super::situation::inventory(root, &cwds, &home, &fixes, now).await;
+        self.mutate(slug, |ledger, _| report.apply(&mut ledger.situation));
     }
 
     /// Fire the routines that came due: each becomes a report in its
@@ -1421,7 +1508,7 @@ impl DoppelService {
 
     /// Visible projects doppel is switched on and not paused for, with their
     /// root and the settings in force there.
-    fn active_projects<R: Runtime>(
+    pub(super) fn active_projects<R: Runtime>(
         &self,
         app: &AppHandle<R>,
     ) -> Vec<(String, PathBuf, DoppelConfig)> {
@@ -1727,6 +1814,23 @@ impl DoppelService {
         // than after the upkeep below (scouts alone can take minutes).
         let look_requested = self.mark_polled(slug);
 
+        // Where the project stands: what code alone can see of it, every
+        // six hours (releases, deployments, people outside the project,
+        // the developer's own commits and sessions); then at most one
+        // question for the owner; then a guess at what they are working
+        // toward, from what they typed and committed.
+        if scheduled {
+            self.take_inventory(slug, root).await;
+            let offset_min = watch::local_utc_offset() / 60;
+            self.mutate(slug, |ledger, now| {
+                let files = ledger.files_say_deployed();
+                settle_question(&mut ledger.situation, files, now, offset_min)
+            });
+            if !look_requested {
+                self.draft_focus(app, slug, root, cfg).await;
+            }
+        }
+
         // Get to know the project: in full once, then a weekly refresh (a
         // day after a failure). Queued, one project at a time app-wide, so
         // it never holds this beat up. Throttled in memory as well: if the
@@ -1772,17 +1876,18 @@ impl DoppelService {
         // Research the project's dependencies: a few per heartbeat, by what
         // the project has going (a supported release, a focus, a
         // commitment), again after a cooldown that follows its cadence.
-        let batch = before.situation.scout_batch(now_ms());
+        // Read after the inventory and the focus draft above, which are
+        // what fill the situation.
+        let now_ledger = self.ledger(slug);
+        let batch = scout_batch(&now_ledger, cfg, now_ms());
         if scheduled
             && batch > 0
-            && cfg.daily_scout_cap > 0
-            && generates(&before, cfg, WATCH_DEPENDENCIES)
             && !muted(WATCH_DEPENDENCIES)
             && self
                 .pace(&app.state::<AppHandleState>(), cfg, observer)
                 .optional()
         {
-            let cooldown_ms = before.tempo(now_ms()).scout_cooldown_ms();
+            let cooldown_ms = now_ledger.tempo(now_ms()).scout_cooldown_ms();
             self.scout(app, slug, root, cfg, batch, cooldown_ms).await;
         }
 
@@ -3048,24 +3153,30 @@ impl DoppelService {
             id: run_id.clone(),
             ..RunRecord::default()
         };
+        // A look that read outside text, or was started for a guessed
+        // focus, starts nothing on its own: it recommends.
+        let held = plan.outside_input || plan.guess;
         let applying = Applying {
             max_open: plan.max_open,
             allow_rules: chat.is_some(),
             // A probe proposed by a look that read outside text waits for
             // the user even when probes are otherwise run unasked.
-            observe_auto: plan.observe == Autonomy::Auto && !plan.outside_input,
+            observe_auto: runs_on_its_own(plan.observe, plan.outside_input, plan.guess),
             outside_input: plan.outside_input,
             // A look may claim an item only for a session that exists.
             live_sessions: plan.live_sessions.clone(),
             cursor: plan.journal_cursor,
             skipped_facts: plan.fact_keys.clone(),
             stages: plan.source_stages.clone(),
+            selection: plan.selection.clone(),
+            elective: plan.elective,
+            shown: plan.shown_subjects.clone(),
         };
         let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
         let project_name = plan.project_name.clone();
         let run = run_id.clone();
-        let recommend_research = recommends(plan.research, plan.outside_input);
-        let recommend_fix = recommends(plan.fix, plan.outside_input);
+        let recommend_research = recommends(plan.research, held);
+        let recommend_fix = recommends(plan.fix, held);
         let outcome = tauri::async_runtime::spawn_blocking(move || match chat {
             None => {
                 let mut outcome = Outcome::default();
@@ -3125,7 +3236,7 @@ impl DoppelService {
         if let Some(escalation) = outcome.escalation {
             match escalation.mode {
                 EscalationMode::Research
-                    if plan.research == Autonomy::Auto && !plan.outside_input =>
+                    if runs_on_its_own(plan.research, plan.outside_input, plan.guess) =>
                 {
                     let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
                     tauri::async_runtime::spawn(async move {
@@ -3136,8 +3247,7 @@ impl DoppelService {
                     });
                 }
                 EscalationMode::Fix
-                    if plan.fix == Autonomy::Auto
-                        && !plan.outside_input
+                    if runs_on_its_own(plan.fix, plan.outside_input, plan.guess)
                         && self.may_auto_fix(slug, &escalation.item_id) =>
                 {
                     super::dispatch::spawn_auto_fix(app, slug, &escalation.item_id);
@@ -3150,7 +3260,7 @@ impl DoppelService {
                         EscalationMode::Fix => plan.fix,
                     };
                     // A chat turn marked the card in its own commit.
-                    if trigger != Trigger::Chat && recommends(autonomy, plan.outside_input) {
+                    if trigger != Trigger::Chat && recommends(autonomy, held) {
                         let mode = escalation.mode;
                         let changed = self.mutate(slug, |ledger, _| {
                             ledger.item_mut(&escalation.item_id).is_some_and(|item| {
@@ -3357,6 +3467,12 @@ impl DoppelService {
             .take(raum_core::doppel::MAX_URGENT_JOURNAL_ENTRIES)
             .collect();
         let shown = || journal.iter().chain(&urgent_journal);
+        // What the picker started this look for; nothing else has one.
+        let selection = if trigger == Trigger::Elective {
+            Some(self.take_elective(slug).ok_or(RunSkip::NothingNew)?)
+        } else {
+            None
+        };
         if trigger.is_background() {
             if ledger.paused || cfg.paused {
                 return Err(RunSkip::Paused);
@@ -3375,7 +3491,8 @@ impl DoppelService {
                 .iter()
                 .any(|i| i.status == ItemStatus::Landed && i.updated_at_ms > last_look);
             let first_look = trigger == Trigger::FirstLook && last_look == 0;
-            if !first_look && journal.is_empty() && !has_landed {
+            // A look the picker started has its own reason to run.
+            if selection.is_none() && !first_look && journal.is_empty() && !has_landed {
                 return Err(RunSkip::NothingNew);
             }
             // How soon it may look again, and how much of the daily budget
@@ -3461,6 +3578,17 @@ impl DoppelService {
                 .cloned()
                 .or_else(|| self.thread_message(slug, seq))
         });
+        // Every look is told where the project stands; a chat turn is not
+        // a look.
+        let situation = if trigger == Trigger::Chat {
+            Vec::new()
+        } else {
+            ledger.situation.prompt_lines(
+                ledger.work_state(look_at),
+                look_at,
+                watch::local_utc_offset() / 60,
+            )
+        };
         let prompt = build_prompt(&ObserverContext {
             project_name: &project.name,
             project_root: &root_str,
@@ -3499,6 +3627,8 @@ impl DoppelService {
                 .collect::<Vec<_>>(),
             now_ms: now_ms(),
             playbook: &playbook,
+            selection: selection.as_ref(),
+            situation: &situation,
         });
         let spec = headless_spec(
             harness,
@@ -3540,6 +3670,10 @@ impl DoppelService {
             live_sessions: live_session_ids(&sessions, slug),
             journal_cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
             fact_keys: shown().filter_map(|e| e.key.clone()).collect(),
+            shown_subjects: shown_subjects(&ledger, shown().filter_map(|e| e.key.as_deref())),
+            elective: selection.is_some(),
+            guess: selection.as_ref().is_some_and(|s| s.guess),
+            selection,
             // Built-ins by the registry; a custom watch unless the user vouched
             // for it in their own config; a routine from `.raum.toml`.
             // A committed DOPPEL.md speaks with the authority of the
@@ -3967,11 +4101,40 @@ struct RunPlan {
     outside_input: bool,
     /// Keys of the watch reports this look is shown.
     fact_keys: Vec<String>,
+    /// The same as selection subjects (`<key>#<digest>`): once judged, a
+    /// fact is not picked again for a week.
+    shown_subjects: Vec<String>,
+    /// What the picker started this look for ([`Trigger::Elective`]).
+    selection: Option<Selection>,
+    /// Selection alone started it.
+    elective: bool,
+    /// It was started for a guessed focus: nothing starts on its own from
+    /// it (`select::may_start_on_its_own`).
+    guess: bool,
     research: Autonomy,
     fix: Autonomy,
     observe: Autonomy,
     /// Stage each custom watch and routine declared, for the cards it adds.
     source_stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
+}
+
+/// `<key>#<digest>` of each fact key a look is shown that the ledger holds:
+/// the subject selection picks and cools down a fact under.
+fn shown_subjects<'a>(ledger: &Ledger, keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    keys.filter_map(|key| {
+        ledger
+            .facts
+            .get(key)
+            .map(|state| format!("{key}#{}", state.digest))
+    })
+    .collect()
+}
+
+/// Whether an escalation at `autonomy` starts by itself: only when allowed
+/// on its own, from a look that read no outside text and was not started
+/// for a guessed focus.
+fn runs_on_its_own(autonomy: Autonomy, outside_input: bool, guess: bool) -> bool {
+    autonomy == Autonomy::Auto && !outside_input && !guess
 }
 
 /// What applying a triage run to the ledger needs, taken from its plan.
@@ -3985,6 +4148,11 @@ struct Applying {
     cursor: u64,
     skipped_facts: Vec<String>,
     stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
+    /// What the picker started the run for, if it did.
+    selection: Option<Selection>,
+    elective: bool,
+    /// What the look was shown, as selection subjects.
+    shown: Vec<String>,
 }
 
 impl Applying {
@@ -4021,6 +4189,14 @@ impl Applying {
                             .and_then(|w| self.stages.get(w).copied());
                     }
                 }
+                // A card a picked run added keeps why it was picked.
+                if let Some(selection) = &self.selection {
+                    for id in &report.added_ids {
+                        if let Some(item) = ledger.item_mut(id) {
+                            item.because = Some(selection.reason.clone());
+                        }
+                    }
+                }
                 record.added = report.added;
                 record.resolved = report.resolved;
                 record.outcome = if report.changed() {
@@ -4031,6 +4207,8 @@ impl Applying {
                 // Only a successful look consumes the journal; a failed one
                 // retries the same entries next time.
                 ledger.journal_cursor = ledger.journal_cursor.max(self.cursor);
+                // What it judged is not picked again for a week.
+                ledger.situation.note_shown(&self.shown, now);
                 info!(project = %slug, ?report, "doppel: triage finished");
                 outcome.added = report
                     .added_ids
@@ -4070,6 +4248,13 @@ impl Applying {
                 None
             }
         };
+        // Picked and started, whatever came of it: a failing pick waits for
+        // its cooldown like any other, and the project had its turn.
+        if let Some(selection) = &self.selection {
+            ledger.situation.note_pick(selection, self.elective, now);
+        }
+        record.selection.clone_from(&self.selection);
+        record.elective = self.elective;
         ledger.record_run(record);
         (outcome, report)
     }
@@ -4750,9 +4935,38 @@ fn watch_skipped(ledger: &Ledger, cfg: &DoppelConfig, merging: bool, w: &str) ->
     ledger.switched_off(w) || cfg.is_muted(w)
 }
 
+/// Close a question nobody answered for a week, then ask the next one, if
+/// any (`Situation::next_question`: one a week at most). Code only: no
+/// model output can raise a question. Returns whether anything changed.
+fn settle_question(
+    situation: &mut raum_core::doppel::Situation,
+    files_say_deployed: bool,
+    now: u64,
+    offset_min: i32,
+) -> bool {
+    let mut changed = situation.close_stale_question(now);
+    if let Some(question) = situation.next_question(now, files_say_deployed, offset_min) {
+        situation.put_question(question);
+        changed = true;
+    }
+    changed
+}
+
+/// Dependencies to research on this heartbeat: what the situation asks for
+/// (`Situation::scout_batch`: a supported release, a focus or a commitment
+/// that counts), none while scouts have no budget or their watch is muted.
+fn scout_batch(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> usize {
+    if cfg.daily_scout_cap == 0 || !generates(ledger, cfg, WATCH_DEPENDENCIES) {
+        return 0;
+    }
+    ledger.situation.scout_batch(now)
+}
+
 #[cfg(test)]
 mod cadence_tests;
 mod focus;
+#[cfg(test)]
+mod situation_tests;
 
 impl DoppelService {
     /// The probes this heartbeat runs. First every probe that reads log
@@ -4969,7 +5183,7 @@ fn dependabot_policy(cfg: &DoppelConfig, ledger: &Ledger) -> DependabotMerge {
     }
 }
 
-fn observer_harness<R: Runtime>(
+pub(super) fn observer_harness<R: Runtime>(
     app: &AppHandle<R>,
     slug: &str,
     cfg: &DoppelConfig,
@@ -5159,7 +5373,7 @@ fn typed_prompts(entries: &[JournalEntry], n: usize) -> Vec<JournalEntry> {
 /// A background triage look — what the look gap and the look budget are
 /// about. Studies, research scouts, stronger-agent runs and looks the user
 /// asked for are not.
-fn is_look(run: &RunRecord) -> bool {
+pub(super) fn is_look(run: &RunRecord) -> bool {
     !run.strong && !run.scout && !run.study && !run.manual
 }
 
@@ -5182,7 +5396,7 @@ pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
     (runs.max(0.0) * 1e6).round() as u64 + dispatched
 }
 
-fn runs_today(ledger: &Ledger, strong: bool) -> usize {
+pub(super) fn runs_today(ledger: &Ledger, strong: bool) -> usize {
     let since = now_ms().saturating_sub(DAY_MS);
     ledger
         .runs
@@ -5430,7 +5644,7 @@ fn final_message<R: Runtime>(
     })
 }
 
-fn project_session_working(
+pub(super) fn project_session_working(
     sessions: &[TrackedSession],
     slug: &str,
     state_for: impl Fn(&str) -> Option<AgentState>,
@@ -6937,6 +7151,8 @@ mod tests {
                     on_its_own: &[],
                     now_ms: now_ms(),
                     playbook: "",
+                    selection: None,
+                    situation: &[],
                 })
             };
 
@@ -7087,6 +7303,8 @@ mod tests {
             on_its_own: &[],
             now_ms: now_ms(),
             playbook: "",
+            selection: None,
+            situation: &[],
         });
         let model = live_model(kind);
         let spec = headless_spec(

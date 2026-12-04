@@ -23,6 +23,8 @@ use super::model::{
 };
 use super::origin::{Origin, PromptAuthor};
 use super::secrets::redact_text;
+use super::select;
+use super::situation::Selection;
 use crate::agent::AgentKind;
 
 /// Backstop on the rendered prompt (~25k tokens). Also keeps the OpenCode
@@ -120,6 +122,14 @@ pub struct ObserverContext<'a> {
     pub now_ms: u64,
     /// The project's `DOPPEL.md`, when it has one.
     pub playbook: &'a str,
+    /// What selection started this run for (`select::rank_work`): only a
+    /// look selection started on its own has one. `None` renders no
+    /// "# This run".
+    pub selection: Option<&'a Selection>,
+    /// The lines of "# Where this project stands"
+    /// (`Situation::prompt_lines`), set for every look. Empty renders no
+    /// section.
+    pub situation: &'a [String],
 }
 
 /// The developer's message a chat turn answers, with what it is bound to.
@@ -348,6 +358,16 @@ pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
         "# Project\n{} — {}\n",
         ctx.project_name, ctx.project_root
     );
+    // Right after the project, so the cap can never cut what this run is
+    // for or where the project stands.
+    if let Some(selection) = ctx.selection {
+        p.push_str(&render_this_run(selection));
+        p.push('\n');
+    }
+    if !ctx.situation.is_empty() {
+        p.push_str(&render_situation(ctx.situation));
+        p.push('\n');
+    }
 
     // Keep both journal sections ahead of the variable-size context so the
     // overall prompt cap cannot cut entries from the cursor window.
@@ -560,6 +580,28 @@ was said at the time shown.\n"
 
     let mut p = clip_within(&p, MAX_PROMPT_CHARS.saturating_sub(tail.chars().count()));
     p.push_str(&tail);
+    p
+}
+
+/// "# This run": what selection started the run for and why, in code-made
+/// words. Public so a duty step's prompt renders the same block.
+pub fn render_this_run(selection: &Selection) -> String {
+    format!(
+        "# This run\nThis run: {}, because {}.\n{}\nIf nothing is worth doing for it, that is a \
+         complete answer. The rest of this message still gets its usual look.\n",
+        select::what(selection),
+        selection.because,
+        select::basis(selection),
+    )
+}
+
+/// "# Where this project stands": one bullet per line of
+/// `Situation::prompt_lines`.
+fn render_situation(lines: &[String]) -> String {
+    let mut p = String::from("# Where this project stands\n");
+    for line in lines {
+        let _ = writeln!(p, "- {line}");
+    }
     p
 }
 
@@ -1372,6 +1414,8 @@ mod tests {
             on_its_own: &[],
             now_ms: 0,
             playbook: "",
+            selection: None,
+            situation: &[],
         }
     }
 
@@ -2515,5 +2559,125 @@ instead of forcing it."
                 assert!(p[answering..].contains("why is the build slow?"));
             }
         }
+    }
+
+    fn picked(rung: crate::doppel::Rung, guess: bool) -> Selection {
+        use crate::doppel::situation::Action;
+        Selection {
+            rung,
+            kind: crate::doppel::WorkKind::Respond,
+            action: Action::Look,
+            subject: "pull_requests:review:41#d1".into(),
+            reason: "pull request #41, opened on 2 Dec, waits for your review".into(),
+            because: "pull request #41, opened on 2 Dec, waits for the developer's review".into(),
+            evidence_at_ms: 1,
+            guess,
+        }
+    }
+
+    fn stands() -> Vec<String> {
+        vec![
+            "Published: v2.1.0 on 28 Nov (not known whether people rely on it)".into(),
+            "Working toward: not known".into(),
+            "Work: could not tell".into(),
+        ]
+    }
+
+    #[test]
+    fn elective_look_renders_this_run_after_project() {
+        let ledger = Ledger::default();
+        let selection = picked(crate::doppel::Rung::Demand, false);
+        let lines = stands();
+        let mut c = ctx(&ledger, &[], &[]);
+        c.selection = Some(&selection);
+        c.situation = &lines;
+        let p = build_prompt(&c);
+        let project = p.find("# Project\n").unwrap();
+        let run = p
+            .find("\n# This run\n")
+            .expect("the run is told what it is for");
+        let stands = p.find("\n# Where this project stands\n").unwrap();
+        let rest = p.find("# What happened since your last look").unwrap();
+        assert!(project < run && run < stands && stands < rest, "{p}");
+        assert!(
+            p.contains(
+                "# This run\nThis run: help someone who is waiting, because pull request #41, \
+                 opened on 2 Dec, waits for the developer's review.\nSomeone is waiting on the \
+                 developer or the project. Judge what would unblock them.\nIf nothing is worth \
+                 doing for it, that is a complete answer. The rest of this message still gets \
+                 its usual look.\n"
+            ),
+            "{p}"
+        );
+        assert!(
+            p.contains(
+                "# Where this project stands\n- Published: v2.1.0 on 28 Nov (not known whether \
+                 people rely on it)\n- Working toward: not known\n- Work: could not tell\n"
+            ),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn guess_basis_forbids_fix() {
+        let selection = picked(crate::doppel::Rung::Focus, true);
+        let block = render_this_run(&selection);
+        assert!(
+            block.contains("take one step toward what the developer is working toward"),
+            "{block}"
+        );
+        assert!(
+            block.contains(
+                "This focus is a guess from what the developer typed, not something they told \
+                 you. Propose at most one cheap, read-only next step, and do not ask for a fix."
+            ),
+            "{block}"
+        );
+        let owner = render_this_run(&picked(crate::doppel::Rung::Focus, false));
+        assert!(!owner.contains("do not ask for a fix"), "{owner}");
+    }
+
+    #[test]
+    fn non_elective_look_has_stands_but_no_this_run() {
+        let ledger = Ledger::default();
+        let lines = stands();
+        let mut c = ctx(&ledger, &[], &[]);
+        c.situation = &lines;
+        let p = build_prompt(&c);
+        assert!(!p.contains("# This run"), "{p}");
+        let stands = p.find("# Where this project stands\n").unwrap();
+        assert!(stands < p.find("# What happened since your last look").unwrap());
+        // A chat turn and old callers pass no lines: no section.
+        let p = build_prompt(&ctx(&ledger, &[], &[]));
+        assert!(!p.contains("# Where this project stands"), "{p}");
+    }
+
+    #[test]
+    fn prompt_cap_keeps_this_run() {
+        let ledger = Ledger::default();
+        let globals: Vec<String> = (0..600)
+            .map(|i| format!("rule {i} {}", "x".repeat(230)))
+            .collect();
+        let journal: Vec<JournalEntry> = (0..MAX_JOURNAL_ENTRIES as u64)
+            .map(|i| JournalEntry {
+                seq: i,
+                text: "y".repeat(5_000),
+                ..JournalEntry::default()
+            })
+            .collect();
+        let git = "M src/file.rs\n".repeat(200_000 / 14);
+        let selection = picked(crate::doppel::Rung::Focus, true);
+        let lines = stands();
+        let mut c = ctx(&ledger, &[], &journal);
+        c.global_instructions = &globals;
+        c.git = &git;
+        c.selection = Some(&selection);
+        c.situation = &lines;
+        let p = build_prompt(&c);
+        assert!(p.chars().count() <= MAX_PROMPT_CHARS);
+        assert!(p.contains(" […]\n"), "the context was cut");
+        assert!(p.contains(&render_this_run(&selection)));
+        assert!(p.contains("- Work: could not tell\n"));
+        assert!(p.contains("\n# Your job\n"));
     }
 }
