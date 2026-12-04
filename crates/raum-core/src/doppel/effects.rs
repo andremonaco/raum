@@ -7,8 +7,12 @@
 //! model's reply, and is committed in the same transaction as the change
 //! itself ([`super::store::DoppelStore::commit_turn`]).
 //!
-//! Only the variants a step-0 chat turn writes have wording here; the rest
-//! are the chat transcript's (`Start`, `Verdict`, `Learned`).
+//! A message's ingest ([`effects_from_ingest`]) turns what the developer
+//! asked for into effects; the confirmation rule ([`needs_confirmation`])
+//! makes everything that narrows what doppel watches wait for a click;
+//! [`apply`] and [`undo`] change the in-memory ledger the caller commits;
+//! the wording ([`receipt_lines`], [`question_text`], [`view`]) is made
+//! from the stored effect only.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,11 +22,38 @@ use super::ledger::{
 };
 use super::model::{
     DoppelOps, EscalationMode, Ledger, MessageScope, Refusal, ReplyCertainty, Rule, ThreadMessage,
-    ThreadRole,
+    ThreadRole, WorkKind,
 };
 use super::secrets::redact_text;
 use super::store::ReceiptRow;
 use super::trust::Capability;
+
+mod apply;
+mod ingest;
+mod wording;
+
+pub use apply::{
+    ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, FOCUS_CHANGED, NOTHING_TO_UNDO,
+    TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, closes, undo, writes_config,
+};
+pub use ingest::{
+    ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
+    NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, TASKS_NEED_A_PROJECT, effects_from_ingest,
+    looks_pasted, needs_confirmation, parse_due,
+};
+pub use wording::{NOTED, choices, question_text, receipt_lines, view};
+
+/// A message changes at most this many things; the rest wait for a reply.
+pub const MAX_EFFECTS: usize = 4;
+/// A message longer than this, in characters, was probably pasted.
+pub const PASTED_CHARS: usize = 600;
+/// A message with more lines than this was probably pasted.
+pub const PASTED_LINES: usize = 8;
+/// Gate G4 (plan 20): verdicts in the chat change cards only once the
+/// owner ran the replay's chat arm. Until then every verdict is
+/// `Recorded`: stored, read by learning (`verdicts_since`), but no card
+/// changes. A code constant, not a setting.
+pub const CARD_VERDICTS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +138,60 @@ pub enum Effect {
     },
     /// doppel muted a category by itself; attached to its own notice row.
     Learned { rule_id: String, watch: String },
+    /// The developer said what they are working toward (owner focus).
+    /// `work`, not `kind`: the enum's tag is `kind`.
+    Focus {
+        text: String,
+        work: Option<WorkKind>,
+        due_ms: Option<u64>,
+    },
+    /// They said they stopped working toward the current focus.
+    Unfocus { focus_id: String, text: String },
+    /// They promised something by a date. `about` is set by code, never by
+    /// the model; `commitment_id` once it is stored.
+    Promise {
+        text: String,
+        due_ms: u64,
+        about: Option<String>,
+        commitment_id: Option<String>,
+    },
+    /// They said whether people rely on what the project releases or runs.
+    Support {
+        commitment_id: String,
+        subject: String,
+        relied_on: bool,
+    },
+}
+
+impl Effect {
+    /// Its serde tag (`"instruction"`, `"task"`, …), as the `kind` column
+    /// stores it.
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Instruction { .. } => "instruction",
+            Self::Unrule { .. } => "unrule",
+            Self::Task { .. } => "task",
+            Self::Start { .. } => "start",
+            Self::Ask { .. } => "ask",
+            Self::Verdict { .. } => "verdict",
+            Self::Learned { .. } => "learned",
+            Self::Focus { .. } => "focus",
+            Self::Unfocus { .. } => "unfocus",
+            Self::Promise { .. } => "promise",
+            Self::Support { .. } => "support",
+        }
+    }
+
+    /// The card it is about, if any.
+    #[must_use]
+    pub fn item_id(&self) -> Option<&str> {
+        match self {
+            Self::Task { item_id, .. } | Self::Verdict { item_id, .. } => item_id.as_deref(),
+            Self::Start { item_id, .. } => Some(item_id.as_str()).filter(|id| !id.is_empty()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +215,10 @@ pub struct MessageEffect {
     /// Mirrored in the column: a config write is still owed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending_write: bool,
+    /// It waited for the developer's click: its row is a question, and once
+    /// answered the row says how ([`EffectView::outcome`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub asked: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -214,6 +303,7 @@ impl MessageEffect {
             receipt_seq: None,
             note: None,
             pending_write: false,
+            asked: false,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -231,14 +321,7 @@ impl MessageEffect {
     /// The serde tag of its effect (`"instruction"`, `"task"`, …).
     #[must_use]
     pub fn kind(&self) -> String {
-        match serde_json::to_value(&self.effect) {
-            Ok(Value::Object(map)) => map
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            _ => String::new(),
-        }
+        self.effect.kind_name().to_string()
     }
 }
 
@@ -488,58 +571,6 @@ pub fn mark_failed(effects: &mut [MessageEffect], error: &str, now_ms: u64) {
 #[must_use]
 pub fn failed_line(error: &str) -> String {
     format!("I could not save that ({error}).")
-}
-
-/// The receipt: one line per effect, from what was stored, in turn order.
-/// `project` is the project's display name; `title_of` gives a card's
-/// current title. The same line is said once.
-#[must_use]
-pub fn receipt_lines(
-    effects: &[MessageEffect],
-    project: &str,
-    title_of: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for e in effects {
-        let line = match e.state {
-            EffectState::Applied => match &e.effect {
-                Effect::Instruction {
-                    text,
-                    scope: MessageScope::All,
-                    ..
-                } => format!("Noted for all projects: \"{text}\""),
-                Effect::Instruction { text, .. } => format!("Noted for {project}: \"{text}\""),
-                Effect::Unrule { text, .. } => format!("Dropped: \"{text}\""),
-                Effect::Task { title, item_id, .. } => format!(
-                    "Added a card: {}",
-                    item_id
-                        .as_deref()
-                        .and_then(&title_of)
-                        .unwrap_or_else(|| title.clone())
-                ),
-                Effect::Ask { capability, .. } if e.before.is_some() => {
-                    format!("I'll ask before {} in {project} again.", doing(*capability))
-                }
-                Effect::Ask { capability, .. } => {
-                    format!("I already ask before {} in {project}.", doing(*capability))
-                }
-                _ => continue,
-            },
-            EffectState::Refused => match &e.note {
-                Some(note) => note.clone(),
-                None => continue,
-            },
-            EffectState::Failed => match e.note.as_deref() {
-                Some(CHANGED_SINCE) => CHANGED_SINCE.to_string(),
-                note => failed_line(note.unwrap_or("unknown error")),
-            },
-            _ => continue,
-        };
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
-    }
-    lines
 }
 
 /// `message` as a run posts it: with the run's id and, in a chat turn,

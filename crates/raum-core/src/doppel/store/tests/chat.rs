@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::doppel::effects::{SaidVerdict, VerdictKind};
-use crate::doppel::model::{EscalationMode, IngestState};
+use crate::doppel::model::{EscalationMode, IngestState, WorkKind};
 use crate::doppel::trust::Capability;
 
 /// The developer's message `text`, in `ingest` state.
@@ -644,6 +644,26 @@ fn every_kind() -> Vec<Effect> {
             rule_id: "r2".into(),
             watch: "dependabot".into(),
         },
+        Effect::Focus {
+            text: "ship the importer".into(),
+            work: Some(WorkKind::Evolve),
+            due_ms: Some(9_000),
+        },
+        Effect::Unfocus {
+            focus_id: "a1b2c3".into(),
+            text: "ship the importer".into(),
+        },
+        Effect::Promise {
+            text: "fix the login bug".into(),
+            due_ms: 9_000,
+            about: Some("issue:12".into()),
+            commitment_id: Some("promise:abcdef".into()),
+        },
+        Effect::Support {
+            commitment_id: "release".into(),
+            subject: "v1.2.0".into(),
+            relied_on: false,
+        },
     ];
     for e in &all {
         match e {
@@ -653,7 +673,11 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Start { .. }
             | Effect::Ask { .. }
             | Effect::Verdict { .. }
-            | Effect::Learned { .. } => {}
+            | Effect::Learned { .. }
+            | Effect::Focus { .. }
+            | Effect::Unfocus { .. }
+            | Effect::Promise { .. }
+            | Effect::Support { .. } => {}
         }
     }
     all
@@ -722,9 +746,16 @@ fn every_effect_kind_round_trips_through_its_row() {
             "start",
             "ask",
             "verdict",
-            "learned"
+            "learned",
+            "focus",
+            "unfocus",
+            "promise",
+            "support"
         ]
     );
+    // The stored kind is the effect's own name for itself.
+    let named: Vec<&str> = every_kind().iter().map(Effect::kind_name).collect();
+    assert_eq!(kinds, named);
 }
 
 #[test]
@@ -980,4 +1011,182 @@ fn paging_reads_before_a_seq_oldest_first() {
     assert_eq!(store.latest_for_item("p", "c1").map(|m| m.seq), Some(8));
     assert_eq!(store.latest_for_item("p", "c2"), None);
     assert!(store.read_thread_before("q", 8, 3).is_empty());
+}
+
+/// A card in project `p`, its row in the thread, and the developer's
+/// message answering that row explicitly, waiting for its ingest.
+fn answered_card(store: &DoppelStore, text: &str) -> (DoppelItem, ThreadMessage, ThreadMessage) {
+    let card = DoppelItem {
+        status: crate::doppel::model::ItemStatus::Open,
+        ..item("ab12cd")
+    };
+    store
+        .save_ledger(
+            "p",
+            &Ledger {
+                items: vec![card.clone()],
+                ..Ledger::default()
+            },
+        )
+        .unwrap();
+    let row = store
+        .append_thread(
+            "p",
+            ThreadMessage {
+                item_id: Some(card.id.clone()),
+                ..message("New: title ab12cd")
+            },
+        )
+        .unwrap();
+    let answer = store
+        .append_thread(
+            "p",
+            ThreadMessage {
+                at_ms: 500,
+                reply_to: Some(row.seq),
+                reply_certainty: Some(ReplyCertainty::Explicit),
+                ..said(text, Some(IngestState::Pending))
+            },
+        )
+        .unwrap();
+    (card, row, answer)
+}
+
+/// Ingest `op` for `answer` as the chat turn does, apply it to the stored
+/// ledger and commit it with its receipt. Returns the committed effects.
+fn ingest_and_commit(
+    store: &DoppelStore,
+    card: &DoppelItem,
+    answer: &ThreadMessage,
+    op: crate::doppel::model::DoppelOp,
+) -> Vec<MessageEffect> {
+    use crate::doppel::effects::{
+        ApplyCtx, IngestFacts, apply_all, effects_from_ingest, receipt_lines,
+    };
+    let situation = crate::doppel::situation::Situation::default();
+    let watch_ok = |_: &str| false;
+    let facts = IngestFacts {
+        message_seq: answer.seq,
+        scope: MessageScope::Project,
+        project_name: "shop",
+        pasted: false,
+        certainty: answer.reply_certainty,
+        answered_card: Some(card),
+        answered_outside: false,
+        rules: &[],
+        watch_ok: &watch_ok,
+        situation: &situation,
+        offset_min: 0,
+        about: None,
+    };
+    let ops = crate::doppel::model::DoppelOps {
+        reply: None,
+        ops: vec![op],
+    };
+    let mut result = effects_from_ingest(&ops, &facts, 1_000);
+    let mut ledger = store.load_ledger("p");
+    let ctx = ApplyCtx {
+        message: answer,
+        clicked: false,
+        offset_min: 0,
+    };
+    apply_all(&mut result.effects, &mut ledger, &ctx, 1_000);
+    let lines = receipt_lines(&result.effects, "shop", |_| None, 0);
+    let receipt = ReceiptRow {
+        message: ThreadMessage {
+            role: ThreadRole::Doppel,
+            reply_to: Some(answer.seq),
+            reply_certainty: Some(ReplyCertainty::Explicit),
+            ..message(&lines.join("\n"))
+        },
+        ords: result.effects.iter().map(|e| e.ord).collect(),
+    };
+    let TurnWritten::Now { effects, receipts } = store
+        .commit_turn(
+            "p",
+            TurnWrite {
+                message_seq: answer.seq,
+                ledger: Some(&ledger),
+                effects: result.effects,
+                receipts: vec![receipt],
+                ingest: Some(IngestState::Done),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("not written");
+    };
+    assert_eq!(receipts[0].text, lines.join("\n"));
+    effects
+}
+
+#[test]
+fn card_verdicts_stay_recorded_until_g4() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DoppelStore::new(dir.path());
+    let (card, row, answer) = answered_card(&store, "that one is wrong");
+    let effects = ingest_and_commit(
+        &store,
+        &card,
+        &answer,
+        crate::doppel::model::DoppelOp {
+            op: "verdict".into(),
+            kind: Some("wrong".into()),
+            ..Default::default()
+        },
+    );
+    // Until the owner ran G4 (`CARD_VERDICTS`), what was said is kept and
+    // the card is as it was.
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].state, EffectState::Recorded);
+    let stored = store.load_ledger("p");
+    assert_eq!(stored.items[0].status, card.status);
+    assert_eq!(stored.items[0].dismiss_reason, None);
+    let said = store.verdicts_since("p", 0);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].verdict, VerdictKind::Wrong);
+    assert_eq!(said[0].answered_seq, Some(row.seq));
+    assert_eq!(said[0].state, EffectState::Recorded);
+    // Its receipt says only that it was heard.
+    let thread = store.read_thread("p", 10);
+    assert_eq!(thread.last().unwrap().text, "Noted.");
+}
+
+#[test]
+fn said_verdicts_carry_both_seqs_and_the_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DoppelStore::new(dir.path());
+    let (card, row, answer) = answered_card(&store, "only the API, not the CLI");
+    let effects = ingest_and_commit(
+        &store,
+        &card,
+        &answer,
+        crate::doppel::model::DoppelOp {
+            op: "verdict".into(),
+            kind: Some("corrected".into()),
+            note: Some(format!("Only the API crashes, token {KEY}")),
+            ..Default::default()
+        },
+    );
+    let said = store.verdicts_since("p", 0);
+    // The correction is kept redacted.
+    let note = said[0].note.clone().unwrap();
+    assert!(note.starts_with("Only the API crashes"), "{note}");
+    assert!(!note.contains(KEY_TOKEN), "{note}");
+    assert_eq!(
+        said,
+        vec![SaidVerdict {
+            message_seq: answer.seq,
+            answered_seq: Some(row.seq),
+            item_id: Some("ab12cd".into()),
+            at_ms: 1_000,
+            verdict: VerdictKind::Corrected,
+            note: Some(note),
+            certainty: ReplyCertainty::Explicit,
+            state: effects[0].state,
+        }]
+    );
+    // The developer's message is done: nothing in it waits for a reply.
+    let stored = store.thread_message("p", answer.seq).unwrap();
+    assert_eq!(stored.ingest, Some(IngestState::Done));
 }

@@ -529,6 +529,21 @@ impl DoppelConfig {
         }
         changed
     }
+
+    /// Drop an instruction for every project: the one with `text` (case
+    /// ignored), and the switch-off of `watch`. Returns whether anything
+    /// changed.
+    pub fn remove_global_rule(&mut self, text: Option<&str>, watch: Option<&str>) -> bool {
+        let before = (self.instructions.len(), self.muted.len());
+        if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
+            self.instructions
+                .retain(|i| !i.trim().eq_ignore_ascii_case(text));
+        }
+        if let Some(watch) = watch.map(str::trim).filter(|w| !w.is_empty()) {
+            self.muted.retain(|m| m != watch);
+        }
+        before != (self.instructions.len(), self.muted.len())
+    }
 }
 
 /// Which file declared a custom watch or routine. A committed `.raum.toml`
@@ -2362,6 +2377,26 @@ mod tests {
 
     /// `[doppel]` in `config.toml` is edited by hand. A value that does not
     /// fit drops only that key; the rest of `[doppel]` and of the file loads.
+    #[test]
+    fn removing_a_global_instruction_by_text_or_watch() {
+        let mut cfg = DoppelConfig::default();
+        assert!(cfg.add_global_rule("Keep cards short", None));
+        assert!(cfg.add_global_rule("stop watching CI", Some("ci")));
+        assert_eq!(cfg.instructions, vec!["Keep cards short".to_string()]);
+        assert_eq!(cfg.muted, vec!["ci".to_string()]);
+        // By its text, whatever the case and spacing.
+        assert!(cfg.remove_global_rule(Some("  keep CARDS short "), None));
+        assert!(cfg.instructions.is_empty());
+        // By the watch it switched off; its text is not an instruction.
+        assert!(!cfg.remove_global_rule(Some("stop watching CI"), None));
+        assert!(cfg.remove_global_rule(None, Some("ci")));
+        assert!(cfg.muted.is_empty());
+        // Nothing there, nothing changed.
+        assert!(!cfg.remove_global_rule(Some("Keep cards short"), Some("ci")));
+        assert!(!cfg.remove_global_rule(None, None));
+        assert!(!cfg.remove_global_rule(Some("  "), Some("")));
+    }
+
     #[test]
     fn a_typo_in_the_global_doppel_table_does_not_break_config_toml() {
         let raw = r#"

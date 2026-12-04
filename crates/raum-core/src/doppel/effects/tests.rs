@@ -1,4 +1,6 @@
 use super::*;
+
+mod chat;
 use crate::doppel::ledger::LedgerLimits;
 use crate::doppel::model::{DismissReason, DoppelOp};
 
@@ -172,7 +174,7 @@ fn receipt_lines_never_claim_what_was_refused() {
             .take(3)
             .all(|e| e.state == EffectState::Refused)
     );
-    let lines = receipt_lines(&effects, "shop", |_| None);
+    let lines = receipt_lines(&effects, "shop", |_| None, 0);
     assert_eq!(
         lines,
         vec![
@@ -257,7 +259,12 @@ fn applied_effects_say_what_was_stored() {
         note: Some(CHANGED_SINCE.into()),
         ..global.clone()
     };
-    let lines = receipt_lines(&[ask(true), ask(false), global, changed], "shop", |_| None);
+    let lines = receipt_lines(
+        &[ask(true), ask(false), global, changed],
+        "shop",
+        |_| None,
+        0,
+    );
     assert_eq!(
         lines,
         vec![
@@ -292,7 +299,7 @@ fn a_failed_save_turns_every_effect_into_failed() {
         && e.updated_at_ms == 20));
     // One line, said once.
     assert_eq!(
-        receipt_lines(&effects, "shop", |_| None),
+        receipt_lines(&effects, "shop", |_| None, 0),
         vec!["I could not save that (database is locked).".to_string()]
     );
 }
@@ -347,7 +354,7 @@ fn the_receipt_comes_before_the_reply_and_both_answer_the_message() {
         reply: Some(" Sure, docs it is. "),
         error: None,
     };
-    let receipt = receipt_lines(&effects, "shop", |_| None);
+    let receipt = receipt_lines(&effects, "shop", |_| None, 0);
     let rows = chat_rows(&turn, &effects, receipt);
     let shape: Vec<(ThreadRole, &str, Vec<u32>)> = rows
         .iter()
@@ -379,7 +386,7 @@ fn the_receipt_comes_before_the_reply_and_both_answer_the_message() {
         reply: None,
         ..turn
     };
-    let receipt = receipt_lines(&effects, "shop", |_| None);
+    let receipt = receipt_lines(&effects, "shop", |_| None, 0);
     let rows = chat_rows(&quiet, &effects, receipt);
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r.message.text != NO_ANSWER));

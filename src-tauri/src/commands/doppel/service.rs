@@ -723,7 +723,9 @@ impl DoppelService {
             reply_certainty: Some(ReplyCertainty::Explicit),
             ..ThreadMessage::default()
         });
-        receipt.text = effects::receipt_lines(&reporting, &name, |_| None).join("\n");
+        receipt.text =
+            effects::receipt_lines(&reporting, &name, |_| None, watch::local_utc_offset() / 60)
+                .join("\n");
         receipt
     }
 
@@ -845,7 +847,12 @@ impl DoppelService {
             },
             |effects| {
                 let outcome = outcome.borrow();
-                let receipt = effects::receipt_lines(effects, &project_name, |_| None);
+                let receipt = effects::receipt_lines(
+                    effects,
+                    &project_name,
+                    |_| None,
+                    watch::local_utc_offset() / 60,
+                );
                 effects::chat_rows(
                     &ChatTurn {
                         addressed: message,
@@ -878,7 +885,12 @@ impl DoppelService {
             Err(TurnFailed { error, mut effects }) => {
                 warn!(project = slug, error = %error, "doppel: a chat turn could not be saved");
                 effects::mark_failed(&mut effects, &error, now_ms());
-                let lines = effects::receipt_lines(&effects, &project_name, |_| None);
+                let lines = effects::receipt_lines(
+                    &effects,
+                    &project_name,
+                    |_| None,
+                    watch::local_utc_offset() / 60,
+                );
                 let text = if lines.is_empty() {
                     effects::failed_line(&error)
                 } else {
@@ -4481,16 +4493,7 @@ fn set_global_rule(cfg: &mut DoppelConfig, text: &str, watch: Option<&str>, pres
     if present {
         return cfg.add_global_rule(text, watch);
     }
-    let before = (cfg.instructions.len(), cfg.muted.len());
-    let text = text.trim();
-    if !text.is_empty() {
-        cfg.instructions
-            .retain(|i| !i.trim().eq_ignore_ascii_case(text));
-    }
-    if let Some(watch) = watch.map(str::trim).filter(|w| !w.is_empty()) {
-        cfg.muted.retain(|m| m != watch);
-    }
-    before != (cfg.instructions.len(), cfg.muted.len())
+    cfg.remove_global_rule(Some(text), watch)
 }
 
 /// Take what is not the project ledger's business out of a triage answer,
@@ -6435,7 +6438,7 @@ mod tests {
                 .enumerate()
                 .all(|(i, s)| i == 4 || *s == MessageScope::Project)
         );
-        let lines = effects::receipt_lines(&held, "shop", |_| None);
+        let lines = effects::receipt_lines(&held, "shop", |_| None, 0);
         assert_eq!(
             lines,
             vec![
@@ -6495,7 +6498,7 @@ mod tests {
         assert_eq!(ask[0].state, EffectState::Applied);
         assert!(!ask[0].pending_write && ask[0].before.is_none() && ask[0].after.is_none());
         assert_eq!(
-            effects::receipt_lines(&[auto[0].clone(), ask[0].clone()], "Shop", |_| None),
+            effects::receipt_lines(&[auto[0].clone(), ask[0].clone()], "Shop", |_| None, 0),
             vec![
                 "I'll ask before investigating in Shop again.".to_string(),
                 "I already ask before running health checks in Shop.".to_string(),
@@ -6556,7 +6559,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            effects::receipt_lines(&planned, "shop", |_| None),
+            effects::receipt_lines(&planned, "shop", |_| None, 0),
             vec![
                 "Noted for all projects: \"Mention costs\"".to_string(),
                 "Already noted: \"mention COSTS\"".to_string(),
@@ -6620,7 +6623,7 @@ mod tests {
                         reply: Some("Sure."),
                         error: None,
                     };
-                    effects::chat_rows(&turn, es, effects::receipt_lines(es, "Shop", |_| None))
+                    effects::chat_rows(&turn, es, effects::receipt_lines(es, "Shop", |_| None, 0))
                 },
             )
             .unwrap();
