@@ -964,6 +964,18 @@ pub fn doppel_checks_answer<R: Runtime>(
     answered
 }
 
+/// How doppel understands a project, for the project's settings
+/// (plan 25 §3.15): read-only.
+#[tauri::command(async)]
+pub fn doppel_understanding<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+) -> raum_core::doppel::understanding::UnderstandingView {
+    let cfg = understanding::config_of(&app, &project_slug);
+    understanding::view(&svc, &project_slug, &cfg)
+}
+
 /// Leave one check out of the open question (its ⋯ menu). Only removes.
 #[tauri::command(async)]
 pub fn doppel_check_leave_out<R: Runtime>(

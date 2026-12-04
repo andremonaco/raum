@@ -1,19 +1,243 @@
-//! The checks doppel asks for once it understands a project (plan 25
-//! §3.10): opening the one question after a study converged, the owner's
-//! answer and "leave out", and the lookups an answer allowed. Every check
-//! is built by code from parts the files verified; only a click allows one.
+//! What doppel says and asks once it understands a project (plan 25
+//! §3.10, §3.11, §3.13): the overview with the one check question when a
+//! study converged (or from the files alone), later notes and gap
+//! questions, the owner's answer and "leave out", the lookups an answer
+//! allowed, and the read-only settings view. Every check is built by code
+//! from parts the files verified; only a click allows one. Every word is
+//! code's.
 
 use std::path::Path;
 
-use raum_core::config::Autonomy;
+use raum_core::config::{Autonomy, DoppelConfig};
+use raum_core::doppel::sources::{SourceState, SourceView, source_views};
+use raum_core::doppel::understanding::study::kept_hints;
 use raum_core::doppel::understanding::{
-    CheckAnswer, answer_checks, finish_lookup, leave_out, lookups_due, open_check_question,
+    CheckAnswer, OverviewContext, SightInput, StageSight, UnderstandingView, answer_checks,
+    finish_lookup, gap_question, later_note, leave_out, lookups_due, no_log_reader,
+    open_check_question, overview_due, prepare_overview, stage_sights, understanding_view,
 };
-use raum_core::doppel::{ThreadRole, validate_probe};
-use tracing::{debug, info};
+use raum_core::doppel::{ActivityKind, Ledger, ThreadMessage, ThreadRole, validate_probe};
+use tauri::{AppHandle, Manager, Runtime};
+use tracing::{debug, info, warn};
 
-use super::service::DoppelService;
+use super::service::{DoppelService, now_ms};
 use super::watch;
+use crate::state::AppHandleState;
+
+/// The doppel settings in force for `slug`.
+pub(super) fn config_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> DoppelConfig {
+    let state: tauri::State<'_, AppHandleState> = app.state();
+    state
+        .config_store
+        .lock()
+        .map(|store| super::config_for_project(&store, slug))
+        .unwrap_or_default()
+}
+
+/// The project's name as the owner sees it; its slug when it cannot be read.
+pub(super) fn project_name<R: Runtime>(app: &AppHandle<R>, slug: &str) -> String {
+    let state: tauri::State<'_, AppHandleState> = app.state();
+    state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|store| store.effective_project(slug).ok().flatten())
+        .map_or_else(|| slug.to_string(), |project| project.name)
+}
+
+/// The project's sources as a sight reads them: muted only by what the
+/// developer switched off (a mute doppel learned still collects).
+fn sources_of(
+    svc: &DoppelService,
+    slug: &str,
+    cfg: &DoppelConfig,
+    ledger: &Ledger,
+) -> Vec<SourceView> {
+    source_views(
+        cfg,
+        &SourceState::load(&svc.sources_path(slug)),
+        |watch| ledger.switched_off(watch),
+        watch::local_utc_offset(),
+    )
+}
+
+/// What doppel sees of each stage of `ledger`'s project now (plan 25
+/// §3.9), for a look's prompt and the settings view.
+pub(super) fn sights_of(
+    svc: &DoppelService,
+    slug: &str,
+    cfg: &DoppelConfig,
+    ledger: &Ledger,
+    now: u64,
+) -> Vec<StageSight> {
+    let sources = sources_of(svc, slug, cfg, ledger);
+    stage_sights(&SightInput {
+        ledger,
+        sources: &sources,
+        observe_off: cfg.observe == Autonomy::Off,
+        operate: &no_log_reader,
+        now_ms: now,
+        offset_min: watch::local_utc_offset() / 60,
+    })
+}
+
+/// A doppel row with `text`.
+fn doppel_row(text: &str, now: u64) -> ThreadMessage {
+    ThreadMessage {
+        at_ms: now,
+        role: ThreadRole::Doppel,
+        text: text.to_string(),
+        ..ThreadMessage::default()
+    }
+}
+
+/// Post the overview of `slug` when one is due (plan 25 §3.11): in one
+/// change the knowledge hands its model topics over, the check question
+/// opens, the project becomes ready and the row is written. If the row
+/// cannot be written nothing of it is kept, so it is tried again. Returns
+/// whether it was posted. `study_again`: the owner asked for this study.
+/// `failure`: why the last study failed, for the overview from the files
+/// alone.
+pub(super) fn post_overview(
+    svc: &DoppelService,
+    slug: &str,
+    cfg: &DoppelConfig,
+    project: &str,
+    study_again: bool,
+    failure: Option<&str>,
+) -> bool {
+    let state = SourceState::load(&svc.sources_path(slug));
+    let offset = watch::local_utc_offset();
+    let mut posted = false;
+    svc.mutate(slug, |ledger, now| {
+        let Some(due) = overview_due(&ledger.understanding, study_again) else {
+            return false;
+        };
+        let sources = source_views(cfg, &state, |watch| ledger.switched_off(watch), offset);
+        let hints = kept_hints(ledger);
+        let before = ledger.clone();
+        let text = prepare_overview(
+            ledger,
+            due,
+            &OverviewContext {
+                project,
+                failure,
+                hints: &hints,
+                sources: &sources,
+                observe_off: cfg.observe == Autonomy::Off,
+                offset_min: offset / 60,
+            },
+            now,
+        );
+        match svc.store().append_thread(slug, doppel_row(&text, now)) {
+            Ok(row) => {
+                ledger.understanding.overview.seq = Some(row.seq);
+                posted = true;
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, project = slug, "doppel: the overview could not be written");
+                *ledger = before;
+                false
+            }
+        }
+    });
+    if posted {
+        info!(project = %slug, "doppel: overview posted");
+    }
+    posted
+}
+
+/// Say what `f` returns, in the same change as what `f` recorded; if the
+/// row cannot be written the ledger is left as it was.
+fn say(
+    svc: &DoppelService,
+    slug: &str,
+    f: impl FnOnce(&mut Ledger, u64) -> Option<String>,
+) -> bool {
+    let mut said = false;
+    svc.mutate(slug, |ledger, now| {
+        let before = ledger.clone();
+        let Some(text) = f(ledger, now) else {
+            return false;
+        };
+        match svc.store().append_thread(slug, doppel_row(&text, now)) {
+            Ok(_) => {
+                said = true;
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, project = slug, "doppel: thread append failed");
+                *ledger = before;
+                false
+            }
+        }
+    });
+    said
+}
+
+/// When a study ends: the overview if one is due; otherwise, once the
+/// project is ready, a note if where it runs, how it is watched or its
+/// releases changed, and newly wanted checks (at most weekly). Nothing is
+/// asked before the overview.
+pub(super) fn after_study(
+    svc: &DoppelService,
+    slug: &str,
+    cfg: &DoppelConfig,
+    project: &str,
+    study_again: bool,
+    failure: Option<&str>,
+) {
+    if post_overview(svc, slug, cfg, project, study_again, failure) {
+        return;
+    }
+    if !svc.ledger(slug).understanding.ready() {
+        return;
+    }
+    say(svc, slug, |ledger, now| {
+        let hints = kept_hints(ledger);
+        later_note(ledger, &hints, now)
+    });
+    open_question(svc, slug, cfg.observe);
+}
+
+/// On a scheduled beat: an overview still owed (a study that converged or
+/// kept failing before the overview existed), then, once the project is
+/// ready, newly wanted checks and at most one gap question.
+pub(super) fn on_beat(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, project: &str) {
+    post_overview(svc, slug, cfg, project, false, None);
+    if !svc.ledger(slug).understanding.ready() {
+        return;
+    }
+    open_question(svc, slug, cfg.observe);
+    say(svc, slug, |ledger, now| {
+        let hints = kept_hints(ledger);
+        gap_question(ledger, &hints, project, now)
+    });
+}
+
+/// The project's settings view (plan 25 §3.15): read-only.
+pub(super) fn view(svc: &DoppelService, slug: &str, cfg: &DoppelConfig) -> UnderstandingView {
+    let ledger = svc.ledger(slug);
+    let now = now_ms();
+    let sights = sights_of(svc, slug, cfg, &ledger, now);
+    let studying = svc
+        .activity(slug)
+        .into_iter()
+        .find(|a| a.kind == ActivityKind::Studying)
+        .map(|a| {
+            a.detail
+                .unwrap_or_else(|| "getting to know the project".to_string())
+        });
+    understanding_view(
+        &ledger,
+        &sights,
+        &kept_hints(&ledger),
+        studying,
+        now,
+        watch::local_utc_offset() / 60,
+    )
+}
 
 /// The answer was not kept (the ledger could not be saved).
 const NOT_SAVED: &str = "That answer was not saved. Try again.";
@@ -166,5 +390,101 @@ mod tests {
         let thread = svc.thread("p", 10);
         assert_eq!(thread.last().unwrap().text, "Allowed 1 check.");
         assert_eq!(thread.last().unwrap().role, ThreadRole::Event);
+    }
+
+    #[test]
+    fn the_overview_row_is_written_once_with_its_question() {
+        let (_dir, svc) = service_with_part();
+        let cfg = DoppelConfig::default();
+        assert!(post_overview(&svc, "p", &cfg, "shop", false, None));
+        let ledger = svc.ledger("p");
+        assert!(ledger.understanding.ready());
+        let q = ledger
+            .understanding
+            .question
+            .as_ref()
+            .expect("asked with the overview");
+        assert_eq!(q.items[0].command, "fly status -a shop-web");
+        let thread = svc.thread("p", 10);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].role, ThreadRole::Doppel);
+        assert!(
+            thread[0]
+                .text
+                .starts_with("I looked shop over. This is how I understand it.")
+        );
+        assert_eq!(ledger.understanding.overview.seq, Some(thread[0].seq));
+        // Once; a beat or a later study says nothing more.
+        assert!(!post_overview(&svc, "p", &cfg, "shop", false, None));
+        after_study(&svc, "p", &cfg, "shop", false, None);
+        on_beat(&svc, "p", &cfg, "shop");
+        assert_eq!(svc.thread("p", 10).len(), 1);
+        // Study again: a fresh one.
+        assert!(post_overview(&svc, "p", &cfg, "shop", true, None));
+        assert_eq!(svc.thread("p", 10).len(), 2);
+    }
+
+    #[test]
+    fn a_study_that_keeps_failing_ends_in_an_overview_from_the_files() {
+        let (_dir, svc) = service_with_part();
+        let cfg = DoppelConfig::default();
+        svc.mutate("p", |ledger, _| {
+            ledger.understanding.round.converged_ms = 0;
+            ledger.understanding.round.failed = 2;
+            true
+        });
+        after_study(
+            &svc,
+            "p",
+            &cfg,
+            "shop",
+            false,
+            Some("the model did not answer"),
+        );
+        assert!(svc.thread("p", 10).is_empty());
+        assert!(!svc.ledger("p").understanding.ready());
+        svc.mutate("p", |ledger, _| {
+            ledger.understanding.round.failed = 3;
+            true
+        });
+        after_study(
+            &svc,
+            "p",
+            &cfg,
+            "shop",
+            false,
+            Some("the model did not answer"),
+        );
+        let thread = svc.thread("p", 10);
+        assert!(
+            thread[0].text.starts_with(
+                "I could not finish reading shop (the model did not answer). This is what its \
+                 files show."
+            ),
+            "{}",
+            thread[0].text
+        );
+        let ledger = svc.ledger("p");
+        assert!(ledger.understanding.ready());
+        assert!(ledger.understanding.overview.files_only);
+    }
+
+    #[test]
+    fn checks_off_overview_asks_nothing_now_or_on_a_beat() {
+        let (_dir, svc) = service_with_part();
+        let cfg = DoppelConfig {
+            observe: Autonomy::Off,
+            ..DoppelConfig::default()
+        };
+        // Checks off: the overview says so and nothing is asked, now or on
+        // a beat.
+        assert!(post_overview(&svc, "p", &cfg, "shop", false, None));
+        on_beat(&svc, "p", &cfg, "shop");
+        assert!(svc.ledger("p").understanding.question.is_none());
+        assert!(
+            svc.thread("p", 10)[0].text.ends_with(
+                "Checks are switched off for this project, so I will not ask to run any."
+            )
+        );
     }
 }

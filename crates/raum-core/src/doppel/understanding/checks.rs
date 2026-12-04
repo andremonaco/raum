@@ -301,6 +301,35 @@ fn lookup_for(entry: &Entry) -> Option<(String, String, String, String)> {
     Some((rule.key.to_string(), command, then, label))
 }
 
+/// The label of the check code would build for `entry`'s part, directly or
+/// after a lookup; `None` when it builds none.
+pub fn check_label(entry: &Entry) -> Option<String> {
+    status_check(entry)
+        .map(|(_, label)| label)
+        .or_else(|| lookup_for(entry).map(|(.., label)| label))
+}
+
+/// A scope value the status check of `entry`'s part needs, the files do
+/// not give and no lookup can find: the key, in words ("resource group").
+pub fn missing_scope(entry: &Entry) -> Option<String> {
+    let part = entry.part.as_ref()?;
+    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
+    let looked_up = LOOKUPS
+        .iter()
+        .find(|r| r.providers.contains(&part.provider.as_str()))
+        .map(|r| r.key);
+    check
+        .needs
+        .iter()
+        .find(|key| !part.scope.contains_key(**key) && looked_up != Some(**key))
+        .map(|key| key.replace('_', " "))
+}
+
+/// A status check template exists for `provider`.
+pub fn has_template(provider: &str) -> bool {
+    STATUS_CHECKS.iter().any(|c| c.provider == provider)
+}
+
 /// `p` + six hex characters of `text`, not yet used by a probe or lookup.
 fn check_id(ledger: &Ledger, prefix: &str, text: &str) -> String {
     let mut salt = 0u32;
@@ -387,7 +416,9 @@ pub fn open_check_question(
     now: u64,
 ) -> Option<CheckQuestion> {
     let u = &ledger.understanding;
-    if u.question.is_some() || u.round.converged_ms == 0 || observe_off {
+    // After a converged study, or the overview from the files alone.
+    let studied = u.round.converged_ms > 0 || u.overview.files_only;
+    if u.question.is_some() || !studied || observe_off {
         return None;
     }
     let first = u.last_question_ms == 0;

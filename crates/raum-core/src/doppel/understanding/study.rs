@@ -21,8 +21,8 @@ use regex::Regex;
 use super::survey::{Material, Shown, Survey, parse_cite, verify, verify_value};
 use super::{
     CHAT_CITE_STALE_MS, Cite, EntryDraft, FRESHNESS_EVERY_MS, Gap, Hints, LifeStage,
-    MAX_GAP_PASSES, MAX_TRIES_PER_SLOT, Part, ScopeFrom, ScopeValue, Slot, Understanding,
-    parse_slot,
+    MAX_GAP_PASSES, MAX_TRIES_PER_SLOT, Part, ScopeFrom, ScopeValue, SeenHints, Slot,
+    Understanding, parse_slot,
 };
 use crate::doppel::hydrate::HydrationPhase;
 use crate::doppel::knowledge::{HISTORY_TOPICS, is_model_topic};
@@ -43,12 +43,24 @@ pub fn hints_from(survey: &Survey, ledger: &Ledger) -> Hints {
     Hints {
         markers: survey.markers.clone(),
         unread: survey.unread.clone(),
-        deployments_seen: ledger
-            .situation
-            .commitments
-            .iter()
-            .any(crate::doppel::situation::Commitment::observed_service),
+        deployments_seen: deployments_seen(ledger),
     }
+}
+
+/// The same from what the last survey left in the model
+/// ([`Understanding::seen`]), for a look, the settings view and the beat,
+/// which have no survey at hand.
+pub fn kept_hints(ledger: &Ledger) -> Hints {
+    ledger.understanding.seen.hints(deployments_seen(ledger))
+}
+
+/// The situation saw a deployment of this project.
+fn deployments_seen(ledger: &Ledger) -> bool {
+    ledger
+        .situation
+        .commitments
+        .iter()
+        .any(crate::doppel::situation::Commitment::observed_service)
 }
 
 /// The stages a pass fills (the chats pass and a gap pass: any).
@@ -369,6 +381,7 @@ impl Understanding {
     /// A study begins: what code read without a model goes in at once, and
     /// a full study starts its round of gap passes again.
     pub fn begin_study(&mut self, survey: &Survey, full: bool, now: u64) {
+        self.seen = SeenHints::of(&survey.markers, &survey.unread);
         for draft in &survey.code_entries {
             // A slot already full of the developer's entries keeps them.
             let _ = self.add(draft.clone(), Origin::ObservedByCode, now);
@@ -539,6 +552,7 @@ impl Understanding {
                 }
             }
         }
+        self.seen = SeenHints::of(&survey.markers, &survey.unread);
         self.fresh_at_ms = now;
         out
     }

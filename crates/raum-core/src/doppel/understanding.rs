@@ -28,16 +28,26 @@ use super::origin::Origin;
 use super::situation::{Change, DAY_MS, clean_label, clean_text, clip, hex6};
 
 pub mod checks;
+pub mod overview;
 pub mod state;
 pub mod study;
 pub mod survey;
+#[cfg(test)]
+mod testkit;
 
 pub use checks::{
     CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, LOOKUPS, Lookup,
     PART_WRONG_PAUSED, STATUS_CHECKS, answer_checks, finish_lookup, leave_out, lookups_due,
     open_check_question, status_check, wanted_checks,
 };
-pub use state::{Sight, SightStatus, StageSight};
+pub use overview::{
+    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, gap_question, later_note,
+    listed, overview_due, overview_text, prepare_overview, understanding_view,
+};
+pub use state::{
+    NowLine, OperateSight, Sight, SightInput, SightStatus, StageSight, no_log_reader,
+    not_watched_lines, stage_sights,
+};
 
 /// Entries kept per project.
 pub const MAX_ENTRIES: usize = 160;
@@ -727,6 +737,11 @@ pub struct StudyRound {
     /// Studies that failed in a row.
     pub failed: u8,
     pub converged_ms: u64,
+    /// What the full study of this round read, in the owner's words ("12
+    /// docs, 40 chats (25 Claude Code, 15 Codex) and 9 infrastructure
+    /// files"), for the overview. Empty: nothing.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub listed: String,
 }
 
 /// The one overview message.
@@ -738,6 +753,10 @@ pub struct Overview {
     pub seq: Option<u64>,
     /// Shown from the files alone after studies kept failing.
     pub files_only: bool,
+    /// Stage key → the line the owner was last told for where it runs, how
+    /// it is watched and releases; a later study that changes one says so.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub announced: BTreeMap<String, String>,
 }
 
 /// The project model.
@@ -768,6 +787,11 @@ pub struct Understanding {
     /// ([`study::Freshen::restudy`]); cleared by the study that does.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub restudy: BTreeSet<LifeStage>,
+    /// What the last survey saw beside the entries ([`SeenHints`]), so a
+    /// look, the settings view and a gap question judge slots as the study
+    /// did.
+    #[serde(skip_serializing_if = "SeenHints::is_empty")]
+    pub seen: SeenHints,
 }
 
 /// What a pass, the survey or the owner wants to note.
@@ -810,6 +834,92 @@ impl Hints {
             .into_iter()
             .flatten()
             .filter(move |m| m.slot == slot.key)
+    }
+}
+
+/// A [`Marker`] as the ledger keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeptMarker {
+    pub stage: LifeStage,
+    /// The slot's key within the stage.
+    pub slot: String,
+    /// A key of [`PROVIDERS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub path: String,
+    pub line: u32,
+}
+
+/// The survey's side of [`Hints`], kept between studies: the first marker
+/// per stage, slot and provider (all that judging a slot reads), and the
+/// stages whose material was left unread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SeenHints {
+    pub markers: Vec<KeptMarker>,
+    pub unread: BTreeSet<LifeStage>,
+}
+
+impl SeenHints {
+    pub fn is_empty(&self) -> bool {
+        self.markers.is_empty() && self.unread.is_empty()
+    }
+
+    /// What to keep of a survey's markers and unread stages.
+    pub fn of(markers: &BTreeMap<LifeStage, Vec<Marker>>, unread: &BTreeSet<LifeStage>) -> Self {
+        let mut kept: Vec<KeptMarker> = Vec::new();
+        for (stage, list) in markers {
+            for m in list {
+                let provider = m.provider.map(str::to_string);
+                let known = kept
+                    .iter()
+                    .any(|k| k.stage == *stage && k.slot == m.slot && k.provider == provider);
+                if !known {
+                    kept.push(KeptMarker {
+                        stage: *stage,
+                        slot: m.slot.to_string(),
+                        provider,
+                        path: m.path.clone(),
+                        line: m.line,
+                    });
+                }
+            }
+        }
+        Self {
+            markers: kept,
+            unread: unread.clone(),
+        }
+    }
+
+    /// The hints these stand for; a marker whose slot or provider no
+    /// longer exists is dropped.
+    pub fn hints(&self, deployments_seen: bool) -> Hints {
+        let mut markers: BTreeMap<LifeStage, Vec<Marker>> = BTreeMap::new();
+        for k in &self.markers {
+            let Some(slot) = parse_slot(&format!("{}.{}", k.stage.key(), k.slot)) else {
+                continue;
+            };
+            let provider = match &k.provider {
+                Some(p) => match find_provider(p) {
+                    Some(found) => Some(found.key),
+                    None => continue,
+                },
+                None => None,
+            };
+            markers.entry(k.stage).or_default().push(Marker {
+                path: k.path.clone(),
+                line: k.line,
+                word: "",
+                provider,
+                slot: slot.key,
+            });
+        }
+        Hints {
+            markers,
+            unread: self.unread.clone(),
+            deployments_seen,
+        }
     }
 }
 
@@ -1541,7 +1651,7 @@ fn is_model(origin: Origin) -> bool {
 }
 
 /// "Fly.io app `raum-web`".
-fn part_label(part: &Part) -> String {
+pub(crate) fn part_label(part: &Part) -> String {
     let label = find_provider(&part.provider).map_or(part.provider.as_str(), |p| p.label);
     format!("{label} `{}`", part.name)
 }

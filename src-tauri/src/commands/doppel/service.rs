@@ -34,13 +34,13 @@ use raum_core::doppel::effects::{
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
-use raum_core::doppel::understanding::LifeStage;
 use raum_core::doppel::understanding::study::{
     GapPass, StudyReport, directed_pass, hints_from, next_gap_pass, pass_stages,
 };
 use raum_core::doppel::understanding::survey::{
     self as survey, NO_BLOB, Survey, current_lines, listing_without_git,
 };
+use raum_core::doppel::understanding::{LifeStage, StageSight, listed};
 use raum_core::doppel::{
     ActiveSession, Addressed, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
@@ -56,9 +56,9 @@ use raum_core::doppel::{
     build_scout_prompt,
 };
 use raum_core::doppel::{
-    HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationScope, PassTally, ProjectReading, ProjectState,
-    StudyInput, StudyPrompt, build_study_prompt, collect_state, finish_hydration, read_project,
-    study_due,
+    HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationRead, HydrationScope, PassTally,
+    ProjectReading, ProjectState, StudyInput, StudyPrompt, build_study_prompt, collect_state,
+    finish_hydration, read_project, study_due,
 };
 use raum_core::doppel::{NEVER_AUTO_MUTED, WATCH_ISSUES, plan_utilization};
 use raum_core::doppel::{Probe, WATCH_OPERATIONS, build_reflect_prompt, validate_probe};
@@ -1893,10 +1893,12 @@ impl DoppelService {
         {
             self.hydrate_soon(app, slug);
         }
-        // New checks the model's parts allow, asked at most weekly once
-        // the first question was answered.
+        // An overview still owed; after it, new checks the model's parts
+        // allow (at most weekly once the first question was answered) and
+        // at most one question about a gap.
         if scheduled && !self.hydration_claimed(slug) {
-            super::understanding::open_question(self, slug, cfg.observe);
+            let name = super::understanding::project_name(app, slug);
+            super::understanding::on_beat(self, slug, cfg, &name);
         }
 
         // Think over how its reports were taken once enough verdicts are in.
@@ -2459,6 +2461,8 @@ impl DoppelService {
             _ => None,
         };
         let mut directed_done = false;
+        // Sessions the chats pass was shown, for what the overview says it read.
+        let mut chats_read = 0;
         for &phase in plan.scope.phases() {
             loop {
                 // A gap pass: the next one, until none is left (converged),
@@ -2557,6 +2561,9 @@ impl DoppelService {
                     break;
                 };
                 shown_so_far.extend(prompt.shown.files.keys().cloned());
+                if phase == HydrationPhase::Chats {
+                    chats_read = prompt.chats_taken;
+                }
                 let detail = match phase {
                     HydrationPhase::Docs => {
                         format!("reading {}", count(docs_read, "doc", "docs"))
@@ -2619,6 +2626,15 @@ impl DoppelService {
             }
         }
 
+        // What a full study read, in the owner's words, for its overview.
+        let listed = full.then(|| {
+            let chats = &evidence.chats[..chats_read.min(evidence.chats.len())];
+            listed(&HydrationRead::of(
+                chats,
+                docs_read,
+                evidence.reading.infra.len(),
+            ))
+        });
         let (svc, owned, final_tally) = (self.clone(), slug.to_string(), tally.clone());
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
@@ -2629,18 +2645,36 @@ impl DoppelService {
                 } else {
                     0
                 };
+                if let Some(listed) = listed {
+                    round.listed = listed;
+                }
                 true
             })
         })
         .await;
         info!(project = %slug, ?tally, entries, left_for_later, "doppel: study finished");
-        // A converged study asks which checks doppel may run.
-        let (svc, owned, observe) = (self.clone(), slug.to_string(), plan.observe);
+        // The overview once the study converged (or kept failing), with the
+        // one check question; after it, a note on what changed and newly
+        // wanted checks.
+        let cfg = super::understanding::config_of(app, slug);
+        let failure = tally.failures.last().map(|(_, why)| why.clone());
+        let (svc, owned, name, study_again) = (
+            self.clone(),
+            slug.to_string(),
+            plan.name.clone(),
+            manual && full,
+        );
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            super::understanding::open_question(&svc, &owned, observe)
+            super::understanding::after_study(
+                &svc,
+                &owned,
+                &cfg,
+                &name,
+                study_again,
+                failure.as_deref(),
+            );
         })
         .await;
-        // Nothing is said here yet: the overview at convergence does that.
         drop(place);
         drop(activity);
         Ok(())
@@ -2803,7 +2837,6 @@ impl DoppelService {
             } else {
                 0
             },
-            observe: cfg.observe,
         })
     }
 
@@ -3751,7 +3784,8 @@ impl DoppelService {
             )
         };
         // How the project works, in every look and chat turn.
-        let understanding = understanding_lines(&ledger, look_at);
+        let sights = super::understanding::sights_of(self, slug, &cfg, &ledger, look_at);
+        let understanding = understanding_lines(&ledger, &sights, look_at);
         let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
         let owed = verify::owed(&self.store, slug, trigger == Trigger::Chat, look_at);
         let prompt = build_prompt(&ObserverContext {
@@ -4152,8 +4186,6 @@ struct HydrationPlan {
     root: PathBuf,
     /// The chats pass reads sessions newer than this (0: all recent ones).
     chats_since_ms: u64,
-    /// The project's observe setting: off asks no check question.
-    observe: Autonomy,
 }
 
 /// Everything one hydration reads, collected before any model runs.
@@ -5259,11 +5291,12 @@ pub(super) fn elective(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> Electiv
 }
 
 /// The lines of "# How this project works" for a look or a chat turn
-/// (`Understanding::prompt_lines`).
-pub(super) fn understanding_lines(ledger: &Ledger, now: u64) -> Vec<String> {
+/// (`Understanding::prompt_lines`): with what doppel sees of each stage,
+/// and the slots judged as the last study judged them.
+pub(super) fn understanding_lines(ledger: &Ledger, sights: &[StageSight], now: u64) -> Vec<String> {
     ledger.understanding.prompt_lines(
-        &[],
-        &raum_core::doppel::understanding::Hints::default(),
+        sights,
+        &raum_core::doppel::understanding::study::kept_hints(ledger),
         now,
     )
 }
