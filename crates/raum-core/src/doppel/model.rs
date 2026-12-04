@@ -319,13 +319,19 @@ impl DoppelItem {
     /// What the user's handling of this item says about its worth.
     pub fn response(&self) -> Response {
         let claimed = self.claimed_by.is_some() || self.claimed_harness.is_some();
-        let engaged = (claimed && !self.claimed_by_look)
+        // A fix doppel started on its own is doppel acting, not the user:
+        // it says nothing about their interest until they merge it.
+        let by_doppel = self.dispatch_auto;
+        let merged = self.pr.as_ref().is_some_and(|pr| pr.state == "merged");
+        let engaged = (claimed && !self.claimed_by_look && !by_doppel)
             // Survives a reopen, which clears who claimed it.
-            || self.dispatched
+            || (self.dispatched && !by_doppel)
             // An investigation doppel started on its own says nothing about
             // the user's interest; only one they asked for does.
             || self.research_requested
-            || self.dismiss_reason == Some(DismissReason::AlreadyDone);
+            || self.dismiss_reason == Some(DismissReason::AlreadyDone)
+            // The user merged doppel's fix.
+            || (by_doppel && merged);
         match self.status {
             // "It's wrong" is a verdict on this card, not on its category —
             // but this card must not come back.
@@ -872,6 +878,55 @@ mod tests {
                 .get("fixWorktree")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_fix_doppel_started_on_its_own_is_not_the_developer_acting() {
+        let auto = DoppelItem {
+            status: ItemStatus::Claimed,
+            claimed_by: Some("raum-codex-1".into()),
+            claimed_harness: Some(AgentKind::Codex),
+            dispatched: true,
+            dispatch_auto: true,
+            fix_branch: Some("doppel/fix-ab12cd".into()),
+            ..DoppelItem::default()
+        };
+        assert_eq!(auto.response(), Response::None);
+        let landed = DoppelItem {
+            status: ItemStatus::Landed,
+            ..auto.clone()
+        };
+        assert_eq!(landed.response(), Response::None);
+        let open_pr = DoppelItem {
+            pr: Some(FixPr {
+                state: "open".into(),
+                ..FixPr::default()
+            }),
+            ..landed.clone()
+        };
+        assert_eq!(open_pr.response(), Response::None);
+        // The developer merged it: that is acting on it.
+        let merged = DoppelItem {
+            status: ItemStatus::Done,
+            pr: Some(FixPr {
+                state: "merged".into(),
+                ..FixPr::default()
+            }),
+            ..landed.clone()
+        };
+        assert_eq!(merged.response(), Response::Acted);
+        // A fix they started with a click is theirs.
+        let clicked = DoppelItem {
+            dispatch_auto: false,
+            ..auto.clone()
+        };
+        assert_eq!(clicked.response(), Response::Acted);
+        // Dismissing doppel's fix is still a verdict.
+        let dismissed = DoppelItem {
+            status: ItemStatus::Dismissed,
+            ..auto
+        };
+        assert_eq!(dismissed.response(), Response::Rejected);
     }
 
     #[test]

@@ -57,7 +57,7 @@ it already sees and lets everything else follow:
 
 | Tempo        | When                                             | What doppel does | How often it speaks |
 | ------------ | ------------------------------------------------ | ---------------- | ------------------- |
-| active       | sessions ran in the last day and a half, or six or more turns in the last few days | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
+| active       | you typed to an agent in the last day and a half, or six or more of your prompts and the turns they started in the last few days (sessions doppel started do not count) | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
 | production   | quiet, but doppel knows it is deployed (a deployment fact from the project or from you, not one read in an issue or a web page, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
 | quiet        | quiet and not known to be deployed               | Only security alerts and pull requests waiting on you | at most once a day |
 
@@ -332,14 +332,17 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   what you dismissed or left alone. Three misses with no hit — or six misses
   outnumbering hits four to one — and it stops raising that category. Only
   the last two months count, and a mute doppel taught itself lasts a month:
-  then the watch is tried again and judged afresh.
+  then the watch is tried again and judged afresh. Fixes doppel started on
+  its own count only once you merge them.
 - **It learns what you value, not only what to drop.** Every look is shown
   its own track record with you per category, and the things you acted on
   most recently, as the kind of thing to look for more of.
 - **It keeps lessons about you.** Once a few reports have a verdict, a cheap
   reflection run looks back at what you acted on, turned down and called
-  wrong, at what you wrote to doppel, and at what you asked your coding
-  agents for, and keeps at most ten one-sentence lessons current ("acts on
+  wrong, at what you wrote to doppel, and at what you typed to your coding
+  agents (not messages between agents or doppel's own launch prompts; what
+  you typed is kept for 30 days for this), and keeps at most ten
+  one-sentence lessons current ("acts on
   backend reliability; ignores frontend refactors"). Lessons are shown to
   every later run — looks, research scouts, ideas, investigations — and to
   you under *What it has learned about you*, where each can be forgotten. A

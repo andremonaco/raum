@@ -21,7 +21,7 @@ use super::model::{
     DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Response, ThreadMessage, ThreadRole,
     redact_fact_key,
 };
-use super::origin::Origin;
+use super::origin::{Origin, PromptAuthor};
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -214,7 +214,7 @@ what this says about what they want from you, and keep your list of lessons true
     }
     if !prompts.is_empty() {
         p.push_str(
-            "\n# What they asked their coding agents for (oldest first)\n\
+            "\n# What they typed to their coding agents (oldest first)\n\
 Look for corrections and conventions they repeat (\"no, don't…\", \"always…\", \"use X not Y\").\n",
         );
         for e in prompts {
@@ -973,7 +973,17 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
         let text = clip_chars(&text, MAX_JOURNAL_TEXT_CHARS);
         let _ = match e.kind {
             JournalKind::Prompt => {
-                writeln!(p, "- session {session} — developer prompt:\n  {text}")
+                let who = match e.prompt_author() {
+                    Some(PromptAuthor::Agent) => {
+                        "message delivered from another agent session or a command's output \
+                         (not the developer's words)"
+                    }
+                    Some(PromptAuthor::Doppel) => {
+                        "doppel's own launch prompt (not the developer's words)"
+                    }
+                    Some(PromptAuthor::Typed) | None => "developer prompt",
+                };
+                writeln!(p, "- session {session} — {who}:\n  {text}")
             }
             JournalKind::Completed => writeln!(
                 p,
@@ -997,6 +1007,39 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
 mod tests {
     use super::*;
     use crate::doppel::model::{DismissReason, DoppelOps, Rule};
+
+    #[test]
+    fn the_journal_says_who_wrote_a_prompt() {
+        let prompt = |text: &str, author: Option<PromptAuthor>| JournalEntry {
+            kind: JournalKind::Prompt,
+            session: "raum-claude-1".into(),
+            text: text.into(),
+            author,
+            ..JournalEntry::default()
+        };
+        let entries = [
+            prompt("fix the flaky test", Some(PromptAuthor::Typed)),
+            prompt(
+                "[raum-msg-1a2b3c Message]\nare the tests green?\n[/raum-msg-1a2b3c]",
+                None,
+            ),
+            prompt("Add a test.", Some(PromptAuthor::Doppel)),
+            prompt("an old prompt", None),
+        ];
+        let mut p = String::new();
+        render_journal(&mut p, &entries);
+        let lines: Vec<&str> = p.lines().filter(|l| l.starts_with("- session")).collect();
+        assert_eq!(
+            lines,
+            [
+                "- session raum-claude-1 — developer prompt:",
+                "- session raum-claude-1 — message delivered from another agent session or a \
+                 command's output (not the developer's words):",
+                "- session raum-claude-1 — doppel's own launch prompt (not the developer's words):",
+                "- session raum-claude-1 — developer prompt:",
+            ]
+        );
+    }
 
     #[test]
     fn outside_facts_are_marked_unverified() {
