@@ -297,7 +297,8 @@ session for everything else.
 - **Start a session here** — your harness on it right where it is, in front
   of you,
 - **Investigate** (read-only) — a stronger agent looks into it and reports
-  back into the card and the thread,
+  back into the card and the thread; later looks see the start of that
+  report on the card,
 - **Fix in a worktree** (new worktree, opens a pull request) — a stronger
   agent gets a fresh worktree on a `doppel/…` branch as a background session
   with instructions to make the change, run the checks and open a pull
