@@ -4837,6 +4837,8 @@ impl DoppelService {
 
 #[cfg(test)]
 mod probe_tests;
+#[cfg(test)]
+mod replay;
 
 /// What one probe run produced.
 struct ProbeResult {
@@ -8004,7 +8006,7 @@ mod tests {
         );
     }
 
-    fn live_kind(name: &str) -> AgentKind {
+    pub(super) fn live_kind(name: &str) -> AgentKind {
         match name {
             "codex" => AgentKind::Codex,
             "opencode" => AgentKind::OpenCode,
@@ -8014,7 +8016,7 @@ mod tests {
 
     /// `RAUM_DOPPEL_MODEL` / `RAUM_DOPPEL_EFFORT`, else the harness's cheap
     /// default.
-    fn live_model(kind: AgentKind) -> Option<raum_core::harness::ModelOverride> {
+    pub(super) fn live_model(kind: AgentKind) -> Option<raum_core::harness::ModelOverride> {
         match std::env::var("RAUM_DOPPEL_MODEL") {
             Ok(model) if !model.trim().is_empty() => Some(raum_core::harness::ModelOverride {
                 model,
@@ -8026,7 +8028,7 @@ mod tests {
 
     /// Distinct event types of a run's output, with the tool or item kind:
     /// what the run actually did.
-    fn run_digest(stdout: &str) -> Vec<String> {
+    pub(super) fn run_digest(stdout: &str) -> Vec<String> {
         let mut seen: Vec<String> = Vec::new();
         for event in stdout
             .lines()

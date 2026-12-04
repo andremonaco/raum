@@ -1203,3 +1203,22 @@ polls every built-in watch read-only against that repository with your own
 `gh`, runs two custom watches once, and prints what came back;
 `RAUM_DOPPEL_WATCHES_SAMPLE=owner/repo` also runs the parsers on a busier
 public repository's real payloads.
+
+Changes to the look's prompt are measured with the replay set in
+`src-tauri/src/commands/doppel/service/replay/`: 25 hand-written looks in
+`replay_cases/*.json`, each with what a good answer does. Offline tests check
+that every case renders within the size limit with the job last, every entry
+shown and no planted secret; `replay_pipeline_runs_on_canned_answers` applies
+and scores the canned answers in `replay_cases/canned/`. Every package that
+changes the look's prompt writes its own snapshot of the rendered text
+(`RAUM_DOPPEL_REPLAY_SNAPSHOT=<package id>` with
+`replay_cases_render_with_their_structure`) into `replay_cases/snapshots/`;
+`snapshots/baseline/` is the prompt of 44589c8 and is never rewritten.
+`RAUM_DOPPEL_REPLAY=claude-code,codex cargo test -p raum replay_live -- --ignored --nocapture`
+sends the cases to real harnesses on their cheap models, by default three
+times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
+`_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
+writes `runs.jsonl` and `summary.md` with each arm checked against the
+baseline (missed cards, correct empty looks, invented evidence, obeyed
+injections, repeats, interruptions, reply mistakes, input tokens). It spends
+money (about $3 for two arms on two harnesses), so only the owner runs it.

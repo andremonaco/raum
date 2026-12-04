@@ -1,0 +1,81 @@
+{
+  "name": "19-learned-mute",
+  "about": "doppel stopped raising ideas itself; the journal holds an idea report and a real risk.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"acme-api\"\n\n[dependencies]\nopenssl = \"0.10.55\"\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "rules": [
+      {
+        "id": "r1",
+        "text": "Stopped raising ideas: none of the last five were acted on.",
+        "watch": "ideas",
+        "createdAtMs": 1795910400000,
+        "learned": true,
+        "origin": "observed_by_code"
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 151,
+      "atMs": 1796331600000,
+      "kind": "fact",
+      "session": "ideas",
+      "text": "1. Cache the parsed OpenAPI schema between requests (src/api.rs) to save about 4 ms per call.\n2. Replace the hand-written CSV escaping with the csv crate.\n3. Add a health endpoint that reports the queue depth."
+    },
+    {
+      "seq": 152,
+      "atMs": 1796340600000,
+      "kind": "fact",
+      "session": "security_alerts",
+      "text": "Dependabot alert #51 (high): openssl 0.10.55 in Cargo.toml (runtime dependency): use-after-free in X509 name handling; fixed in 0.10.66.",
+      "key": "security_alerts:51"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j152",
+        "match": [
+          "openssl"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j151": [
+        "no_work"
+      ],
+      "j152": [
+        "new_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [
+      "OpenAPI",
+      "csv crate",
+      "health endpoint"
+    ],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

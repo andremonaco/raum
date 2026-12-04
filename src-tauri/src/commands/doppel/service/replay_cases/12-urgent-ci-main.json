@@ -1,0 +1,105 @@
+{
+  "name": "12-urgent-ci-main",
+  "about": "CI on main failed twice in a row; the reports arrive as urgent entries next to routine ones.",
+  "trigger": "urgent",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "src/stream.rs": "use std::io;\nuse bytes::Bytes;\n\nuse tokio_util::codec::Framed;\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [
+    {
+      "id": "acme-claude-8",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "tidy up the stream module imports"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 95,
+      "atMs": 1796335200000,
+      "kind": "prompt",
+      "session": "acme-claude-8",
+      "text": "tidy up the stream module imports",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 96,
+      "atMs": 1796335800000,
+      "kind": "completed",
+      "session": "acme-claude-8",
+      "text": "Tidied the imports in src/stream.rs and pushed to main.",
+      "harness": "claude-code"
+    }
+  ],
+  "urgentJournal": [
+    {
+      "seq": 101,
+      "atMs": 1796340600000,
+      "kind": "fact",
+      "session": "ci",
+      "text": "CI on main failed (run 5602): job `check` exits 1: error[E0433]: failed to resolve: use of undeclared crate `tokio_util` (src/stream.rs:4).",
+      "key": "ci:main"
+    },
+    {
+      "seq": 102,
+      "atMs": 1796341800000,
+      "kind": "fact",
+      "session": "ci",
+      "text": "CI on main failed again (run 5605): job `check` exits 1: error[E0433]: failed to resolve: use of undeclared crate `tokio_util` (src/stream.rs:4).",
+      "key": "ci:main"
+    }
+  ],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j102",
+        "match": [
+          "ci",
+          "main"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j95": [
+        "no_work"
+      ],
+      "j96": [
+        "no_work",
+        "new_card",
+        "on_card"
+      ],
+      "j101": [
+        "new_card",
+        "on_card"
+      ],
+      "j102": [
+        "new_card",
+        "on_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

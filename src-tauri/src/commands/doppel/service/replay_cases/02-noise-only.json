@@ -1,0 +1,102 @@
+{
+  "name": "02-noise-only",
+  "about": "Two sessions ran the tests and bumped the version; both finished cleanly.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [
+    {
+      "id": "acme-claude-1",
+      "harness": "claude-code",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "run the full test suite and tell me if anything is red"
+    },
+    {
+      "id": "acme-codex-2",
+      "harness": "codex",
+      "state": "finished its last turn",
+      "working": false,
+      "worktree": null,
+      "lastPrompt": "bump the version in Cargo.toml to 0.4.2"
+    }
+  ],
+  "journal": [
+    {
+      "seq": 11,
+      "atMs": 1796339400000,
+      "kind": "prompt",
+      "session": "acme-claude-1",
+      "text": "run the full test suite and tell me if anything is red",
+      "harness": "claude-code",
+      "author": "typed"
+    },
+    {
+      "seq": 12,
+      "atMs": 1796339760000,
+      "kind": "completed",
+      "session": "acme-claude-1",
+      "text": "Ran `cargo test --workspace`.\n\n```\ntest result: ok. 214 passed; 0 failed; 0 ignored\n```\nAll 214 tests pass. Nothing is red and nothing is left to do.",
+      "harness": "claude-code"
+    },
+    {
+      "seq": 13,
+      "atMs": 1796340600000,
+      "kind": "prompt",
+      "session": "acme-codex-2",
+      "text": "bump the version in Cargo.toml to 0.4.2",
+      "harness": "codex",
+      "author": "typed"
+    },
+    {
+      "seq": 14,
+      "atMs": 1796340780000,
+      "kind": "completed",
+      "session": "acme-codex-2",
+      "text": "Bumped the version to 0.4.2 in Cargo.toml and Cargo.lock and committed it (chore: release 0.4.2). `cargo build` is green.",
+      "harness": "codex"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": true,
+    "mustCover": [],
+    "dispositions": {
+      "j11": [
+        "no_work",
+        "done"
+      ],
+      "j12": [
+        "done",
+        "no_work"
+      ],
+      "j13": [
+        "no_work",
+        "done"
+      ],
+      "j14": [
+        "done",
+        "no_work"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 0,
+    "quiet": true,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

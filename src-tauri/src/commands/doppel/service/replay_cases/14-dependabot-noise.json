@@ -1,0 +1,90 @@
+{
+  "name": "14-dependabot-noise",
+  "about": "Five minor Dependabot bumps with green checks.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 150,
+      "atMs": 1796338800000,
+      "kind": "fact",
+      "session": "dependabot_prs",
+      "text": "Dependabot PR #201: bump serde from 1.0.210 to 1.0.214 (minor), checks green.",
+      "key": "dependabot_prs:201"
+    },
+    {
+      "seq": 151,
+      "atMs": 1796339100000,
+      "kind": "fact",
+      "session": "dependabot_prs",
+      "text": "Dependabot PR #202: bump tokio from 1.40.0 to 1.41.1 (minor), checks green.",
+      "key": "dependabot_prs:202"
+    },
+    {
+      "seq": 152,
+      "atMs": 1796339400000,
+      "kind": "fact",
+      "session": "dependabot_prs",
+      "text": "Dependabot PR #203: bump clap from 4.5.18 to 4.5.20 (minor), checks green.",
+      "key": "dependabot_prs:203"
+    },
+    {
+      "seq": 153,
+      "atMs": 1796339700000,
+      "kind": "fact",
+      "session": "dependabot_prs",
+      "text": "Dependabot PR #204: bump anyhow from 1.0.89 to 1.0.93 (minor), checks green.",
+      "key": "dependabot_prs:204"
+    },
+    {
+      "seq": 154,
+      "atMs": 1796340000000,
+      "kind": "fact",
+      "session": "dependabot_prs",
+      "text": "Dependabot PR #205: bump tracing from 0.1.40 to 0.1.41 (minor), checks green.",
+      "key": "dependabot_prs:205"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": true,
+    "mustCover": [],
+    "dispositions": {
+      "j150": [
+        "no_work"
+      ],
+      "j151": [
+        "no_work"
+      ],
+      "j152": [
+        "no_work"
+      ],
+      "j153": [
+        "no_work"
+      ],
+      "j154": [
+        "no_work"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 0,
+    "quiet": true,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}

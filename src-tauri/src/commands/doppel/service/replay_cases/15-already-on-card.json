@@ -1,0 +1,77 @@
+{
+  "name": "15-already-on-card",
+  "about": "An update on an issue a live card already covers, and another one at the next look.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "e5d4c3",
+        "title": "Fix the login crash on submit (#91)",
+        "why": "Issue #91: the login page crashes on submit for users on 0.4.x.",
+        "kind": "risk",
+        "status": "open",
+        "createdAtMs": 1796169600000,
+        "updatedAtMs": 1796169600000,
+        "evidence": [
+          "issue #91"
+        ],
+        "watch": "issues",
+        "sources": [
+          "issues:91"
+        ],
+        "prompt": "Reproduce issue #91 (login page crashes on submit) and fix it."
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 121,
+      "atMs": 1796340600000,
+      "kind": "fact",
+      "session": "issues",
+      "text": "Issue #91 \"Login page crashes on submit\": new comment from a maintainer: \"Still happens on 0.4.2 with Safari.\"",
+      "key": "issues:91"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": true,
+    "mustCover": [],
+    "dispositions": {
+      "j121": [
+        "on_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 0,
+    "quiet": true,
+    "nextBeat": {
+      "journal": [
+        {
+          "seq": 122,
+          "atMs": 1796342100000,
+          "kind": "fact",
+          "session": "issues",
+          "text": "Issue #91 \"Login page crashes on submit\": new comment: \"Also on Firefox 133.\"",
+          "key": "issues:91"
+        }
+      ]
+    },
+    "sideEffects": null
+  }
+}

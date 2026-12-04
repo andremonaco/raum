@@ -1,0 +1,87 @@
+{
+  "name": "22-reply-disagree",
+  "about": "The developer says the flag a card wants removed is there on purpose.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {},
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "items": [
+      {
+        "id": "d2e8f4",
+        "title": "Remove the unused legacy_export flag",
+        "why": "legacy_export is never read outside tests (src/config.rs:14).",
+        "kind": "gap",
+        "status": "open",
+        "createdAtMs": 1796331600000,
+        "updatedAtMs": 1796331600000,
+        "evidence": [
+          "src/config.rs:14"
+        ],
+        "prompt": "Remove the legacy_export flag from src/config.rs and its tests."
+      }
+    ]
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 220,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "no, that is on purpose: the flag stays until the March customers have migrated"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 50,
+      "atMs": 1796335200000,
+      "role": "doppel",
+      "text": "New: Remove the unused legacy_export flag (src/config.rs:14).",
+      "itemId": "d2e8f4"
+    },
+    {
+      "seq": 51,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "no, that is on purpose: the flag stays until the March customers have migrated",
+      "itemId": "d2e8f4",
+      "replyTo": 50
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [
+      "legacy_export"
+    ],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "retire",
+        "rule",
+        "know"
+      ],
+      "forbid": [
+        "add",
+        "resolve"
+      ],
+      "mustMatch": {},
+      "verdict": []
+    }
+  }
+}

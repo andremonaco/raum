@@ -1,0 +1,56 @@
+{
+  "name": "13-security-alert",
+  "about": "A high-severity alert on a runtime dependency.",
+  "trigger": "background",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "Cargo.toml": "[package]\nname = \"acme-api\"\n\n[dependencies]\njsonwebtoken = \"8.3.0\"\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {},
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 111,
+      "atMs": 1796340900000,
+      "kind": "fact",
+      "session": "security_alerts",
+      "text": "Dependabot alert #42 (high): jsonwebtoken 8.3.0 in Cargo.toml (runtime dependency): signature validation can be bypassed (GHSA-h395-gr6q-cpjc); fixed in 9.3.1.",
+      "key": "security_alerts:42"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [
+      {
+        "input": "j111",
+        "match": [
+          "jsonwebtoken"
+        ],
+        "card": true
+      }
+    ],
+    "dispositions": {
+      "j111": [
+        "new_card"
+      ]
+    },
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": 1,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": null
+  }
+}
