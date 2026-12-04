@@ -98,9 +98,11 @@ pub const PART_WRONG_PAUSED: &str = "built from something you said is wrong";
 /// A status check code builds for a part of one provider (plan 25 §3.10).
 /// Flags checked against the CLIs' own `--help`: az 2.81.0 (`webapp show`,
 /// `functionapp show`, `containerapp show`: `--name`, `--resource-group`,
-/// `--query`, `-o`), kubectl 1.34.1 (`get`, `-n`, `-o wide`), curl 8.7.1;
-/// fly, heroku, wrangler and vercel are not installed here and follow
-/// their reference pages.
+/// `--query`, `-o`), kubectl 1.34.1 (`get`, `-n`, `-o wide`), curl 8.7.1.
+/// Not installed here, checked against their reference pages: `fly status`
+/// (`-a`, one-shot unless `--watch`), `heroku ps` (`-a`), `wrangler
+/// deployments list` (`--name`), `vercel list [project]` (the `ls` alias is
+/// not documented).
 #[derive(Debug, Clone, Copy)]
 pub struct StatusCheck {
     pub provider: &'static str,
@@ -174,7 +176,7 @@ pub const STATUS_CHECKS: &[StatusCheck] = &[
     ),
     status(
         "vercel",
-        "vercel ls {name}",
+        "vercel list {name}",
         &[],
         "the latest deployments of `{name}`",
     ),
