@@ -1,9 +1,15 @@
-//! "While you were away": what doppel found, handled and spent since a
-//! moment, counted from the ledgers — no model involved.
+//! "While you were away": what doppel found, handled, followed and spent
+//! since a moment, counted from the ledgers and the duties — no model
+//! involved.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
-use raum_core::doppel::{DismissReason, DoppelItem, ItemKind, ItemStatus, Ledger, RunRecord};
+use raum_core::doppel::duty::covering;
+use raum_core::doppel::{
+    Actor, DismissReason, DoppelItem, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, ItemKind,
+    ItemStatus, Ledger, RunRecord,
+};
 use serde::Serialize;
 use tauri::State;
 
@@ -44,6 +50,24 @@ pub struct BriefWatch {
     pub watch: String,
 }
 
+/// Something doppel follows, in the briefing: settled in the window, now
+/// waiting on the developer, or a failure still reported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefDuty {
+    pub project_slug: String,
+    pub id: String,
+    pub kind: DutyKind,
+    pub state: DutyState,
+    pub title: String,
+    pub result: Option<String>,
+    /// When it began; for a failure, since when it fails.
+    pub since_ms: u64,
+    /// A failure still reported, itself or through the duty listed in its
+    /// place: while one is listed, nothing is all clear.
+    pub standing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoppelBriefing {
@@ -65,6 +89,9 @@ pub struct DoppelBriefing {
     /// be read right now, each in its project.
     pub checked: Vec<BriefWatch>,
     pub blind: Vec<BriefWatch>,
+    /// What doppel follows, project by project: in each, what waits on the
+    /// developer, then failures still reported, then what was settled.
+    pub duties: Vec<BriefDuty>,
 }
 
 impl DoppelBriefing {
@@ -79,7 +106,71 @@ impl DoppelBriefing {
             merged: Vec::new(),
             checked: Vec::new(),
             blind: Vec::new(),
+            duties: Vec::new(),
         }
+    }
+
+    /// Add one project's duties: done in the window; live and waiting on
+    /// the developer since a moment in the window (blocked, a question);
+    /// and every live standing failure once, listed as the duty that
+    /// covers it when one does.
+    fn absorb_duties(&mut self, slug: &str, duties: &[Duty]) {
+        self.absorb_duties_with(slug, duties, &covering(duties));
+    }
+
+    /// [`Self::absorb_duties`] with the covers given (standing duty id →
+    /// the live duty that stands in for it).
+    fn absorb_duties_with(
+        &mut self,
+        slug: &str,
+        duties: &[Duty],
+        covers: &BTreeMap<String, String>,
+    ) {
+        let (since, until) = (self.since_ms, self.until_ms);
+        let within = |at: u64| at >= since && at <= until;
+        // id → (duty, stands for a failure)
+        let mut listed: BTreeMap<&str, (&Duty, bool)> = BTreeMap::new();
+        for duty in duties {
+            let standing = duty.state.is_live() && duty.kind.standing();
+            let settled = duty.state == DutyState::Done && duty.closed_at_ms.is_some_and(within);
+            let on_developer = duty.state.is_live()
+                && duty.next_actor == Actor::Developer
+                && within(duty.actor_since_ms);
+            let shown = if standing {
+                covers
+                    .get(&duty.id)
+                    .and_then(|cover| duties.iter().find(|d| d.id == *cover))
+                    .unwrap_or(duty)
+            } else if settled || on_developer {
+                duty
+            } else {
+                continue;
+            };
+            let entry = listed.entry(shown.id.as_str()).or_insert((shown, false));
+            entry.1 |= standing;
+        }
+        let mut lines: Vec<(&Duty, bool)> = listed.into_values().collect();
+        // Waiting on the developer, then other live ones (failures), then
+        // settled; newest first within each.
+        lines.sort_by_key(|(d, _)| {
+            (
+                !d.state.is_live(),
+                d.next_actor != Actor::Developer,
+                Reverse(d.closed_at_ms.unwrap_or(d.actor_since_ms)),
+                d.id.clone(),
+            )
+        });
+        self.duties
+            .extend(lines.into_iter().map(|(d, standing)| BriefDuty {
+                project_slug: slug.to_string(),
+                id: d.id.clone(),
+                kind: d.kind,
+                state: d.state,
+                title: d.title.clone(),
+                result: d.result.clone(),
+                since_ms: d.created_at_ms,
+                standing,
+            }));
     }
 
     /// Add one project's ledger.
@@ -161,13 +252,14 @@ impl DoppelBriefing {
         self.blind.extend(ledger.blind.keys().map(watch));
     }
 
-    /// Order what was gathered: risks first, then the newest.
-    fn finish(mut self, ledgers: &[(String, Ledger)]) -> Self {
+    /// Order what was gathered: risks first, then the newest; duties by
+    /// project, each project's in the order `absorb_duties` gave them.
+    fn finish(mut self, projects: &[(String, Ledger, Vec<Duty>)]) -> Self {
         let created = |b: &BriefItem| {
-            ledgers
+            projects
                 .iter()
-                .find(|(slug, _)| *slug == b.project_slug)
-                .and_then(|(_, l)| l.items.iter().find(|i| i.id == b.id))
+                .find(|(slug, _, _)| *slug == b.project_slug)
+                .and_then(|(_, l, _)| l.items.iter().find(|i| i.id == b.id))
                 .map_or((false, false, 0, 0), |i| {
                     (
                         i.kind == ItemKind::Risk,
@@ -186,6 +278,8 @@ impl DoppelBriefing {
             list.sort();
             list.dedup();
         }
+        self.duties
+            .sort_by(|a, b| a.project_slug.cmp(&b.project_slug));
         self
     }
 }
@@ -234,13 +328,32 @@ fn closed_why(item: &DoppelItem) -> String {
     }
 }
 
-/// The briefing for `ledgers` between `since_ms` and `until_ms`.
-fn briefing(ledgers: &[(String, Ledger)], since_ms: u64, until_ms: u64) -> DoppelBriefing {
+/// The briefing for each project's ledger and duties between `since_ms`
+/// and `until_ms`.
+fn briefing(
+    projects: &[(String, Ledger, Vec<Duty>)],
+    since_ms: u64,
+    until_ms: u64,
+) -> DoppelBriefing {
     let mut out = DoppelBriefing::empty(since_ms, until_ms);
-    for (slug, ledger) in ledgers {
+    for (slug, ledger, duties) in projects {
         out.absorb(slug, ledger);
+        out.absorb_duties(slug, duties);
     }
-    out.finish(ledgers)
+    out.finish(projects)
+}
+
+/// The duties a briefing since `since_ms` reads: every live one (a failure
+/// that began long ago is still reported) and every one changed since.
+fn briefing_duties(store: &DoppelStore, slug: &str, since_ms: u64) -> Vec<Duty> {
+    let mut duties = store.duties(slug, DutyFilter::Live);
+    duties.extend(
+        store
+            .duties(slug, DutyFilter::TouchedSince(since_ms))
+            .into_iter()
+            .filter(|d| !d.state.is_live()),
+    );
+    duties
 }
 
 /// What happened since `since_ms` in one project, or in every visible one
@@ -274,14 +387,15 @@ pub fn doppel_briefing(
             })
             .unwrap_or_default(),
     };
-    let ledgers: Vec<(String, Ledger)> = slugs
+    let projects: Vec<(String, Ledger, Vec<Duty>)> = slugs
         .into_iter()
         .map(|slug| {
             let ledger = svc.ledger(&slug);
-            (slug, ledger)
+            let duties = briefing_duties(svc.store(), &slug, since_ms);
+            (slug, ledger, duties)
         })
         .collect();
-    briefing(&ledgers, since_ms, now_ms())
+    briefing(&projects, since_ms, now_ms())
 }
 
 #[cfg(test)]
@@ -369,7 +483,7 @@ mod tests {
                 .collect(),
             ..Ledger::default()
         };
-        let b = briefing(&[("p".to_string(), ledger)], since, until);
+        let b = briefing(&[("p".to_string(), ledger, Vec::new())], since, until);
         assert_eq!((b.since_ms, b.until_ms), (since, until));
         assert_eq!(b.looks, 1, "the look, not the investigation or the scout");
         assert_eq!(b.cost_micros, 10_000 + 500_000 + 300_000);
@@ -416,9 +530,13 @@ mod tests {
         };
         let b = briefing(
             &[
-                ("shop".to_string(), ledger(&["issues"], &["ci"])),
-                ("raum".to_string(), ledger(&["ci", "issues"], &[])),
-                ("blog".to_string(), ledger(&["ci"], &["ci"])),
+                ("shop".to_string(), ledger(&["issues"], &["ci"]), Vec::new()),
+                (
+                    "raum".to_string(),
+                    ledger(&["ci", "issues"], &[]),
+                    Vec::new(),
+                ),
+                ("blog".to_string(), ledger(&["ci"], &["ci"]), Vec::new()),
             ],
             1,
             10,
@@ -444,7 +562,7 @@ mod tests {
     fn the_briefing_serialises_to_the_agreed_shape() {
         let mut ledger = Ledger::default();
         ledger.items.push(item("a", ItemStatus::Open, 5, 5));
-        let b = briefing(&[("p".to_string(), ledger)], 1, 10);
+        let b = briefing(&[("p".to_string(), ledger, Vec::new())], 1, 10);
         let json = serde_json::to_value(&b).unwrap();
         for key in [
             "sinceMs",
@@ -456,6 +574,7 @@ mod tests {
             "merged",
             "checked",
             "blind",
+            "duties",
         ] {
             assert!(json.get(key).is_some(), "{key}");
         }
@@ -496,3 +615,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod duty_tests;

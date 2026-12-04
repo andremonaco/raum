@@ -26,6 +26,7 @@ use raum_core::config::{
 use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::situation::{AnswerError, SituationQuestion};
 use raum_core::doppel::sources::{SourceState, SourceView};
+use raum_core::doppel::{Actor, Duty, DutyFilter, DutyState};
 use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo, permission_offers};
 use raum_core::doppel::{
     DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, Origin, ProbeStatus, Rule,
@@ -166,6 +167,8 @@ pub struct DoppelView {
     /// The doppel settings in force for this project and which file set
     /// them (`settings` above are the global defaults).
     pub project_config: ProjectDoppel,
+    /// What doppel owes in this project now (live duties).
+    pub duties: Vec<raum_core::doppel::DutyView>,
     /// The one open question doppel asks about where the project stands
     /// (shown in the chat with Yes and No).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,6 +273,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
     let ledger = svc.ledger(slug);
     let thread = svc.thread(slug, THREAD_VISIBLE);
     let now = service::now_ms();
+    let live_duties = svc.store().duties(slug, DutyFilter::Live);
     let day_ago = now.saturating_sub(DAY_MS);
     let spent_micros = svc.spent_today_micros(state, now);
     let (mut items, mut closed): (Vec<DoppelItem>, Vec<DoppelItem>) = ledger
@@ -322,7 +326,11 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         } else {
             Vec::new()
         },
-        brief: return_brief(&ledger, now),
+        brief: return_brief(
+            &ledger,
+            &brief_duties(svc, slug, ledger.seen_at_ms, &live_duties),
+            now,
+        ),
         scouts_today: todays.iter().filter(|r| r.scout).count(),
         daily_scout_cap: cfg.daily_scout_cap,
         researching: svc.researching(slug),
@@ -371,8 +379,24 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             settings: settings_of(&cfg),
             overlay,
         },
+        duties: picture::duty_views(&live_duties),
         situation_question: ledger.situation.question.clone(),
     }
+}
+
+/// The duties a return brief counts: the live ones and those that changed
+/// since the user last opened the inbox.
+fn brief_duties(svc: &DoppelService, slug: &str, since: u64, live: &[Duty]) -> Vec<Duty> {
+    let mut duties = live.to_vec();
+    if since > 0 {
+        duties.extend(
+            svc.store()
+                .duties(slug, DutyFilter::TouchedSince(since))
+                .into_iter()
+                .filter(|d| !d.state.is_live()),
+        );
+    }
+    duties
 }
 
 /// Everything that arrived since the inbox was last opened and that the
@@ -397,8 +421,9 @@ fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize
 const BRIEF_AFTER_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// One sentence on what happened since the user last opened the inbox.
-/// Deterministic — counted from the ledger, no model involved.
-fn return_brief(ledger: &raum_core::doppel::Ledger, now: u64) -> Option<String> {
+/// Deterministic — counted from the ledger and the project's duties, no
+/// model involved.
+fn return_brief(ledger: &raum_core::doppel::Ledger, duties: &[Duty], now: u64) -> Option<String> {
     let since = ledger.seen_at_ms;
     if since == 0 || now.saturating_sub(since) < BRIEF_AFTER_MS {
         return None;
@@ -418,6 +443,22 @@ fn return_brief(ledger: &raum_core::doppel::Ledger, now: u64) -> Option<String> 
         .iter()
         .filter(|p| p.last_run_ms > since && p.last_exit.is_some_and(|c| c != 0))
         .count();
+    let settled = duties
+        .iter()
+        .filter(|d| d.state == DutyState::Done && d.closed_at_ms.is_some_and(|c| c > since))
+        .count();
+    let needs_you = duties
+        .iter()
+        .filter(|d| d.state.is_live() && !d.kind.standing())
+        .filter(|d| d.next_actor == Actor::Developer && d.actor_since_ms > since)
+        .count();
+    // Seen failing while away; a failing health check is already counted
+    // with the probes.
+    let failing = duties
+        .iter()
+        .filter(|d| d.state.is_live() && d.kind.standing() && d.observed_at_ms > since)
+        .filter(|d| !d.subject.starts_with("operations:"))
+        .count();
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = Vec::new();
@@ -429,6 +470,23 @@ fn return_brief(ledger: &raum_core::doppel::Ledger, now: u64) -> Option<String> 
     }
     if on_it > 0 {
         parts.push(plural(on_it, "is being worked on", "are being worked on"));
+    }
+    if settled > 0 {
+        parts.push(plural(
+            settled,
+            "thing doppel followed is settled",
+            "things doppel followed are settled",
+        ));
+    }
+    if needs_you > 0 {
+        parts.push(plural(needs_you, "needs you", "need you"));
+    }
+    if failing > 0 {
+        parts.push(plural(
+            failing,
+            "failure is still reported",
+            "failures are still reported",
+        ));
     }
     if probes_changed > 0 {
         parts.push(plural(
@@ -1140,7 +1198,7 @@ mod tests {
             },
         );
         assert_eq!(
-            return_brief(&ledger, now).as_deref(),
+            return_brief(&ledger, &[], now).as_deref(),
             Some(
                 "Since you were last here (2 days ago): 2 new things for you, 1 item got \
                  handled, I researched 1 dependency."
@@ -1148,14 +1206,61 @@ mod tests {
         );
         // Back after a coffee: nothing to say.
         ledger.seen_at_ms = now - hour;
-        assert_eq!(return_brief(&ledger, now), None);
+        assert_eq!(return_brief(&ledger, &[], now), None);
         // Away long, but nothing happened: nothing to say either.
         let quiet = Ledger {
             seen_at_ms: now - 30 * hour,
             ..Ledger::default()
         };
-        assert_eq!(return_brief(&quiet, now), None);
-        assert_eq!(return_brief(&Ledger::default(), now), None, "never opened");
+        assert_eq!(return_brief(&quiet, &[], now), None);
+        assert_eq!(
+            return_brief(&Ledger::default(), &[], now),
+            None,
+            "never opened"
+        );
+    }
+
+    #[test]
+    fn return_brief_counts_what_doppel_followed() {
+        use raum_core::doppel::{DutyKind, Ledger};
+        let hour = 60 * 60 * 1000;
+        let now = 1000 * hour;
+        let since = now - 10 * hour;
+        let ledger = Ledger {
+            seen_at_ms: since,
+            ..Ledger::default()
+        };
+        let duty = |id: &str, kind, state, actor| Duty {
+            id: id.into(),
+            kind,
+            subject: format!("{id}:x"),
+            state,
+            next_actor: actor,
+            ..Duty::default()
+        };
+        let mut green = duty("a", DutyKind::Verify, DutyState::Done, Actor::Doppel);
+        green.closed_at_ms = Some(now - hour);
+        let mut old_green = duty("b", DutyKind::Verify, DutyState::Done, Actor::Doppel);
+        old_green.closed_at_ms = Some(since - hour);
+        let mut blocked = duty("c", DutyKind::Fix, DutyState::Blocked, Actor::Developer);
+        blocked.actor_since_ms = now - 2 * hour;
+        let mut failing = duty("ci", DutyKind::Condition, DutyState::Open, Actor::Developer);
+        failing.actor_since_ms = now - 3 * hour;
+        failing.observed_at_ms = now - hour;
+        let mut probe = duty(
+            "operations",
+            DutyKind::Condition,
+            DutyState::Open,
+            Actor::Developer,
+        );
+        probe.observed_at_ms = now - hour;
+        assert_eq!(
+            return_brief(&ledger, &[green, old_green, blocked, failing, probe], now).as_deref(),
+            Some(
+                "Since you were last here (10 hours ago): 1 thing doppel followed is settled, \
+                 1 needs you, 1 failure is still reported."
+            )
+        );
     }
 
     #[test]

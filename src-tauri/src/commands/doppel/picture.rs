@@ -1,27 +1,45 @@
-//! The project picture: what doppel holds about one project, read by that
-//! project's settings under doppel (`doppel_project_picture`).
-//!
-//! Plan 30 puts where the project stands here ([`SituationView`]); plan 40's
-//! P4.6 adds what doppel owes (`owed`, `settled`, `checked_at_ms`, `blind`)
-//! and `doppel_duty_settle` to the same struct and file. There is no second
-//! read command.
+//! One project's picture (gap 12): what doppel owes there, who acts next,
+//! by when and since when, and what was settled this week, and where the
+//! project stands (plan 30: [`SituationView`]). Read by the project's own
+//! settings under doppel; the chat's ⋯ entries **Already done** and **Not
+//! needed** settle a duty through [`doppel_duty_settle`].
 
 use std::collections::BTreeMap;
 
 use raum_core::config::DoppelConfig;
-use raum_core::doppel::Ledger;
+use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, covering};
+use raum_core::doppel::duty::{Evidence, EvidenceSource};
 use raum_core::doppel::situation::{Commitment, Focus, OutsideAuthors, Selection, WorkState};
+use raum_core::doppel::{
+    Actor, DoppelStore, Duty, DutyFilter, DutyState, DutyView, Ledger, Origin,
+};
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Runtime, State};
+use tracing::warn;
 
-use super::service::{self, DoppelService};
+use super::service::{DoppelService, now_ms};
 use super::{pick, watch};
 use crate::state::AppHandleState;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// Settled duties shown in the picture: those of the last week, at most
+/// this many.
+const SETTLED_SHOWN_MS: u64 = 7 * DAY_MS;
+const SETTLED_SHOWN: usize = 20;
+
+/// What one project owes and what was settled lately.
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectPicture {
     pub project_slug: String,
+    /// Live: the developer's first, then by date, then the oldest.
+    pub owed: Vec<DutyView>,
+    /// Settled in the last seven days, newest first, at most twenty.
+    pub settled: Vec<DutyView>,
+    /// When each watch last answered, and the ones that cannot be read now.
+    pub checked_at_ms: BTreeMap<String, u64>,
+    pub blind: BTreeMap<String, String>,
+    /// Where the project stands.
     pub situation: SituationView,
 }
 
@@ -85,143 +103,201 @@ pub(super) fn situation_view(
     }
 }
 
-/// The picture of one project.
+/// When what settles a duty was last looked at: for a standing failure,
+/// the last answer that covered it (a watch that only ran, capped, does
+/// not count); for any other duty, its last step.
+fn checked_at(duty: &Duty) -> u64 {
+    if duty.kind.standing() {
+        duty.observed_at_ms
+    } else {
+        duty.updated_at_ms.max(duty.observed_at_ms)
+    }
+}
+
+/// `duties` as the frontend reads them, each live standing one with the
+/// live duty that covers it, if any.
+pub(super) fn duty_views(duties: &[Duty]) -> Vec<DutyView> {
+    let covers = covering(duties);
+    duties
+        .iter()
+        .map(|d| d.view(checked_at(d), covers.get(&d.id).cloned()))
+        .collect()
+}
+
+/// The picture from a ledger and the project's duties (live and lately
+/// settled; anything else in `duties` is left out).
+fn picture(
+    slug: &str,
+    ledger: &Ledger,
+    cfg: &DoppelConfig,
+    duties: &[Duty],
+    now: u64,
+    offset_min: i32,
+) -> ProjectPicture {
+    let live_subjects: Vec<String> = duties
+        .iter()
+        .filter(|d| d.state.is_live())
+        .map(|d| d.subject.clone())
+        .collect();
+    let mut owed: Vec<&Duty> = duties.iter().filter(|d| d.state.is_live()).collect();
+    owed.sort_by(|a, b| {
+        (a.next_actor != Actor::Developer)
+            .cmp(&(b.next_actor != Actor::Developer))
+            .then(
+                a.due_ms
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.due_ms.unwrap_or(u64::MAX)),
+            )
+            .then(a.created_at_ms.cmp(&b.created_at_ms))
+            .then(a.id.cmp(&b.id))
+    });
+    let week_ago = now.saturating_sub(SETTLED_SHOWN_MS);
+    let mut settled: Vec<&Duty> = duties
+        .iter()
+        .filter(|d| !d.state.is_live() && d.closed_at_ms.is_some_and(|c| c >= week_ago))
+        .collect();
+    settled.sort_by(|a, b| {
+        b.closed_at_ms
+            .cmp(&a.closed_at_ms)
+            .then(b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then(a.id.cmp(&b.id))
+    });
+    settled.truncate(SETTLED_SHOWN);
+    // Covers are worked out over the live duties, whichever list a view
+    // ends up in.
+    let views = duty_views(duties);
+    let view_of = |d: &Duty| {
+        views
+            .iter()
+            .find(|v| v.id == d.id)
+            .cloned()
+            .unwrap_or_else(|| d.view(checked_at(d), None))
+    };
+    ProjectPicture {
+        project_slug: slug.to_string(),
+        owed: owed.into_iter().map(view_of).collect(),
+        settled: settled.into_iter().map(view_of).collect(),
+        checked_at_ms: ledger.checked_at_ms.clone(),
+        blind: ledger.blind.clone(),
+        situation: situation_view(ledger, cfg, &live_subjects, now, offset_min),
+    }
+}
+
+/// What one project owes, who acts next, by when, what was settled in the
+/// last week, and where it stands.
 #[tauri::command(async)]
 pub fn doppel_project_picture(
     state: State<'_, AppHandleState>,
     svc: State<'_, DoppelService>,
     project_slug: String,
 ) -> ProjectPicture {
+    let now = now_ms();
     let cfg = state
         .config_store
         .lock()
         .ok()
         .map(|store| super::config_for_project(&store, &project_slug))
         .unwrap_or_default();
-    let situation = situation_view(
-        &svc.ledger(&project_slug),
+    let ledger = svc.ledger(&project_slug);
+    let store = svc.store();
+    let mut duties = store.duties(&project_slug, DutyFilter::Live);
+    duties.extend(store.duties(
+        &project_slug,
+        DutyFilter::ClosedSince(now.saturating_sub(SETTLED_SHOWN_MS)),
+    ));
+    picture(
+        &project_slug,
+        &ledger,
         &cfg,
-        &svc.live_duty_subjects(&project_slug),
-        service::now_ms(),
+        &duties,
+        now,
         watch::local_utc_offset() / 60,
-    );
-    ProjectPicture {
-        project_slug,
-        situation,
+    )
+}
+
+/// The developer settles a duty from a message's ⋯ menu: `done` (Already
+/// done) or `drop` (Not needed). Only what the live duty offers
+/// ([`Duty::actions`]) is taken; anything else is refused with its reason
+/// ([`Duty::settle_refusal`]).
+#[tauri::command(async)]
+pub fn doppel_duty_settle<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    duty_id: String,
+    how: String,
+) -> Result<(), String> {
+    settle(svc.store(), &project_slug, &duty_id, &how, now_ms())?;
+    super::notify(&app, &project_slug);
+    Ok(())
+}
+
+/// Why `how` is not taken on `duty`: it is not among what the duty offers
+/// (and settling covers only `done` and `drop`; other kinds' own actions go
+/// through their own commands).
+fn refusal(duty: &Duty, how: &str) -> Option<&'static str> {
+    let offered = duty.actions().contains(&how);
+    (!offered || !matches!(how, ACTION_DONE | ACTION_DROP)).then(|| duty.settle_refusal())
+}
+
+/// [`doppel_duty_settle`] without the app: settle and return the duty as
+/// written. The change is the developer's click: evidence from the
+/// developer, and the duty's origin becomes `developer_click`.
+fn settle(
+    store: &DoppelStore,
+    slug: &str,
+    duty_id: &str,
+    how: &str,
+    now: u64,
+) -> Result<Duty, String> {
+    const GONE: &str = "doppel no longer has that.";
+    // Read first: a kind this build does not know is never rewritten, but
+    // the developer is still told why nothing happened.
+    let duty = store
+        .duties(slug, DutyFilter::All)
+        .into_iter()
+        .find(|d| d.id == duty_id)
+        .ok_or_else(|| GONE.to_string())?;
+    if let Some(why) = refusal(&duty, how) {
+        return Err(why.to_string());
+    }
+    let mut refused: Option<&'static str> = None;
+    let written = store.update_duty(slug, duty_id, now, |d| {
+        // It may have moved since it was read.
+        if let Some(why) = refusal(d, how) {
+            refused = Some(why);
+            return false;
+        }
+        let (state, result) = if how == ACTION_DONE {
+            (DutyState::Done, "You marked it done.")
+        } else {
+            (DutyState::Dropped, "You said it is not needed.")
+        };
+        d.state = state;
+        d.result = Some(result.to_string());
+        d.origin = Origin::DeveloperClick;
+        d.retry_at_ms = None;
+        d.evidence.push(Evidence {
+            source: EvidenceSource::Developer,
+            at_ms: now,
+            text: result.to_string(),
+            ..Evidence::default()
+        });
+        true
+    });
+    match written {
+        Err(e) => {
+            warn!(error = %e, project = slug, "doppel: duty not settled");
+            Err("doppel could not save that just now.".to_string())
+        }
+        Ok(_) if refused.is_some() => Err(refused.unwrap_or_default().to_string()),
+        Ok(Some(duty)) => Ok(duty),
+        // Gone, or unreadable, since it was read.
+        Ok(None) => Err(GONE.to_string()),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use raum_core::doppel::model::FactState;
-    use raum_core::doppel::situation::{Action, FocusSource, ObservedRelease, Rung};
-    use raum_core::doppel::{RunRecord, WorkKind};
-
-    use super::*;
-
-    const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
-    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-
-    fn ledger() -> Ledger {
-        let mut ledger = Ledger::default();
-        ledger.situation.observe_releases(
-            &[ObservedRelease {
-                tag: "v2.1.0".into(),
-                published_ms: NOW - 6 * DAY_MS,
-                draft: false,
-                prerelease: false,
-            }],
-            NOW,
-        );
-        ledger.situation.focus = Some(Focus {
-            id: "abc123".into(),
-            text: "Get the importer working".into(),
-            kind: WorkKind::Evolve,
-            set_by: FocusSource::Drafted,
-            at_ms: NOW - DAY_MS,
-            expires_ms: NOW + 6 * DAY_MS,
-            ..Focus::default()
-        });
-        ledger.facts.insert(
-            "pull_requests:review:41".into(),
-            FactState {
-                digest: "d41".into(),
-                first_seen_ms: NOW - DAY_MS,
-                since_ms: NOW - 2 * DAY_MS,
-                summary: "Review requested: #41".into(),
-            },
-        );
-        ledger
-    }
-
-    #[test]
-    fn picture_has_situation_and_next() {
-        let mut ledger = ledger();
-        let earlier = Selection {
-            rung: Rung::Focus,
-            kind: WorkKind::Evolve,
-            action: Action::Look,
-            subject: "focus:abc123".into(),
-            reason: "you are working toward “Get the importer working”".into(),
-            because: "the developer is working toward “Get the importer working”".into(),
-            evidence_at_ms: NOW - DAY_MS,
-            guess: true,
-        };
-        ledger.runs.push(RunRecord {
-            at_ms: NOW - 3 * DAY_MS,
-            selection: Some(earlier.clone()),
-            elective: true,
-            ..RunRecord::default()
-        });
-        ledger.runs.push(RunRecord {
-            at_ms: NOW - DAY_MS,
-            ..RunRecord::default()
-        });
-        let cfg = DoppelConfig::default();
-        let view = situation_view(&ledger, &cfg, &[], NOW, 0);
-
-        assert_eq!(view.commitments.len(), 1);
-        assert_eq!(view.commitments[0].subject, "v2.1.0");
-        assert_eq!(view.focus.as_ref().map(|f| f.id.as_str()), Some("abc123"));
-        assert_eq!(view.state, WorkState::Unknown, "nothing read is not idle");
-        assert_eq!(view.outside, None);
-        // Someone waiting outranks the focus.
-        let next = view.next.clone().unwrap();
-        assert_eq!(next.rung, Rung::Demand);
-        assert_eq!(next.subject, "pull_requests:review:41#d41");
-        // The newest run that had a selection, not the newest run.
-        assert_eq!(
-            view.last,
-            Some(LastSelection {
-                selection: earlier,
-                at_ms: NOW - 3 * DAY_MS,
-            })
-        );
-
-        // What the frontend reads.
-        let json = serde_json::to_value(ProjectPicture {
-            project_slug: "p".into(),
-            situation: view,
-        })
-        .unwrap();
-        assert_eq!(json["projectSlug"], "p");
-        let s = &json["situation"];
-        assert_eq!(s["state"]["state"], "unknown");
-        assert_eq!(s["focus"]["setBy"], "drafted");
-        assert_eq!(s["commitments"][0]["support"]["state"], "unasked");
-        assert_eq!(s["next"]["rung"], "demand");
-        assert_eq!(s["next"]["action"]["action"], "look");
-        assert_eq!(s["last"]["atMs"], NOW - 3 * DAY_MS);
-        assert_eq!(s["last"]["rung"], "focus");
-        assert!(s.get("outside").is_none());
-
-        // An expired guess is not shown, and a muted watch's demand is not next.
-        let muted = DoppelConfig {
-            muted: vec!["pull_requests".into()],
-            ..DoppelConfig::default()
-        };
-        let later = situation_view(&ledger, &muted, &[], NOW + 7 * DAY_MS, 0);
-        assert_eq!(later.focus, None);
-        assert_eq!(later.next, None);
-    }
-}
+mod situation_tests;
+#[cfg(test)]
+mod tests;
