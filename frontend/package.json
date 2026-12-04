@@ -71,7 +71,7 @@
     "esbuild": "^0.28.0",
     "eslint-plugin-solid": "latest",
     "jsdom": "latest",
-    "oxfmt": "^0.45.0",
+    "oxfmt": "^0.81.0",
     "oxlint": "^1.60.0",
     "tailwindcss": "latest",
     "tm-themes": "^1.12.2",
