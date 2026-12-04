@@ -477,7 +477,7 @@ async fn poll_pull_requests(root: &Path) -> Result<Option<Polled>, String> {
             "--limit",
             "20",
             "--json",
-            "number,title,url,author",
+            "number,title,url,author,createdAt",
         ],
     )
     .await;
@@ -787,7 +787,7 @@ fn gh_ok(out: Result<gh::GhOut, String>) -> Result<gh::GhOut, String> {
     Err(clip_reason(said))
 }
 
-fn gh_json(out: Result<gh::GhOut, String>) -> Result<Value, String> {
+pub(super) fn gh_json(out: Result<gh::GhOut, String>) -> Result<Value, String> {
     let out = gh_ok(out)?;
     serde_json::from_str(out.stdout.trim())
         .map_err(|_| "gh answered with something that is not JSON".to_string())
@@ -919,6 +919,7 @@ fn dependabot_fact(prs: &[DependabotPr]) -> Option<Fact> {
             if prs.len() == 1 { "" } else { "s" }
         ),
         detail,
+        since_ms: 0,
     })
 }
 
@@ -975,6 +976,7 @@ pub fn parse_security_alerts(json: &Value) -> Vec<Fact> {
                 },
                 str_at(alert, &["html_url"])
             ),
+            since_ms: 0,
         });
     }
     if lower > 0 {
@@ -983,6 +985,7 @@ pub fn parse_security_alerts(json: &Value) -> Vec<Fact> {
             watch: WATCH_SECURITY_ALERTS.to_string(),
             summary: format!("{lower} further open dependency alert(s) of lower severity"),
             detail: String::new(),
+            since_ms: 0,
         });
     }
     facts
@@ -1014,6 +1017,7 @@ pub fn parse_ci_runs(json: &Value, branch: &str) -> Vec<Fact> {
                 watch: WATCH_CI.to_string(),
                 summary: format!("workflow `{workflow}` is failing on `{branch}`"),
                 detail: format!("at {sha}\n{}", str_at(run, &["url"])),
+                since_ms: 0,
             });
         }
     }
@@ -1038,6 +1042,7 @@ fn parse_cargo_audit(json: &Value) -> Option<Vec<Fact>> {
                     str_at(vuln, &["advisory", "title"])
                 ),
                 detail: str_at(vuln, &["advisory", "url"]).to_string(),
+                since_ms: 0,
             })
         })
         .collect()
@@ -1068,6 +1073,7 @@ fn parse_npm_audit(json: &Value) -> Option<Vec<Fact>> {
         watch: WATCH_AUDIT.to_string(),
         summary: format!("npm audit: {critical} critical and {high} high severity vulnerabilities"),
         detail: format!("affected: {}", packages.join(", ")),
+        since_ms: 0,
     }])
 }
 
@@ -1088,6 +1094,8 @@ pub fn parse_pull_requests(review_requested: &Value, mine: &Value) -> Vec<Fact> 
                 str_at(pr, &["title"])
             ),
             detail: str_at(pr, &["url"]).to_string(),
+            // Waiting since it was opened, as far as GitHub says.
+            since_ms: time_at(pr, "createdAt"),
         });
     }
     for pr in mine.as_array().into_iter().flatten() {
@@ -1105,6 +1113,7 @@ pub fn parse_pull_requests(review_requested: &Value, mine: &Value) -> Vec<Fact> 
                 str_at(pr, &["title"])
             ),
             detail: str_at(pr, &["url"]).to_string(),
+            since_ms: 0,
         });
     }
     facts.truncate(MAX_FACTS_PER_WATCH);
@@ -1149,7 +1158,19 @@ pub fn parse_deployment_status(environment: &str, statuses: &Value) -> Option<Fa
         )
         .trim()
         .to_string(),
+        // When it failed.
+        since_ms: time_at(latest, "created_at"),
     })
+}
+
+/// A source's RFC 3339 date at `field`, as unix ms; 0 when absent or
+/// unreadable.
+fn time_at(v: &Value, field: &str) -> u64 {
+    v.get(field)
+        .and_then(Value::as_str)
+        .and_then(raum_core::usage::time::parse_rfc3339_ms)
+        .and_then(|ms| u64::try_from(ms).ok())
+        .unwrap_or(0)
 }
 
 /// One aggregated fact for the open issues; a newly opened one changes the
@@ -1195,6 +1216,7 @@ pub fn parse_issues(json: &Value) -> Option<Fact> {
             str_at(&issues[0], &["title"])
         ),
         detail,
+        since_ms: 0,
     })
 }
 
@@ -1300,6 +1322,7 @@ mod tests {
                 watch: "custom.health".into(),
                 summary: "Health changed".into(),
                 detail: "DB_PASSWORD=synthetic-db-password".into(),
+                since_ms: 0,
             }],
             ..WatchReport::default()
         };
@@ -1709,6 +1732,42 @@ mod tests {
         assert_eq!(fact.detail, "Health check timed out\nhttps://logs/9");
         assert!(parse_deployment_status("preview", &json!([{ "state": "success" }])).is_none());
         assert!(parse_deployment_status("preview", &json!([])).is_none());
+    }
+
+    #[test]
+    fn parse_pull_requests_reads_created_at() {
+        let waiting = json!([
+            { "number": 31, "title": "Add cache", "url": "u31", "author": { "login": "kim" },
+              "createdAt": "2026-12-01T09:30:00Z" },
+            { "number": 32, "title": "No date", "url": "u32", "author": { "login": "kim" } }
+        ]);
+        let mine = json!([
+            { "number": 40, "title": "Fix retry", "url": "u40",
+              "reviewDecision": "CHANGES_REQUESTED", "createdAt": "2026-11-01T00:00:00Z" }
+        ]);
+        let facts = parse_pull_requests(&waiting, &mine);
+        assert_eq!(facts[0].since_ms, 1_796_117_400_000);
+        assert_eq!(facts[1].since_ms, 0, "no date given");
+        // Changes were requested later than the pull request was opened:
+        // its opening date would say the wrong thing.
+        assert_eq!(facts[2].key, "pull_requests:changes:40");
+        assert_eq!(facts[2].since_ms, 0);
+    }
+
+    #[test]
+    fn deployment_status_carries_date() {
+        let failed = json!([
+            { "state": "error", "description": "Crashed", "created_at": "2026-12-03T22:00:00Z" }
+        ]);
+        let fact = parse_deployment_status("production", &failed).unwrap();
+        assert_eq!(fact.since_ms, 1_796_335_200_000);
+        let undated = json!([{ "state": "failure", "created_at": "yesterday" }]);
+        assert_eq!(
+            parse_deployment_status("production", &undated)
+                .unwrap()
+                .since_ms,
+            0
+        );
     }
 
     #[test]

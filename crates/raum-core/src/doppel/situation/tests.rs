@@ -1683,3 +1683,66 @@ fn change_json_is_the_focus_or_commitment() {
     s.focus = Some(serde_json::from_value(forgotten.before.unwrap()).unwrap());
     assert_eq!(s.focus.as_ref().unwrap().text, "Write the docs");
 }
+
+// ---- The developer's own commits (P3.4) ----
+
+#[test]
+fn doppel_branches_are_told_apart() {
+    for name in [
+        "doppel/fix-ci-ab12cd",
+        "refs/heads/doppel/x",
+        "ada/doppel/x-0001-aa0001",
+        "origin/doppel/x",
+    ] {
+        assert!(is_doppel_branch(name), "{name}");
+    }
+    for name in ["main", "feat/doppel-chat", "doppelganger/x", "origin/main"] {
+        assert!(!is_doppel_branch(name), "{name}");
+    }
+}
+
+#[test]
+fn own_commits_drop_markers_bots_and_clock_errors() {
+    let n = now();
+    let line = |hash: &str, ms: u64, author: &str, subject: &str| {
+        format!("{hash}\u{1f}{}\u{1f}{author}\u{1f}{subject}\n", ms / 1000)
+    };
+    let text = [
+        line("a1", n - DAY_MS, "Ada", "Add the importer"),
+        line(
+            "a2",
+            n - 2 * DAY_MS,
+            "Ada",
+            "Upgrade lodash (doppel:3fa9c1)",
+        ),
+        line("a3", n - 2 * DAY_MS, "dependabot[bot]", "Bump serde"),
+        line("a4", n + 2 * HOUR_MS, "Ada", "From a clock far ahead"),
+        line(
+            "a5",
+            n + 10 * 60 * 1000,
+            "Ada",
+            "From a clock a little ahead",
+        ),
+        line(
+            "a6",
+            n - 3 * DAY_MS,
+            "Ada",
+            "token ghp_0123456789abcdefghijABCDEFGHIJ012345 \u{1f} here",
+        ),
+        line("a7", n - 3 * DAY_MS, "Ada", "   "),
+        "not a commit line\n".to_string(),
+    ]
+    .concat();
+    let commits = parse_own_commits(&text, n);
+    let hashes: Vec<&str> = commits.iter().map(|c| c.hash.as_str()).collect();
+    assert_eq!(hashes, ["a1", "a5", "a6"]);
+    assert_eq!(commits[0].at_ms, n - DAY_MS);
+    assert_eq!(commits[1].at_ms, n, "a little ahead is now");
+    assert!(
+        !commits[2].subject.contains("ghp_"),
+        "{}",
+        commits[2].subject
+    );
+    let long = line("b1", n, "Ada", &"word ".repeat(100));
+    assert!(parse_own_commits(&long, n)[0].subject.chars().count() <= MAX_COMMIT_SUBJECT);
+}

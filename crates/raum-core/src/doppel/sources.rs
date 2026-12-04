@@ -704,6 +704,7 @@ impl SourceState {
             watch: id.clone(),
             summary,
             detail: output.trim().to_string(),
+            since_ms: 0,
         };
         let outcome = match watch.report_on().unwrap_or(ReportOn::Failure) {
             ReportOn::Failure if failing => WatchOutcome::Failing(fact(

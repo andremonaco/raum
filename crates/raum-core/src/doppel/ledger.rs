@@ -805,12 +805,22 @@ impl Ledger {
         let mut fresh = Vec::new();
         for fact in facts {
             let digest = digest_of(&[&fact.summary, &fact.detail]);
+            // The source's date when it gave one, else when doppel saw it.
+            let since = |first_seen_ms: u64| match fact.since_ms {
+                0 => first_seen_ms,
+                source => source,
+            };
             match self.facts.get_mut(&fact.key) {
-                Some(state) if state.digest == digest => {}
                 Some(state) => {
-                    state.digest = digest;
-                    state.summary.clone_from(&fact.summary);
-                    fresh.push(fact.clone());
+                    // A fact stored before dates were kept learns its date.
+                    if state.since_ms == 0 {
+                        state.since_ms = since(state.first_seen_ms);
+                    }
+                    if state.digest != digest {
+                        state.digest = digest;
+                        state.summary.clone_from(&fact.summary);
+                        fresh.push(fact.clone());
+                    }
                 }
                 None => {
                     self.facts.insert(
@@ -818,6 +828,7 @@ impl Ledger {
                         FactState {
                             digest,
                             first_seen_ms: now_ms,
+                            since_ms: since(now_ms),
                             summary: fact.summary.clone(),
                         },
                     );
@@ -1783,6 +1794,7 @@ mod tests {
             watch: key.split(':').next().unwrap().into(),
             summary: summary.into(),
             detail: String::new(),
+            since_ms: 0,
         }
     }
 
@@ -1814,6 +1826,59 @@ mod tests {
         let (fresh, cleared) = l.reconcile_facts(&["security_alerts"], &[], 2);
         assert!(fresh.is_empty() && cleared.is_empty());
         assert!(l.facts.contains_key("ci:build"));
+    }
+
+    #[test]
+    fn fact_since_not_in_digest() {
+        let mut l = Ledger::default();
+        let opened = Fact {
+            since_ms: 5,
+            ..fact("pull_requests:review:7", "pull request #7 waits")
+        };
+        let (fresh, _) = l.reconcile_facts(&["pull_requests"], std::slice::from_ref(&opened), 100);
+        assert_eq!(fresh.len(), 1);
+        let state = &l.facts["pull_requests:review:7"];
+        assert_eq!((state.first_seen_ms, state.since_ms), (100, 5));
+        // Another date alone is not news, and the first date stays.
+        let redated = Fact {
+            since_ms: 9,
+            ..opened.clone()
+        };
+        let (fresh, _) = l.reconcile_facts(&["pull_requests"], &[redated], 200);
+        assert!(fresh.is_empty());
+        assert_eq!(l.facts["pull_requests:review:7"].since_ms, 5);
+        // A changed summary is news and still keeps the date.
+        let edited = Fact {
+            summary: "pull request #7 waits: new title".into(),
+            ..opened
+        };
+        let (fresh, _) = l.reconcile_facts(&["pull_requests"], &[edited], 300);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(l.facts["pull_requests:review:7"].since_ms, 5);
+    }
+
+    #[test]
+    fn since_falls_back_to_first_seen() {
+        let mut l = Ledger::default();
+        l.reconcile_facts(&["ci"], &[fact("ci:build", "red")], 40);
+        assert_eq!(l.facts["ci:build"].since_ms, 40);
+        // A fact stored before dates were kept (since 0) gets one on the
+        // next poll: the source's when it gives one, else first seen.
+        l.facts.get_mut("ci:build").unwrap().since_ms = 0;
+        l.reconcile_facts(&["ci"], &[fact("ci:build", "red")], 50);
+        assert_eq!(l.facts["ci:build"].since_ms, 40);
+        l.facts.get_mut("ci:build").unwrap().since_ms = 0;
+        let dated = Fact {
+            since_ms: 30,
+            ..fact("ci:build", "red")
+        };
+        let (fresh, _) = l.reconcile_facts(&["ci"], &[dated], 60);
+        assert!(fresh.is_empty());
+        assert_eq!(l.facts["ci:build"].since_ms, 30);
+        // An old ledger without the field loads with 0.
+        let old: FactState =
+            serde_json::from_str(r#"{"digest":"d","firstSeenMs":7,"summary":"s"}"#).unwrap();
+        assert_eq!((old.first_seen_ms, old.since_ms), (7, 0));
     }
 
     fn sourced(title: &str, watch: &str, source: &str) -> DoppelOp {

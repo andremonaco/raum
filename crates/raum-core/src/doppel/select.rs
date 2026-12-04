@@ -521,11 +521,13 @@ pub fn signals_from_ledger(
     out
 }
 
-/// When a fact started, and whether the source said so.
-// Lane 2 repoint: once `FactState.since_ms` exists (plan 30, P3.4), return
-// `(state.since_ms, state.since_ms != state.first_seen_ms)` here.
+/// When a fact started, and whether the source said so. A fact stored
+/// before dates were kept (`since_ms` 0) started when doppel first saw it.
 fn fact_since(state: &super::model::FactState) -> (u64, bool) {
-    (state.first_seen_ms, false)
+    match state.since_ms {
+        0 => (state.first_seen_ms, false),
+        since => (since, since != state.first_seen_ms),
+    }
 }
 
 /// The signal kind and label of a built-in watch fact; `None` for anything

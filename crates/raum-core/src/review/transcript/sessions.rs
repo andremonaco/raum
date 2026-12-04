@@ -126,6 +126,45 @@ pub(super) fn claude_session_files(
     files
 }
 
+/// When the newest Claude Code transcript of `cwds` was last written (unix
+/// ms), from file times only: no transcript is opened, so nothing anyone
+/// wrote in one is read. 0 when there is none. A cwd without a transcript
+/// directory has none; any other failure to list one is an error, so the
+/// caller can tell "none" from "could not look".
+///
+/// # Errors
+/// A transcript directory exists but cannot be listed.
+pub fn newest_session_ms(cwds: &[PathBuf], home_dir: &Path) -> std::io::Result<u64> {
+    let mut newest = 0;
+    for encoded in cwds
+        .iter()
+        .filter_map(|cwd| claude::encode_cwd_for_claude(cwd))
+    {
+        let dir = home_dir.join(".claude").join("projects").join(encoded);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(at) = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| u64::try_from(system_time_ms(t)).ok())
+            else {
+                continue;
+            };
+            newest = newest.max(at);
+        }
+    }
+    Ok(newest)
+}
+
 fn claude_sessions(cwds: &[PathBuf], home_dir: &Path, limits: SessionLimits) -> Vec<SessionDigest> {
     claude_session_files(cwds, home_dir, limits.since_ms)
         .into_iter()
@@ -755,6 +794,40 @@ mod tests {
             ..SessionLimits::default()
         };
         assert!(project_sessions(&[PathBuf::from("/work/shop")], home.path(), since).is_empty());
+    }
+
+    #[test]
+    fn newest_session_ms_reads_file_times_of_the_given_cwds_only() {
+        let home = tempfile::tempdir().unwrap();
+        let root = claude_dir(home.path(), "/work/shop");
+        let worktree = claude_dir(home.path(), "/work/shop/.raum/feat");
+        let elsewhere = claude_dir(home.path(), "/work/other");
+        // Not even valid JSON: only the file's time is read.
+        for (dir, name, at) in [
+            (&root, "a.jsonl", T0),
+            (&worktree, "b.jsonl", T0 + DAY),
+            (&elsewhere, "c.jsonl", T0 + 5 * DAY),
+            (&root, "notes.txt", T0 + 9 * DAY),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, "not json").unwrap();
+            set_mtime(&path, at);
+        }
+        let cwds = [
+            PathBuf::from("/work/shop"),
+            PathBuf::from("/work/shop/.raum/feat"),
+        ];
+        assert_eq!(newest_session_ms(&cwds, home.path()).unwrap(), T0 + DAY);
+        assert_eq!(newest_session_ms(&cwds[..1], home.path()).unwrap(), T0);
+        // No transcripts at all is none, not an error.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(newest_session_ms(&cwds, empty.path()).unwrap(), 0);
+        // A transcript directory that cannot be listed is an error.
+        let blocked = tempfile::tempdir().unwrap();
+        let dir = claude_dir(blocked.path(), "/work/shop");
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, "a file where the directory should be").unwrap();
+        assert!(newest_session_ms(&cwds, blocked.path()).is_err());
     }
 
     #[test]

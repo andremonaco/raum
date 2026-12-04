@@ -1425,5 +1425,72 @@ pub(crate) fn clean_label(text: &str) -> String {
     clean_text(&text.replace('`', ""), MAX_LABEL)
 }
 
+// ---- The developer's own commits (plan 30 §3.2, P3.4) ----
+
+/// The `git log --format` the inventory reads commits with: short hash,
+/// committer time (unix seconds), author name and subject, separated by
+/// the unit separator.
+pub const OWN_COMMITS_FORMAT: &str = "%h%x1f%ct%x1f%an%x1f%s";
+/// Longest commit subject kept.
+pub const MAX_COMMIT_SUBJECT: usize = 300;
+/// A commit dated further ahead than this is a wrong clock, not work.
+const COMMIT_CLOCK_SLACK_MS: u64 = HOUR_MS;
+
+/// One of the developer's own recent commits: for the work state and, in
+/// the focus draft, as evidence. The subject is redacted, on one line and
+/// clipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnCommit {
+    pub hash: String,
+    pub at_ms: u64,
+    pub subject: String,
+}
+
+/// A branch doppel works on: `doppel/…`, or `…/doppel/…` under a branch
+/// prefix or a remote (`ada/doppel/…`, `origin/doppel/…`).
+pub fn is_doppel_branch(name: &str) -> bool {
+    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+    name.starts_with("doppel/") || name.contains("/doppel/")
+}
+
+/// The developer's commits from `git log --format=`[`OWN_COMMITS_FORMAT`]
+/// output, in the order given (newest first). Left out: a subject that
+/// carries a card's claim marker (`doppel:<6 hex>`: doppel's own fix), a
+/// bot author, a subject empty after redaction, and a date more than an
+/// hour ahead of `now_ms`; a date less ahead is taken as now.
+pub fn parse_own_commits(text: &str, now_ms: u64) -> Vec<OwnCommit> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\u{1f}');
+            let hash = parts.next()?.trim();
+            let seconds: u64 = parts.next()?.trim().parse().ok()?;
+            let author = parts.next()?;
+            let subject = parts.next()?;
+            let at_ms = seconds.checked_mul(1000)?;
+            if hash.is_empty()
+                || author.contains("[bot]")
+                || has_claim_marker(subject)
+                || at_ms > now_ms.saturating_add(COMMIT_CLOCK_SLACK_MS)
+            {
+                return None;
+            }
+            let subject = clean_text(subject, MAX_COMMIT_SUBJECT);
+            (!says_nothing(&subject)).then(|| OwnCommit {
+                hash: hash.to_string(),
+                at_ms: at_ms.min(now_ms),
+                subject,
+            })
+        })
+        .collect()
+}
+
+/// `doppel:` followed by six hex digits anywhere in `text`.
+fn has_claim_marker(text: &str) -> bool {
+    text.match_indices("doppel:").any(|(at, _)| {
+        let id = &text[at + "doppel:".len()..];
+        id.len() >= 6 && id.as_bytes()[..6].iter().all(u8::is_ascii_hexdigit)
+    })
+}
+
 #[cfg(test)]
 mod tests;
