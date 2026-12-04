@@ -812,6 +812,34 @@ impl DoppelStore {
         ord: u32,
         failed: Option<(String, ThreadMessage)>,
     ) -> Result<(), StoreError> {
+        let outcome = failed.map(|(note, receipt)| (Some(EffectState::Failed), note, receipt));
+        self.settle_with(slug, message_seq, ord, outcome)
+    }
+
+    /// A config write that settled only some of the places it names: its
+    /// flag is cleared, its state kept, `note` says which it left alone, and
+    /// the row that reported it is rewritten with `receipt` in place, in one
+    /// transaction.
+    pub fn settle_write_partly(
+        &self,
+        slug: &str,
+        message_seq: u64,
+        ord: u32,
+        note: String,
+        receipt: ThreadMessage,
+    ) -> Result<(), StoreError> {
+        self.settle_with(slug, message_seq, ord, Some((None, note, receipt)))
+    }
+
+    /// [`Self::settle_write`]: `outcome` is the state to set (`None`: keep
+    /// it), the note and the corrected receipt.
+    fn settle_with(
+        &self,
+        slug: &str,
+        message_seq: u64,
+        ord: u32,
+        outcome: Option<(Option<EffectState>, String, ThreadMessage)>,
+    ) -> Result<(), StoreError> {
         let seq = i64::try_from(message_seq).unwrap_or(i64::MAX);
         let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
         self.with_db(Some(slug), |conn| {
@@ -831,8 +859,10 @@ impl DoppelStore {
             if let Some(e) = &mut effect {
                 e.pending_write = false;
                 e.updated_at_ms = u64::try_from(now).unwrap_or_default();
-                if let Some((note, _)) = &failed {
-                    e.state = EffectState::Failed;
+                if let Some((state, note, _)) = &outcome {
+                    if let Some(state) = state {
+                        e.state = *state;
+                    }
                     e.note = Some(note.clone());
                 }
             }
@@ -847,20 +877,21 @@ impl DoppelStore {
                 }
                 // A body that does not read: only the columns can be set.
                 None => {
-                    let state = if failed.is_some() {
-                        label(&EffectState::Failed)
-                    } else {
-                        label(&EffectState::Applied)
-                    };
                     tx.execute(
-                        "UPDATE message_effects
-                         SET state = ?2, pending_write = 0, updated_at_ms = ?3 WHERE id = ?1",
-                        params![id, state, now],
+                        "UPDATE message_effects SET pending_write = 0, updated_at_ms = ?2
+                         WHERE id = ?1",
+                        params![id, now],
                     )?;
+                    if let Some((Some(state), _, _)) = &outcome {
+                        tx.execute(
+                            "UPDATE message_effects SET state = ?2 WHERE id = ?1",
+                            params![id, label(state)],
+                        )?;
+                    }
                 }
             }
             let receipt_seq = effect.as_ref().and_then(|e| e.receipt_seq);
-            if let (Some((_, receipt)), Some(receipt_seq)) = (&failed, receipt_seq) {
+            if let (Some((_, _, receipt)), Some(receipt_seq)) = (&outcome, receipt_seq) {
                 let mut receipt = receipt.clone();
                 receipt.seq = receipt_seq;
                 receipt.scrub();

@@ -19,8 +19,6 @@ fn ctx<'a>(ledger: &'a Ledger, journal: &'a [JournalEntry]) -> ObserverContext<'
         global_instructions: &[],
         repo_instructions: &[],
         thread: &[],
-        chat: false,
-        addressed: None,
         may_research: false,
         may_fix: false,
         on_its_own: &[],
@@ -108,21 +106,15 @@ fn verify_op_in_schema() {
         .unwrap();
     assert!(ops.iter().any(|o| o == "verify"));
     let ledger = Ledger::default();
-    for chat in [false, true] {
-        let mut c = ctx(&ledger, &[]);
-        c.chat = chat;
-        let p = build_prompt(&c);
-        assert!(
-            p.contains(
-                "- `verify` — for each finished agent turn above that changed code, say whether \
-                 the checks for that change were run."
-            ),
-            "{p}"
-        );
-        assert!(
-            p.contains("for a check you reported with `verify`: doppel follows it up itself.\n")
-        );
-    }
+    let p = build_prompt(&ctx(&ledger, &[]));
+    assert!(
+        p.contains(
+            "- `verify` — for each finished agent turn above that changed code, say whether the \
+             checks for that change were run."
+        ),
+        "{p}"
+    );
+    assert!(p.contains("for a check you reported with `verify`: doppel follows it up itself.\n"));
 }
 
 #[test]
@@ -144,7 +136,7 @@ fn unjudged_turns_come_before_the_new_entries() {
 }
 
 #[test]
-fn what_is_owed_reaches_a_chat_turn_and_followed_checks_a_look() {
+fn followed_checks_reach_a_look_and_what_is_owed_a_chat_answer() {
     let ledger = Ledger::default();
     let owed = ["- doppel: cargo test not confirmed on main at a1b2c3d (since 3h)".to_string()];
     let mut c = ctx(&ledger, &[]);
@@ -157,8 +149,25 @@ fn what_is_owed_reaches_a_chat_turn_and_followed_checks_a_look() {
          items.\n- doppel: cargo test not confirmed on main at a1b2c3d (since 3h)\n2. Never add"
     ));
     assert!(!look.contains("# What is owed in this project"));
-    c.chat = true;
-    let chat = build_prompt(&c);
+    // A chat answer gets every duty under its own heading, before the job.
+    let chat = crate::doppel::chat_prompt::build_chat_prompt(
+        &c,
+        &crate::doppel::context::assemble_context(
+            "raum",
+            &crate::doppel::model::ThreadMessage {
+                seq: 9,
+                role: crate::doppel::model::ThreadRole::User,
+                text: "what is open?".into(),
+                ..Default::default()
+            },
+            None,
+            &[],
+            &[],
+        ),
+        crate::doppel::model::MessageScope::Project,
+        &[],
+        &[],
+    );
     let owed_at = chat
         .find("\n# What is owed in this project\n- doppel: cargo test not confirmed")
         .expect("the chat's section");

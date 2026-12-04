@@ -29,13 +29,16 @@ use raum_core::doppel::sources::{SourceState, SourceView};
 use raum_core::doppel::{Actor, Duty, DutyFilter, DutyState};
 use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo, permission_offers};
 use raum_core::doppel::{
-    DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, Origin, ProbeStatus, Rule,
-    RunRecord, ThreadMessage, ThreadRole, default_observer_model,
+    DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, MessageScope, Origin,
+    ProbeStatus, Rule, RunRecord, ThreadMessage, ThreadRole, default_observer_model,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
-pub use service::{DOPPEL_CHANGED_EVENT, DoppelService, Research, RunSkip, Trigger};
+pub use service::{
+    DOPPEL_CHANGED_EVENT, DoppelService, Outgoing, ReplyTarget, Research, RunSkip, SentMessage,
+    Trigger,
+};
 
 use crate::state::AppHandleState;
 
@@ -724,20 +727,30 @@ pub async fn doppel_run_now<R: Runtime>(
     }
 }
 
-/// The user wrote to doppel. Resolves once doppel has answered.
-/// `reply_to`: the seq of the message they replied to from its menu.
-#[tauri::command]
-pub async fn doppel_send<R: Runtime>(
+/// The user wrote to doppel. Resolves once the message is stored, with its
+/// seq; what it changed and the answer arrive as `doppel-changed` events.
+/// `scope`: this project (the default) or every project. `reply_to`: what
+/// they replied to, a message's seq (as older callers send it) or
+/// `{ seq, itemId }` for a card's bubble. An empty message is not sent.
+#[tauri::command(async)]
+pub fn doppel_send<R: Runtime>(
     app: AppHandle<R>,
     project_slug: String,
     text: String,
-    reply_to: Option<u64>,
-) -> Result<(), RunSkip> {
+    scope: Option<MessageScope>,
+    reply_to: Option<ReplyTarget>,
+) -> Result<Option<SentMessage>, RunSkip> {
     if text.trim().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let svc = app.state::<DoppelService>().inner().clone();
-    svc.chat(&app, &project_slug, &text, reply_to).await
+    let outgoing = Outgoing {
+        scope: scope.unwrap_or_default(),
+        text,
+        reply_to,
+    };
+    svc.send(&app, &project_slug, &outgoing)
+        .map(|seq| Some(SentMessage { seq }))
 }
 
 /// The user had the inbox open. `item_ids` are the cards that were on

@@ -47,10 +47,6 @@ const MAX_EVIDENCE_CHARS: usize = 200;
 pub struct LedgerLimits<'a> {
     /// Maximum live (open / claimed / landed / snoozed) items.
     pub max_open: usize,
-    /// Whether this run may add or remove standing instructions. Only a
-    /// turn the user started by writing to doppel may — a background look
-    /// must never invent rules for the user.
-    pub allow_rules: bool,
     /// Whether a probe doppel proposes starts out allowed (the user set
     /// "observe" to "on its own") instead of waiting for a click.
     pub observe_auto: bool,
@@ -71,7 +67,6 @@ impl Default for LedgerLimits<'_> {
     fn default() -> Self {
         Self {
             max_open: 5,
-            allow_rules: false,
             observe_auto: false,
             allow_lessons: false,
             outside_input: false,
@@ -358,22 +353,10 @@ impl Ledger {
                     report.knowledge += u32::from(proposed.is_some());
                     proposed.ok_or(Refusal::Invalid)
                 }
-                "rule" | "unrule" if !limits.allow_rules => Err(Refusal::NotHere),
-                "rule" => {
-                    let added = self.try_add_rule(
-                        op.note.as_deref().unwrap_or_default(),
-                        op.watch.as_deref(),
-                        now_ms,
-                    );
-                    report.rules += u32::from(added.is_ok());
-                    added
-                }
-                "unrule" => {
-                    let removed =
-                        target().and_then(|id| self.try_remove_rule(&id, now_ms).map(|()| id));
-                    report.rules += u32::from(removed.is_ok());
-                    removed
-                }
+                // Standing instructions are the developer's: only code
+                // applying what their message said (`effects::apply`)
+                // changes them, never a run's ops.
+                "rule" | "unrule" => Err(Refusal::NotHere),
                 "claim" => {
                     let claimed = self.apply_claim(op, limits.live_sessions, now_ms);
                     report.claimed += u32::from(claimed.is_ok());
@@ -521,9 +504,10 @@ impl Ledger {
             None if kind == ItemKind::Next => super::WATCH_IDEAS,
             None => super::WATCH_SESSIONS,
         };
-        // A category doppel stopped raising by itself still takes what the
-        // developer asks for in the chat; one they switched off never does.
-        if self.is_muted(category) && (self.switched_off(category) || !limits.allow_rules) {
+        // Nothing is raised in a muted category. What the developer asks for
+        // in the chat is a requested card (`add_requested`), which no mute
+        // matches.
+        if self.is_muted(category) {
             return Err(Refusal::SwitchedOff);
         }
         // Capacity last, so nothing is evicted for an add that is then
@@ -2155,7 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_only_change_when_the_user_started_the_turn() {
+    fn no_run_changes_standing_instructions_through_its_ops() {
         let mut l = Ledger::default();
         let rule = DoppelOp {
             op: "rule".into(),
@@ -2169,25 +2153,21 @@ mod tests {
         };
         let r = l.apply_ops(&ops, LedgerLimits::default(), 1);
         assert_eq!((r.rules, r.rejected), (0, 1));
+        assert_eq!(r.outcomes[0].result, Err(Refusal::NotHere));
+        assert!(l.rules.is_empty() && !l.is_muted("dependabot_prs"));
 
-        let chat = LedgerLimits {
-            allow_rules: true,
-            ..LedgerLimits::default()
-        };
-        let r = l.apply_ops(&ops, chat, 2);
-        assert_eq!(r.rules, 1);
-        assert!(r.changed());
+        // Only code applying the developer's message adds or drops one.
+        let id = l
+            .try_add_rule("Do not flag Dependabot PRs", Some("dependabot_prs"), 2)
+            .unwrap();
         assert!(l.is_muted("dependabot_prs"));
-        // Same instruction again is a duplicate.
-        assert_eq!(l.apply_ops(&ops, chat, 3).rules, 0);
-
-        let id = l.rules[0].id.clone();
         let unrule = DoppelOps {
             ops: vec![op("unrule", &id)],
             ..DoppelOps::default()
         };
-        assert_eq!(l.apply_ops(&unrule, chat, 4).rules, 1);
-        assert!(!l.is_muted("dependabot_prs"));
+        let r = l.apply_ops(&unrule, LedgerLimits::default(), 3);
+        assert_eq!(r.outcomes[0].result, Err(Refusal::NotHere));
+        assert!(l.is_muted("dependabot_prs"));
     }
 
     #[test]
@@ -2636,7 +2616,6 @@ mod tests {
 
     const OUTSIDE: LedgerLimits<'static> = LedgerLimits {
         max_open: 5,
-        allow_rules: false,
         observe_auto: false,
         allow_lessons: false,
         outside_input: true,
@@ -2680,12 +2659,8 @@ mod tests {
             ops: vec![forget("f1"), forget("f2")],
             ..DoppelOps::default()
         };
-        // Not a study, a look, or a chat turn: none of them.
-        let chat = LedgerLimits {
-            allow_rules: true,
-            ..LedgerLimits::default()
-        };
-        let r = l.apply_ops(&ops, chat, 2);
+        // Not a study, a look, or a chat answer: none of them.
+        let r = l.apply_ops(&ops, LedgerLimits::default(), 2);
         assert_eq!((r.knowledge, r.rejected), (1, 1));
         let ids: Vec<&str> = l.knowledge.facts.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["f1"]);
@@ -2735,16 +2710,8 @@ mod tests {
     fn rules_carry_their_origin_and_rules_and_lessons_are_redacted() {
         let key = "sk-ant-api03-abcdefghijklmnop1234";
         let mut l = Ledger::default();
-        let chat = LedgerLimits {
-            allow_rules: true,
-            ..LedgerLimits::default()
-        };
-        let rule = DoppelOp {
-            op: "rule".into(),
-            note: Some(format!("Never print the key {key}")),
-            ..DoppelOp::default()
-        };
-        assert_eq!(l.apply_ops(&one(rule), chat, 1).rules, 1);
+        l.try_add_rule(&format!("Never print the key {key}"), None, 1)
+            .unwrap();
         assert!(!l.rules[0].text.contains(key), "{}", l.rules[0].text);
         assert_eq!(l.rules[0].origin, Origin::DeveloperTyped);
 
@@ -3336,14 +3303,18 @@ mod tests {
         let (mut l, rule) = learned_issues_mute();
         // Acted on before the mute: nothing to end.
         assert!(l.unlearn(12).is_empty());
-        // A card in that category the developer then acts on.
-        let chat = LedgerLimits {
-            max_open: 50,
-            allow_rules: true,
-            ..LedgerLimits::default()
-        };
-        let r = l.apply_ops(&one(sourced("Issue 4", "issues", "issues:4")), chat, 20);
-        let id = r.added_ids[0].clone();
+        // A card in that category, raised before the mute, the developer
+        // then acts on.
+        l.items.push(DoppelItem {
+            id: "iss004".into(),
+            title: "Issue 4".into(),
+            watch: Some("issues".into()),
+            sources: vec!["issues:4".into()],
+            created_at_ms: 20,
+            updated_at_ms: 20,
+            ..DoppelItem::default()
+        });
+        let id = "iss004".to_string();
         assert!(l.dismiss(&id, DismissReason::AlreadyDone, 30));
         assert!(l.learn(31).is_empty());
         let dropped = l.unlearn(32);
@@ -3401,16 +3372,12 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_turn_may_add_past_a_learned_mute_but_not_past_the_developers() {
+    fn no_run_adds_past_a_mute_but_a_requested_card_is_never_muted() {
         let (mut l, _) = learned_issues_mute();
         l.add_rule("no more CI", Some("ci"), 12).unwrap();
         let look = LedgerLimits {
             max_open: 50,
             ..LedgerLimits::default()
-        };
-        let chat = LedgerLimits {
-            allow_rules: true,
-            ..look
         };
         let issue = || sourced("Issue 9 needs a test", "issues", "issues:9");
         let ci = || sourced("The build is red", "ci", "ci:build");
@@ -3419,12 +3386,24 @@ mod tests {
             Err(Refusal::SwitchedOff)
         );
         assert_eq!(
-            l.apply_ops(&one(ci()), chat, 14).outcomes[0].result,
+            l.apply_ops(&one(ci()), look, 14).outcomes[0].result,
             Err(Refusal::SwitchedOff)
         );
-        let r = l.apply_ops(&one(issue()), chat, 15);
-        assert!(r.outcomes[0].result.is_ok());
-        assert_eq!(r.added, 1);
+        // What the developer asks for in the chat is theirs: no mute
+        // matches it, learned or set by them.
+        let id = l
+            .add_requested(
+                RequestedTask {
+                    title: "Issue 9 needs a test",
+                    why: "You asked for this in the chat.",
+                    prompt: "Add a test for issue 9",
+                    message_seq: 7,
+                },
+                15,
+            )
+            .unwrap();
+        let card = l.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(card.watch, None);
         assert!(l.is_muted("issues"), "the mute itself stays");
     }
 
@@ -3575,7 +3554,6 @@ mod tests {
         };
         let limits = LedgerLimits {
             max_open: 50,
-            allow_rules: true,
             live_sessions: &["live".to_string()],
             ..LedgerLimits::default()
         };
@@ -3596,9 +3574,9 @@ mod tests {
                 ("know", Ok(())),
                 ("probe", Ok(())),
                 ("probe", Err(Refusal::Invalid)),
-                ("rule", Ok(())),
-                ("unrule", Ok(())),
-                ("unrule", Err(Refusal::NotFound)),
+                ("rule", Err(Refusal::NotHere)),
+                ("unrule", Err(Refusal::NotHere)),
+                ("unrule", Err(Refusal::NotHere)),
                 ("claim", Err(Refusal::Invalid)),
                 ("claim", Ok(())),
                 ("reopen", Err(Refusal::WrongState)),
@@ -3614,19 +3592,14 @@ mod tests {
         // The ids are what each op applied to.
         assert_eq!(r.outcomes[0].result.as_deref(), Ok(r.added_ids[0].as_str()));
         assert_eq!(r.outcomes[1].result.as_deref(), Ok(card.as_str()));
-        assert_eq!(r.outcomes[6].result.as_deref(), Ok(rule_id.as_str()));
-        let rule = &l
-            .rules
-            .iter()
-            .find(|r| r.text == "Leave the docs alone")
-            .unwrap()
-            .id;
-        assert_eq!(r.outcomes[5].result.as_ref(), Ok(rule));
+        // No run's ops add or drop an instruction.
+        assert!(l.rules.iter().any(|r| r.id == rule_id));
+        assert!(!l.rules.iter().any(|r| r.text == "Leave the docs alone"));
         assert_eq!(
             r.rejected as usize,
             r.outcomes.iter().filter(|o| o.result.is_err()).count()
         );
-        // Outside a chat turn rules are not this run's to change.
+        // Nor with the default limits.
         let r = l.apply_ops(&one(op("rule", "x")), LedgerLimits::default(), 11);
         assert_eq!(r.outcomes[0].result, Err(Refusal::NotHere));
     }
@@ -3654,7 +3627,7 @@ mod tests {
         };
         let look = LedgerLimits::default();
         let chat = LedgerLimits {
-            allow_rules: true,
+            observe_auto: true,
             ..LedgerLimits::default()
         };
         let scout = LedgerLimits {

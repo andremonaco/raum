@@ -217,10 +217,11 @@ pub fn build_ingest_prompt(i: &IngestInput<'_>) -> String {
                 one_line(&redact_text(&card.why), 400)
             );
         }
+        // A reply to a card's bubble has only the card.
         let _ = writeln!(
             p,
             "<answered>\n{}\n</answered>",
-            inside_tag(&answered, "answered")
+            inside_tag(answered.trim_start(), "answered")
         );
     }
 

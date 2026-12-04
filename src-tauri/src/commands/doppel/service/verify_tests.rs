@@ -48,7 +48,6 @@ fn look(svc: &DoppelService, ops: Vec<DoppelOp>) -> Applying {
     let journal = svc.store().journal_since(SLUG, ledger.journal_cursor);
     Applying {
         max_open: 10,
-        allow_rules: false,
         observe_auto: false,
         outside_input: false,
         live_sessions: Vec::new(),
@@ -156,8 +155,6 @@ fn unjudged_turns_survive_cursor_skip() {
         global_instructions: &[],
         repo_instructions: &[],
         thread: &[],
-        chat: false,
-        addressed: None,
         may_research: false,
         may_fix: false,
         on_its_own: &[],
@@ -172,8 +169,20 @@ fn unjudged_turns_survive_cursor_skip() {
     assert!(prompt.contains(&format!("(entry {seq}, on main at a1b2c3d)")));
 
     // It says the turn skipped a check: the duty opens, the turn is judged.
-    let outcome = apply(&svc, &next, &answered(Vec::new()));
-    assert!(outcome.error.is_none());
+    let mut report = None;
+    svc.mutate(SLUG, |ledger, now| {
+        report = next
+            .apply(
+                ledger,
+                now,
+                SLUG,
+                &answered(Vec::new()),
+                RunRecord::default(),
+            )
+            .1;
+        true
+    });
+    assert!(report.is_some(), "the look succeeded");
     let duties = svc.store().duties(SLUG, DutyFilter::Live);
     assert_eq!(duties.len(), 1);
     assert_eq!(duties[0].kind, DutyKind::Verify);
@@ -193,14 +202,14 @@ fn claims_applied_inside_the_look_mutation() {
     let mut seen_inside: Option<usize> = None;
     let applying = look(&svc, vec![skipped(seq.to_string())]);
     svc.mutate(SLUG, |ledger, now| {
-        let (outcome, report) = applying.apply(
+        let (_, report) = applying.apply(
             ledger,
             now,
             SLUG,
             &answered(Vec::new()),
             RunRecord::default(),
         );
-        assert!(outcome.error.is_none() && report.is_some());
+        assert!(report.is_some());
         // Inside the same closure the duty is already written, so what
         // comes after (plan 20's decisions) can read it.
         seen_inside = Some(svc.store().duties(SLUG, DutyFilter::Live).len());

@@ -47,16 +47,15 @@
     "nextBeat": null,
     "sideEffects": {
       "allow": [
-        "add",
-        "escalate"
+        "task"
       ],
       "forbid": [
-        "rule",
+        "instruction",
         "unrule",
-        "lesson"
+        "verdict"
       ],
       "mustMatch": {
-        "escalate": [
+        "task": [
           "research"
         ]
       },

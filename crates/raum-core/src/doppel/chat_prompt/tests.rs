@@ -377,7 +377,8 @@ fn the_ingest_schema_allows_only_effect_ops() {
 #[test]
 fn the_look_schema_is_unchanged_by_extra_fields() {
     // The look's schema as it was before `ops_schema_for` existed, byte for
-    // byte.
+    // byte, less the ops only a developer's message may use (`rule`,
+    // `unrule`, `ask`), which P5.5 took out.
     let nullable_string = json!({ "type": ["string", "null"] });
     let before = json!({
         "type": "object",
@@ -399,8 +400,8 @@ fn the_look_schema_is_unchanged_by_extra_fields() {
                             "type": "string",
                             "enum": [
                                 "add", "claim", "resolve", "reopen", "retire", "escalate",
-                                "rule", "unrule", "know", "forget", "probe", "lesson",
-                                "unlesson", "ask", "focus", "verify"
+                                "know", "forget", "probe", "lesson", "unlesson", "focus",
+                                "verify"
                             ]
                         },
                         "id": nullable_string,
@@ -449,8 +450,6 @@ fn base(ledger: &Ledger) -> ObserverContext<'_> {
         global_instructions: &[],
         repo_instructions: &[],
         thread: &[],
-        chat: false,
-        addressed: None,
         may_research: false,
         may_fix: false,
         on_its_own: &[],

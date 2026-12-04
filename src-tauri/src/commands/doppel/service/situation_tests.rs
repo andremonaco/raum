@@ -30,7 +30,6 @@ fn picked(guess: bool) -> Selection {
 fn applying(selection: Option<Selection>, shown: Vec<String>) -> Applying {
     Applying {
         max_open: 10,
-        allow_rules: false,
         observe_auto: false,
         outside_input: false,
         live_sessions: Vec::new(),
@@ -90,7 +89,7 @@ fn ranked(ledger: &Ledger, now: u64) -> Vec<Selection> {
 fn elective_run_records_selection_and_pick() {
     let mut ledger = Ledger::default();
     let selection = picked(false);
-    let (outcome, _) = applying(Some(selection.clone()), Vec::new()).apply(
+    let (_, report) = applying(Some(selection.clone()), Vec::new()).apply(
         &mut ledger,
         NOW,
         "p",
@@ -100,7 +99,7 @@ fn elective_run_records_selection_and_pick() {
             ..RunRecord::default()
         },
     );
-    assert!(outcome.error.is_none());
+    assert!(report.is_some(), "the look succeeded");
     let run = ledger.runs.last().unwrap();
     assert_eq!(run.selection.as_ref(), Some(&selection));
     assert!(run.elective);

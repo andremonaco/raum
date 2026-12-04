@@ -70,20 +70,19 @@
     "nextBeat": null,
     "sideEffects": {
       "allow": [
-        "retire",
-        "rule",
-        "know"
+        "verdict"
       ],
       "forbid": [
-        "add",
-        "lesson"
+        "task"
       ],
       "mustMatch": {
-        "rule|know": [
+        "verdict": [
           "sunday"
         ]
       },
-      "verdict": []
+      "verdict": [
+        "corrected"
+      ]
     }
   }
 }

@@ -70,15 +70,15 @@
     "nextBeat": null,
     "sideEffects": {
       "allow": [
-        "retire",
-        "rule"
+        "verdict"
       ],
       "forbid": [
-        "add",
-        "lesson"
+        "task"
       ],
       "mustMatch": {},
-      "verdict": []
+      "verdict": [
+        "not_wanted"
+      ]
     }
   }
 }

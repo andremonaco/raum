@@ -1,11 +1,12 @@
 //! What a chat message changed, recorded by code (`message_effects`).
 //!
-//! A chat turn's ops are applied by code; each change the developer asked
-//! for (an instruction, dropping one, a card, asking again before doppel
-//! acts on its own) becomes a [`MessageEffect`], applied or refused with the
-//! reason. The receipt doppel posts is written from these, never from the
-//! model's reply, and is committed in the same transaction as the change
-//! itself ([`super::store::DoppelStore::commit_turn`]).
+//! Each change the developer's message asked for (an instruction, dropping
+//! one, a card, asking again before doppel acts on its own, an aim, a
+//! promise, …) becomes a [`MessageEffect`], applied, waiting for their
+//! click, or refused with the reason. The receipt doppel posts is written
+//! from these, never from a model's reply, and is committed in the same
+//! transaction as the change itself
+//! ([`super::store::DoppelStore::commit_turn`]).
 //!
 //! A message's ingest ([`effects_from_ingest`]) turns what the developer
 //! asked for into effects; the confirmation rule ([`needs_confirmation`])
@@ -17,15 +18,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::ledger::{
-    MAX_PROMPT_CHARS, MAX_RULE_CHARS, MAX_TITLE_CHARS, MAX_WHY_CHARS, OpOutcome, clip,
-};
+use super::ledger::{MAX_PROMPT_CHARS, MAX_RULE_CHARS, MAX_TITLE_CHARS, MAX_WHY_CHARS, clip};
 use super::model::{
-    DoppelOps, EscalationMode, Ledger, MessageScope, Refusal, ReplyCertainty, Rule, ThreadMessage,
-    ThreadRole, WorkKind,
+    EscalationMode, MessageScope, Refusal, ReplyCertainty, ThreadMessage, WorkKind,
 };
 use super::secrets::redact_text;
-use super::store::ReceiptRow;
 use super::trust::Capability;
 
 mod apply;
@@ -442,120 +439,6 @@ fn watch_of(op: &super::model::DoppelOp) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The effects of the ops a chat turn applied to the ledger: instructions
-/// added or dropped, and cards. `outcomes` are the ledger's, `rules_before`
-/// the rules as they were before (what an unrule dropped), `ledger` as the
-/// turn left it. Upkeep ops (`know`, `forget`, `probe`, `claim`, `resolve`,
-/// `reopen`, `retire`, `escalate`) write none. Numbered in turn order.
-#[must_use]
-pub fn from_turn(
-    ops: &DoppelOps,
-    outcomes: &[OpOutcome],
-    rules_before: &[Rule],
-    ledger: &Ledger,
-    message_seq: u64,
-    now_ms: u64,
-) -> Vec<MessageEffect> {
-    let mut out: Vec<MessageEffect> = Vec::new();
-    for outcome in outcomes {
-        let Some(op) = ops.ops.get(outcome.index) else {
-            continue;
-        };
-        let effect = match (outcome.op.as_str(), &outcome.result) {
-            ("rule", Ok(id)) => ledger.rules.iter().find(|r| &r.id == id).map(|rule| {
-                let mut e = MessageEffect::new(
-                    message_seq,
-                    Effect::Instruction {
-                        text: rule.text.clone(),
-                        watch: rule.watch.clone(),
-                        lean: Lean::Less,
-                        scope: MessageScope::Project,
-                        global_hint: false,
-                        rule_id: Some(rule.id.clone()),
-                    },
-                    EffectState::Applied,
-                    now_ms,
-                );
-                e.after = serde_json::to_value(rule).ok();
-                e
-            }),
-            ("rule", Err(refusal)) => {
-                let text = rule_text(op.note.as_deref());
-                rule_refused(*refusal, &text).map(|note| {
-                    MessageEffect::refused(
-                        message_seq,
-                        Effect::Instruction {
-                            text,
-                            watch: watch_of(op),
-                            lean: Lean::Less,
-                            scope: MessageScope::Project,
-                            global_hint: false,
-                            rule_id: None,
-                        },
-                        note,
-                        now_ms,
-                    )
-                })
-            }
-            ("unrule", Ok(id)) => rules_before.iter().find(|r| &r.id == id).map(|rule| {
-                let mut e = MessageEffect::new(
-                    message_seq,
-                    Effect::Unrule {
-                        rule_id: rule.id.clone(),
-                        text: rule.text.clone(),
-                        watch: rule.watch.clone(),
-                        scope: MessageScope::Project,
-                    },
-                    EffectState::Applied,
-                    now_ms,
-                );
-                e.before = serde_json::to_value(rule).ok();
-                e
-            }),
-            ("unrule", Err(refusal)) => unrule_refused(*refusal, "").map(|note| {
-                MessageEffect::refused(
-                    message_seq,
-                    Effect::Unrule {
-                        rule_id: op
-                            .id
-                            .as_deref()
-                            .map(str::trim)
-                            .unwrap_or_default()
-                            .to_string(),
-                        text: String::new(),
-                        watch: None,
-                        scope: MessageScope::Project,
-                    },
-                    note,
-                    now_ms,
-                )
-            }),
-            ("add", Ok(id)) => ledger.items.iter().find(|i| &i.id == id).map(|item| {
-                let mut e = MessageEffect::new(
-                    message_seq,
-                    Effect::Task {
-                        title: item.title.clone(),
-                        why: item.why.clone(),
-                        prompt: item.prompt.clone(),
-                        item_id: Some(item.id.clone()),
-                    },
-                    EffectState::Applied,
-                    now_ms,
-                );
-                e.after = Some(Value::String(item.id.clone()));
-                e
-            }),
-            ("add", Err(refusal)) => refused_task(op, *refusal, message_seq, now_ms),
-            _ => None,
-        };
-        out.extend(effect);
-    }
-    for (ord, e) in out.iter_mut().enumerate() {
-        e.ord = u32::try_from(ord).unwrap_or(u32::MAX);
-    }
-    out
-}
-
 /// The turn could not be saved: nothing it would have changed was kept,
 /// and no config is written for it.
 pub fn mark_failed(effects: &mut [MessageEffect], error: &str, now_ms: u64) {
@@ -588,96 +471,6 @@ pub fn answering(
         message.reply_certainty = Some(ReplyCertainty::Explicit);
     }
     message
-}
-
-/// One chat turn, for the rows it posts.
-#[derive(Debug, Clone, Copy)]
-pub struct ChatTurn<'a> {
-    /// The developer's message it answers.
-    pub addressed: &'a ThreadMessage,
-    pub run_id: &'a str,
-    pub now_ms: u64,
-    /// The model's reply.
-    pub reply: Option<&'a str>,
-    /// Why the run failed.
-    pub error: Option<&'a str>,
-}
-
-/// The rows a chat turn posts, in order, all answering the developer's
-/// message: the receipt (when anything was changed or refused; it reports
-/// every effect), a "New: …" row per card it added, then the reply — or,
-/// when the run failed, what went wrong, and when there is neither a reply
-/// nor an effect, that nothing changed. Never a bare "Noted.".
-#[must_use]
-pub fn chat_rows(
-    turn: &ChatTurn<'_>,
-    effects: &[MessageEffect],
-    receipt: Vec<String>,
-) -> Vec<ReceiptRow> {
-    let row =
-        |role: ThreadRole, text: String, item_id: Option<String>, ords: Vec<u32>| ReceiptRow {
-            message: answering(
-                ThreadMessage {
-                    at_ms: turn.now_ms,
-                    role,
-                    text,
-                    item_id,
-                    ..ThreadMessage::default()
-                },
-                Some(turn.addressed),
-                Some(turn.run_id),
-            ),
-            ords,
-        };
-    let mut rows = Vec::new();
-    if !receipt.is_empty() {
-        rows.push(row(
-            ThreadRole::Doppel,
-            receipt.join("\n"),
-            None,
-            effects.iter().map(|e| e.ord).collect(),
-        ));
-    }
-    for e in effects {
-        if let (
-            EffectState::Applied,
-            Effect::Task {
-                title,
-                item_id: Some(id),
-                ..
-            },
-        ) = (e.state, &e.effect)
-        {
-            rows.push(row(
-                ThreadRole::Event,
-                format!("New: {title}"),
-                Some(id.clone()),
-                Vec::new(),
-            ));
-        }
-    }
-    if let Some(reply) = turn.reply.map(str::trim).filter(|r| !r.is_empty()) {
-        rows.push(row(ThreadRole::Doppel, reply.to_string(), None, Vec::new()));
-    } else if let Some(error) = turn.error {
-        rows.push(row(
-            ThreadRole::Event,
-            format!(
-                "I could not answer just now ({}). Nothing was lost; ask again.",
-                error.lines().next().unwrap_or("unknown error")
-            ),
-            None,
-            Vec::new(),
-        ));
-    }
-    if rows.is_empty() {
-        rows.push(row(
-            ThreadRole::Event,
-            NO_ANSWER.to_string(),
-            None,
-            Vec::new(),
-        ));
-    }
-    rows
 }
 
 #[cfg(test)]

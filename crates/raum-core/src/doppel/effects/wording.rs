@@ -172,8 +172,15 @@ pub fn receipt_lines(
     };
     let mut lines: Vec<String> = Vec::new();
     for e in effects {
+        // A write that settled only some of its places says which it left.
+        if e.state == EffectState::Applied
+            && let Some(line) = applied_line(e, &w)
+            && !lines.contains(&line)
+        {
+            lines.push(line);
+        }
         let line = match e.state {
-            EffectState::Applied => applied_line(e, &w),
+            EffectState::Applied => e.note.clone(),
             EffectState::Refused => e.note.clone(),
             EffectState::Failed => Some(match e.note.as_deref() {
                 Some(CHANGED_SINCE) => CHANGED_SINCE.to_string(),
