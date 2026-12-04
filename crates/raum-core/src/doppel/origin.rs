@@ -1,7 +1,7 @@
 //! Who stands behind what doppel stores, and who wrote a prompt.
 //!
-//! Anything doppel keeps that can later steer it (a fact, a rule, a lesson)
-//! carries an [`Origin`], so text anyone can write (an issue, a pull request,
+//! What doppel keeps that can later steer it (a fact, a rule) carries an
+//! [`Origin`], so text anyone can write (an issue, a pull request,
 //! a web page) never weighs as much as what the developer said or what raum
 //! observed itself. Who wrote a journalled prompt is a [`PromptAuthor`],
 //! decided where raum delivers it (`crate::provenance`).

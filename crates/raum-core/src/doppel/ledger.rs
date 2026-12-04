@@ -557,7 +557,6 @@ impl Ledger {
             kind: kind.to_string(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
-            origin: Origin::ModelFromProject,
         });
         true
     }
@@ -2194,7 +2193,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_and_lessons_are_redacted_and_carry_their_origin() {
+    fn rules_carry_their_origin_and_rules_and_lessons_are_redacted() {
         let key = "sk-ant-api03-abcdefghijklmnop1234";
         let mut l = Ledger::default();
         let chat = LedgerLimits {
@@ -2223,7 +2222,6 @@ mod tests {
         let r = l.apply_ops(&one(lesson), reflecting, 2);
         assert!(!l.lessons[0].text.contains(key), "{}", l.lessons[0].text);
         assert!(r.learned.iter().all(|t| !t.contains(key)));
-        assert_eq!(l.lessons[0].origin, Origin::ModelFromProject);
 
         // What doppel learned itself is raum's own observation.
         let mut quiet = Ledger::default();
