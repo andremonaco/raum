@@ -8,6 +8,8 @@ mod ci;
 mod decision;
 mod fix;
 #[cfg(test)]
+mod fix_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
@@ -78,9 +80,9 @@ async fn follow(
     let reads = engine::reads(store, slug, &ledger, &seen.outcomes, now);
     if !reads.is_empty() {
         ci::gather(root, &reads, &mut seen).await;
-        fix::gather(root, &reads, &mut seen);
+        fix::gather(root, &reads, &mut seen).await;
     }
-    let pairs = engine::pairs_to_check(store, slug, &seen.ci);
+    let pairs = engine::pairs_to_check(store, slug, &seen);
     if !pairs.is_empty() {
         ci::gather_pairs(root, &pairs, &mut seen).await;
     }

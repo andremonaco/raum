@@ -1842,6 +1842,7 @@ mod tests {
             url: String::new(),
             state: "open".into(),
             checks: "pending".into(),
+            ..FixPr::default()
         });
         assert!(l.tick(2000 + STUCK_AFTER_MS + 1));
         assert_eq!(l.item_mut(&a).unwrap().status, ItemStatus::Claimed);
@@ -2655,6 +2656,7 @@ mod tests {
             url: "https://example.test/pr/412".into(),
             state: state.into(),
             checks: checks.into(),
+            ..FixPr::default()
         };
         let seen = |l: &mut Ledger, pr: FixPr, at| {
             l.note_fix_prs(&[(format!("doppel/fix-the-lockfile-{id}"), pr)], at)
@@ -3619,6 +3621,7 @@ mod tests {
             url: String::new(),
             state: "open".into(),
             checks: "green".into(),
+            ..FixPr::default()
         });
         assert_eq!(outcome(&mut l, &checked), Err(Refusal::PrOpen));
         assert_eq!(l.items[0].status, ItemStatus::Open);

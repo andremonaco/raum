@@ -259,20 +259,20 @@ pub fn reads(
     reads
 }
 
-/// `(base, head)` pairs whose ancestry the verify duties need, once the
-/// branches' runs are in.
+/// `(base, head)` pairs whose ancestry the verify and fix duties need, once
+/// the beat's runs and deployments are in.
 #[must_use]
-pub fn pairs_to_check(
-    store: &DoppelStore,
-    slug: &str,
-    ci: &BTreeMap<String, Look<Vec<CiRun>>>,
-) -> Vec<(String, String)> {
+pub fn pairs_to_check(store: &DoppelStore, slug: &str, seen: &Seen) -> Vec<(String, String)> {
     let duties = store.duties(slug, DutyFilter::All);
     let receipts = verify::receipts(&duties);
     let mut pairs: Vec<(String, String)> = duties
         .iter()
-        .filter(|d| d.kind == DutyKind::Verify && d.state.is_live())
-        .flat_map(|d| verify::pairs(d, ci, &receipts))
+        .filter(|d| d.state.is_live())
+        .flat_map(|d| match d.kind {
+            DutyKind::Verify => verify::pairs(d, &seen.ci, &receipts),
+            DutyKind::Fix => fix::pairs(d, seen),
+            DutyKind::Condition | DutyKind::Decision | DutyKind::Other => Vec::new(),
+        })
         .collect();
     pairs.sort();
     pairs.dedup();
@@ -296,18 +296,27 @@ pub fn advance(
     ledger: &Ledger,
     seen: &Seen,
 ) -> Result<Vec<Tell>, StoreError> {
-    let receipts = verify::receipts(&store.duties(slug, DutyFilter::All));
+    let all = store.duties(slug, DutyFilter::All);
+    let receipts = verify::receipts(&all);
+    let held = fix::held(&all);
     advance_with(store, slug, ledger, seen, &|duty, ledger, seen| {
-        step_kind(duty, ledger, seen, &receipts)
+        step_kind(duty, ledger, seen, &receipts, &held)
     })
 }
 
 /// `receipts`: the settled verify duties a session's own words closed
-/// ([`verify::receipts`]).
-fn step_kind(duty: &Duty, ledger: &Ledger, seen: &Seen, receipts: &[Duty]) -> Step {
+/// ([`verify::receipts`]); `held`: the items whose push waits for the
+/// developer ([`fix::held`]).
+fn step_kind(
+    duty: &Duty,
+    ledger: &Ledger,
+    seen: &Seen,
+    receipts: &[Duty],
+    held: &BTreeSet<String>,
+) -> Step {
     match duty.kind {
         DutyKind::Verify => verify::step(duty, ledger, seen, receipts),
-        DutyKind::Fix => fix::step(duty, ledger, seen),
+        DutyKind::Fix => fix::step(duty, ledger, seen, held),
         DutyKind::Decision => decision::step(duty, ledger, seen),
         DutyKind::Condition | DutyKind::Other => Step::Stay,
     }

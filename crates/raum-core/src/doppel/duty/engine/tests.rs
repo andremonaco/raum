@@ -409,5 +409,5 @@ fn reads_and_pairs_are_empty_until_the_kinds_ask() {
     open(&store, DutyKind::Verify, "v", &[], NOW);
     open(&store, DutyKind::Fix, "f", &[], NOW);
     assert!(reads(&store, "p", &Ledger::default(), &BTreeMap::new(), NOW).is_empty());
-    assert!(pairs_to_check(&store, "p", &BTreeMap::new()).is_empty());
+    assert!(pairs_to_check(&store, "p", &seen(NOW)).is_empty());
 }

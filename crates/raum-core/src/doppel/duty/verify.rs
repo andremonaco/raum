@@ -517,7 +517,7 @@ fn same_check(duty: &Duty, other: &Duty) -> bool {
 }
 
 /// Whether `head` includes `base`: the same commit, or the beat saw it.
-fn includes(seen: &Seen, base: &str, head: &str) -> bool {
+pub(super) fn includes(seen: &Seen, base: &str, head: &str) -> bool {
     base == head
         || seen
             .contains

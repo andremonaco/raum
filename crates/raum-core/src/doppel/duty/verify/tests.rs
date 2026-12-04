@@ -405,7 +405,7 @@ fn skipped_check_follows_descendant_run() {
         runs.clone(),
     );
     assert_eq!(
-        pairs_to_check(&store, SLUG, &beat.ci),
+        pairs_to_check(&store, SLUG, &beat),
         [(HEAD.to_string(), LATER.to_string())],
         "the run's commit is asked about"
     );
@@ -654,7 +654,7 @@ fn later_receipt_for_same_check_settles() {
     );
     assert_eq!(applied.applied_verify_seqs, [52]);
     assert_eq!(
-        pairs_to_check(&store, SLUG, &std::collections::BTreeMap::new()),
+        pairs_to_check(&store, SLUG, &Seen::default()),
         [(HEAD.to_string(), LATER.to_string())],
         "the receipt's commit is asked about"
     );

@@ -258,6 +258,12 @@ pub struct FixPr {
     pub state: String,
     /// `green`, `red`, `pending` or `none`.
     pub checks: String,
+    /// The commit that merged it, once merged (`mergeCommit.oid`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_sha: Option<String>,
+    /// Its branch's head commit (`headRefOid`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 /// What changed about an item's pull request since it was last seen.
