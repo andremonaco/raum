@@ -23,6 +23,7 @@ use raum_core::agent::AgentKind;
 use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, OverlayReport, resolve_doppel_config,
 };
+use raum_core::doppel::effects::{Choice, EffectView};
 use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::situation::{AnswerError, SituationQuestion};
 use raum_core::doppel::sources::{SourceState, SourceView};
@@ -37,7 +38,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 pub use service::{
     DOPPEL_CHANGED_EVENT, DoppelService, Outgoing, ReplyTarget, Research, RunSkip, SentMessage,
-    Trigger,
+    ThreadPage, Trigger,
 };
 
 use crate::state::AppHandleState;
@@ -133,6 +134,9 @@ pub struct DoppelView {
     pub rules: Vec<Rule>,
     /// Newest messages of the conversation, oldest first.
     pub thread: Vec<ThreadMessage>,
+    /// What the messages in `thread` changed, asked or offer to undo, as
+    /// the chat shows it (receipts, questions, Undo).
+    pub effects: Vec<EffectView>,
     /// Open items the user has not seen — what lights the dot.
     pub unseen: usize,
     pub last_run: Option<RunRecord>,
@@ -345,6 +349,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         items,
         closed,
         rules: ledger.rules.clone(),
+        effects: svc.effects_shown(&state.config_store, slug, &ledger, &thread),
         thread,
         last_run: ledger.runs.last().cloned(),
         last_beat_ms: ledger.last_beat_ms,
@@ -751,6 +756,57 @@ pub fn doppel_send<R: Runtime>(
     };
     svc.send(&app, &project_slug, &outgoing)
         .map(|seq| Some(SentMessage { seq }))
+}
+
+/// The developer answered one of doppel's questions in the chat with one of
+/// its buttons. Only ever called from a click. Returns the effect as it is
+/// now; anything no longer waiting for an answer is refused.
+#[tauri::command]
+pub async fn doppel_effect_confirm<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    effect_id: u64,
+    choice: Choice,
+) -> Result<EffectView, String> {
+    let svc = app.state::<DoppelService>().inner().clone();
+    svc.effect_confirm(&app, &project_slug, effect_id, choice)
+        .await
+}
+
+/// Undo in a message's ⋯ menu: what the effect changed is put back while
+/// it is still as the effect left it.
+#[tauri::command(async)]
+pub fn doppel_effect_undo<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    effect_id: u64,
+) -> Result<EffectView, String> {
+    svc.effect_undo(&app, &project_slug, effect_id)
+}
+
+/// Older messages of the chat, before `before_seq`, with their effects.
+#[tauri::command(async)]
+pub fn doppel_thread_page<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    before_seq: u64,
+    limit: usize,
+) -> ThreadPage {
+    svc.thread_page(&app, &project_slug, before_seq, limit)
+}
+
+/// Send again: a message doppel could not read is read once more. Any other
+/// message is refused.
+#[tauri::command(async)]
+pub fn doppel_message_retry<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    seq: u64,
+) -> Result<(), String> {
+    svc.send_again(&app, &project_slug, seq)
 }
 
 /// The user had the inbox open. `item_ids` are the cards that were on

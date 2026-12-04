@@ -316,16 +316,36 @@ an investigation or a fix, waits for your click as a question. Asking it to
 check with you again only ever takes a permission back; switched off stays
 off.
 
+Under such a question are its answers ("Stop watching" / "Keep watching",
+"Investigate" / "Not now", and for an instruction that sounds like it is
+meant everywhere "Only my-app" / "All projects" / "Don't"). A question is
+answered once; after that its answer shows under it ("Saved.", "Saved for
+all projects.", "Started.", "Not now."). Starting from a question counts as
+your own click on the card, the same as **Investigate** or **Fix in a
+worktree** there; a start that did not happen says why under the question.
+What a message changed can be taken back with **Undo** in that message's
+**⋯** menu, one Undo per change ("Undo: remove the card", "Undo: forget
+this aim"). Undo puts back only what is still as the message left it: a card
+you closed since, or a setting you changed yourself, stays as you left it,
+and Undo says so. Undoing a permission taken back gives it back only where
+you had granted it before. An investigation or a fix that started cannot be
+undone.
+
 Only when you asked something, or nothing changed, does doppel answer in
 words, in a second run that may read the project but changes nothing there:
 it can only note a fact it learned or propose a health check. When it had
 no answer and nothing changed, it says so instead of a bare "Noted.". If
 raum closes in the middle, the message is finished when it starts again,
-and nothing is done twice. A change to your settings (taking back a
-permission, an instruction for all projects) is finished the same way; a
-setting you changed yourself in the meantime is left alone, and the line
-says where nothing was saved. If your message could not be read for
-changes, doppel says so under it, and nothing was changed.
+and nothing is done twice: a change to your settings (taking back a
+permission, an instruction for all projects) first, then your messages from
+the last hour, each from where it stopped. A setting you changed yourself in
+the meantime is left alone, and the line says where nothing was saved. An
+older message is not picked up again: one that was not read yet offers
+**Send again** in its **⋯** menu, and one that was waiting for its answer
+says "I did not get to answer this before raum closed. Ask again if it
+still matters." If your message could not be read for changes, doppel says
+so under it, nothing was changed, and **Send again** in its **⋯** menu
+reads it once more. Older messages load as you scroll up.
 
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not
@@ -483,8 +503,9 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   instruction, each message with how long ago you wrote it. Only a standing
   instruction keeps applying; the rest counts as said at that time.
 - **Learning is never silent, and never final.** When that happens it tells
-  you once in the thread ("… I'll leave that alone for a month. Tell me if
-  you want them back."). It is doppel's own conclusion, not your
+  you once in the thread ("… I'll leave that alone for a month. Undo in this
+  message's ⋯ menu brings it back."), and **Undo** in that message's **⋯**
+  menu ends it at once. It is doppel's own conclusion, not your
   instruction, and doppel is never told it is yours. The watch is still
   checked, so it stays current: doppel only stops raising what it finds, and
   you can still ask about it in the chat. Tell doppel you want the category
@@ -821,8 +842,8 @@ Custom watches and routines are sources like the built-in ones: a card one
 of them raises sits in the stage it declared, a standing instruction that
 names its id (`custom.staging-health`, `routine.morning-deploy-check`)
 switches it off, and learning counts what you do with its cards and stops
-raising it the same way — announced in the thread, undone by removing the
-instruction.
+raising it the same way — announced in the thread, undone with **Undo** in
+that message's **⋯** menu.
 
 ### Consent: what a committed file declares
 
@@ -1280,7 +1301,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   sessions across Claude Code, Codex and OpenCode, redacted, for a study.
 - `src-tauri/src/commands/doppel/` — `service.rs` (triggers, heartbeat,
   headless runs), `service/chat.rs` (a message: stored, read for changes,
-  committed, answered), `watch.rs` (collectors), `dispatch.rs` (starting a
+  committed, answered; a question's answer, Undo, older pages, Send again
+  and what a restart cut short), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
   happened while away), `situation.rs` (what code reads of where a project
   stands), `pick.rs` (the one picker for the whole app), `picture.rs` (what a

@@ -7,7 +7,7 @@ use raum_core::doppel::effects::{self as fx, Lean};
 use raum_core::doppel::ledger::RequestedTask;
 use raum_core::doppel::origin::Origin;
 use raum_core::doppel::situation::FocusSource;
-use raum_core::doppel::{DoppelOp, IngestState, WATCH_DEPENDABOT_PRS, WATCH_ISSUES};
+use raum_core::doppel::{DoppelOp, IngestState, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_ISSUES};
 
 use super::super::{Applying, DAY_MS, SAID_SHOWN, drop_muted_adds, set_project_autonomy_in};
 use super::*;
@@ -32,6 +32,9 @@ struct TestEnv {
     state: Arc<AppHandleState>,
     answers: Answers,
     ran: Arc<Mutex<Vec<Ran>>>,
+    /// What accepted starts asked to start, and why the next one fails.
+    started: Arc<Mutex<Vec<MessageEffect>>>,
+    start_fails: Arc<Mutex<Option<String>>>,
 }
 
 impl ChatEnv for TestEnv {
@@ -77,6 +80,16 @@ impl ChatEnv for TestEnv {
             ms: 1,
         })
     }
+
+    fn start(
+        &self,
+        _svc: &DoppelService,
+        _slug: &str,
+        effect: &MessageEffect,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        self.started.lock().unwrap().push(effect.clone());
+        std::future::ready(self.start_fails.lock().unwrap().take().map_or(Ok(()), Err))
+    }
 }
 
 /// Projects in a config with doppel switched on, a doppel store, canned runs.
@@ -113,6 +126,8 @@ impl Fixture {
             }),
             answers: Arc::default(),
             ran: Arc::default(),
+            started: Arc::default(),
+            start_fails: Arc::default(),
         };
         Self { dir, svc, env }
     }
@@ -1092,4 +1107,847 @@ async fn an_owner_focus_and_a_dated_promise_survive_the_cutover() {
         assert_eq!(situation.commitments.len(), left_promises);
     }
     assert_eq!(f.svc.ledger(SLUG).situation.focus, before.focus);
+}
+
+// --- P5.6: confirm, undo, paging, resume -----------------------------------
+
+/// An effect that waits for the developer's answer.
+fn waiting(seq: u64, effect: Effect) -> MessageEffect {
+    MessageEffect {
+        asked: true,
+        ..MessageEffect::new(seq, effect, EffectState::Awaiting, 1)
+    }
+}
+
+/// Commit `effects` for `m` as a turn does: one receipt, then a question
+/// for each that waits.
+fn asked(f: &Fixture, m: &ThreadMessage, effects: Vec<MessageEffect>) -> Vec<MessageEffect> {
+    let written = f
+        .svc
+        .commit_chat_turn(
+            SLUG,
+            m.seq,
+            |_, _| effects,
+            |es| receipt_rows(es, m, "Shop", None, "run", 0, now_ms()),
+            Some(IngestState::Done),
+        )
+        .unwrap();
+    let TurnWritten::Now { effects, .. } = written else {
+        panic!("not written");
+    };
+    effects
+}
+
+fn card(f: &Fixture, title: &str) -> String {
+    let mut id = String::new();
+    f.svc.mutate(SLUG, |ledger, now| {
+        id = ledger
+            .add_requested(
+                RequestedTask {
+                    title,
+                    why: "It drops the last line.",
+                    prompt: "",
+                    message_seq: 0,
+                },
+                now,
+            )
+            .unwrap();
+        true
+    });
+    id
+}
+
+fn stored(f: &Fixture, id: u64) -> MessageEffect {
+    f.svc.store().effect_by_id(SLUG, id).unwrap()
+}
+
+#[tokio::test]
+async fn confirming_applies_a_waiting_effect_once() {
+    let f = Fixture::new();
+    let m = f.send("stop telling me about issues", MessageScope::Project, None);
+    let mute = |text: &str| {
+        waiting(
+            m.seq,
+            Effect::Instruction {
+                text: text.into(),
+                watch: Some(WATCH_ISSUES.into()),
+                lean: Lean::Less,
+                scope: MessageScope::Project,
+                global_hint: false,
+                rule_id: None,
+            },
+        )
+    };
+    let effects = asked(
+        &f,
+        &m,
+        vec![mute("Stop watching issues"), mute("No issues")],
+    );
+    let (first, second) = (effects[0].id, effects[1].id);
+    // Each waits under a question of its own.
+    let thread = f.svc.thread(SLUG, 10);
+    assert_eq!(thread.len(), 3);
+    assert!(effects[0].receipt_seq.is_some() && effects[0].receipt_seq != effects[1].receipt_seq);
+    assert!(f.svc.ledger(SLUG).rules.is_empty());
+
+    // Only an answer it offers.
+    assert_eq!(
+        f.svc.confirm(&f.env, SLUG, first, Choice::AcceptAll).await,
+        Err(NOT_OFFERED.to_string())
+    );
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, first, Choice::Accept)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Applied, Some("Saved."))
+    );
+    assert!(view.choices.is_empty() && view.undo_label.is_some());
+    // The rule and the effect that names it, written together.
+    let ledger = f.svc.ledger(SLUG);
+    assert!(ledger.is_muted(WATCH_ISSUES));
+    let effect = stored(&f, first);
+    let Effect::Instruction {
+        rule_id: Some(rule),
+        ..
+    } = &effect.effect
+    else {
+        panic!("{effect:?}");
+    };
+    let saved = ledger.rules.iter().find(|r| &r.id == rule).unwrap();
+    assert_eq!(effect.after, serde_json::to_value(saved).ok());
+
+    // Once: a second answer is refused and changes nothing.
+    for choice in [Choice::Accept, Choice::Decline] {
+        assert_eq!(
+            f.svc.confirm(&f.env, SLUG, first, choice).await,
+            Err(ALREADY_ANSWERED.to_string())
+        );
+    }
+    assert_eq!(f.svc.ledger(SLUG).rules.len(), 1);
+    assert_eq!(stored(&f, first), effect);
+
+    // Declining keeps the ledger as it was.
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, second, Choice::Decline)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Declined, Some("Not saved."))
+    );
+    assert_eq!(f.svc.ledger(SLUG).rules.len(), 1);
+    // Another project's effect, or none: not there.
+    assert_eq!(
+        f.svc.confirm(&f.env, "zz", first, Choice::Accept).await,
+        Err(NOT_STORED.to_string())
+    );
+    // The thread is as it was: the answers show under the questions.
+    assert_eq!(f.svc.thread(SLUG, 10), thread);
+}
+
+#[tokio::test]
+async fn accept_all_writes_the_instruction_for_every_project() {
+    let f = Fixture::with(&[(SLUG, "Shop"), ("q", "Blog")]);
+    let m = f.send("say what a fix costs", MessageScope::Project, None);
+    let effects = asked(
+        &f,
+        &m,
+        vec![waiting(
+            m.seq,
+            Effect::Instruction {
+                text: "Say  what a fix\ncosts".into(),
+                watch: None,
+                lean: Lean::More,
+                scope: MessageScope::Project,
+                global_hint: true,
+                rule_id: None,
+            },
+        )],
+    );
+    let id = effects[0].id;
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, id, Choice::AcceptAll)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Applied, Some("Saved for all projects."))
+    );
+    // Written to config.toml, for every project, not kept in this one.
+    let global = f.config().lock().unwrap().read_config().unwrap().doppel;
+    assert_eq!(
+        global.instructions,
+        vec!["Say what a fix costs".to_string()]
+    );
+    assert!(f.svc.ledger(SLUG).rules.is_empty());
+    let effect = stored(&f, id);
+    assert!(matches!(
+        effect.effect,
+        Effect::Instruction {
+            scope: MessageScope::All,
+            ..
+        }
+    ));
+    assert!(!effect.pending_write);
+    assert!(f.svc.store().pending_writes_all().is_empty());
+
+    // Undo takes it out of config.toml again.
+    let view = f.svc.undo_effect(&f.env, SLUG, id).unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Undone, Some("Undone."))
+    );
+    let global = f.config().lock().unwrap().read_config().unwrap().doppel;
+    assert!(global.instructions.is_empty());
+}
+
+#[tokio::test]
+async fn starting_from_a_question_counts_as_the_developers_click() {
+    let f = Fixture::new();
+    let (look, fix, skip) = (
+        card(&f, "Fix the parser"),
+        card(&f, "Bump lodash"),
+        card(&f, "Retry the upload"),
+    );
+    let m = f.send(
+        "look into the parser and fix lodash",
+        MessageScope::Project,
+        None,
+    );
+    let start = |item: &str, mode| {
+        waiting(
+            m.seq,
+            Effect::Start {
+                item_id: item.into(),
+                mode,
+            },
+        )
+    };
+    let effects = asked(
+        &f,
+        &m,
+        vec![
+            start(&look, EscalationMode::Research),
+            start(&fix, EscalationMode::Fix),
+            start(&skip, EscalationMode::Research),
+        ],
+    );
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, effects[0].id, Choice::Accept)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Applied, Some("Started."))
+    );
+    // Committed before it started, and the click counts like one on the card.
+    let started = f.env.started.lock().unwrap().clone();
+    assert_eq!(started.len(), 1);
+    assert_eq!(
+        (started[0].id, started[0].state),
+        (effects[0].id, EffectState::Applied)
+    );
+    let requested = |id: &str| {
+        f.svc
+            .ledger(SLUG)
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap()
+            .research_requested
+    };
+    assert!(requested(&look));
+
+    // A fix is started the way the card's "Fix in a worktree" starts one.
+    f.svc
+        .confirm(&f.env, SLUG, effects[1].id, Choice::Accept)
+        .await
+        .unwrap();
+    let started = f.env.started.lock().unwrap().clone();
+    assert!(matches!(
+        &started[1].effect,
+        Effect::Start { item_id, mode: EscalationMode::Fix } if *item_id == fix
+    ));
+
+    // "Not now" starts nothing and counts nothing.
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, effects[2].id, Choice::Decline)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Declined, Some("Not now."))
+    );
+    assert_eq!(f.env.started.lock().unwrap().len(), 2);
+    assert!(!requested(&skip));
+    // A start cannot be undone.
+    assert_eq!(view.undo_label, None);
+    assert_eq!(
+        f.svc.undo_effect(&f.env, SLUG, effects[0].id),
+        Err(fx::NOTHING_TO_UNDO.to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_fails_marks_the_effect_failed() {
+    let f = Fixture::new();
+    let (fix, gone) = (card(&f, "Bump lodash"), card(&f, "Retry the upload"));
+    let m = f.send("fix both", MessageScope::Project, None);
+    let start = |item: &str| {
+        waiting(
+            m.seq,
+            Effect::Start {
+                item_id: item.into(),
+                mode: EscalationMode::Fix,
+            },
+        )
+    };
+    let effects = asked(&f, &m, vec![start(&fix), start(&gone)]);
+    *f.env.start_fails.lock().unwrap() = Some("a fix for this is already starting".into());
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, effects[0].id, Choice::Accept)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (
+            EffectState::Failed,
+            Some("It did not start (a fix for this is already starting).")
+        )
+    );
+    assert_eq!(stored(&f, effects[0].id).state, EffectState::Failed);
+    // Answered all the same: not asked again.
+    assert_eq!(
+        f.svc
+            .confirm(&f.env, SLUG, effects[0].id, Choice::Accept)
+            .await,
+        Err(ALREADY_ANSWERED.to_string())
+    );
+
+    // A card that closed since is not started at all.
+    f.svc.mutate(SLUG, |ledger, now| {
+        ledger.dismiss(&gone, raum_core::doppel::DismissReason::NotWanted, now)
+    });
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, effects[1].id, Choice::Accept)
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Refused, Some(fx::CHANGED_SINCE))
+    );
+    assert_eq!(f.env.started.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stopping_a_focus_from_its_question_drops_it_and_undo_brings_it_back() {
+    let f = Fixture::new();
+    let m = f.send(
+        "I'm getting the 2.0 release out",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(
+        RunKind::Ingest,
+        vec![noted("focus", "Get the 2.0 release out")],
+        None,
+    );
+    f.turn(m.seq).await;
+    let focus = f.svc.ledger(SLUG).situation.focus.clone().unwrap();
+
+    let m = f.send("forget the release, it's done", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, vec![op("unfocus")], None);
+    f.turn(m.seq).await;
+    let effect = f.svc.store().effects_for(SLUG, m.seq).remove(0);
+    assert_eq!(
+        (effect.kind(), effect.state),
+        ("unfocus".to_string(), EffectState::Awaiting)
+    );
+    // Asked, not done.
+    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus.clone()));
+    let question = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert_eq!(effect.receipt_seq, Some(question.seq));
+    assert!(
+        question.text.contains("Get the 2.0 release out"),
+        "{}",
+        question.text
+    );
+
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, effect.id, Choice::Accept)
+        .await
+        .unwrap();
+    assert_eq!(view.state, EffectState::Applied);
+    assert_eq!(f.svc.ledger(SLUG).situation.focus, None);
+    assert!(view.undo_label.is_some());
+
+    let view = f.svc.undo_effect(&f.env, SLUG, effect.id).unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Undone, Some("Undone."))
+    );
+    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus));
+}
+
+#[tokio::test]
+async fn undo_restores_before_only_when_nothing_changed_since() {
+    let f = Fixture::new();
+    let m = f.send(
+        "always say what a fix costs, and add a card for the retry path",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(
+        RunKind::Ingest,
+        vec![
+            DoppelOp {
+                kind: Some("more".into()),
+                ..noted("instruction", "Say what each fix costs")
+            },
+            task("Cover the retry path"),
+        ],
+        None,
+    );
+    f.turn(m.seq).await;
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    let ledger = f.svc.ledger(SLUG);
+    assert_eq!(
+        (
+            ledger.rules.len(),
+            card_titled(&ledger, "Cover the retry path")
+        ),
+        (1, 1)
+    );
+
+    // The rule is still as the message left it: undone.
+    let view = f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+    assert_eq!(view.state, EffectState::Undone);
+    assert!(f.svc.ledger(SLUG).rules.is_empty());
+    // Twice: nothing left to undo.
+    assert_eq!(
+        f.svc.undo_effect(&f.env, SLUG, effects[0].id),
+        Err(fx::NOTHING_TO_UNDO.to_string())
+    );
+
+    // The card was closed since: Undo leaves it, and the effect, alone.
+    let Effect::Task {
+        item_id: Some(item),
+        ..
+    } = &effects[1].effect
+    else {
+        panic!("{:?}", effects[1]);
+    };
+    f.svc.mutate(SLUG, |ledger, now| {
+        ledger.dismiss(item, raum_core::doppel::DismissReason::NotWanted, now)
+    });
+    let ledger = f.svc.ledger(SLUG);
+    assert_eq!(
+        f.svc.undo_effect(&f.env, SLUG, effects[1].id),
+        Err(fx::UNDO_CHANGED.to_string())
+    );
+    assert_eq!(f.svc.ledger(SLUG), ledger);
+    assert_eq!(stored(&f, effects[1].id).state, EffectState::Applied);
+}
+
+#[tokio::test]
+async fn undoing_a_take_back_restores_only_what_was_granted() {
+    let f = research_auto();
+    // Docs asks first by its own setting: nothing was granted there.
+    set_project_autonomy_in(
+        &f.config().lock().unwrap(),
+        "r",
+        Capability::Research,
+        Autonomy::Ask,
+    )
+    .unwrap();
+    let m = f.send(
+        "ask before investigating, everywhere",
+        MessageScope::All,
+        None,
+    );
+    let effects = research_everywhere(&f, &m);
+    f.svc.write_owed(f.config(), SLUG, &effects);
+    let research = |slug: &str| {
+        Capability::Research.of(&crate::commands::doppel::config_for_project(
+            &f.config().lock().unwrap(),
+            slug,
+        ))
+    };
+    for slug in [SLUG, "q", "r"] {
+        assert_eq!(research(slug), Autonomy::Ask, "{slug}");
+    }
+    // Then the developer switched Blog's research off by hand.
+    set_project_autonomy_in(
+        &f.config().lock().unwrap(),
+        "q",
+        Capability::Research,
+        Autonomy::Off,
+    )
+    .unwrap();
+
+    let view = f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+    assert_eq!(view.state, EffectState::Undone);
+    let global = f.config().lock().unwrap().read_config().unwrap().doppel;
+    assert_eq!(global.research, Autonomy::Auto);
+    assert_eq!(research(SLUG), Autonomy::Auto);
+    assert_eq!(research("q"), Autonomy::Off, "changed since: left alone");
+    assert_eq!(research("r"), Autonomy::Ask, "never granted: not raised");
+    let effect = stored(&f, effects[0].id);
+    assert!(!effect.pending_write);
+    assert_eq!(
+        effect.note.as_deref(),
+        Some("Not changed in Blog: it changed since.")
+    );
+}
+
+#[tokio::test]
+async fn pending_messages_resume_once_and_stale_ones_offer_send_again() {
+    let f = Fixture::new();
+    let now = now_ms();
+    let old = now - 2 * 60 * 60 * 1000;
+    let sent = |text: &str, at: u64, state: IngestState| {
+        let out = Outgoing {
+            scope: MessageScope::Project,
+            text: text.into(),
+            reply_to: None,
+        };
+        let m = f.svc.store_outgoing(&f.env, SLUG, &out, at).unwrap();
+        f.svc.store().set_ingest(SLUG, m.seq, state).unwrap();
+        m.seq
+    };
+    let fresh_pending = sent(
+        "add a card for the retry path",
+        now - 60_000,
+        IngestState::Pending,
+    );
+    let fresh_answering = sent("why is CI slow?", now - 60_000, IngestState::Answering);
+    let stale_pending = sent("add a card for the docs", old, IngestState::Pending);
+    let stale_answering = sent("what is open?", old, IngestState::Answering);
+
+    let svc = f.restarted();
+    let resume = svc.on_start(&f.env, now);
+    assert_eq!(
+        resume,
+        vec![
+            (SLUG.to_string(), fresh_pending),
+            (SLUG.to_string(), fresh_answering)
+        ]
+    );
+    let state = |seq| svc.thread_message(SLUG, seq).and_then(|m| m.ingest);
+    // Too old to read now: Send again is offered.
+    assert_eq!(state(stale_pending), Some(IngestState::Failed));
+    // Too old to answer now: said once, under it.
+    assert_eq!(state(stale_answering), Some(IngestState::Done));
+    let thread = svc.thread(SLUG, 10);
+    let said: Vec<&ThreadMessage> = thread.iter().filter(|t| t.text == NOT_ANSWERED).collect();
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].reply_to, Some(stale_answering));
+
+    // The fresh ones continue where they stopped.
+    f.answer(RunKind::Ingest, vec![task("Cover the retry path")], None);
+    f.answer(RunKind::Reply, Vec::new(), Some("The macOS runner queues."));
+    for (slug, seq) in &resume {
+        svc.chat_turn(&f.env, slug, *seq).await;
+    }
+    assert_eq!(f.kinds(), vec![RunKind::Ingest, RunKind::Reply]);
+    assert_eq!(state(fresh_pending), Some(IngestState::Done));
+    assert_eq!(state(fresh_answering), Some(IngestState::Done));
+
+    // Once: the next start finds nothing left, and posts nothing.
+    let thread = svc.thread(SLUG, 20);
+    let again = f.restarted();
+    assert!(again.on_start(&f.env, now_ms()).is_empty());
+    assert_eq!(again.thread(SLUG, 20), thread);
+    assert_eq!(f.kinds().len(), 2);
+}
+
+#[tokio::test]
+async fn pending_writes_are_settled_before_messages_resume() {
+    let f = Fixture::new();
+    let m = f.send("mention costs, in every project", MessageScope::All, None);
+    let mut e = MessageEffect::new(
+        m.seq,
+        Effect::Instruction {
+            text: "Mention costs".into(),
+            watch: None,
+            lean: Lean::More,
+            scope: MessageScope::All,
+            global_hint: false,
+            rule_id: None,
+        },
+        EffectState::Applied,
+        1,
+    );
+    owe_global_instruction(&mut DoppelConfig::default(), &mut e);
+    committed(&f, &m, vec![e]);
+    // The process stopped before writing it, and before reading the next
+    // message.
+    let next = f.send("and keep it short, everywhere", MessageScope::All, None);
+    assert!(
+        f.config()
+            .lock()
+            .unwrap()
+            .read_config()
+            .unwrap()
+            .doppel
+            .instructions
+            .is_empty()
+    );
+
+    let svc = f.restarted();
+    let resume = svc.on_start(&f.env, now_ms());
+    assert_eq!(resume, vec![(SLUG.to_string(), next.seq)]);
+    // Written before the message is read: its ingestion sees it.
+    let global = f.config().lock().unwrap().read_config().unwrap().doppel;
+    assert_eq!(global.instructions, vec!["Mention costs".to_string()]);
+    assert!(svc.store().pending_writes_all().is_empty());
+    f.answer(RunKind::Ingest, vec![op("question")], None);
+    f.answer(RunKind::Reply, Vec::new(), Some("Noted."));
+    svc.chat_turn(&f.env, SLUG, next.seq).await;
+    let ran = f.ran();
+    assert_eq!(ran[0].kind, RunKind::Ingest);
+    assert!(ran[0].text.contains("Mention costs"), "{}", ran[0].text);
+}
+
+#[tokio::test]
+async fn send_again_clears_only_failed_effects() {
+    let f = Fixture::new();
+    // The ingestion failed: Send again reads it once more.
+    let m = f.send("add a card for the retry path", MessageScope::Project, None);
+    f.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back((RunKind::Ingest, Err("the harness timed out".into())));
+    f.answer(RunKind::Reply, Vec::new(), Some("I could not read that."));
+    f.turn(m.seq).await;
+    assert_eq!(f.state_of(m.seq), Some(IngestState::Failed));
+    f.svc.clear_for_send_again(&f.env, SLUG, m.seq).unwrap();
+    assert_eq!(f.state_of(m.seq), Some(IngestState::Pending));
+    f.answer(RunKind::Ingest, vec![task("Cover the retry path")], None);
+    f.turn(m.seq).await;
+    assert_eq!(f.state_of(m.seq), Some(IngestState::Done));
+    assert_eq!(card_titled(&f.svc.ledger(SLUG), "Cover the retry path"), 1);
+    // A message that was read is not sent again.
+    assert_eq!(
+        f.svc.clear_for_send_again(&f.env, SLUG, m.seq),
+        Err(NOT_FAILED.to_string())
+    );
+
+    // Saving failed: every effect failed, so nothing it describes was kept.
+    let commit = |m: &ThreadMessage, state: EffectState| {
+        let effect = MessageEffect {
+            note: Some("database is locked".into()),
+            ..MessageEffect::new(
+                m.seq,
+                Effect::Task {
+                    title: "Write docs".into(),
+                    why: fx::ASKED_IN_THE_CHAT.into(),
+                    prompt: "Write docs".into(),
+                    item_id: None,
+                },
+                state,
+                1,
+            )
+        };
+        f.svc
+            .commit_chat_turn(
+                SLUG,
+                m.seq,
+                |_, _| vec![effect],
+                |_| Vec::new(),
+                Some(IngestState::Failed),
+            )
+            .unwrap();
+    };
+    let lost = f.send("write the docs", MessageScope::Project, None);
+    commit(&lost, EffectState::Failed);
+    f.svc.clear_for_send_again(&f.env, SLUG, lost.seq).unwrap();
+    assert!(f.svc.store().effects_for(SLUG, lost.seq).is_empty());
+    assert_eq!(f.state_of(lost.seq), Some(IngestState::Pending));
+
+    // One effect stands: sending it again could repeat it.
+    let kept = f.send("write the docs", MessageScope::Project, None);
+    commit(&kept, EffectState::Applied);
+    assert_eq!(
+        f.svc.clear_for_send_again(&f.env, SLUG, kept.seq),
+        Err(NOT_FAILED.to_string())
+    );
+    assert_eq!(f.svc.store().effects_for(SLUG, kept.seq).len(), 1);
+    assert_eq!(f.state_of(kept.seq), Some(IngestState::Failed));
+}
+
+/// Report three ideas and dismiss the first `dismissed` of them, each in a
+/// mutation of its own.
+fn ideas(f: &Fixture, dismissed: usize) -> Vec<String> {
+    let limits = LedgerLimits {
+        max_open: 10,
+        ..LedgerLimits::default()
+    };
+    for n in 0..3 {
+        f.svc.mutate(SLUG, |ledger, now| {
+            let ops = DoppelOps {
+                ops: vec![DoppelOp {
+                    op: "add".into(),
+                    title: Some(format!("Idea {n}")),
+                    why: Some("w".into()),
+                    evidence: Some(vec!["README.md:1".into()]),
+                    watch: Some(WATCH_IDEAS.into()),
+                    ..DoppelOp::default()
+                }],
+                ..DoppelOps::default()
+            };
+            ledger.apply_ops(&ops, limits, now + n).changed()
+        });
+    }
+    let ids: Vec<String> = f
+        .svc
+        .ledger(SLUG)
+        .items
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    for id in &ids[..dismissed] {
+        f.svc.mutate(SLUG, |ledger, now| {
+            ledger.dismiss(id, raum_core::doppel::DismissReason::NotWanted, now)
+        });
+    }
+    ids
+}
+
+#[tokio::test]
+async fn a_learned_instruction_can_be_undone_from_its_notice() {
+    // Learned after a look (any mutation): the notice and its effect.
+    let f = Fixture::new();
+    ideas(&f, 3);
+    assert!(f.svc.ledger(SLUG).is_muted(WATCH_IDEAS));
+    let notice = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert!(
+        notice
+            .text
+            .ends_with("Undo in this message's ⋯ menu brings it back."),
+        "{}",
+        notice.text
+    );
+    let effects = f.svc.store().effects_from(SLUG, notice.seq);
+    assert_eq!(effects.len(), 1);
+    let effect = &effects[0];
+    assert_eq!(
+        (
+            effect.kind(),
+            effect.state,
+            effect.message_seq,
+            effect.receipt_seq
+        ),
+        (
+            "learned".to_string(),
+            EffectState::Applied,
+            notice.seq,
+            Some(notice.seq)
+        )
+    );
+    let ledger = f.svc.ledger(SLUG);
+    let views = f
+        .svc
+        .effects_shown(f.config(), SLUG, &ledger, std::slice::from_ref(&notice));
+    assert_eq!(
+        views[0].undo_label.as_deref(),
+        Some("Undo: keep raising improvement ideas")
+    );
+    let view = f.svc.undo_effect(&f.env, SLUG, effect.id).unwrap();
+    assert_eq!(view.state, EffectState::Undone);
+    let ledger = f.svc.ledger(SLUG);
+    assert!(!ledger.is_muted(WATCH_IDEAS) && ledger.rules.is_empty());
+    // Not learned again from the same dismissals.
+    let thread = f.svc.thread(SLUG, 10);
+    f.svc.mutate(SLUG, |ledger, _| {
+        ledger.paused = true;
+        true
+    });
+    assert!(!f.svc.ledger(SLUG).is_muted(WATCH_IDEAS));
+    assert_eq!(f.svc.thread(SLUG, 10), thread);
+
+    // Learned in a chat turn: one of its rows, listing the effect.
+    let f = Fixture::new();
+    let ids = ideas(&f, 2);
+    let m = f.send("not this idea either", MessageScope::Project, None);
+    let written = f
+        .svc
+        .commit_chat_turn(
+            SLUG,
+            m.seq,
+            |ledger, now| {
+                ledger.dismiss(&ids[2], raum_core::doppel::DismissReason::NotWanted, now);
+                Vec::new()
+            },
+            |_| Vec::new(),
+            Some(IngestState::Done),
+        )
+        .unwrap();
+    let TurnWritten::Now { effects, receipts } = written else {
+        panic!("not written");
+    };
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        (effects[0].kind(), effects[0].ord, effects[0].receipt_seq),
+        ("learned".to_string(), 0, Some(receipts[0].seq))
+    );
+    assert_eq!(effects[0].message_seq, m.seq);
+    f.svc.undo_effect(&f.env, SLUG, effects[0].id).unwrap();
+    assert!(!f.svc.ledger(SLUG).is_muted(WATCH_IDEAS));
+}
+
+#[tokio::test]
+async fn a_page_returns_older_messages_with_their_effects() {
+    let f = Fixture::new();
+    let mut sent = Vec::new();
+    for title in ["Cover the retry path", "Write docs", "Bump lodash"] {
+        let m = f.send(&format!("add a card: {title}"), MessageScope::Project, None);
+        f.answer(RunKind::Ingest, vec![task(title)], None);
+        f.turn(m.seq).await;
+        sent.push(m.seq);
+    }
+    let thread = f.svc.thread(SLUG, 10);
+    assert_eq!(thread.len(), 6);
+
+    // The two rows before the last message: the second message and its
+    // receipt, with the second message's effect only.
+    let page = f.svc.page(&f.env, SLUG, sent[2], 2);
+    assert_eq!(
+        page.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![thread[2].seq, thread[3].seq]
+    );
+    assert!(!page.at_start);
+    assert_eq!(page.effects.len(), 1);
+    assert_eq!(
+        (page.effects[0].message_seq, page.effects[0].receipt_seq),
+        (sent[1], Some(thread[3].seq))
+    );
+    assert_eq!(page.effects[0].line, "Added a card: Write docs");
+    // Up to the start.
+    let page = f.svc.page(&f.env, SLUG, sent[1], 40);
+    assert_eq!(page.messages, thread[..2].to_vec());
+    assert!(page.at_start);
+    assert_eq!(page.effects.len(), 1);
+    // A page is never empty by asking for none, nor longer than 100.
+    assert_eq!(f.svc.page(&f.env, SLUG, sent[2], 0).messages.len(), 1);
+    assert_eq!(f.svc.page(&f.env, SLUG, u64::MAX, 1000).messages.len(), 6);
+
+    // The chat as it opens shows the effects of the rows it shows.
+    let ledger = f.svc.ledger(SLUG);
+    let shown = f.svc.effects_shown(f.config(), SLUG, &ledger, &thread[4..]);
+    assert_eq!(
+        shown.iter().map(|e| e.message_seq).collect::<Vec<_>>(),
+        vec![sent[2]]
+    );
 }

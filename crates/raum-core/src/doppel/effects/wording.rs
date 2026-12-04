@@ -426,6 +426,10 @@ fn outcome(e: &MessageEffect) -> Option<String> {
         EffectState::Declined if start => "Not now.".to_string(),
         EffectState::Declined => "Not saved.".to_string(),
         EffectState::Refused => e.note.clone().unwrap_or_else(|| "Not saved.".to_string()),
+        EffectState::Failed if start => match e.note.as_deref() {
+            Some(why) => format!("It did not start ({why})."),
+            None => "It did not start.".to_string(),
+        },
         EffectState::Failed => match e.note.as_deref() {
             Some(CHANGED_SINCE) => CHANGED_SINCE.to_string(),
             note => failed_line(note.unwrap_or("unknown error")),

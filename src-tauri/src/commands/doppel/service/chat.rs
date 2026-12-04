@@ -23,24 +23,25 @@ use raum_core::doppel::chat_prompt::{
 };
 use raum_core::doppel::context::gather_context;
 use raum_core::doppel::effects::{
-    ApplyCtx, IngestFacts, apply_all, effects_from_ingest, looks_pasted, question_text,
-    receipt_lines, writes_config,
+    ApplyCtx, Choice, EffectView, IngestFacts, apply_all, effects_from_ingest, looks_pasted,
+    question_text, receipt_lines, writes_config,
 };
 use raum_core::doppel::prompt::held_back;
-use raum_core::doppel::{DoppelItem, DutyFilter, IngestState, Rule, Situation};
+use raum_core::doppel::{DoppelItem, DutyFilter, EscalationMode, IngestState, Rule, Situation};
 use serde::Deserialize;
 
 use super::{
     ActiveSession, ActivityGuard, ActivityKind, AgentKind, AppHandle, AppHandleState, Arc,
     Autonomy, Capability, ConfigStore, DoppelConfig, DoppelOps, DoppelService, Duration, Effect,
-    EffectState, HeadlessMode, HeadlessOutput, Instant, Job, JournalEntry, JournalKind, Ledger,
-    LedgerLimits, Manager, MessageEffect, MessageScope, Mutex, ObserverContext, RUN_TIMEOUT,
-    ReceiptRow, Refusal, ReplyCertainty, RunOutcome, RunRecord, RunSkip, RunUsage, Runtime,
-    Serialize, ThreadMessage, ThreadRole, TurnFailed, TurnWrite, TurnWritten, active_session,
-    ask_changes, autonomy_label, default_observer_model, effects, emit_changed, git_facts,
-    harness_for, headless_spec, instruction_present, new_run_id, now_ms, read_playbook,
-    redact_text, resolve_observer_harness, runs_on_its_own, runs_today, set_global_rule,
-    short_reason, skip_text, understanding_lines, unrule_target_present, verify, warn, watch,
+    EffectState, HashSet, HeadlessMode, HeadlessOutput, Instant, Job, JournalEntry, JournalKind,
+    Ledger, LedgerLimits, Manager, MessageEffect, MessageScope, Mutex, ObserverContext,
+    RUN_TIMEOUT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome, RunRecord, RunSkip, RunUsage,
+    Runtime, Serialize, ThreadMessage, ThreadRole, TurnFailed, TurnWrite, TurnWritten,
+    active_session, ask_changes, autonomy_label, default_observer_model, effects, emit_changed,
+    git_facts, harness_for, headless_spec, instruction_present, new_run_id, now_ms, project_name,
+    read_playbook, redact_text, resolve_observer_harness, runs_on_its_own, runs_today,
+    set_global_rule, short_reason, skip_text, understanding_lines, unrule_target_present, verify,
+    warn, watch,
 };
 
 /// The most an ingestion run may take.
@@ -50,6 +51,20 @@ const INGEST_FAILED: &str = "nothing; that step failed";
 /// Said when the answering run had nothing to say about a message that
 /// did change something.
 const NO_WORDS: &str = "doppel had no answer to this.";
+
+/// A message a restart cut short is worked on for this long after it was
+/// sent; an older one is not.
+const RESUME_WITHIN_MS: u64 = 60 * 60 * 1000;
+/// Under a message raum closed on before answering, once that is too long
+/// ago to answer.
+pub(super) const NOT_ANSWERED: &str =
+    "I did not get to answer this before raum closed. Ask again if it still matters.";
+/// The most messages one page of the chat holds.
+pub(super) const PAGE_MAX: usize = 100;
+const NOT_STORED: &str = "That is no longer there.";
+const ALREADY_ANSWERED: &str = "That was already answered.";
+const NOT_OFFERED: &str = "That answer is not offered here.";
+const NOT_FAILED: &str = "Only a message doppel could not read can be sent again.";
 
 /// What the developer replied to: one of doppel's rows (`seq`), or a card's
 /// bubble (`item_id`). Older callers send the seq alone.
@@ -104,6 +119,17 @@ pub struct SentMessage {
     pub seq: u64,
 }
 
+/// A page of the chat older than what is shown: its messages, oldest
+/// first, and the effects they show.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPage {
+    pub messages: Vec<ThreadMessage>,
+    pub effects: Vec<EffectView>,
+    /// Nothing older is kept.
+    pub at_start: bool,
+}
+
 /// Which of a turn's two runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunKind {
@@ -139,6 +165,16 @@ pub(super) trait ChatEnv: Clone + Send + Sync + 'static {
         job: Job,
         timeout: Duration,
     ) -> impl Future<Output = RunOut> + Send;
+    /// Start what an accepted `Start` effect asks for, as the developer's
+    /// own click on the card would. `Err` with the reason when it did not
+    /// start; a run that fails later marks the effect itself
+    /// ([`DoppelService::start_failed`]).
+    fn start(
+        &self,
+        svc: &DoppelService,
+        slug: &str,
+        effect: &MessageEffect,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// The running app.
@@ -174,6 +210,42 @@ impl<R: Runtime> ChatEnv for AppEnv<R> {
         resolve_observer_harness(cfg, default)
     }
 
+    fn start(
+        &self,
+        svc: &DoppelService,
+        slug: &str,
+        effect: &MessageEffect,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let start = match &effect.effect {
+            Effect::Start { item_id, mode } => Some((item_id.clone(), *mode)),
+            _ => None,
+        };
+        let (env, svc, slug, effect) =
+            (self.clone(), svc.clone(), slug.to_string(), effect.clone());
+        async move {
+            let Some((item, mode)) = start else {
+                return Err("there is nothing to start".to_string());
+            };
+            match mode {
+                EscalationMode::Research => {
+                    if svc.researching(&slug).contains(&item) {
+                        return Err(skip_text(RunSkip::AlreadyRunning).to_string());
+                    }
+                    env.start_research(&svc, &slug, &item, &effect);
+                    Ok(())
+                }
+                EscalationMode::Fix => crate::commands::doppel::dispatch::dispatch_fix(
+                    &env.app,
+                    &slug,
+                    &item,
+                    crate::commands::doppel::dispatch::FixOrigin::User,
+                )
+                .await
+                .map(|_| ()),
+            }
+        }
+    }
+
     fn run(
         &self,
         svc: &DoppelService,
@@ -198,6 +270,36 @@ impl<R: Runtime> ChatEnv for AppEnv<R> {
                 ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             }
         }
+    }
+}
+
+impl<R: Runtime> AppEnv<R> {
+    /// An investigation, as `doppel_research` starts one: said in the
+    /// thread, run in the background; a run that cannot start marks the
+    /// effect failed.
+    fn start_research(&self, svc: &DoppelService, slug: &str, item: &str, effect: &MessageEffect) {
+        svc.post(
+            slug,
+            ThreadRole::Event,
+            "Asked a stronger agent to look into this.",
+            Some(item),
+        );
+        let (svc, app, slug, item, effect) = (
+            svc.clone(),
+            self.app.clone(),
+            slug.to_string(),
+            item.to_string(),
+            effect.clone(),
+        );
+        tauri::async_runtime::spawn(async move {
+            let what = super::Research::Item(item);
+            if let Err(skip) = svc.research(&app, &slug, what, true).await
+                && skip != RunSkip::AlreadyRunning
+            {
+                svc.start_failed(&slug, &effect, skip_text(skip));
+                emit_changed(&app, &slug);
+            }
+        });
     }
 }
 
@@ -1277,6 +1379,420 @@ impl DoppelService {
             warn!(project = slug, error = %e, "doppel: an answer could not be saved");
         }
         env.changed(slug);
+    }
+}
+
+/// Confirm, Undo, paging, Send again and resuming at start (plan 50, P5.6).
+impl DoppelService {
+    /// The developer answered one of doppel's questions in the chat.
+    pub async fn effect_confirm<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        id: u64,
+        choice: Choice,
+    ) -> Result<EffectView, String> {
+        self.confirm(&AppEnv { app: app.clone() }, slug, id, choice)
+            .await
+    }
+
+    /// The developer chose Undo in a message's ⋯ menu.
+    pub fn effect_undo<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        id: u64,
+    ) -> Result<EffectView, String> {
+        self.undo_effect(&AppEnv { app: app.clone() }, slug, id)
+    }
+
+    /// Messages before `before_seq`, at most `limit` (capped at
+    /// [`PAGE_MAX`]).
+    pub fn thread_page<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        before_seq: u64,
+        limit: usize,
+    ) -> ThreadPage {
+        self.page(&AppEnv { app: app.clone() }, slug, before_seq, limit)
+    }
+
+    /// Send again: a message doppel could not read is read once more.
+    pub fn send_again<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        seq: u64,
+    ) -> Result<(), String> {
+        let env = AppEnv { app: app.clone() };
+        self.clear_for_send_again(&env, slug, seq)?;
+        self.spawn_turn(env, slug, seq);
+        Ok(())
+    }
+
+    /// At start, before any turn: finish the config writes a restart cut
+    /// short, then the developer's messages it cut short. Those sent within
+    /// the last hour are returned, to be worked on from where they stopped;
+    /// an older one still waiting to be read fails (Send again), and an
+    /// older one waiting for its answer is told it was not answered.
+    pub(super) fn on_start<E: ChatEnv>(&self, env: &E, now: u64) -> Vec<(String, u64)> {
+        for slug in env.with_state(|s| self.reconcile_pending_writes(&s.config_store)) {
+            env.changed(&slug);
+        }
+        let unfinished = {
+            let _io = self.inner.io.lock();
+            self.store.unfinished_messages_all()
+        };
+        let mut resume = Vec::new();
+        for (slug, message) in unfinished {
+            if now.saturating_sub(message.at_ms) < RESUME_WITHIN_MS {
+                resume.push((slug, message.seq));
+                continue;
+            }
+            let io = self.inner.io.lock();
+            let done = if message.ingest == Some(IngestState::Answering) {
+                let event = ThreadMessage {
+                    at_ms: now,
+                    role: ThreadRole::Event,
+                    text: NOT_ANSWERED.to_string(),
+                    reply_to: Some(message.seq),
+                    reply_certainty: Some(ReplyCertainty::Explicit),
+                    ..ThreadMessage::default()
+                };
+                self.store
+                    .append_reply(&slug, event, message.seq)
+                    .map(|_| ())
+            } else {
+                self.store
+                    .set_ingest(&slug, message.seq, IngestState::Failed)
+            };
+            drop(io);
+            match done {
+                Ok(()) => env.changed(&slug),
+                Err(e) => {
+                    warn!(project = slug, error = %e, "doppel: an old message could not be closed");
+                }
+            }
+        }
+        resume
+    }
+
+    /// The effect stored in row `id`, read under the io lock.
+    fn stored_effect(&self, slug: &str, id: u64) -> Option<MessageEffect> {
+        let _io = self.inner.io.lock();
+        self.store.effect_by_id(slug, id)
+    }
+
+    /// `effects` as the UI shows them, worded for `slug`.
+    pub(super) fn effect_views(
+        &self,
+        config: &Mutex<ConfigStore>,
+        slug: &str,
+        ledger: &Ledger,
+        effects: &[MessageEffect],
+    ) -> Vec<EffectView> {
+        let name = project_name(config, slug);
+        let offset_min = watch::local_utc_offset() / 60;
+        let title_of = |id: &str| {
+            ledger
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.title.clone())
+        };
+        effects
+            .iter()
+            .map(|e| effects::view(e, &name, title_of, offset_min))
+            .collect()
+    }
+
+    /// The effects of the messages in `thread` (what the chat shows), and of
+    /// any row of it that reports one.
+    pub(crate) fn effects_shown(
+        &self,
+        config: &Mutex<ConfigStore>,
+        slug: &str,
+        ledger: &Ledger,
+        thread: &[ThreadMessage],
+    ) -> Vec<EffectView> {
+        let Some(oldest) = thread.first() else {
+            return Vec::new();
+        };
+        let stored = {
+            let _io = self.inner.io.lock();
+            self.store.effects_from(slug, oldest.seq)
+        };
+        self.effect_views(config, slug, ledger, &stored)
+    }
+
+    /// The effect in row `id` as the UI shows it.
+    fn effect_view<E: ChatEnv>(&self, env: &E, slug: &str, id: u64) -> Result<EffectView, String> {
+        let effect = self
+            .stored_effect(slug, id)
+            .ok_or_else(|| NOT_STORED.to_string())?;
+        let ledger = self.ledger(slug);
+        env.with_state(|s| {
+            self.effect_views(
+                &s.config_store,
+                slug,
+                &ledger,
+                std::slice::from_ref(&effect),
+            )
+        })
+        .pop()
+        .ok_or_else(|| NOT_STORED.to_string())
+    }
+
+    /// Answer an effect's question. Only one still waiting is answered, and
+    /// only with an answer it offers. Accepting applies it as the
+    /// developer's click; a start is committed before it starts, so a crash
+    /// can lose a start but never run one twice, and a start that does not
+    /// happen marks the effect failed.
+    pub(super) async fn confirm<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        id: u64,
+        choice: Choice,
+    ) -> Result<EffectView, String> {
+        let answered = {
+            let (svc, env, slug) = (self.clone(), env.clone(), slug.to_string());
+            tauri::async_runtime::spawn_blocking(move || svc.answer_effect(&env, &slug, id, choice))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))?
+        };
+        if answered.state == EffectState::Applied && matches!(answered.effect, Effect::Start { .. })
+        {
+            if let Err(why) = env.start(self, slug, &answered).await {
+                warn!(project = slug, error = %why, "doppel: a start the developer accepted did not happen");
+                self.start_failed(slug, &answered, &why);
+                env.changed(slug);
+            }
+        }
+        self.effect_view(env, slug, id)
+    }
+
+    /// [`Self::confirm`] up to the start: under the io lock the effect is
+    /// read again, the ledger loaded and the effect applied, and both are
+    /// written in one transaction; the config write it owes follows.
+    fn answer_effect<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        id: u64,
+        choice: Choice,
+    ) -> Result<MessageEffect, String> {
+        let now = now_ms();
+        let name = env.with_state(|s| project_name(&s.config_store, slug));
+        let mut effect = self
+            .stored_effect(slug, id)
+            .ok_or_else(|| NOT_STORED.to_string())?;
+        if effect.state != EffectState::Awaiting {
+            return Err(ALREADY_ANSWERED.to_string());
+        }
+        if !effects::choices(&effect, &name)
+            .iter()
+            .any(|c| c.choice == choice)
+        {
+            return Err(NOT_OFFERED.to_string());
+        }
+        if choice == Choice::AcceptAll
+            && let Effect::Instruction { scope, .. } | Effect::Unrule { scope, .. } =
+                &mut effect.effect
+        {
+            *scope = MessageScope::All;
+        }
+        if choice == Choice::Decline {
+            effect.state = EffectState::Declined;
+        } else if writes_config(&effect.effect) {
+            // What it owes the config files; written after the commit.
+            effect.state = EffectState::Applied;
+            env.with_state(|s| {
+                owe_config(
+                    &s.config_store,
+                    slug,
+                    &name,
+                    std::slice::from_mut(&mut effect),
+                );
+            });
+        }
+        effect.updated_at_ms = now;
+        let message = self
+            .thread_message(slug, effect.message_seq)
+            .unwrap_or_else(|| ThreadMessage {
+                seq: effect.message_seq,
+                role: ThreadRole::User,
+                ..ThreadMessage::default()
+            });
+        let offset_min = watch::local_utc_offset() / 60;
+        let written = {
+            let _io = self.inner.io.lock();
+            match self.store.effect_by_id(slug, id) {
+                Some(stored) if stored.state == EffectState::Awaiting => {}
+                Some(_) => return Err(ALREADY_ANSWERED.to_string()),
+                None => return Err(NOT_STORED.to_string()),
+            }
+            let mut ledger = self.store.load_ledger(slug);
+            let before = ledger.clone();
+            ledger.tick(now);
+            if choice != Choice::Decline {
+                let ctx = ApplyCtx {
+                    message: &message,
+                    clicked: true,
+                    offset_min,
+                };
+                effects::apply(&mut effect, &mut ledger, &ctx, now);
+                if effect.state == EffectState::Awaiting {
+                    return Err(NOT_OFFERED.to_string());
+                }
+                // Asking for an investigation is the developer's own
+                // click, as on the card: trust counts it.
+                if let (
+                    EffectState::Applied,
+                    Effect::Start {
+                        item_id,
+                        mode: EscalationMode::Research,
+                    },
+                ) = (effect.state, &effect.effect)
+                    && let Some(item) = ledger.item_mut(item_id)
+                {
+                    item.research_requested = true;
+                }
+            }
+            ledger.stamp_closures();
+            let learned = ledger.learn(now);
+            let unlearned = ledger.unlearn(now);
+            let changed = ledger != before;
+            self.store
+                .commit_effect(slug, changed.then_some(&ledger), &effect)
+                .map_err(|e| e.to_string())?;
+            self.announce(slug, &learned, &unlearned, now);
+            effect
+        };
+        env.changed(slug);
+        if written.pending_write {
+            env.with_state(|s| self.settle_owed(&s.config_store, slug, &written, false));
+            env.changed(slug);
+        }
+        Ok(written)
+    }
+
+    /// A start the developer accepted did not happen: its effect fails with
+    /// the reason, while it still says it started.
+    pub(super) fn start_failed(&self, slug: &str, effect: &MessageEffect, why: &str) {
+        let _io = self.inner.io.lock();
+        let Some(mut stored) = self.store.effect_by_id(slug, effect.id) else {
+            return;
+        };
+        if stored.state != EffectState::Applied {
+            return;
+        }
+        stored.state = EffectState::Failed;
+        stored.note = Some(why.to_string());
+        stored.updated_at_ms = now_ms();
+        if let Err(e) = self.store.commit_effect(slug, None, &stored) {
+            warn!(project = slug, error = %e, "doppel: a failed start could not be saved");
+        }
+    }
+
+    /// Undo an applied effect: what it changed is put back only while it is
+    /// still what the effect left there, the ledger and the effect in one
+    /// transaction. A config-side effect then writes its places back, each
+    /// only while it still holds what the effect wrote: taking a permission
+    /// back is undone only where the developer had granted it.
+    pub(super) fn undo_effect<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        id: u64,
+    ) -> Result<EffectView, String> {
+        let now = now_ms();
+        let undone = {
+            let _io = self.inner.io.lock();
+            let mut effect = self
+                .store
+                .effect_by_id(slug, id)
+                .ok_or_else(|| NOT_STORED.to_string())?;
+            let mut ledger = self.store.load_ledger(slug);
+            let before = ledger.clone();
+            ledger.tick(now);
+            effects::undo(&mut effect, &mut ledger, now)?;
+            ledger.stamp_closures();
+            let learned = ledger.learn(now);
+            let unlearned = ledger.unlearn(now);
+            let changed = ledger != before;
+            self.store
+                .commit_effect(slug, changed.then_some(&ledger), &effect)
+                .map_err(|e| e.to_string())?;
+            self.announce(slug, &learned, &unlearned, now);
+            effect
+        };
+        env.changed(slug);
+        if undone.pending_write {
+            env.with_state(|s| self.settle_owed(&s.config_store, slug, &undone, false));
+            env.changed(slug);
+        }
+        self.effect_view(env, slug, id)
+    }
+
+    /// Up to `limit` messages before `before_seq`, oldest first, with the
+    /// effects they show.
+    pub(super) fn page<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        before_seq: u64,
+        limit: usize,
+    ) -> ThreadPage {
+        let limit = limit.clamp(1, PAGE_MAX);
+        let (mut messages, stored) = {
+            let _io = self.inner.io.lock();
+            let messages = self.store.read_thread_before(slug, before_seq, limit + 1);
+            let from = messages
+                .get(messages.len().saturating_sub(limit))
+                .map(|m| m.seq);
+            let stored = from.map_or_else(Vec::new, |from| self.store.effects_from(slug, from));
+            (messages, stored)
+        };
+        let at_start = messages.len() <= limit;
+        if !at_start {
+            messages.remove(0);
+        }
+        let seqs: HashSet<u64> = messages.iter().map(|m| m.seq).collect();
+        let shown: Vec<MessageEffect> = stored
+            .into_iter()
+            .filter(|e| {
+                seqs.contains(&e.message_seq) || e.receipt_seq.is_some_and(|r| seqs.contains(&r))
+            })
+            .collect();
+        let ledger = self.ledger(slug);
+        let effects = env.with_state(|s| self.effect_views(&s.config_store, slug, &ledger, &shown));
+        ThreadPage {
+            messages,
+            effects,
+            at_start,
+        }
+    }
+
+    /// Ready message `seq` to be read again: only one that failed, whose
+    /// effects (if any) all failed, so nothing it describes was saved.
+    pub(super) fn clear_for_send_again<E: ChatEnv>(
+        &self,
+        env: &E,
+        slug: &str,
+        seq: u64,
+    ) -> Result<(), String> {
+        let cleared = {
+            let _io = self.inner.io.lock();
+            self.store.clear_failed_message(slug, seq)
+        }
+        .map_err(|e| e.to_string())?;
+        if !cleared {
+            return Err(NOT_FAILED.to_string());
+        }
+        env.changed(slug);
+        Ok(())
     }
 }
 

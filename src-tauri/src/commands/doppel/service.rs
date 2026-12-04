@@ -498,19 +498,38 @@ impl DoppelService {
                 return changed;
             }
         }
+        self.announce(slug, &learned, &unlearned, now);
+        changed
+    }
+
+    /// Say in the thread what learning changed, once its ledger is saved: a
+    /// mute doppel taught itself is posted with the `Learned` effect its ⋯
+    /// menu undoes, in one transaction (a crash can lose the notice, never
+    /// repeat it); a mute it ended is a plain line. The caller holds the io
+    /// lock.
+    fn announce(
+        &self,
+        slug: &str,
+        learned: &[raum_core::doppel::Rule],
+        unlearned: &[raum_core::doppel::Rule],
+        now: u64,
+    ) {
         for rule in learned {
             info!(project = slug, rule = %rule.text, "doppel: learned to stop raising a category");
-            if let Err(e) = self.store.append_thread(slug, learned_notice(&rule, now)) {
+            let notice = learned_notice(rule, now);
+            if let Err(e) = self
+                .store
+                .commit_notice(slug, notice, learned_effect(rule, now))
+            {
                 warn!(error = %e, project = slug, "doppel: thread append failed");
             }
         }
         for rule in unlearned {
             info!(project = slug, rule = %rule.text, "doppel: raising a category again");
-            if let Err(e) = self.store.append_thread(slug, unlearned_notice(&rule, now)) {
+            if let Err(e) = self.store.append_thread(slug, unlearned_notice(rule, now)) {
                 warn!(error = %e, project = slug, "doppel: thread append failed");
             }
         }
-        changed
     }
 
     /// The store, for the duty engine (`super::duties`). A duty row is
@@ -650,11 +669,27 @@ impl DoppelService {
             e.updated_at_ms = now;
         }
         let mut receipts = rows(&effects);
+        // A mute learned in the turn is one of its rows, with the effect
+        // that undoes it; not on a message that failed, whose effects Send
+        // again deletes: that one gets a notice of its own after the commit.
+        let failing = ingest == Some(raum_core::doppel::IngestState::Failed);
+        let mut written = effects.clone();
+        if !failing {
+            for rule in &learned {
+                let mut e = learned_effect(rule, now);
+                e.message_seq = message_seq;
+                e.ord = u32::try_from(written.len()).unwrap_or(u32::MAX);
+                receipts.push(ReceiptRow {
+                    message: learned_notice(rule, now),
+                    ords: vec![e.ord],
+                });
+                written.push(e);
+            }
+        }
         receipts.extend(
-            learned
+            unlearned
                 .iter()
-                .map(|rule| learned_notice(rule, now))
-                .chain(unlearned.iter().map(|rule| unlearned_notice(rule, now)))
+                .map(|rule| unlearned_notice(rule, now))
                 .map(|message| ReceiptRow {
                     message,
                     ords: Vec::new(),
@@ -666,15 +701,19 @@ impl DoppelService {
             TurnWrite {
                 message_seq,
                 ledger: changed.then_some(&ledger),
-                effects: effects.clone(),
+                effects: written,
                 receipts,
                 ingest,
             },
         ) {
             Ok(written) => {
                 if matches!(written, TurnWritten::Now { .. }) {
-                    for rule in &learned {
-                        info!(project = slug, rule = %rule.text, "doppel: learned to stop raising a category");
+                    if failing {
+                        self.announce(slug, &learned, &[], now);
+                    } else {
+                        for rule in &learned {
+                            info!(project = slug, rule = %rule.text, "doppel: learned to stop raising a category");
+                        }
                     }
                 }
                 Ok(written)
@@ -879,12 +918,11 @@ impl DoppelService {
         mut states: broadcast::Receiver<AgentStateChanged>,
         mut prompts: broadcast::Receiver<PromptUpdated>,
     ) {
-        // Before any turn: config writes a restart cut short.
-        {
-            let state: tauri::State<'_, AppHandleState> = app.state();
-            for slug in self.reconcile_pending_writes(&state.config_store) {
-                emit_changed(app, &slug);
-            }
+        // Before any turn: config writes a restart cut short, then the
+        // developer's messages it cut short.
+        let env = chat::AppEnv { app: app.clone() };
+        for (slug, seq) in self.on_start(&env, now_ms()) {
+            self.spawn_turn(env.clone(), &slug, seq);
         }
         let (svc, handle) = (self.clone(), app.clone());
         tauri::async_runtime::spawn(async move {
@@ -4119,7 +4157,7 @@ impl Applying {
 }
 
 mod chat;
-pub use chat::{Outgoing, ReplyTarget, SentMessage};
+pub use chat::{Outgoing, ReplyTarget, SentMessage, ThreadPage};
 mod verify;
 #[cfg(test)]
 mod verify_tests;
@@ -4445,10 +4483,27 @@ fn learned_notice(rule: &raum_core::doppel::Rule, now: u64) -> ThreadMessage {
         at_ms: now,
         role: ThreadRole::Doppel,
         text: format!(
-            "{} I'll leave that alone for a month. Tell me if you want them back.",
+            "{} I'll leave that alone for a month. Undo in this message's ⋯ menu brings it back.",
             rule.text
         ),
         ..ThreadMessage::default()
+    }
+}
+
+/// The effect a learned mute's notice carries: the rule as it was saved,
+/// which Undo removes while it is still so.
+fn learned_effect(rule: &raum_core::doppel::Rule, now: u64) -> MessageEffect {
+    MessageEffect {
+        after: serde_json::to_value(rule).ok(),
+        ..MessageEffect::new(
+            0,
+            Effect::Learned {
+                rule_id: rule.id.clone(),
+                watch: rule.watch.clone().unwrap_or_default(),
+            },
+            EffectState::Applied,
+            now,
+        )
     }
 }
 
@@ -7266,7 +7321,7 @@ mod tests {
         assert_eq!(
             thread[0].text,
             "Stopped raising improvement ideas: the last 3 went unanswered or were dismissed. \
-             I'll leave that alone for a month. Tell me if you want them back."
+             I'll leave that alone for a month. Undo in this message's ⋯ menu brings it back."
         );
         // A later, unrelated mutation does not announce it again.
         svc.mutate("p", |ledger, _| {
