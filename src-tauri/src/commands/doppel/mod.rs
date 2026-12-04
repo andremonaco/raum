@@ -9,6 +9,7 @@
 
 pub mod briefing;
 pub mod dispatch;
+mod duties;
 mod pick;
 mod process;
 pub mod reach;

@@ -508,6 +508,12 @@ pub struct ThreadMessage {
     /// The run that posted it ([`RunRecord::id`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The duty this message tells about ([`crate::doppel::duty::Tell`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duty_id: Option<String>,
+    /// A duty's tell that stays pinned until the developer answers it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
 }
 
 impl ThreadMessage {
