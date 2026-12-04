@@ -544,7 +544,7 @@ prompts and closing messages it journals, what you write to doppel on its
 way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
-gets, and probe and custom watch output (which also loses whole lines that
+gets, investigation reports, and probe and custom watch output (which also loses whole lines that
 name a credential). The thread keeps what you and doppel write with any
 credential replaced by `[redacted]`; long opaque words such as a full commit
 hash go too.
@@ -1107,7 +1107,8 @@ every project, keyed by project slug:
 - `ledger` — standing instructions, permanent memory, what it knows and its
   probes, watch facts; its items and run history are rows of their own
   (`ledger_items`, `ledger_runs`).
-- `journal` — what happened, newest 400 to 600 entries.
+- `journal` — what happened, newest 400 to 600 entries; what you typed to
+  your coding agents is kept apart from that, for 120 days (at most 3 000).
 - `thread` — the conversation, newest 300 to 500 messages.
 - `message_effects`: what each of your messages changed (or was refused),
   linked to the line in the thread that said so.
@@ -1152,8 +1153,6 @@ ledger that no longer parses is moved to the `quarantine` table.
   plain files read and writes fail, and `codex debug prompt-input` renders a
   look's session read-only with the deny list over a config that asks for
   `danger-full-access`. Rerun them after a Codex update.
-- An investigation report is kept on its card as the model wrote it. Cards,
-  the thread and the facts doppel writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - doppel does not run while raum is closed.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.
