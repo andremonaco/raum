@@ -316,6 +316,17 @@ Enter; OpenCode gets `POST /tui/append-prompt` + `/tui/submit-prompt`. The
 running raum app is not involved, so delivery works from any pane as long as
 the target pane is alive.
 
+**Who wrote a prompt.** Before raum puts text into a pane (a `send`, a
+command's output sent back, a `!` command, a pane's first prompt such as a
+commit brief or a doppel card's launch) it writes a small record under
+`state/deliveries/` with the session and a hash of the text. When the
+harness reports the prompt, raum matches it to that record, so the prompt is
+known to be another agent's, raum's or doppel's. Only a prompt with no record,
+submitted with your own Enter in that pane, counts as typed by you. A text
+that looks like one of raum's deliveries but has no record, or a prompt
+nobody pressed Enter for, is of unknown origin. A record not used within a
+day is removed. See `crates/raum-core/src/provenance.rs`.
+
 Submitting is the risky half: in a dialog Enter confirms the highlighted
 choice, and in a prompt box it also sends whatever the user had typed. So
 `send` reads the target's visible screen and refuses, with nothing submitted:

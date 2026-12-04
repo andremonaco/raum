@@ -7,6 +7,7 @@ use raum_core::AgentKind;
 use raum_core::harness::{
     harness_launch_command_with_prompt_and_override, parse_opencode_port_arg,
 };
+use raum_core::provenance::{Deliveries, PromptAuthor};
 use raum_core::review::inject_opencode_brief;
 use raum_tmux::TmuxManager;
 use tauri::{AppHandle, Runtime};
@@ -74,6 +75,25 @@ fn install_monitor<R: Runtime>(
     }
 }
 
+/// Record the prompt a new session starts with before its harness can
+/// submit it (`raum_core::provenance`): doppel's when the frontend says so,
+/// otherwise raum's. A blank prompt records nothing.
+pub(super) fn record_initial_prompt(
+    deliveries: &Deliveries,
+    session_id: &str,
+    prompt: Option<&str>,
+    requested: Option<PromptAuthor>,
+) {
+    let Some(prompt) = prompt.filter(|p| !p.trim().is_empty()) else {
+        return;
+    };
+    let author = match requested {
+        Some(PromptAuthor::Doppel) => PromptAuthor::Doppel,
+        _ => PromptAuthor::Raum,
+    };
+    crate::prompt_delivery::record_delivery(deliveries, session_id, author, prompt);
+}
+
 /// §3.4 — spawn a new tmux session and stream its output through a
 /// control-mode client (`bridge.rs`) to the native terminal that draws it.
 /// Returns the session id. Refused, creating nothing, while the native
@@ -88,6 +108,12 @@ pub async fn terminal_spawn<R: Runtime>(
     let tmux: Arc<TmuxManager> = state.tmux.clone();
 
     let session_id = generate_session_id(args.kind);
+    record_initial_prompt(
+        &state.deliveries,
+        &session_id,
+        args.initial_prompt.as_deref(),
+        args.prompt_author,
+    );
     let project_dir = resolve_project_dir(
         &state,
         args.project_slug.as_deref(),

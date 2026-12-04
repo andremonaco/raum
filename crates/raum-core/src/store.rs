@@ -23,6 +23,7 @@ use crate::config::{
     SessionState, TrackedSession,
 };
 use crate::paths;
+use crate::provenance::PromptAuthor;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -409,6 +410,7 @@ impl ConfigStore {
             last_state_acked: false,
             last_prompt_text: None,
             last_prompt_at_unix_ms: None,
+            last_prompt_author: None,
             harness_session_id: None,
         });
         // Inserting a row changes the tracked *set* — write it through.
@@ -447,6 +449,7 @@ impl ConfigStore {
         session_id: &str,
         text: &str,
         at_unix_ms: u64,
+        author: PromptAuthor,
     ) -> Result<(), StoreError> {
         let mut st = self.read_sessions().unwrap_or_default();
         let Some(row) = st.sessions.iter_mut().find(|s| s.session_id == session_id) else {
@@ -454,6 +457,7 @@ impl ConfigStore {
         };
         row.last_prompt_text = Some(text.to_string());
         row.last_prompt_at_unix_ms = Some(at_unix_ms);
+        row.last_prompt_author = Some(author);
         // NOT debounced despite being a field-only update: `rehydrate_plan`
         // reads `last_prompt_text` to decide Recover vs Forget after the tmux
         // server dies, so losing the tail of this stream in a crash could
@@ -503,6 +507,7 @@ impl ConfigStore {
                 last_state_acked: false,
                 last_prompt_text: None,
                 last_prompt_at_unix_ms: None,
+                last_prompt_author: None,
                 harness_session_id: Some(harness_session_id.to_string()),
             });
         }
@@ -766,6 +771,7 @@ fn upsert_row(st: &mut SessionState, row: &TrackedSessionUpsert<'_>) {
         last_state_acked: false,
         last_prompt_text: None,
         last_prompt_at_unix_ms: None,
+        last_prompt_author: None,
         harness_session_id: None,
     });
 }
@@ -1232,6 +1238,7 @@ mod tests {
                 last_state_acked: false,
                 last_prompt_text: None,
                 last_prompt_at_unix_ms: None,
+                last_prompt_author: None,
                 harness_session_id: None,
             }],
         };
@@ -1283,6 +1290,38 @@ created_at_unix_ms = 1
         assert_eq!(back.sessions.len(), 1);
         assert_eq!(back.sessions[0].last_state, None);
         assert_eq!(back.sessions[0].last_state_at_unix_ms, None);
+    }
+
+    #[test]
+    fn the_last_prompt_keeps_its_author() {
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::new(dir.path());
+        store.ensure_layout().unwrap();
+        store
+            .update_session_last_state("raum-sess", AgentKind::Codex, AgentState::Working, 100)
+            .unwrap();
+        store
+            .update_session_last_prompt("raum-sess", "hi", 150, PromptAuthor::Agent)
+            .unwrap();
+        let file = std::fs::read_to_string(dir.path().join("state").join("sessions.toml")).unwrap();
+        assert!(file.contains("last_prompt_author = \"agent\""), "{file}");
+        let row = &store.read_sessions().unwrap().sessions[0];
+        assert_eq!(row.last_prompt_author, Some(PromptAuthor::Agent));
+        assert_eq!(row.last_prompt_text.as_deref(), Some("hi"));
+
+        // A file from before authors were recorded still loads, without one.
+        let legacy = r#"
+[[session]]
+session_id = "raum-legacy"
+kind = "codex"
+created_at_unix_ms = 1
+last_prompt_text = "fix it"
+last_prompt_at_unix_ms = 5
+"#;
+        std::fs::write(dir.path().join("state").join("sessions.toml"), legacy).unwrap();
+        let back = store.read_sessions().unwrap();
+        assert_eq!(back.sessions[0].last_prompt_text.as_deref(), Some("fix it"));
+        assert_eq!(back.sessions[0].last_prompt_author, None);
     }
 
     #[test]

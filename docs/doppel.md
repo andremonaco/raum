@@ -57,8 +57,8 @@ it already sees and lets everything else follow:
 
 | Tempo        | When                                             | What doppel does | How often it speaks |
 | ------------ | ------------------------------------------------ | ---------------- | ------------------- |
-| active       | sessions ran in the last day and a half, or six or more turns in the last few days | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
-| production   | quiet, but doppel knows it is deployed (a deployment fact, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
+| active       | you typed to an agent in the last day and a half, or six or more of your prompts and the turns they started in the last few days (sessions doppel started do not count) | Everything: loose ends, review, CI, operations, dependency research | at turn boundaries; minutes |
+| production   | quiet, but doppel knows it is deployed (a deployment fact from the project or from you, not one read in an issue or a web page, or a probe you allowed) | Operates — probes, deployments, issues, security, CI — and researches dependencies slowly | in batches, at most every 6 hours |
 | quiet        | quiet and not known to be deployed               | Only security alerts and pull requests waiting on you | at most once a day |
 
 Tempo also sets how often the watches are polled (the configured heartbeat,
@@ -258,7 +258,7 @@ evidence is rejected before it reaches you. A card ticks itself:
 | State     | Meaning                                  | How it gets there |
 | --------- | ---------------------------------------- | ----------------- |
 | open      | Nobody is handling it.                   | doppel adds it. |
-| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt), or doppel saw a running session take it up. |
+| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt; only a launch raum recorded as doppel's, or a prompt you typed, counts, never another agent's message that quotes it), or doppel saw a running session take it up. |
 | landed    | That session finished its turn.          | Deterministic, no model involved. |
 | done      | Verified handled.                        | doppel's next look resolves it with a note — or reopens it if the session finished without handling it. |
 
@@ -332,14 +332,20 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   what you dismissed or left alone. Three misses with no hit — or six misses
   outnumbering hits four to one — and it stops raising that category. Only
   the last two months count, and a mute doppel taught itself lasts a month:
-  then the watch is tried again and judged afresh.
+  then the watch is tried again and judged afresh. Fixes doppel started on
+  its own count only once you merge them.
 - **It learns what you value, not only what to drop.** Every look is shown
   its own track record with you per category, and the things you acted on
   most recently, as the kind of thing to look for more of.
 - **It keeps lessons about you.** Once a few reports have a verdict, a cheap
   reflection run looks back at what you acted on, turned down and called
-  wrong, at what you wrote to doppel, and at what you asked your coding
-  agents for, and keeps at most ten one-sentence lessons current ("acts on
+  wrong, at what you wrote to doppel, and at what you typed to your coding
+  agents. raum knows what it sent itself (messages between agents, command
+  output, commit and review briefs, doppel's own launch prompts), and only a
+  prompt you submitted with your own Enter counts as yours; anything it
+  cannot tell is left out. What you typed is kept for 120 days for this. It
+  keeps at most ten
+  one-sentence lessons current ("acts on
   backend reliability; ignores frontend refactors"). Lessons are shown to
   every later run — looks, research scouts, ideas, investigations — and to
   you under *What it has learned about you*, where each can be forgotten. A
@@ -437,6 +443,11 @@ a weekly refresh only speaks when it learned something new. doppel also
 picks facts up from ordinary looks and from what you tell it in the thread.
 You can add a fact by hand, and forget any of them.
 
+A fact read in text anyone can write (an issue, a pull request, a web page)
+is kept marked as unverified and never makes doppel treat the project as
+running in production. doppel itself only forgets facts it learned; a probe,
+or a fact you added, goes only when you remove it.
+
 ## Observing the running system
 
 From what it knows, doppel proposes **probes**: single read-only commands such
@@ -492,8 +503,9 @@ way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
 gets, and probe and custom watch output (which also loses whole lines that
-name a credential). What you write stays as you wrote it in the thread
-itself.
+name a credential). The thread keeps what you and doppel write with any
+credential replaced by `[redacted]`; long opaque words such as a full commit
+hash go too.
 
 **Credential files are not read.** Files that hold credentials by
 convention — `.env` and `.env.*` (not `.env.example`, `.sample` or
@@ -1092,8 +1104,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   plain files read and writes fail, and `codex debug prompt-input` renders a
   look's session read-only with the deny list over a config that asks for
   `danger-full-access`. Rerun them after a Codex update.
-- What a run writes back — a card, a reply, an investigation report — is
-  kept as the model wrote it; only the facts it writes down are redacted.
+- An investigation report is kept on its card as the model wrote it. Cards,
+  the thread and the facts doppel writes down are redacted.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - doppel does not run while raum is closed.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.

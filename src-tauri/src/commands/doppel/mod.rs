@@ -23,8 +23,8 @@ use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::sources::{SourceState, SourceView};
 use raum_core::doppel::{Capability, Pace, PermissionOffer, Tempo, permission_offers};
 use raum_core::doppel::{
-    DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, ProbeStatus, Rule, RunRecord,
-    ThreadMessage, ThreadRole, default_observer_model,
+    DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, Origin, ProbeStatus, Rule,
+    RunRecord, ThreadMessage, ThreadRole, default_observer_model,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -830,8 +830,16 @@ pub fn doppel_knowledge_forget<R: Runtime>(
     project_slug: String,
     id: String,
 ) {
-    svc.mutate(&project_slug, |ledger, _| ledger.knowledge.forget(&id));
+    svc.mutate(&project_slug, |ledger, _| {
+        forget_knowledge(&mut ledger.knowledge, &id)
+    });
     notify(&app, &project_slug);
+}
+
+/// The developer removes what doppel knows: a fact, whoever added it, or a
+/// probe. Model runs can do neither of the last two.
+fn forget_knowledge(knowledge: &mut Knowledge, id: &str) -> bool {
+    knowledge.forget_fact(id, Origin::DeveloperTyped).is_ok() || knowledge.drop_probe(id)
 }
 
 /// Drop something doppel concluded about the developer.
@@ -864,15 +872,20 @@ pub fn doppel_knowledge_add<R: Runtime>(
     let mut stored = false;
     svc.mutate(&project_slug, |ledger, now| {
         let id = format!("{:06x}", now & 0xff_ffff);
+        let before = ledger.knowledge.facts.clone();
         stored = if as_probe {
             ledger
                 .knowledge
                 .propose_probe(id, &text, "added by you", ProbeStatus::Allowed, now)
                 .is_some()
         } else {
-            ledger.knowledge.learn(id, "note", &text, now).is_some()
+            // A fact doppel already had becomes the developer's.
+            ledger
+                .knowledge
+                .learn(id, "note", &text, Origin::DeveloperTyped, now)
+                .is_some()
         };
-        stored
+        stored || ledger.knowledge.facts != before
     });
     notify(&app, &project_slug);
     if stored {
@@ -969,6 +982,31 @@ pub fn doppel_source_consent<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_can_still_forget_a_probe() {
+        let mut k = Knowledge::default();
+        k.propose_probe(
+            "p1".into(),
+            "fly status -a web",
+            "",
+            ProbeStatus::Allowed,
+            1,
+        );
+        k.learn("f1".into(), "deploy", "theirs", Origin::DeveloperTyped, 1);
+        k.learn(
+            "f2".into(),
+            "deploy",
+            "read in an issue",
+            Origin::ModelFromOutsideText,
+            1,
+        );
+        assert!(forget_knowledge(&mut k, "p1"));
+        assert!(forget_knowledge(&mut k, "f1"));
+        assert!(forget_knowledge(&mut k, "f2"));
+        assert!(!forget_knowledge(&mut k, "p1"));
+        assert!(k.probes.is_empty() && k.facts.is_empty());
+    }
 
     #[test]
     fn return_brief_counts_what_happened_while_away() {

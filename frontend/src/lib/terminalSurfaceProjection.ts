@@ -1,7 +1,7 @@
 import type { AgentKind } from "./agentKind";
 import type { Rect } from "./layoutTree";
 import type { ShellRunRequest } from "./suggestedCommands";
-import type { PaneContent, RuntimeCell } from "../stores/runtimeLayoutStore";
+import type { PaneContent, PromptAuthor, RuntimeCell } from "../stores/runtimeLayoutStore";
 import type { TerminalRecord } from "../stores/terminalStore";
 
 export type SurfaceSource = "layout" | "orphan";
@@ -27,6 +27,8 @@ export interface TerminalSurfaceDescriptor {
   /** Cross-harness review: forwarded into the next `terminal_spawn`. Set on
    *  the tab when a review is started for the pane; cleared once consumed. */
   initialPrompt?: string;
+  /** Who wrote `initialPrompt`; forwarded with it as `prompt_author`. */
+  promptAuthor?: PromptAuthor;
   /** Cross-harness review: forwarded into the next `terminal_spawn` as
    *  `model_override`. Set by the pre-spawn picker; cleared once consumed. */
   modelOverride?: { model: string; effort?: string };
@@ -64,6 +66,7 @@ export function sameSurfaceDescriptor(
     a.visible === b.visible &&
     a.maximized === b.maximized &&
     a.initialPrompt === b.initialPrompt &&
+    a.promptAuthor === b.promptAuthor &&
     a.initialRun?.runId === b.initialRun?.runId &&
     a.recoverableAfterReboot === b.recoverableAfterReboot &&
     sameRect(a.rect, b.rect) &&
@@ -194,6 +197,7 @@ export function projectTerminalSurfaces(
           visible,
           maximized,
           initialPrompt: tab.initialPrompt,
+          promptAuthor: tab.promptAuthor,
           modelOverride: tab.modelOverride,
           initialRun: tab.pendingRun,
           recoverableAfterReboot: sessionId

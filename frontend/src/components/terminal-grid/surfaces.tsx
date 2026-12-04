@@ -251,6 +251,7 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
           visible={visible()}
           active={isActive()}
           initialPrompt={props.surface.initialPrompt}
+          promptAuthor={props.surface.promptAuthor}
           modelOverride={props.surface.modelOverride}
           initialRun={props.surface.initialRun}
           onSpawnError={(error) =>

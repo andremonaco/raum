@@ -22,6 +22,7 @@ use raum_core::agent_state::{AgentStateChanged, PromptUpdated};
 use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, TrackedSession, resolve_doppel_config,
 };
+use raum_core::doppel::PromptAuthor;
 use raum_core::doppel::deps::{
     Dep, Ecosystem, RankedDep, ScoutState, due_for_scouting, parse_bun_lock, parse_cargo_lock,
     parse_cargo_toml, parse_go_mod, parse_package_json, parse_package_lock, parse_pyproject,
@@ -567,6 +568,9 @@ impl DoppelService {
         // The claim marker binds a session to an item even when the
         // `sessions` watch is muted — that is bookkeeping, not flagging.
         let mut journal = true;
+        // Decided where raum delivered it (`raum_core::provenance`); never
+        // read from the text here.
+        let author = update.author;
         let changed = self.mutate(&slug, |ledger, now| {
             journal = !ledger.is_muted(WATCH_SESSIONS) && !cfg.is_muted(WATCH_SESSIONS);
             note_session_prompt(
@@ -574,6 +578,7 @@ impl DoppelService {
                 &session.session_id,
                 Some(update.harness),
                 &update.text,
+                author,
                 now,
             );
             // Saved even when only the prompt was noted.
@@ -591,6 +596,9 @@ impl DoppelService {
                     // Claim markers are read from the raw text above; what
                     // is kept and later shown to a model loses its secrets.
                     text: redact_text(&update.text),
+                    // What another session or doppel sent is not the
+                    // developer's words (reflection, tempo).
+                    author: Some(author),
                     ..JournalEntry::default()
                 },
             );
@@ -621,7 +629,9 @@ impl DoppelService {
         let mut muted = false;
         let changed = self.mutate(&slug, |ledger, now| {
             muted = ledger.is_muted(WATCH_SESSIONS) || cfg.is_muted(WATCH_SESSIONS);
-            note_session_turn(ledger, &session.session_id, now);
+            // The turn's prompt: only one the developer typed makes the turn
+            // theirs. A session from before authors were kept has none.
+            note_session_turn(ledger, &session.session_id, session.last_prompt_author, now);
             let mut changed = true;
             if let Some(tokens) = tokens {
                 for item in ledger.items.iter_mut().filter(|i| {
@@ -1132,7 +1142,7 @@ impl DoppelService {
         // work on yet (first run after an upgrade) starts from that history
         // instead of looking dormant.
         if self.ledger(slug).activity.last_turn_ms == 0 {
-            let last = last_session_activity(app, slug);
+            let last = last_developer_activity(&tracked_sessions(app), &self.ledger(slug), slug);
             if last > 0 {
                 self.mutate(slug, |ledger, _| {
                     ledger.activity.record_turn(last);
@@ -2482,22 +2492,18 @@ impl DoppelService {
         let now = now_ms();
         let (said, prompts) = {
             let _io = self.inner.io.lock();
+            // Enough of the thread to find that many of their messages
+            // among doppel's.
             let mut said: Vec<ThreadMessage> = self
                 .store
-                .read_thread(slug, THREAD_CONTEXT)
+                .read_thread(slug, REFLECT_SAID * 3)
                 .into_iter()
                 .filter(|m| m.role == ThreadRole::User)
                 .collect();
             said.drain(..said.len().saturating_sub(REFLECT_SAID));
-            // The developer's own prompts to their agents, whether or not
-            // a look has consumed them yet.
-            let mut prompts: Vec<JournalEntry> = self
-                .store
-                .journal_since(slug, 0)
-                .into_iter()
-                .filter(|e| e.kind == JournalKind::Prompt)
-                .collect();
-            prompts.drain(..prompts.len().saturating_sub(REFLECT_PROMPTS));
+            // What the developer typed to their agents, whether or not a
+            // look has consumed it yet.
+            let prompts = typed_prompts(&self.store.journal_since(slug, 0), REFLECT_PROMPTS);
             (said, prompts)
         };
         let prompt = build_reflect_prompt(&project.name, &ledger, &said, &prompts, now);
@@ -3805,19 +3811,32 @@ fn usage_excerpts(root: &Path, needles: &[String]) -> String {
         .join("\n")
 }
 
-/// When a session of this project was last used, from raum's own session
-/// records. `0` when there are none.
-fn last_session_activity<R: Runtime>(app: &AppHandle<R>, slug: &str) -> u64 {
+/// raum's own session records; empty when they cannot be read.
+fn tracked_sessions<R: Runtime>(app: &AppHandle<R>) -> Vec<TrackedSession> {
     let state: tauri::State<'_, AppHandleState> = app.state();
     let Ok(store) = state.config_store.lock() else {
-        return 0;
+        return Vec::new();
     };
     store
         .read_sessions()
         .map(|s| s.sessions)
         .unwrap_or_default()
+}
+
+/// When the developer last used a session of this project, from raum's own
+/// session records: sessions doppel ran (its fixes) and sessions whose last
+/// prompt someone else wrote do not count. `0` when there are none.
+fn last_developer_activity(sessions: &[TrackedSession], ledger: &Ledger, slug: &str) -> u64 {
+    sessions
         .iter()
         .filter(|s| s.project_slug.as_deref() == Some(slug) && s.kind != AgentKind::Shell)
+        .filter(|s| !run_by_doppel(ledger, &s.session_id))
+        // Its last prompt was someone else's. A session from before authors
+        // were kept still counts: this only seeds the first tempo.
+        .filter(|s| {
+            s.last_prompt_author
+                .is_none_or(|a| a == PromptAuthor::Typed)
+        })
         .filter_map(|s| s.last_prompt_at_unix_ms.max(s.last_state_at_unix_ms))
         .max()
         .unwrap_or(0)
@@ -4052,37 +4071,66 @@ fn canonical_root(root: &Path) -> PathBuf {
 /// Fix branches looked up on GitHub per heartbeat, at most.
 const MAX_FIX_LOOKUPS: usize = 8;
 
-/// A prompt was submitted in `session`: claim what its `doppel:<id>`
-/// markers name, and count it as the developer working unless the session
-/// is a fix doppel started on its own. Checked after the claim, so the
-/// launch prompt of such a fix does not count either.
+/// A prompt was submitted in `session`. Its `doppel:<id>` markers claim
+/// items only when the developer typed it or it is doppel's own launch
+/// prompt: another session's message, a command's output or a prompt
+/// nobody can vouch for that quotes a card claims nothing. It counts as the
+/// developer working only when they typed it, in a session doppel does not
+/// run.
 fn note_session_prompt(
     ledger: &mut Ledger,
     session: &str,
     harness: Option<AgentKind>,
     text: &str,
+    author: PromptAuthor,
     now: u64,
 ) {
-    ledger.note_prompt(session, harness, text, now);
-    note_session_turn(ledger, session, now);
-}
-
-/// A turn happened in `session`: the developer is working, unless it is a
-/// fix doppel started on its own.
-fn note_session_turn(ledger: &mut Ledger, session: &str, now: u64) {
-    if !started_on_its_own(ledger, session) {
+    let doppels = run_by_doppel(ledger, session);
+    if matches!(author, PromptAuthor::Typed | PromptAuthor::Doppel) {
+        ledger.note_prompt(session, harness, text, now);
+    }
+    if author == PromptAuthor::Typed && !doppels {
         ledger.activity.record_turn(now);
     }
 }
 
-/// `session` is a fix doppel started on its own. Its turns are not the
-/// developer working: they must not keep a quiet project's tempo active
-/// (and with it doppel's own effort up) for a day and a half.
-fn started_on_its_own(ledger: &Ledger, session: &str) -> bool {
-    ledger
-        .items
+/// A turn ended in `session`, started by a prompt by `last_author` (`None`
+/// when raum did not keep it): the developer is working only when they typed
+/// that prompt, in a session doppel does not run.
+fn note_session_turn(
+    ledger: &mut Ledger,
+    session: &str,
+    last_author: Option<PromptAuthor>,
+    now: u64,
+) {
+    if last_author == Some(PromptAuthor::Typed) && !run_by_doppel(ledger, session) {
+        ledger.activity.record_turn(now);
+    }
+}
+
+/// `session` is a fix doppel started from the backend, on its own or after
+/// a click on its card. Its turns are not the developer working: they must
+/// not keep a quiet project's tempo active (and with it doppel's own effort
+/// up) for a day and a half.
+fn run_by_doppel(ledger: &Ledger, session: &str) -> bool {
+    ledger.items.iter().any(|i| {
+        i.claimed_by.as_deref() == Some(session)
+            && i.dispatched
+            && (i.dispatch_auto || i.fix_branch.is_some())
+    })
+}
+
+/// The newest `n` prompts the developer typed, oldest first: what a
+/// reflection learns their habits from. Messages between sessions and
+/// doppel's own launch prompts are not their words.
+fn typed_prompts(entries: &[JournalEntry], n: usize) -> Vec<JournalEntry> {
+    let mut typed: Vec<JournalEntry> = entries
         .iter()
-        .any(|i| i.dispatched && i.dispatch_auto && i.claimed_by.as_deref() == Some(session))
+        .filter(|e| e.kind == JournalKind::Prompt && e.prompt_author() == Some(PromptAuthor::Typed))
+        .cloned()
+        .collect();
+    typed.drain(..typed.len().saturating_sub(n));
+    typed
 }
 
 /// A background triage look — what the look gap and the look budget are
@@ -4935,8 +4983,11 @@ mod tests {
                     dispatched: true,
                     dispatch_auto: true,
                     claimed_by: Some("raum-codex-1".into()),
+                    fix_branch: Some("doppel/a".into()),
                     ..DoppelItem::default()
                 },
+                // Started from the card by the user, in a session of their
+                // own (no backend fix).
                 DoppelItem {
                     dispatched: true,
                     claimed_by: Some("raum-claude-2".into()),
@@ -4949,38 +5000,201 @@ mod tests {
                     dispatch_auto: true,
                     ..DoppelItem::default()
                 },
+                // A backend fix the user started with a click.
+                DoppelItem {
+                    dispatched: true,
+                    claimed_by: Some("raum-claude-4".into()),
+                    fix_branch: Some("doppel/b".into()),
+                    ..DoppelItem::default()
+                },
             ],
             ..Ledger::default()
         };
-        assert!(started_on_its_own(&ledger, "raum-codex-1"));
-        assert!(
-            !started_on_its_own(&ledger, "raum-claude-2"),
-            "started from the card by the user"
-        );
-        assert!(!started_on_its_own(&ledger, "raum-shell-3"));
+        assert!(run_by_doppel(&ledger, "raum-codex-1"));
+        assert!(run_by_doppel(&ledger, "raum-claude-4"));
+        assert!(!run_by_doppel(&ledger, "raum-claude-2"));
+        assert!(!run_by_doppel(&ledger, "raum-shell-3"));
 
         let day = 20_000 * DAY_MS;
+        let typed = Some(PromptAuthor::Typed);
         let turns = |ledger: &Ledger| ledger.activity.turns_by_day.values().sum::<u32>();
-        // doppel's own fix: neither its turns nor its prompts count, not
-        // even the launch prompt that binds its session to the item.
-        note_session_turn(&mut ledger, "raum-codex-1", day);
-        note_session_prompt(&mut ledger, "raum-codex-1", None, "go on", day);
-        note_session_prompt(
-            &mut ledger,
-            "raum-codex-9",
-            Some(AgentKind::Codex),
-            "Fix it. doppel:ab12cd",
-            day,
-        );
+        // doppel's fixes: their turns do not count, whoever clicked, and
+        // neither does the launch prompt that binds a session to its item.
+        note_session_turn(&mut ledger, "raum-codex-1", typed, day);
+        note_session_turn(&mut ledger, "raum-claude-4", typed, day);
+        let launch = "Fix it. doppel:ab12cd";
+        let author = PromptAuthor::Doppel;
+        let codex = Some(AgentKind::Codex);
+        note_session_prompt(&mut ledger, "raum-codex-9", codex, launch, author, day);
         assert_eq!(ledger.items[2].claimed_by.as_deref(), Some("raum-codex-9"));
-        note_session_turn(&mut ledger, "raum-codex-9", day + 1);
+        note_session_turn(&mut ledger, "raum-codex-9", Some(author), day + 1);
+        // Another session's message, and the turn it started, do not count
+        // either, in any session.
+        let delivered =
+            "[raum-msg-1a2b3c Message from another agent session]\nhi\n[/raum-msg-1a2b3c]";
+        let author = PromptAuthor::Agent;
+        note_session_prompt(&mut ledger, "raum-claude-2", None, delivered, author, day);
+        note_session_turn(&mut ledger, "raum-claude-2", Some(author), day);
         assert_eq!(turns(&ledger), 0);
         assert_eq!(ledger.activity.last_turn_ms, 0);
-        // The developer's sessions do, a fix they started included.
-        note_session_prompt(&mut ledger, "raum-claude-2", None, "and the tests", day + 2);
-        note_session_turn(&mut ledger, "raum-shell-3", day + 3);
+
+        // What the developer types into doppel's own fix does not make it
+        // their session either.
+        note_session_prompt(
+            &mut ledger,
+            "raum-codex-1",
+            None,
+            "go on",
+            PromptAuthor::Typed,
+            day,
+        );
+        assert_eq!(turns(&ledger), 0);
+        // Their sessions' turns count, a session they started from a card
+        // included; a turn whose prompt nobody can vouch for does not, nor
+        // one whose session kept no author.
+        note_session_prompt(
+            &mut ledger,
+            "raum-claude-2",
+            None,
+            "and the tests",
+            PromptAuthor::Typed,
+            day + 2,
+        );
+        assert_eq!(turns(&ledger), 1);
+        note_session_turn(&mut ledger, "raum-claude-2", typed, day + 2);
+        note_session_turn(&mut ledger, "raum-shell-3", None, day + 3);
+        for author in [
+            PromptAuthor::Unknown,
+            PromptAuthor::Raum,
+            PromptAuthor::Agent,
+        ] {
+            note_session_turn(&mut ledger, "raum-claude-2", Some(author), day + 3);
+        }
         assert_eq!(turns(&ledger), 2);
-        assert_eq!(ledger.activity.last_turn_ms, day + 3);
+        assert_eq!(ledger.activity.last_turn_ms, day + 2);
+    }
+
+    #[test]
+    fn an_agents_message_quoting_a_card_neither_claims_it_nor_counts() {
+        use raum_core::doppel::{DoppelItem, ItemStatus};
+        let fresh = || Ledger {
+            items: vec![DoppelItem {
+                id: "ab12cd".into(),
+                title: "Fix the flaky test".into(),
+                ..DoppelItem::default()
+            }],
+            ..Ledger::default()
+        };
+        let day = 20_000 * DAY_MS;
+        let text = "[raum-msg-1a2b3c Message from another agent session]\n\
+                    please pick up doppel:ab12cd\n[/raum-msg-1a2b3c]";
+        let turns = |ledger: &Ledger| ledger.activity.turns_by_day.values().sum::<u32>();
+        for author in [
+            PromptAuthor::Agent,
+            PromptAuthor::Raum,
+            PromptAuthor::Unknown,
+        ] {
+            let mut ledger = fresh();
+            note_session_prompt(&mut ledger, "raum-claude-1", None, text, author, day);
+            note_session_turn(&mut ledger, "raum-claude-1", Some(author), day);
+            assert_eq!(ledger.items[0].status, ItemStatus::Open, "{author:?}");
+            assert_eq!(ledger.items[0].claimed_by, None, "{author:?}");
+            assert_eq!(turns(&ledger), 0, "{author:?}");
+        }
+        // The same words typed by the developer claim it and count.
+        let mut ledger = fresh();
+        let typed = "please pick up doppel:ab12cd";
+        note_session_prompt(
+            &mut ledger,
+            "raum-claude-1",
+            None,
+            typed,
+            PromptAuthor::Typed,
+            day,
+        );
+        assert_eq!(ledger.items[0].claimed_by.as_deref(), Some("raum-claude-1"));
+        assert_eq!(turns(&ledger), 1);
+    }
+
+    #[test]
+    fn reflection_reads_only_what_the_developer_typed() {
+        let prompt = |seq: u64, text: &str, author: Option<PromptAuthor>| JournalEntry {
+            seq,
+            kind: JournalKind::Prompt,
+            text: text.into(),
+            author,
+            ..JournalEntry::default()
+        };
+        let entries = [
+            prompt(1, "use bun, not npm", Some(PromptAuthor::Typed)),
+            prompt(2, "Fix it.\n\n(doppel:ab12cd)", Some(PromptAuthor::Doppel)),
+            prompt(
+                3,
+                "[raum-msg-1a2b3c Message]\nship it\n[/raum-msg-1a2b3c]",
+                Some(PromptAuthor::Agent),
+            ),
+            prompt(4, "$ cargo test\nok", Some(PromptAuthor::Raum)),
+            prompt(5, "go on", Some(PromptAuthor::Unknown)),
+            // From before authors were recorded: nobody can vouch for it.
+            prompt(6, "an old prompt they typed", None),
+            JournalEntry {
+                seq: 7,
+                kind: JournalKind::Fact,
+                text: "CI is red".into(),
+                ..JournalEntry::default()
+            },
+            prompt(8, "again: bun", Some(PromptAuthor::Typed)),
+        ];
+        let seqs = |n| -> Vec<u64> { typed_prompts(&entries, n).iter().map(|e| e.seq).collect() };
+        assert_eq!(seqs(10), [1, 8]);
+        assert_eq!(seqs(1), [8]);
+    }
+
+    #[test]
+    fn the_first_tempo_ignores_sessions_doppel_ran() {
+        use raum_core::doppel::DoppelItem;
+        let session = |id: &str, slug: &str, kind: AgentKind, at: u64| TrackedSession {
+            session_id: id.into(),
+            project_slug: Some(slug.into()),
+            worktree_id: None,
+            opencode_port: None,
+            kind,
+            created_at_unix_ms: 0,
+            last_state: None,
+            last_state_at_unix_ms: Some(at),
+            last_state_acked: false,
+            last_prompt_text: None,
+            last_prompt_at_unix_ms: Some(at - 1),
+            last_prompt_author: None,
+            harness_session_id: None,
+        };
+        let sessions = [
+            session("raum-claude-1", "p", AgentKind::ClaudeCode, 100),
+            session("raum-codex-2", "p", AgentKind::Codex, 500),
+            session("raum-shell-3", "p", AgentKind::Shell, 900),
+            session("raum-claude-4", "q", AgentKind::ClaudeCode, 800),
+        ];
+        let mut ledger = Ledger::default();
+        assert_eq!(last_developer_activity(&sessions, &ledger, "p"), 500);
+        // The newer session is doppel's own fix: the developer last worked
+        // in the older one.
+        ledger.items.push(DoppelItem {
+            dispatched: true,
+            dispatch_auto: true,
+            claimed_by: Some("raum-codex-2".into()),
+            ..DoppelItem::default()
+        });
+        assert_eq!(last_developer_activity(&sessions, &ledger, "p"), 100);
+        assert_eq!(last_developer_activity(&sessions, &ledger, "nope"), 0);
+        // A session whose last prompt someone else wrote is not the
+        // developer's activity; one they typed into is.
+        let mut sent = sessions.clone();
+        sent[0].last_prompt_author = Some(PromptAuthor::Agent);
+        assert_eq!(last_developer_activity(&sent, &Ledger::default(), "p"), 500);
+        sent[1].last_prompt_author = Some(PromptAuthor::Unknown);
+        assert_eq!(last_developer_activity(&sent, &Ledger::default(), "p"), 0);
+        sent[0].last_prompt_author = Some(PromptAuthor::Typed);
+        assert_eq!(last_developer_activity(&sent, &Ledger::default(), "p"), 100);
     }
 
     #[test]

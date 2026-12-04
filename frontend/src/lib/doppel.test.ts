@@ -139,6 +139,8 @@ describe("startDoppelItem", () => {
       kind: "codex",
       projectSlug: "p",
       worktreeId: "/repo/.raum/feat",
+      // Recorded as doppel's launch prompt, not the developer's typing.
+      promptAuthor: "doppel",
     });
     expect(invoke).toHaveBeenCalledWith("doppel_item_started", {
       projectSlug: "p",

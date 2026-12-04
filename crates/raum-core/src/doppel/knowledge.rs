@@ -17,6 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::hydrate::Hydration;
+use super::model::Refusal;
+use super::origin::Origin;
 use super::secrets::{is_opaque, redact_text};
 
 /// Facts kept per project.
@@ -65,6 +67,9 @@ pub struct KnownFact {
     pub topic: String,
     pub text: String,
     pub at_ms: u64,
+    /// Who stands behind it. A fact read in outside text never sets the
+    /// project's tempo; one the developer added only they can remove.
+    pub origin: Origin,
 }
 
 /// A read-only command doppel runs to observe the running system.
@@ -114,15 +119,28 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 impl Knowledge {
-    /// Remember a fact. Returns its id; `None` for empty text, a duplicate,
-    /// a full topic, or a full store. A full history topic
-    /// ([`HISTORY_TOPICS`]) drops its oldest fact instead. Credentials in
-    /// the text are redacted before it is clipped, so a cut cannot leave
-    /// half a token readable.
-    pub fn learn(&mut self, id: String, topic: &str, text: &str, now_ms: u64) -> Option<String> {
+    /// Remember a fact `origin` stands behind. Returns its id; `None` for
+    /// empty text, a duplicate, a full topic, or a full store. A duplicate
+    /// from a more trusted origin takes that origin. A full history topic
+    /// ([`HISTORY_TOPICS`]) drops its oldest fact instead, but never one the
+    /// developer added: with only those left, the new fact is refused.
+    /// Credentials in the text are redacted before it is clipped, so a cut
+    /// cannot leave half a token readable.
+    pub fn learn(
+        &mut self,
+        id: String,
+        topic: &str,
+        text: &str,
+        origin: Origin,
+        now_ms: u64,
+    ) -> Option<String> {
         let text = clip(&redact_text(text), MAX_FACT_CHARS);
+        if text.is_empty() {
+            return None;
+        }
         let k = key(&text);
-        if text.is_empty() || self.facts.iter().any(|f| key(&f.text) == k) {
+        if let Some(known) = self.facts.iter_mut().find(|f| key(&f.text) == k) {
+            known.origin = known.origin.max(origin);
             return None;
         }
         let topic = clip(topic, 24).to_ascii_lowercase();
@@ -140,7 +158,7 @@ impl Knowledge {
                 .facts
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.topic == topic)
+                .filter(|(_, f)| f.topic == topic && !f.origin.is_developers())
                 .min_by_key(|(_, f)| f.at_ms)
                 .map(|(i, _)| i)?;
             self.facts.remove(oldest);
@@ -153,16 +171,37 @@ impl Knowledge {
             topic,
             text,
             at_ms: now_ms,
+            origin,
         });
         Some(id)
     }
 
-    /// Forget a fact or drop a probe by id.
-    pub fn forget(&mut self, id: &str) -> bool {
-        let before = self.facts.len() + self.probes.len();
-        self.facts.retain(|f| f.id != id);
+    /// Forget the fact `id` on behalf of `by`. Facts only: a probe is
+    /// dropped with [`Self::drop_probe`]. A fact the developer added is
+    /// `Protected` unless the developer asks; a run that read outside text
+    /// may forget only what such runs wrote. `NotFound` when there is no
+    /// such fact.
+    pub fn forget_fact(&mut self, id: &str, by: Origin) -> Result<(), Refusal> {
+        let at = self
+            .facts
+            .iter()
+            .position(|f| f.id == id)
+            .ok_or(Refusal::NotFound)?;
+        let origin = self.facts[at].origin;
+        let protected = (origin.is_developers() && !by.is_developers())
+            || (by == Origin::ModelFromOutsideText && origin != Origin::ModelFromOutsideText);
+        if protected {
+            return Err(Refusal::Protected);
+        }
+        self.facts.remove(at);
+        Ok(())
+    }
+
+    /// Drop the probe `id`, allowed or not. Only the developer does this.
+    pub fn drop_probe(&mut self, id: &str) -> bool {
+        let before = self.probes.len();
         self.probes.retain(|p| p.id != id);
-        before != self.facts.len() + self.probes.len()
+        before != self.probes.len()
     }
 
     /// Record a probe doppel would like to run. Rejected unless it passes
@@ -1012,6 +1051,136 @@ pub fn normalise_output(output: &str) -> String {
 mod tests {
     use super::*;
 
+    /// What a look or a study that read only the project writes.
+    const P: Origin = Origin::ModelFromProject;
+
+    #[test]
+    fn a_fact_keeps_its_origin_and_an_old_one_loads_as_unknown() {
+        let mut k = Knowledge::default();
+        k.learn(
+            "f1".into(),
+            "deploy",
+            "On Fly.io",
+            Origin::DeveloperTyped,
+            1,
+        );
+        k.learn(
+            "f2".into(),
+            "url",
+            "https://shop.example",
+            Origin::ModelFromOutsideText,
+            2,
+        );
+        assert_eq!(k.facts[0].origin, Origin::DeveloperTyped);
+        assert_eq!(k.facts[1].origin, Origin::ModelFromOutsideText);
+        let back: Knowledge = serde_json::from_value(serde_json::to_value(&k).unwrap()).unwrap();
+        assert_eq!(back, k);
+        assert_eq!(
+            serde_json::to_value(&k.facts[1]).unwrap()["origin"],
+            "model_from_outside_text"
+        );
+
+        let old: KnownFact =
+            serde_json::from_str(r#"{"id":"f1","topic":"deploy","text":"On Fly.io","atMs":1}"#)
+                .unwrap();
+        assert_eq!(old.origin, Origin::Unknown);
+    }
+
+    #[test]
+    fn the_same_fact_from_a_better_source_takes_its_origin() {
+        let mut k = Knowledge::default();
+        let outside = Origin::ModelFromOutsideText;
+        assert!(
+            k.learn("f1".into(), "deploy", "On Fly.io", outside, 1)
+                .is_some()
+        );
+        // Said again by the project: now it stands on the project.
+        assert!(k.learn("f2".into(), "deploy", "on fly.io.", P, 2).is_none());
+        assert_eq!((k.facts.len(), k.facts[0].origin), (1, P));
+        // Said again from outside: it does not lose what it had.
+        assert!(
+            k.learn("f3".into(), "deploy", "On Fly.io", outside, 3)
+                .is_none()
+        );
+        assert_eq!(k.facts[0].origin, P);
+        assert_eq!(k.facts[0].id, "f1");
+    }
+
+    #[test]
+    fn a_full_history_topic_never_drops_what_the_developer_added() {
+        let mut k = Knowledge::default();
+        k.learn(
+            "mine".into(),
+            "history",
+            "the developer's note",
+            Origin::DeveloperTyped,
+            0,
+        );
+        for n in 1..MAX_FACTS_PER_TOPIC {
+            let t = u64::try_from(n).unwrap();
+            k.learn(
+                format!("h{n}"),
+                "history",
+                &format!("history fact {n}"),
+                P,
+                t,
+            );
+        }
+        // The oldest that is not theirs makes way.
+        assert!(k.learn("new".into(), "history", "newest", P, 50).is_some());
+        let ids: Vec<&str> = k.facts.iter().map(|f| f.id.as_str()).collect();
+        assert!(ids.contains(&"mine") && ids.contains(&"new") && !ids.contains(&"h1"));
+
+        // A topic full of the developer's own facts refuses more.
+        let mut theirs = Knowledge::default();
+        for n in 0..MAX_FACTS_PER_TOPIC {
+            let t = u64::try_from(n).unwrap();
+            let fact = format!("my fact {n}");
+            theirs.learn(format!("d{n}"), "state", &fact, Origin::DeveloperTyped, t);
+        }
+        assert!(
+            theirs
+                .learn("x".into(), "state", "one more", P, 99)
+                .is_none()
+        );
+        assert_eq!(theirs.facts.len(), MAX_FACTS_PER_TOPIC);
+        assert!(theirs.facts.iter().all(|f| f.origin.is_developers()));
+    }
+
+    #[test]
+    fn forgetting_follows_who_stands_behind_a_fact() {
+        let mut k = Knowledge::default();
+        k.learn("dev".into(), "deploy", "theirs", Origin::DeveloperTyped, 1);
+        k.learn("proj".into(), "deploy", "the project's", P, 1);
+        k.learn(
+            "out".into(),
+            "deploy",
+            "read in an issue",
+            Origin::ModelFromOutsideText,
+            1,
+        );
+        k.learn(
+            "old".into(),
+            "deploy",
+            "from before origins",
+            Origin::Unknown,
+            1,
+        );
+        let outside = Origin::ModelFromOutsideText;
+        assert_eq!(k.forget_fact("dev", P), Err(Refusal::Protected));
+        assert_eq!(k.forget_fact("proj", outside), Err(Refusal::Protected));
+        assert_eq!(k.forget_fact("old", outside), Err(Refusal::Protected));
+        assert_eq!(k.forget_fact("out", outside), Ok(()));
+        assert_eq!(k.forget_fact("old", P), Ok(()));
+        assert_eq!(k.forget_fact("dev", Origin::DeveloperTyped), Ok(()));
+        assert_eq!(
+            k.forget_fact("dev", Origin::DeveloperTyped),
+            Err(Refusal::NotFound)
+        );
+        let left: Vec<&str> = k.facts.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(left, ["proj"]);
+    }
+
     #[test]
     fn read_only_probes_are_accepted_as_argv() {
         for ok in [
@@ -1182,15 +1351,27 @@ mod tests {
     fn knowledge_dedupes_facts_and_only_stores_valid_probes() {
         let mut k = Knowledge::default();
         assert!(
-            k.learn("f1".into(), "Deploy", "Deployed to Fly.io as raum-web", 1)
-                .is_some()
+            k.learn(
+                "f1".into(),
+                "Deploy",
+                "Deployed to Fly.io as raum-web",
+                P,
+                1
+            )
+            .is_some()
         );
         assert!(
-            k.learn("f2".into(), "deploy", "deployed to fly.io as RAUM-WEB.", 2)
-                .is_none()
+            k.learn(
+                "f2".into(),
+                "deploy",
+                "deployed to fly.io as RAUM-WEB.",
+                P,
+                2
+            )
+            .is_none()
         );
         assert_eq!(k.facts[0].topic, "deploy");
-        assert!(k.learn("f3".into(), "", "   ", 3).is_none());
+        assert!(k.learn("f3".into(), "", "   ", P, 3).is_none());
 
         assert!(
             k.propose_probe(
@@ -1252,8 +1433,9 @@ mod tests {
             full.propose_probe("over".into(), "heroku ps", "", ProbeStatus::Allowed, 4)
                 .is_none()
         );
-        assert!(k.forget("p1") && k.forget("f1"));
-        assert!(!k.forget("nope"));
+        assert!(k.drop_probe("p1") && k.forget_fact("f1", P).is_ok());
+        assert!(!k.drop_probe("nope"));
+        assert_eq!(k.forget_fact("nope", P), Err(Refusal::NotFound));
     }
 
     #[test]
@@ -1262,27 +1444,33 @@ mod tests {
         for n in 0..MAX_FACTS_PER_TOPIC {
             let t = u64::try_from(n).unwrap();
             assert!(
-                k.learn(format!("d{n}"), "deploy", &format!("deploy fact {n}"), t)
+                k.learn(format!("d{n}"), "deploy", &format!("deploy fact {n}"), P, t)
                     .is_some()
             );
             assert!(
-                k.learn(format!("h{n}"), "history", &format!("history fact {n}"), t)
-                    .is_some()
+                k.learn(
+                    format!("h{n}"),
+                    "history",
+                    &format!("history fact {n}"),
+                    P,
+                    t
+                )
+                .is_some()
             );
         }
         // Another topic still has room.
         assert!(
-            k.learn("s".into(), "stack", "Built with Rust", 50)
+            k.learn("s".into(), "stack", "Built with Rust", P, 50)
                 .is_some()
         );
         // How it is deployed is not pushed out by more of the same.
         assert!(
-            k.learn("d-new".into(), "deploy", "one deploy fact too many", 60)
+            k.learn("d-new".into(), "deploy", "one deploy fact too many", P, 60)
                 .is_none()
         );
         // Work history rolls: the oldest goes, the newest is kept.
         assert!(
-            k.learn("h-new".into(), "History", "shipped the review gate", 60)
+            k.learn("h-new".into(), "History", "shipped the review gate", P, 60)
                 .is_some()
         );
         let history: Vec<&str> = k
@@ -1298,10 +1486,10 @@ mod tests {
         let mut full = Knowledge::default();
         for n in 0..MAX_FACTS {
             let topic = format!("t{}", n / MAX_FACTS_PER_TOPIC);
-            full.learn(format!("f{n}"), &topic, &format!("fact {n}"), 1);
+            full.learn(format!("f{n}"), &topic, &format!("fact {n}"), P, 1);
         }
         assert_eq!(full.facts.len(), MAX_FACTS);
-        assert!(full.learn("x".into(), "other", "one more", 2).is_none());
+        assert!(full.learn("x".into(), "other", "one more", P, 2).is_none());
     }
 
     #[test]
@@ -1385,6 +1573,7 @@ mod tests {
             "f1".into(),
             "deploy",
             "Deploys with `fly deploy`; CI sets FLY_API_TOKEN=x9k2_abcdef123456",
+            P,
             1,
         );
         assert_eq!(id.as_deref(), Some("f1"));

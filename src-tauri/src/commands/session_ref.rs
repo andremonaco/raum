@@ -90,6 +90,7 @@ mod tests {
             last_state_acked: false,
             last_prompt_text: None,
             last_prompt_at_unix_ms: None,
+            last_prompt_author: None,
             harness_session_id: harness_id.map(str::to_string),
         }
     }

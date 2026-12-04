@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use raum_core::provenance::Deliveries;
 use raum_core::store::ConfigStore;
 use raum_hooks::EventSocketHandle;
 use raum_tmux::TmuxManager;
@@ -18,6 +19,11 @@ use crate::commands::harness_runtime::HarnessRuntimeRegistry;
 /// additions additive so parallel waves don't clobber each other.
 pub struct AppHandleState {
     pub config_store: Mutex<ConfigStore>,
+    /// What raum is about to type or launch into a session, recorded before
+    /// it does, so the submission it becomes is not taken for the
+    /// developer's typing (`raum_core::provenance`). Built from the config
+    /// store's root; `raum session send` writes to the same directory.
+    pub deliveries: Arc<Deliveries>,
     /// Directory passed on the command line at a *cold* launch (`raum <dir>`),
     /// resolved to an absolute path by `cli::parse_open_path` in `run()` before
     /// the window mounts. The frontend drains this once on boot via
@@ -421,8 +427,10 @@ impl Default for SessionActivity {
 
 impl Default for AppHandleState {
     fn default() -> Self {
+        let config_store = ConfigStore::default();
         Self {
-            config_store: Mutex::new(ConfigStore::default()),
+            deliveries: Arc::new(Deliveries::new(&config_store.root)),
+            config_store: Mutex::new(config_store),
             pending_cli_open: Mutex::new(None),
             tmux: Arc::new(TmuxManager::default()),
             terminals: Mutex::new(crate::commands::terminal::TerminalRegistry::default()),

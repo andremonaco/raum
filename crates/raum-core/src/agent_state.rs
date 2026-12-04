@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentKind, AgentState, SessionId};
 use crate::config::DEFAULT_SILENCE_THRESHOLD_MS;
 use crate::harness::{Reliability, classify_notification_event, classify_notification_kind};
+use crate::provenance::{PromptAuthor, unmatched_author};
 
 /// Hook event shape consumed by the state machine.
 ///
@@ -79,6 +80,10 @@ pub struct PromptUpdated {
     pub harness: AgentKind,
     pub text: String,
     pub submitted_at_ms: u64,
+    /// Who wrote it. Set here from the developer's Enter and the text's
+    /// shape; a delivery record raum wrote for it replaces it before the
+    /// update is broadcast (`crate::provenance`).
+    pub author: PromptAuthor,
 }
 
 /// Hard cap on the bytes we store / forward for a single prompt. The UI
@@ -240,6 +245,9 @@ pub struct AgentStateMachine {
     /// in-place on each new submit; surfaced to the UI as the tab
     /// subtitle.
     last_prompt: Option<PromptEntry>,
+    /// The developer pressed Enter in this pane since its previous prompt.
+    /// Taken by the next prompt: only then can it be theirs.
+    developer_enter: bool,
 }
 
 impl AgentStateMachine {
@@ -253,6 +261,7 @@ impl AgentStateMachine {
             silence_only: false,
             activity_armed: false,
             last_prompt: None,
+            developer_enter: false,
         }
     }
 
@@ -321,6 +330,12 @@ impl AgentStateMachine {
         self.last_prompt.as_ref()
     }
 
+    /// The developer pressed Enter in this pane (raum saw the keystroke).
+    /// The next prompt may be theirs; see [`Self::record_user_prompt`].
+    pub fn note_developer_enter(&mut self) {
+        self.developer_enter = true;
+    }
+
     /// Seed the machine with a previously-persisted prompt so a freshly
     /// rehydrated session shows the same context the user left behind.
     pub fn seed_last_prompt(&mut self, entry: PromptEntry) {
@@ -337,11 +352,14 @@ impl AgentStateMachine {
             submitted_at_ms,
         };
         self.last_prompt = Some(entry.clone());
+        // Decided on the full text, before it was cut for storage.
+        let author = unmatched_author(std::mem::take(&mut self.developer_enter), &text);
         PromptUpdated {
             session_id: self.session_id.clone(),
             harness: self.harness,
             text: entry.text,
             submitted_at_ms: entry.submitted_at_ms,
+            author,
         }
     }
 
@@ -1291,6 +1309,32 @@ mod tests {
         assert_eq!(
             extract_user_prompt(AgentKind::ClaudeCode, decoded.as_ref()).as_deref(),
             Some("refactor session.ts")
+        );
+    }
+
+    #[test]
+    fn typed_needs_the_developers_enter() {
+        let mut m = sm();
+        assert_eq!(
+            m.record_user_prompt("fix the test".into(), 1).author,
+            PromptAuthor::Unknown
+        );
+        m.note_developer_enter();
+        assert_eq!(
+            m.record_user_prompt("fix the test".into(), 2).author,
+            PromptAuthor::Typed
+        );
+        // One Enter, one prompt.
+        assert_eq!(
+            m.record_user_prompt("and again".into(), 3).author,
+            PromptAuthor::Unknown
+        );
+        // An Enter does not make a delivered shape the developer's.
+        m.note_developer_enter();
+        let launch = "Fix it.\n\n(doppel:ab12cd)";
+        assert_eq!(
+            m.record_user_prompt(launch.into(), 4).author,
+            PromptAuthor::Unknown
         );
     }
 

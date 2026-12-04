@@ -89,13 +89,16 @@ impl Activity {
 impl Ledger {
     /// Does doppel know this project runs somewhere? True once it has
     /// learned a deployment fact or is allowed to probe the running system.
+    /// A fact read in outside text (an issue, a web page) does not count:
+    /// anyone can write one.
     pub fn is_deployed(&self) -> bool {
         self.knowledge.allowed_probes().next().is_some()
             || self.knowledge.facts.iter().any(|f| {
-                matches!(
-                    f.topic.as_str(),
-                    "deploy" | "url" | "environment" | "service"
-                )
+                f.origin.may_set_situation()
+                    && matches!(
+                        f.topic.as_str(),
+                        "deploy" | "url" | "environment" | "service"
+                    )
             })
     }
 
@@ -272,7 +275,9 @@ pub fn budget_share(total: u32, mine: Tempo, all: &[Tempo], floor: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::doppel::knowledge::{KnownFact, Probe, ProbeStatus};
-    use crate::doppel::model::RunRecord;
+    use crate::doppel::ledger::LedgerLimits;
+    use crate::doppel::model::{DoppelOp, DoppelOps, RunRecord};
+    use crate::doppel::origin::Origin;
 
     const T0: u64 = 400 * DAY_MS;
 
@@ -320,6 +325,64 @@ mod tests {
         assert_eq!(probed.tempo(T0), Tempo::Quiet);
         probed.knowledge.probes[0].status = ProbeStatus::Allowed;
         assert_eq!(probed.tempo(T0), Tempo::Production);
+    }
+
+    #[test]
+    fn a_deploy_fact_from_outside_text_keeps_a_quiet_project_quiet() {
+        let mut l = worked(&[(200, 3)]);
+        let id = l.knowledge.learn(
+            "f1".into(),
+            "deploy",
+            "Deployed to Fly.io as shop-web",
+            Origin::ModelFromOutsideText,
+            T0,
+        );
+        assert!(id.is_some());
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        // The scout's `know` op is stored the same way.
+        let ops = DoppelOps {
+            ops: vec![DoppelOp {
+                op: "know".into(),
+                kind: Some("url".into()),
+                note: Some("Runs at https://shop.example".into()),
+                ..DoppelOp::default()
+            }],
+            ..DoppelOps::default()
+        };
+        let limits = LedgerLimits {
+            outside_input: true,
+            ..LedgerLimits::default()
+        };
+        assert_eq!(l.apply_ops(&ops, limits, T0).knowledge, 1);
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+    }
+
+    #[test]
+    fn a_deploy_fact_from_the_project_or_before_origins_still_means_production() {
+        for origin in [
+            Origin::Unknown,
+            Origin::ModelFromProject,
+            Origin::ObservedByCode,
+            Origin::DeveloperTyped,
+        ] {
+            let mut l = worked(&[(200, 3)]);
+            l.knowledge
+                .learn("f1".into(), "deploy", "Deployed to Fly.io", origin, T0);
+            assert_eq!(l.tempo(T0), Tempo::Production, "{origin:?}");
+        }
+        // The same fact said again by the project lifts one read outside.
+        let mut l = worked(&[(200, 3)]);
+        let outside = Origin::ModelFromOutsideText;
+        l.knowledge
+            .learn("f1".into(), "deploy", "On Fly.io", outside, T0);
+        l.knowledge.learn(
+            "f2".into(),
+            "deploy",
+            "On Fly.io",
+            Origin::ModelFromProject,
+            T0,
+        );
+        assert_eq!(l.tempo(T0), Tempo::Production);
     }
 
     #[test]

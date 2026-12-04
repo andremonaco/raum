@@ -25,6 +25,7 @@
 use std::time::Duration;
 
 use raum_core::AgentKind;
+use raum_core::provenance::{Deliveries, PromptAuthor};
 use raum_core::review::{append_opencode_prompt, submit_opencode_tui_prompt};
 use raum_tmux::{PanePrompt, TmuxManager};
 
@@ -43,6 +44,29 @@ const PASTE_SETTLE: Duration = Duration::from_millis(250);
 /// are drawn at the bottom; looking only there keeps a numbered list in the
 /// conversation above from reading as one.
 pub(crate) const DIALOG_SCAN_LINES: usize = 16;
+
+/// Record that raum is about to put `text` into `session_id` as `author`,
+/// before it does (`raum_core::provenance`), so the prompt it becomes is not
+/// taken for the developer's typing. A failed write is logged and the
+/// delivery goes ahead: the prompt is then of unknown origin.
+pub(crate) fn record_delivery(
+    deliveries: &Deliveries,
+    session_id: &str,
+    author: PromptAuthor,
+    text: &str,
+) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    if let Err(e) = deliveries.expect(session_id, author, text, now_ms) {
+        tracing::warn!(
+            session_id,
+            author = author.as_str(),
+            error = %e,
+            "could not record a delivery; its prompt will be of unknown origin"
+        );
+    }
+}
 
 /// A short token unique to one delivery, e.g. `raum-msg-3fa91c`.
 pub(crate) fn delivery_tag() -> String {

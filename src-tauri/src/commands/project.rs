@@ -767,6 +767,7 @@ mod tests {
                 topic: "deploy".into(),
                 text: "Deploys from main".into(),
                 at_ms: now,
+                ..KnownFact::default()
             });
             ledger.lessons.push(Lesson {
                 id: "l1".into(),

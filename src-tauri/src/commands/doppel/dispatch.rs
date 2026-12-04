@@ -486,6 +486,7 @@ async fn start_fix<R: Runtime>(
         Some(created.path.clone()),
         job.harness,
         Some(job.prompt),
+        raum_core::provenance::PromptAuthor::Doppel,
         job.model,
         added,
     )

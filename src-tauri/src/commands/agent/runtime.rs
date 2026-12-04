@@ -17,6 +17,7 @@ use raum_core::harness::{
     NotificationKind, Reliability, classify_notification_event, decode_payload,
 };
 use raum_core::paths;
+use raum_core::provenance::{Deliveries, prompt_digest};
 use raum_hooks::HookEvent;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -165,6 +166,21 @@ fn pane_turn_is_over(tmux: &raum_tmux::TmuxManager, pane: &str) -> bool {
         }
     }
     false
+}
+
+/// Who wrote a submitted prompt: the author of the delivery record raum
+/// wrote for it, when one matches (and is used up); otherwise what the
+/// state machine decided from the developer's Enter and the text's shape.
+pub(super) fn settle_prompt_author(
+    deliveries: &Deliveries,
+    update: &mut PromptUpdated,
+    digest: &str,
+) {
+    if let Some(author) =
+        deliveries.take(update.session_id.as_str(), digest, update.submitted_at_ms)
+    {
+        update.author = author;
+    }
 }
 
 /// A turn end raum cannot tie to the pane's thread counts only while the
@@ -369,7 +385,8 @@ pub async fn drive_event_socket<R: Runtime>(
         // type-complexity budget).
         struct Drained {
             changes: Vec<AgentStateChanged>,
-            prompt_update: Option<PromptUpdated>,
+            /// The prompt and the digest of its full text.
+            prompt_update: Option<(PromptUpdated, String)>,
             harness_session_id: Option<(String, String)>,
             /// Working directory the hook reported for the session itself
             /// (see `hook_session_cwd`).
@@ -462,7 +479,12 @@ pub async fn drive_event_socket<R: Runtime>(
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis() as u64);
-                        registry.record_user_prompt(sid, text, now_ms)
+                        // Of the full text: what raum recorded before it
+                        // delivered was not cut either.
+                        let digest = prompt_digest(&text);
+                        registry
+                            .record_user_prompt(sid, text, now_ms)
+                            .map(|update| (update, digest))
                     })
             } else {
                 None
@@ -520,7 +542,9 @@ pub async fn drive_event_socket<R: Runtime>(
             // behind; the `ensure_bridge_running` task logs the lag.
             let _ = bus.tx.send(change);
         }
-        if let Some(update) = prompt_update {
+        if let Some((mut update, digest)) = prompt_update {
+            // A readdir of a few small files, never under the registry lock.
+            settle_prompt_author(&state.deliveries, &mut update, &digest);
             let _ = bus.prompt_tx.send(update);
         }
 

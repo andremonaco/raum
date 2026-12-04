@@ -548,3 +548,67 @@ mod unbridged_session_tests {
         );
     }
 }
+
+mod spawn_tests {
+    use raum_core::provenance::{Deliveries, PromptAuthor, prompt_digest};
+
+    use super::super::entry::SpawnArgs;
+    use super::super::spawn::record_initial_prompt;
+
+    /// The prompt a pane starts with is recorded for its session before the
+    /// harness can submit it: doppel's when the frontend says so, raum's
+    /// otherwise. The frontend cannot make it the developer's.
+    #[test]
+    fn an_initial_prompt_is_recorded_before_the_harness_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let deliveries = Deliveries::new(dir.path());
+        let brief = "Fix the flaky test.\n\n(doppel:ab12cd)";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap());
+        let cases = [
+            ("raum-codex-1", Some("doppel"), PromptAuthor::Doppel),
+            ("raum-codex-2", None, PromptAuthor::Raum),
+            ("raum-codex-3", Some("typed"), PromptAuthor::Raum),
+            ("raum-codex-4", Some("unknown"), PromptAuthor::Raum),
+        ];
+        for (session, author, expected) in cases {
+            // As the frontend sends it.
+            let args: SpawnArgs = serde_json::from_value(serde_json::json!({
+                "project_slug": "p",
+                "worktree_id": null,
+                "kind": "codex",
+                "cwd": null,
+                "cols": null,
+                "rows": null,
+                "initial_prompt": brief,
+                "prompt_author": author,
+            }))
+            .unwrap();
+            record_initial_prompt(
+                &deliveries,
+                session,
+                args.initial_prompt.as_deref(),
+                args.prompt_author,
+            );
+            assert_eq!(
+                deliveries.take(session, &prompt_digest(brief), now + 1_000),
+                Some(expected),
+                "{session}"
+            );
+        }
+        // A blank prompt records nothing.
+        record_initial_prompt(&deliveries, "raum-codex-5", Some("  "), None);
+        assert_eq!(
+            deliveries.take("raum-codex-5", &prompt_digest("  "), now),
+            None
+        );
+        // An old frontend that sends no author still spawns.
+        let old: SpawnArgs = serde_json::from_value(serde_json::json!({
+            "project_slug": "p", "worktree_id": null, "kind": "codex",
+            "cwd": null, "cols": null, "rows": null,
+        }))
+        .unwrap();
+        assert_eq!(old.prompt_author, None);
+    }
+}

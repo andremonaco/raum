@@ -357,9 +357,29 @@ describe("terminalSurfaceProjection", () => {
         false,
       );
       expect(sameSurfaceDescriptor(base(), { ...base(), initialPrompt: "review" })).toBe(false);
+      expect(sameSurfaceDescriptor(base(), { ...base(), promptAuthor: "doppel" })).toBe(false);
       expect(sameSurfaceDescriptor(base(), { ...base(), modelOverride: { model: "opus" } })).toBe(
         false,
       );
+    });
+
+    it("carries who wrote a tab's initial prompt next to it", () => {
+      const launched = cell("alpha", "alpha", {
+        tabs: [{ id: "tab-alpha", initialPrompt: "Fix it.", promptAuthor: "doppel" }],
+      });
+      const [surface] = projectTerminalSurfaces({
+        cells: [launched],
+        activeRectMap: new Map([["alpha", rect("alpha")]]),
+        minimizedPaneIds: new Set(),
+        crossProjectMode: null,
+        projectedSessionIds: [],
+        projectedRectMap: new Map(),
+        terminalById: {},
+        maximizedPaneId: null,
+      });
+      expect(surface.initialPrompt).toBe("Fix it.");
+      expect(surface.promptAuthor).toBe("doppel");
+      expect(base().promptAuthor).toBeUndefined();
     });
 
     it("notices visibility and maximize changes", () => {

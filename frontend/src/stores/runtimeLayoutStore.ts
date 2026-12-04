@@ -62,6 +62,11 @@ export const LAYOUT_UNIT = 10000;
  *  with `"empty"` reserved as a UI-only placeholder that is never persisted. */
 export type CellKind = AgentKind | "empty";
 
+/** Who wrote a pane's initial prompt, as `terminal_spawn` takes it: doppel's
+ *  launch prompt, or text raum composed (the default). The backend records
+ *  it before the harness starts; it never makes a prompt the developer's. */
+export type PromptAuthor = "doppel" | "raum";
+
 // ---- persistence types (mirror raum-core ActiveLayoutState) ---------------
 
 export interface ActiveLayoutTab {
@@ -129,6 +134,10 @@ export interface CellTab {
    *  to `terminal_spawn` as `initial_prompt`. Cleared after the first
    *  successful spawn so reattach paths don't see it. Not persisted. */
   initialPrompt?: string;
+  /** Who wrote `initialPrompt`, forwarded as `prompt_author`: `doppel` for a
+   *  card's launch; absent means raum (a commit or review brief). Cleared with
+   *  it. Not persisted. */
+  promptAuthor?: PromptAuthor;
   /** Cross-harness review: when set, the next successful spawn for this tab
    *  will record a review link with the given session id (= the reviewed
    *  session) and clear this field. Not persisted. */
@@ -1586,6 +1595,7 @@ export function clearTabReviewPending(cellId: string, tabId: string): void {
   if (!tab.initialPrompt && !tab.pendingReviewOf && !tab.modelOverride) return;
   setRuntimeLayoutStore("panes", cellId, "tabs", tabIdx, {
     initialPrompt: undefined,
+    promptAuthor: undefined,
     pendingReviewOf: undefined,
     modelOverride: undefined,
   });

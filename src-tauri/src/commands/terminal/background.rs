@@ -25,6 +25,7 @@ use raum_core::AgentKind;
 use raum_core::harness::{
     ModelOverride, harness_launch_command_with_prompt_and_override, parse_opencode_port_arg,
 };
+use raum_core::provenance::PromptAuthor;
 use raum_core::review::inject_opencode_brief;
 use raum_tmux::TmuxManager;
 use tauri::{AppHandle, Manager, Runtime};
@@ -93,13 +94,16 @@ pub(crate) struct BackgroundLaunch {
 /// Start `kind` in `worktree_id` (or the project root) with `initial_prompt`,
 /// in the background. `added_flags` go after the user's own `extra_flags` for
 /// this one session (doppel narrows a fix session's permissions this way);
-/// `None` = the user's flags only.
+/// `None` = the user's flags only. `prompt_author` is who wrote
+/// `initial_prompt`; it is recorded before the harness starts.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_background<R: Runtime>(
     app: AppHandle<R>,
     project_slug: String,
     worktree_id: Option<String>,
     kind: AgentKind,
     initial_prompt: Option<String>,
+    prompt_author: PromptAuthor,
     model_override: Option<ModelOverride>,
     added_flags: Option<String>,
 ) -> Result<BackgroundLaunch, String> {
@@ -110,6 +114,14 @@ pub(crate) async fn spawn_background<R: Runtime>(
     let state: tauri::State<'_, AppHandleState> = app.state();
     let tmux: Arc<TmuxManager> = state.tmux.clone();
     let session_id = generate_session_id(kind);
+    if let Some(prompt) = initial_prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+        crate::prompt_delivery::record_delivery(
+            &state.deliveries,
+            &session_id,
+            prompt_author,
+            prompt,
+        );
+    }
     let lifecycle = state.session_lifecycle.lock(&session_id);
     let _launch_guard = lifecycle.lock().await;
     let project_dir = resolve_project_dir(&state, Some(&project_slug), worktree_id.as_deref());

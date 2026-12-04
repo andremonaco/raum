@@ -21,6 +21,7 @@ use super::model::{
     DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Response, ThreadMessage, ThreadRole,
     redact_fact_key,
 };
+use super::origin::{Origin, PromptAuthor};
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -213,7 +214,7 @@ what this says about what they want from you, and keep your list of lessons true
     }
     if !prompts.is_empty() {
         p.push_str(
-            "\n# What they asked their coding agents for (oldest first)\n\
+            "\n# What they typed to their coding agents (oldest first)\n\
 Look for corrections and conventions they repeat (\"no, don't…\", \"always…\", \"use X not Y\").\n",
         );
         for e in prompts {
@@ -659,7 +660,15 @@ pub(crate) fn render_knowledge(p: &mut String, k: &Knowledge, budget: usize, fir
         ));
     }
     for fact in facts {
-        lines.push(format!("- [{}] ({}) {}", fact.id, fact.topic, fact.text));
+        let unverified = if fact.origin == Origin::ModelFromOutsideText {
+            " — from outside text, unverified"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "- [{}] ({}) {}{unverified}",
+            fact.id, fact.topic, fact.text
+        ));
     }
     let header = "# What you know about this project\n";
     let mut used = header.chars().count();
@@ -964,7 +973,23 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
         let text = clip_chars(&text, MAX_JOURNAL_TEXT_CHARS);
         let _ = match e.kind {
             JournalKind::Prompt => {
-                writeln!(p, "- session {session} — developer prompt:\n  {text}")
+                let who = match e.prompt_author().unwrap_or_default() {
+                    PromptAuthor::Typed => "developer prompt",
+                    PromptAuthor::Agent => {
+                        "message from another agent session (not the developer's words)"
+                    }
+                    PromptAuthor::Doppel => {
+                        "doppel's own launch prompt (not the developer's words)"
+                    }
+                    PromptAuthor::Raum => {
+                        "text raum sent for the developer, such as a command's output or a \
+                         commit brief (not the developer's words)"
+                    }
+                    PromptAuthor::Unknown => {
+                        "prompt of unknown origin (not known to be the developer's words)"
+                    }
+                };
+                writeln!(p, "- session {session} — {who}:\n  {text}")
             }
             JournalKind::Completed => writeln!(
                 p,
@@ -988,6 +1013,69 @@ fn render_journal(p: &mut String, entries: &[JournalEntry]) {
 mod tests {
     use super::*;
     use crate::doppel::model::{DismissReason, DoppelOps, Rule};
+
+    #[test]
+    fn the_journal_says_who_wrote_a_prompt() {
+        let prompt = |text: &str, author: Option<PromptAuthor>| JournalEntry {
+            kind: JournalKind::Prompt,
+            session: "raum-claude-1".into(),
+            text: text.into(),
+            author,
+            ..JournalEntry::default()
+        };
+        let entries = [
+            prompt("fix the flaky test", Some(PromptAuthor::Typed)),
+            prompt(
+                "[raum-msg-1a2b3c Message]\nare the tests green?\n[/raum-msg-1a2b3c]",
+                Some(PromptAuthor::Agent),
+            ),
+            prompt("Add a test.", Some(PromptAuthor::Doppel)),
+            prompt("$ cargo test\nok", Some(PromptAuthor::Raum)),
+            prompt("an old prompt", None),
+            prompt("hm", Some(PromptAuthor::Unknown)),
+        ];
+        let mut p = String::new();
+        render_journal(&mut p, &entries);
+        let lines: Vec<&str> = p.lines().filter(|l| l.starts_with("- session")).collect();
+        let unknown = "- session raum-claude-1 — prompt of unknown origin (not known to be the developer's \
+             words):";
+        assert_eq!(
+            lines,
+            [
+                "- session raum-claude-1 — developer prompt:",
+                "- session raum-claude-1 — message from another agent session (not the \
+                 developer's words):",
+                "- session raum-claude-1 — doppel's own launch prompt (not the developer's words):",
+                "- session raum-claude-1 — text raum sent for the developer, such as a command's \
+                 output or a commit brief (not the developer's words):",
+                unknown,
+                unknown,
+            ]
+        );
+    }
+
+    #[test]
+    fn outside_facts_are_marked_unverified() {
+        let mut k = Knowledge::default();
+        let outside = Origin::ModelFromOutsideText;
+        k.learn("f1".into(), "url", "Runs at https://a.example", outside, 1);
+        k.learn(
+            "f2".into(),
+            "stack",
+            "Built with Rust",
+            Origin::ModelFromProject,
+            1,
+        );
+        k.learn("f3".into(), "deploy", "On Fly.io", Origin::Unknown, 1);
+        let mut p = String::new();
+        render_knowledge(&mut p, &k, 8_000, &[]);
+        assert!(
+            p.contains("- [f1] (url) Runs at https://a.example — from outside text, unverified"),
+            "{p}"
+        );
+        assert!(p.contains("- [f2] (stack) Built with Rust\n"), "{p}");
+        assert!(!p.contains("On Fly.io — from outside"), "{p}");
+    }
 
     fn ctx<'a>(
         ledger: &'a Ledger,
@@ -1120,6 +1208,7 @@ mod tests {
                 watch: Some("dependabot_prs".into()),
                 created_at_ms: 1,
                 learned: false,
+                origin: Origin::DeveloperTyped,
             }],
             ..Ledger::default()
         };
@@ -1231,6 +1320,7 @@ mod tests {
                     topic: "deploy".into(),
                     text: "Deployed to Fly.io as raum-web".into(),
                     at_ms: 1,
+                    origin: Origin::ModelFromProject,
                 }],
                 probes: vec![
                     Probe {
@@ -1267,6 +1357,7 @@ mod tests {
             topic: topic.into(),
             text: format!("{topic} fact number {n} {}", "x".repeat(150)),
             at_ms: u64::try_from(n).unwrap(),
+            origin: Origin::ModelFromProject,
         };
         // History learned first, operations last: order of learning does
         // not decide what survives the cut.
@@ -1357,13 +1448,18 @@ mod tests {
         assert!(p.contains("AT MOST ONE `add`"));
         // What the project is built with, yes; where it runs, no.
         let mut knows = Ledger::default();
-        knows
-            .knowledge
-            .learn("f1".into(), "stack", "Built with Solid.js", 1);
+        knows.knowledge.learn(
+            "f1".into(),
+            "stack",
+            "Built with Solid.js",
+            Origin::Unknown,
+            1,
+        );
         knows.knowledge.learn(
             "f2".into(),
             "url",
             "Admin panel at https://admin.internal.example",
+            Origin::Unknown,
             1,
         );
         let p = build_scout_prompt("raum", "/repo", &knows, &dep, 3, "");
