@@ -1922,6 +1922,7 @@ It is about the card [ab12cd] Fix the flaky parser test.\n"
                     } else {
                         format!("Bump serde to 1.0.{n}")
                     },
+                    ..FactState::default()
                 },
             );
         }
