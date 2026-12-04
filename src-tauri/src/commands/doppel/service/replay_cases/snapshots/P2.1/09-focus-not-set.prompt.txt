@@ -1,0 +1,57 @@
+# Project
+acme-api — {{root}}
+
+
+# What happened since your last look (oldest first)
+- session acme-claude-4 — developer prompt:
+  add proration to billing invoices
+- session acme-claude-5 — developer prompt:
+  write tests for billing proration
+- session acme-codex-6 — agent finished; its final message:
+  Reviewed the billing proration diff: the rounding matches the spec. No changes needed.
+- watch `security_alerts` reports [security_alerts:17]:
+  Dependabot alert #17 (low): prismjs 1.29.0 in devDependencies (docs site only), DOM clobbering; fixed in 1.30.0.
+# Ledger (what nobody is handling)
+(empty)
+
+# Sessions working now (their work is ALREADY COVERED — do not propose it)
+- acme-claude-4 [claude] working in {{root}}
+  task: add proration to billing invoices
+- acme-claude-5 [claude] working in billing-tests
+  task: write tests for billing proration
+# Sessions at rest (finished, errored or idle — their last task is NOT covered)
+- acme-codex-6 [codex] finished its last turn in {{root}}
+  task: review the billing proration diff
+
+# Git
+## worktrees
+{{root}}  4f1c2ab [main]
+
+## status (project root)
+## main...origin/main
+
+## recent commits (all branches)
+4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents
+9a0e7d3 5 hours ago  feat: export invoices as CSV
+
+# Your job
+Return `reply` and `ops`. Allowed `op` values:
+- `add` — a NEW thing nobody is handling. Needs `title` (imperative, under 70 chars), `why` (one or two sentences: why it matters now), `kind` (`loose_end` = an agent said it skipped or did not verify something, or the developer said "later"; `gap` = a test, doc, migration or cleanup missing next to a change; `risk` = a vulnerability, a failing check, something likely to break; `next` = an obvious next step or improvement nobody started), `evidence` (1-3 concrete pointers: `path:line`, a commit, a URL, an advisory id, or a short verbatim quote), `prompt` (a self-contained instruction a coding agent could execute), `watch` (the watch name when it comes from a watch report, else null), `sources` (the `[key]`s of the watch reports it covers, else null) and, if it belongs to one worktree, `worktree` (its path).
+- `claim` — an open item that a session under "Sessions working now" is clearly already working on. Needs `id` and `session`.
+- `resolve` — an item that is verifiably handled. Needs `id` and `note` (what you checked: a file and line, a commit, or the watch report that shows it is over). Refused while its watch still reports it or its fix's pull request is open.
+- `reopen` — a LANDED item whose session finished without actually handling it. Needs `id`, `note`.
+- `retire` — an item that no longer makes sense. Needs `id`, `note`.
+- `know` — something durable you just learned about how this project is built, shipped or run (where it is deployed, the app or cluster name, the command that deploys it, a health URL, which services it depends on). Needs `note` (one factual sentence) and `kind` (`deploy`, `command`, `service`, `url`, `environment` or `note`). Only facts that will still be true next month; never secrets.
+- `forget` — a known fact that turned out wrong. Needs `id`. Only facts: checks and facts the developer added stay.
+- `probe` — one READ-ONLY command you would like to run on every heartbeat to observe the running system (for example `fly status -a <app>`, `kubectl get pods -n <ns>`, `curl -fsS -m 5 https://<host>/healthz`). Needs `prompt` (the exact command: one program, no pipes, no shell syntax, nothing that writes, deploys, streams, reads log lines or prints secrets) and `note` (what it tells you). Only propose a probe for infrastructure you KNOW this project uses.
+- `escalate` — hand an OPEN item to a stronger agent. Needs `id` and `mode` (`research`). You may also set `mode` directly on an `add`. `research` = a read-only investigation whose report is attached to the item. It is for DIAGNOSING something that is broken — a failing deployment or check, an error in production, a vulnerability that may be reachable — not for looking things up or exploring ideas (cheap scouts do that). Stronger agents are expensive: at most one escalation per look, and only for something that matters.
+Set every field you do not use to null.
+
+Rules:
+1. Never add something a session under "Sessions working now" is working on or was just asked to do. That work is covered. A session at rest covers nothing.
+2. Never add something that resembles a closed item or that a standing instruction rules out.
+3. An `add` must be specific to THIS repository and backed by evidence above or found by reading the repository with your read-only tools (use them sparingly). No generic advice ("add more tests", "improve docs").
+4. At most 5 items may be live; there are 0 now. Add at most 2, and only when each is worth the developer's attention today. Whether it interrupts them is raum's decision, not yours. Group related reports (several alerts in one package, several Dependabot PRs) into ONE item.
+5. Every LANDED item needs a verdict from you: `resolve` or `reopen`.
+6. When a watch reports something is no longer the case, `resolve` the item it belonged to.
+7. Nobody asked you anything: set `reply` to null. If nothing qualifies, return {"reply": null, "ops": []}. That is the normal answer.
