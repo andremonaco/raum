@@ -1136,8 +1136,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 - doppel does not use MCP servers or other connections configured in your
   harness; it observes through CLIs on your `PATH`.
-- Codex files its sessions by date, not by project: a study opens the 400
-  newest to find the project's, so older Codex sessions may be missed.
+- Codex files its sessions by date, not by project: a study opens the 5 000
+  newest to find the project's, so much older Codex sessions may be missed.
   OpenCode sessions are read from OpenCode 1.x's database; without one a
   study reads none.
 - On OpenCode `grep` can still search a credential file that is not
