@@ -457,7 +457,8 @@ impl DoppelService {
         let mut changed = f(&mut ledger, now) || ticked;
         changed |= ledger.stamp_closures();
         let learned = ledger.learn(now);
-        changed |= !learned.is_empty() || ledger.memory != memory_before;
+        let unlearned = ledger.unlearn(now);
+        changed |= !learned.is_empty() || !unlearned.is_empty() || ledger.memory != memory_before;
         if changed {
             if let Err(e) = self.store.save_ledger(slug, &ledger) {
                 warn!(error = %e, project = slug, "doppel: ledger save failed");
@@ -469,6 +470,12 @@ impl DoppelService {
         for rule in learned {
             info!(project = slug, rule = %rule.text, "doppel: learned to stop raising a category");
             if let Err(e) = self.store.append_thread(slug, learned_notice(&rule, now)) {
+                warn!(error = %e, project = slug, "doppel: thread append failed");
+            }
+        }
+        for rule in unlearned {
+            info!(project = slug, rule = %rule.text, "doppel: raising a category again");
+            if let Err(e) = self.store.append_thread(slug, unlearned_notice(&rule, now)) {
                 warn!(error = %e, project = slug, "doppel: thread append failed");
             }
         }
@@ -580,6 +587,7 @@ impl DoppelService {
         let mut effects = f(&mut ledger, now);
         ledger.stamp_closures();
         let learned = ledger.learn(now);
+        let unlearned = ledger.unlearn(now);
         for (ord, e) in effects.iter_mut().enumerate() {
             e.message_seq = message_seq;
             e.ord = u32::try_from(ord).unwrap_or(u32::MAX);
@@ -587,10 +595,16 @@ impl DoppelService {
             e.updated_at_ms = now;
         }
         let mut receipts = rows(&effects);
-        receipts.extend(learned.iter().map(|rule| ReceiptRow {
-            message: learned_notice(rule, now),
-            ords: Vec::new(),
-        }));
+        receipts.extend(
+            learned
+                .iter()
+                .map(|rule| learned_notice(rule, now))
+                .chain(unlearned.iter().map(|rule| unlearned_notice(rule, now)))
+                .map(|message| ReceiptRow {
+                    message,
+                    ords: Vec::new(),
+                }),
+        );
         let changed = ledger != before;
         match self.store.commit_turn(
             slug,
@@ -1503,21 +1517,20 @@ impl DoppelService {
         let observer = observer_harness(app, slug, cfg);
         let merge_policy = dependabot_policy(cfg, &before);
         let merging = merge_policy != DependabotMerge::Off;
-        let muted = |w: &str| {
-            if w == WATCH_DEPENDABOT_PRS && merging {
-                // Needed for merging even when it is not being flagged.
-                return false;
-            }
-            before.is_muted(w) || cfg.is_muted(w) || !tempo.runs(w)
-        };
+        let muted = |w: &str| !collects(&before, cfg, tempo, merging, w);
         let watching = self.begin_activity(app, slug, ActivityKind::Watching, None, None, !manual);
         let mut report = watch::collect(root, muted).await;
         // The user's own watches run whatever the tempo; a mute stops them,
-        // whether in the settings or a standing instruction.
+        // whether in the settings or a standing instruction of theirs. One
+        // doppel learned only keeps what they report out of the journal.
         let mut custom = cfg.clone();
-        custom
-            .muted
-            .extend(before.rules.iter().filter_map(|r| r.watch.clone()));
+        custom.muted.extend(
+            before
+                .rules
+                .iter()
+                .filter(|r| !r.learned)
+                .filter_map(|r| r.watch.clone()),
+        );
         watch::collect_custom(root, &custom, &self.sources_path(slug), &mut report).await;
         report.redact();
 
@@ -1565,16 +1578,21 @@ impl DoppelService {
                 && can_wait_runs
                 && cfg.ideas_days > 0
                 && cfg.research == Autonomy::Auto
-                && !ledger.is_muted(WATCH_IDEAS)
-                && !cfg.is_muted(WATCH_IDEAS)
+                && generates(ledger, cfg, WATCH_IDEAS)
                 && now.saturating_sub(ledger.last_ideas_ms) >= u64::from(cfg.ideas_days) * DAY_MS;
             if ideas_due {
                 ledger.last_ideas_ms = now;
             }
             true
         });
-        // Standing facts that are new or changed, and one-off reports.
-        for fact in fresh.iter().chain(&report.events) {
+        // Standing facts that are new or changed, and one-off reports. A
+        // watch doppel stopped raising by itself is kept current but not
+        // journalled: no look, no cost.
+        for fact in fresh
+            .iter()
+            .chain(&report.events)
+            .filter(|f| journals(&before, &f.watch))
+        {
             self.append_journal(
                 slug,
                 JournalEntry {
@@ -1589,7 +1607,10 @@ impl DoppelService {
                 },
             );
         }
-        for key in &cleared {
+        for key in cleared
+            .iter()
+            .filter(|key| journals(&before, key.split(':').next().unwrap_or_default()))
+        {
             self.append_journal(
                 slug,
                 JournalEntry {
@@ -1798,6 +1819,7 @@ impl DoppelService {
         if scheduled
             && tempo.scout_batch() > 0
             && cfg.daily_scout_cap > 0
+            && generates(&before, cfg, WATCH_DEPENDENCIES)
             && !muted(WATCH_DEPENDENCIES)
             && self
                 .pace(&app.state::<AppHandleState>(), cfg, observer)
@@ -4560,10 +4582,24 @@ fn learned_notice(rule: &raum_core::doppel::Rule, now: u64) -> ThreadMessage {
         at_ms: now,
         role: ThreadRole::Doppel,
         text: format!(
-            "{} I'll leave that alone from now on. Remove the instruction under \
-             \"Standing instructions\" if you want it back.",
+            "{} I'll leave that alone for a month. Tell me if you want them back.",
             rule.text
         ),
+        ..ThreadMessage::default()
+    }
+}
+
+/// The thread line doppel posts when the developer acted in a category it
+/// had stopped raising, so it raises it again.
+fn unlearned_notice(rule: &raum_core::doppel::Rule, now: u64) -> ThreadMessage {
+    let label = rule.watch.as_deref().map_or_else(
+        || "these".to_string(),
+        raum_core::doppel::sources::source_label,
+    );
+    ThreadMessage {
+        at_ms: now,
+        role: ThreadRole::Doppel,
+        text: format!("You acted on {label} again, so I'll raise them again."),
         ..ThreadMessage::default()
     }
 }
@@ -4816,14 +4852,34 @@ fn fix_pr_line(
     }
 }
 
+/// Whether a heartbeat collects `watch`. What the developer switched off
+/// (here or in the settings) and what the tempo rests is not polled; a
+/// watch doppel only stopped raising itself still is, so its facts stay
+/// current for when the mute ends and for the chat. Dependabot pull
+/// requests are collected while doppel merges them, flagged or not.
+fn collects(before: &Ledger, cfg: &DoppelConfig, tempo: Tempo, merging: bool, watch: &str) -> bool {
+    if watch == WATCH_DEPENDABOT_PRS && merging {
+        return true;
+    }
+    !before.switched_off(watch) && !cfg.is_muted(watch) && tempo.runs(watch)
+}
+
+/// Whether what `watch` reports goes into the journal, where a look sees
+/// it. Not while doppel has stopped raising it by itself.
+fn journals(before: &Ledger, watch: &str) -> bool {
+    !before.is_muted(watch) || before.switched_off(watch)
+}
+
+/// Whether doppel spends runs producing reports for `watch` (ideas,
+/// dependency scouts): not under any mute, learned or the developer's.
+fn generates(ledger: &Ledger, cfg: &DoppelConfig, watch: &str) -> bool {
+    !ledger.is_muted(watch) && !cfg.is_muted(watch)
+}
+
 /// The harness doppel's own runs use in this project.
 fn dependabot_policy(cfg: &DoppelConfig, ledger: &Ledger) -> DependabotMerge {
     // Only the user's own mute revokes explicit consent to merge.
-    let muted = cfg.is_muted(WATCH_DEPENDABOT_PRS)
-        || ledger
-            .rules
-            .iter()
-            .any(|rule| !rule.learned && rule.watch.as_deref() == Some(WATCH_DEPENDABOT_PRS));
+    let muted = cfg.is_muted(WATCH_DEPENDABOT_PRS) || ledger.switched_off(WATCH_DEPENDABOT_PRS);
     if !cfg.enabled || cfg.paused || ledger.paused || muted {
         DependabotMerge::Off
     } else {
@@ -6904,6 +6960,133 @@ mod tests {
         );
     }
 
+    /// A rule on `watch`, the developer's or one doppel learned.
+    fn mute(watch: &str, learned: bool) -> raum_core::doppel::Rule {
+        raum_core::doppel::Rule {
+            id: format!("{watch}1"),
+            text: format!("no {watch}"),
+            watch: Some(watch.into()),
+            created_at_ms: 1,
+            learned,
+            origin: raum_core::doppel::origin::Origin::DeveloperTyped,
+        }
+    }
+
+    #[test]
+    fn a_watch_doppel_stopped_raising_is_still_collected_but_not_journalled() {
+        use raum_core::doppel::{WATCH_CI, WATCH_DEPLOYMENTS, WATCH_ISSUES, WATCH_PULL_REQUESTS};
+        let ledger = Ledger {
+            rules: vec![mute(WATCH_ISSUES, true), mute(WATCH_CI, false)],
+            ..Ledger::default()
+        };
+        let mut cfg = DoppelConfig::default();
+        cfg.muted.push(WATCH_DEPLOYMENTS.into());
+        let collects = |watch, tempo, merging| collects(&ledger, &cfg, tempo, merging, watch);
+        // Learned: polled, kept current, kept out of the journal.
+        assert!(collects(WATCH_ISSUES, Tempo::Active, false));
+        assert!(!journals(&ledger, WATCH_ISSUES));
+        // The developer's mute, here or in the settings: not polled at all.
+        assert!(!collects(WATCH_CI, Tempo::Active, false));
+        assert!(!collects(WATCH_DEPLOYMENTS, Tempo::Active, false));
+        // Nothing muted: polled and journalled, as the tempo allows.
+        assert!(collects(WATCH_PULL_REQUESTS, Tempo::Quiet, false));
+        assert!(
+            !collects(WATCH_ISSUES, Tempo::Quiet, false),
+            "the tempo still rests it"
+        );
+        assert!(journals(&ledger, WATCH_PULL_REQUESTS));
+        assert!(journals(&ledger, WATCH_CI));
+        // Dependabot pull requests are read while doppel merges them.
+        let off = Ledger {
+            rules: vec![mute(WATCH_DEPENDABOT_PRS, false)],
+            ..Ledger::default()
+        };
+        assert!(collects_for(&off, &cfg, WATCH_DEPENDABOT_PRS, true));
+        assert!(!collects_for(&off, &cfg, WATCH_DEPENDABOT_PRS, false));
+        // Its learned mute does not revoke the consent to merge; theirs does.
+        let learned = Ledger {
+            rules: vec![mute(WATCH_DEPENDABOT_PRS, true)],
+            ..Ledger::default()
+        };
+        let merging = DoppelConfig {
+            enabled: true,
+            auto_merge_dependabot: DependabotMerge::Patch,
+            ..DoppelConfig::default()
+        };
+        assert_eq!(
+            dependabot_policy(&merging, &learned),
+            DependabotMerge::Patch
+        );
+        assert_eq!(dependabot_policy(&merging, &off), DependabotMerge::Off);
+    }
+
+    fn collects_for(ledger: &Ledger, cfg: &DoppelConfig, watch: &str, merging: bool) -> bool {
+        collects(ledger, cfg, Tempo::Active, merging, watch)
+    }
+
+    #[test]
+    fn scouts_and_ideas_stay_off_under_any_mute() {
+        let cfg = DoppelConfig::default();
+        for watch in [WATCH_IDEAS, WATCH_DEPENDENCIES] {
+            assert!(generates(&Ledger::default(), &cfg, watch));
+            for learned in [true, false] {
+                let ledger = Ledger {
+                    rules: vec![mute(watch, learned)],
+                    ..Ledger::default()
+                };
+                assert!(!generates(&ledger, &cfg, watch), "{watch} {learned}");
+            }
+            let mut muted = DoppelConfig::default();
+            muted.muted.push(watch.into());
+            assert!(!generates(&Ledger::default(), &muted, watch));
+        }
+    }
+
+    #[test]
+    fn acting_in_a_category_doppel_stopped_raising_is_announced() {
+        use raum_core::doppel::{DismissReason, DoppelOp, WATCH_ISSUES};
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let chat = LedgerLimits {
+            max_open: 10,
+            allow_rules: true,
+            ..LedgerLimits::default()
+        };
+        let mut id = String::new();
+        svc.mutate("p", |ledger, now| {
+            ledger.rules.push(raum_core::doppel::Rule {
+                created_at_ms: now.saturating_sub(10),
+                ..mute(WATCH_ISSUES, true)
+            });
+            let ops = DoppelOps {
+                ops: vec![DoppelOp {
+                    op: "add".into(),
+                    title: Some("Issue 4 needs a test".into()),
+                    why: Some("w".into()),
+                    evidence: Some(vec!["README.md:1".into()]),
+                    watch: Some(WATCH_ISSUES.into()),
+                    ..DoppelOp::default()
+                }],
+                ..DoppelOps::default()
+            };
+            let r = ledger.apply_ops(&ops, chat, now);
+            id = r.added_ids[0].clone();
+            r.changed()
+        });
+        assert!(svc.ledger("p").is_muted(WATCH_ISSUES));
+        assert!(svc.thread("p", 10).is_empty());
+        svc.mutate("p", |ledger, now| {
+            ledger.dismiss(&id, DismissReason::AlreadyDone, now + 1)
+        });
+        assert!(!svc.ledger("p").is_muted(WATCH_ISSUES));
+        let thread = svc.thread("p", 10);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(
+            thread[0].text,
+            "You acted on new issues again, so I'll raise them again."
+        );
+    }
+
     #[test]
     fn learning_is_persisted_and_announced_in_the_thread() {
         use raum_core::doppel::{DismissReason, DoppelOp};
@@ -6944,10 +7127,10 @@ mod tests {
         let thread = svc.thread("p", 10);
         assert_eq!(thread.len(), 1, "said once, not once per mutation");
         assert_eq!(thread[0].role, ThreadRole::Doppel);
-        assert!(
-            thread[0]
-                .text
-                .starts_with("Stopped raising improvement ideas")
+        assert_eq!(
+            thread[0].text,
+            "Stopped raising improvement ideas: the last 3 went unanswered or were dismissed. \
+             I'll leave that alone for a month. Tell me if you want them back."
         );
         // A later, unrelated mutation does not announce it again.
         svc.mutate("p", |ledger, _| {

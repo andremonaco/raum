@@ -474,7 +474,9 @@ impl Ledger {
             None if kind == ItemKind::Next => super::WATCH_IDEAS,
             None => super::WATCH_SESSIONS,
         };
-        if self.is_muted(category) {
+        // A category doppel stopped raising by itself still takes what the
+        // developer asks for in the chat; one they switched off never does.
+        if self.is_muted(category) && (self.switched_off(category) || !limits.allow_rules) {
             return Err(Refusal::SwitchedOff);
         }
         // Capacity last, so nothing is evicted for an add that is then
@@ -771,15 +773,48 @@ impl Ledger {
     }
 
     /// [`Self::remove_rule`]; `NotFound` when there is no such rule.
+    ///
+    /// The one way a rule goes: unrule, expiry and [`Self::unlearn`]. When
+    /// a learned mute ends, what its watch still reports is forgotten too,
+    /// so the next heartbeat journals it afresh and a look judges it. The
+    /// occurrences are not ended: what the developer turned down stays
+    /// turned down.
     pub fn try_remove_rule(&mut self, id: &str, now_ms: u64) -> Result<(), Refusal> {
         let Some(at) = self.rules.iter().position(|r| r.id == id) else {
             return Err(Refusal::NotFound);
         };
         let rule = self.rules.remove(at);
         if let (true, Some(watch)) = (rule.learned, rule.watch) {
+            let prefix = format!("{watch}:");
+            self.facts.retain(|key, _| !key.starts_with(&prefix));
             self.learn_since.insert(watch, now_ms);
         }
         Ok(())
+    }
+
+    /// End every mute doppel taught itself in a category the developer has
+    /// acted on since: they want those reports after all. Returns the rules
+    /// it dropped, so the caller can say so.
+    pub fn unlearn(&mut self, now_ms: u64) -> Vec<Rule> {
+        let wanted: Vec<Rule> = self
+            .rules
+            .iter()
+            .filter(|r| {
+                r.learned
+                    && r.watch.as_deref().is_some_and(|watch| {
+                        self.memory.iter().any(|m| {
+                            m.category == watch
+                                && m.response == Response::Acted
+                                && m.at_ms > r.created_at_ms
+                        })
+                    })
+            })
+            .cloned()
+            .collect();
+        for rule in &wanted {
+            self.remove_rule(&rule.id, now_ms);
+        }
+        wanted
     }
 
     /// Bring the permanent memory up to date with the items, then stop
@@ -867,9 +902,19 @@ impl Ledger {
         (count(Response::Acted), count(Response::Rejected))
     }
 
-    /// A standing instruction switched this watch off.
+    /// A standing instruction switched this watch off, the developer's or
+    /// one doppel learned: nothing is raised from it, and nothing paid
+    /// (ideas, scouts) runs for it.
     pub fn is_muted(&self, watch: &str) -> bool {
         self.rules.iter().any(|r| r.watch.as_deref() == Some(watch))
+    }
+
+    /// The developer switched this watch off: it is not even collected. A
+    /// mute doppel learned is not this (see [`Self::is_muted`]).
+    pub fn switched_off(&self, watch: &str) -> bool {
+        self.rules
+            .iter()
+            .any(|r| !r.learned && r.watch.as_deref() == Some(watch))
     }
 
     /// Fold one heartbeat's facts into the ledger. `collected` names the
@@ -2832,6 +2877,150 @@ mod tests {
         assert!(!l.is_muted("ideas"));
         assert!(l.learn(21).is_empty(), "the old rejections no longer count");
         assert_eq!(l.responses("ideas", 21), (0, 0));
+    }
+
+    /// A ledger where doppel stopped raising `issues` by itself at 11:
+    /// three of its reports (`issues:1..3`, still reported) turned down.
+    fn learned_issues_mute() -> (Ledger, Rule) {
+        let mut l = Ledger::default();
+        let big = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        let facts: Vec<Fact> = (1..=3)
+            .map(|n| fact(&format!("issues:{n}"), &format!("Issue {n}")))
+            .chain([fact("ci:build", "red")])
+            .collect();
+        l.reconcile_facts(&["issues", "ci"], &facts, 1);
+        for n in 1..=3 {
+            l.apply_ops(
+                &one(sourced(
+                    &format!("Issue {n}"),
+                    "issues",
+                    &format!("issues:{n}"),
+                )),
+                big,
+                n,
+            );
+        }
+        let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
+        for id in &ids {
+            assert!(l.dismiss(id, DismissReason::NotWanted, 10));
+        }
+        let learned = l.learn(11);
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].watch.as_deref(), Some("issues"));
+        (l, learned[0].clone())
+    }
+
+    #[test]
+    fn a_learned_mute_is_not_switched_off() {
+        let (mut l, _) = learned_issues_mute();
+        assert!(l.is_muted("issues"));
+        assert!(!l.switched_off("issues"), "doppel's conclusion, not theirs");
+        l.add_rule("no more CI", Some("ci"), 12).unwrap();
+        assert!(l.is_muted("ci") && l.switched_off("ci"));
+        // The developer saying it too makes it theirs.
+        l.add_rule("no issues either", Some("issues"), 13).unwrap();
+        assert!(l.switched_off("issues"));
+        assert!(!l.is_muted("deployments") && !l.switched_off("deployments"));
+    }
+
+    #[test]
+    fn acting_on_a_report_in_a_learned_category_brings_it_back() {
+        let (mut l, rule) = learned_issues_mute();
+        // Acted on before the mute: nothing to end.
+        assert!(l.unlearn(12).is_empty());
+        // A card in that category the developer then acts on.
+        let chat = LedgerLimits {
+            max_open: 50,
+            allow_rules: true,
+            ..LedgerLimits::default()
+        };
+        let r = l.apply_ops(&one(sourced("Issue 4", "issues", "issues:4")), chat, 20);
+        let id = r.added_ids[0].clone();
+        assert!(l.dismiss(&id, DismissReason::AlreadyDone, 30));
+        assert!(l.learn(31).is_empty());
+        let dropped = l.unlearn(32);
+        assert_eq!(dropped, vec![rule]);
+        assert!(!l.is_muted("issues"));
+        // Only what happens from now on counts towards learning it again.
+        assert_eq!(l.responses("issues", 33), (0, 0));
+        assert!(l.unlearn(34).is_empty());
+
+        // A developer's own mute is never ended by it.
+        l.add_rule("no issues", Some("issues"), 40).unwrap();
+        l.memory.push(Reported {
+            id: "later1".into(),
+            title: "Issue 6".into(),
+            category: "issues".into(),
+            sources: Vec::new(),
+            response: Response::Acted,
+            at_ms: 45,
+        });
+        assert!(l.unlearn(46).is_empty());
+        assert!(l.switched_off("issues"));
+    }
+
+    #[test]
+    fn removing_a_learned_mute_has_its_reports_judged_afresh() {
+        let (mut l, rule) = learned_issues_mute();
+        assert!(l.facts.contains_key("issues:1"));
+        assert!(l.remove_rule(&rule.id, 20));
+        // What the watch still reports is forgotten, other watches are not.
+        assert!(!l.facts.keys().any(|k| k.starts_with("issues:")));
+        assert!(l.facts.contains_key("ci:build"));
+        // The next heartbeat reports it as new, so a look judges it.
+        let (fresh, cleared) = l.reconcile_facts(
+            &["issues"],
+            &[fact("issues:1", "Issue 1"), fact("issues:2", "Issue 2")],
+            21,
+        );
+        assert_eq!(fresh.len(), 2);
+        assert!(cleared.is_empty());
+        // What the developer turned down stays turned down.
+        let r = l.apply_ops(
+            &one(sourced("Issue 1, again", "issues", "issues:1")),
+            LedgerLimits {
+                max_open: 50,
+                ..LedgerLimits::default()
+            },
+            22,
+        );
+        assert_eq!(r.outcomes[0].result, Err(Refusal::TurnedDown));
+
+        // A developer's own instruction leaves the facts alone.
+        let id = l.add_rule("no more CI", Some("ci"), 23).unwrap();
+        assert!(l.remove_rule(&id, 24));
+        assert!(l.facts.contains_key("ci:build"));
+    }
+
+    #[test]
+    fn a_chat_turn_may_add_past_a_learned_mute_but_not_past_the_developers() {
+        let (mut l, _) = learned_issues_mute();
+        l.add_rule("no more CI", Some("ci"), 12).unwrap();
+        let look = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        let chat = LedgerLimits {
+            allow_rules: true,
+            ..look
+        };
+        let issue = || sourced("Issue 9 needs a test", "issues", "issues:9");
+        let ci = || sourced("The build is red", "ci", "ci:build");
+        assert_eq!(
+            l.apply_ops(&one(issue()), look, 13).outcomes[0].result,
+            Err(Refusal::SwitchedOff)
+        );
+        assert_eq!(
+            l.apply_ops(&one(ci()), chat, 14).outcomes[0].result,
+            Err(Refusal::SwitchedOff)
+        );
+        let r = l.apply_ops(&one(issue()), chat, 15);
+        assert!(r.outcomes[0].result.is_ok());
+        assert_eq!(r.added, 1);
+        assert!(l.is_muted("issues"), "the mute itself stays");
     }
 
     #[test]

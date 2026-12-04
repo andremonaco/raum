@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::knowledge::{Knowledge, KnownFact, ProbeStatus};
 use super::ledger::claim_marker;
 use super::model::{
-    DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, ReplyCertainty, Response,
+    DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, ReplyCertainty, Response, Rule,
     ThreadMessage, ThreadRole, redact_fact_key,
 };
 use super::origin::{Origin, PromptAuthor};
@@ -213,10 +213,20 @@ what this says about what they want from you, and keep your list of lessons true
         let _ = writeln!(p, "- [{}] {} → {how}", m.category, m.title);
     }
 
-    if !ledger.rules.is_empty() {
+    let (learned, theirs) = split_rules(ledger);
+    if !theirs.is_empty() {
         p.push_str("\n# Standing instructions they gave you\n");
-        for rule in &ledger.rules {
+        for rule in theirs {
             let _ = writeln!(p, "- {}", one_line(&redact_text(&rule.text), 240));
+        }
+    }
+    if !learned.is_empty() {
+        p.push_str(
+            "\n# Categories you stopped raising because they went unanswered (your rule, not \
+theirs)\n",
+        );
+        for rule in learned {
+            let _ = writeln!(p, "- {}", muted_label(rule));
         }
     }
     if !said.is_empty() {
@@ -350,12 +360,13 @@ pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
         );
     }
 
-    if !ctx.ledger.rules.is_empty() || !ctx.global_instructions.is_empty() {
+    let (learned, theirs) = split_rules(ctx.ledger);
+    if !theirs.is_empty() || !ctx.global_instructions.is_empty() {
         p.push_str("# Standing instructions from the developer (always obey)\n");
         for text in ctx.global_instructions {
             let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
         }
-        for rule in &ctx.ledger.rules {
+        for rule in theirs {
             let scope = rule
                 .watch
                 .as_deref()
@@ -365,6 +376,9 @@ pub fn build_prompt(ctx: &ObserverContext<'_>) -> String {
             let _ = writeln!(p, "- [{}] {text}{scope}", rule.id);
         }
         p.push('\n');
+    }
+    if !learned.is_empty() {
+        render_learned_mutes(&mut p, ctx.ledger, &learned, ctx.chat);
     }
     if !ctx.repo_instructions.is_empty() {
         p.push_str(
@@ -868,11 +882,20 @@ size (hours / days). Under 400 words in total.\n"
             let _ = writeln!(p, "- {title}");
         }
     }
-    for rule in &ledger.rules {
+    let (learned, theirs) = split_rules(ledger);
+    for rule in theirs {
         let _ = writeln!(
             p,
             "\nStanding instruction from the developer: {}",
             one_line(&redact_text(&rule.text), 240)
+        );
+    }
+    if !learned.is_empty() {
+        let labels: Vec<String> = learned.iter().map(|r| muted_label(r)).collect();
+        let _ = writeln!(
+            p,
+            "\nThey have not acted on these lately: {}.",
+            labels.join(", ")
         );
     }
     p.push_str(&lessons_section(ledger));
@@ -973,6 +996,88 @@ fn clip_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     out.push_str(" […]");
     out
+}
+
+/// The ledger's rules split into the mutes doppel learned by itself and
+/// what the developer told it, in their order. Only the second are ever
+/// shown as the developer's instructions.
+fn split_rules(ledger: &Ledger) -> (Vec<&Rule>, Vec<&Rule>) {
+    ledger.rules.iter().partition(|r| r.learned)
+}
+
+/// A learned mute by the watch it silences.
+fn muted_label(rule: &Rule) -> String {
+    match rule.watch.as_deref() {
+        Some(watch) => crate::doppel::sources::source_label(watch),
+        None => one_line(&redact_text(&rule.text), 240),
+    }
+}
+
+/// Most lines of what a learned mute holds back that a chat turn is shown.
+const MAX_HELD_BACK: usize = 10;
+
+/// The watches doppel stopped raising itself, and in a chat turn what they
+/// still report, so it can answer "anything new on Dependabot?" without
+/// raising it again by itself.
+fn render_learned_mutes(p: &mut String, ledger: &Ledger, learned: &[&Rule], chat: bool) {
+    let _ = writeln!(
+        p,
+        "# Watches you stopped raising yourself (your own conclusion from unanswered reports, not \
+the developer's words; each is tried again after 30 days)\n\
+Do not add items from these watches{}.",
+        if chat {
+            " unless the developer asks about one now"
+        } else {
+            ""
+        }
+    );
+    for rule in learned {
+        let _ = writeln!(
+            p,
+            "- [{}] {} (since {})",
+            rule.id,
+            muted_label(rule),
+            day(rule.created_at_ms)
+        );
+    }
+    p.push('\n');
+    if !chat {
+        return;
+    }
+    let prefixes: Vec<String> = learned
+        .iter()
+        .filter_map(|r| r.watch.as_deref().map(|w| format!("{w}:")))
+        .collect();
+    let mut held: Vec<(&String, &crate::doppel::model::FactState)> = ledger
+        .facts
+        .iter()
+        .filter(|(key, _)| prefixes.iter().any(|w| key.starts_with(w.as_str())))
+        .collect();
+    if held.is_empty() {
+        return;
+    }
+    // Newest first: what came up lately is what they are likely to ask about.
+    held.sort_by(|a, b| b.1.first_seen_ms.cmp(&a.1.first_seen_ms).then(a.0.cmp(b.0)));
+    p.push_str("# Held back in those categories (still reported)\n");
+    for (key, fact) in held.into_iter().take(MAX_HELD_BACK) {
+        let summary = if fact.summary.is_empty() {
+            key.as_str()
+        } else {
+            fact.summary.as_str()
+        };
+        let _ = writeln!(
+            p,
+            "- [{}] {}",
+            redact_fact_key(key),
+            one_line(&redact_text(summary), 200)
+        );
+    }
+    p.push('\n');
+}
+
+/// `YYYY-MM-DD` (UTC) of a unix-ms instant.
+fn day(at_ms: u64) -> String {
+    crate::usage::time::local_day_label(i64::try_from(at_ms).unwrap_or(i64::MAX), 0)
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -1628,6 +1733,140 @@ It is about the card [ab12cd] Fix the flaky parser test.\n"
         // A look shows no addressed message.
         c.chat = false;
         assert!(!build_prompt(&c).contains("The message you are answering"));
+    }
+
+    /// 2026-01-01, 00:00 UTC.
+    const NEW_YEAR_MS: u64 = 1_767_225_600_000;
+
+    /// A ledger with the developer's mute on CI and one doppel learned on
+    /// Dependabot pull requests.
+    fn two_kinds_of_mute() -> Ledger {
+        Ledger {
+            rules: vec![
+                Rule {
+                    id: "dep001".into(),
+                    text: "Stopped raising Dependabot: the last 3 went unanswered.".into(),
+                    watch: Some(crate::doppel::WATCH_DEPENDABOT_PRS.into()),
+                    created_at_ms: NEW_YEAR_MS,
+                    learned: true,
+                    origin: Origin::ObservedByCode,
+                },
+                Rule {
+                    id: "ci0001".into(),
+                    text: "no CI please".into(),
+                    watch: Some(crate::doppel::WATCH_CI.into()),
+                    created_at_ms: NEW_YEAR_MS,
+                    learned: false,
+                    origin: Origin::DeveloperTyped,
+                },
+            ],
+            ..Ledger::default()
+        }
+    }
+
+    #[test]
+    fn learned_mutes_are_not_shown_as_the_developers_instructions() {
+        let ledger = two_kinds_of_mute();
+        let label = crate::doppel::sources::source_label(crate::doppel::WATCH_DEPENDABOT_PRS);
+        // The look.
+        let look = build_prompt(&ctx(&ledger, &[], &[]));
+        let theirs = look
+            .split("# Standing instructions from the developer (always obey)\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("their section");
+        assert_eq!(
+            theirs,
+            "- [ci0001] no CI please (watch `ci` is switched off)"
+        );
+        assert!(!look.contains("Stopped raising Dependabot"), "{look}");
+        assert!(look.contains(&format!(
+            "# Watches you stopped raising yourself (your own conclusion from unanswered \
+             reports, not the developer's words; each is tried again after 30 days)\n\
+             Do not add items from these watches.\n\
+             - [dep001] {label} (since 2026-01-01)\n"
+        )));
+        assert!(
+            !look.contains("# Held back"),
+            "only a chat turn is shown that"
+        );
+        // Only a learned mute: no heading claims the developer said anything.
+        let only_learned = Ledger {
+            rules: vec![ledger.rules[0].clone()],
+            ..Ledger::default()
+        };
+        let look = build_prompt(&ctx(&only_learned, &[], &[]));
+        assert!(!look.contains("Standing instructions from the developer"));
+        assert!(look.contains("# Watches you stopped raising yourself"));
+
+        // Reflection.
+        let reflect = build_reflect_prompt("raum", &ledger, &[], &[], NEW_YEAR_MS);
+        assert!(reflect.contains("\n# Standing instructions they gave you\n- no CI please\n"));
+        assert!(reflect.contains(&format!(
+            "\n# Categories you stopped raising because they went unanswered (your rule, not \
+             theirs)\n- {label}\n"
+        )));
+        assert!(!reflect.contains("Stopped raising Dependabot"), "{reflect}");
+
+        // Ideas.
+        let ideas = build_ideas_prompt("raum", "/repo", &ledger);
+        assert!(ideas.contains("\nStanding instruction from the developer: no CI please\n"));
+        assert!(ideas.contains(&format!(
+            "\nThey have not acted on these lately: {label}.\n"
+        )));
+        assert!(!ideas.contains("Stopped raising Dependabot"), "{ideas}");
+    }
+
+    #[test]
+    fn a_chat_turn_sees_what_is_held_back() {
+        use crate::doppel::model::FactState;
+        let mut ledger = two_kinds_of_mute();
+        let key = "sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9";
+        for n in 1..=12_u64 {
+            ledger.facts.insert(
+                format!("dependabot_prs:{n}"),
+                FactState {
+                    digest: String::new(),
+                    first_seen_ms: n,
+                    summary: if n == 12 {
+                        format!("Bump serde to 1.0.{n}, token {key}")
+                    } else {
+                        format!("Bump serde to 1.0.{n}")
+                    },
+                },
+            );
+        }
+        ledger.facts.insert(
+            "ci:build".into(),
+            FactState {
+                summary: "The build is red".into(),
+                first_seen_ms: 99,
+                ..FactState::default()
+            },
+        );
+        let mut c = ctx(&ledger, &[], &[]);
+        c.chat = true;
+        let look = build_prompt(&c);
+        assert!(look.contains(
+            "Do not add items from these watches unless the developer asks about one now.\n"
+        ));
+        let held = look
+            .split("# Held back in those categories (still reported)\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("held back");
+        let lines: Vec<&str> = held.lines().collect();
+        // At most ten, newest first, redacted, only from learned mutes.
+        assert_eq!(lines.len(), MAX_HELD_BACK);
+        assert!(lines[0].starts_with("- [dependabot_prs:12] Bump serde to 1.0.12, token "));
+        assert_eq!(lines[1], "- [dependabot_prs:11] Bump serde to 1.0.11");
+        assert_eq!(lines[9], "- [dependabot_prs:3] Bump serde to 1.0.3");
+        assert!(!held.contains("Qw8Er7") && !held.contains("The build is red"));
+        // Nothing still reported: no section.
+        ledger.facts.retain(|k, _| k.starts_with("ci:"));
+        let mut c = ctx(&ledger, &[], &[]);
+        c.chat = true;
+        assert!(!build_prompt(&c).contains("# Held back"));
     }
 
     #[test]

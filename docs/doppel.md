@@ -372,10 +372,16 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 - **It remembers what you told it.** Background looks see what you wrote to
   doppel in the last two weeks, also when it did not become a standing
   instruction.
-- **Learning is never silent.** When that happens it writes itself a standing
-  instruction marked *learned* and tells you once in the thread. Tell it to
-  take the instruction back to get the category back; that also resets what
-  it had counted.
+- **Learning is never silent, and never final.** When that happens it tells
+  you once in the thread ("… I'll leave that alone for a month. Tell me if
+  you want them back."). It is doppel's own conclusion, not your
+  instruction, and doppel is never told it is yours. The watch is still
+  checked, so it stays current: doppel only stops raising what it finds, and
+  you can still ask about it in the chat. Tell doppel you want the category
+  back, or act on one of its reports again (start a session, have it
+  investigated, say it is done), and it raises them again; it tells you so.
+  That also resets what it had counted, and what is still reported is judged
+  afresh. A report you turned down stays turned down.
 
 **The conversation**: write to doppel like to a colleague:
 
