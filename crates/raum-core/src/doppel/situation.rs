@@ -26,7 +26,7 @@ use super::ledger::title_key;
 use super::model::WorkKind;
 // Lane 2 import point for C5's origin (see the lane 2 report).
 use super::origin::Origin;
-use super::secrets::redact_text;
+use super::secrets::{REDACTED, redact_text};
 use super::tempo::Activity;
 use crate::usage::time::{local_day_start_ms, parse_rfc3339_ms, short_day_label};
 
@@ -966,7 +966,7 @@ impl Situation {
             before,
             line,
         };
-        if title_key(&text).is_empty() {
+        if says_nothing(&text) {
             return unchanged(before, String::new());
         }
         let id = hex6(&title_key(&text));
@@ -1035,7 +1035,7 @@ impl Situation {
         });
         let subject = clean_text(text, MAX_TEXT);
         let key = title_key(&subject);
-        if key.is_empty() {
+        if says_nothing(&subject) {
             return Err(PromiseRefusal::Empty);
         }
         if due_ms <= now_ms {
@@ -1181,6 +1181,13 @@ impl Situation {
     fn trim_picked(&mut self, now_ms: u64) {
         self.picked
             .retain(|_, at| now_ms.saturating_sub(*at) <= PICKED_KEPT_MS);
+    }
+
+    /// The developer said this guess is not what they are working toward
+    /// ([`Self::forget`] on a drafted focus): it is never drafted again.
+    pub fn dismissed_guess(&self, text: &str) -> bool {
+        self.dismissed
+            .contains(&format!("focus:{}", title_key(&clean_text(text, MAX_TEXT))))
     }
 
     fn close_question_on(&mut self, subject: &str) {
@@ -1340,6 +1347,11 @@ fn support_line(commitment: &Commitment, relied_on: bool) -> String {
         (_, false, true) => "Noted: the project is live. Keeping it running comes first.".into(),
         (_, false, false) => "Noted: the project is not live yet.".into(),
     }
+}
+
+/// Nothing is left once credentials are taken out.
+fn says_nothing(text: &str) -> bool {
+    title_key(&text.replace(REDACTED, "")).is_empty()
 }
 
 /// An environment that only previews a change.

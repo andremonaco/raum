@@ -1236,3 +1236,450 @@ fn selection_and_situation_serialise_for_the_frontend() {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
     }
 }
+
+// ---- P3.9: what the chat's effects call -------------------------------
+
+#[test]
+fn owner_focus_from_a_message_is_typed_with_its_evidence() {
+    let n = now();
+    let mut s = Situation::default();
+    let change = s.set_owner_focus(
+        "  Get the installer\n working for testers ",
+        None,
+        None,
+        Origin::DeveloperTyped,
+        message("I'm working on the installer for testers", n - HOUR_MS),
+        n,
+    );
+    let focus = s.focus.clone().unwrap();
+    assert_eq!(focus.text, "Get the installer working for testers");
+    assert_eq!(focus.kind, WorkKind::Evolve, "no kind is evolve");
+    assert_eq!(focus.set_by, FocusSource::Owner);
+    assert_eq!(focus.origin, Origin::DeveloperTyped);
+    assert_eq!(focus.at_ms, n);
+    assert_eq!(focus.due_ms, None);
+    assert_eq!(focus.expires_ms, n + OWNER_FOCUS_MS);
+    assert_eq!(
+        focus.evidence,
+        vec![FocusEvidence {
+            kind: EvidenceKind::Message,
+            at_ms: n - HOUR_MS,
+            excerpt: "I'm working on the installer for testers".into(),
+            reference: Some("#7".into()),
+        }]
+    );
+    assert_eq!(change.target, FOCUS_ID);
+    assert_eq!(change.before, None);
+    assert_eq!(
+        change.line,
+        "Noted: you are working toward “Get the installer working for testers”."
+    );
+
+    // A named date: it runs out a day after it.
+    let due = at("2026-12-18T23:59:59Z");
+    s.set_owner_focus(
+        "Ship the importer",
+        Some(WorkKind::Respond),
+        Some(due),
+        Origin::DeveloperTyped,
+        message("ship the importer by the 18th", n),
+        n,
+    );
+    let focus = s.focus.as_ref().unwrap();
+    assert_eq!(focus.kind, WorkKind::Respond);
+    assert_eq!(focus.due_ms, Some(due));
+    assert_eq!(focus.expires_ms, due + DAY_MS);
+
+    // It replaces a guess.
+    let mut guessed = Situation {
+        focus: Some(guess(
+            "Get the installer working",
+            WorkKind::Respond,
+            &["2026-12-03T10:00:00Z"],
+        )),
+        ..Situation::default()
+    };
+    owner_focus(&mut guessed, "Ship the importer", n);
+    assert_eq!(guessed.focus.as_ref().unwrap().set_by, FocusSource::Owner);
+
+    // Nothing but a credential is no focus.
+    let mut empty = Situation::default();
+    let change = owner_focus(&mut empty, "sk-ant-api03-abcdefghijklmnop1234", n);
+    assert!(change.is_noop());
+    assert!(empty.focus.is_none());
+}
+
+#[test]
+fn same_focus_text_twice_changes_nothing() {
+    let n = now();
+    let mut s = Situation::default();
+    owner_focus(&mut s, "Ship the importer", n);
+    let first = s.clone();
+    let again = owner_focus(&mut s, "ship the importer!", n + DAY_MS);
+    assert!(again.is_noop());
+    assert_eq!(again.before, again.after);
+    assert_eq!(s, first, "a replay writes nothing");
+
+    // The same words with a date: the id stays, the date is added.
+    let due = at("2026-12-18T23:59:59Z");
+    let dated = s.set_owner_focus(
+        "Ship the importer",
+        None,
+        Some(due),
+        Origin::DeveloperTyped,
+        message("by the 18th", n),
+        n + DAY_MS,
+    );
+    assert!(!dated.is_noop());
+    assert_eq!(s.focus.as_ref().unwrap().id, first.focus.unwrap().id);
+    assert_eq!(s.focus.as_ref().unwrap().due_ms, Some(due));
+
+    // Other words: a new id.
+    owner_focus(&mut s, "Write the docs", n + DAY_MS);
+    assert_ne!(
+        s.focus.as_ref().unwrap().id,
+        hex6(&title_key("Ship the importer"))
+    );
+}
+
+#[test]
+fn forgetting_a_guess_stops_it_being_drafted_again() {
+    let n = now();
+    let mut s = Situation {
+        focus: Some(guess(
+            "Get the installer working",
+            WorkKind::Respond,
+            &["2026-12-03T10:00:00Z"],
+        )),
+        ..Situation::default()
+    };
+    let change = s.forget(FOCUS_ID).unwrap();
+    assert!(s.focus.is_none());
+    assert!(change.before.is_some() && change.after.is_none());
+    assert_eq!(
+        change.line,
+        "Noted: “Get the installer working” is not what you are working toward. doppel will not guess it again."
+    );
+    assert!(s.dismissed_guess("Get the installer working"));
+    assert!(s.dismissed_guess("get the installer, working"));
+    assert!(!s.dismissed_guess("Ship the importer"));
+
+    // The owner may still say it themselves.
+    owner_focus(&mut s, "Get the installer working", n);
+    assert_eq!(s.focus.as_ref().unwrap().set_by, FocusSource::Owner);
+    // Forgetting the owner's focus dismisses nothing new.
+    let dismissed = s.dismissed.clone();
+    s.forget(FOCUS_ID).unwrap();
+    assert_eq!(s.dismissed, dismissed);
+}
+
+#[test]
+fn add_promise_refusals() {
+    let n = now();
+    let mut s = Situation::default();
+    let due = n + 3 * DAY_MS;
+    assert_eq!(
+        s.add_promise("  ", due, None, Origin::DeveloperTyped, n),
+        Err(PromiseRefusal::Empty)
+    );
+    assert_eq!(
+        s.add_promise(
+            "sk-ant-api03-abcdefghijklmnop1234",
+            due,
+            None,
+            Origin::DeveloperTyped,
+            n
+        ),
+        Err(PromiseRefusal::Empty),
+        "nothing left after redaction"
+    );
+    assert_eq!(
+        s.add_promise("ship the importer", n, None, Origin::DeveloperTyped, n),
+        Err(PromiseRefusal::Past)
+    );
+    s.add_promise("ship the importer", due, None, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert_eq!(
+        s.add_promise(
+            "Ship the importer!",
+            due + DAY_MS,
+            None,
+            Origin::DeveloperTyped,
+            n
+        ),
+        Err(PromiseRefusal::Duplicate),
+        "the same words, whatever the date or the case"
+    );
+    assert_eq!(s.commitments.len(), 1, "a replay writes nothing");
+
+    // Full: eleven more live promises.
+    for i in 0..11 {
+        s.add_promise(&format!("task {i}"), due, None, Origin::DeveloperTyped, n)
+            .unwrap();
+    }
+    assert_eq!(s.commitments.len(), MAX_COMMITMENTS);
+    assert_eq!(
+        s.add_promise("one more", due, None, Origin::DeveloperTyped, n),
+        Err(PromiseRefusal::Full)
+    );
+    // Promises more than 30 days past their date are dropped first.
+    let later = due + 31 * DAY_MS;
+    s.add_promise(
+        "one more",
+        later + DAY_MS,
+        None,
+        Origin::DeveloperTyped,
+        later,
+    )
+    .unwrap();
+    assert_eq!(s.commitments.len(), 1);
+    // Past its date but within 7 days, the same words are still a duplicate;
+    // a week later they are a new promise.
+    let mut t = Situation::default();
+    t.add_promise("ship it", due, None, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert_eq!(
+        t.add_promise(
+            "ship it",
+            due + 6 * DAY_MS,
+            None,
+            Origin::DeveloperTyped,
+            due + DAY_MS
+        ),
+        Err(PromiseRefusal::Duplicate)
+    );
+    let renewed = due + 8 * DAY_MS;
+    t.add_promise(
+        "ship it",
+        renewed + DAY_MS,
+        None,
+        Origin::DeveloperTyped,
+        renewed,
+    )
+    .unwrap();
+    assert_eq!(t.commitments.len(), 1);
+    assert_eq!(t.commitments[0].due_ms, Some(renewed + DAY_MS));
+}
+
+#[test]
+fn add_promise_about_feeds_due_for() {
+    let n = now();
+    let mut s = Situation::default();
+    let due = at("2026-12-10T23:59:59Z");
+    let change = s
+        .add_promise(
+            "answer the installer issue",
+            due,
+            Some("issue:12".into()),
+            Origin::DeveloperTyped,
+            n,
+        )
+        .unwrap();
+    assert!(change.target.starts_with("promise:"));
+    assert_eq!(change.target.len(), "promise:".len() + 6);
+    assert_eq!(change.before, None);
+    assert_eq!(s.due_for("issue:12", n), Some(due));
+    assert_eq!(s.due_for("issue:13", n), None);
+    let c = s.commitment(&change.target).unwrap();
+    assert_eq!(c.kind, CommitmentKind::Promise);
+    assert_eq!(c.origin, Origin::DeveloperTyped);
+    assert_eq!(c.at_ms, n);
+    assert_eq!(c.about.as_deref(), Some("issue:12"));
+    // It counts while it is live.
+    assert_eq!(s.counting(n).count(), 1);
+    assert_eq!(s.weight(n, WorkState::Unknown), 3);
+}
+
+#[test]
+fn add_promise_text_is_redacted_and_clipped() {
+    let n = now();
+    let mut s = Situation::default();
+    let token = "sk-ant-api03-abcdefghijklmnop1234";
+    let long = format!(
+        "deploy with {token} and {}",
+        "then tell the testers ".repeat(10)
+    );
+    let change = s
+        .add_promise(&long, n + DAY_MS, None, Origin::DeveloperTyped, n)
+        .unwrap();
+    let c = s.commitment(&change.target).unwrap();
+    assert!(!c.subject.contains(token), "{}", c.subject);
+    assert!(c.subject.contains(REDACTED));
+    assert_eq!(c.subject.chars().count(), MAX_TEXT);
+    assert!(c.subject.ends_with('…'));
+    let stored = serde_json::to_string(&s).unwrap();
+    assert!(!stored.contains(token));
+    assert!(!change.line.contains(token));
+}
+
+#[test]
+fn set_support_confirms_and_declines() {
+    let n = now();
+    let mut s = Situation::default();
+    s.observe_releases(&[release("v2.1.0", "2026-11-28T10:00:00Z")], n);
+    s.observe_deployments(
+        &[deployed("production", "success", "2026-12-01T10:00:00Z")],
+        n,
+    );
+
+    let yes = s
+        .set_support(RELEASE_ID, true, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert!(!yes.is_noop());
+    let release = s.commitment(RELEASE_ID).unwrap();
+    assert_eq!(release.support, Support::Confirmed { at_ms: n });
+    assert_eq!(release.origin, Origin::DeveloperTyped);
+    // The same answer again changes nothing, not even its date.
+    let again = s
+        .set_support(RELEASE_ID, true, Origin::DeveloperTyped, n + DAY_MS)
+        .unwrap();
+    assert!(again.is_noop());
+    assert_eq!(
+        s.commitment(RELEASE_ID).unwrap().support,
+        Support::Confirmed { at_ms: n }
+    );
+    // Changing their mind.
+    let no = s
+        .set_support(RELEASE_ID, false, Origin::DeveloperTyped, n + DAY_MS)
+        .unwrap();
+    assert_eq!(
+        s.commitment(RELEASE_ID).unwrap().support,
+        Support::Declined { at_ms: n + DAY_MS }
+    );
+    assert_eq!(
+        no.line,
+        "Noted: nobody relies on the released versions yet."
+    );
+
+    let service = s
+        .set_support("service:production", false, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert_eq!(
+        service.line,
+        "Noted: nobody uses what runs at `production` yet."
+    );
+    assert!(!s.operated(n));
+    let service = s
+        .set_support("service:production", true, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert_eq!(service.line, "Noted: people use what runs at `production`.");
+    assert!(s.confirmed_service());
+
+    assert_eq!(
+        s.set_support("service:staging", true, Origin::DeveloperTyped, n),
+        None
+    );
+    assert_eq!(
+        s.set_support("nonsense", true, Origin::DeveloperTyped, n),
+        None
+    );
+    let promised = s
+        .add_promise("ship it", n + DAY_MS, None, Origin::DeveloperTyped, n)
+        .unwrap()
+        .target;
+    assert_eq!(
+        s.set_support(&promised, true, Origin::DeveloperTyped, n),
+        None,
+        "a promise is not relied on"
+    );
+}
+
+#[test]
+fn set_support_on_service_files() {
+    let n = now();
+    let mut no = Situation::default();
+    let change = no
+        .set_support(FILES_SERVICE_ID, false, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert_eq!(change.before, None);
+    assert_eq!(change.after, None);
+    assert!(no.commitments.is_empty());
+    assert_eq!(no.asked.get(FILES_SERVICE_ID), Some(&n));
+    // So the files question waits its 90 days.
+    assert_eq!(no.next_question(n + 8 * DAY_MS, true, 0), None);
+
+    let mut yes = Situation::default();
+    let change = yes
+        .set_support(FILES_SERVICE_ID, true, Origin::DeveloperTyped, n)
+        .unwrap();
+    assert_eq!(change.before, None);
+    let c = yes.commitment(FILES_SERVICE_ID).unwrap();
+    assert_eq!(c.kind, CommitmentKind::Service);
+    assert_eq!(c.support, Support::Confirmed { at_ms: n });
+    assert_eq!(c.origin, Origin::DeveloperTyped);
+    assert!(yes.operated(n) && yes.confirmed_service());
+    assert!(
+        yes.set_support(FILES_SERVICE_ID, true, Origin::DeveloperTyped, n + DAY_MS)
+            .unwrap()
+            .is_noop()
+    );
+    // Later "it is not live any more" declines the one there is.
+    yes.set_support(FILES_SERVICE_ID, false, Origin::DeveloperTyped, n + DAY_MS)
+        .unwrap();
+    assert_eq!(
+        yes.commitment(FILES_SERVICE_ID).unwrap().support,
+        Support::Declined { at_ms: n + DAY_MS }
+    );
+    assert!(!yes.operated(n + DAY_MS));
+}
+
+#[test]
+fn set_support_closes_the_open_question_on_that_subject() {
+    let n = now();
+    let mut s = Situation::default();
+    s.observe_releases(&[release("v2.1.0", "2026-11-28T10:00:00Z")], n);
+    s.observe_deployments(
+        &[deployed("production", "success", "2026-12-01T10:00:00Z")],
+        n,
+    );
+    let q = s.next_question(n, false, 0).unwrap();
+    assert_eq!(q.about, QuestionAbout::Release);
+    s.put_question(q);
+    // An answer about another subject leaves it open.
+    s.set_support(
+        "service:production",
+        true,
+        Origin::DeveloperTyped,
+        n + HOUR_MS,
+    );
+    assert!(s.question.is_some());
+    assert_eq!(s.asked.get("service:production"), Some(&(n + HOUR_MS)));
+    // Saying it in the chat answers it.
+    s.set_support(RELEASE_ID, true, Origin::DeveloperTyped, n + HOUR_MS);
+    assert!(s.question.is_none());
+    assert_eq!(s.asked.get(RELEASE_ID), Some(&(n + HOUR_MS)));
+}
+
+#[test]
+fn change_json_is_the_focus_or_commitment() {
+    let n = now();
+    let mut s = Situation::default();
+    s.observe_releases(&[release("v2.1.0", "2026-11-28T10:00:00Z")], n);
+    let before_release = s.commitment(RELEASE_ID).cloned().unwrap();
+
+    let change = owner_focus(&mut s, "Ship the importer", n);
+    let focus: Focus = serde_json::from_value(change.after.clone().unwrap()).unwrap();
+    assert_eq!(Some(&focus), s.focus.as_ref());
+    let replaced = owner_focus(&mut s, "Write the docs", n);
+    let old: Focus = serde_json::from_value(replaced.before.unwrap()).unwrap();
+    assert_eq!(old, focus);
+
+    let support = s
+        .set_support(RELEASE_ID, true, Origin::DeveloperTyped, n)
+        .unwrap();
+    let before: Commitment = serde_json::from_value(support.before.unwrap()).unwrap();
+    let after: Commitment = serde_json::from_value(support.after.unwrap()).unwrap();
+    assert_eq!(before, before_release);
+    assert_eq!(Some(&after), s.commitment(RELEASE_ID));
+
+    let promised = s
+        .add_promise("ship it", n + DAY_MS, None, Origin::DeveloperTyped, n)
+        .unwrap();
+    let promise: Commitment = serde_json::from_value(promised.after.unwrap()).unwrap();
+    assert_eq!(Some(&promise), s.commitment(&promised.target));
+
+    // Undo by value: putting `before` back restores the state before.
+    let forgotten = s.forget(FOCUS_ID).unwrap();
+    s.focus = Some(serde_json::from_value(forgotten.before.unwrap()).unwrap());
+    assert_eq!(s.focus.as_ref().unwrap().text, "Write the docs");
+}
