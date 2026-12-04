@@ -37,6 +37,7 @@ pub mod prompt;
 pub mod receipt;
 pub mod routines;
 pub mod secrets;
+pub mod situation;
 pub mod sources;
 pub mod store;
 pub mod tempo;
@@ -147,6 +148,7 @@ pub use hydrate::{
 };
 pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{ApplyReport, LEARN_WINDOW_MS, LedgerLimits, evidence_path, verify_evidence};
+pub use model::WorkKind;
 pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
     EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
@@ -165,6 +167,10 @@ pub use prompt::{
 };
 pub use receipt::{Effect, PROBABLE_REPLY_MS, Refusal};
 pub use secrets::{REDACTED, is_secret_path, redact_text};
+pub use situation::{
+    Commitment, CommitmentKind, Focus, FocusEvidence, FocusSource, Rung, Selection, Situation,
+    SituationQuestion, WorkState, work_state,
+};
 pub use store::DoppelStore;
 pub use tempo::{Activity, Pace, Tempo, budget_share};
 pub use trust::{Capability, PermissionOffer, permission_offers};
