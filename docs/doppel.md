@@ -258,7 +258,7 @@ evidence is rejected before it reaches you. A card ticks itself:
 | State     | Meaning                                  | How it gets there |
 | --------- | ---------------------------------------- | ----------------- |
 | open      | Nobody is handling it.                   | doppel adds it. |
-| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt), or doppel saw a running session take it up. |
+| claimed   | A session is working on it.              | You started a session from the card (exact: the launch prompt carries a `doppel:<id>` marker raum reads off the session's first prompt; only a launch raum recorded as doppel's, or a prompt you typed, counts, never another agent's message that quotes it), or doppel saw a running session take it up. |
 | landed    | That session finished its turn.          | Deterministic, no model involved. |
 | done      | Verified handled.                        | doppel's next look resolves it with a note — or reopens it if the session finished without handling it. |
 
