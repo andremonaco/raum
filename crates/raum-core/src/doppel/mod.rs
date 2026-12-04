@@ -31,6 +31,7 @@ pub mod headless;
 pub mod hydrate;
 pub mod knowledge;
 pub mod ledger;
+pub mod logs;
 pub mod model;
 pub mod origin;
 pub mod prompt;
