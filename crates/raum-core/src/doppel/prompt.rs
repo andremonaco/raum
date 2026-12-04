@@ -678,9 +678,9 @@ to do. That work is covered. A session at rest covers nothing.\n\
 2. Never add something that resembles a closed item or that a standing instruction rules out.\n\
 3. An `add` must be specific to THIS repository and backed by evidence above{}. No generic \
 advice (\"add more tests\", \"improve docs\").\n\
-4. At most {} items may be live; there are {} now. Add at most 2, and only if each is clearly \
-worth interrupting the developer for. Group related reports (several alerts in one package, \
-several Dependabot PRs) into ONE item.\n\
+4. At most {} items may be live; there are {} now. Add at most 2, and only when each is worth \
+the developer's attention today. Whether it interrupts them is raum's decision, not yours. Group \
+related reports (several alerts in one package, several Dependabot PRs) into ONE item.\n\
 5. Every LANDED item needs a verdict from you: `resolve` or `reopen`.\n\
 6. When a watch reports something is no longer the case, `resolve` the item it belonged to.\n",
         if ctx.can_read_repo {
@@ -1684,6 +1684,30 @@ sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9 was in the log. {}",
         // Right under the card's why, and only for the investigated card.
         assert!(p.contains("  why: It hammers the API.\n  investigated: "));
         assert_eq!(p.matches("  investigated: ").count(), 1);
+    }
+
+    #[test]
+    fn rule_four_leaves_interrupting_to_raum() {
+        let ledger = Ledger {
+            items: vec![DoppelItem {
+                id: "aaaaaa".into(),
+                title: "Pin the toolchain".into(),
+                ..DoppelItem::default()
+            }],
+            ..Ledger::default()
+        };
+        for chat in [false, true] {
+            let mut c = ctx(&ledger, &[], &[]);
+            c.chat = chat;
+            let p = build_prompt(&c);
+            assert!(p.contains(
+                "4. At most 5 items may be live; there are 1 now. Add at most 2, and only when \
+each is worth the developer's attention today. Whether it interrupts them is raum's decision, \
+not yours. Group related reports (several alerts in one package, several Dependabot PRs) into \
+ONE item.\n"
+            ));
+            assert!(!p.contains("interrupting the developer"));
+        }
     }
 
     #[test]
