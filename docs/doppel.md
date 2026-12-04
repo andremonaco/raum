@@ -382,7 +382,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   worked waits for new verdicts.
 - **It remembers what you told it.** Background looks see what you wrote to
   doppel in the last two weeks, also when it did not become a standing
-  instruction.
+  instruction, each message with how long ago you wrote it. Only a standing
+  instruction keeps applying; the rest counts as said at that time.
 - **Learning is never silent, and never final.** When that happens it tells
   you once in the thread ("… I'll leave that alone for a month. Tell me if
   you want them back."). It is doppel's own conclusion, not your
