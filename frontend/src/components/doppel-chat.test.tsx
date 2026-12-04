@@ -1436,7 +1436,7 @@ describe("<DoppelChat> first contact and an empty chat", () => {
       raised: [],
       handled: [{ projectSlug: "p", id: "h1", title: "Bump tauri", kind: "risk", status: "done" }],
       merged: [],
-      checked: ["ci"],
+      checked: [{ projectSlug: "p", watch: "ci" }],
       blind: [],
     });
     chat();

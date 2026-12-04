@@ -155,7 +155,8 @@ requests count as new, not only cards.
 focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
 with the face cheering), what is new and needs you (the most pressing with
-its one action), what it checked and could not see, and how many looks it
+its one action), what it checked and what it could not see, per project,
+and how many looks it
 took and what they cost. When nothing needed you it says so in one line and
 goes away by itself. The last briefing stays in the chat as a message.
 
@@ -241,7 +242,9 @@ changed, it says so instead of a bare "Noted.".
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not
 see** and why (gh not signed in, a missing permission, a rate limit). A watch
-it cannot read never counts as checked.
+it cannot read never counts as checked. Each project is judged on its own:
+CI it cannot read in one project does not hide CI that answered in another,
+and with several projects each line names the project ("CI on shop").
 
 Under the message box one line says what doppel used today; a click opens
 its budget in Settings.

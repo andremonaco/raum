@@ -94,6 +94,9 @@ function gist(text: string): string {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 }
 
+/** A project's name for a line that names projects. */
+const nameOf = (slug: string) => projectBySlug().get(slug)?.name ?? slug;
+
 const OPEN_BUTTON =
   "focus-ring rounded-md px-2.5 py-1.5 text-[11px] leading-none font-medium bg-active text-foreground-subtle hover:text-foreground";
 const OPEN_BUTTON_ALONE =
@@ -202,7 +205,7 @@ export const DoppelToast: Component<{ pick: DoppelToastPick; toastId: string }> 
 export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId: string }> = (
   props,
 ) => {
-  const away = () => doppelBriefingLines(props.briefing).away;
+  const away = () => doppelBriefingLines(props.briefing, nameOf).away;
   const quiet = () => doppelBriefingQuiet(props.briefing);
   const open = () => {
     openDoppelInbox();
@@ -262,7 +265,7 @@ export const DoppelFirstLookToast: Component<{ slug: string; toastId: string }> 
   };
   const receipt = () => {
     const v = view();
-    return doppelReceipt(v ? [v] : [], Date.now());
+    return doppelReceipt(v ? [v] : [], Date.now(), nameOf);
   };
   const found = () => open().length;
   const openInbox = () => {

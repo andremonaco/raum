@@ -221,7 +221,7 @@ export const DoppelBriefingView: Component<{
   /** Called after the user ran the action it offers. */
   onAction?: (error: string | null) => void;
 }> = (p) => {
-  const lines = () => doppelBriefingLines(p.briefing);
+  const lines = () => doppelBriefingLines(p.briefing, projectName);
   const projects = () =>
     new Set(
       [...p.briefing.raised, ...p.briefing.handled, ...p.briefing.merged].map((x) => x.projectSlug),

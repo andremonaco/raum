@@ -926,12 +926,14 @@ export const DoppelChat: Component<{
   });
   const busy = () => busyAt()?.activity ?? null;
   const gettingToKnow = createMemo(() => doppelGettingToKnow(v()));
-  const receipt = createMemo(() =>
-    doppelReceipt(
+  const receipt = createMemo(() => {
+    const names = new Map(sources().map((s) => [s.view.projectSlug, s.project.name]));
+    return doppelReceipt(
       sources().map((s) => s.view),
       now(),
-    ),
-  );
+      (slug) => names.get(slug) ?? slug,
+    );
+  });
 
   // A brief is about the time before this visit, and marking the project
   // seen ends it; so each project's is taken once, the first time it is

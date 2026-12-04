@@ -1048,6 +1048,31 @@ describe("doppelReceipt", () => {
       blind: "Could not see: audits (cargo audit is not installed)",
     });
   });
+
+  it("the all-clear line keeps projects apart", () => {
+    const names: Record<string, string> = { shop: "Shop", raum: "raum" };
+    const receipt = doppelReceipt(
+      [
+        view({
+          projectSlug: "shop",
+          checkedAtMs: { issues: NOW - 60_000, ci: NOW - 60_000 },
+          blind: { ci: "gh is not signed in" },
+        }),
+        view({
+          projectSlug: "raum",
+          checkedAtMs: { ci: NOW - 120_000 },
+          blind: { audit: "gh is not signed in" },
+        }),
+      ],
+      NOW,
+      (slug) => names[slug] ?? slug,
+    );
+    // CI is blind in Shop only: raum's answer still counts.
+    expect(receipt).toEqual({
+      line: "All clear · checked CI and issues 1m ago",
+      blind: "Could not see: audits on raum and CI on Shop (gh is not signed in)",
+    });
+  });
 });
 
 describe("getting to know the project", () => {
@@ -1259,10 +1284,14 @@ const brief = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   raised: [],
   handled: [],
   merged: [],
-  checked: ["pull_requests", "ci", "issues"],
+  checked: watches("p", "pull_requests", "ci", "issues"),
   blind: [],
   ...over,
 });
+/** The same watches, in one project. */
+function watches(projectSlug: string, ...ids: string[]) {
+  return ids.map((watch) => ({ projectSlug, watch }));
+}
 const briefItem = (over: Partial<DoppelBriefing["raised"][number]> = {}) => ({
   projectSlug: "p",
   id: "ab12cd",
@@ -1316,8 +1345,8 @@ describe("while you were away", () => {
       handled: [briefItem({ id: "h1", title: "Bump tauri", status: "done" })],
       merged: [{ projectSlug: "p", number: 413, url: "https://x/413", title: "Bump serde" }],
       raised: [briefItem(), briefItem({ id: "r2", status: "claimed" })],
-      blind: ["audit", "ci"],
-      checked: ["pull_requests", "ci", "issues"],
+      blind: watches("p", "audit", "ci"),
+      checked: watches("p", "pull_requests", "ci", "issues"),
     });
     expect(doppelBriefingLines(b)).toEqual({
       away: "3h",
@@ -1331,6 +1360,28 @@ describe("while you were away", () => {
     });
     expect(doppelBriefingSummary(b)).toBe("While you were away (3h): handled 2 · 1 new needs you");
     expect(doppelBriefingReaction(b)).toBe("cheer");
+  });
+
+  it("one project reads as before", () => {
+    const b = brief({
+      checked: watches("p", "ci", "issues"),
+      blind: watches("p", "audit"),
+    });
+    const lines = doppelBriefingLines(b, (slug) => `name of ${slug}`);
+    expect(lines.checked).toBe("Checked CI and issues");
+    expect(lines.blind).toBe("Could not see audits");
+  });
+
+  it("briefing names the project a watch could not be seen in", () => {
+    const names: Record<string, string> = { a: "shop", b: "raum" };
+    const b = brief({
+      // CI could not be read in shop, but answered in raum.
+      checked: [...watches("b", "ci", "issues"), ...watches("a", "issues")],
+      blind: [...watches("a", "ci"), ...watches("b", "dependabot_prs")],
+    });
+    const lines = doppelBriefingLines(b, (slug) => names[slug] ?? slug);
+    expect(lines.checked).toBe("Checked CI and issues");
+    expect(lines.blind).toBe("Could not see Dependabot on raum, CI on shop");
   });
 
   it("says in one quiet line when nothing needed you", () => {
