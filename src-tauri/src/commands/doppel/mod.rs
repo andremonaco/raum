@@ -16,6 +16,7 @@ mod process;
 pub mod reach;
 pub mod service;
 mod situation;
+mod understanding;
 pub mod watch;
 
 use raum_core::ConfigStore;
@@ -173,6 +174,10 @@ pub struct DoppelView {
     /// (shown in the chat with Yes and No).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub situation_question: Option<SituationQuestion>,
+    /// The one open question which read-only checks doppel may run (shown
+    /// in the chat with Allow and Not these).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_question: Option<raum_core::doppel::understanding::CheckQuestion>,
 }
 
 /// The settings in force for one project after its overlays.
@@ -381,6 +386,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         },
         duties: picture::duty_views(&live_duties),
         situation_question: ledger.situation.question.clone(),
+        check_question: ledger.understanding.question.clone(),
     }
 }
 
@@ -940,6 +946,36 @@ fn answer_situation(
     }
     svc.post(slug, ThreadRole::Event, &change.line, None);
     Ok(())
+}
+
+/// The owner's click on the check question: `allow` runs every check not
+/// left out (each checked again first), otherwise none of them. Only ever
+/// called from a click; no model output reaches it.
+#[tauri::command(async)]
+pub fn doppel_checks_answer<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    question_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    let answered = understanding::answer(&svc, &project_slug, &question_id, allow);
+    notify(&app, &project_slug);
+    answered
+}
+
+/// Leave one check out of the open question (its ⋯ menu). Only removes.
+#[tauri::command(async)]
+pub fn doppel_check_leave_out<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    question_id: String,
+    key: String,
+) -> Result<(), String> {
+    let left = understanding::leave_out_item(&svc, &project_slug, &question_id, &key);
+    notify(&app, &project_slug);
+    left
 }
 
 /// The developer said an entry of where the project stands is wrong ("Not

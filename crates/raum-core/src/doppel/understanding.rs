@@ -32,7 +32,11 @@ pub mod state;
 pub mod study;
 pub mod survey;
 
-pub use checks::{CheckItem, CheckKind, CheckQuestion, Lookup};
+pub use checks::{
+    CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, LOOKUPS, Lookup,
+    PART_WRONG_PAUSED, STATUS_CHECKS, answer_checks, finish_lookup, leave_out, lookups_due,
+    open_check_question, status_check, wanted_checks,
+};
 pub use state::{Sight, SightStatus, StageSight};
 
 /// Entries kept per project.
@@ -559,6 +563,16 @@ pub fn scope_value_ok(v: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '-'))
 }
 
+/// A scope value under `key` code may put into a command: a URL's `path`
+/// is `/` followed by a value that passes [`scope_value_ok`] (or nothing);
+/// any other value passes it itself.
+pub fn scope_ok(key: &str, v: &str) -> bool {
+    if key == "path" {
+        return v == "/" || v.strip_prefix('/').is_some_and(scope_value_ok);
+    }
+    scope_value_ok(v)
+}
+
 /// Where an entry is written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -899,7 +913,7 @@ fn clean_part(slot: &Slot, part: Part) -> Result<Part, Refusal> {
     let scope = part
         .scope
         .into_iter()
-        .filter(|(key, v)| provider.scope.contains(&key.as_str()) && scope_value_ok(&v.value))
+        .filter(|(key, v)| provider.scope.contains(&key.as_str()) && scope_ok(key, &v.value))
         .collect();
     Ok(Part {
         provider: provider.key.to_string(),
@@ -937,7 +951,7 @@ fn same_lines(files: &[CitedLine], rejected: &Rejected) -> bool {
         })
 }
 
-fn json(entry: &Entry) -> Value {
+pub(crate) fn json(entry: &Entry) -> Value {
     serde_json::to_value(entry).unwrap_or(Value::Null)
 }
 

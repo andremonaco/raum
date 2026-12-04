@@ -101,6 +101,13 @@ pub struct Probe {
     /// [`Knowledge::pause_log_reads`] on a probe that reads log lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// The check question it was allowed in: allowing a set of checks is
+    /// one approval ([`crate::doppel::trust`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    /// The model entry whose part it checks, when code built it from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
 }
 
 /// Why a probe that reads log lines no longer runs.

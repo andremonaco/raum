@@ -600,17 +600,45 @@ or a fact you added, goes only when you remove it.
 
 ## Observing the running system
 
-From what it knows, doppel proposes **probes**: single read-only commands such
-as `fly status -a my-app`, `kubectl get pods -n prod` or
-`curl -fsS -m 5 https://my-app.example/healthz`. An allowed probe runs on every
-heartbeat. doppel is told only when the picture changes — a different exit
-code, or different output once ages, counters and timestamps are stripped —
-and then decides whether that is worth an item in the *operate* stage.
+doppel watches what runs with **checks** (probes): single read-only commands
+such as `fly status -a my-app`, `kubectl get deployment web -n prod -o wide`
+or `curl -fsS -m 5 https://my-app.example/healthz`. An allowed check runs on
+every heartbeat. doppel is told only when the picture changes (a different
+exit code, or different output once ages, counters and timestamps are
+stripped) and then decides whether that is worth an item in the *operate*
+stage.
 
-A probe is a command learned from chat logs, so it is treated as untrusted:
+**Built by code, asked once.** A study proposes no check. Once a study is
+done, code builds a status check for each running part the files name (a Fly
+app, a Kubernetes deployment with its namespace, an Azure web, function or
+container app with its resource group, a Heroku app, a Worker, a Vercel
+project, a URL with its path), from names and values that were found on a
+cited line and fit a short character set, and only when the command passes
+the read-only test below on its own. A part named only in a chat or in text
+anyone can write gets none. All of them are asked as **one question** in the
+chat: **Allow** runs every check not left out (each is checked again first;
+one that no longer passes is not allowed, and the line in the chat says so),
+**Not these** runs none, and ⋯ **Leave out** takes a single one off the
+list. Later, new checks are asked at most once a week. With `observe = off`
+nothing is asked.
 
-- **You allow each one** (default), with the buttons under its question in
-  the chat. `observe` in `config.toml` can be set to `auto` or `off`.
+When an Azure app's resource group is not in the files, the question offers
+to look it up once by name (`az resource list --name … --query
+[].resourceGroup -o tsv`). It runs only after you allowed it, and its answer
+counts only as exactly one plain value; otherwise doppel says it could not
+find it. Every `az` command runs with extension installs switched off
+(`AZURE_EXTENSION_USE_DYNAMIC_INSTALL=no`), errors only and no colour.
+
+A look proposes a check only after the project's first overview, and then
+it waits for the next question. Allowing a set of checks counts as one
+approval toward doppel asking to observe on its own. When you tell doppel a
+part is wrong, its checks are paused (they stay listed in the project's
+settings, where Remove works) and run again if you undo that.
+
+A check is still treated as untrusted:
+
+- **You allow them** (default), with the buttons under the question in the
+  chat. `observe` in `config.toml` can be set to `auto` or `off`.
 - **Only known operations CLIs with read-only verbs.** `get`, `status`,
   `list`, `ps` and the like; `aws` only `describe-*` / `list-*`; `gh api`
   only as a GET; `curl` only one http(s) URL with a short list of flags.
@@ -639,7 +667,7 @@ A probe is a command learned from chat logs, so it is treated as untrusted:
   under doppel show it as paused.
 - 20 seconds and 1 500 characters per run.
 
-You can type a probe yourself; it is checked by the same rules and tells you
+You can type a check yourself; it is checked by the same rules and tells you
 why if it is refused.
 
 ## Secrets

@@ -1818,6 +1818,9 @@ impl DoppelService {
         let mut observed = false;
         let probes_from = now_ms();
         if cfg.observe != Autonomy::Off && !muted(WATCH_OPERATIONS) {
+            // The lookups the owner allowed first: a status check is built
+            // from what they find.
+            super::understanding::run_lookups(self, slug, root).await;
             let probes = self.probes_to_run(slug);
             // Shown only while allowed probes run.
             let activity = (!probes.is_empty()).then(|| {
@@ -1889,6 +1892,11 @@ impl DoppelService {
             && study_due(&self.ledger(slug), now_ms(), self.hydration_claimed(slug)).is_some()
         {
             self.hydrate_soon(app, slug);
+        }
+        // New checks the model's parts allow, asked at most weekly once
+        // the first question was answered.
+        if scheduled && !self.hydration_claimed(slug) {
+            super::understanding::open_question(self, slug, cfg.observe);
         }
 
         // Think over how its reports were taken once enough verdicts are in.
@@ -2626,6 +2634,12 @@ impl DoppelService {
         })
         .await;
         info!(project = %slug, ?tally, entries, left_for_later, "doppel: study finished");
+        // A converged study asks which checks doppel may run.
+        let (svc, owned, observe) = (self.clone(), slug.to_string(), plan.observe);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            super::understanding::open_question(&svc, &owned, observe)
+        })
+        .await;
         // Nothing is said here yet: the overview at convergence does that.
         drop(place);
         drop(activity);
@@ -2789,6 +2803,7 @@ impl DoppelService {
             } else {
                 0
             },
+            observe: cfg.observe,
         })
     }
 
@@ -4137,6 +4152,8 @@ struct HydrationPlan {
     root: PathBuf,
     /// The chats pass reads sessions newer than this (0: all recent ones).
     chats_since_ms: u64,
+    /// The project's observe setting: off asks no check question.
+    observe: Autonomy,
 }
 
 /// Everything one hydration reads, collected before any model runs.
