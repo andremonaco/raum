@@ -127,6 +127,32 @@ fn every_status_check_template_passes_validate_probe() {
     );
 }
 
+/// The four CLIs not installed here, pinned to what their reference pages
+/// document (checked 2026-12-04): `fly status -a <app>` (one-shot unless
+/// `--watch`), `heroku ps -a <app>`, `wrangler deployments list --name
+/// <worker>`, `vercel list [project]` (the `ls` alias is not documented).
+/// A watching form is never built and never passes the read-only test.
+#[test]
+fn vendor_status_checks_use_their_documented_flags() {
+    let expected = [
+        ("fly", "fly status -a web-ai"),
+        ("heroku", "heroku ps -a web-ai"),
+        (
+            "cloudflare_workers",
+            "wrangler deployments list --name web-ai",
+        ),
+        ("vercel", "vercel list web-ai"),
+    ];
+    for (provider, command) in expected {
+        let mut l = Ledger::default();
+        let id = model_part(&mut l, provider, "web-ai", &[]);
+        let (built, _) = status_check(l.understanding.entry(&id).unwrap()).unwrap();
+        assert_eq!(built, command, "{provider}");
+        assert!(validate_probe(&built).is_ok(), "{built}");
+    }
+    assert!(validate_probe("fly status -a web-ai --watch").is_err());
+}
+
 #[test]
 fn every_lookup_passes_validate_probe() {
     for rule in LOOKUPS {
