@@ -281,7 +281,7 @@ pub async fn fix_prs(
     answered.then_some(prs)
 }
 
-const FIX_PR_FIELDS: &str = "number,url,state,headRefName,statusCheckRollup";
+const FIX_PR_FIELDS: &str = "number,url,state,headRefName,headRefOid,mergeCommit,statusCheckRollup";
 
 /// The newest pull request on exactly `branch` in a `gh pr list --head`
 /// answer (newest first). Older ones on the same branch — an earlier
@@ -315,6 +315,12 @@ pub fn parse_fix_prs(json: &Value, branches: &[String]) -> Vec<(String, FixPr)> 
                         Checks::None => "none",
                     }
                     .to_string(),
+                    merge_sha: Some(str_at(pr, &["mergeCommit", "oid"]))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    head_sha: Some(str_at(pr, &["headRefOid"]))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                 },
             ))
         })

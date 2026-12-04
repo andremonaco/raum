@@ -459,6 +459,18 @@ impl DoppelStore {
         self.read_or_empty(slug, |conn| read_seq(conn, slug, Range::After(cursor)))
     }
 
+    /// The entries with these seqs that the journal still keeps, oldest
+    /// first. Unparsable rows are skipped.
+    pub fn journal_entries(&self, slug: &str, seqs: &[u64]) -> Vec<JournalEntry> {
+        let Some(&first) = seqs.iter().min() else {
+            return Vec::new();
+        };
+        self.journal_since(slug, first.saturating_sub(1))
+            .into_iter()
+            .filter(|e| seqs.contains(&e.seq))
+            .collect()
+    }
+
     /// Append one message to the project's conversation, assigning its
     /// sequence number. Returns the message as written.
     pub fn append_thread(
@@ -498,6 +510,29 @@ impl DoppelStore {
                 None
             })?;
         serde_json::from_str(&body).ok()
+    }
+
+    /// The rows that answer message `seq` (their `reply_to`), any role,
+    /// oldest first. Unparsable rows are skipped.
+    pub fn answers_to(&self, slug: &str, seq: u64) -> Vec<ThreadMessage> {
+        let Ok(seq) = i64::try_from(seq) else {
+            return Vec::new();
+        };
+        self.read_or_empty(slug, |conn| {
+            let bodies: Vec<Option<String>> = conn
+                .prepare_cached(
+                    "SELECT body FROM thread WHERE project = ?1 AND reply_to = ?2 ORDER BY seq, id",
+                )?
+                .query_map(params![slug, seq], |r| {
+                    Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(bodies
+                .into_iter()
+                .flatten()
+                .filter_map(|b| serde_json::from_str(&b).ok())
+                .collect())
+        })
     }
 
     /// Write one chat turn: the ledger as it changed, the rows it posts and

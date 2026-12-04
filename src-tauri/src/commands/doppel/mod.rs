@@ -545,6 +545,9 @@ fn fix_branch(item: &DoppelItem) -> String {
 }
 
 fn notify<R: Runtime>(app: &AppHandle<R>, slug: &str) {
+    // A decision whose card was just acted on stops waiting before the
+    // frontend reads the change.
+    duties::decision::settle_now(app, slug);
     let _ = app.emit(
         DOPPEL_CHANGED_EVENT,
         serde_json::json!({ "projectSlug": slug }),

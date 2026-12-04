@@ -1077,6 +1077,27 @@ impl Ledger {
         true
     }
 
+    /// An investigation found the item is not a real problem here: retire
+    /// it the way a `retire` does, with the reason as its note. Restorable
+    /// ([`Self::restore`]). Returns whether it was live and is closed now.
+    pub fn close_unfounded(&mut self, id: &str, line: &str, now_ms: u64) -> bool {
+        let Some(item) = self.item_mut(id) else {
+            return false;
+        };
+        if !item.status.is_live() {
+            return false;
+        }
+        let line = line.trim().trim_end_matches('.').trim_end();
+        item.status = ItemStatus::Retired;
+        item.snoozed_until_ms = None;
+        item.note = Some(clip(
+            &redact_text(&format!("Investigated: not a real problem. {line}.")),
+            MAX_NOTE_CHARS,
+        ));
+        item.updated_at_ms = now_ms;
+        true
+    }
+
     /// Open items the user has not seen yet — what lights the dot.
     pub fn unseen_count(&self) -> usize {
         self.items
@@ -1276,6 +1297,7 @@ impl Ledger {
         // A clock that ran ahead and was set back.
         changed |= self.activity.clamp_future(now_ms);
         changed |= self.clamp_future_runs(now_ms);
+        changed |= !self.expire_unjudged(now_ms).is_empty();
         for item in &mut self.items {
             match item.status {
                 ItemStatus::Snoozed if item.snoozed_until_ms.is_none_or(|t| t <= now_ms) => {
@@ -1841,6 +1863,7 @@ mod tests {
             url: String::new(),
             state: "open".into(),
             checks: "pending".into(),
+            ..FixPr::default()
         });
         assert!(l.tick(2000 + STUCK_AFTER_MS + 1));
         assert_eq!(l.item_mut(&a).unwrap().status, ItemStatus::Claimed);
@@ -2654,6 +2677,7 @@ mod tests {
             url: "https://example.test/pr/412".into(),
             state: state.into(),
             checks: checks.into(),
+            ..FixPr::default()
         };
         let seen = |l: &mut Ledger, pr: FixPr, at| {
             l.note_fix_prs(&[(format!("doppel/fix-the-lockfile-{id}"), pr)], at)
@@ -3618,6 +3642,7 @@ mod tests {
             url: String::new(),
             state: "open".into(),
             checks: "green".into(),
+            ..FixPr::default()
         });
         assert_eq!(outcome(&mut l, &checked), Err(Refusal::PrOpen));
         assert_eq!(l.items[0].status, ItemStatus::Open);

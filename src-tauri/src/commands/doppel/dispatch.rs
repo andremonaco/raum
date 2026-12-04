@@ -13,6 +13,7 @@ use std::sync::{LazyLock, Mutex};
 
 use raum_core::agent::AgentKind;
 use raum_core::config::{Autonomy, Config, DoppelConfig};
+use raum_core::doppel::duty::{Opened, fix};
 use raum_core::doppel::harness::harness_for;
 use raum_core::doppel::{
     ActivityKind, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole, build_fix_prompt,
@@ -229,6 +230,38 @@ pub(super) fn mark_fix_started(
     true
 }
 
+/// Record the started fix on its card, then open the duty that follows it
+/// past its merge (`duty::fix::open_fix`). Returns whether the card changed.
+pub(super) fn record_fix_started(
+    svc: &DoppelService,
+    slug: &str,
+    item_id: &str,
+    started: &DoppelFixStarted,
+    harness: AgentKind,
+    origin: FixOrigin,
+) -> bool {
+    let changed = svc.mutate(slug, |ledger, now| {
+        mark_fix_started(ledger, item_id, started, harness, origin, now)
+    });
+    if changed {
+        match fix::open_fix(svc.store(), slug, &svc.ledger(slug), item_id, now_ms()) {
+            Ok(Opened::Refused(why)) => {
+                info!(
+                    project = slug,
+                    item = item_id,
+                    why,
+                    "doppel: no fix duty opened"
+                );
+            }
+            Err(e) => {
+                warn!(error = %e, project = slug, item = item_id, "doppel: fix duty not opened");
+            }
+            Ok(_) => {}
+        }
+    }
+    changed
+}
+
 /// Reserve a card against duplicate launches and a project against
 /// concurrent automatic launches. A key with no item ID reserves the project.
 type StartingKey = (String, Option<String>);
@@ -282,9 +315,7 @@ pub async fn dispatch_fix<R: Runtime>(
     };
     match result {
         Ok((started, harness, activity, unconfirmed)) => {
-            svc.mutate(slug, |ledger, now| {
-                mark_fix_started(ledger, item_id, &started, harness, origin, now)
-            });
+            record_fix_started(&svc, slug, item_id, &started, harness, origin);
             let line = match (origin, unconfirmed) {
                 (_, true) => format!(
                     "tmux has yet to confirm the fix on `{}`. Its session is in the dock.",

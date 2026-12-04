@@ -428,6 +428,7 @@ mod tests {
             url: "https://x/pr/12".into(),
             state: "merged".into(),
             checks: "green".into(),
+            ..FixPr::default()
         });
         let mut risk = item("risk01", ItemStatus::Open, 3_000, 3_000);
         risk.kind = ItemKind::Risk;

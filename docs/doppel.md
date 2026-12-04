@@ -361,7 +361,13 @@ session for everything else.
   of you,
 - **Investigate** (read-only) — a stronger agent looks into it and reports
   back into the card and the thread; later looks see the start of that
-  report on the card,
+  report on the card. Every investigation ends in a decision, said in its
+  message: worth fixing (the card recommends the fix, and you start it; an
+  investigation never starts one), one question for you, or not a real
+  problem (the card closes; restore brings it back). A card raised from text
+  written outside your team is never closed that way: doppel asks you to
+  close it. The decision waits until you act on the card or answer the
+  message,
 - **Fix in a worktree** (new worktree, opens a pull request) — a stronger
   agent gets a fresh worktree on a `doppel/…` branch as a background session
   with instructions to first check that the problem is real (and stop if it
