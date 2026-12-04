@@ -109,6 +109,9 @@ const MAX_LESSON_CHARS: usize = 200;
 pub const REFLECT_MIN_VERDICTS: usize = 3;
 pub const REFLECT_GAP_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 pub const REFLECT_MAX_GAP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// A reflection or ideas run that failed (or never finished) is tried again
+/// after this, not after the days a successful one waits.
+pub const RETRY_MS: u64 = 6 * 60 * 60 * 1000;
 pub(crate) const MAX_RULE_CHARS: usize = 240;
 /// Research report kept on an item.
 pub const MAX_RESEARCH_CHARS: usize = 8000;
@@ -754,7 +757,11 @@ impl Ledger {
 
     /// Enough has happened since doppel last thought its reports over:
     /// several new verdicts and a few days, or anything at all in a month.
+    /// Not while a failed reflection waits to be retried.
     pub fn reflection_due(&self, now_ms: u64) -> bool {
+        if now_ms < self.reflect_retry_at_ms {
+            return false;
+        }
         let verdicts = self
             .memory
             .iter()
@@ -763,6 +770,39 @@ impl Ledger {
         let since = now_ms.saturating_sub(self.last_reflect_ms);
         (verdicts >= REFLECT_MIN_VERDICTS && since > REFLECT_GAP_MS)
             || (verdicts > 0 && since > REFLECT_MAX_GAP_MS)
+    }
+
+    /// A reflection run ended. Only a successful one counts as having
+    /// thought things over; a failed one is retried in [`RETRY_MS`].
+    pub fn finish_reflection(&mut self, ok: bool, now_ms: u64) {
+        if ok {
+            self.last_reflect_ms = now_ms;
+            self.reflect_retry_at_ms = 0;
+        } else {
+            self.reflect_retry_at_ms = now_ms + RETRY_MS;
+        }
+    }
+
+    /// The slow ideas look is due: `ideas_days` since the last one that
+    /// succeeded, and none started in the last [`RETRY_MS`].
+    pub fn ideas_due(&self, now_ms: u64, ideas_days: u32) -> bool {
+        ideas_days > 0
+            && now_ms.saturating_sub(self.last_ideas_ms)
+                >= u64::from(ideas_days) * 24 * 60 * 60 * 1000
+            && now_ms >= self.ideas_retry_at_ms
+    }
+
+    /// An ideas run starts: no other starts for [`RETRY_MS`]. A lease, not
+    /// a success; [`Self::finish_ideas`] records how it went.
+    pub fn start_ideas(&mut self, now_ms: u64) {
+        self.ideas_retry_at_ms = now_ms + RETRY_MS;
+    }
+
+    /// An ideas run ended. Only a successful one moves the clock by days.
+    pub fn finish_ideas(&mut self, ok: bool, now_ms: u64) {
+        if ok {
+            self.last_ideas_ms = now_ms;
+        }
     }
 
     /// Remove a standing instruction. Removing one doppel learned by itself
@@ -3021,6 +3061,88 @@ mod tests {
         assert!(r.outcomes[0].result.is_ok());
         assert_eq!(r.added, 1);
         assert!(l.is_muted("issues"), "the mute itself stays");
+    }
+
+    const HOUR: u64 = 60 * 60 * 1000;
+    const DAY: u64 = 24 * HOUR;
+
+    #[test]
+    fn a_failed_ideas_run_does_not_count_as_done() {
+        let mut l = Ledger::default();
+        let now = 100 * DAY;
+        assert!(l.ideas_due(now, 7));
+        l.start_ideas(now);
+        l.finish_ideas(false, now + HOUR);
+        assert_eq!(l.last_ideas_ms, 0, "nothing came of it");
+        assert!(!l.ideas_due(now + 2 * HOUR, 7));
+        // Tried again in hours, not in a week.
+        assert!(l.ideas_due(now + RETRY_MS, 7));
+        // Switched off: never due.
+        assert!(!Ledger::default().ideas_due(now, 0));
+    }
+
+    #[test]
+    fn ideas_are_not_started_twice_while_one_runs() {
+        let mut l = Ledger::default();
+        let now = 100 * DAY;
+        l.start_ideas(now);
+        // Still running (or never came back): not started again.
+        assert!(!l.ideas_due(now + 1, 7));
+        assert!(!l.ideas_due(now + RETRY_MS - 1, 7));
+        l.finish_ideas(true, now + 10 * 60 * 1000);
+        assert_eq!(l.last_ideas_ms, now + 10 * 60 * 1000);
+        // Done: the next one waits its days, not the lease.
+        assert!(!l.ideas_due(now + RETRY_MS + 1, 7));
+        assert!(!l.ideas_due(now + 6 * DAY, 7));
+        assert!(l.ideas_due(now + 10 * 60 * 1000 + 7 * DAY, 7));
+    }
+
+    /// Four verdicts at `at_ms`, enough to reflect on after a few days.
+    fn verdicts(at_ms: u64) -> Vec<Reported> {
+        (0..4)
+            .map(|n| Reported {
+                id: format!("v{at_ms}-{n}"),
+                title: format!("Report {n}"),
+                category: "ideas".into(),
+                sources: Vec::new(),
+                response: Response::Rejected,
+                at_ms,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_reflection_is_retried_in_hours_not_days() {
+        let mut l = Ledger {
+            memory: verdicts(DAY),
+            ..Ledger::default()
+        };
+        let now = DAY + REFLECT_GAP_MS + 1;
+        assert!(l.reflection_due(now));
+        l.finish_reflection(false, now);
+        assert_eq!(l.last_reflect_ms, 0, "not thought over");
+        assert!(!l.reflection_due(now + HOUR));
+        assert!(!l.reflection_due(now + RETRY_MS - 1));
+        assert!(l.reflection_due(now + RETRY_MS));
+    }
+
+    #[test]
+    fn a_successful_reflection_moves_the_clock() {
+        let mut l = Ledger {
+            memory: verdicts(DAY),
+            ..Ledger::default()
+        };
+        let now = DAY + REFLECT_GAP_MS + 1;
+        l.finish_reflection(false, now);
+        l.finish_reflection(true, now + RETRY_MS);
+        assert_eq!(l.last_reflect_ms, now + RETRY_MS);
+        assert_eq!(l.reflect_retry_at_ms, 0);
+        // The verdicts it thought over do not make it due again.
+        assert!(!l.reflection_due(now + RETRY_MS + REFLECT_GAP_MS + 1));
+        // New ones do, after the usual gap.
+        l.memory.extend(verdicts(now + RETRY_MS + 1));
+        assert!(!l.reflection_due(now + RETRY_MS + 2 * HOUR));
+        assert!(l.reflection_due(now + RETRY_MS + REFLECT_GAP_MS + 1));
     }
 
     #[test]

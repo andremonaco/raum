@@ -368,7 +368,9 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   you under *What it has learned about you*, where each can be forgotten. A
   lesson switches nothing off; it shifts what doppel looks for. When you
   give your agents the same correction three or more times and it is not
-  written down in the project, the reflection proposes recording it.
+  written down in the project, the reflection proposes recording it. A
+  reflection that fails is tried again a few hours later; only one that
+  worked waits for new verdicts.
 - **It remembers what you told it.** Background looks see what you wrote to
   doppel in the last two weeks, also when it did not become a standing
   instruction.
@@ -603,7 +605,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 | Watch             | Stage   | What it reports                                           | Source |
 | ----------------- | ------- | --------------------------------------------------------- | ------ |
-| `ideas`           | ideate  | Three improvements with the best value-to-effort ratio    | the stronger agent, every `ideas_days` — off by default (`ideas_days = 0`) |
+| `ideas`           | ideate  | Three improvements with the best value-to-effort ratio    | the stronger agent, every `ideas_days` after one that worked (a failed one is retried in hours) — off by default (`ideas_days = 0`) |
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |

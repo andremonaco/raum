@@ -1579,9 +1579,11 @@ impl DoppelService {
                 && cfg.ideas_days > 0
                 && cfg.research == Autonomy::Auto
                 && generates(ledger, cfg, WATCH_IDEAS)
-                && now.saturating_sub(ledger.last_ideas_ms) >= u64::from(cfg.ideas_days) * DAY_MS;
+                && ledger.ideas_due(now, cfg.ideas_days);
             if ideas_due {
-                ledger.last_ideas_ms = now;
+                // Taken for a few hours, not done: `research` records how it
+                // went.
+                ledger.start_ideas(now);
             }
             true
         });
@@ -2776,8 +2778,9 @@ impl DoppelService {
         let learned = tauri::async_runtime::spawn_blocking(move || {
             let mut learned = Vec::new();
             svc.mutate(&owned, |ledger, now| {
-                // Thought over, whatever came of it.
-                ledger.last_reflect_ms = now;
+                // Thought over only when it worked; a failure is retried in
+                // hours, not in days.
+                ledger.finish_reflection(result.is_ok(), now);
                 match result {
                     Ok(mut out) => {
                         out.ops
@@ -3317,11 +3320,16 @@ impl DoppelService {
             }
         }
         let (svc, owned) = (self.clone(), slug.to_string());
+        let ideas_ok = item_id.is_none().then_some(result.is_ok());
         let attach = item_id.clone().zip(result.ok());
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
                 if let Some((id, report)) = &attach {
                     ledger.set_research(id, report, now);
+                }
+                // Only an ideas look that worked waits its days.
+                if let Some(ok) = ideas_ok {
+                    ledger.finish_ideas(ok, now);
                 }
                 ledger.record_run(record);
                 true

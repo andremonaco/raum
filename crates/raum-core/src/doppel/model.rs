@@ -748,8 +748,13 @@ pub struct Ledger {
     pub checked_at_ms: std::collections::BTreeMap<String, u64>,
     /// Watches that could not be read on the last heartbeat, and why.
     pub blind: std::collections::BTreeMap<String, String>,
-    /// When the slow "how could this project be better" look last ran.
+    /// When the slow "how could this project be better" look last ran
+    /// successfully.
     pub last_ideas_ms: u64,
+    /// No ideas run starts before this: set when one starts (a lease, so a
+    /// run in flight is not started twice), so a failed or skipped one is
+    /// tried again after [`crate::doppel::ledger::RETRY_MS`], not after days.
+    pub ideas_retry_at_ms: u64,
     /// Capabilities (`doppel::trust::Capability::key`) the user answered
     /// "keep asking" for: doppel does not offer to do them on its own again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -773,8 +778,11 @@ pub struct Ledger {
     /// What doppel has concluded about this developer and project from how
     /// its reports were taken — shown to every run, and to the user.
     pub lessons: Vec<Lesson>,
-    /// When doppel last thought over how its reports were taken.
+    /// When doppel last thought over how its reports were taken,
+    /// successfully.
     pub last_reflect_ms: u64,
+    /// A failed reflection waits until this before it is tried again.
+    pub reflect_retry_at_ms: u64,
     /// Pull requests doppel merged on its own (green Dependabot bumps),
     /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
