@@ -769,7 +769,7 @@ pub fn doppel_probe_set<R: Runtime>(
 /// project from now on. `auto` is written to the project's own
 /// `project.toml`; `keep_asking` only stops the question from coming back.
 /// Only ever called from a click. Taking it back is said in the chat (the
-/// `ask` op, `DoppelService::apply_ask_ops`).
+/// `ask` op, `service::ask_changes`).
 #[tauri::command(async)]
 pub fn doppel_permission_set<R: Runtime>(
     app: AppHandle<R>,

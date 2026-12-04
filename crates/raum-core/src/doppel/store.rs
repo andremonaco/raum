@@ -9,6 +9,10 @@
 //!   window.
 //! * `legacy_import` — projects whose old JSON files have been looked for.
 //! * `quarantine` — ledgers that no longer parsed, kept for salvage.
+//! * `message_effects` — what each chat message changed, keyed by the
+//!   developer's message and the effect's place in the turn
+//!   ([`DoppelStore::commit_turn`]). Kept apart from the thread, so trimming
+//!   thread rows never loses one.
 //! * `removed_projects` — projects removed from raum, by canonical root. Their
 //!   data stays; the next registration of the same root adopts it under its
 //!   new slug, and the old slug is retired: writes to it are refused.
@@ -48,6 +52,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::{info, warn};
 
+use super::effects::{EffectState, MessageEffect};
 use super::model::{DoppelItem, JournalEntry, Ledger, RunRecord, ThreadMessage};
 use crate::store::StoreError;
 
@@ -82,6 +87,7 @@ const PROJECT_TABLES: &[&str] = &[
     "thread",
     "legacy_import",
     "quarantine",
+    "message_effects",
 ];
 
 /// Tables holding a project's doppel data. The `legacy_import` marker is not
@@ -93,6 +99,7 @@ const DATA_TABLES: &[&str] = &[
     "journal",
     "thread",
     "quarantine",
+    "message_effects",
 ];
 
 /// Schema migrations, in order; `PRAGMA user_version` counts those applied.
@@ -176,6 +183,23 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX thread_by_run ON thread (project, run_id) WHERE run_id IS NOT NULL;
      ALTER TABLE journal ADD COLUMN author TEXT;
      CREATE INDEX journal_by_author ON journal (project, author, id);",
+    // 4: what each chat message changed (`commit_turn`).
+    "CREATE TABLE message_effects (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        message_seq INTEGER NOT NULL,
+        ord INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        state TEXT NOT NULL,
+        receipt_seq INTEGER,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        pending_write INTEGER NOT NULL DEFAULT 0,  -- 1 while a config write outside SQLite is owed
+        body TEXT NOT NULL,
+        UNIQUE (project, message_seq, ord)
+     );
+     CREATE INDEX message_effects_by_receipt ON message_effects (project, receipt_seq);
+     CREATE INDEX message_effects_pending ON message_effects (project) WHERE pending_write = 1;",
 ];
 
 /// The migration after which the rows already stored are upgraded once, in
@@ -204,6 +228,40 @@ struct Db {
     conn: Option<Connection>,
     /// Projects checked for legacy files since `conn` was opened.
     checked: HashSet<String>,
+}
+
+/// One row a chat turn posts. `ords`: the effects it reports (they get its
+/// seq as their `receipt_seq`); empty for a plain row ("New: …" rows, a
+/// learned-mute notice, the reply).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiptRow {
+    pub message: ThreadMessage,
+    pub ords: Vec<u32>,
+}
+
+/// Everything a chat turn writes to the database, in one transaction.
+#[derive(Debug)]
+pub struct TurnWrite<'a> {
+    /// The developer's message; with each effect's `ord`, the key.
+    pub message_seq: u64,
+    /// The ledger as the turn changed it; `None` when unchanged.
+    pub ledger: Option<&'a Ledger>,
+    /// `ord` 0.. in turn order.
+    pub effects: Vec<MessageEffect>,
+    /// In posting order: the receipt, "New:" rows, the reply.
+    pub receipts: Vec<ReceiptRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnWritten {
+    /// As written, with their seqs and links.
+    Now {
+        effects: Vec<MessageEffect>,
+        receipts: Vec<ThreadMessage>,
+    },
+    /// This message already has effects: it was applied before. Nothing was
+    /// written.
+    Already,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -333,13 +391,7 @@ impl DoppelStore {
     }
 
     pub fn save_ledger(&self, slug: &str, ledger: &Ledger) -> Result<(), StoreError> {
-        let refused = self
-            .shared
-            .unreadable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(slug);
-        if refused {
+        if self.is_unreadable(slug) {
             return Err(DbError::Refused(format!(
                 "the doppel ledger of {slug} could not be read; not overwriting it"
             ))
@@ -419,6 +471,187 @@ impl DoppelStore {
                 None
             })?;
         serde_json::from_str(&body).ok()
+    }
+
+    /// Write one chat turn: the ledger as it changed, the rows it posts and
+    /// the effects of the developer's message, each effect linked to the row
+    /// that reports it — all in one transaction, so a restart can never
+    /// leave a change without its receipt, a receipt without its change, or
+    /// apply a message twice. `Already` when the message has effects from
+    /// before; a duplicate key fails the whole write.
+    pub fn commit_turn(&self, slug: &str, w: TurnWrite<'_>) -> Result<TurnWritten, StoreError> {
+        if w.ledger.is_some() && self.is_unreadable(slug) {
+            return Err(DbError::Refused(format!(
+                "the doppel ledger of {slug} could not be read; not overwriting it"
+            ))
+            .into());
+        }
+        let ledger = w.ledger.map(LedgerRows::split).transpose()?;
+        let seq = i64::try_from(w.message_seq).unwrap_or(i64::MAX);
+        Ok(self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_live(&tx, slug)?;
+            let applied: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM message_effects
+                   WHERE project = ?1 AND message_seq = ?2)",
+                params![slug, seq],
+                |r| r.get(0),
+            )?;
+            if applied {
+                return Ok(TurnWritten::Already);
+            }
+            if let Some(rows) = &ledger {
+                write_ledger(&tx, slug, rows)?;
+            }
+            let mut effects = w.effects.clone();
+            let mut receipts = Vec::with_capacity(w.receipts.len());
+            for row in &w.receipts {
+                let mut message = row.message.clone();
+                append_seq_tx(&tx, slug, THREAD_KEEP, &mut message)?;
+                for e in effects.iter_mut().filter(|e| row.ords.contains(&e.ord)) {
+                    e.receipt_seq = Some(message.seq);
+                }
+                receipts.push(message);
+            }
+            for e in &mut effects {
+                e.message_seq = w.message_seq;
+                insert_effect(&tx, slug, e)?;
+            }
+            tx.commit()?;
+            Ok(TurnWritten::Now { effects, receipts })
+        })?)
+    }
+
+    /// A config write owed by an effect finished. `failed = None`: its flag is
+    /// cleared. `Some((note, receipt))`: in one transaction the effect becomes
+    /// `Failed` with `note`, its flag is cleared, and the row that reported
+    /// it (its `receipt_seq`) is rewritten with `receipt` — the same seq, so
+    /// it is corrected in place and never posted twice. Nothing happens when
+    /// the flag is already clear.
+    pub fn settle_write(
+        &self,
+        slug: &str,
+        message_seq: u64,
+        ord: u32,
+        failed: Option<(String, ThreadMessage)>,
+    ) -> Result<(), StoreError> {
+        let seq = i64::try_from(message_seq).unwrap_or(i64::MAX);
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row: Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, body FROM message_effects
+                     WHERE project = ?1 AND message_seq = ?2 AND ord = ?3 AND pending_write = 1",
+                    params![slug, seq, ord],
+                    |r| Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned))),
+                )
+                .optional()?;
+            let Some((id, body)) = row else {
+                return Ok(());
+            };
+            let mut effect = body.and_then(|b| serde_json::from_str::<MessageEffect>(&b).ok());
+            if let Some(e) = &mut effect {
+                e.pending_write = false;
+                e.updated_at_ms = u64::try_from(now).unwrap_or_default();
+                if let Some((note, _)) = &failed {
+                    e.state = EffectState::Failed;
+                    e.note = Some(note.clone());
+                }
+            }
+            match &effect {
+                Some(e) => {
+                    tx.execute(
+                        "UPDATE message_effects
+                         SET state = ?2, pending_write = 0, updated_at_ms = ?3, body = ?4
+                         WHERE id = ?1",
+                        params![id, label(&e.state), now, serde_json::to_string(e)?],
+                    )?;
+                }
+                // A body that does not read: only the columns can be set.
+                None => {
+                    let state = if failed.is_some() {
+                        label(&EffectState::Failed)
+                    } else {
+                        label(&EffectState::Applied)
+                    };
+                    tx.execute(
+                        "UPDATE message_effects
+                         SET state = ?2, pending_write = 0, updated_at_ms = ?3 WHERE id = ?1",
+                        params![id, state, now],
+                    )?;
+                }
+            }
+            let receipt_seq = effect.as_ref().and_then(|e| e.receipt_seq);
+            if let (Some((_, receipt)), Some(receipt_seq)) = (&failed, receipt_seq) {
+                let mut receipt = receipt.clone();
+                receipt.seq = receipt_seq;
+                receipt.scrub();
+                rewrite_seq(&tx, slug, &receipt)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Every effect that still owes a config write, in every project.
+    pub fn pending_writes_all(&self) -> Vec<(String, MessageEffect)> {
+        self.with_db(None, |conn| {
+            let rows: Vec<(String, Option<String>)> = conn
+                .prepare(
+                    "SELECT project, body FROM message_effects WHERE pending_write = 1
+                     ORDER BY id",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(project, body)| {
+                    let effect = serde_json::from_str(&body?).ok();
+                    if effect.is_none() {
+                        warn!(project, "doppel: skipped an unreadable effect");
+                    }
+                    Some((project, effect?))
+                })
+                .collect())
+        })
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "doppel: read failed");
+            Vec::new()
+        })
+    }
+
+    /// The effects of the developer's message `message_seq`, in turn order.
+    pub fn effects_for(&self, slug: &str, message_seq: u64) -> Vec<MessageEffect> {
+        let seq = i64::try_from(message_seq).unwrap_or(i64::MAX);
+        self.read_or_empty(slug, |conn| {
+            let bodies: Vec<Option<String>> = conn
+                .prepare_cached(
+                    "SELECT body FROM message_effects WHERE project = ?1 AND message_seq = ?2
+                     ORDER BY ord",
+                )?
+                .query_map(params![slug, seq], |r| {
+                    Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(bodies
+                .into_iter()
+                .flatten()
+                .filter_map(|b| serde_json::from_str(&b).ok())
+                .collect())
+        })
+    }
+
+    /// The last load of `slug`'s ledger failed: saving over it is refused.
+    fn is_unreadable(&self, slug: &str) -> bool {
+        self.shared
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(slug)
     }
 
     /// Remember that `slug`, registered at `root` (canonical, as the caller
@@ -1423,8 +1656,20 @@ fn append_seq<T: SeqRecord>(
     keep: usize,
     record: &mut T,
 ) -> Result<(), DbError> {
-    record.scrub();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    append_seq_tx(&tx, slug, keep, record)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// [`append_seq`] inside a transaction the caller commits.
+fn append_seq_tx<T: SeqRecord>(
+    tx: &Transaction<'_>,
+    slug: &str,
+    keep: usize,
+    record: &mut T,
+) -> Result<(), DbError> {
+    record.scrub();
     let last: Option<i64> = tx
         .query_row(
             &format!(
@@ -1436,9 +1681,59 @@ fn append_seq<T: SeqRecord>(
         )
         .optional()?;
     record.set_seq(last.map_or(1, |s| s as u64 + 1));
-    insert_seq(&tx, slug, record)?;
-    T::trim(&tx, slug, keep, record)?;
-    tx.commit()?;
+    insert_seq(tx, slug, record)?;
+    T::trim(tx, slug, keep, record)?;
+    Ok(())
+}
+
+/// Replace the stored row `record.seq()` of `slug` with `record`, keeping
+/// its place.
+fn rewrite_seq<T: SeqRecord>(tx: &Transaction<'_>, slug: &str, record: &T) -> Result<(), DbError> {
+    let body = serde_json::to_string(record)?;
+    let seq = i64::try_from(record.seq()).unwrap_or(i64::MAX);
+    let columns = record.columns();
+    let set: Vec<String> = T::COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} = ?{}", i + 3))
+        .collect();
+    let mut values: Vec<&dyn ToSql> = Vec::with_capacity(T::COLUMNS.len() + 3);
+    values.push(&slug);
+    values.push(&seq);
+    values.extend(columns.iter().map(|c| c as &dyn ToSql));
+    values.push(&body);
+    tx.execute(
+        &format!(
+            "UPDATE {} SET {}, body = ?{} WHERE project = ?1 AND seq = ?2",
+            T::TABLE,
+            set.join(", "),
+            T::COLUMNS.len() + 3,
+        ),
+        values.as_slice(),
+    )?;
+    Ok(())
+}
+
+/// Insert one effect row; a duplicate key is an error.
+fn insert_effect(tx: &Transaction<'_>, slug: &str, e: &MessageEffect) -> Result<(), DbError> {
+    let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    tx.execute(
+        "INSERT INTO message_effects (project, message_seq, ord, kind, state, receipt_seq,
+           created_at_ms, updated_at_ms, pending_write, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            slug,
+            int(e.message_seq),
+            e.ord,
+            e.kind(),
+            label(&e.state),
+            e.receipt_seq.map(int),
+            int(e.created_at_ms),
+            int(e.updated_at_ms),
+            i64::from(e.pending_write),
+            serde_json::to_string(e)?,
+        ],
+    )?;
     Ok(())
 }
 
@@ -1616,8 +1911,9 @@ fn int(v: &Value, key: &str) -> Sql {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doppel::effects::{Effect, Lean};
     use crate::doppel::model::{
-        DoppelItem, ItemStatus, JournalKind, ReplyCertainty, RunRecord, ThreadRole,
+        DoppelItem, ItemStatus, JournalKind, MessageScope, ReplyCertainty, RunRecord, ThreadRole,
     };
     use crate::doppel::origin::PromptAuthor;
 
@@ -2265,6 +2561,374 @@ mod tests {
         assert_eq!(again.read_thread("b", 10), b);
         assert_eq!(snapshot(&conn), before);
         assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
+    }
+
+    #[test]
+    fn an_old_database_gains_message_effects() {
+        for version in [2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            old_database_with_malformed_rows(dir.path(), version);
+            let store = DoppelStore::new(dir.path());
+            // The thread reads as it did; nothing was quarantined.
+            assert_eq!(seqs(&store.read_thread("a", 10)), vec![1, 2], "{version}");
+            assert_eq!(seqs(&store.read_thread("b", 10)), vec![1, 2], "{version}");
+            assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
+            let conn = raw(dir.path());
+            let version_now: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version_now, MIGRATIONS.len() as i64);
+            assert_eq!(count(&conn, "message_effects", "a"), 0);
+            let indexes: Vec<String> = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master
+                     WHERE type = 'index' AND tbl_name = 'message_effects' AND sql IS NOT NULL
+                     ORDER BY name",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(
+                indexes,
+                vec!["message_effects_by_receipt", "message_effects_pending"]
+            );
+            // A turn can be committed in it right away.
+            let written = store
+                .commit_turn(
+                    "a",
+                    turn(2, None, vec![effect(0)], vec![receipt("Noted.", &[0])]),
+                )
+                .unwrap();
+            assert!(matches!(written, TurnWritten::Now { .. }));
+            assert_eq!(store.effects_for("a", 2).len(), 1);
+            // The malformed rows are still there, untouched.
+            let bodies: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM thread WHERE project = 'a' AND seq BETWEEN 3 AND 5",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bodies, 3);
+        }
+    }
+
+    fn effect(ord: u32) -> MessageEffect {
+        MessageEffect {
+            ord,
+            ..MessageEffect::new(
+                0,
+                Effect::Instruction {
+                    text: format!("rule {ord}"),
+                    watch: None,
+                    lean: Lean::Less,
+                    scope: MessageScope::Project,
+                    global_hint: false,
+                    rule_id: None,
+                },
+                EffectState::Applied,
+                1,
+            )
+        }
+    }
+
+    fn receipt(text: &str, ords: &[u32]) -> ReceiptRow {
+        ReceiptRow {
+            message: ThreadMessage {
+                role: ThreadRole::Doppel,
+                reply_to: Some(2),
+                reply_certainty: Some(ReplyCertainty::Explicit),
+                ..message(text)
+            },
+            ords: ords.to_vec(),
+        }
+    }
+
+    fn turn(
+        message_seq: u64,
+        ledger: Option<&Ledger>,
+        effects: Vec<MessageEffect>,
+        receipts: Vec<ReceiptRow>,
+    ) -> TurnWrite<'_> {
+        TurnWrite {
+            message_seq,
+            ledger,
+            effects,
+            receipts,
+        }
+    }
+
+    /// Everything a turn could have written, for "nothing changed".
+    fn turn_state(
+        store: &DoppelStore,
+        dir: &Path,
+        slug: &str,
+    ) -> (Ledger, Vec<ThreadMessage>, i64) {
+        (
+            store.load_ledger(slug),
+            store.read_thread(slug, 100),
+            count(&raw(dir), "message_effects", slug),
+        )
+    }
+
+    /// The developer's message 1 in project `p`, and a ledger with one card
+    /// more than the stored one.
+    fn chat_setup(store: &DoppelStore) -> Ledger {
+        store
+            .append_thread(
+                "p",
+                ThreadMessage {
+                    role: ThreadRole::User,
+                    ..message("stop flagging lint, and look at the parser")
+                },
+            )
+            .unwrap();
+        store.save_ledger("p", &Ledger::default()).unwrap();
+        Ledger {
+            items: vec![item("ab12cd")],
+            ..Ledger::default()
+        }
+    }
+
+    #[test]
+    fn a_turn_commits_its_change_effects_and_receipt_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let changed = chat_setup(&store);
+        let written = store
+            .commit_turn(
+                "p",
+                turn(
+                    1,
+                    Some(&changed),
+                    vec![effect(0), effect(1)],
+                    vec![
+                        receipt(
+                            "Noted for p: \"rule 0\"\nAdded a card: title ab12cd",
+                            &[0, 1],
+                        ),
+                        ReceiptRow {
+                            message: ThreadMessage {
+                                role: ThreadRole::Event,
+                                item_id: Some("ab12cd".into()),
+                                ..message("New: title ab12cd")
+                            },
+                            ords: Vec::new(),
+                        },
+                        receipt(&format!("Done, {KEY}"), &[]),
+                    ],
+                ),
+            )
+            .unwrap();
+        let TurnWritten::Now { effects, receipts } = written else {
+            panic!("not written");
+        };
+        // The card is in the ledger.
+        assert_eq!(store.load_ledger("p"), changed);
+        // Receipt, "New:" row, reply, in that order, after the message.
+        let thread = store.read_thread("p", 10);
+        assert_eq!(seqs(&thread), vec![1, 2, 3, 4]);
+        assert_eq!(thread[1..].to_vec(), receipts);
+        assert!(thread[1].text.starts_with("Noted for p"));
+        assert_eq!(thread[2].text, "New: title ab12cd");
+        // Rows are redacted before they are written.
+        assert!(thread[3].text.starts_with("Done, ") && !thread[3].text.contains(KEY));
+        // Both effects link to the receipt, as stored.
+        assert!(
+            effects
+                .iter()
+                .all(|e| e.receipt_seq == Some(2) && e.message_seq == 1)
+        );
+        assert_eq!(store.effects_for("p", 1), effects);
+        let kinds: Vec<(String, String, Option<i64>, i64)> = raw(dir.path())
+            .prepare(
+                "SELECT kind, state, receipt_seq, pending_write FROM message_effects
+                 WHERE project = 'p' ORDER BY ord",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            kinds,
+            vec![
+                ("instruction".into(), "applied".into(), Some(2), 0),
+                ("instruction".into(), "applied".into(), Some(2), 0),
+            ]
+        );
+    }
+
+    /// Two effects with one key: the insert fails after the ledger, the
+    /// rows and the first effect were written.
+    fn failing_turn(changed: &Ledger) -> TurnWrite<'_> {
+        turn(
+            1,
+            Some(changed),
+            vec![effect(0), effect(0)],
+            vec![receipt("Noted.", &[0]), receipt("Here is why.", &[])],
+        )
+    }
+
+    #[test]
+    fn a_failed_commit_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let changed = chat_setup(&store);
+        let before = turn_state(&store, dir.path(), "p");
+        assert!(store.commit_turn("p", failing_turn(&changed)).is_err());
+        // The ledger, the thread and the effects are exactly as before.
+        assert_eq!(turn_state(&store, dir.path(), "p"), before);
+        assert!(store.effects_for("p", 1).is_empty());
+    }
+
+    #[test]
+    fn a_receipt_is_never_without_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let changed = chat_setup(&store);
+        assert!(store.commit_turn("p", failing_turn(&changed)).is_err());
+        // No receipt row was left without the effects it reports.
+        assert_eq!(seqs(&store.read_thread("p", 10)), vec![1]);
+        // A good turn leaves every listed effect linked.
+        let TurnWritten::Now { effects, receipts } = store
+            .commit_turn(
+                "p",
+                turn(
+                    1,
+                    Some(&changed),
+                    vec![effect(0), effect(1), effect(2)],
+                    vec![receipt("Noted.", &[0, 2]), receipt("And this.", &[1])],
+                ),
+            )
+            .unwrap()
+        else {
+            panic!("not written");
+        };
+        let links: Vec<Option<u64>> = effects.iter().map(|e| e.receipt_seq).collect();
+        assert_eq!(
+            links,
+            vec![
+                Some(receipts[0].seq),
+                Some(receipts[1].seq),
+                Some(receipts[0].seq)
+            ]
+        );
+        assert_eq!(store.effects_for("p", 1), effects);
+    }
+
+    #[test]
+    fn a_message_is_never_applied_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let changed = chat_setup(&store);
+        let write = || {
+            turn(
+                1,
+                Some(&changed),
+                vec![effect(0), effect(1)],
+                vec![receipt("Noted.", &[0, 1])],
+            )
+        };
+        assert!(matches!(
+            store.commit_turn("p", write()).unwrap(),
+            TurnWritten::Now { .. }
+        ));
+        assert_eq!(
+            store.commit_turn("p", write()).unwrap(),
+            TurnWritten::Already
+        );
+        assert_eq!(store.load_ledger("p").items.len(), 1);
+        assert_eq!(seqs(&store.read_thread("p", 10)), vec![1, 2]);
+        assert_eq!(store.effects_for("p", 1).len(), 2);
+        // Another message is its own turn.
+        assert!(matches!(
+            store
+                .commit_turn(
+                    "p",
+                    turn(2, None, vec![effect(0)], vec![receipt("Ok.", &[0])])
+                )
+                .unwrap(),
+            TurnWritten::Now { .. }
+        ));
+    }
+
+    #[test]
+    fn settling_a_write_twice_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        chat_setup(&store);
+        let owed = |ord| MessageEffect {
+            pending_write: true,
+            before: Some(serde_json::json!({"p": "auto"})),
+            after: Some(serde_json::json!({"p": "ask"})),
+            ..effect(ord)
+        };
+        let TurnWritten::Now { receipts, .. } = store
+            .commit_turn(
+                "p",
+                turn(
+                    1,
+                    None,
+                    vec![owed(0), owed(1)],
+                    vec![receipt("Noted twice.", &[0, 1]), receipt("Reply.", &[])],
+                ),
+            )
+            .unwrap()
+        else {
+            panic!("not written");
+        };
+        let pending = store.pending_writes_all();
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .all(|(slug, e)| slug == "p" && e.pending_write)
+        );
+
+        // Done: the flag goes; a second settle is a no-op.
+        store.settle_write("p", 1, 0, None).unwrap();
+        let after_first = store.effects_for("p", 1);
+        assert!(!after_first[0].pending_write);
+        assert_eq!(after_first[0].state, EffectState::Applied);
+        store
+            .settle_write("p", 1, 0, Some(("late".into(), message("late"))))
+            .unwrap();
+        assert_eq!(store.effects_for("p", 1), after_first);
+
+        // Failed: the effect says so, its receipt is rewritten in place.
+        let corrected = ThreadMessage {
+            text: format!("I could not save that (disk full, {KEY})."),
+            ..receipts[0].clone()
+        };
+        store
+            .settle_write("p", 1, 1, Some(("disk full".into(), corrected)))
+            .unwrap();
+        let failed = &store.effects_for("p", 1)[1];
+        assert_eq!(failed.state, EffectState::Failed);
+        assert_eq!(failed.note.as_deref(), Some("disk full"));
+        assert!(!failed.pending_write);
+        let thread = store.read_thread("p", 10);
+        assert_eq!(seqs(&thread), vec![1, 2, 3], "no row was added");
+        assert!(
+            thread[1]
+                .text
+                .starts_with("I could not save that (disk full, ")
+        );
+        assert!(!thread[1].text.contains(KEY));
+        assert_eq!(thread[1].reply_to, Some(2));
+        assert_eq!(thread[2].text, "Reply.");
+        assert!(store.pending_writes_all().is_empty());
+        let flags: i64 = raw(dir.path())
+            .query_row(
+                "SELECT COUNT(*) FROM message_effects WHERE pending_write = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flags, 0);
     }
 
     #[test]

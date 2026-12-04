@@ -28,16 +28,20 @@ use raum_core::doppel::deps::{
     parse_cargo_toml, parse_go_mod, parse_package_json, parse_package_lock, parse_pyproject,
     parse_requirements, resolve,
 };
+use raum_core::doppel::effects::{
+    self, ChatTurn, Effect, EffectState, Lean, MessageEffect, answering,
+};
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::{
     ActiveSession, Addressed, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
-    HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, ObserverContext,
-    RESEARCH_SYSTEM_PROMPT, ReplyCertainty, RunOutcome, RunRecord, RunUsage, SYSTEM_PROMPT,
-    ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS,
-    build_ideas_prompt, build_prompt, build_research_prompt, default_observer_model, headless_spec,
-    new_run_id, ops_schema, parse_research,
+    HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
+    ObserverContext, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome,
+    RunRecord, RunUsage, SYSTEM_PROMPT, ThreadMessage, ThreadRole, TurnWrite, TurnWritten,
+    WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt, build_prompt,
+    build_research_prompt, default_observer_model, headless_spec, new_run_id, ops_schema,
+    parse_research,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity};
 use raum_core::doppel::{
@@ -464,17 +468,7 @@ impl DoppelService {
         }
         for rule in learned {
             info!(project = slug, rule = %rule.text, "doppel: learned to stop raising a category");
-            let message = ThreadMessage {
-                at_ms: now,
-                role: ThreadRole::Doppel,
-                text: format!(
-                    "{} I'll leave that alone from now on. Remove the instruction under \
-                     \"Standing instructions\" if you want it back.",
-                    rule.text
-                ),
-                ..ThreadMessage::default()
-            };
-            if let Err(e) = self.store.append_thread(slug, message) {
+            if let Err(e) = self.store.append_thread(slug, learned_notice(&rule, now)) {
                 warn!(error = %e, project = slug, "doppel: thread append failed");
             }
         }
@@ -563,6 +557,312 @@ impl DoppelService {
         })
     }
 
+    /// One chat turn, committed as a whole: under the io lock the ledger is
+    /// loaded and ticked, `f` applies the turn and returns its effects in
+    /// turn order (what code held back before the ledger, the ledger's, the
+    /// config writes), closures are stamped and learning runs; the effects
+    /// are numbered, `rows` builds what the turn posts from them, and the
+    /// ledger, the effects and every row are written in one transaction
+    /// ([`DoppelStore::commit_turn`]). On failure nothing was kept and the
+    /// effects come back for the receipt of the failure.
+    pub fn commit_chat_turn(
+        &self,
+        slug: &str,
+        message_seq: u64,
+        f: impl FnOnce(&mut Ledger, u64) -> Vec<MessageEffect>,
+        rows: impl FnOnce(&[MessageEffect]) -> Vec<ReceiptRow>,
+    ) -> Result<TurnWritten, TurnFailed> {
+        let _io = self.inner.io.lock();
+        let now = now_ms();
+        let mut ledger = self.store.load_ledger(slug);
+        let before = ledger.clone();
+        ledger.tick(now);
+        let mut effects = f(&mut ledger, now);
+        ledger.stamp_closures();
+        let learned = ledger.learn(now);
+        for (ord, e) in effects.iter_mut().enumerate() {
+            e.message_seq = message_seq;
+            e.ord = u32::try_from(ord).unwrap_or(u32::MAX);
+            e.created_at_ms = now;
+            e.updated_at_ms = now;
+        }
+        let mut receipts = rows(&effects);
+        receipts.extend(learned.iter().map(|rule| ReceiptRow {
+            message: learned_notice(rule, now),
+            ords: Vec::new(),
+        }));
+        let changed = ledger != before;
+        match self.store.commit_turn(
+            slug,
+            TurnWrite {
+                message_seq,
+                ledger: changed.then_some(&ledger),
+                effects: effects.clone(),
+                receipts,
+            },
+        ) {
+            Ok(written) => {
+                if matches!(written, TurnWritten::Now { .. }) {
+                    for rule in &learned {
+                        info!(project = slug, rule = %rule.text, "doppel: learned to stop raising a category");
+                    }
+                }
+                Ok(written)
+            }
+            Err(e) => Err(TurnFailed {
+                error: e.to_string(),
+                effects,
+            }),
+        }
+    }
+
+    /// A config write an effect owed has finished (see
+    /// [`DoppelStore::settle_write`]); `failed`: why it did not happen. The
+    /// row that reported the effect is then rewritten in place to say so.
+    fn settle(
+        &self,
+        config: &Mutex<ConfigStore>,
+        slug: &str,
+        effect: &MessageEffect,
+        failed: Option<String>,
+    ) {
+        let failed = failed.map(|note| {
+            let receipt = self.receipt_after_failure(config, slug, effect, &note);
+            (note, receipt)
+        });
+        let _io = self.inner.io.lock();
+        if let Err(e) = self
+            .store
+            .settle_write(slug, effect.message_seq, effect.ord, failed)
+        {
+            warn!(project = slug, error = %e, "doppel: settling a config write failed");
+        }
+    }
+
+    /// The row that reported `effect`, rebuilt from what was stored with
+    /// `effect` now failed (`note`).
+    fn receipt_after_failure(
+        &self,
+        config: &Mutex<ConfigStore>,
+        slug: &str,
+        effect: &MessageEffect,
+        note: &str,
+    ) -> ThreadMessage {
+        let (mut reporting, stored) = {
+            let _io = self.inner.io.lock();
+            (
+                self.store.effects_for(slug, effect.message_seq),
+                effect
+                    .receipt_seq
+                    .and_then(|seq| self.store.thread_message(slug, seq)),
+            )
+        };
+        if !reporting.iter().any(|e| e.ord == effect.ord) {
+            reporting.push(effect.clone());
+        }
+        reporting.retain(|e| e.receipt_seq == effect.receipt_seq);
+        for e in &mut reporting {
+            if e.ord == effect.ord {
+                e.state = EffectState::Failed;
+                e.note = Some(note.to_string());
+                e.pending_write = false;
+            }
+        }
+        let name = config
+            .lock()
+            .ok()
+            .and_then(|s| s.read_project(slug).ok().flatten())
+            .map_or_else(|| slug.to_string(), |p| p.name);
+        let mut receipt = stored.unwrap_or_else(|| ThreadMessage {
+            at_ms: effect.created_at_ms,
+            role: ThreadRole::Doppel,
+            reply_to: Some(effect.message_seq),
+            reply_certainty: Some(ReplyCertainty::Explicit),
+            ..ThreadMessage::default()
+        });
+        receipt.text = effects::receipt_lines(&reporting, &name, |_| None).join("\n");
+        receipt
+    }
+
+    /// Write what the committed effects owe the config, one by one, and
+    /// settle each: done, or failed with its receipt corrected.
+    fn write_owed(&self, config: &Mutex<ConfigStore>, slug: &str, effects: &[MessageEffect]) {
+        for effect in effects.iter().filter(|e| e.pending_write) {
+            let written = config
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|store| write_config_effect(&store, effect));
+            if let Err(e) = &written {
+                warn!(project = slug, error = %e, "doppel: a config write a chat turn asked for failed");
+            }
+            self.settle(config, slug, effect, written.err());
+        }
+    }
+
+    /// Finish the config writes a restart interrupted: for each effect still
+    /// owing one, the config already says `after` (the write happened: only
+    /// the flag is cleared), still says `before` (it is written now), or says
+    /// something else (the developer changed it since: nothing is written,
+    /// and the receipt is corrected in place). A config that cannot be read
+    /// is left for the next start. Returns the projects whose thread changed.
+    pub fn reconcile_pending_writes(&self, config: &Mutex<ConfigStore>) -> Vec<String> {
+        let pending = {
+            let _io = self.inner.io.lock();
+            self.store.pending_writes_all()
+        };
+        let mut touched: Vec<String> = Vec::new();
+        for (slug, effect) in pending {
+            let now = config.lock().ok().and_then(|s| config_now(&s, &effect));
+            let Some(now) = now else {
+                warn!(project = %slug, "doppel: a config write left by a restart waits: the config cannot be read");
+                continue;
+            };
+            let failed = if Some(&now) == effect.after.as_ref() {
+                None
+            } else if Some(&now) == effect.before.as_ref() {
+                config
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|store| write_config_effect(&store, &effect))
+                    .err()
+            } else {
+                Some(effects::CHANGED_SINCE.to_string())
+            };
+            let corrected = failed.is_some();
+            self.settle(config, &slug, &effect, failed);
+            if corrected && !touched.contains(&slug) {
+                touched.push(slug);
+            }
+        }
+        touched
+    }
+
+    /// Commit a chat turn: its change, what it held back and owes, the
+    /// receipt, its "New:" rows and the reply, all answering `message`, in
+    /// one transaction; then the config writes it owes. A turn that cannot
+    /// be saved posts only that it could not. Blocking.
+    fn chat_turn<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        message: &ThreadMessage,
+        r: ChatResult,
+    ) -> Outcome {
+        let ChatResult {
+            applying,
+            result,
+            record,
+            held_back,
+            owed,
+            project_name,
+            run_id,
+            recommend_research,
+            recommend_fix,
+        } = r;
+        let outcome = std::cell::RefCell::new(Outcome::default());
+        let committed = self.commit_chat_turn(
+            slug,
+            message.seq,
+            |ledger, now| {
+                let rules_before = ledger.rules.clone();
+                let (applied, report) = applying.apply(ledger, now, slug, &result, record);
+                if let Some(escalation) = &applied.escalation {
+                    let recommend = match escalation.mode {
+                        EscalationMode::Research => recommend_research,
+                        EscalationMode::Fix => recommend_fix,
+                    };
+                    if recommend && let Some(item) = ledger.item_mut(&escalation.item_id) {
+                        item.recommended = Some(escalation.mode);
+                    }
+                }
+                *outcome.borrow_mut() = applied;
+                let mut effects = held_back;
+                if let (Some(report), Ok(out)) = (&report, &result) {
+                    effects.extend(effects::from_turn(
+                        &out.ops,
+                        &report.outcomes,
+                        &rules_before,
+                        ledger,
+                        message.seq,
+                        now,
+                    ));
+                }
+                // The developer wants to be asked: do not offer it again by
+                // itself.
+                for e in &owed {
+                    if let (EffectState::Applied, Effect::Ask { capability, .. }) =
+                        (e.state, &e.effect)
+                        && !ledger.keep_asking.iter().any(|k| k == capability.key())
+                    {
+                        ledger.keep_asking.push(capability.key().to_string());
+                    }
+                }
+                effects.extend(owed);
+                effects
+            },
+            |effects| {
+                let outcome = outcome.borrow();
+                let receipt = effects::receipt_lines(effects, &project_name, |_| None);
+                effects::chat_rows(
+                    &ChatTurn {
+                        addressed: message,
+                        run_id: &run_id,
+                        now_ms: now_ms(),
+                        reply: outcome.reply.as_deref(),
+                        error: outcome.error.as_deref(),
+                    },
+                    effects,
+                    receipt,
+                )
+            },
+        );
+        let state: tauri::State<'_, AppHandleState> = app.state();
+        match committed {
+            Ok(TurnWritten::Now { effects, .. }) => {
+                self.write_owed(&state.config_store, slug, &effects);
+            }
+            Ok(TurnWritten::Already) => {
+                info!(
+                    project = slug,
+                    seq = message.seq,
+                    "doppel: this message was answered before; nothing posted"
+                );
+                // What it asked for was started the first time.
+                let mut outcome = outcome.borrow_mut();
+                outcome.escalation = None;
+                outcome.added.clear();
+            }
+            Err(TurnFailed { error, mut effects }) => {
+                warn!(project = slug, error = %error, "doppel: a chat turn could not be saved");
+                effects::mark_failed(&mut effects, &error, now_ms());
+                let lines = effects::receipt_lines(&effects, &project_name, |_| None);
+                let text = if lines.is_empty() {
+                    effects::failed_line(&error)
+                } else {
+                    lines.join("\n")
+                };
+                self.post_message(
+                    slug,
+                    answering(
+                        ThreadMessage {
+                            at_ms: now_ms(),
+                            role: ThreadRole::Doppel,
+                            text,
+                            ..ThreadMessage::default()
+                        },
+                        Some(message),
+                        Some(&run_id),
+                    ),
+                );
+                // Nothing was kept: no card to start anything on.
+                let mut outcome = outcome.borrow_mut();
+                outcome.escalation = None;
+                outcome.added.clear();
+            }
+        }
+        outcome.into_inner()
+    }
+
     /// Subscribe to the agent event bus and start the heartbeat. Called once
     /// from Tauri `setup`.
     pub fn start<R: Runtime>(
@@ -571,6 +871,13 @@ impl DoppelService {
         mut states: broadcast::Receiver<AgentStateChanged>,
         mut prompts: broadcast::Receiver<PromptUpdated>,
     ) {
+        // Before any turn: config writes a restart cut short.
+        {
+            let state: tauri::State<'_, AppHandleState> = app.state();
+            for slug in self.reconcile_pending_writes(&state.config_store) {
+                emit_changed(app, &slug);
+            }
+        }
         let (svc, handle) = (self.clone(), app.clone());
         tauri::async_runtime::spawn(async move {
             loop {
@@ -1096,33 +1403,6 @@ impl DoppelService {
             .flatten()
             .map(Pace::from_left)
             .fold(Pace::Full, Pace::slower)
-    }
-
-    /// Take the `ask` ops out of an answer and, in a turn the user started,
-    /// act on them: the user wants to be asked again before doppel does
-    /// something on its own in this project. This is the only way a model's
-    /// answer touches a permission, and it can only take one away; letting
-    /// doppel do more is `doppel_permission_set`, from a click.
-    fn apply_ask_ops(&self, state: &AppHandleState, slug: &str, ops: &mut DoppelOps, chat: bool) {
-        let asked = take_ask_ops(ops);
-        if !chat || asked.is_empty() {
-            return;
-        }
-        for capability in &asked {
-            if let Err(e) = set_project_autonomy(state, slug, *capability, Autonomy::Ask) {
-                warn!(project = %slug, error = %e, "doppel: could not take a permission back");
-            }
-        }
-        // The user wants to be asked: do not offer it again by itself.
-        self.mutate(slug, |ledger, _| {
-            let before = ledger.keep_asking.len();
-            for capability in &asked {
-                if !ledger.keep_asking.iter().any(|k| k == capability.key()) {
-                    ledger.keep_asking.push(capability.key().to_string());
-                }
-            }
-            ledger.keep_asking.len() != before
-        });
     }
 
     /// Visible projects doppel is switched on and not paused for, with their
@@ -2706,34 +2986,78 @@ impl DoppelService {
             ),
             Err(e) => (Err(e), RunUsage::default()),
         };
-        // Instructions meant for every project go to `config.toml`, and
-        // nothing may be added from a watch that is switched off everywhere.
+        // In a chat turn, what the developer's message changes is recorded
+        // as effects and committed with the change and its receipt.
+        let chat = addressed.filter(|_| trigger == Trigger::Chat).cloned();
         let checked_root = plan.job.spec.reads_repo.then(|| plan.job.spec.cwd.clone());
         let outside_input = plan.outside_input;
+        // Held back before the ledger (instructions from a steered turn,
+        // cards pointing at nothing), and owed to the config.
+        let mut held_back: Vec<MessageEffect> = Vec::new();
+        let mut owed: Vec<MessageEffect> = Vec::new();
         let result = result.map(|mut out| {
             // Only a chat turn may record instructions at all (see
             // `allow_rules`); from a steered one none is stored.
-            if outside_input && trigger == Trigger::Chat {
-                drop_tainted_rules(&mut out.ops);
+            if outside_input && chat.is_some() {
+                held_back.extend(drop_tainted_rules(&mut out.ops));
             }
-            let state: tauri::State<'_, AppHandleState> = app.state();
-            apply_global_ops(&state, &mut out.ops, trigger == Trigger::Chat);
-            self.apply_ask_ops(&state, slug, &mut out.ops, trigger == Trigger::Chat);
+            // Instructions meant for every project go to `config.toml`, and
+            // nothing may be added from a watch that is switched off
+            // everywhere.
+            let cfg = {
+                let state: tauri::State<'_, AppHandleState> = app.state();
+                state
+                    .config_store
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.read_config().ok())
+                    .unwrap_or_default()
+            };
+            owed.extend(plan_global_ops(&cfg, &mut out.ops, chat.is_some()));
+            // The only way a model's answer touches a permission, and it can
+            // only take one back; letting doppel do more is a click.
+            let asked = take_ask_ops(&mut out.ops);
+            if chat.is_some() {
+                let current = |c: Capability| match c {
+                    Capability::Research => plan.research,
+                    Capability::Fix => plan.fix,
+                    Capability::Observe => plan.observe,
+                };
+                owed.extend(ask_changes(&asked, current, slug, &plan.project_name));
+            }
             // A look that could read the repository has to have pointed at
             // files that exist.
             if let Some(root) = &checked_root {
-                let invented =
-                    raum_core::doppel::verify_evidence(&mut out.ops, |path| file_lines(root, path));
-                if invented > 0 {
+                let invented = take_invented_adds(&mut out.ops, |path| file_lines(root, path));
+                if !invented.is_empty() {
                     info!(
                         project = slug,
-                        invented, "doppel: dropped adds with made-up evidence"
+                        invented = invented.len(),
+                        "doppel: dropped adds with made-up evidence"
+                    );
+                }
+                if chat.is_some() {
+                    held_back.extend(
+                        invented
+                            .iter()
+                            .filter_map(|op| effects::refused_task(op, Refusal::NoEvidence, 0, 0)),
                     );
                 }
             }
             out
         });
-        let mut record = RunRecord {
+        // What this turn took back is not done on its own in it either.
+        let mut plan = plan;
+        for e in &owed {
+            if let (EffectState::Applied, Effect::Ask { capability, .. }) = (e.state, &e.effect) {
+                match capability {
+                    Capability::Research => plan.research = plan.research.min(Autonomy::Ask),
+                    Capability::Fix => plan.fix = plan.fix.min(Autonomy::Ask),
+                    Capability::Observe => plan.observe = plan.observe.min(Autonomy::Ask),
+                }
+            }
+        }
+        let record = RunRecord {
             at_ms: now_ms(),
             kind: Some(kind),
             manual: !trigger.is_background(),
@@ -2746,89 +3070,49 @@ impl DoppelService {
             id: run_id.clone(),
             ..RunRecord::default()
         };
-        let (max_open, outside_input) = (plan.max_open, plan.outside_input);
-        // A probe proposed by a look that read outside text waits for the
-        // user even when probes are otherwise run unasked.
-        let observe_auto = plan.observe == Autonomy::Auto && !plan.outside_input;
-        // A look may claim an item only for a session that exists.
-        let live_sessions = plan.live_sessions.clone();
-        let cursor = plan.journal_cursor;
-        let skipped_facts = plan.fact_keys.clone();
-        let stages = plan.source_stages.clone();
-        let (svc, owned) = (self.clone(), slug.to_string());
-        let outcome = tauri::async_runtime::spawn_blocking(move || {
-            let mut outcome = Outcome::default();
-            let limits = LedgerLimits {
-                max_open,
-                allow_rules: trigger == Trigger::Chat,
-                observe_auto,
-                allow_lessons: false,
-                outside_input,
-                live_sessions: &live_sessions,
-            };
-            svc.mutate(&owned, |ledger, now| {
-                match result {
-                    Ok(out) => {
-                        let report = ledger.apply_ops(&out.ops, limits, now);
-                        // A card from a custom watch or routine sits in the
-                        // stage that source declared.
-                        for id in &report.added_ids {
-                            if let Some(item) = ledger.item_mut(id) {
-                                item.source_stage =
-                                    item.watch.as_deref().and_then(|w| stages.get(w).copied());
-                            }
-                        }
-                        record.added = report.added;
-                        record.resolved = report.resolved;
-                        record.outcome = if report.changed() {
-                            RunOutcome::Changed
-                        } else {
-                            RunOutcome::Nothing
-                        };
-                        // Only a successful look consumes the journal; a
-                        // failed one retries the same entries next time.
-                        ledger.journal_cursor = ledger.journal_cursor.max(cursor);
-                        info!(project = %owned, ?report, "doppel: triage finished");
-                        outcome.added = report
-                            .added_ids
-                            .iter()
-                            .filter_map(|id| ledger.items.iter().find(|i| &i.id == id))
-                            .map(|i| (i.id.clone(), i.title.clone()))
-                            .collect();
-                        // Stronger agents are expensive: one per look.
-                        outcome.escalation = report.escalations.into_iter().next();
-                        outcome.reply = out.ops.reply;
-                    }
-                    Err(e) => {
-                        warn!(project = %owned, error = %e, "doppel: triage failed");
-                        // Three failures in a row on the same entries: move
-                        // on, or every look from now on is spent on them.
-                        let failing = ledger
-                            .runs
-                            .iter()
-                            .rev()
-                            .filter(|r| is_look(r) || r.manual)
-                            .take(2)
-                            .filter(|r| r.outcome == RunOutcome::Failed)
-                            .count();
-                        if failing == 2 {
-                            ledger.journal_cursor = ledger.journal_cursor.max(cursor);
-                            // The chatter is given up; what the watches
-                            // reported is not. Forgetting their digests has
-                            // the next heartbeat report them afresh.
-                            for key in &skipped_facts {
-                                ledger.facts.remove(key);
-                            }
-                        }
-                        record.outcome = RunOutcome::Failed;
-                        record.error = Some(e.clone());
-                        outcome.error = Some(e);
-                    }
-                }
-                ledger.record_run(record);
-                true
-            });
-            outcome
+        let applying = Applying {
+            max_open: plan.max_open,
+            allow_rules: chat.is_some(),
+            // A probe proposed by a look that read outside text waits for
+            // the user even when probes are otherwise run unasked.
+            observe_auto: plan.observe == Autonomy::Auto && !plan.outside_input,
+            outside_input: plan.outside_input,
+            // A look may claim an item only for a session that exists.
+            live_sessions: plan.live_sessions.clone(),
+            cursor: plan.journal_cursor,
+            skipped_facts: plan.fact_keys.clone(),
+            stages: plan.source_stages.clone(),
+        };
+        let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
+        let project_name = plan.project_name.clone();
+        let run = run_id.clone();
+        let recommend_research = recommends(plan.research, plan.outside_input);
+        let recommend_fix = recommends(plan.fix, plan.outside_input);
+        let outcome = tauri::async_runtime::spawn_blocking(move || match chat {
+            None => {
+                let mut outcome = Outcome::default();
+                svc.mutate(&owned, |ledger, now| {
+                    outcome = applying.apply(ledger, now, &owned, &result, record).0;
+                    true
+                });
+                outcome
+            }
+            Some(message) => svc.chat_turn(
+                &handle,
+                &owned,
+                &message,
+                ChatResult {
+                    applying,
+                    result,
+                    record,
+                    held_back,
+                    owed,
+                    project_name,
+                    run_id: run,
+                    recommend_research,
+                    recommend_fix,
+                },
+            ),
         })
         .await
         .unwrap_or_default();
@@ -2836,43 +3120,25 @@ impl DoppelService {
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
         }
-        // What the run posts carries its id and, in a chat turn, answers the
-        // developer's message.
-        let row = |role: ThreadRole, text: String, item_id: Option<&str>| {
-            answering(
-                ThreadMessage {
-                    at_ms: now_ms(),
-                    role,
-                    text,
-                    item_id: item_id.map(str::to_string),
-                    ..ThreadMessage::default()
-                },
-                addressed,
-                Some(run_id.as_str()),
-            )
-        };
-        for (id, title) in &outcome.added {
-            self.post_message(
-                slug,
-                row(ThreadRole::Event, format!("New: {title}"), Some(id)),
-            );
-        }
-        if trigger == Trigger::Chat {
-            let answer = match (&outcome.reply, &outcome.error) {
-                (Some(reply), _) if !reply.trim().is_empty() => {
-                    row(ThreadRole::Doppel, reply.trim().to_string(), None)
-                }
-                (_, Some(error)) => row(
-                    ThreadRole::Event,
-                    format!(
-                        "I could not answer just now ({}). Nothing was lost; ask again.",
-                        error.lines().next().unwrap_or("unknown error")
+        // A look posts its new cards as it always did; a chat turn's rows
+        // were committed with it.
+        if trigger != Trigger::Chat {
+            for (id, title) in &outcome.added {
+                self.post_message(
+                    slug,
+                    answering(
+                        ThreadMessage {
+                            at_ms: now_ms(),
+                            role: ThreadRole::Event,
+                            text: format!("New: {title}"),
+                            item_id: Some(id.clone()),
+                            ..ThreadMessage::default()
+                        },
+                        None,
+                        Some(run_id.as_str()),
                     ),
-                    None,
-                ),
-                _ => row(ThreadRole::Doppel, "Noted.".to_string(), None),
-            };
-            self.post_message(slug, answer);
+                );
+            }
         }
         // Ending the activity tells the frontend, the new items and the
         // reply included.
@@ -2905,9 +3171,8 @@ impl DoppelService {
                         EscalationMode::Research => plan.research,
                         EscalationMode::Fix => plan.fix,
                     };
-                    if autonomy == Autonomy::Ask
-                        || (autonomy == Autonomy::Auto && plan.outside_input)
-                    {
+                    // A chat turn marked the card in its own commit.
+                    if trigger != Trigger::Chat && recommends(autonomy, plan.outside_input) {
                         let mode = escalation.mode;
                         let changed = self.mutate(slug, |ledger, _| {
                             ledger.item_mut(&escalation.item_id).is_some_and(|item| {
@@ -3275,6 +3540,7 @@ impl DoppelService {
                 spec,
                 scratch,
             },
+            project_name: project.name.clone(),
             max_open: cfg.max_open as usize,
             live_sessions: live_session_ids(&sessions, slug),
             journal_cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
@@ -3695,6 +3961,8 @@ struct Job {
 #[derive(Debug)]
 struct RunPlan {
     job: Job,
+    /// The project's display name, for what doppel says about it.
+    project_name: String,
     max_open: usize,
     /// The project's agent sessions (not shells): the only ones a look may
     /// claim an item for.
@@ -3711,6 +3979,140 @@ struct RunPlan {
     source_stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
 }
 
+/// What applying a triage run to the ledger needs, taken from its plan.
+#[derive(Debug)]
+struct Applying {
+    max_open: usize,
+    allow_rules: bool,
+    observe_auto: bool,
+    outside_input: bool,
+    live_sessions: Vec<String>,
+    cursor: u64,
+    skipped_facts: Vec<String>,
+    stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
+}
+
+impl Applying {
+    /// Apply a triage run's answer (or failure) to the ledger and record the
+    /// run. Returns what there is to post and start, and the ledger's report
+    /// of each op.
+    fn apply(
+        &self,
+        ledger: &mut Ledger,
+        now: u64,
+        slug: &str,
+        result: &Result<HeadlessOutput, String>,
+        mut record: RunRecord,
+    ) -> (Outcome, Option<raum_core::doppel::ApplyReport>) {
+        let mut outcome = Outcome::default();
+        let limits = LedgerLimits {
+            max_open: self.max_open,
+            allow_rules: self.allow_rules,
+            observe_auto: self.observe_auto,
+            allow_lessons: false,
+            outside_input: self.outside_input,
+            live_sessions: &self.live_sessions,
+        };
+        let report = match result {
+            Ok(out) => {
+                let report = ledger.apply_ops(&out.ops, limits, now);
+                // A card from a custom watch or routine sits in the stage
+                // that source declared.
+                for id in &report.added_ids {
+                    if let Some(item) = ledger.item_mut(id) {
+                        item.source_stage = item
+                            .watch
+                            .as_deref()
+                            .and_then(|w| self.stages.get(w).copied());
+                    }
+                }
+                record.added = report.added;
+                record.resolved = report.resolved;
+                record.outcome = if report.changed() {
+                    RunOutcome::Changed
+                } else {
+                    RunOutcome::Nothing
+                };
+                // Only a successful look consumes the journal; a failed one
+                // retries the same entries next time.
+                ledger.journal_cursor = ledger.journal_cursor.max(self.cursor);
+                info!(project = %slug, ?report, "doppel: triage finished");
+                outcome.added = report
+                    .added_ids
+                    .iter()
+                    .filter_map(|id| ledger.items.iter().find(|i| &i.id == id))
+                    .map(|i| (i.id.clone(), i.title.clone()))
+                    .collect();
+                // Stronger agents are expensive: one per look.
+                outcome.escalation = report.escalations.first().cloned();
+                outcome.reply.clone_from(&out.ops.reply);
+                Some(report)
+            }
+            Err(e) => {
+                warn!(project = %slug, error = %e, "doppel: triage failed");
+                // Three failures in a row on the same entries: move on, or
+                // every look from now on is spent on them.
+                let failing = ledger
+                    .runs
+                    .iter()
+                    .rev()
+                    .filter(|r| is_look(r) || r.manual)
+                    .take(2)
+                    .filter(|r| r.outcome == RunOutcome::Failed)
+                    .count();
+                if failing == 2 {
+                    ledger.journal_cursor = ledger.journal_cursor.max(self.cursor);
+                    // The chatter is given up; what the watches reported is
+                    // not. Forgetting their digests has the next heartbeat
+                    // report them afresh.
+                    for key in &self.skipped_facts {
+                        ledger.facts.remove(key);
+                    }
+                }
+                record.outcome = RunOutcome::Failed;
+                record.error = Some(e.clone());
+                outcome.error = Some(e.clone());
+                None
+            }
+        };
+        ledger.record_run(record);
+        (outcome, report)
+    }
+}
+
+/// A chat turn's run, ready to be committed.
+#[derive(Debug)]
+struct ChatResult {
+    applying: Applying,
+    result: Result<HeadlessOutput, String>,
+    record: RunRecord,
+    /// Held back before the ledger.
+    held_back: Vec<MessageEffect>,
+    /// Owed to the config.
+    owed: Vec<MessageEffect>,
+    project_name: String,
+    run_id: String,
+    /// An escalation that will not run by itself marks its card with what
+    /// doppel would do next ([`recommends`]), inside the turn's commit.
+    recommend_research: bool,
+    recommend_fix: bool,
+}
+
+/// An escalation at `autonomy` does not run by itself, so the card is
+/// marked with what doppel would do next and the recommendation is not
+/// lost.
+fn recommends(autonomy: Autonomy, outside_input: bool) -> bool {
+    autonomy == Autonomy::Ask || (autonomy == Autonomy::Auto && outside_input)
+}
+
+/// A chat turn that could not be saved: why, and its effects (none of
+/// them kept).
+#[derive(Debug)]
+pub struct TurnFailed {
+    pub error: String,
+    pub effects: Vec<MessageEffect>,
+}
+
 #[derive(Debug, Default)]
 struct Outcome {
     added: Vec<(String, String)>,
@@ -3719,104 +4121,246 @@ struct Outcome {
     error: Option<String>,
 }
 
-/// `message` as a run posts it: with the run's id and, in a chat turn,
-/// answering the developer's message it was asked about (explicitly: the
-/// turn was started for it).
-fn answering(
-    mut message: ThreadMessage,
-    addressed: Option<&ThreadMessage>,
-    run_id: Option<&str>,
-) -> ThreadMessage {
-    message.run_id = run_id.map(str::to_string);
-    if let Some(addressed) = addressed {
-        message.reply_to = Some(addressed.seq);
-        message.reply_certainty = Some(ReplyCertainty::Explicit);
-    }
-    message
-}
-
 /// A chat turn may record standing instructions, but one that was shown
 /// text anyone can write (an issue, a stranger's pull request, a committed
 /// DOPPEL.md) can be talked into them — and any instruction can make
 /// doppel do less: switch a watch off, stop raising a kind of thing, drop
-/// an instruction the user gave. From such a turn none is stored. The
-/// reply says which were held back and asks the user to say it again, so
-/// nothing that mutes or relaxes is saved because of text they did not write.
-fn drop_tainted_rules(ops: &mut DoppelOps) {
-    let mut held: Vec<String> = Vec::new();
+/// an instruction the user gave. From such a turn none is stored. Returns
+/// one refused effect per instruction held back; the receipt says so and
+/// asks the user to say it again. The reply is left as it is.
+fn drop_tainted_rules(ops: &mut DoppelOps) -> Vec<MessageEffect> {
+    let mut held = Vec::new();
     ops.ops.retain(|op| {
         let kind = op.op.trim().to_ascii_lowercase();
         if kind != "rule" && kind != "unrule" {
             return true;
         }
-        let what = match (kind.as_str(), op.watch.as_deref(), op.note.as_deref()) {
-            ("unrule", ..) => "removing an instruction".to_string(),
-            (_, Some(watch), _) if !watch.trim().is_empty() => {
-                format!("stop watching `{}`", watch.trim())
-            }
-            (_, _, Some(note)) if !note.trim().is_empty() => {
-                let note: String = note.trim().chars().take(120).collect();
-                format!("\u{201c}{note}\u{201d}")
-            }
-            _ => "an instruction".to_string(),
+        let scope = if is_global(op) {
+            MessageScope::All
+        } else {
+            MessageScope::Project
         };
-        held.push(what);
+        let watch = op
+            .watch
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_string);
+        let mut text = effects::rule_text(op.note.as_deref());
+        if text.is_empty()
+            && let Some(watch) = &watch
+        {
+            text = format!(
+                "stop watching {}",
+                raum_core::doppel::sources::source_label(watch)
+            );
+        }
+        let effect = if kind == "rule" {
+            effects::rule_refused(Refusal::OutsideText, &text).map(|note| {
+                MessageEffect::refused(
+                    0,
+                    Effect::Instruction {
+                        text: text.clone(),
+                        watch: watch.clone(),
+                        lean: Lean::Less,
+                        scope,
+                        global_hint: false,
+                        rule_id: None,
+                    },
+                    note,
+                    0,
+                )
+            })
+        } else {
+            effects::unrule_refused(Refusal::OutsideText, &text).map(|note| {
+                MessageEffect::refused(
+                    0,
+                    Effect::Unrule {
+                        rule_id: op
+                            .id
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_string(),
+                        text: text.clone(),
+                        watch: watch.clone(),
+                        scope,
+                    },
+                    note,
+                    0,
+                )
+            })
+        };
+        held.extend(effect);
         false
     });
-    if held.is_empty() {
-        return;
-    }
-    let note = format!(
-        "I did not save {} from this turn: it read text from outside the team, \
-         and that must not change what I watch. If you want it, tell me again in \
-         a message of its own.",
-        held.join("; ")
-    );
-    ops.reply = Some(match ops.reply.take().filter(|r| !r.trim().is_empty()) {
-        Some(reply) => format!("{reply}\n\n{note}"),
-        None => note,
-    });
+    held
 }
 
-/// Take what is not the project ledger's business out of a triage answer:
+/// `mode = "global"`: meant for every project.
+fn is_global(op: &raum_core::doppel::DoppelOp) -> bool {
+    op.mode
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("global"))
+}
+
+/// An instruction for every project as `config.toml` stores it.
+fn global_rule_text(note: Option<&str>) -> String {
+    redact_text(note.unwrap_or_default())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect()
+}
+
+/// Is the global instruction there? One that switches a watch off is kept
+/// as the switch ([`DoppelConfig::add_global_rule`]), any other as its text.
+fn instruction_present(cfg: &DoppelConfig, text: &str, watch: Option<&str>) -> bool {
+    match watch {
+        Some(watch) => cfg.is_muted(watch),
+        None => has_instruction(cfg, text),
+    }
+}
+
+/// Is anything an unrule names among the global instructions: its text, or
+/// the watch it switched off?
+fn unrule_target_present(cfg: &DoppelConfig, text: &str, watch: Option<&str>) -> bool {
+    watch.is_some_and(|w| cfg.is_muted(w)) || has_instruction(cfg, text)
+}
+
+fn has_instruction(cfg: &DoppelConfig, text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && cfg
+            .instructions
+            .iter()
+            .any(|i| i.trim().eq_ignore_ascii_case(text))
+}
+
+/// Make the global instruction `text` / `watch` there (`present`) or gone.
+/// Returns whether anything changed.
+fn set_global_rule(cfg: &mut DoppelConfig, text: &str, watch: Option<&str>, present: bool) -> bool {
+    if present {
+        return cfg.add_global_rule(text, watch);
+    }
+    let before = (cfg.instructions.len(), cfg.muted.len());
+    let text = text.trim();
+    if !text.is_empty() {
+        cfg.instructions
+            .retain(|i| !i.trim().eq_ignore_ascii_case(text));
+    }
+    if let Some(watch) = watch.map(str::trim).filter(|w| !w.is_empty()) {
+        cfg.muted.retain(|m| m != watch);
+    }
+    before != (cfg.instructions.len(), cfg.muted.len())
+}
+
+/// Take what is not the project ledger's business out of a triage answer,
+/// writing nothing:
 ///
-/// * `rule` and `unrule` ops with `mode = "global"` (only honoured in a turn
-///   the user started) are written to `config.toml` instead;
+/// * `rule` and `unrule` ops with `mode = "global"` belong in `config.toml`.
+///   In a chat turn each becomes an effect: applied, with the write still
+///   owed (`pending_write`, `{"*": "absent"}` → `{"*": "present"}` or back),
+///   or refused. Anywhere else they are dropped.
 /// * `add` ops from a watch that is switched off everywhere are dropped.
-fn apply_global_ops(state: &AppHandleState, ops: &mut DoppelOps, chat: bool) {
-    let Ok(store) = state.config_store.lock() else {
-        return;
+fn plan_global_ops(
+    cfg: &raum_core::config::Config,
+    ops: &mut DoppelOps,
+    chat: bool,
+) -> Vec<MessageEffect> {
+    // What the global lists will be once this turn's effects are written,
+    // so a second identical instruction in one answer is a duplicate.
+    let mut planned = cfg.doppel.clone();
+    let mut out = Vec::new();
+    let owed = |effect: Effect, adds: bool| {
+        let (before, after) = if adds {
+            (effects::ABSENT, effects::PRESENT)
+        } else {
+            (effects::PRESENT, effects::ABSENT)
+        };
+        MessageEffect {
+            before: Some(effects::location(effects::EVERY_PROJECT, before)),
+            after: Some(effects::location(effects::EVERY_PROJECT, after)),
+            pending_write: true,
+            ..MessageEffect::new(0, effect, EffectState::Applied, 0)
+        }
     };
-    let Ok(mut cfg) = store.read_config() else {
-        return;
-    };
-    let mut changed = false;
     ops.ops.retain(|op| {
         let kind = op.op.trim().to_ascii_lowercase();
-        let global = op
-            .mode
-            .as_deref()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("global"));
-        if kind == "rule" && global {
-            if chat {
-                changed |= cfg
-                    .doppel
-                    .add_global_rule(op.note.as_deref().unwrap_or_default(), op.watch.as_deref());
+        if (kind == "rule" || kind == "unrule") && is_global(op) {
+            if !chat {
+                return false;
             }
-            return false;
-        }
-        // Taking back what applies to every project: by its text, or the
-        // watch it switched off.
-        if kind == "unrule" && global {
-            if chat {
-                let before = (cfg.doppel.instructions.len(), cfg.doppel.muted.len());
-                if let Some(text) = op.note.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                    cfg.doppel.instructions.retain(|i| i.trim() != text);
+            let watch = op.watch.as_deref().map(str::trim).filter(|w| !w.is_empty());
+            if kind == "rule" {
+                // A watch that is not a source is no switch: the text is kept.
+                let watch = watch.filter(|w| raum_core::doppel::sources::is_source_id(w));
+                let mut text = global_rule_text(op.note.as_deref());
+                if text.is_empty()
+                    && let Some(watch) = watch
+                {
+                    text = format!(
+                        "stop watching {}",
+                        raum_core::doppel::sources::source_label(watch)
+                    );
                 }
-                if let Some(watch) = op.watch.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
-                    cfg.doppel.muted.retain(|m| m != watch);
+                if text.is_empty() {
+                    return false;
                 }
-                changed |= before != (cfg.doppel.instructions.len(), cfg.doppel.muted.len());
+                let effect = Effect::Instruction {
+                    text: text.clone(),
+                    watch: watch.map(str::to_string),
+                    lean: Lean::Less,
+                    scope: MessageScope::All,
+                    global_hint: false,
+                    rule_id: None,
+                };
+                let refusal = if instruction_present(&planned, &text, watch) {
+                    Some(Refusal::Duplicate)
+                } else if watch.is_none() && planned.instructions.len() >= 30 {
+                    Some(Refusal::Full)
+                } else {
+                    None
+                };
+                out.push(
+                    match refusal.and_then(|r| effects::rule_refused(r, &text)) {
+                        Some(note) => MessageEffect::refused(0, effect, note, 0),
+                        None => {
+                            set_global_rule(&mut planned, &text, watch, true);
+                            owed(effect, true)
+                        }
+                    },
+                );
+            } else {
+                let mut text = op
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let present = unrule_target_present(&planned, &text, watch);
+                if text.is_empty()
+                    && let Some(watch) = watch
+                {
+                    text = format!(
+                        "stop watching {}",
+                        raum_core::doppel::sources::source_label(watch)
+                    );
+                }
+                let effect = Effect::Unrule {
+                    rule_id: String::new(),
+                    text: text.clone(),
+                    watch: watch.map(str::to_string),
+                    scope: MessageScope::All,
+                };
+                if present {
+                    set_global_rule(&mut planned, &text, watch, false);
+                    out.push(owed(effect, false));
+                } else if let Some(note) = effects::unrule_refused(Refusal::NotFound, &text) {
+                    out.push(MessageEffect::refused(0, effect, note, 0));
+                }
             }
             return false;
         }
@@ -3826,10 +4370,201 @@ fn apply_global_ops(state: &AppHandleState, ops: &mut DoppelOps, chat: bool) {
                 .as_deref()
                 .is_some_and(|w| cfg.doppel.is_muted(w.trim())))
     });
-    if changed {
-        if let Err(e) = store.write_config(&cfg) {
-            warn!(error = %e, "doppel: writing a global instruction failed");
+    out
+}
+
+/// What asking again before doppel does `asked` on its own in project
+/// `slug` changes, given what is in force there (`current`). Pure; writes
+/// nothing. A chat turn can only take a permission back, never grant one:
+/// `Auto` becomes `Ask` (a write is owed: `{"<slug>": "auto"}` →
+/// `{"<slug>": "ask"}`), `Ask` stays (nothing to write but `keep_asking`),
+/// and `Off` stays off — refused, so asking can never raise it to `Ask`.
+fn ask_changes(
+    asked: &[Capability],
+    current: impl Fn(Capability) -> Autonomy,
+    slug: &str,
+    project: &str,
+) -> Vec<MessageEffect> {
+    asked
+        .iter()
+        .map(|&capability| {
+            let effect = Effect::Ask {
+                capability,
+                scope: MessageScope::Project,
+            };
+            match current(capability) {
+                Autonomy::Off => {
+                    MessageEffect::refused(0, effect, effects::already_off(capability, project), 0)
+                }
+                Autonomy::Ask => MessageEffect::new(0, effect, EffectState::Applied, 0),
+                Autonomy::Auto => MessageEffect {
+                    before: Some(effects::location(slug, autonomy_label(Autonomy::Auto))),
+                    after: Some(effects::location(slug, autonomy_label(Autonomy::Ask))),
+                    pending_write: true,
+                    ..MessageEffect::new(0, effect, EffectState::Applied, 0)
+                },
+            }
+        })
+        .collect()
+}
+
+fn autonomy_label(autonomy: Autonomy) -> &'static str {
+    match autonomy {
+        Autonomy::Off => "off",
+        Autonomy::Ask => "ask",
+        Autonomy::Auto => "auto",
+    }
+}
+
+/// What the config says now at the locations `e.after` names, in the same
+/// shape (`{"*": "present"}`, `{"<slug>": "ask"}`). `None` for an effect
+/// that writes no config, or a config that cannot be read.
+fn config_now(store: &ConfigStore, e: &MessageEffect) -> Option<serde_json::Value> {
+    let after = e.after.as_ref()?.as_object()?;
+    let mut now = serde_json::Map::new();
+    match &e.effect {
+        Effect::Ask { capability, .. } => {
+            for key in after.keys() {
+                let value = if key == effects::EVERY_PROJECT {
+                    capability.of(&store.read_config().ok()?.doppel)
+                } else {
+                    store.read_project(key).ok().flatten()?;
+                    capability.of(&super::config_for_project(store, key))
+                };
+                now.insert(key.clone(), autonomy_label(value).into());
+            }
         }
+        Effect::Instruction {
+            text,
+            watch,
+            scope: MessageScope::All,
+            ..
+        } => {
+            let cfg = store.read_config().ok()?.doppel;
+            let present = instruction_present(&cfg, text, watch.as_deref());
+            now.insert(
+                effects::EVERY_PROJECT.to_string(),
+                if present {
+                    effects::PRESENT
+                } else {
+                    effects::ABSENT
+                }
+                .into(),
+            );
+        }
+        Effect::Unrule {
+            text,
+            watch,
+            scope: MessageScope::All,
+            ..
+        } => {
+            let cfg = store.read_config().ok()?.doppel;
+            let present = unrule_target_present(&cfg, text, watch.as_deref());
+            now.insert(
+                effects::EVERY_PROJECT.to_string(),
+                if present {
+                    effects::PRESENT
+                } else {
+                    effects::ABSENT
+                }
+                .into(),
+            );
+        }
+        _ => return None,
+    }
+    Some(serde_json::Value::Object(now))
+}
+
+/// Make the config say what `e.after` says. Setting what is already there
+/// changes nothing, so doing it twice is harmless.
+fn write_config_effect(store: &ConfigStore, e: &MessageEffect) -> Result<(), String> {
+    let after = e
+        .after
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .ok_or("nothing to write")?;
+    match &e.effect {
+        Effect::Ask { capability, .. } => {
+            for (key, value) in after {
+                let to: Autonomy =
+                    serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                if key == effects::EVERY_PROJECT {
+                    let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+                    let slot = match capability {
+                        Capability::Research => &mut cfg.doppel.research,
+                        Capability::Fix => &mut cfg.doppel.fix,
+                        Capability::Observe => &mut cfg.doppel.observe,
+                    };
+                    if *slot != to {
+                        *slot = to;
+                        store.write_config(&cfg).map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    set_project_autonomy_in(store, key, *capability, to)?;
+                }
+            }
+            Ok(())
+        }
+        Effect::Instruction {
+            text,
+            watch,
+            scope: MessageScope::All,
+            ..
+        }
+        | Effect::Unrule {
+            text,
+            watch,
+            scope: MessageScope::All,
+            ..
+        } => {
+            let present = after
+                .get(effects::EVERY_PROJECT)
+                .and_then(serde_json::Value::as_str)
+                == Some(effects::PRESENT);
+            let mut cfg = store.read_config().map_err(|e| e.to_string())?;
+            if set_global_rule(&mut cfg.doppel, text, watch.as_deref(), present) {
+                store.write_config(&cfg).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        _ => Err("nothing to write".to_string()),
+    }
+}
+
+/// `add` ops whose `path:line` evidence points at nothing in the checkout
+/// are taken out (see `verify_evidence`); returns them.
+fn take_invented_adds(
+    ops: &mut DoppelOps,
+    lines: impl Fn(&str) -> Option<usize>,
+) -> Vec<raum_core::doppel::DoppelOp> {
+    let mut dropped = Vec::new();
+    let mut kept = Vec::with_capacity(ops.ops.len());
+    for op in std::mem::take(&mut ops.ops) {
+        let mut one = DoppelOps {
+            reply: None,
+            ops: vec![op.clone()],
+        };
+        if raum_core::doppel::verify_evidence(&mut one, &lines) > 0 {
+            dropped.push(op);
+        } else {
+            kept.extend(one.ops);
+        }
+    }
+    ops.ops = kept;
+    dropped
+}
+
+/// The thread line doppel posts when it stopped raising a category itself.
+fn learned_notice(rule: &raum_core::doppel::Rule, now: u64) -> ThreadMessage {
+    ThreadMessage {
+        at_ms: now,
+        role: ThreadRole::Doppel,
+        text: format!(
+            "{} I'll leave that alone from now on. Remove the instruction under \
+             \"Standing instructions\" if you want it back.",
+            rule.text
+        ),
+        ..ThreadMessage::default()
     }
 }
 
@@ -4346,6 +5081,16 @@ pub(super) fn set_project_autonomy(
     to: Autonomy,
 ) -> Result<(), String> {
     let store = state.config_store.lock().map_err(|e| e.to_string())?;
+    set_project_autonomy_in(&store, slug, capability, to)
+}
+
+/// [`set_project_autonomy`] on a config store the caller holds.
+fn set_project_autonomy_in(
+    store: &ConfigStore,
+    slug: &str,
+    capability: Capability,
+    to: Autonomy,
+) -> Result<(), String> {
     // Also refuses a slug that is not a plain directory name.
     store
         .read_project(slug)
@@ -5133,12 +5878,12 @@ mod tests {
     }
 
     #[test]
-    fn a_steered_chat_turn_cannot_silence_what_matters_or_undo_instructions() {
+    fn a_steered_turn_records_the_instruction_it_did_not_save() {
         use raum_core::doppel::DoppelOp;
-        let op = |kind: &str, watch: Option<&str>, mode: Option<&str>| DoppelOp {
+        let op = |kind: &str, watch: Option<&str>, mode: Option<&str>, note: &str| DoppelOp {
             op: kind.into(),
             id: Some("r1".into()),
-            note: Some("note".into()),
+            note: Some(note.into()),
             watch: watch.map(str::to_string),
             mode: mode.map(str::to_string),
             ..DoppelOp::default()
@@ -5146,29 +5891,416 @@ mod tests {
         let mut ops = DoppelOps {
             reply: Some("ok".into()),
             ops: vec![
-                op("rule", None, None),
-                op("rule", Some(WATCH_DEPENDABOT_PRS), None),
-                op("rule", Some("security_alerts"), None),
-                op("rule", Some(WATCH_SESSIONS), None),
-                op("rule", None, Some("global")),
-                op(" Unrule", None, None),
-                op("add", None, None),
+                op("rule", None, None, "note"),
+                op("rule", Some(WATCH_DEPENDABOT_PRS), None, "no more bumps"),
+                op("rule", Some("security_alerts"), None, ""),
+                op("rule", Some(WATCH_SESSIONS), None, "quiet"),
+                op("rule", None, Some("global"), "everywhere"),
+                op(" Unrule", None, None, ""),
+                op("add", None, None, "note"),
             ],
         };
-        drop_tainted_rules(&mut ops);
+        let held = drop_tainted_rules(&mut ops);
         let kept: Vec<_> = ops.ops.iter().map(|o| o.op.as_str()).collect();
         assert_eq!(kept, vec!["add"], "no instruction is stored unconfirmed");
-        let reply = ops.reply.unwrap();
-        assert!(reply.starts_with("ok\n\nI did not save "), "{reply}");
-        assert!(reply.contains("stop watching `security_alerts`"), "{reply}");
-        assert!(reply.contains("removing an instruction"), "{reply}");
-        // Nothing held back: the reply is left alone.
+        // The reply is the model's own; what was held back is said by code.
+        assert_eq!(ops.reply.as_deref(), Some("ok"));
+        assert_eq!(held.len(), 6);
+        assert!(held.iter().all(|e| e.state == EffectState::Refused));
+        let scopes: Vec<_> = held
+            .iter()
+            .map(|e| match &e.effect {
+                Effect::Instruction { scope, .. } | Effect::Unrule { scope, .. } => *scope,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(scopes[4], MessageScope::All);
+        assert!(
+            scopes
+                .iter()
+                .enumerate()
+                .all(|(i, s)| i == 4 || *s == MessageScope::Project)
+        );
+        let lines = effects::receipt_lines(&held, "shop", |_| None);
+        assert_eq!(
+            lines,
+            vec![
+                "Not saved: \"note\". This turn read text from outside your team. Say it \
+                 again in a message of its own."
+                    .to_string(),
+                "Not saved: \"no more bumps\". This turn read text from outside your team. \
+                 Say it again in a message of its own."
+                    .to_string(),
+                "Not saved: \"stop watching security alerts\". This turn read text from outside \
+                 your team. Say it again in a message of its own."
+                    .to_string(),
+                "Not saved: \"quiet\". This turn read text from outside your team. Say it \
+                 again in a message of its own."
+                    .to_string(),
+                "Not saved: \"everywhere\". This turn read text from outside your team. Say it \
+                 again in a message of its own."
+                    .to_string(),
+                "Not removed: that instruction. This turn read text from outside your team. \
+                 Say it again in a message of its own."
+                    .to_string(),
+            ]
+        );
+        // Nothing held back: nothing to say.
         let mut clean = DoppelOps {
             reply: Some("ok".into()),
-            ops: vec![op("add", None, None)],
+            ops: vec![op("add", None, None, "note")],
         };
-        drop_tainted_rules(&mut clean);
-        assert_eq!(clean.reply.as_deref(), Some("ok"));
+        assert!(drop_tainted_rules(&mut clean).is_empty());
+        assert_eq!(clean.ops.len(), 1);
+    }
+
+    #[test]
+    fn asking_again_never_raises_a_permission_that_is_off() {
+        let current = |a: Autonomy| move |_| a;
+        let off = ask_changes(&[Capability::Fix], current(Autonomy::Off), "p", "Shop");
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].state, EffectState::Refused);
+        assert!(!off[0].pending_write && off[0].after.is_none());
+        assert_eq!(
+            off[0].note.as_deref(),
+            Some("Starting fixes is already off in Shop.")
+        );
+
+        let auto = ask_changes(
+            &[Capability::Research],
+            current(Autonomy::Auto),
+            "p",
+            "Shop",
+        );
+        assert_eq!(auto[0].state, EffectState::Applied);
+        assert!(auto[0].pending_write);
+        assert_eq!(auto[0].before, Some(serde_json::json!({"p": "auto"})));
+        assert_eq!(auto[0].after, Some(serde_json::json!({"p": "ask"})));
+
+        let ask = ask_changes(&[Capability::Observe], current(Autonomy::Ask), "p", "Shop");
+        assert_eq!(ask[0].state, EffectState::Applied);
+        assert!(!ask[0].pending_write && ask[0].before.is_none() && ask[0].after.is_none());
+        assert_eq!(
+            effects::receipt_lines(&[auto[0].clone(), ask[0].clone()], "Shop", |_| None),
+            vec![
+                "I'll ask before investigating in Shop again.".to_string(),
+                "I already ask before running health checks in Shop.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn global_instructions_become_effects_and_are_written_by_code_only() {
+        use raum_core::doppel::DoppelOp;
+        let op = |kind: &str, note: &str, watch: Option<&str>| DoppelOp {
+            op: kind.into(),
+            note: Some(note.into()),
+            watch: watch.map(str::to_string),
+            mode: Some("global".into()),
+            ..DoppelOp::default()
+        };
+        let mut cfg = raum_core::config::Config::default();
+        cfg.doppel.instructions.push("Write shorter".into());
+        cfg.doppel.muted.push(WATCH_IDEAS.into());
+        let ops = || DoppelOps {
+            reply: None,
+            ops: vec![
+                op("rule", "Mention costs", None),
+                op("rule", "mention   COSTS", None),
+                op("rule", "write shorter", None),
+                op("rule", "", Some(WATCH_DEPENDABOT_PRS)),
+                op("unrule", "Write shorter", None),
+                op("unrule", "never said", None),
+                DoppelOp {
+                    watch: Some(WATCH_IDEAS.into()),
+                    mode: None,
+                    ..op("add", "", None)
+                },
+                DoppelOp {
+                    mode: None,
+                    ..op("add", "", None)
+                },
+            ],
+        };
+        let mut chat = ops();
+        let planned = plan_global_ops(&cfg, &mut chat, true);
+        // Nothing global, and nothing from a watch muted everywhere, reaches
+        // the ledger.
+        assert_eq!(chat.ops.len(), 1);
+        assert_eq!(chat.ops[0].watch, None);
+        let states: Vec<(EffectState, bool)> =
+            planned.iter().map(|e| (e.state, e.pending_write)).collect();
+        assert_eq!(
+            states,
+            vec![
+                (EffectState::Applied, true),
+                (EffectState::Refused, false),
+                (EffectState::Refused, false),
+                (EffectState::Applied, true),
+                (EffectState::Applied, true),
+                (EffectState::Refused, false),
+            ]
+        );
+        assert_eq!(
+            effects::receipt_lines(&planned, "shop", |_| None),
+            vec![
+                "Noted for all projects: \"Mention costs\"".to_string(),
+                "Already noted: \"mention COSTS\"".to_string(),
+                "Already noted: \"write shorter\"".to_string(),
+                "Noted for all projects: \"stop watching Dependabot pull requests\"".to_string(),
+                "Dropped: \"Write shorter\"".to_string(),
+                "No such instruction to remove.".to_string(),
+            ]
+        );
+        assert_eq!(planned[0].before, Some(serde_json::json!({"*": "absent"})));
+        assert_eq!(planned[4].after, Some(serde_json::json!({"*": "absent"})));
+        // The config itself is untouched until the effects are written.
+        assert_eq!(cfg.doppel.instructions, vec!["Write shorter".to_string()]);
+        // Outside a chat turn global ops are dropped without an effect.
+        let mut look = ops();
+        assert!(plan_global_ops(&cfg, &mut look, false).is_empty());
+        assert_eq!(look.ops.len(), 1);
+    }
+
+    /// A config store with project `p` ("Shop") whose `fix` is `auto`.
+    fn config_with_fix_auto(dir: &Path) -> Mutex<ConfigStore> {
+        let root = dir.join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        let config = ConfigStore::new(dir.join("config"));
+        config.ensure_layout().unwrap();
+        let mut project = raum_core::project::project_with_defaults("Shop", root);
+        project.slug = "p".into();
+        config.write_project(&project).unwrap();
+        set_project_autonomy_in(&config, "p", Capability::Fix, Autonomy::Auto).unwrap();
+        assert_eq!(fix_in(&config), Autonomy::Auto);
+        Mutex::new(config)
+    }
+
+    fn fix_in(config: &ConfigStore) -> Autonomy {
+        Capability::Fix.of(&crate::commands::doppel::config_for_project(config, "p"))
+    }
+
+    /// The developer's message 1, and a committed turn for it that owes
+    /// `owed`: receipt row 2 reports it, reply row 3 follows.
+    fn committed(svc: &DoppelService, owed: Vec<MessageEffect>) -> Vec<MessageEffect> {
+        let message = svc
+            .append(
+                "p",
+                ThreadMessage {
+                    role: ThreadRole::User,
+                    text: "ask me before fixing".into(),
+                    ..ThreadMessage::default()
+                },
+            )
+            .unwrap();
+        let written = svc
+            .commit_chat_turn(
+                "p",
+                message.seq,
+                |_, _| owed,
+                |es| {
+                    let turn = ChatTurn {
+                        addressed: &message,
+                        run_id: "r1",
+                        now_ms: 5,
+                        reply: Some("Sure."),
+                        error: None,
+                    };
+                    effects::chat_rows(&turn, es, effects::receipt_lines(es, "Shop", |_| None))
+                },
+            )
+            .unwrap();
+        let TurnWritten::Now { effects, receipts } = written else {
+            panic!("not written");
+        };
+        assert_eq!(
+            receipts.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(effects.iter().all(|e| e.receipt_seq == Some(2)));
+        effects
+    }
+
+    fn fix_ask() -> Vec<MessageEffect> {
+        ask_changes(&[Capability::Fix], |_| Autonomy::Auto, "p", "Shop")
+    }
+
+    #[test]
+    fn a_restart_before_the_config_write_finishes_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_fix_auto(dir.path());
+        let root = dir.path().join("doppel");
+        committed(&DoppelService::with_root(&root), fix_ask());
+        // The app stopped before the write: the setting is still `auto`.
+        assert_eq!(fix_in(&config.lock().unwrap()), Autonomy::Auto);
+
+        let restarted = DoppelService::with_root(&root);
+        assert!(restarted.reconcile_pending_writes(&config).is_empty());
+        assert_eq!(fix_in(&config.lock().unwrap()), Autonomy::Ask);
+        let effect = &restarted.store.effects_for("p", 1)[0];
+        assert_eq!(effect.state, EffectState::Applied);
+        assert!(!effect.pending_write);
+        assert!(restarted.store.pending_writes_all().is_empty());
+        let thread = restarted.thread("p", 10);
+        assert_eq!(thread.len(), 3, "still one receipt");
+        assert_eq!(
+            thread[1].text,
+            "I'll ask before starting fixes in Shop again."
+        );
+
+        // Again: nothing left to do.
+        let before =
+            std::fs::read_to_string(dir.path().join("config/projects/p/project.toml")).unwrap();
+        assert!(restarted.reconcile_pending_writes(&config).is_empty());
+        assert_eq!(restarted.thread("p", 10), thread);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config/projects/p/project.toml")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_restart_after_the_config_write_only_clears_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_fix_auto(dir.path());
+        let root = dir.path().join("doppel");
+        let effects = committed(&DoppelService::with_root(&root), fix_ask());
+        // The write happened; the app stopped before the flag was cleared.
+        write_config_effect(&config.lock().unwrap(), &effects[0]).unwrap();
+        let toml = dir.path().join("config/projects/p/project.toml");
+        let written = std::fs::read_to_string(&toml).unwrap();
+        let thread = DoppelService::with_root(&root).thread("p", 10);
+
+        let restarted = DoppelService::with_root(&root);
+        assert!(restarted.reconcile_pending_writes(&config).is_empty());
+        assert_eq!(fix_in(&config.lock().unwrap()), Autonomy::Ask);
+        assert_eq!(
+            std::fs::read_to_string(&toml).unwrap(),
+            written,
+            "not written twice"
+        );
+        assert!(restarted.store.pending_writes_all().is_empty());
+        assert_eq!(
+            restarted.store.effects_for("p", 1)[0].state,
+            EffectState::Applied
+        );
+        assert_eq!(
+            restarted.thread("p", 10),
+            thread,
+            "the receipt is untouched"
+        );
+    }
+
+    #[test]
+    fn a_setting_changed_in_between_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_fix_auto(dir.path());
+        let root = dir.path().join("doppel");
+        committed(&DoppelService::with_root(&root), fix_ask());
+        // Before the restart the developer switched fixes off by hand.
+        set_project_autonomy_in(&config.lock().unwrap(), "p", Capability::Fix, Autonomy::Off)
+            .unwrap();
+
+        let restarted = DoppelService::with_root(&root);
+        assert_eq!(
+            restarted.reconcile_pending_writes(&config),
+            vec!["p".to_string()]
+        );
+        assert_eq!(fix_in(&config.lock().unwrap()), Autonomy::Off);
+        let effect = &restarted.store.effects_for("p", 1)[0];
+        assert_eq!(effect.state, EffectState::Failed);
+        assert_eq!(effect.note.as_deref(), Some(effects::CHANGED_SINCE));
+        assert!(!effect.pending_write);
+        let thread = restarted.thread("p", 10);
+        assert_eq!(thread.len(), 3, "corrected in place");
+        assert_eq!(thread[1].seq, 2);
+        assert_eq!(thread[1].text, effects::CHANGED_SINCE);
+        assert_eq!(thread[1].reply_to, Some(1));
+        assert_eq!(thread[2].text, "Sure.");
+    }
+
+    #[test]
+    fn a_failed_config_write_corrects_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_fix_auto(dir.path());
+        let svc = DoppelService::with_root(&dir.path().join("doppel"));
+        let effects = committed(&svc, fix_ask());
+        // project.toml can no longer be read.
+        std::fs::write(
+            dir.path().join("config/projects/p/project.toml"),
+            "this is [not toml",
+        )
+        .unwrap();
+        svc.write_owed(&config, "p", &effects);
+        let effect = &svc.store.effects_for("p", 1)[0];
+        assert_eq!(effect.state, EffectState::Failed);
+        assert!(!effect.pending_write);
+        let thread = svc.thread("p", 10);
+        assert_eq!(thread.len(), 3, "no new row");
+        assert_eq!(thread[1].seq, 2);
+        assert!(
+            thread[1].text.starts_with("I could not save that ("),
+            "{}",
+            thread[1].text
+        );
+        assert!(svc.store.pending_writes_all().is_empty());
+    }
+
+    #[test]
+    fn a_global_instruction_survives_a_restart_the_same_way() {
+        use raum_core::doppel::DoppelOp;
+        let rule = || {
+            let mut ops = DoppelOps {
+                reply: None,
+                ops: vec![DoppelOp {
+                    op: "rule".into(),
+                    note: Some("Mention costs".into()),
+                    mode: Some("global".into()),
+                    ..DoppelOp::default()
+                }],
+            };
+            plan_global_ops(&raum_core::config::Config::default(), &mut ops, true)
+        };
+        let instructions = |config: &Mutex<ConfigStore>| {
+            config
+                .lock()
+                .unwrap()
+                .read_config()
+                .unwrap()
+                .doppel
+                .instructions
+        };
+        // Before the write.
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_fix_auto(dir.path());
+        let root = dir.path().join("doppel");
+        committed(&DoppelService::with_root(&root), rule());
+        assert!(instructions(&config).is_empty());
+        let restarted = DoppelService::with_root(&root);
+        restarted.reconcile_pending_writes(&config);
+        assert_eq!(instructions(&config), vec!["Mention costs".to_string()]);
+        assert!(restarted.store.pending_writes_all().is_empty());
+        restarted.reconcile_pending_writes(&config);
+        assert_eq!(instructions(&config), vec!["Mention costs".to_string()]);
+        assert_eq!(
+            restarted.thread("p", 10)[1].text,
+            "Noted for all projects: \"Mention costs\""
+        );
+
+        // After the write.
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_fix_auto(dir.path());
+        let root = dir.path().join("doppel");
+        let effects = committed(&DoppelService::with_root(&root), rule());
+        write_config_effect(&config.lock().unwrap(), &effects[0]).unwrap();
+        let restarted = DoppelService::with_root(&root);
+        assert!(restarted.reconcile_pending_writes(&config).is_empty());
+        assert_eq!(instructions(&config), vec!["Mention costs".to_string()]);
+        assert_eq!(
+            restarted.store.effects_for("p", 1)[0].state,
+            EffectState::Applied
+        );
+        assert!(restarted.store.pending_writes_all().is_empty());
     }
 
     #[test]

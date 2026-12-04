@@ -572,6 +572,24 @@ pub enum Refusal {
     Invalid,
 }
 
+/// Which projects a message, or what it changed, is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageScope {
+    /// The project the message was written to.
+    #[default]
+    Project,
+    /// Every project.
+    All,
+}
+
+impl MessageScope {
+    #[must_use]
+    pub fn is_project(&self) -> bool {
+        *self == Self::Project
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationMode {

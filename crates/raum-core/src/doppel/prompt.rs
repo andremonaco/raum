@@ -626,9 +626,10 @@ answering\"); earlier lines are context you already answered.",
         let _ = writeln!(
             p,
             "7. {which} Answer in `reply`: plain text, a few sentences at most, in their \
-language, no markdown headings. If it gives an instruction, record it with `rule` and confirm in \
-`reply` what you will do differently. If it asks you to look into something, `add` it (and \
-`escalate` if it needs a stronger agent) and say so."
+language, no markdown headings. If it gives an instruction, record it with `rule`. If it asks \
+you to look into something, `add` it (and `escalate` if it needs a stronger agent). Do not say in \
+`reply` what you saved, added, removed or changed: raum tells them itself, from what was actually \
+stored."
         );
     } else {
         p.push_str(

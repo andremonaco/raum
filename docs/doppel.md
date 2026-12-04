@@ -221,6 +221,17 @@ saved, it comes back to the message box and nothing is sent. A project
 counts as seen only for what was actually on screen: a card you did not
 scroll to was not seen.
 
+When a message changes something, doppel first says what it actually
+changed ("Noted for my-app: …", "Not added: … (you turned it down before)")
+and then answers. That line comes from what was stored, not from what the
+answer says: the change, that line and the record of it are saved together,
+or none of them is, and a message is never applied twice. A change to your
+settings (taking back a permission, an instruction for all projects) is
+finished after a restart if raum stopped in the middle; if you changed that
+setting yourself in the meantime, doppel leaves it alone and corrects the
+line to say nothing was saved. When doppel had no answer and nothing
+changed, it says so instead of a bare "Noted.".
+
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not
 see** and why (gh not signed in, a missing permission, a rate limit). A watch
@@ -370,8 +381,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 
 - "look into why the deploy workflow keeps failing" → it adds an item and, if
   it cannot judge it itself, escalates.
-- "stop flagging Dependabot PRs" → it records a **standing instruction** and
-  confirms what it will do differently.
+- "stop flagging Dependabot PRs" → it records a **standing instruction**, and
+  its answer starts with the instruction as it was stored.
 
 ## Getting to know a project
 
@@ -577,8 +588,8 @@ characters) after its standing instructions and lessons. It cannot grant
 doppel anything: what doppel may do on its own stays in your settings. The
 file counts as outside input, like an issue or a pull request: a look that
 read it starts no fix on its own, and a chat turn that read outside text
-stores no instruction at all: its reply says what it held back, and you add
-it yourself in the chat if you want it.
+stores no instruction at all: doppel says what it held back, and you add it
+yourself in the chat if you want it.
 Settings, watches and routines a project wants to share go in `[doppel]` of
 its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
@@ -928,7 +939,8 @@ there to ask again ("ask me before you fix anything"), which takes the
 permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
 only take a permission away, never grant one, so nothing an agent read can
-talk doppel into more autonomy. Merging Dependabot pull requests is never
+talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
+already asks, or the capability is off, doppel says so and changes nothing. Merging Dependabot pull requests is never
 learned.
 
 The same keys can be set by hand in `config.toml` (all projects) or a
@@ -1069,6 +1081,8 @@ every project, keyed by project slug:
   (`ledger_items`, `ledger_runs`).
 - `journal` — what happened, newest 400 to 600 entries.
 - `thread` — the conversation, newest 300 to 500 messages.
+- `message_effects`: what each of your messages changed (or was refused),
+  linked to the line in the thread that said so.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for

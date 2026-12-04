@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use super::knowledge::ProbeStatus;
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Reported, Response, Rule,
-    RunRecord,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Refusal, Reported, Response,
+    Rule, RunRecord,
 };
 use super::origin::Origin;
 use super::secrets::redact_text;
@@ -34,9 +34,9 @@ pub const MAX_RUN_HISTORY: usize = 2000;
 /// The observer may add at most this many items per run, whatever the cap.
 pub const MAX_ADDS_PER_RUN: usize = 2;
 
-const MAX_TITLE_CHARS: usize = 90;
-const MAX_WHY_CHARS: usize = 320;
-const MAX_PROMPT_CHARS: usize = 1500;
+pub(crate) const MAX_TITLE_CHARS: usize = 90;
+pub(crate) const MAX_WHY_CHARS: usize = 320;
+pub(crate) const MAX_PROMPT_CHARS: usize = 1500;
 const MAX_NOTE_CHARS: usize = 240;
 const MAX_EVIDENCE: usize = 4;
 const MAX_EVIDENCE_CHARS: usize = 200;
@@ -109,7 +109,7 @@ const MAX_LESSON_CHARS: usize = 200;
 pub const REFLECT_MIN_VERDICTS: usize = 3;
 pub const REFLECT_GAP_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 pub const REFLECT_MAX_GAP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-const MAX_RULE_CHARS: usize = 240;
+pub(crate) const MAX_RULE_CHARS: usize = 240;
 /// Research report kept on an item.
 pub const MAX_RESEARCH_CHARS: usize = 8000;
 /// Pull requests doppel merged on its own that the ledger remembers.
@@ -137,6 +137,18 @@ pub struct ApplyReport {
     pub added_ids: Vec<String>,
     /// Items the triage model wants a stronger agent on.
     pub escalations: Vec<Escalation>,
+    /// What became of each op, in the order of the ops.
+    pub outcomes: Vec<OpOutcome>,
+}
+
+/// What became of one op: the id it applied to, or why code refused it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpOutcome {
+    /// Its position among the run's ops.
+    pub index: usize,
+    /// The op, trimmed and lowercase.
+    pub op: String,
+    pub result: Result<String, Refusal>,
 }
 
 impl ApplyReport {
@@ -167,13 +179,24 @@ impl Ledger {
     /// corrupt the ledger or resurrect something the user closed.
     pub fn apply_ops(&mut self, ops: &DoppelOps, limits: LedgerLimits, now_ms: u64) -> ApplyReport {
         let mut report = ApplyReport::default();
-        for op in &ops.ops {
-            let applied = match op.op.trim().to_ascii_lowercase().as_str() {
+        for (index, op) in ops.ops.iter().enumerate() {
+            let kind = op.op.trim().to_ascii_lowercase();
+            let target = || {
+                op.id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .ok_or(Refusal::Invalid)
+            };
+            let result: Result<String, Refusal> = match kind.as_str() {
                 "add" => {
-                    let id = ((report.added as usize) < MAX_ADDS_PER_RUN)
-                        .then(|| self.apply_add(op, limits, now_ms))
-                        .flatten();
-                    if let Some(id) = &id {
+                    let id = if (report.added as usize) < MAX_ADDS_PER_RUN {
+                        self.apply_add(op, limits, now_ms)
+                    } else {
+                        Err(Refusal::Full)
+                    };
+                    if let Ok(id) = &id {
                         report.added += 1;
                         report.added_ids.push(id.clone());
                         if let Some(mode) = op.mode.as_deref().and_then(EscalationMode::parse) {
@@ -183,45 +206,51 @@ impl Ledger {
                             });
                         }
                     }
-                    id.is_some()
+                    id
                 }
                 "escalate" => {
-                    let target = op
-                        .id
+                    let mode = op
+                        .mode
                         .as_deref()
-                        .map(str::trim)
-                        .filter(|id| {
-                            self.items
-                                .iter()
-                                .any(|i| i.id == *id && i.status == ItemStatus::Open)
-                        })
-                        .zip(op.mode.as_deref().and_then(EscalationMode::parse));
-                    if let Some((id, mode)) = target {
-                        report.escalations.push(Escalation {
-                            item_id: id.to_string(),
-                            mode,
-                        });
+                        .and_then(EscalationMode::parse)
+                        .ok_or(Refusal::Invalid);
+                    let id = target().and_then(|id| match self.items.iter().find(|i| i.id == id) {
+                        Some(i) if i.status == ItemStatus::Open => Ok(id),
+                        Some(_) => Err(Refusal::WrongState),
+                        None => Err(Refusal::NotFound),
+                    });
+                    match (id, mode) {
+                        (Ok(id), Ok(mode)) => {
+                            report.escalations.push(Escalation {
+                                item_id: id.clone(),
+                                mode,
+                            });
+                            Ok(id)
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
                     }
-                    target.is_some()
                 }
                 "know" => {
-                    let id = self.fresh_id(op.note.as_deref().unwrap_or_default(), now_ms);
+                    let note = op.note.as_deref().unwrap_or_default();
+                    let id = self.fresh_id(note, now_ms);
                     // What a run that read outside text learns is marked so:
                     // it never sets the project's tempo.
-                    let ok = self
-                        .knowledge
-                        .learn(
-                            id,
-                            op.kind.as_deref().unwrap_or_default(),
-                            op.note.as_deref().unwrap_or_default(),
-                            Origin::of_run(limits.outside_input),
-                            now_ms,
-                        )
-                        .is_some();
-                    report.knowledge += u32::from(ok);
-                    ok
+                    let learned = self.knowledge.learn(
+                        id,
+                        op.kind.as_deref().unwrap_or_default(),
+                        note,
+                        Origin::of_run(limits.outside_input),
+                        now_ms,
+                    );
+                    report.knowledge += u32::from(learned.is_some());
+                    learned.ok_or(if note.trim().is_empty() {
+                        Refusal::Invalid
+                    } else {
+                        Refusal::Duplicate
+                    })
                 }
-                "lesson" if limits.allow_lessons => {
+                "lesson" | "unlesson" if !limits.allow_lessons => Err(Refusal::NotHere),
+                "lesson" => {
                     let text = clip(
                         &redact_text(op.note.as_deref().unwrap_or_default()),
                         MAX_LESSON_CHARS,
@@ -235,27 +264,34 @@ impl Ledger {
                     if ok {
                         report.lessons += 1;
                         report.learned.push(text);
+                        let id = op.id.as_deref().map(str::trim).unwrap_or_default();
+                        Ok(self
+                            .lessons
+                            .iter()
+                            .find(|l| l.id == id)
+                            .or(self.lessons.last())
+                            .map(|l| l.id.clone())
+                            .unwrap_or_default())
+                    } else {
+                        Err(Refusal::Invalid)
                     }
-                    ok
                 }
-                "unlesson" if limits.allow_lessons => {
-                    let ok = op
-                        .id
-                        .as_deref()
-                        .is_some_and(|id| self.forget_lesson(id.trim()));
-                    report.lessons += u32::from(ok);
-                    ok
-                }
+                "unlesson" => target().and_then(|id| {
+                    if self.forget_lesson(&id) {
+                        report.lessons += 1;
+                        Ok(id)
+                    } else {
+                        Err(Refusal::NotFound)
+                    }
+                }),
                 // Facts only, and never the developer's: a probe, or a fact
                 // they added, goes only when they remove it.
                 "forget" => {
                     let by = Origin::of_run(limits.outside_input);
-                    let ok = op
-                        .id
-                        .as_deref()
-                        .is_some_and(|id| self.knowledge.forget_fact(id.trim(), by).is_ok());
-                    report.knowledge += u32::from(ok);
-                    ok
+                    let forgotten =
+                        target().and_then(|id| self.knowledge.forget_fact(&id, by).map(|()| id));
+                    report.knowledge += u32::from(forgotten.is_ok());
+                    forgotten
                 }
                 "probe" => {
                     let command = op.prompt.as_deref().unwrap_or_default();
@@ -265,63 +301,62 @@ impl Ledger {
                     } else {
                         ProbeStatus::Proposed
                     };
-                    let ok = self
-                        .knowledge
-                        .propose_probe(
-                            id,
-                            command,
-                            op.note.as_deref().unwrap_or_default(),
-                            status,
-                            now_ms,
-                        )
-                        .is_some();
-                    report.knowledge += u32::from(ok);
-                    ok
+                    let proposed = self.knowledge.propose_probe(
+                        id,
+                        command,
+                        op.note.as_deref().unwrap_or_default(),
+                        status,
+                        now_ms,
+                    );
+                    report.knowledge += u32::from(proposed.is_some());
+                    proposed.ok_or(Refusal::Invalid)
                 }
-                "rule" if limits.allow_rules => {
-                    let ok = self
-                        .add_rule(
-                            op.note.as_deref().unwrap_or_default(),
-                            op.watch.as_deref(),
-                            now_ms,
-                        )
-                        .is_some();
-                    report.rules += u32::from(ok);
-                    ok
+                "rule" | "unrule" if !limits.allow_rules => Err(Refusal::NotHere),
+                "rule" => {
+                    let added = self.try_add_rule(
+                        op.note.as_deref().unwrap_or_default(),
+                        op.watch.as_deref(),
+                        now_ms,
+                    );
+                    report.rules += u32::from(added.is_ok());
+                    added
                 }
-                "unrule" if limits.allow_rules => {
-                    let ok = op
-                        .id
-                        .as_deref()
-                        .is_some_and(|id| self.remove_rule(id.trim(), now_ms));
-                    report.rules += u32::from(ok);
-                    ok
+                "unrule" => {
+                    let removed =
+                        target().and_then(|id| self.try_remove_rule(&id, now_ms).map(|()| id));
+                    report.rules += u32::from(removed.is_ok());
+                    removed
                 }
                 "claim" => {
-                    let ok = self.apply_claim(op, limits.live_sessions, now_ms);
-                    report.claimed += u32::from(ok);
-                    ok
+                    let claimed = self.apply_claim(op, limits.live_sessions, now_ms);
+                    report.claimed += u32::from(claimed.is_ok());
+                    claimed
                 }
                 "resolve" => {
-                    let ok = self.apply_close(op, ItemStatus::Done, now_ms);
-                    report.resolved += u32::from(ok);
-                    ok
+                    let closed = self.apply_close(op, ItemStatus::Done, now_ms);
+                    report.resolved += u32::from(closed.is_ok());
+                    closed
                 }
                 "retire" => {
-                    let ok = self.apply_close(op, ItemStatus::Retired, now_ms);
-                    report.retired += u32::from(ok);
-                    ok
+                    let closed = self.apply_close(op, ItemStatus::Retired, now_ms);
+                    report.retired += u32::from(closed.is_ok());
+                    closed
                 }
                 "reopen" => {
-                    let ok = self.apply_reopen(op, now_ms);
-                    report.reopened += u32::from(ok);
-                    ok
+                    let reopened = self.apply_reopen(op, now_ms);
+                    report.reopened += u32::from(reopened.is_ok());
+                    reopened
                 }
-                _ => false,
+                _ => Err(Refusal::Invalid),
             };
-            if !applied {
+            if result.is_err() {
                 report.rejected += 1;
             }
+            report.outcomes.push(OpOutcome {
+                index,
+                op: kind,
+                result,
+            });
         }
         // A later add may have evicted an item escalated earlier in the run.
         report.escalations.retain(|e| {
@@ -333,8 +368,13 @@ impl Ledger {
         report
     }
 
-    /// Returns the new item's id.
-    fn apply_add(&mut self, op: &DoppelOp, limits: LedgerLimits, now_ms: u64) -> Option<String> {
+    /// Returns the new item's id, or why it was not added.
+    fn apply_add(
+        &mut self,
+        op: &DoppelOp,
+        limits: LedgerLimits,
+        now_ms: u64,
+    ) -> Result<String, Refusal> {
         // Redacted before clipped: a look reads the repository (Codex's
         // shell can open `.env`) and may quote what it read, and all of this
         // is stored and goes into later prompts and fix briefs.
@@ -354,10 +394,13 @@ impl Ledger {
             .filter(|e| !e.is_empty())
             .take(MAX_EVIDENCE)
             .collect();
+        if title.is_empty() {
+            return Err(Refusal::Invalid);
+        }
         // An item without a pointer is an opinion; the whole point of the
         // ledger is that every row can be checked.
-        if title.is_empty() || why.is_empty() || evidence.is_empty() {
-            return None;
+        if why.is_empty() || evidence.is_empty() {
+            return Err(Refusal::NoEvidence);
         }
         let sources: Vec<String> = op
             .sources
@@ -377,7 +420,7 @@ impl Ledger {
             .iter()
             .any(|i| i.status.is_live() && title_key(&i.title) == key)
         {
-            return None;
+            return Err(Refusal::Duplicate);
         }
         if sources.is_empty() {
             // Nothing identifies what this is about but its wording, so a
@@ -391,7 +434,7 @@ impl Ledger {
                     .iter()
                     .any(|i| i.response().blocks_repeat() && title_key(&i.title) == key);
             if turned_down {
-                return None;
+                return Err(Refusal::TurnedDown);
             }
         } else {
             // A watch report is identified by its source, not its wording:
@@ -400,21 +443,25 @@ impl Ledger {
             // going on. Once the occurrence ends ([`Self::end_occurrence`])
             // the same source may be raised again — a deploy that fails
             // again next month is news.
-            let known = |source: &String| {
+            let live = |source: &String| {
                 self.items
                     .iter()
                     .any(|i| i.status.is_live() && i.sources.contains(source))
-                    || self
-                        .memory
-                        .iter()
-                        .any(|m| m.response.blocks_repeat() && m.sources.contains(source))
+            };
+            let turned_down = |source: &String| {
+                self.memory
+                    .iter()
+                    .any(|m| m.response.blocks_repeat() && m.sources.contains(source))
                     || self
                         .items
                         .iter()
                         .any(|i| i.response().blocks_repeat() && i.sources.contains(source))
             };
-            if sources.iter().any(known) {
-                return None;
+            if sources.iter().any(live) {
+                return Err(Refusal::Duplicate);
+            }
+            if sources.iter().any(turned_down) {
+                return Err(Refusal::TurnedDown);
             }
         }
         let watch = non_empty(op.watch.as_deref());
@@ -428,7 +475,7 @@ impl Ledger {
             None => super::WATCH_SESSIONS,
         };
         if self.is_muted(category) {
-            return None;
+            return Err(Refusal::SwitchedOff);
         }
         // Capacity last, so nothing is evicted for an add that is then
         // refused. A full ledger must never swallow a risk: it takes the
@@ -437,7 +484,7 @@ impl Ledger {
         // it goes on top — bounded, so a runaway look cannot flood it.
         if self.live_count() >= limits.max_open {
             if kind != ItemKind::Risk {
-                return None;
+                return Err(Refusal::Full);
             }
             let rank = |k: ItemKind| match k {
                 ItemKind::Next => 0,
@@ -457,7 +504,9 @@ impl Ledger {
                     self.items[at].note = Some("Made room for something more urgent.".to_string());
                     self.items[at].updated_at_ms = now_ms;
                 }
-                None if self.live_count() >= limits.max_open + MAX_RISK_OVERFLOW => return None,
+                None if self.live_count() >= limits.max_open + MAX_RISK_OVERFLOW => {
+                    return Err(Refusal::Full);
+                }
                 None => {}
             }
         }
@@ -487,7 +536,7 @@ impl Ledger {
         };
         let id = item.id.clone();
         self.items.push(item);
-        Some(id)
+        Ok(id)
     }
 
     /// Add a standing instruction the developer gave in the chat. `watch`,
@@ -496,13 +545,26 @@ impl Ledger {
     /// text, a duplicate, or a full rule list. Credentials in the text are
     /// redacted before it is stored.
     pub fn add_rule(&mut self, text: &str, watch: Option<&str>, now_ms: u64) -> Option<String> {
+        self.try_add_rule(text, watch, now_ms).ok()
+    }
+
+    /// [`Self::add_rule`], saying why nothing was added.
+    pub fn try_add_rule(
+        &mut self,
+        text: &str,
+        watch: Option<&str>,
+        now_ms: u64,
+    ) -> Result<String, Refusal> {
         let text = clip(&redact_text(text), MAX_RULE_CHARS);
         let key = title_key(&text);
-        if text.is_empty()
-            || self.rules.len() >= MAX_RULES
-            || self.rules.iter().any(|r| title_key(&r.text) == key)
-        {
-            return None;
+        if text.is_empty() {
+            return Err(Refusal::Invalid);
+        }
+        if self.rules.iter().any(|r| title_key(&r.text) == key) {
+            return Err(Refusal::Duplicate);
+        }
+        if self.rules.len() >= MAX_RULES {
+            return Err(Refusal::Full);
         }
         let id = self.fresh_id(&text, now_ms);
         self.rules.push(Rule {
@@ -513,7 +575,7 @@ impl Ledger {
             learned: false,
             origin: Origin::DeveloperTyped,
         });
-        Some(id)
+        Ok(id)
     }
 
     /// Write a lesson, or reword the one with `id`. Refused when empty, a
@@ -705,14 +767,19 @@ impl Ledger {
     /// also wipes the slate for that category: only what happens from now on
     /// counts, so it does not immediately re-learn the same thing.
     pub fn remove_rule(&mut self, id: &str, now_ms: u64) -> bool {
+        self.try_remove_rule(id, now_ms).is_ok()
+    }
+
+    /// [`Self::remove_rule`]; `NotFound` when there is no such rule.
+    pub fn try_remove_rule(&mut self, id: &str, now_ms: u64) -> Result<(), Refusal> {
         let Some(at) = self.rules.iter().position(|r| r.id == id) else {
-            return false;
+            return Err(Refusal::NotFound);
         };
         let rule = self.rules.remove(at);
         if let (true, Some(watch)) = (rule.learned, rule.watch) {
             self.learn_since.insert(watch, now_ms);
         }
-        true
+        Ok(())
     }
 
     /// Bring the permanent memory up to date with the items, then stop
@@ -922,50 +989,63 @@ impl Ledger {
             .count()
     }
 
-    fn apply_claim(&mut self, op: &DoppelOp, live_sessions: &[String], now_ms: u64) -> bool {
+    /// The item an op names.
+    fn op_item(&mut self, op: &DoppelOp) -> Result<&mut DoppelItem, Refusal> {
+        let id = op.id.as_deref().map(str::trim).unwrap_or_default();
+        if id.is_empty() {
+            return Err(Refusal::Invalid);
+        }
+        self.item_mut(id).ok_or(Refusal::NotFound)
+    }
+
+    fn apply_claim(
+        &mut self,
+        op: &DoppelOp,
+        live_sessions: &[String],
+        now_ms: u64,
+    ) -> Result<String, Refusal> {
         let Some(session) = non_empty(op.session.as_deref()) else {
-            return false;
+            return Err(Refusal::Invalid);
         };
         if !live_sessions.contains(&session) {
-            return false;
+            return Err(Refusal::NotFound);
         }
-        let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
-            return false;
-        };
+        let item = self.op_item(op)?;
         if item.status != ItemStatus::Open {
-            return false;
+            return Err(Refusal::WrongState);
         }
         item.status = ItemStatus::Claimed;
         item.claimed_by = Some(session);
         item.claimed_by_look = true;
         item.updated_at_ms = now_ms;
-        true
+        Ok(item.id.clone())
     }
 
-    fn apply_close(&mut self, op: &DoppelOp, to: ItemStatus, now_ms: u64) -> bool {
-        let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
-            return false;
-        };
+    fn apply_close(
+        &mut self,
+        op: &DoppelOp,
+        to: ItemStatus,
+        now_ms: u64,
+    ) -> Result<String, Refusal> {
+        let item = self.op_item(op)?;
         if !matches!(
             item.status,
             ItemStatus::Open | ItemStatus::Claimed | ItemStatus::Landed
         ) {
-            return false;
+            return Err(Refusal::WrongState);
         }
         item.status = to;
         item.note = non_empty(op.note.as_deref()).map(|n| clip(&redact_text(&n), MAX_NOTE_CHARS));
         item.updated_at_ms = now_ms;
-        true
+        Ok(item.id.clone())
     }
 
-    fn apply_reopen(&mut self, op: &DoppelOp, now_ms: u64) -> bool {
-        let Some(item) = op.id.as_deref().and_then(|id| self.item_mut(id.trim())) else {
-            return false;
-        };
+    fn apply_reopen(&mut self, op: &DoppelOp, now_ms: u64) -> Result<String, Refusal> {
+        let item = self.op_item(op)?;
         // Only work the observer was asked to verify can be reopened by it.
         // Done / dismissed are the user's (or a previous verdict's) to keep.
         if item.status != ItemStatus::Landed {
-            return false;
+            return Err(Refusal::WrongState);
         }
         reopen(item);
         item.claimed_by = None;
@@ -973,7 +1053,7 @@ impl Ledger {
         item.claimed_by_look = false;
         item.note = non_empty(op.note.as_deref()).map(|n| clip(&redact_text(&n), MAX_NOTE_CHARS));
         item.updated_at_ms = now_ms;
-        true
+        Ok(item.id.clone())
     }
 
     /// A prompt was submitted to `session`. A `doppel:<id>` marker — the
@@ -1341,7 +1421,7 @@ fn non_empty(s: Option<&str>) -> Option<String> {
 }
 
 /// Trim, collapse to at most `max` chars (never splitting a char).
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= max {
         return s.to_string();
@@ -1362,6 +1442,15 @@ mod tests {
             why: Some("because".into()),
             evidence: Some(vec!["src/a.rs:1".into()]),
             ..DoppelOp::default()
+        }
+    }
+
+    impl DoppelOp {
+        fn with_op(self, kind: &str) -> Self {
+            Self {
+                op: kind.into(),
+                ..self
+            }
         }
     }
 
@@ -2754,6 +2843,182 @@ mod tests {
         l.item_mut(&ids[1]).unwrap().research_requested = true;
         l.learn(2001);
         assert_eq!(l.responses("sessions", 2001), (2, 0));
+    }
+
+    #[test]
+    fn every_op_leaves_an_outcome() {
+        let mut l = ledger_with(&["Fix the parser"]);
+        let card = l.items[0].id.clone();
+        let rule_id = l.add_rule("Be brief", None, 1).unwrap();
+        let ops = DoppelOps {
+            ops: vec![
+                add("Cover the retry path"),
+                DoppelOp {
+                    mode: Some("research".into()),
+                    ..op("escalate", &card)
+                },
+                DoppelOp {
+                    kind: Some("deploy".into()),
+                    note: Some("Runs on Fly.io".into()),
+                    ..DoppelOp::default()
+                }
+                .with_op("know"),
+                DoppelOp {
+                    prompt: Some("fly status -a raum-web".into()),
+                    note: Some("is it up".into()),
+                    ..DoppelOp::default()
+                }
+                .with_op("probe"),
+                DoppelOp {
+                    prompt: Some("fly deploy".into()),
+                    ..DoppelOp::default()
+                }
+                .with_op("probe"),
+                DoppelOp {
+                    note: Some("Leave the docs alone".into()),
+                    ..DoppelOp::default()
+                }
+                .with_op("rule"),
+                op("unrule", &rule_id),
+                op("unrule", "nope00"),
+                op("claim", &card),
+                DoppelOp {
+                    session: Some("live".into()),
+                    ..op("claim", &card)
+                },
+                op("reopen", &card),
+                op("resolve", "nope00"),
+                op("retire", &card),
+                op("forget", "nope00"),
+                op("lesson", "l1"),
+                op("unlesson", "l1"),
+                op("dance", "x"),
+                DoppelOp::default().with_op(" Add "),
+            ],
+            ..DoppelOps::default()
+        };
+        let limits = LedgerLimits {
+            max_open: 50,
+            allow_rules: true,
+            live_sessions: &["live".to_string()],
+            ..LedgerLimits::default()
+        };
+        let r = l.apply_ops(&ops, limits, 10);
+        assert_eq!(r.outcomes.len(), ops.ops.len());
+        let indexes: Vec<usize> = r.outcomes.iter().map(|o| o.index).collect();
+        assert_eq!(indexes, (0..ops.ops.len()).collect::<Vec<_>>());
+        let results: Vec<(&str, Result<(), Refusal>)> = r
+            .outcomes
+            .iter()
+            .map(|o| (o.op.as_str(), o.result.as_ref().map(|_| ()).map_err(|e| *e)))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("add", Ok(())),
+                ("escalate", Ok(())),
+                ("know", Ok(())),
+                ("probe", Ok(())),
+                ("probe", Err(Refusal::Invalid)),
+                ("rule", Ok(())),
+                ("unrule", Ok(())),
+                ("unrule", Err(Refusal::NotFound)),
+                ("claim", Err(Refusal::Invalid)),
+                ("claim", Ok(())),
+                ("reopen", Err(Refusal::WrongState)),
+                ("resolve", Err(Refusal::NotFound)),
+                ("retire", Ok(())),
+                ("forget", Err(Refusal::NotFound)),
+                ("lesson", Err(Refusal::NotHere)),
+                ("unlesson", Err(Refusal::NotHere)),
+                ("dance", Err(Refusal::Invalid)),
+                ("add", Err(Refusal::Invalid)),
+            ]
+        );
+        // The ids are what each op applied to.
+        assert_eq!(r.outcomes[0].result.as_deref(), Ok(r.added_ids[0].as_str()));
+        assert_eq!(r.outcomes[1].result.as_deref(), Ok(card.as_str()));
+        assert_eq!(r.outcomes[6].result.as_deref(), Ok(rule_id.as_str()));
+        let rule = &l
+            .rules
+            .iter()
+            .find(|r| r.text == "Leave the docs alone")
+            .unwrap()
+            .id;
+        assert_eq!(r.outcomes[5].result.as_ref(), Ok(rule));
+        assert_eq!(
+            r.rejected as usize,
+            r.outcomes.iter().filter(|o| o.result.is_err()).count()
+        );
+        // Outside a chat turn rules are not this run's to change.
+        let r = l.apply_ops(&one(op("rule", "x")), LedgerLimits::default(), 11);
+        assert_eq!(r.outcomes[0].result, Err(Refusal::NotHere));
+    }
+
+    #[test]
+    fn a_refused_add_says_why() {
+        let limits = LedgerLimits {
+            max_open: 50,
+            ..LedgerLimits::default()
+        };
+        let refusal = |l: &mut Ledger, op: DoppelOp, max_open: usize| {
+            let limits = LedgerLimits { max_open, ..limits };
+            l.apply_ops(&one(op), limits, 100).outcomes[0]
+                .result
+                .clone()
+        };
+        // Duplicate: the same title is on the ledger.
+        let mut l = ledger_with(&["Fix the parser"]);
+        assert_eq!(
+            refusal(&mut l, add("fix the PARSER."), 50),
+            Err(Refusal::Duplicate)
+        );
+        // Turned down before.
+        let id = l.items[0].id.clone();
+        assert!(l.dismiss(&id, DismissReason::NotWanted, 5));
+        assert_eq!(
+            refusal(&mut l, add("Fix the parser"), 50),
+            Err(Refusal::TurnedDown)
+        );
+        // Switched off: a watch muted by an instruction.
+        l.add_rule("no more CI", Some("ci"), 6).unwrap();
+        let ci = DoppelOp {
+            watch: Some("ci".into()),
+            ..add("Red build on main")
+        };
+        assert_eq!(refusal(&mut l, ci, 50), Err(Refusal::SwitchedOff));
+        // Full: no room for anything but a risk.
+        let mut full = ledger_with(&["one", "two"]);
+        assert_eq!(refusal(&mut full, add("three"), 2), Err(Refusal::Full));
+        // No evidence.
+        let mut bare = add("Write docs");
+        bare.evidence = Some(vec!["  ".into()]);
+        assert_eq!(refusal(&mut l, bare, 50), Err(Refusal::NoEvidence));
+        let mut no_why = add("Write more docs");
+        no_why.why = None;
+        assert_eq!(refusal(&mut l, no_why, 50), Err(Refusal::NoEvidence));
+        // A source the user turned down is a refusal by source, too.
+        let mut sourced_l = Ledger::default();
+        let first = sourced("Alert", "security_alerts", "security_alerts:1");
+        sourced_l.apply_ops(&one(first.clone()), limits, 1);
+        assert_eq!(
+            refusal(
+                &mut sourced_l,
+                sourced("Alert again", "security_alerts", "security_alerts:1"),
+                50
+            ),
+            Err(Refusal::Duplicate)
+        );
+        let sid = sourced_l.items[0].id.clone();
+        assert!(sourced_l.dismiss(&sid, DismissReason::Wrong, 2));
+        assert_eq!(
+            refusal(
+                &mut sourced_l,
+                sourced("Alert, reworded", "security_alerts", "security_alerts:1"),
+                50
+            ),
+            Err(Refusal::TurnedDown)
+        );
     }
 
     #[test]

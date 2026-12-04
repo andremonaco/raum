@@ -20,12 +20,15 @@
 //! * [`secrets`] — redaction of credentials from everything doppel stores
 //!   or sends to a model, and the files it never reads.
 //! * [`activity`] — what doppel is doing right now, per project.
+//! * [`effects`] — what a chat message changed, recorded by code; the
+//!   receipt doppel posts is written from it.
 //!
 //! Everything here is synchronous and free of Tauri types; the scheduling
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
 pub mod activity;
 pub mod deps;
+pub mod effects;
 pub mod harness;
 pub mod headless;
 pub mod hydrate;
@@ -130,6 +133,7 @@ pub fn watch_label(watch: &str) -> &'static str {
 }
 
 pub use activity::{ActivityBoard, ActivityToken};
+pub use effects::{Effect, EffectState, MessageEffect};
 pub use harness::{
     Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
 };
@@ -145,13 +149,15 @@ pub use hydrate::{
     read_project,
 };
 pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
-pub use ledger::{ApplyReport, LEARN_WINDOW_MS, LedgerLimits, evidence_path, verify_evidence};
+pub use ledger::{
+    ApplyReport, LEARN_WINDOW_MS, LedgerLimits, OpOutcome, evidence_path, verify_evidence,
+};
 pub use model::{
     ActivityKind, DismissReason, DoppelActivity, DoppelItem, DoppelOp, DoppelOps, Escalation,
     EscalationMode, Fact, FactState, FixPr, FixPrEvent, ItemKind, ItemStatus, JournalEntry,
-    JournalKind, Ledger, Lesson, MergedPr, PROBABLE_REPLY_MS, Refusal, ReplyCertainty, Reported,
-    Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage, ThreadRole, answerable,
-    new_run_id, probable_reply_to,
+    JournalKind, Ledger, Lesson, MergedPr, MessageScope, PROBABLE_REPLY_MS, Refusal,
+    ReplyCertainty, Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage,
+    ThreadRole, answerable, new_run_id, probable_reply_to,
 };
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
@@ -164,6 +170,6 @@ pub use prompt::{
     playbook_section,
 };
 pub use secrets::{REDACTED, is_secret_path, redact_text};
-pub use store::DoppelStore;
+pub use store::{DoppelStore, ReceiptRow, TurnWrite, TurnWritten};
 pub use tempo::{Activity, Pace, Tempo, budget_share};
 pub use trust::{Capability, PermissionOffer, permission_offers};
