@@ -16,7 +16,9 @@ use raum_core::doppel::understanding::{
     finish_lookup, gap_question, later_note, leave_out, lookups_due, no_log_reader,
     open_check_question, overview_due, prepare_overview, stage_sights, understanding_view,
 };
-use raum_core::doppel::{ActivityKind, Ledger, ThreadMessage, ThreadRole, validate_probe};
+use raum_core::doppel::{
+    ActivityKind, Ledger, ProbeStatus, ThreadMessage, ThreadRole, validate_probe,
+};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
@@ -311,6 +313,44 @@ pub(super) fn leave_out_item(
     left
 }
 
+/// A click on one check in the project's settings (plan 25 §3.10). Taking
+/// one back always works. Allowing works only for one the owner said no to
+/// before, while it still passes the read-only test: a check doppel
+/// proposes is asked in the chat's question, the only way one is first
+/// allowed. Nothing puts a check back up for asking; doppel asks itself.
+pub(super) fn set_probe(
+    svc: &DoppelService,
+    slug: &str,
+    id: &str,
+    status: ProbeStatus,
+) -> Result<(), String> {
+    let mut result = Err("That check is gone.".to_string());
+    svc.mutate(slug, |ledger, _| {
+        let Some(probe) = ledger.knowledge.probes.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        result = match (status, probe.status) {
+            (ProbeStatus::Denied, _) => Ok(()),
+            (ProbeStatus::Allowed, ProbeStatus::Allowed) => Ok(()),
+            (ProbeStatus::Allowed, ProbeStatus::Proposed) => {
+                Err("doppel asks about that check in the chat. Answer it there.".to_string())
+            }
+            (ProbeStatus::Allowed, ProbeStatus::Denied) => {
+                match (&probe.paused, validate_probe(&probe.command)) {
+                    (Some(why), _) => Err(format!("That check is paused: {why}.")),
+                    (None, Err(_)) => {
+                        Err("That check no longer passes the read-only test.".to_string())
+                    }
+                    (None, Ok(_)) => Ok(()),
+                }
+            }
+            (ProbeStatus::Proposed, _) => Err("doppel asks for checks itself.".to_string()),
+        };
+        result.is_ok() && ledger.knowledge.set_probe_status(id, status)
+    });
+    result
+}
+
 /// Run the lookups the owner allowed, once each, through the bounded
 /// read-only runner (plan 25 §3.10). The output is kept only as one value
 /// that passes the charset; anything else becomes the part's reason.
@@ -334,8 +374,8 @@ pub(super) async fn run_lookups(svc: &DoppelService, slug: &str, root: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use raum_core::doppel::Origin;
     use raum_core::doppel::understanding::{CheckKind, EntryDraft, Part, parse_slot};
-    use raum_core::doppel::{Origin, ProbeStatus};
 
     use super::*;
 
@@ -390,6 +430,31 @@ mod tests {
         let thread = svc.thread("p", 10);
         assert_eq!(thread.last().unwrap().text, "Allowed 1 check.");
         assert_eq!(thread.last().unwrap().role, ThreadRole::Event);
+    }
+
+    #[test]
+    fn a_settings_click_never_allows_a_check_the_question_asks() {
+        let (_dir, svc) = service_with_part();
+        assert!(open_question(&svc, "p", Autonomy::Ask));
+        let id = svc.ledger("p").knowledge.probes[0].id.clone();
+        let allowed = |svc: &DoppelService| svc.ledger("p").knowledge.probes[0].status;
+        assert!(set_probe(&svc, "p", &id, ProbeStatus::Allowed).is_err());
+        assert_eq!(allowed(&svc), ProbeStatus::Proposed);
+        assert!(set_probe(&svc, "p", &id, ProbeStatus::Proposed).is_err());
+        // Taking it back works; allowing again what was declined does, by a
+        // click, while it passes the read-only test.
+        set_probe(&svc, "p", &id, ProbeStatus::Denied).unwrap();
+        assert_eq!(allowed(&svc), ProbeStatus::Denied);
+        set_probe(&svc, "p", &id, ProbeStatus::Allowed).unwrap();
+        assert_eq!(allowed(&svc), ProbeStatus::Allowed);
+        set_probe(&svc, "p", &id, ProbeStatus::Denied).unwrap();
+        svc.mutate("p", |ledger, _| {
+            ledger.knowledge.probes[0].command = "fly deploy -a shop-web".into();
+            true
+        });
+        assert!(set_probe(&svc, "p", &id, ProbeStatus::Allowed).is_err());
+        assert_eq!(allowed(&svc), ProbeStatus::Denied);
+        assert!(set_probe(&svc, "p", "gone", ProbeStatus::Denied).is_err());
     }
 
     #[test]

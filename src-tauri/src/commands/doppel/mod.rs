@@ -407,7 +407,7 @@ fn brief_duties(svc: &DoppelService, slug: &str, since: u64, live: &[Duty]) -> V
 
 /// Everything that arrived since the inbox was last opened and that the
 /// user would want to know about: new cards, doppel's replies and reports,
-/// and health checks waiting for a yes or no.
+/// and the check question (once, however many checks it asks about).
 fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize {
     let since = ledger.seen_at_ms;
     let said = thread
@@ -415,12 +415,11 @@ fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize
         .filter(|m| m.role == ThreadRole::Doppel && m.at_ms > since)
         .count();
     let asked = ledger
-        .knowledge
-        .probes
-        .iter()
-        .filter(|p| p.status == ProbeStatus::Proposed && p.created_at_ms > since)
-        .count();
-    ledger.unseen_count() + said + asked
+        .understanding
+        .question
+        .as_ref()
+        .is_some_and(|q| q.asked_ms > since);
+    ledger.unseen_count() + said + usize::from(asked)
 }
 
 /// Away for at least this long before a return brief is worth showing.
@@ -827,7 +826,9 @@ pub async fn doppel_research<R: Runtime>(
     Ok(())
 }
 
-/// Allow, deny or re-propose one probe.
+/// Stop one check, or allow again one the owner said no to (the project's
+/// settings). A check doppel proposes is allowed only through the chat's
+/// question (`doppel_checks_answer`).
 #[tauri::command(async)]
 pub fn doppel_probe_set<R: Runtime>(
     app: AppHandle<R>,
@@ -835,11 +836,10 @@ pub fn doppel_probe_set<R: Runtime>(
     project_slug: String,
     id: String,
     status: ProbeStatus,
-) {
-    svc.mutate(&project_slug, |ledger, _| {
-        ledger.knowledge.set_probe_status(&id, status)
-    });
+) -> Result<(), String> {
+    let set = understanding::set_probe(&svc, &project_slug, &id, status);
     notify(&app, &project_slug);
+    set
 }
 
 /// Answer doppel's question whether it may do something on its own in this
@@ -1315,7 +1315,8 @@ mod tests {
     }
 
     #[test]
-    fn replies_and_health_check_requests_count_as_unseen() {
+    fn replies_and_the_check_question_count_as_unseen() {
+        use raum_core::doppel::understanding::CheckQuestion;
         use raum_core::doppel::{Ledger, Probe};
         let mut ledger = Ledger {
             seen_at_ms: 100,
@@ -1333,17 +1334,31 @@ mod tests {
             message(ThreadRole::Doppel, 170), // an answer they have not read
         ];
         assert_eq!(unseen(&ledger, &thread), 1);
+        // The checks of one question count once, with the question.
+        for id in ["a", "b"] {
+            ledger.knowledge.probes.push(Probe {
+                id: id.into(),
+                status: ProbeStatus::Proposed,
+                created_at_ms: 180,
+                set: Some("q1".into()),
+                ..Probe::default()
+            });
+        }
         ledger.knowledge.probes.push(Probe {
-            status: ProbeStatus::Proposed,
-            created_at_ms: 180,
-            ..Probe::default()
-        });
-        ledger.knowledge.probes.push(Probe {
+            id: "c".into(),
             status: ProbeStatus::Allowed,
             created_at_ms: 190,
             ..Probe::default()
         });
+        assert_eq!(unseen(&ledger, &thread), 1, "not asked yet");
+        ledger.understanding.question = Some(CheckQuestion {
+            id: "q1".into(),
+            asked_ms: 180,
+            ..CheckQuestion::default()
+        });
         assert_eq!(unseen(&ledger, &thread), 2);
+        ledger.seen_at_ms = 200;
+        assert_eq!(unseen(&ledger, &[]), 0, "seen once opened");
     }
 
     #[test]

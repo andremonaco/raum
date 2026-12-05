@@ -36,7 +36,13 @@ import {
   doppelItem as item,
   doppelViewFixture as view,
 } from "../lib/doppel.testkit";
-import type { DoppelMessage, DoppelProjectConfig, DoppelSource, DoppelView } from "../lib/doppel";
+import type {
+  DoppelCheckQuestion,
+  DoppelMessage,
+  DoppelProjectConfig,
+  DoppelSource,
+  DoppelView,
+} from "../lib/doppel";
 import type { ProjectListItem } from "../stores/projectStore";
 
 const PROJECT: ProjectListItem = {
@@ -80,6 +86,30 @@ const probe = (over: object = {}) => ({
   createdAtMs: 1,
   lastRunMs: 0,
   lastOutput: "",
+  ...over,
+});
+/** doppel's check question under its first overview, with two checks. */
+const checks = (over: Partial<DoppelCheckQuestion> = {}): DoppelCheckQuestion => ({
+  id: "q1q1q1",
+  askedMs: 1,
+  first: true,
+  items: [
+    {
+      key: "p1p1p1",
+      kind: "status",
+      label: "whether the Fly app `shop-web` is up",
+      command: "fly status -a shop-web",
+      leftOut: false,
+    },
+    {
+      key: "l1l1l1",
+      kind: "lookup_then_status",
+      label: "whether the web app `api` is running",
+      command:
+        "az resource list --name api --resource-type Microsoft.Web/sites --query [].resourceGroup -o tsv then az webapp show --name api --resource-group <resource group> --query state -o tsv",
+      leftOut: false,
+    },
+  ],
   ...over,
 });
 const source = (over: Partial<DoppelSource> = {}): DoppelSource => ({
@@ -180,11 +210,36 @@ describe("<DoppelChat> the conversation", () => {
         ],
         items: [item({ createdAtMs: t + 60_000, updatedAtMs: t + 60_000 })],
         closed: [item({ id: "cccccc", title: "Old", status: "done", updatedAtMs: t + 5 * 60_000 })],
+        // A check doppel proposes is an item of its question, not a row.
         knowledge: { facts: [], probes: [probe()], lastStudyMs: 0 },
+        checkQuestion: checks({ askedMs: t + 4 * 60_000 }),
         sources: [source({ origin: "repo", status: "needs_consent", consentHash: "h" })],
       }),
     );
-    expect(rowKinds()).toEqual(["message", "card", "message", "closed", "probe", "consent"]);
+    expect(rowKinds()).toEqual(["message", "card", "message", "checks", "closed", "consent"]);
+  });
+
+  it("the timeline has no probe rows, and the check question sits under its overview", () => {
+    markDoppelIntroRead();
+    const t = Date.now() - 3_600_000;
+    chat(
+      view({
+        thread: [
+          message({ seq: 1, atMs: t, text: "first look done" }),
+          message({ seq: 2, atMs: t + 60_000, text: "Here is what I understand." }),
+          message({ seq: 3, atMs: t + 2 * 60_000, role: "user", text: "thanks" }),
+        ],
+        knowledge: {
+          facts: [],
+          probes: [probe(), probe({ id: "p2p2p2", command: "fly status -a other" })],
+          lastStudyMs: 0,
+        },
+        checkQuestion: checks({ askedMs: t + 60_000 }),
+      }),
+    );
+    expect(rowKinds()).toEqual(["message", "message", "checks", "message"]);
+    expect(document.querySelector('li[data-kind="probe"]')).toBeNull();
+    expect(screen.queryByTestId("doppel-request")).toBeNull();
   });
 
   it("separates days, and says the time once under the last message of a run", () => {
@@ -994,20 +1049,22 @@ describe("<DoppelChat> what waits for you", () => {
             item({ id: "cccccc", title: "Second", createdAtMs: t + 2 }),
           ],
           knowledge: { facts: [], probes: [probe()], lastStudyMs: 0 },
+          checkQuestion: checks({ askedMs: t + 3 }),
         }),
       );
       const bar = screen.getByTestId("doppel-pinned");
-      // What someone is already working on does not wait for the user.
+      // What someone is already working on does not wait for the user, and
+      // the checks of one question wait as one.
       expect(bar.textContent).toBe("3need youFirst");
       const rows = [
         ...screen.getAllByTestId("doppel-item").filter((c) => c.dataset.status === "open"),
-        screen.getByTestId("doppel-request"),
+        screen.getByTestId("doppel-checks"),
       ].map(rowOf);
       await fireEvent.click(bar);
       expect(scrolled).toEqual([rows[0]]);
       expect(bar.textContent).toBe("3need youSecond");
       await fireEvent.click(bar);
-      expect(bar.textContent).toBe("3need youHealth check: fly status -a raum-web");
+      expect(bar.textContent).toBe("3need youMay I run these 2 read-only checks?");
       await fireEvent.click(bar);
       expect(scrolled).toEqual(rows);
       // And round again.
@@ -1026,70 +1083,94 @@ describe("<DoppelChat> what waits for you", () => {
     expect(screen.queryByTestId("doppel-pinned")).toBeNull();
   });
 
-  it("asks before running a health check, with what allowing means", async () => {
-    chat(
-      view({
-        knowledge: {
-          lastStudyMs: 5,
-          facts: [],
-          probes: [probe(), probe({ id: "p2", status: "allowed" })],
-        },
-      }),
+  it("checks bubble lists every item with Allow and Not these", async () => {
+    chat(view({ checkQuestion: checks() }));
+    const ask = screen.getByTestId("doppel-checks");
+    expect(ask.textContent).toContain(
+      "May I run these 2 read-only checks? They run on this computer with your own login, about every 30 minutes, and I only speak up when something changes.",
     );
-    const requests = screen.getAllByTestId("doppel-request");
-    expect(requests).toHaveLength(1);
-    const request = requests[0]!;
-    expect(request.textContent).toContain("fly status -a raum-web");
-    expect(request.textContent).toContain("app health. Read-only.");
-    expect(request.textContent).toContain("with your own login");
-    expect(request.textContent).toContain("every 30 minutes");
-    // Answered with the buttons under it, not from a menu.
-    expect(request.textContent).not.toContain("⋯");
-    expect(within(request).queryByTestId("doppel-message-menu")).toBeNull();
+    expect(ask.textContent).not.toContain("I found more I could check.");
+    const items = within(ask).getAllByTestId("doppel-check-item");
+    expect(items.map((i) => i.textContent)).toEqual([
+      "whether the Fly app shop-web is up: fly status -a shop-web",
+      "whether the web app api is running, after finding its resource group once: az resource list --name api --resource-type Microsoft.Web/sites --query [].resourceGroup -o tsv, then az webapp show --name api --resource-group <resource group> --query state -o tsv",
+    ]);
     expect(screen.queryByTestId("doppel-empty")).toBeNull();
 
-    const choices = within(request).getByTestId("doppel-choices");
+    const choices = within(ask).getByTestId("doppel-choices");
     const buttons = within(choices).getAllByRole("button");
-    expect(buttons.map((b) => b.textContent)).toEqual(["Allow", "Not this one"]);
+    expect(buttons.map((b) => b.textContent)).toEqual(["Allow", "Not these"]);
     expect(buttons[0]!.hasAttribute("data-primary")).toBe(true);
-    expect(buttons[1]!.hasAttribute("data-primary")).toBe(false);
-    await fireEvent.click(within(request).getByLabelText("Allow: fly status -a raum-web"));
-    await fireEvent.click(within(request).getByLabelText("Not this one: fly status -a raum-web"));
-    expect(called("doppel_probe_set")).toEqual([
-      { projectSlug: "p", id: "p1p1p1", status: "allowed" },
-      { projectSlug: "p", id: "p1p1p1", status: "denied" },
+    await fireEvent.click(buttons[0]!);
+    await fireEvent.click(buttons[1]!);
+    expect(called("doppel_checks_answer")).toEqual([
+      { projectSlug: "p", questionId: "q1q1q1", allow: true },
+      { projectSlug: "p", questionId: "q1q1q1", allow: false },
     ]);
+    // Nothing is allowed one by one from the chat.
+    expect(called("doppel_probe_set")).toEqual([]);
   });
 
-  it("says what a health check is for in one sentence, or what it is for by default", () => {
+  it("asks for more checks later in its own words, and for one check in the singular", () => {
     chat(
       view({
-        knowledge: {
-          lastStudyMs: 5,
-          facts: [],
-          probes: [
-            probe({ purpose: "Shows whether the app is up." }),
-            probe({ id: "p2p2p2", command: "fly status -a other", purpose: "" }),
+        checkQuestion: checks({
+          first: false,
+          items: [
+            {
+              key: "e1e1e1",
+              kind: "errors",
+              label: "errors of the Fly app `shop-web`",
+              command: "fly logs -a shop-web --no-tail",
+              note: "error lines go to the model, redacted",
+              leftOut: false,
+            },
           ],
-        },
+        }),
       }),
     );
-    const [ended, none] = screen.getAllByTestId("doppel-request");
-    expect(ended!.textContent).toContain("Shows whether the app is up. Read-only.");
-    expect(ended!.textContent).not.toContain("..");
-    expect(none!.textContent).toContain("shows whether the running system is healthy. Read-only.");
+    const ask = screen.getByTestId("doppel-checks");
+    expect(ask.textContent).toContain(
+      "I found more I could check. May I run this read-only check? They run",
+    );
+    expect(within(ask).getByTestId("doppel-check-item").textContent).toBe(
+      "errors of the Fly app shop-web (error lines go to the model, redacted)",
+    );
   });
 
-  it("says so when a health check could not be allowed", async () => {
+  it("leave out in the menu calls leaveOutDoppelCheck and strikes the item", async () => {
+    const setView = live(view({ checkQuestion: checks() }));
+    const ask = screen.getByTestId("doppel-checks");
+    const menu = within(rowOf(ask)).getByTestId("doppel-message-menu");
+    expect(menu).toHaveAttribute("aria-label", "Leave out a check");
+    await choose(menu, "Leave out: whether the Fly app shop-web is up");
+    expect(called("doppel_check_leave_out")).toEqual([
+      { projectSlug: "p", questionId: "q1q1q1", key: "p1p1p1" },
+    ]);
+    // The backend says so: the item stays in the list, struck through, and
+    // the question counts what is left.
+    const left = checks();
+    left.items[0] = { ...left.items[0]!, leftOut: true };
+    setView(view({ checkQuestion: left }));
+    const items = within(screen.getByTestId("doppel-checks")).getAllByTestId("doppel-check-item");
+    expect(items[0]!.hasAttribute("data-left-out")).toBe(true);
+    expect(items[0]!.className).toContain("line-through");
+    expect(items[1]!.hasAttribute("data-left-out")).toBe(false);
+    expect(screen.getByTestId("doppel-checks").textContent).toContain(
+      "May I run this read-only check?",
+    );
+  });
+
+  it("says so when the checks could not be allowed", async () => {
     invoke.mockImplementation(async (cmd: unknown) => {
-      if (cmd === "doppel_probe_set") throw "ledger write failed";
+      if (cmd === "doppel_checks_answer") throw "ledger write failed";
       return null;
     });
-    chat(view({ knowledge: { facts: [], probes: [probe()], lastStudyMs: 0 } }));
-    await fireEvent.click(screen.getByLabelText("Allow: fly status -a raum-web"));
+    chat(view({ checkQuestion: checks() }));
+    await fireEvent.click(screen.getByLabelText("Allow: the read-only checks"));
     await waitFor(() =>
       expect(screen.getByTestId("doppel-hint").textContent).toContain(
-        "Could not allow it: ledger write failed",
+        "Could not allow them: ledger write failed",
       ),
     );
   });
@@ -1163,7 +1244,7 @@ describe("<DoppelChat> what waits for you", () => {
     markDoppelIntroRead();
     chat(
       view({
-        knowledge: { facts: [], probes: [probe()], lastStudyMs: 0 },
+        checkQuestion: checks(),
         permissionOffers: [
           { capability: "fix", times: 3 },
           { capability: "research", times: 5 },
@@ -1171,8 +1252,8 @@ describe("<DoppelChat> what waits for you", () => {
         sources: [source({ origin: "repo", status: "needs_consent", consentHash: "h" })],
       }),
     );
-    // A question like the others: after the health check, before the repository's.
-    expect(rowKinds()).toEqual(["probe", "offer", "offer", "consent"]);
+    // A question like the others: after the check question, before the repository's.
+    expect(rowKinds()).toEqual(["checks", "offer", "offer", "consent"]);
     const offers = screen.getAllByTestId("doppel-offer");
     expect(offers.map((o) => o.dataset.capability)).toEqual(["fix", "research"]);
     expect(offers[0]!.textContent).toContain(

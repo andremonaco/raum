@@ -451,6 +451,8 @@ export interface DoppelView {
   projectConfig?: DoppelProjectConfig;
   /** doppel's one open question about where the project stands. */
   situationQuestion?: DoppelSituationQuestion;
+  /** doppel's one open question which read-only checks it may run. */
+  checkQuestion?: DoppelCheckQuestion;
 }
 
 /** Where a custom source, or a project setting, was declared. */
@@ -598,6 +600,152 @@ export interface DoppelProjectPicture {
 
 export const doppelProjectPicture = (slug: string) =>
   invoke<DoppelProjectPicture>("doppel_project_picture", { projectSlug: slug });
+
+// ── How doppel understands a project (plan 25) ──────────────────────────
+
+export type DoppelLifeStage =
+  | "product"
+  | "stack"
+  | "build"
+  | "workflow"
+  | "release"
+  | "deploy"
+  | "observe"
+  | "dependencies"
+  | "security";
+export type DoppelSightStatus = "allowed" | "waiting" | "not_possible" | "unknown";
+
+/** One note of the project model. Cites are rendered by the backend:
+ *  `path:line`, "a Codex chat on 4 Dec", "you said so on 4 Dec", "you
+ *  added it". */
+export interface DoppelEntryView {
+  id: string;
+  slot: string;
+  /** The slot in the owner's words ("where it runs"). */
+  slotLabel: string;
+  text: string;
+  absent: boolean;
+  cites: string[];
+  origin: DoppelKnowledgeOrigin;
+  /** Code or the developer can stand behind it. */
+  verified: boolean;
+  stale: boolean;
+}
+
+/** Something doppel looks at for a stage, and whether it can. */
+export interface DoppelSight {
+  what: string;
+  status: DoppelSightStatus;
+  /** Why it cannot, for `not_possible`. */
+  why?: string;
+}
+
+export interface DoppelStageView {
+  stage: DoppelLifeStage;
+  label: string;
+  line: string;
+  entries: DoppelEntryView[];
+  now: string[];
+  sights: DoppelSight[];
+  gaps: string[];
+}
+
+/** One check of doppel's question, built by code from the project's files. */
+export interface DoppelCheckItem {
+  key: string;
+  kind: "status" | "lookup_then_status" | "errors";
+  label: string;
+  /** The exact command; for `lookup_then_status` "{lookup} then {status}". */
+  command: string;
+  note?: string;
+  leftOut: boolean;
+}
+
+/** doppel's one question which read-only checks it may run, answered with
+ *  Allow or Not these. */
+export interface DoppelCheckQuestion {
+  id: string;
+  askedMs: number;
+  /** Asked under the first overview. */
+  first: boolean;
+  items: DoppelCheckItem[];
+}
+
+/** How doppel understands a project, for its settings: read-only. */
+export interface DoppelUnderstanding {
+  stages: DoppelStageView[];
+  /** What a study in progress is doing. */
+  studying: string | null;
+  overviewMs: number | null;
+  filesOnly: boolean;
+  question: DoppelCheckQuestion | null;
+}
+
+export const getDoppelUnderstanding = (slug: string) =>
+  invoke<DoppelUnderstanding>("doppel_understanding", { projectSlug: slug });
+
+/** The owner's click on the check question: Allow (what is not left out) or
+ *  Not these. */
+export const answerDoppelChecks = (slug: string, questionId: string, allow: boolean) =>
+  invoke<void>("doppel_checks_answer", { projectSlug: slug, questionId, allow });
+
+/** Leave one check out of the open question. */
+export const leaveOutDoppelCheck = (slug: string, questionId: string, key: string) =>
+  invoke<void>("doppel_check_leave_out", { projectSlug: slug, questionId, key });
+
+/** What the check question asks: "May I run these 3 read-only checks?",
+ *  counting what is not left out. */
+export function doppelChecksAsk(q: DoppelCheckQuestion): string {
+  const n = q.items.filter((i) => !i.leftOut).length;
+  if (n === 1) return "May I run this read-only check?";
+  return n === 0 ? "May I run these read-only checks?" : `May I run these ${n} read-only checks?`;
+}
+
+/** The first line of the check question (plan 25 §3.11): what it asks,
+ *  where and how often the checks run. */
+export function doppelChecksHeading(q: DoppelCheckQuestion, everyMinutes: number): string {
+  return `${q.first ? "" : "I found more I could check. "}${doppelChecksAsk(q)} They run on this computer with your own login, about every ${everyMinutes || 30} minutes, and I only speak up when something changes.`;
+}
+
+/** How an item of the check question reads: its label, the commands it
+ *  runs in order, and what leaves the computer (an errors item). */
+export function doppelCheckParts(item: DoppelCheckItem): {
+  label: string;
+  commands: string[];
+  note?: string;
+} {
+  switch (item.kind) {
+    case "lookup_then_status": {
+      const at = item.command.indexOf(" then ");
+      const commands =
+        at < 0 ? [item.command] : [item.command.slice(0, at), item.command.slice(at + 6)];
+      return { label: `${item.label}, after finding its resource group once`, commands };
+    }
+    case "errors":
+      return { label: item.label, commands: [], note: item.note };
+    default:
+      return { label: item.label, commands: [item.command] };
+  }
+}
+
+/** Facts the project model holds once doppel has shown its overview
+ *  (`knowledge.rs`: `PROJECT_TOPICS`, `OPERATIONS_TOPICS`). */
+const DOPPEL_MODEL_TOPICS = new Set([
+  "purpose",
+  "stack",
+  "convention",
+  "deploy",
+  "service",
+  "url",
+  "environment",
+  "command",
+  "variable",
+]);
+
+/** A fact about what the project is or how it runs, which the project
+ *  model holds instead. */
+export const doppelIsModelTopic = (topic: string): boolean =>
+  DOPPEL_MODEL_TOPICS.has(topic.trim().toLowerCase());
 
 /** The user's Yes or No under doppel's question. Rejects with why it could
  *  not be taken (already answered, not saved). */
@@ -2015,7 +2163,7 @@ export function doppelPresence(view: DoppelView | undefined): DoppelPresence {
 function onlyCard(view: DoppelView): DoppelItem | undefined {
   const open = view.items.filter((i) => i.status === "open");
   const asks =
-    view.knowledge.probes.filter((p) => p.status === "proposed" && !p.paused).length +
+    (view.checkQuestion ? 1 : 0) +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
   return open.length === 1 && asks === 0 ? open[0] : undefined;
@@ -2280,7 +2428,7 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | { kind: "message"; message: DoppelMessage }
   | { kind: "card"; item: DoppelItem }
   | { kind: "closed"; item: DoppelItem }
-  | { kind: "probe"; probe: DoppelProbe }
+  | { kind: "checks"; question: DoppelCheckQuestion }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
   | { kind: "situation_question"; question: DoppelSituationQuestion }
@@ -2293,9 +2441,12 @@ export const doppelEntrySide = (e: DoppelEntry): "user" | "doppel" | "event" =>
 /**
  * The conversation with one or more projects, oldest first: the thread, the
  * live cards where they were raised, what was closed where it was closed,
- * and the questions that wait for an answer (a health check, a watch from
- * the repository) at the end, since they block until answered. The thread's
- * "New: …" line for a card that is shown is left out: the card says it.
+ * the questions about where a project stands and which checks doppel may
+ * run where they were asked (the checks right under the overview posted
+ * with them), and the questions that block until answered (a permission,
+ * a watch from the repository) at the end. The thread's "New: …" line for a
+ * card that is shown is left out: the card says it. A check doppel
+ * proposes is no row of its own: it is an item of the check question.
  */
 export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
   const entries: DoppelEntry[] = [];
@@ -2347,15 +2498,14 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
         question,
       });
     }
-    for (const probe of view.knowledge.probes) {
-      // A paused probe is no longer offered: it reads log lines.
-      if (probe.status !== "proposed" || probe.paused) continue;
-      asks.push({
-        kind: "probe",
-        key: `${slug}:p:${probe.id}`,
-        atMs: Number.MAX_SAFE_INTEGER,
+    const checks = view.checkQuestion;
+    if (checks) {
+      entries.push({
+        kind: "checks",
+        key: `${slug}:k:${checks.id}`,
+        atMs: checks.askedMs,
         slug,
-        probe,
+        question: checks,
       });
     }
     for (const offer of view.permissionOffers) {
@@ -2377,7 +2527,10 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
       });
     }
   }
-  const rank = (e: DoppelEntry) => (e.kind === "message" ? e.message.seq : 0);
+  // At the same moment the check question comes after the overview it was
+  // posted with.
+  const rank = (e: DoppelEntry) =>
+    e.kind === "message" ? e.message.seq : e.kind === "checks" ? Number.MAX_SAFE_INTEGER : 0;
   entries.sort((a, b) => a.atMs - b.atMs || rank(a) - rank(b));
   // What the repository asks to run blocks everything else: last, so it is
   // what the chat opens on.
