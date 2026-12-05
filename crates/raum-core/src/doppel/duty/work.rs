@@ -48,6 +48,12 @@ mod tests;
 /// step's answer moves it on.
 pub const ASK_STEP: &str = "ask";
 
+/// The result a step waiting for the budget leaves on its duty, so its line
+/// reads "waiting for the budget until …" (`spend_gate`'s reason; the
+/// frontend's `DOPPEL_BUDGET_WAIT`). Any other wait, or the step running,
+/// clears it.
+pub const BUDGET_WAIT: &str = "Waiting for the budget";
+
 /// Longest summary a step's answer leaves on its duty.
 const MAX_SUMMARY_CHARS: usize = 300;
 
@@ -343,6 +349,11 @@ pub fn apply_deferral(duty: &mut Duty, deferral: &Deferral, now_ms: u64) -> bool
         duty.retry_at_ms = None;
     } else if let Some(at) = deferral.retry_at_ms {
         duty.retry_at_ms = Some(at);
+        if deferral.why == BUDGET_WAIT {
+            duty.result = Some(BUDGET_WAIT.to_string());
+        } else if duty.result.as_deref() == Some(BUDGET_WAIT) {
+            duty.result = None;
+        }
     } else {
         return false;
     }
@@ -543,6 +554,9 @@ pub fn count_run(duty: &mut Duty, cost_micros: u64) {
 /// A step failed: one more try counted, the next after a backoff, and why
 /// as evidence. After three, the gate stops it ([`step_gate`]).
 pub fn step_failed(duty: &mut Duty, why: &str, now_ms: u64) {
+    if duty.result.as_deref() == Some(BUDGET_WAIT) {
+        duty.result = None;
+    }
     duty.attempts = duty.attempts.saturating_add(1);
     duty.retry_at_ms = Some(now_ms + backoff_ms(duty.attempts));
     let why = clip(&redact_text(&one_line(why)), MAX_SUMMARY_CHARS);

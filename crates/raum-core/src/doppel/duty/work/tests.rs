@@ -203,6 +203,9 @@ fn a_step_waits_for_the_budget_and_says_until_when() {
     assert!(apply_deferral(&mut written, &deferral, NOW + 1));
     assert_eq!(written.retry_at_ms, Some(frees));
     assert_eq!(written.state, DutyState::Open);
+    // The line reads "waiting for the budget until 14:00" from this.
+    assert_eq!(written.result.as_deref(), Some(BUDGET_WAIT));
+    assert_eq!(deferral.why, BUDGET_WAIT);
     assert_eq!(
         written
             .evidence
@@ -225,6 +228,14 @@ fn a_step_waits_for_the_budget_and_says_until_when() {
         (going_easy.why.as_str(), going_easy.retry_at_ms),
         ("doppel is going easy", Some(NOW + HOUR_MS))
     );
+    // Another wait, or a failed run, no longer says it waits for the
+    // budget.
+    let mut other = written.clone();
+    assert!(apply_deferral(&mut other, &going_easy, frees));
+    assert_eq!(other.result, None);
+    let mut failed = written.clone();
+    step_failed(&mut failed, "codex timed out", frees);
+    assert_eq!(failed.result, None);
     let its_share = later(GateInput {
         kind_runs_today: 6,
         oldest_kind_run_ms: Some(NOW - 20 * HOUR_MS),
