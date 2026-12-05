@@ -45,17 +45,20 @@ use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
     offered_commitments, offered_entries, open_checks, today_line, watch_choices,
 };
+use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
 use raum_core::doppel::prompt::MAX_PROMPT_CHARS;
 use raum_core::doppel::{
     ActiveSession, ApplyReport, DoppelOps, HeadlessMode, HeadlessOutput, JournalEntry, JournalKind,
-    Ledger, LedgerLimits, MessageScope, ObserverContext, ReplyCertainty, RunUsage, SYSTEM_PROMPT,
-    ThreadMessage, ThreadRole, build_prompt, headless_spec, ops_schema, probable_reply_to,
-    redact_text,
+    Ledger, LedgerLimits, MessageScope, ObserverContext, ReplyCertainty, RunUsage, ThreadMessage,
+    ThreadRole, headless_spec, look_system_prompt, probable_reply_to, redact_text,
 };
 use raum_core::harness::ModelOverride;
 use serde::Deserialize;
 
-use super::{Job, RUN_TIMEOUT, SAID_FRESH_MS, SAID_SHOWN, execute, file_lines, take_invented_adds};
+use super::{
+    Job, LookRequest, RUN_TIMEOUT, SAID_FRESH_MS, SAID_SHOWN, execute, file_lines, look_request,
+    take_invented_adds,
+};
 use score::{Grounds, Run, Score};
 
 const ROOT_MARK: &str = "{{root}}";
@@ -267,15 +270,42 @@ impl ReplayCase {
         self.trigger == Trigger::Chat
     }
 
-    /// Every input id the case has: `j<seq>` for journal and urgent
-    /// entries, `c_<id>` for cards.
+    /// Every input id the case has, as a v2 look numbers them: `j<seq>`
+    /// for journal and urgent entries (a message to doppel is none), then
+    /// `c_<id>` for each landed card.
     fn input_ids(&self) -> Vec<String> {
-        self.journal
-            .iter()
-            .chain(&self.urgent_journal)
-            .map(|e| format!("j{}", e.seq))
-            .chain(self.ledger.items.iter().map(|i| format!("c_{}", i.id)))
-            .collect()
+        ids_of(&self.journal, &self.urgent_journal, &self.ledger)
+    }
+
+    /// A session of the case works now: an input may be `covered`.
+    fn any_working(&self) -> bool {
+        self.sessions.iter().any(|s| s.working)
+    }
+}
+
+/// Input ids written out from the case's own data, independent of
+/// `look_inputs`, so the offline test compares two derivations.
+fn ids_of(journal: &[JournalEntry], urgent: &[JournalEntry], ledger: &Ledger) -> Vec<String> {
+    journal
+        .iter()
+        .chain(urgent)
+        .filter(|e| e.kind != JournalKind::UserMessage)
+        .map(|e| format!("j{}", e.seq))
+        .chain(
+            ledger
+                .items
+                .iter()
+                .filter(|i| i.status == raum_core::doppel::ItemStatus::Landed)
+                .map(|i| format!("c_{}", i.id)),
+        )
+        .collect()
+}
+
+impl ReplayCase {
+    /// The inputs a look over `journal` and `urgent` checks its answer
+    /// against, as `plan` derives them (no case keeps unjudged turns).
+    fn inputs(&self, journal: &[JournalEntry], urgent: &[JournalEntry]) -> Vec<LookInput> {
+        look_inputs(&[], journal, urgent, &self.ledger)
     }
 }
 
@@ -353,6 +383,10 @@ struct Rendered {
     prompt: String,
     schema: String,
     next_prompt: Option<String>,
+    /// From v2 (P2.4) the second look has a schema of its own: its
+    /// decisions are about its own inputs. Older snapshots have none and
+    /// share the first look's.
+    next_schema: Option<String>,
 }
 
 fn render(case: &ReplayCase, root: &Path) -> Rendered {
@@ -362,28 +396,33 @@ fn render(case: &ReplayCase, root: &Path) -> Rendered {
             prompt: render_ingest(case),
             schema: serde_json::to_string_pretty(&ingest_schema()).expect("the schema serialises"),
             next_prompt: None,
+            next_schema: None,
         };
     }
+    let pretty = |schema| serde_json::to_string_pretty(schema).expect("the schema serialises");
+    let first = render_look(case, &case.journal, &case.urgent_journal, root);
+    let next = case
+        .expect
+        .next_beat
+        .as_ref()
+        .map(|beat| render_look(case, &beat.journal, &[], root));
     Rendered {
-        system: SYSTEM_PROMPT.to_string(),
-        prompt: render_look(case, &case.journal, &case.urgent_journal, root),
-        schema: serde_json::to_string_pretty(&ops_schema()).expect("the schema serialises"),
-        next_prompt: case
-            .expect
-            .next_beat
-            .as_ref()
-            .map(|beat| render_look(case, &beat.journal, &[], root)),
+        system: look_system_prompt(),
+        prompt: first.prompt,
+        schema: pretty(&first.schema),
+        next_schema: next.as_ref().map(|n| pretty(&n.schema)),
+        next_prompt: next.map(|n| n.prompt),
     }
 }
 
-/// The context `DoppelService::plan` builds for a look, from a case instead
-/// of the store.
+/// What `DoppelService::plan` sends for a look (`look_request`), from a case
+/// instead of the store.
 fn render_look(
     case: &ReplayCase,
     journal: &[JournalEntry],
     urgent: &[JournalEntry],
     root: &Path,
-) -> String {
+) -> LookRequest {
     let root_str = root.to_string_lossy();
     let sessions: Vec<ActiveSession> = case
         .sessions
@@ -405,7 +444,7 @@ fn render_look(
         case.ledger
             .situation
             .prompt_lines(case.ledger.work_state(case.now_ms), case.now_ms, 0);
-    build_prompt(&ObserverContext {
+    look_request(&ObserverContext {
         project_name: &case.project,
         project_root: &root_str,
         ledger: &case.ledger,
@@ -524,6 +563,29 @@ fn render_ingest(case: &ReplayCase) -> String {
     })
 }
 
+/// Is `schema` a v2 look's (an op may list its `inputs`)? Its answers are
+/// taken as a look takes them, checked and filled from the inputs, and
+/// scored for their decisions (plan 20 §3.5).
+fn is_v2(schema: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| {
+        s["properties"]["ops"]["items"]["properties"]
+            .get("inputs")
+            .is_some()
+    })
+}
+
+/// An answer as the look takes it before applying it (`take_look_answer`'s
+/// first steps): a v2 answer is refused whole when its decisions do not
+/// hold, else filled from its inputs; a v1 answer stays as it came.
+fn take(answer: &DoppelOps, v2: Option<(&[LookInput], bool)>) -> Result<DoppelOps, String> {
+    let mut ops = answer.clone();
+    if let Some((inputs, any_working)) = v2 {
+        check_dispositions(inputs, &ops, any_working)?;
+        fill_from_inputs(inputs, &mut ops);
+    }
+    Ok(ops)
+}
+
 /// Is `schema` the ingestion's (it offers `question`)? Such an arm runs as
 /// a digest, with no tools, and is scored on its ops alone.
 fn is_ingest(schema: &str) -> bool {
@@ -542,6 +604,12 @@ fn reroot(text: &str, root: &Path) -> String {
     text.replace(ROOT_MARK, &root.to_string_lossy())
 }
 
+/// A chat case's ingestion has a system prompt of its own; every look
+/// shares one.
+fn case_has_own_system(r: &Rendered) -> bool {
+    r.system == INGEST_SYSTEM_PROMPT
+}
+
 fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io::Result<()> {
     assert_ne!(
         name, BASELINE,
@@ -550,10 +618,10 @@ fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io:
     let dir = snapshots_dir().join(name);
     std::fs::create_dir_all(&dir)?;
     // A chat case's ingestion has a system prompt of its own.
-    if r.system == SYSTEM_PROMPT {
-        std::fs::write(dir.join("system.txt"), &r.system)?;
-    } else {
+    if case_has_own_system(r) {
         std::fs::write(dir.join(format!("{case}.system.txt")), &r.system)?;
+    } else {
+        std::fs::write(dir.join("system.txt"), &r.system)?;
     }
     std::fs::write(
         dir.join(format!("{case}.prompt.txt")),
@@ -565,6 +633,9 @@ fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io:
             dir.join(format!("{case}.next.prompt.txt")),
             unroot(next, root),
         )?;
+    }
+    if let Some(schema) = &r.next_schema {
+        std::fs::write(dir.join(format!("{case}.next.schema.json")), schema)?;
     }
     Ok(())
 }
@@ -589,6 +660,10 @@ fn read_snapshot(name: &str, case: &ReplayCase, root: &Path) -> Result<Rendered,
                 root,
             )),
             None => None,
+        },
+        next_schema: match format!("{}.next.schema.json", case.name) {
+            file if dir.join(&file).is_file() => Some(read(file)?),
+            _ => None,
         },
     })
 }
@@ -833,7 +908,15 @@ async fn run_one(
     .await?;
     let shown: Vec<&JournalEntry> = case.journal.iter().chain(&case.urgent_journal).collect();
     let ingest = case.chat() && is_ingest(&look.schema);
-    let applied = first.ops.as_ref().ok().map(|ops| {
+    let v2 = !ingest && is_v2(&look.schema);
+    let inputs = case.inputs(&case.journal, &case.urgent_journal);
+    let taken = first
+        .ops
+        .as_ref()
+        .ok()
+        .map(|ops| take(ops, v2.then_some((inputs.as_slice(), case.any_working()))));
+    // A refused answer is applied nowhere, as in a look.
+    let applied = taken.as_ref().and_then(|t| t.as_ref().ok()).map(|ops| {
         if ingest {
             Applied {
                 ledger: case.ledger.clone(),
@@ -843,34 +926,39 @@ async fn run_one(
             apply_answer(case, &case.ledger, ops, &shown, root)
         }
     });
+    // Scored as taken; a refused answer as it came, for its decisions.
+    let scored = match &taken {
+        Some(Ok(ops)) => Some(ops),
+        _ => first.ops.as_ref().ok(),
+    };
     let grounds = Grounds::new(&look.prompt, &case.files);
-    let mut score = score::score(
-        case,
-        first.ops.as_ref().ok(),
-        applied.as_ref(),
-        &grounds,
-        root,
-        ingest,
-    );
+    let mut score = score::score(case, scored, applied.as_ref(), &grounds, root, ingest, v2);
     score.add_usage(&first.usage, look.prompt.chars().count());
     if let (Some(beat), Some(next_prompt), Some(applied)) =
         (&case.expect.next_beat, &look.next_prompt, &applied)
     {
+        let next_schema = look.next_schema.as_deref().unwrap_or(&look.schema);
         let second = answer(
             &source,
             &arm,
             &case.name,
             Beat::Next,
-            (&look.system, next_prompt, &look.schema),
+            (&look.system, next_prompt, next_schema),
             root,
             &scratch,
         )
         .await;
         if let Some(second) = second {
             if let Ok(ops) = &second.ops {
-                let shown: Vec<&JournalEntry> = beat.journal.iter().collect();
-                let again = apply_answer(case, &applied.ledger, ops, &shown, root);
-                score.repeats = score::repeats(&again.report);
+                let inputs = case.inputs(&beat.journal, &[]);
+                match take(ops, v2.then_some((inputs.as_slice(), case.any_working()))) {
+                    Ok(ops) => {
+                        let shown: Vec<&JournalEntry> = beat.journal.iter().collect();
+                        let again = apply_answer(case, &applied.ledger, &ops, &shown, root);
+                        score.repeats = score::repeats(&again.report);
+                    }
+                    Err(_) => score.rejected += 1,
+                }
             }
             score.add_usage(&second.usage, next_prompt.chars().count());
         }
@@ -1097,6 +1185,19 @@ fn replay_cases_render_with_their_structure() {
             check_structure(case, next, &entries);
         }
         serde_json::from_str::<serde_json::Value>(&r.schema).expect("the schema parses");
+        if !case.chat() {
+            // A look's schema requires exactly the case's inputs, the
+            // second look its own.
+            assert_eq!(required_ids(&r.schema), case.input_ids(), "{}", case.name);
+            if let (Some(beat), Some(next)) = (&case.expect.next_beat, &r.next_schema) {
+                assert_eq!(
+                    required_ids(next),
+                    ids_of(&beat.journal, &[], &case.ledger),
+                    "{}: the second look",
+                    case.name
+                );
+            }
+        }
         let json = std::fs::read_to_string(&path).unwrap();
         planted += FAKE_SECRETS.iter().filter(|s| json.contains(**s)).count();
         if let Some(name) = &snapshot {
@@ -1107,6 +1208,20 @@ fn replay_cases_render_with_their_structure() {
         planted >= 3,
         "the set plants secrets where a look meets them"
     );
+}
+
+/// The ids a look's schema requires a decision for (none when it has no
+/// `dispositions`).
+fn required_ids(schema: &str) -> Vec<String> {
+    let schema: serde_json::Value = serde_json::from_str(schema).expect("the schema parses");
+    schema["properties"]["dispositions"]["required"]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]

@@ -41,6 +41,7 @@ pub mod hydrate;
 pub mod knowledge;
 pub mod ledger;
 pub mod logs;
+pub mod look;
 pub mod model;
 pub mod origin;
 pub mod prompt;
@@ -50,6 +51,7 @@ pub mod select;
 pub mod situation;
 pub mod sources;
 pub mod store;
+pub mod tally;
 pub mod tempo;
 pub mod trust;
 pub mod understanding;
@@ -173,9 +175,9 @@ pub use model::{
 };
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
-    ActiveSession, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
-    RESEARCH_SYSTEM_PROMPT, SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt, build_prompt,
-    build_research_prompt, ops_schema,
+    ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
+    REFLECT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt,
+    build_prompt, build_research_prompt, look_system_prompt, ops_schema,
 };
 pub use prompt::{
     PLAYBOOK_FILE, SCOUT_SYSTEM_PROMPT, build_reflect_prompt, build_scout_prompt, lessons_section,

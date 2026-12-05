@@ -777,6 +777,11 @@ pub struct RunRecord {
     /// Reported by the harness when it knows (Claude Code does).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Estimated from tokens and list prices when the harness reported no
+    /// cost ([`super::headless::RunUsage::estimate`]). `None` when it did,
+    /// or the model has no price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
     /// Prompt tokens (cached and uncached) and output tokens of the run.
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -819,6 +824,11 @@ pub struct Ledger {
     pub unjudged_turns: std::collections::BTreeMap<u64, u64>,
     /// Newest last. Trimmed to [`crate::doppel::ledger::MAX_RUN_HISTORY`].
     pub runs: Vec<RunRecord>,
+    /// Every run counted by day (UTC day number), kept for
+    /// [`crate::doppel::tally::KEEP_DAYS`]: what a week of runs cost and
+    /// did, after the run history above is gone.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub days: std::collections::BTreeMap<u64, crate::doppel::tally::RunDay>,
     /// Standing instructions for this project.
     pub rules: Vec<Rule>,
     /// Last report per fact key (see [`FactState`]).
@@ -998,6 +1008,11 @@ pub struct DoppelOp {
     /// developer named, as `YYYY-MM-DD`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// For a look's `add`: the ids under "To decide" this card comes from
+    /// (`j41`). Code derives `sources` and `watch` from them
+    /// ([`crate::doppel::look::fill_from_inputs`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1006,6 +1021,11 @@ pub struct DoppelOps {
     /// What doppel says in the thread. Only used when the user wrote to it.
     pub reply: Option<String>,
     pub ops: Vec<DoppelOp>,
+    /// A look's decision for every id under "To decide" (`j41` →
+    /// `new_card`), checked by [`crate::doppel::look::check_dispositions`].
+    /// Empty on every other run and on answers from before decisions.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dispositions: std::collections::BTreeMap<String, String>,
 }
 
 /// The five kinds of work doppel does, none privileged. A focus, a selection

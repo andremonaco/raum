@@ -74,7 +74,10 @@ fn skipped(id: String) -> DoppelOp {
 
 fn answered(ops: Vec<DoppelOp>) -> Result<HeadlessOutput, String> {
     Ok(HeadlessOutput {
-        ops: DoppelOps { reply: None, ops },
+        ops: DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
         usage: RunUsage::default(),
     })
 }
@@ -98,6 +101,7 @@ fn apply(
 #[test]
 fn take_verify_ops_leaves_the_rest() {
     let mut ops = DoppelOps {
+        dispositions: Default::default(),
         reply: None,
         ops: vec![
             DoppelOp {
@@ -165,8 +169,13 @@ fn unjudged_turns_survive_cursor_skip() {
         understanding: &[],
         follows,
     });
-    assert!(prompt.contains("# Finished turns not judged yet"));
-    assert!(prompt.contains(&format!("(entry {seq}, on main at a1b2c3d)")));
+    assert!(
+        prompt.contains(&format!(
+            "[j{seq}] just now (earlier, not judged yet) — session raum-claude-1 (on main at \
+             a1b2c3d)"
+        )),
+        "{prompt}"
+    );
 
     // It says the turn skipped a check: the duty opens, the turn is judged.
     let mut report = None;

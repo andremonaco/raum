@@ -2681,6 +2681,42 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_saved_before_days_existed_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let ledger = Ledger {
+            runs: vec![run(5)],
+            journal_cursor: 7,
+            ..Ledger::default()
+        };
+        store.save_ledger("p", &ledger).unwrap();
+        // The body as main writes it: no `days` key at all.
+        let body: String = raw(dir.path())
+            .query_row("SELECT body FROM ledger WHERE project = 'p'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!body.contains("\"days\""), "{body}");
+        let loaded = DoppelStore::new(dir.path()).load_ledger("p");
+        assert!(loaded.days.is_empty());
+        assert_eq!(loaded, ledger);
+    }
+
+    #[test]
+    fn run_days_survive_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        let mut ledger = Ledger::default();
+        ledger.record_run(run(3 * DAY_MS + 5));
+        ledger.record_run(run(4 * DAY_MS + 5));
+        assert_eq!(ledger.days.len(), 2);
+        store.save_ledger("p", &ledger).unwrap();
+        let loaded = DoppelStore::new(dir.path()).load_ledger("p");
+        assert_eq!(loaded.days, ledger.days);
+        assert_eq!(loaded.days[&4].cost_micros, 250_000);
+    }
+
+    #[test]
     fn hydration_progress_round_trips_with_the_knowledge() {
         use crate::doppel::hydrate::{Hydration, HydrationPhase, HydrationState};
         use crate::doppel::knowledge::Knowledge;

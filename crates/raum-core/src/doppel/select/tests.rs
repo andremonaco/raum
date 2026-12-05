@@ -1032,6 +1032,7 @@ fn source_known_matches_previous_closure() {
         let known = ledger.source_known(source);
         let report = ledger.apply_ops(
             &DoppelOps {
+                dispositions: Default::default(),
                 reply: None,
                 ops: vec![DoppelOp {
                     op: "add".into(),

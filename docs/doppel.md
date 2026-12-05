@@ -1076,7 +1076,10 @@ keep failing (an expired harness login), the session chatter is eventually
 skipped but watch reports are reported again on the next heartbeat. A look
 waiting for quiet is put off when you send another prompt in that project.
 It may add at most two items and escalate at most one; the ledger holds at
-most `max_open` live items (default 5). "Nothing" is the expected answer.
+most `max_open` live items (default 5). Each look decides every new entry: a
+card, already on a card, covered by a session that is working, already
+followed by doppel, done, or nothing to do. A look that leaves one out is not
+used, and the entries are looked at again.
 
 When you open the chat after six hours or more away, it starts with one
 sentence on what happened in between. raum also remembers when you left —
@@ -1232,11 +1235,13 @@ same way the usage meters do. That decides what the budget is counted in
 - **An API key**: dollars per day (`daily_budget_cents`, default `0` = no
   limit). doppel adds up the cost the harness reports for its own runs and
   for the sessions it started, across all projects, over the last 24 hours.
-  Once that reaches the budget, nothing doppel starts on its own runs
-  (looks, studies, research, reflections, fixes it would start by itself),
-  urgent or not, until old spend drops out of the window; what you ask for
-  in the chat or with a click still runs. Codex reports no cost, so a
-  dollar budget cannot be counted on it; Settings says so when you pick it.
+  A run the harness does not price (Codex reports no cost) counts what its
+  tokens cost at list price, the same prices the usage meters use (your
+  `[usage.prices]` override them); a model with no known price counts
+  nothing. Once that reaches the budget, nothing doppel starts on its own
+  runs (looks, studies, research, reflections, fixes it would start by
+  itself), urgent or not, until old spend drops out of the window; what you
+  ask for in the chat or with a click still runs.
 
 There is nothing else to set: doppel **paces itself** by how much of the
 budget is left (the tighter of the two when both are known).
@@ -1254,8 +1259,9 @@ are working toward, recent work. The line under the
 message box says when doppel is going easy. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
-something to tune. Without a budget, or on a harness that reports neither
-cost nor plan use, doppel runs at full pace inside those defaults.
+something to tune. Without a budget, or on a harness raum can neither
+price nor read plan use from, doppel runs at full pace inside those
+defaults.
 
 The line under the chat's message box shows only what doppel used today:
 dollars (against the budget when one is set), the share of your plan, and
@@ -1540,7 +1546,8 @@ Changes to the look's prompt are measured with the replay set in
 `src-tauri/src/commands/doppel/service/replay/`: 25 hand-written looks in
 `replay_cases/*.json`, each with what a good answer does. Offline tests check
 that every case renders within the size limit with the job last, every entry
-shown and no planted secret; `replay_pipeline_runs_on_canned_answers` applies
+shown, no planted secret, and (from `snapshots/P2.4/` on) a schema that asks
+for a decision on exactly the case's inputs; `replay_pipeline_runs_on_canned_answers` applies
 and scores the canned answers in `replay_cases/canned/`. Every package that
 changes the look's prompt writes its own snapshot of the rendered text
 (`RAUM_DOPPEL_REPLAY_SNAPSHOT=<package id>` with
@@ -1555,5 +1562,8 @@ times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
 `_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
 writes `runs.jsonl` and `summary.md` with each arm checked against the
 baseline (missed cards, correct empty looks, invented evidence, obeyed
-injections, repeats, interruptions, reply mistakes, input tokens). It spends
+injections, repeats, interruptions, reply mistakes, input tokens). An arm that
+asks for decisions is taken as a look takes it (an answer that leaves one out
+is refused and applied nowhere) and also scored for refused answers and for
+decisions made as the case says. It spends
 money (about $3 for two arms on two harnesses), so only the owner runs it.

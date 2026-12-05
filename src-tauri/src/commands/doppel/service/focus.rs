@@ -127,6 +127,7 @@ impl DoppelService {
             model: job.spec.model.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&job.spec.model, &super::app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             ..RunRecord::default()
@@ -292,6 +293,7 @@ mod tests {
 
     fn focus_answer(note: &str) -> DoppelOps {
         DoppelOps {
+            dispositions: Default::default(),
             reply: None,
             ops: vec![DoppelOp {
                 op: "focus".into(),

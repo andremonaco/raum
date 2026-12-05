@@ -32,6 +32,10 @@ use raum_core::doppel::effects::{self, Effect, EffectState, MessageEffect, answe
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
+use raum_core::doppel::look::{
+    LookInput, check_dispositions, fill_from_inputs, followed_on_a_claim, look_schema,
+};
+use raum_core::doppel::prompt::{any_working, look_inputs_of};
 use raum_core::doppel::understanding::study::{
     GapPass, StudyReport, directed_pass, hints_from, next_gap_pass, pass_stages,
 };
@@ -42,11 +46,11 @@ use raum_core::doppel::understanding::{LifeStage, StageSight, listed};
 use raum_core::doppel::{
     ActiveSession, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
-    ObserverContext, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome,
-    RunRecord, RunUsage, SYSTEM_PROMPT, ThreadMessage, ThreadRole, TurnWrite, TurnWritten,
-    WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt, build_prompt,
-    build_research_prompt, default_observer_model, headless_spec, new_run_id, ops_schema,
-    parse_research,
+    ObserverContext, REFLECT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal,
+    ReplyCertainty, RunOutcome, RunRecord, RunUsage, ThreadMessage, ThreadRole, TurnWrite,
+    TurnWritten, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt,
+    build_prompt, build_research_prompt, default_observer_model, headless_spec, look_system_prompt,
+    new_run_id, ops_schema, parse_research,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
 use raum_core::doppel::{
@@ -1480,9 +1484,10 @@ impl DoppelService {
                 .is_some_and(|used| used * 100.0 >= f64::from(cfg.plan_ceiling_percent))
     }
 
-    /// What doppel's own runs and the sessions it started reported as cost
-    /// in the last 24 h, across every project, in millionths of a dollar.
-    /// Runs on a harness that does not price itself count as nothing.
+    /// What doppel's own runs and the sessions it started cost in the last
+    /// 24 h, across every project, in millionths of a dollar. A run on a
+    /// harness that does not price itself counts its tokens at list price
+    /// ([`spends_since`]).
     pub(crate) fn spent_today_micros(&self, state: &AppHandleState, now: u64) -> u64 {
         let slugs = state
             .config_store
@@ -2170,6 +2175,7 @@ impl DoppelService {
                 model: job.spec.model.clone(),
                 duration_ms: started.elapsed().as_millis() as u64,
                 cost_usd: usage.cost_usd,
+                estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
                 input_tokens: usage.input_tokens + usage.cached_tokens,
                 output_tokens: usage.output_tokens,
                 ..RunRecord::default()
@@ -2598,6 +2604,7 @@ impl DoppelService {
                     model: job.spec.model.clone(),
                     duration_ms: started.elapsed().as_millis() as u64,
                     cost_usd: usage.cost_usd,
+                    estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
                     input_tokens: usage.input_tokens + usage.cached_tokens,
                     output_tokens: usage.output_tokens,
                     ..RunRecord::default()
@@ -3001,6 +3008,7 @@ impl DoppelService {
             model: job.spec.model.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             ..RunRecord::default()
@@ -3118,7 +3126,7 @@ impl DoppelService {
                 schema: &ops_schema(),
             },
             model.as_ref(),
-            SYSTEM_PROMPT,
+            REFLECT_SYSTEM_PROMPT,
             &prompt,
             &scratch,
             &scratch,
@@ -3183,9 +3191,8 @@ impl DoppelService {
         };
         let checked_root = plan.job.spec.reads_repo.then(|| plan.job.spec.cwd.clone());
         let mut verify_ops = Vec::new();
-        let result = result.map(|mut out| {
-            // Nothing may be added from a watch that is switched off
-            // everywhere.
+        let mut followed = Vec::new();
+        let result = result.and_then(|out| {
             let cfg = {
                 let state: tauri::State<'_, AppHandleState> = app.state();
                 state
@@ -3195,23 +3202,17 @@ impl DoppelService {
                     .and_then(|s| s.read_config().ok())
                     .unwrap_or_default()
             };
-            drop_muted_adds(&cfg, &mut out.ops);
-            // What finished turns say about their checks goes to the
-            // duties doppel follows, not the ledger.
-            verify_ops = verify::take_verify_ops(&mut out.ops);
-            // A look that could read the repository has to have pointed at
-            // files that exist.
-            if let Some(root) = &checked_root {
-                let invented = take_invented_adds(&mut out.ops, |path| file_lines(root, path));
-                if !invented.is_empty() {
-                    info!(
-                        project = slug,
-                        invented = invented.len(),
-                        "doppel: dropped adds with made-up evidence"
-                    );
-                }
-            }
-            out
+            let taken = take_look_answer(
+                out,
+                &plan.inputs,
+                plan.any_working,
+                &cfg,
+                checked_root.as_deref(),
+                slug,
+            )?;
+            verify_ops = taken.verify_ops;
+            followed = taken.followed;
+            Ok(taken.out)
         });
         let mut plan = plan;
         let record = RunRecord {
@@ -3221,6 +3222,7 @@ impl DoppelService {
             harness: Some(plan.job.harness),
             model: plan.job.spec.model.clone(),
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&plan.job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -3250,7 +3252,9 @@ impl DoppelService {
             selection: plan.selection.clone(),
             elective: plan.elective,
             shown: plan.shown_subjects.clone(),
-            verify: std::mem::take(&mut plan.verify).with_ops(verify_ops),
+            verify: std::mem::take(&mut plan.verify)
+                .with_ops(verify_ops)
+                .with_followed(followed),
         };
         let (svc, owned) = (self.clone(), slug.to_string());
         let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -3393,6 +3397,7 @@ impl DoppelService {
             kind: Some(kind),
             strong: true,
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             harness: Some(job.harness),
@@ -3639,7 +3644,7 @@ impl DoppelService {
         let understanding = understanding_lines(&ledger, &sights, look_at);
         let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
         let owed = verify::owed(&self.store, slug, false, look_at);
-        let prompt = build_prompt(&ObserverContext {
+        let request = look_request(&ObserverContext {
             project_name: &project.name,
             project_root: &root_str,
             ledger: &ledger,
@@ -3675,11 +3680,11 @@ impl DoppelService {
         let spec = headless_spec(
             harness,
             HeadlessMode::Triage {
-                schema: &ops_schema(),
+                schema: &request.schema,
             },
             model.as_ref(),
-            SYSTEM_PROMPT,
-            &prompt,
+            &look_system_prompt(),
+            &request.prompt,
             &root,
             &scratch,
         )
@@ -3711,6 +3716,8 @@ impl DoppelService {
             live_sessions: live_session_ids(&sessions, slug),
             journal_cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
             verify: verifying,
+            inputs: request.inputs,
+            any_working: request.any_working,
             fact_keys: shown().filter_map(|e| e.key.clone()).collect(),
             shown_subjects: shown_subjects(&ledger, shown().filter_map(|e| e.key.as_deref())),
             elective: selection.is_some(),
@@ -4208,6 +4215,11 @@ struct RunPlan {
     journal_cursor: u64,
     /// The finished turns it is shown, for their `verify` claims.
     verify: verify::Verifying,
+    /// What it must decide, as "# To decide" lists it and its schema
+    /// requires it.
+    inputs: Vec<LookInput>,
+    /// A session of the project works now: an input may be `covered`.
+    any_working: bool,
     /// The look is shown text written outside the project.
     outside_input: bool,
     /// Keys of the watch reports this look is shown.
@@ -4230,6 +4242,75 @@ struct RunPlan {
     observe: Autonomy,
     /// Stage each custom watch and routine declared, for the cards it adds.
     source_stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
+}
+
+/// What a look is sent besides its system prompt, and what code checks its
+/// answer against: the inputs "# To decide" lists are the ids its schema
+/// requires (plan 20 §3.5), derived once.
+#[derive(Debug)]
+pub(super) struct LookRequest {
+    pub(super) prompt: String,
+    pub(super) schema: serde_json::Value,
+    pub(super) inputs: Vec<LookInput>,
+    pub(super) any_working: bool,
+}
+
+pub(super) fn look_request(ctx: &ObserverContext<'_>) -> LookRequest {
+    let inputs = look_inputs_of(ctx);
+    let working = any_working(ctx.sessions);
+    LookRequest {
+        prompt: build_prompt(ctx),
+        schema: look_schema(&inputs, ctx.may_research || ctx.may_fix, working),
+        inputs,
+        any_working: working,
+    }
+}
+
+/// A look's answer as code takes it, before anything reaches the ledger.
+#[derive(Debug)]
+struct TakenAnswer {
+    out: HeadlessOutput,
+    /// Its claims about finished turns, for the duties doppel follows.
+    verify_ops: Vec<raum_core::doppel::DoppelOp>,
+    /// Turns it decided `followed` on the strength of those claims alone.
+    followed: Vec<u64>,
+}
+
+/// Take a look's parsed answer (plan 20 §3.5): refused whole when a
+/// decision is missing, not one its input allows, or not backed by its op,
+/// so the failure path holds the journal cursor; otherwise what code derives
+/// from the decisions is filled in, adds from a watch switched off
+/// everywhere are dropped, the `verify` ops go to the duties instead of the
+/// ledger, and a look that could read the repository (`checked_root`) loses
+/// adds whose file pointers point at nothing.
+fn take_look_answer(
+    mut out: HeadlessOutput,
+    inputs: &[LookInput],
+    any_working: bool,
+    cfg: &raum_core::config::Config,
+    checked_root: Option<&Path>,
+    slug: &str,
+) -> Result<TakenAnswer, String> {
+    check_dispositions(inputs, &out.ops, any_working)?;
+    fill_from_inputs(inputs, &mut out.ops);
+    let followed = followed_on_a_claim(inputs, &out.ops);
+    drop_muted_adds(cfg, &mut out.ops);
+    let verify_ops = verify::take_verify_ops(&mut out.ops);
+    if let Some(root) = checked_root {
+        let invented = take_invented_adds(&mut out.ops, |path| file_lines(root, path));
+        if !invented.is_empty() {
+            info!(
+                project = slug,
+                invented = invented.len(),
+                "doppel: dropped adds with made-up evidence"
+            );
+        }
+    }
+    Ok(TakenAnswer {
+        out,
+        verify_ops,
+        followed,
+    })
 }
 
 /// `<key>#<digest>` of each fact key a look is shown that the ledger holds:
@@ -4380,6 +4461,8 @@ impl Applying {
 
 mod chat;
 pub use chat::{Outgoing, ReplyTarget, SentMessage, ThreadPage};
+#[cfg(test)]
+mod look_tests;
 mod verify;
 #[cfg(test)]
 mod verify_tests;
@@ -4686,8 +4769,8 @@ fn take_invented_adds(
     let mut kept = Vec::with_capacity(ops.ops.len());
     for op in std::mem::take(&mut ops.ops) {
         let mut one = DoppelOps {
-            reply: None,
             ops: vec![op.clone()],
+            ..DoppelOps::default()
         };
         if raum_core::doppel::verify_evidence(&mut one, &lines) > 0 {
             dropped.push(op);
@@ -5409,8 +5492,9 @@ pub(super) fn is_look(run: &RunRecord) -> bool {
     !run.strong && !run.scout && !run.study && !run.manual
 }
 
-/// Reported cost since `since`, in millionths of a dollar: the ledger's own
-/// runs plus the sessions started from its cards.
+/// Cost since `since`, in millionths of a dollar: the ledger's own runs
+/// (as reported, else as estimated from their tokens) plus the sessions
+/// started from its cards.
 pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
     spends_since(ledger, since)
         .iter()
@@ -5419,20 +5503,46 @@ pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
 }
 
 /// Each spend since `since`: `(at_ms, millionths of a dollar)`, the
-/// ledger's own runs and the sessions started from its cards.
+/// ledger's own runs and the sessions started from its cards. A run the
+/// harness did not price counts what its tokens cost at list price, so a
+/// dollar budget also holds on a harness that reports no cost; a run with
+/// neither counts nothing.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn spends_since(ledger: &Ledger, since: u64) -> Vec<(u64, u64)> {
     let runs = ledger
         .runs
         .iter()
         .filter(|r| r.at_ms >= since)
-        .filter_map(|r| Some((r.at_ms, (r.cost_usd?.max(0.0) * 1e6).round() as u64)));
+        .filter_map(|r| {
+            let usd = r.cost_usd.or(r.estimated_cost_usd)?;
+            Some((r.at_ms, (usd.max(0.0) * 1e6).round() as u64))
+        });
     let dispatched = ledger
         .items
         .iter()
         .filter(|i| i.dispatched && i.dispatch_at_ms >= since)
         .map(|i| (i.dispatch_at_ms, i.dispatch_cost_micros));
     runs.chain(dispatched).collect()
+}
+
+/// List prices to estimate what a run cost when its harness reported
+/// nothing: the built-in table with the user's `[usage.prices]`, as
+/// `session_tokens` prices the sessions doppel starts.
+pub(super) fn run_prices(state: &AppHandleState) -> raum_core::usage::PriceTable {
+    let overrides = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|s| s.read_config().ok())
+        .map(|cfg| cfg.usage.prices)
+        .unwrap_or_default();
+    raum_core::usage::PriceTable::with_overrides(&overrides)
+}
+
+/// [`run_prices`] of the running app.
+pub(super) fn app_prices<R: Runtime>(app: &AppHandle<R>) -> raum_core::usage::PriceTable {
+    let state: tauri::State<'_, AppHandleState> = app.state();
+    run_prices(&state)
 }
 
 pub(super) fn runs_today(ledger: &Ledger, strong: bool) -> usize {
@@ -6477,6 +6587,7 @@ mod tests {
             ..DoppelOp::default()
         };
         let mut look = DoppelOps {
+            dispositions: Default::default(),
             reply: None,
             ops: vec![add(Some(WATCH_IDEAS)), add(None)],
         };
@@ -7093,15 +7204,15 @@ mod tests {
         .unwrap();
         let root = repo.to_string_lossy().into_owned();
         let model = live_model(kind);
-        let triage = |prompt: String| {
+        let triage = |request: &LookRequest| {
             let spec = headless_spec(
                 kind,
                 HeadlessMode::Triage {
-                    schema: &ops_schema(),
+                    schema: &request.schema,
                 },
                 model.as_ref(),
-                SYSTEM_PROMPT,
-                &prompt,
+                &look_system_prompt(),
+                &request.prompt,
                 &repo,
                 &scratch,
             )
@@ -7113,7 +7224,7 @@ mod tests {
             }
         };
         let context = |ledger: &Ledger, journal: &[JournalEntry], thread: &[ThreadMessage]| {
-            build_prompt(&ObserverContext {
+            look_request(&ObserverContext {
                 project_name: "demo",
                 project_root: &root,
                 ledger,
@@ -7149,9 +7260,14 @@ mod tests {
                 .into(),
             ..JournalEntry::default()
         }];
-        let job = triage(context(&ledger, &journal, &[]));
+        let request = context(&ledger, &journal, &[]);
+        let job = triage(&request);
         let (stdout, last) = execute(&job, RUN_TIMEOUT).await.expect("triage run");
-        let out = HeadlessOutput::parse(kind, &stdout, last.as_deref()).expect("triage output");
+        let mut out = HeadlessOutput::parse(kind, &stdout, last.as_deref()).expect("triage output");
+        // It decided every input, and code takes what it decided.
+        check_dispositions(&request.inputs, &out.ops, request.any_working)
+            .expect("every input decided");
+        fill_from_inputs(&request.inputs, &mut out.ops);
         let report = ledger.apply_ops(&out.ops, LedgerLimits::default(), now_ms());
         eprintln!(
             "look: model {:?} · usage {:?} · events {:?}\n{report:?}\n{:#?}",
@@ -7944,7 +8060,7 @@ mod tests {
                 schema: &ops_schema(),
             },
             default_observer_model(kind).as_ref(),
-            SYSTEM_PROMPT,
+            REFLECT_SYSTEM_PROMPT,
             &prompt,
             scratch.path(),
             scratch.path(),

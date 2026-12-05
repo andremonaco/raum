@@ -58,7 +58,14 @@ fn ingest_as(ops: Vec<DoppelOp>, text: &str, l: &Ledger, sent: Sent) -> IngestRe
         },
         probes: &l.knowledge.probes,
     };
-    effects_from_ingest(&DoppelOps { reply: None, ops }, &f, now())
+    effects_from_ingest(
+        &DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
+        &f,
+        now(),
+    )
 }
 
 fn ingest(ops: Vec<DoppelOp>, text: &str, l: &Ledger) -> IngestResult {

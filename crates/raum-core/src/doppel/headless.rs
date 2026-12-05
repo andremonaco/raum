@@ -138,6 +138,29 @@ impl RunUsage {
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens + self.cached_tokens + self.output_tokens
     }
+
+    /// What the run would have cost at `model`'s list price, when the
+    /// harness reported no cost: uncached prompt tokens at the input rate,
+    /// cached ones at the cache-read rate, output at the output rate.
+    /// `None` when the harness reported its cost, or `model` has no price.
+    #[must_use]
+    pub fn estimate(&self, model: &str, prices: &crate::usage::PriceTable) -> Option<f64> {
+        if self.cost_usd.is_some() {
+            return None;
+        }
+        let price = prices.lookup(model)?;
+        Some(price.cost(&crate::usage::Usage {
+            timestamp_ms: 0,
+            model: None,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cached_tokens,
+            cache_write_tokens: 0,
+            cache_write_1h_tokens: 0,
+            cost_usd: None,
+            dedupe_key: None,
+        }))
+    }
 }
 
 /// How much of the user's plan is used, as a fraction (0.29 = 29 %), as the
@@ -202,6 +225,56 @@ pub fn describe_exit(status: std::process::ExitStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_prices_cached_tokens_as_cache_reads() {
+        let prices = crate::usage::PriceTable::with_overrides(
+            &[(
+                "cheap-model".to_string(),
+                crate::usage::ModelPrice {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: Some(0.5),
+                    cache_write: None,
+                    cache_write_1h: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let usage = RunUsage {
+            input_tokens: 1_000_000,
+            cached_tokens: 2_000_000,
+            output_tokens: 100_000,
+            cost_usd: None,
+        };
+        // 1 M input at $2, 2 M cache reads at $0.50, 0.1 M output at $10.
+        let estimate = usage.estimate("cheap-model", &prices).unwrap();
+        assert!((estimate - 4.0).abs() < 1e-9, "{estimate}");
+        // A built-in price answers for a model without an override.
+        assert!(
+            usage
+                .estimate("claude-sonnet-5-5", &crate::usage::PriceTable::builtin())
+                .is_some_and(|usd| usd > 0.0)
+        );
+    }
+
+    #[test]
+    fn estimate_is_none_when_cost_was_reported_or_the_model_has_no_price() {
+        let prices = crate::usage::PriceTable::builtin();
+        let reported = RunUsage {
+            input_tokens: 1_000,
+            cost_usd: Some(0.01),
+            ..RunUsage::default()
+        };
+        assert_eq!(reported.estimate("claude-sonnet-5-5", &prices), None);
+        let unpriced = RunUsage {
+            input_tokens: 1_000,
+            ..RunUsage::default()
+        };
+        assert_eq!(unpriced.estimate("no-such-model-anywhere", &prices), None);
+        assert_eq!(unpriced.estimate("", &prices), None);
+    }
     use crate::doppel::prompt::ops_schema;
 
     fn spec(kind: AgentKind, model: Option<&ModelOverride>) -> HeadlessSpec {

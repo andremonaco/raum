@@ -140,6 +140,7 @@ impl Fixture {
         self.env.answers.lock().unwrap().push_back((
             kind,
             Ok(DoppelOps {
+                dispositions: Default::default(),
                 reply: reply.map(str::to_string),
                 ops,
             }),
@@ -614,6 +615,7 @@ fn globally_muted_watches_still_drop_adds() {
         ..op("add")
     };
     let mut ops = DoppelOps {
+        dispositions: Default::default(),
         reply: None,
         ops: vec![
             add("Merge the bump", Some(WATCH_DEPENDABOT_PRS)),

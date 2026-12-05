@@ -59,3 +59,29 @@ fn a_spent_budget_frees_when_its_oldest_spends_age_out() {
     );
     assert_eq!(budget_frees_at(&spends, 2_000_000, now), None);
 }
+
+#[test]
+fn spent_since_counts_estimates_when_nothing_was_reported() {
+    let estimated = |at_ms, usd| RunRecord {
+        estimated_cost_usd: Some(usd),
+        ..run(at_ms, None)
+    };
+    let ledger = Ledger {
+        runs: vec![
+            // Codex: no cost reported, an estimate from its tokens.
+            estimated(200, 0.5),
+            // Reported cost wins over an estimate.
+            RunRecord {
+                estimated_cost_usd: Some(9.0),
+                ..run(210, Some(0.25))
+            },
+            // Neither: counts nothing.
+            run(220, None),
+            // Before the window.
+            estimated(50, 4.0),
+        ],
+        ..Ledger::default()
+    };
+    assert_eq!(spent_since(&ledger, 100), 750_000);
+    assert_eq!(spends_since(&ledger, 100).len(), 2);
+}

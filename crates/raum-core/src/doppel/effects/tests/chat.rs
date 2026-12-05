@@ -81,7 +81,15 @@ fn ingest_at(ops: Vec<DoppelOp>, g: &Given, card_verdicts: bool) -> IngestResult
         understanding: &g.understanding,
         probes: &g.probes,
     };
-    ingest_with(&DoppelOps { reply: None, ops }, &f, now(), card_verdicts)
+    ingest_with(
+        &DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
+        &f,
+        now(),
+        card_verdicts,
+    )
 }
 
 fn ingest(ops: Vec<DoppelOp>, g: &Given) -> IngestResult {
