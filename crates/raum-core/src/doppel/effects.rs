@@ -1,28 +1,56 @@
 //! What a chat message changed, recorded by code (`message_effects`).
 //!
-//! A chat turn's ops are applied by code; each change the developer asked
-//! for (an instruction, dropping one, a card, asking again before doppel
-//! acts on its own) becomes a [`MessageEffect`], applied or refused with the
-//! reason. The receipt doppel posts is written from these, never from the
-//! model's reply, and is committed in the same transaction as the change
-//! itself ([`super::store::DoppelStore::commit_turn`]).
+//! Each change the developer's message asked for (an instruction, dropping
+//! one, a card, asking again before doppel acts on its own, an aim, a
+//! promise, …) becomes a [`MessageEffect`], applied, waiting for their
+//! click, or refused with the reason. The receipt doppel posts is written
+//! from these, never from a model's reply, and is committed in the same
+//! transaction as the change itself
+//! ([`super::store::DoppelStore::commit_turn`]).
 //!
-//! Only the variants a step-0 chat turn writes have wording here; the rest
-//! are the chat transcript's (`Start`, `Verdict`, `Learned`).
+//! A message's ingest ([`effects_from_ingest`]) turns what the developer
+//! asked for into effects; the confirmation rule ([`needs_confirmation`])
+//! makes everything that narrows what doppel watches wait for a click;
+//! [`apply`] and [`undo`] change the in-memory ledger the caller commits;
+//! the wording ([`receipt_lines`], [`question_text`], [`view`]) is made
+//! from the stored effect only.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::ledger::{
-    MAX_PROMPT_CHARS, MAX_RULE_CHARS, MAX_TITLE_CHARS, MAX_WHY_CHARS, OpOutcome, clip,
-};
+use super::ledger::{MAX_PROMPT_CHARS, MAX_RULE_CHARS, MAX_TITLE_CHARS, MAX_WHY_CHARS, clip};
 use super::model::{
-    DoppelOps, EscalationMode, Ledger, MessageScope, Refusal, ReplyCertainty, Rule, ThreadMessage,
-    ThreadRole,
+    EscalationMode, MessageScope, Refusal, ReplyCertainty, ThreadMessage, WorkKind,
 };
 use super::secrets::redact_text;
-use super::store::ReceiptRow;
 use super::trust::Capability;
+
+mod apply;
+mod ingest;
+mod wording;
+
+pub use apply::{
+    ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, FOCUS_CHANGED, NOTHING_TO_UNDO,
+    TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, closes, undo, writes_config,
+};
+pub use ingest::{
+    ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
+    NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, TASKS_NEED_A_PROJECT, effects_from_ingest,
+    looks_pasted, needs_confirmation, parse_due,
+};
+pub use wording::{NOTED, choices, question_text, receipt_lines, view};
+
+/// A message changes at most this many things; the rest wait for a reply.
+pub const MAX_EFFECTS: usize = 4;
+/// A message longer than this, in characters, was probably pasted.
+pub const PASTED_CHARS: usize = 600;
+/// A message with more lines than this was probably pasted.
+pub const PASTED_LINES: usize = 8;
+/// Gate G4 (plan 20): verdicts in the chat change cards only once the
+/// owner ran the replay's chat arm. Until then every verdict is
+/// `Recorded`: stored, read by learning (`verdicts_since`), but no card
+/// changes. A code constant, not a setting.
+pub const CARD_VERDICTS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +90,9 @@ pub enum Choice {
     Decline,
 }
 
+/// One change a chat message asked for. Flattened into [`MessageEffect`]:
+/// no variant may have a field named `kind` (the tag) or like a field of
+/// `MessageEffect`, or it would not read back as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Effect {
@@ -93,18 +124,81 @@ pub enum Effect {
         capability: Capability,
         scope: MessageScope,
     },
+    /// What the developer said of the message they answered. `correction`,
+    /// not `note`: the effect is flattened into [`MessageEffect`], which has
+    /// its own `note`.
     Verdict {
         verdict: VerdictKind,
         item_id: Option<String>,
-        note: Option<String>,
+        correction: Option<String>,
         certainty: ReplyCertainty,
     },
     /// doppel muted a category by itself; attached to its own notice row.
     Learned { rule_id: String, watch: String },
+    /// The developer said what they are working toward (owner focus).
+    /// `work`, not `kind`: the enum's tag is `kind`.
+    Focus {
+        text: String,
+        work: Option<WorkKind>,
+        due_ms: Option<u64>,
+    },
+    /// They said they stopped working toward the current focus.
+    Unfocus { focus_id: String, text: String },
+    /// They promised something by a date. `about` is set by code, never by
+    /// the model; `commitment_id` once it is stored.
+    Promise {
+        text: String,
+        due_ms: u64,
+        about: Option<String>,
+        commitment_id: Option<String>,
+    },
+    /// They said whether people rely on what the project releases or runs.
+    Support {
+        commitment_id: String,
+        subject: String,
+        relied_on: bool,
+    },
+}
+
+impl Effect {
+    /// Its serde tag (`"instruction"`, `"task"`, …), as the `kind` column
+    /// stores it.
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Instruction { .. } => "instruction",
+            Self::Unrule { .. } => "unrule",
+            Self::Task { .. } => "task",
+            Self::Start { .. } => "start",
+            Self::Ask { .. } => "ask",
+            Self::Verdict { .. } => "verdict",
+            Self::Learned { .. } => "learned",
+            Self::Focus { .. } => "focus",
+            Self::Unfocus { .. } => "unfocus",
+            Self::Promise { .. } => "promise",
+            Self::Support { .. } => "support",
+        }
+    }
+
+    /// The card it is about, if any.
+    #[must_use]
+    pub fn item_id(&self) -> Option<&str> {
+        match self {
+            Self::Task { item_id, .. } | Self::Verdict { item_id, .. } => item_id.as_deref(),
+            Self::Start { item_id, .. } => Some(item_id.as_str()).filter(|id| !id.is_empty()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEffect {
+    /// Its row in `message_effects`: filled by every store read and by
+    /// `commit_turn`, `0` until then. Confirm and Undo address an effect by
+    /// it; `(project, message_seq, ord)` stays the key that keeps a retry
+    /// from writing it twice.
+    #[serde(skip)]
+    pub id: u64,
     pub message_seq: u64,
     pub ord: u32,
     #[serde(flatten)]
@@ -118,6 +212,10 @@ pub struct MessageEffect {
     /// Mirrored in the column: a config write is still owed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending_write: bool,
+    /// It waited for the developer's click: its row is a question, and once
+    /// answered the row says how ([`EffectView::outcome`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub asked: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -125,6 +223,8 @@ pub struct MessageEffect {
 /// What the UI gets; all wording made here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EffectView {
+    /// The effect's row id, for Confirm and Undo.
+    pub id: u64,
     pub message_seq: u64,
     pub ord: u32,
     pub kind: &'static str,
@@ -141,6 +241,24 @@ pub struct EffectView {
 pub struct EffectChoice {
     pub choice: Choice,
     pub label: String,
+}
+
+/// A verdict the developer gave in the chat, as learning reads it
+/// ([`super::store::DoppelStore::verdicts_since`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaidVerdict {
+    /// The developer's message.
+    pub message_seq: u64,
+    /// The message it answered (that message's `reply_to`).
+    pub answered_seq: Option<u64>,
+    pub item_id: Option<String>,
+    pub at_ms: u64,
+    pub verdict: VerdictKind,
+    /// The correction it carries.
+    pub note: Option<String>,
+    pub certainty: ReplyCertainty,
+    pub state: EffectState,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -172,6 +290,7 @@ impl MessageEffect {
     #[must_use]
     pub fn new(message_seq: u64, effect: Effect, state: EffectState, now_ms: u64) -> Self {
         Self {
+            id: 0,
             message_seq,
             ord: 0,
             effect,
@@ -181,6 +300,7 @@ impl MessageEffect {
             receipt_seq: None,
             note: None,
             pending_write: false,
+            asked: false,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         }
@@ -198,14 +318,7 @@ impl MessageEffect {
     /// The serde tag of its effect (`"instruction"`, `"task"`, …).
     #[must_use]
     pub fn kind(&self) -> String {
-        match serde_json::to_value(&self.effect) {
-            Ok(Value::Object(map)) => map
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            _ => String::new(),
-        }
+        self.effect.kind_name().to_string()
     }
 }
 
@@ -326,120 +439,6 @@ fn watch_of(op: &super::model::DoppelOp) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The effects of the ops a chat turn applied to the ledger: instructions
-/// added or dropped, and cards. `outcomes` are the ledger's, `rules_before`
-/// the rules as they were before (what an unrule dropped), `ledger` as the
-/// turn left it. Upkeep ops (`know`, `forget`, `probe`, `claim`, `resolve`,
-/// `reopen`, `retire`, `escalate`) write none. Numbered in turn order.
-#[must_use]
-pub fn from_turn(
-    ops: &DoppelOps,
-    outcomes: &[OpOutcome],
-    rules_before: &[Rule],
-    ledger: &Ledger,
-    message_seq: u64,
-    now_ms: u64,
-) -> Vec<MessageEffect> {
-    let mut out: Vec<MessageEffect> = Vec::new();
-    for outcome in outcomes {
-        let Some(op) = ops.ops.get(outcome.index) else {
-            continue;
-        };
-        let effect = match (outcome.op.as_str(), &outcome.result) {
-            ("rule", Ok(id)) => ledger.rules.iter().find(|r| &r.id == id).map(|rule| {
-                let mut e = MessageEffect::new(
-                    message_seq,
-                    Effect::Instruction {
-                        text: rule.text.clone(),
-                        watch: rule.watch.clone(),
-                        lean: Lean::Less,
-                        scope: MessageScope::Project,
-                        global_hint: false,
-                        rule_id: Some(rule.id.clone()),
-                    },
-                    EffectState::Applied,
-                    now_ms,
-                );
-                e.after = serde_json::to_value(rule).ok();
-                e
-            }),
-            ("rule", Err(refusal)) => {
-                let text = rule_text(op.note.as_deref());
-                rule_refused(*refusal, &text).map(|note| {
-                    MessageEffect::refused(
-                        message_seq,
-                        Effect::Instruction {
-                            text,
-                            watch: watch_of(op),
-                            lean: Lean::Less,
-                            scope: MessageScope::Project,
-                            global_hint: false,
-                            rule_id: None,
-                        },
-                        note,
-                        now_ms,
-                    )
-                })
-            }
-            ("unrule", Ok(id)) => rules_before.iter().find(|r| &r.id == id).map(|rule| {
-                let mut e = MessageEffect::new(
-                    message_seq,
-                    Effect::Unrule {
-                        rule_id: rule.id.clone(),
-                        text: rule.text.clone(),
-                        watch: rule.watch.clone(),
-                        scope: MessageScope::Project,
-                    },
-                    EffectState::Applied,
-                    now_ms,
-                );
-                e.before = serde_json::to_value(rule).ok();
-                e
-            }),
-            ("unrule", Err(refusal)) => unrule_refused(*refusal, "").map(|note| {
-                MessageEffect::refused(
-                    message_seq,
-                    Effect::Unrule {
-                        rule_id: op
-                            .id
-                            .as_deref()
-                            .map(str::trim)
-                            .unwrap_or_default()
-                            .to_string(),
-                        text: String::new(),
-                        watch: None,
-                        scope: MessageScope::Project,
-                    },
-                    note,
-                    now_ms,
-                )
-            }),
-            ("add", Ok(id)) => ledger.items.iter().find(|i| &i.id == id).map(|item| {
-                let mut e = MessageEffect::new(
-                    message_seq,
-                    Effect::Task {
-                        title: item.title.clone(),
-                        why: item.why.clone(),
-                        prompt: item.prompt.clone(),
-                        item_id: Some(item.id.clone()),
-                    },
-                    EffectState::Applied,
-                    now_ms,
-                );
-                e.after = Some(Value::String(item.id.clone()));
-                e
-            }),
-            ("add", Err(refusal)) => refused_task(op, *refusal, message_seq, now_ms),
-            _ => None,
-        };
-        out.extend(effect);
-    }
-    for (ord, e) in out.iter_mut().enumerate() {
-        e.ord = u32::try_from(ord).unwrap_or(u32::MAX);
-    }
-    out
-}
-
 /// The turn could not be saved: nothing it would have changed was kept,
 /// and no config is written for it.
 pub fn mark_failed(effects: &mut [MessageEffect], error: &str, now_ms: u64) {
@@ -457,58 +456,6 @@ pub fn failed_line(error: &str) -> String {
     format!("I could not save that ({error}).")
 }
 
-/// The receipt: one line per effect, from what was stored, in turn order.
-/// `project` is the project's display name; `title_of` gives a card's
-/// current title. The same line is said once.
-#[must_use]
-pub fn receipt_lines(
-    effects: &[MessageEffect],
-    project: &str,
-    title_of: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for e in effects {
-        let line = match e.state {
-            EffectState::Applied => match &e.effect {
-                Effect::Instruction {
-                    text,
-                    scope: MessageScope::All,
-                    ..
-                } => format!("Noted for all projects: \"{text}\""),
-                Effect::Instruction { text, .. } => format!("Noted for {project}: \"{text}\""),
-                Effect::Unrule { text, .. } => format!("Dropped: \"{text}\""),
-                Effect::Task { title, item_id, .. } => format!(
-                    "Added a card: {}",
-                    item_id
-                        .as_deref()
-                        .and_then(&title_of)
-                        .unwrap_or_else(|| title.clone())
-                ),
-                Effect::Ask { capability, .. } if e.before.is_some() => {
-                    format!("I'll ask before {} in {project} again.", doing(*capability))
-                }
-                Effect::Ask { capability, .. } => {
-                    format!("I already ask before {} in {project}.", doing(*capability))
-                }
-                _ => continue,
-            },
-            EffectState::Refused => match &e.note {
-                Some(note) => note.clone(),
-                None => continue,
-            },
-            EffectState::Failed => match e.note.as_deref() {
-                Some(CHANGED_SINCE) => CHANGED_SINCE.to_string(),
-                note => failed_line(note.unwrap_or("unknown error")),
-            },
-            _ => continue,
-        };
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
-    }
-    lines
-}
-
 /// `message` as a run posts it: with the run's id and, in a chat turn,
 /// answering the developer's message it was asked about (explicitly: the
 /// turn was started for it).
@@ -524,96 +471,6 @@ pub fn answering(
         message.reply_certainty = Some(ReplyCertainty::Explicit);
     }
     message
-}
-
-/// One chat turn, for the rows it posts.
-#[derive(Debug, Clone, Copy)]
-pub struct ChatTurn<'a> {
-    /// The developer's message it answers.
-    pub addressed: &'a ThreadMessage,
-    pub run_id: &'a str,
-    pub now_ms: u64,
-    /// The model's reply.
-    pub reply: Option<&'a str>,
-    /// Why the run failed.
-    pub error: Option<&'a str>,
-}
-
-/// The rows a chat turn posts, in order, all answering the developer's
-/// message: the receipt (when anything was changed or refused; it reports
-/// every effect), a "New: …" row per card it added, then the reply — or,
-/// when the run failed, what went wrong, and when there is neither a reply
-/// nor an effect, that nothing changed. Never a bare "Noted.".
-#[must_use]
-pub fn chat_rows(
-    turn: &ChatTurn<'_>,
-    effects: &[MessageEffect],
-    receipt: Vec<String>,
-) -> Vec<ReceiptRow> {
-    let row =
-        |role: ThreadRole, text: String, item_id: Option<String>, ords: Vec<u32>| ReceiptRow {
-            message: answering(
-                ThreadMessage {
-                    at_ms: turn.now_ms,
-                    role,
-                    text,
-                    item_id,
-                    ..ThreadMessage::default()
-                },
-                Some(turn.addressed),
-                Some(turn.run_id),
-            ),
-            ords,
-        };
-    let mut rows = Vec::new();
-    if !receipt.is_empty() {
-        rows.push(row(
-            ThreadRole::Doppel,
-            receipt.join("\n"),
-            None,
-            effects.iter().map(|e| e.ord).collect(),
-        ));
-    }
-    for e in effects {
-        if let (
-            EffectState::Applied,
-            Effect::Task {
-                title,
-                item_id: Some(id),
-                ..
-            },
-        ) = (e.state, &e.effect)
-        {
-            rows.push(row(
-                ThreadRole::Event,
-                format!("New: {title}"),
-                Some(id.clone()),
-                Vec::new(),
-            ));
-        }
-    }
-    if let Some(reply) = turn.reply.map(str::trim).filter(|r| !r.is_empty()) {
-        rows.push(row(ThreadRole::Doppel, reply.to_string(), None, Vec::new()));
-    } else if let Some(error) = turn.error {
-        rows.push(row(
-            ThreadRole::Event,
-            format!(
-                "I could not answer just now ({}). Nothing was lost; ask again.",
-                error.lines().next().unwrap_or("unknown error")
-            ),
-            None,
-            Vec::new(),
-        ));
-    }
-    if rows.is_empty() {
-        rows.push(row(
-            ThreadRole::Event,
-            NO_ANSWER.to_string(),
-            None,
-            Vec::new(),
-        ));
-    }
-    rows
 }
 
 #[cfg(test)]

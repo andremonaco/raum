@@ -5,8 +5,11 @@
 //!   and run history. Those are rows in `ledger_items` and `ledger_runs`, so a
 //!   save writes only the rows that changed and trimming the run history
 //!   deletes rows instead of rewriting the rest.
-//! * `journal`, `thread` — append-only rows, trimmed once they outgrow their
-//!   window.
+//! * `journal`, `thread` — append-only rows. The journal is trimmed once it
+//!   outgrows its window; of the thread only the activity lines (events)
+//!   are, so the developer's messages and doppel's are all kept. Those two
+//!   are searchable by their words through `thread_fts` (FTS5, kept by
+//!   triggers, holding only redacted text).
 //! * `legacy_import` — projects whose old JSON files have been looked for.
 //! * `quarantine` — ledgers that no longer parsed, kept for salvage.
 //! * `message_effects` — what each chat message changed, keyed by the
@@ -53,8 +56,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::{info, warn};
 
-use super::effects::{EffectState, MessageEffect};
-use super::model::{DoppelItem, JournalEntry, Ledger, RunRecord, ThreadMessage};
+use super::effects::{Effect, EffectState, MessageEffect, SaidVerdict};
+use super::model::{
+    DoppelItem, IngestState, JournalEntry, Ledger, RunRecord, ThreadMessage, ThreadRole, answerable,
+};
 use crate::store::StoreError;
 
 mod duties;
@@ -63,9 +68,11 @@ pub use duties::DutyFilter;
 /// Journal entries kept. An observer run reads far fewer; the rest is
 /// headroom for a long quiet stretch between runs.
 pub const JOURNAL_KEEP: usize = 400;
-/// Thread messages kept.
-pub const THREAD_KEEP: usize = 300;
-/// Trim when the journal (or thread) has grown this far past its keep.
+/// Activity lines (thread rows of role `event`) kept. The developer's
+/// messages and doppel's are never trimmed by count.
+pub const EVENT_KEEP: usize = 300;
+/// Trim when the journal (or the thread's events) has grown this far past
+/// its keep.
 const JOURNAL_SLACK: usize = 200;
 /// Prompts the developer typed stay in the journal this long, however much
 /// else is journalled meanwhile: reflection and learning read them.
@@ -227,11 +234,55 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX duties_by_update ON duties (project, updated_at_ms);
      CREATE UNIQUE INDEX duties_live ON duties (project, kind, subject)
         WHERE state IN ('open', 'waiting', 'blocked');",
+    // 6: chat transcript. Who a message is for and how far it got, reads by
+    // role and reply, effects by kind, and the full-text index of what the
+    // developer and doppel said. No JSON is read here: every JSON read in a
+    // trigger is behind `typeof(body) = 'text' AND json_valid(body)` inside
+    // a CASE (evaluated lazily, unlike AND in a WHERE clause), so a body
+    // that does not parse is skipped, never an error and never indexed. The
+    // rows already stored are indexed by `fill_thread_fts` (`FTS_FILLED_AT`).
+    "ALTER TABLE thread ADD COLUMN scope TEXT NOT NULL DEFAULT 'project';
+     ALTER TABLE thread ADD COLUMN ingest TEXT;
+     CREATE INDEX thread_by_role ON thread (project, role, seq);
+     CREATE INDEX thread_by_reply ON thread (project, reply_to) WHERE reply_to IS NOT NULL;
+     CREATE INDEX message_effects_by_kind ON message_effects (project, kind, created_at_ms);
+     CREATE VIRTUAL TABLE thread_fts USING fts5(
+        text, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2'
+     );
+     CREATE TRIGGER thread_fts_insert AFTER INSERT ON thread
+        WHEN new.role IN ('user', 'doppel')
+         AND (CASE WHEN typeof(new.body) = 'text' AND json_valid(new.body)
+                   THEN json_type(new.body, '$.text') END) = 'text'
+        BEGIN
+          INSERT INTO thread_fts (rowid, text)
+            SELECT new.id, json_extract(new.body, '$.text')
+            WHERE json_extract(new.body, '$.text') <> '';
+        END;
+     CREATE TRIGGER thread_fts_delete AFTER DELETE ON thread
+        WHEN old.role IN ('user', 'doppel')
+        BEGIN DELETE FROM thread_fts WHERE rowid = old.id; END;
+     CREATE TRIGGER thread_fts_update AFTER UPDATE OF body ON thread
+        WHEN old.role IN ('user', 'doppel') OR new.role IN ('user', 'doppel')
+        BEGIN
+          DELETE FROM thread_fts WHERE rowid = old.id;
+          INSERT INTO thread_fts (rowid, text)
+            SELECT new.id, json_extract(new.body, '$.text')
+            WHERE new.role IN ('user', 'doppel')
+              AND (CASE WHEN typeof(new.body) = 'text' AND json_valid(new.body)
+                        THEN json_type(new.body, '$.text') END) = 'text'
+              AND (CASE WHEN typeof(new.body) = 'text' AND json_valid(new.body)
+                        THEN json_extract(new.body, '$.text') END) <> '';
+        END;",
 ];
 
 /// The migration after which the rows already stored are upgraded once, in
 /// the same transaction: thread text redacted.
 const ROWS_UPGRADED_AT: usize = 3;
+
+/// The migration after which the developer's and doppel's stored messages
+/// are indexed for search once, in the same transaction
+/// ([`fill_thread_fts`]).
+const FTS_FILLED_AT: usize = 6;
 
 /// Cheap to clone; clones share one connection.
 #[derive(Debug, Clone)]
@@ -277,6 +328,11 @@ pub struct TurnWrite<'a> {
     pub effects: Vec<MessageEffect>,
     /// In posting order: the receipt, "New:" rows, the reply.
     pub receipts: Vec<ReceiptRow>,
+    /// The developer's message's new state, written in the same
+    /// transaction. When set, the turn is written only while the message is
+    /// still `pending` (`Already` otherwise), which also guards a turn that
+    /// changed nothing.
+    pub ingest: Option<IngestState>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -480,7 +536,7 @@ impl DoppelStore {
     ) -> Result<ThreadMessage, StoreError> {
         self.with_db(Some(slug), |conn| {
             ensure_live(conn, slug)?;
-            append_seq(conn, slug, THREAD_KEEP, &mut message)
+            append_seq(conn, slug, EVENT_KEEP, &mut message)
         })?;
         Ok(message)
     }
@@ -535,6 +591,162 @@ impl DoppelStore {
         })
     }
 
+    /// Up to `limit` messages before `before_seq`, any role, oldest first:
+    /// a page of the chat.
+    pub fn read_thread_before(
+        &self,
+        slug: &str,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<ThreadMessage> {
+        self.read_or_empty(slug, |conn| {
+            thread_rows(
+                conn,
+                "SELECT body FROM (SELECT id, body FROM thread WHERE project = ?1 AND seq < ?2
+                   ORDER BY id DESC LIMIT ?3) ORDER BY id",
+                params![slug, sql_int(before_seq), sql_int(limit as u64)],
+            )
+        })
+    }
+
+    /// Up to `limit` of the developer's and doppel's messages before
+    /// `before_seq`, oldest first; no activity lines.
+    pub fn read_conversation(
+        &self,
+        slug: &str,
+        before_seq: u64,
+        limit: usize,
+    ) -> Vec<ThreadMessage> {
+        self.read_or_empty(slug, |conn| {
+            thread_rows(
+                conn,
+                "SELECT body FROM (SELECT id, body FROM thread
+                   WHERE project = ?1 AND seq < ?2 AND role IN ('user', 'doppel')
+                   ORDER BY id DESC LIMIT ?3) ORDER BY id",
+                params![slug, sql_int(before_seq), sql_int(limit as u64)],
+            )
+        })
+    }
+
+    /// The newest `limit` messages of `role` written at or after
+    /// `since_ms`, oldest first.
+    pub fn read_by_role(
+        &self,
+        slug: &str,
+        role: ThreadRole,
+        since_ms: u64,
+        limit: usize,
+    ) -> Vec<ThreadMessage> {
+        self.read_or_empty(slug, |conn| {
+            thread_rows(
+                conn,
+                "SELECT body FROM (SELECT id, body FROM thread
+                   WHERE project = ?1 AND role = ?2 AND at_ms >= ?3
+                   ORDER BY id DESC LIMIT ?4) ORDER BY id",
+                params![slug, label(&role), sql_int(since_ms), sql_int(limit as u64)],
+            )
+        })
+    }
+
+    /// The newest message about card `item_id` that the developer can
+    /// answer (doppel's, or an event about it).
+    pub fn latest_for_item(&self, slug: &str, item_id: &str) -> Option<ThreadMessage> {
+        self.read_or_empty(slug, |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT body FROM thread WHERE project = ?1 AND item_id = ?2
+                   AND role IN ('doppel', 'event') ORDER BY id DESC",
+            )?;
+            let mut rows = stmt.query(params![slug, item_id])?;
+            while let Some(row) = rows.next()? {
+                let Ok(body) = row.get_ref(0)?.as_str() else {
+                    continue;
+                };
+                if let Ok(m) = serde_json::from_str::<ThreadMessage>(body)
+                    && answerable(&m)
+                {
+                    return Ok(vec![m]);
+                }
+            }
+            Ok(Vec::new())
+        })
+        .pop()
+    }
+
+    /// What `message` is paired with in the conversation: the row it
+    /// answers, or else the first of doppel's rows answering it.
+    pub fn reply_partner(&self, slug: &str, message: &ThreadMessage) -> Option<ThreadMessage> {
+        message
+            .reply_to
+            .and_then(|seq| self.thread_message(slug, seq))
+            .or_else(|| {
+                self.answers_to(slug, message.seq)
+                    .into_iter()
+                    .find(|m| m.role == ThreadRole::Doppel)
+            })
+    }
+
+    /// The developer's and doppel's messages matching the FTS5 `query`, of
+    /// this project and those written to every project, best first, each
+    /// with its project. A query FTS5 cannot read finds nothing.
+    pub fn search_thread(
+        &self,
+        slug: &str,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(String, ThreadMessage)> {
+        self.read_or_empty(slug, |conn| {
+            let rows: Vec<(String, Option<String>)> = conn
+                .prepare_cached(
+                    "SELECT t.project, t.body FROM thread_fts JOIN thread t ON t.id = thread_fts.rowid
+                     WHERE thread_fts MATCH ?2 AND (t.project = ?1 OR t.scope = 'all')
+                     ORDER BY bm25(thread_fts) LIMIT ?3",
+                )?
+                .query_map(params![slug, query, sql_int(limit as u64)], |r| {
+                    Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(project, body)| Some((project, serde_json::from_str(&body?).ok()?)))
+                .collect())
+        })
+    }
+
+    /// Set how far raum got with the developer's message `seq`: its column,
+    /// and its body when that is JSON (a body that is not is left as it is).
+    pub fn set_ingest(&self, slug: &str, seq: u64, state: IngestState) -> Result<(), StoreError> {
+        self.with_db(Some(slug), |conn| {
+            ensure_live(conn, slug)?;
+            set_ingest_on(conn, slug, seq, state, None)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The developer's messages, in every project, that are not finished
+    /// (`pending` or `answering`): resumed when raum starts.
+    pub fn unfinished_messages_all(&self) -> Vec<(String, ThreadMessage)> {
+        self.with_db(None, |conn| {
+            let rows: Vec<(String, Option<String>)> = conn
+                .prepare(
+                    "SELECT project, body FROM thread WHERE ingest IN ('pending', 'answering')
+                     ORDER BY id",
+                )?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+                })?
+                .collect::<Result<_, _>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(project, body)| Some((project, serde_json::from_str(&body?).ok()?)))
+                .collect())
+        })
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "doppel: read failed");
+            Vec::new()
+        })
+    }
+
     /// Write one chat turn: the ledger as it changed, the rows it posts and
     /// the effects of the developer's message, each effect linked to the row
     /// that reports it — all in one transaction, so a restart can never
@@ -559,7 +771,7 @@ impl DoppelStore {
                 params![slug, seq],
                 |r| r.get(0),
             )?;
-            if applied {
+            if applied || (w.ingest.is_some() && !is_pending(&tx, slug, w.message_seq)?) {
                 return Ok(TurnWritten::Already);
             }
             if let Some(rows) = &ledger {
@@ -569,7 +781,7 @@ impl DoppelStore {
             let mut receipts = Vec::with_capacity(w.receipts.len());
             for row in &w.receipts {
                 let mut message = row.message.clone();
-                append_seq_tx(&tx, slug, THREAD_KEEP, &mut message)?;
+                append_seq_tx(&tx, slug, EVENT_KEEP, &mut message)?;
                 for e in effects.iter_mut().filter(|e| row.ords.contains(&e.ord)) {
                     e.receipt_seq = Some(message.seq);
                 }
@@ -577,7 +789,10 @@ impl DoppelStore {
             }
             for e in &mut effects {
                 e.message_seq = w.message_seq;
-                insert_effect(&tx, slug, e)?;
+                e.id = insert_effect(&tx, slug, e)?;
+            }
+            if let Some(state) = w.ingest {
+                set_ingest_on(&tx, slug, w.message_seq, state, None)?;
             }
             tx.commit()?;
             Ok(TurnWritten::Now { effects, receipts })
@@ -596,6 +811,34 @@ impl DoppelStore {
         message_seq: u64,
         ord: u32,
         failed: Option<(String, ThreadMessage)>,
+    ) -> Result<(), StoreError> {
+        let outcome = failed.map(|(note, receipt)| (Some(EffectState::Failed), note, receipt));
+        self.settle_with(slug, message_seq, ord, outcome)
+    }
+
+    /// A config write that settled only some of the places it names: its
+    /// flag is cleared, its state kept, `note` says which it left alone, and
+    /// the row that reported it is rewritten with `receipt` in place, in one
+    /// transaction.
+    pub fn settle_write_partly(
+        &self,
+        slug: &str,
+        message_seq: u64,
+        ord: u32,
+        note: String,
+        receipt: ThreadMessage,
+    ) -> Result<(), StoreError> {
+        self.settle_with(slug, message_seq, ord, Some((None, note, receipt)))
+    }
+
+    /// [`Self::settle_write`]: `outcome` is the state to set (`None`: keep
+    /// it), the note and the corrected receipt.
+    fn settle_with(
+        &self,
+        slug: &str,
+        message_seq: u64,
+        ord: u32,
+        outcome: Option<(Option<EffectState>, String, ThreadMessage)>,
     ) -> Result<(), StoreError> {
         let seq = i64::try_from(message_seq).unwrap_or(i64::MAX);
         let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
@@ -616,8 +859,10 @@ impl DoppelStore {
             if let Some(e) = &mut effect {
                 e.pending_write = false;
                 e.updated_at_ms = u64::try_from(now).unwrap_or_default();
-                if let Some((note, _)) = &failed {
-                    e.state = EffectState::Failed;
+                if let Some((state, note, _)) = &outcome {
+                    if let Some(state) = state {
+                        e.state = *state;
+                    }
                     e.note = Some(note.clone());
                 }
             }
@@ -632,20 +877,21 @@ impl DoppelStore {
                 }
                 // A body that does not read: only the columns can be set.
                 None => {
-                    let state = if failed.is_some() {
-                        label(&EffectState::Failed)
-                    } else {
-                        label(&EffectState::Applied)
-                    };
                     tx.execute(
-                        "UPDATE message_effects
-                         SET state = ?2, pending_write = 0, updated_at_ms = ?3 WHERE id = ?1",
-                        params![id, state, now],
+                        "UPDATE message_effects SET pending_write = 0, updated_at_ms = ?2
+                         WHERE id = ?1",
+                        params![id, now],
                     )?;
+                    if let Some((Some(state), _, _)) = &outcome {
+                        tx.execute(
+                            "UPDATE message_effects SET state = ?2 WHERE id = ?1",
+                            params![id, label(state)],
+                        )?;
+                    }
                 }
             }
             let receipt_seq = effect.as_ref().and_then(|e| e.receipt_seq);
-            if let (Some((_, receipt)), Some(receipt_seq)) = (&failed, receipt_seq) {
+            if let (Some((_, _, receipt)), Some(receipt_seq)) = (&outcome, receipt_seq) {
                 let mut receipt = receipt.clone();
                 receipt.seq = receipt_seq;
                 receipt.scrub();
@@ -660,19 +906,23 @@ impl DoppelStore {
     /// Every effect that still owes a config write, in every project.
     pub fn pending_writes_all(&self) -> Vec<(String, MessageEffect)> {
         self.with_db(None, |conn| {
-            let rows: Vec<(String, Option<String>)> = conn
+            let rows: Vec<(String, i64, Option<String>)> = conn
                 .prepare(
-                    "SELECT project, body FROM message_effects WHERE pending_write = 1
+                    "SELECT project, id, body FROM message_effects WHERE pending_write = 1
                      ORDER BY id",
                 )?
                 .query_map([], |r| {
-                    Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get_ref(2)?.as_str().ok().map(str::to_owned),
+                    ))
                 })?
                 .collect::<Result<_, _>>()?;
             Ok(rows
                 .into_iter()
-                .filter_map(|(project, body)| {
-                    let effect = serde_json::from_str(&body?).ok();
+                .filter_map(|(project, id, body)| {
+                    let effect = decode_effect(id, body);
                     if effect.is_none() {
                         warn!(project, "doppel: skipped an unreadable effect");
                     }
@@ -688,23 +938,223 @@ impl DoppelStore {
 
     /// The effects of the developer's message `message_seq`, in turn order.
     pub fn effects_for(&self, slug: &str, message_seq: u64) -> Vec<MessageEffect> {
-        let seq = i64::try_from(message_seq).unwrap_or(i64::MAX);
         self.read_or_empty(slug, |conn| {
-            let bodies: Vec<Option<String>> = conn
+            effect_rows(
+                conn,
+                "SELECT id, body FROM message_effects WHERE project = ?1 AND message_seq = ?2
+                 ORDER BY ord",
+                params![slug, sql_int(message_seq)],
+            )
+        })
+    }
+
+    /// The effect stored in row `id` of `slug`; another project's row is not
+    /// found.
+    pub fn effect_by_id(&self, slug: &str, id: u64) -> Option<MessageEffect> {
+        self.read_or_empty(slug, |conn| {
+            effect_rows(
+                conn,
+                "SELECT id, body FROM message_effects WHERE project = ?1 AND id = ?2",
+                params![slug, sql_int(id)],
+            )
+        })
+        .pop()
+    }
+
+    /// The effects a page from `from_seq` on shows: of messages in it, or
+    /// reported by a row in it. In message and turn order.
+    pub fn effects_from(&self, slug: &str, from_seq: u64) -> Vec<MessageEffect> {
+        self.read_or_empty(slug, |conn| {
+            effect_rows(
+                conn,
+                "SELECT id, body FROM message_effects
+                 WHERE project = ?1 AND (message_seq >= ?2 OR receipt_seq >= ?2)
+                 ORDER BY message_seq, ord",
+                params![slug, sql_int(from_seq)],
+            )
+        })
+    }
+
+    /// The verdicts the developer gave since `since_ms` and did not undo,
+    /// oldest first, each with the message it answered: what learning
+    /// reads of them.
+    pub fn verdicts_since(&self, slug: &str, since_ms: u64) -> Vec<SaidVerdict> {
+        self.read_or_empty(slug, |conn| {
+            let rows: Vec<(i64, Option<String>, Option<i64>)> = conn
                 .prepare_cached(
-                    "SELECT body FROM message_effects WHERE project = ?1 AND message_seq = ?2
-                     ORDER BY ord",
+                    "SELECT e.id, e.body,
+                       (SELECT t.reply_to FROM thread t
+                        WHERE t.project = e.project AND t.seq = e.message_seq
+                        ORDER BY t.id DESC LIMIT 1)
+                     FROM message_effects e
+                     WHERE e.project = ?1 AND e.kind = 'verdict' AND e.state <> 'undone'
+                       AND e.created_at_ms >= ?2
+                     ORDER BY e.created_at_ms, e.message_seq, e.ord",
                 )?
-                .query_map(params![slug, seq], |r| {
-                    Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+                .query_map(params![slug, sql_int(since_ms)], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get_ref(1)?.as_str().ok().map(str::to_owned),
+                        r.get(2)?,
+                    ))
                 })?
                 .collect::<Result<_, _>>()?;
-            Ok(bodies
+            Ok(rows
                 .into_iter()
-                .flatten()
-                .filter_map(|b| serde_json::from_str(&b).ok())
+                .filter_map(|(id, body, answered)| {
+                    let e = decode_effect(id, body)?;
+                    let Effect::Verdict {
+                        verdict,
+                        item_id,
+                        correction,
+                        certainty,
+                    } = e.effect
+                    else {
+                        return None;
+                    };
+                    Some(SaidVerdict {
+                        message_seq: e.message_seq,
+                        answered_seq: answered.and_then(|s| u64::try_from(s).ok()),
+                        item_id,
+                        at_ms: e.created_at_ms,
+                        verdict,
+                        note: correction,
+                        certainty,
+                        state: e.state,
+                    })
+                })
                 .collect())
         })
+    }
+
+    /// Confirm or Undo: the ledger as it changed (when it did) and the
+    /// effect's new state, in one transaction. The effect is addressed by
+    /// its row id within `slug`; one that is no longer stored fails the
+    /// write, ledger included.
+    pub fn commit_effect(
+        &self,
+        slug: &str,
+        ledger: Option<&Ledger>,
+        effect: &MessageEffect,
+    ) -> Result<(), StoreError> {
+        if ledger.is_some() && self.is_unreadable(slug) {
+            return Err(DbError::Refused(format!(
+                "the doppel ledger of {slug} could not be read; not overwriting it"
+            ))
+            .into());
+        }
+        let ledger = ledger.map(LedgerRows::split).transpose()?;
+        let body = serde_json::to_string(effect).map_err(DbError::from)?;
+        self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_live(&tx, slug)?;
+            if let Some(rows) = &ledger {
+                write_ledger(&tx, slug, rows)?;
+            }
+            let changed = tx.execute(
+                "UPDATE message_effects
+                 SET state = ?3, pending_write = ?4, receipt_seq = ?5, updated_at_ms = ?6,
+                     body = ?7
+                 WHERE project = ?1 AND id = ?2",
+                params![
+                    slug,
+                    sql_int(effect.id),
+                    label(&effect.state),
+                    i64::from(effect.pending_write),
+                    effect.receipt_seq.map(sql_int),
+                    sql_int(effect.updated_at_ms),
+                    body,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(DbError::Refused(format!(
+                    "effect {} of {slug} is no longer stored",
+                    effect.id
+                )));
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// After a look: post doppel's `notice` and store the `Learned` effect
+    /// it shows (`message_seq` and `receipt_seq` = the notice's seq), in one
+    /// transaction. Returns both as written.
+    pub fn commit_notice(
+        &self,
+        slug: &str,
+        notice: ThreadMessage,
+        effect: MessageEffect,
+    ) -> Result<(ThreadMessage, MessageEffect), StoreError> {
+        Ok(self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_live(&tx, slug)?;
+            let mut notice = notice.clone();
+            append_seq_tx(&tx, slug, EVENT_KEEP, &mut notice)?;
+            let mut effect = effect.clone();
+            effect.message_seq = notice.seq;
+            effect.receipt_seq = Some(notice.seq);
+            effect.id = insert_effect(&tx, slug, &effect)?;
+            tx.commit()?;
+            Ok((notice, effect))
+        })?)
+    }
+
+    /// Post the answer to the developer's message `message_seq` (or the
+    /// line saying it failed) and, when the message is `answering`, mark it
+    /// `done`, in one transaction. A `failed` message stays failed.
+    pub fn append_reply(
+        &self,
+        slug: &str,
+        reply: ThreadMessage,
+        message_seq: u64,
+    ) -> Result<ThreadMessage, StoreError> {
+        Ok(self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_live(&tx, slug)?;
+            let mut reply = reply.clone();
+            append_seq_tx(&tx, slug, EVENT_KEEP, &mut reply)?;
+            set_ingest_on(
+                &tx,
+                slug,
+                message_seq,
+                IngestState::Done,
+                Some(IngestState::Answering),
+            )?;
+            tx.commit()?;
+            Ok(reply)
+        })?)
+    }
+
+    /// Send again: when the developer's message `seq` failed and every
+    /// effect it has failed too (or it has none), delete those effects and
+    /// set it `pending`, in one transaction. `false`, changing nothing,
+    /// otherwise.
+    pub fn clear_failed_message(&self, slug: &str, seq: u64) -> Result<bool, StoreError> {
+        Ok(self.with_db(Some(slug), |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure_live(&tx, slug)?;
+            if ingest_of(&tx, slug, seq)?.as_deref() != Some("failed") {
+                return Ok(false);
+            }
+            let unfailed: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM message_effects
+                   WHERE project = ?1 AND message_seq = ?2 AND state <> 'failed')",
+                params![slug, sql_int(seq)],
+                |r| r.get(0),
+            )?;
+            if unfailed {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM message_effects WHERE project = ?1 AND message_seq = ?2",
+                params![slug, sql_int(seq)],
+            )?;
+            set_ingest_on(&tx, slug, seq, IngestState::Pending, None)?;
+            tx.commit()?;
+            Ok(true)
+        })?)
     }
 
     /// The last load of `slug`'s ledger failed: saving over it is refused.
@@ -1158,6 +1608,9 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
         if i + 1 == ROWS_UPGRADED_AT {
             upgrade_rows(&tx)?;
         }
+        if i + 1 == FTS_FILLED_AT {
+            fill_thread_fts(&tx)?;
+        }
     }
     if applied < MIGRATIONS.len() {
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
@@ -1172,15 +1625,14 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
 /// salvage: no row's content can fail the migration. Journal rows are not
 /// touched; a prompt journalled before has no author and reads as unknown.
 fn upgrade_rows(tx: &Transaction<'_>) -> Result<(), DbError> {
-    let rows: Vec<(i64, String)> = {
-        let mut stmt = tx.prepare("SELECT id, body FROM thread WHERE typeof(body) = 'text'")?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?
-    };
+    let rows = text_bodies(
+        tx,
+        "SELECT id, body FROM thread WHERE typeof(body) = 'text'",
+    )?;
     let mut redacted = 0usize;
     let mut skipped = 0usize;
     for (id, body) in rows {
-        let Ok(mut message) = serde_json::from_str::<ThreadMessage>(&body) else {
+        let Some(Ok(mut message)) = body.map(|b| serde_json::from_str::<ThreadMessage>(&b)) else {
             skipped += 1;
             continue;
         };
@@ -1203,6 +1655,56 @@ fn upgrade_rows(tx: &Transaction<'_>) -> Result<(), DbError> {
         info!(
             redacted,
             skipped, "doppel: upgraded stored thread rows to the current schema"
+        );
+    }
+    Ok(())
+}
+
+/// `id, body` of the rows `sql` selects; a body that is not valid UTF-8
+/// text is `None`, so reading it can never fail a migration.
+fn text_bodies(tx: &Transaction<'_>, sql: &str) -> Result<Vec<(i64, Option<String>)>, DbError> {
+    let mut stmt = tx.prepare(sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Index the developer's and doppel's stored messages for search, once,
+/// right after migration [`FTS_FILLED_AT`]. Only bodies that are text and
+/// decode are indexed, and only with their text scrubbed again (rows an
+/// older build wrote after the row upgrade may still hold a credential).
+/// Writes no `thread` row, so no trigger fires; an error rolls the
+/// migration back like any other and the next open retries.
+fn fill_thread_fts(tx: &Transaction<'_>) -> Result<(), DbError> {
+    let rows = text_bodies(
+        tx,
+        "SELECT id, body FROM thread
+         WHERE role IN ('user', 'doppel') AND typeof(body) = 'text' ORDER BY id",
+    )?;
+    let mut indexed = 0usize;
+    let mut skipped = 0usize;
+    for (id, body) in rows {
+        let Some(Ok(mut message)) = body.map(|b| serde_json::from_str::<ThreadMessage>(&b)) else {
+            skipped += 1;
+            continue;
+        };
+        message.scrub();
+        if message.text.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO thread_fts (rowid, text) VALUES (?1, ?2)",
+            params![id, message.text],
+        )?;
+        indexed += 1;
+    }
+    if indexed + skipped > 0 {
+        info!(
+            indexed,
+            skipped, "doppel: indexed the stored conversation for search"
         );
     }
     Ok(())
@@ -1587,6 +2089,8 @@ fn quarantine_rows(
 trait SeqRecord: Serialize + DeserializeOwned {
     const TABLE: &'static str;
     const COLUMNS: &'static [&'static str];
+    /// Only rows of this `role` are trimmed by count; `None`: every row.
+    const TRIM_ROLE: Option<&'static str>;
     fn seq(&self) -> u64;
     fn set_seq(&mut self, seq: u64);
     fn columns(&self) -> Vec<Sql>;
@@ -1594,7 +2098,9 @@ trait SeqRecord: Serialize + DeserializeOwned {
     fn scrub(&mut self) {}
     /// Drop the oldest rows of `slug` once there are too many; `appended`
     /// was just inserted. By default: once the project holds more than
-    /// `keep + JOURNAL_SLACK` rows, the oldest go so `keep` remain.
+    /// `keep + JOURNAL_SLACK` rows (of [`Self::TRIM_ROLE`] when set), the
+    /// oldest of them go so `keep` remain. The newest row always survives,
+    /// so a seq is never handed out twice.
     fn trim(
         tx: &Transaction<'_>,
         slug: &str,
@@ -1602,18 +2108,24 @@ trait SeqRecord: Serialize + DeserializeOwned {
         _appended: &Self,
     ) -> Result<(), DbError> {
         let t = Self::TABLE;
+        // `?2` is the role, or an unused parameter when every row counts.
+        let (role, of_role) = match Self::TRIM_ROLE {
+            Some(role) => (role, "AND role = ?2"),
+            None => ("", "AND ?2 = ?2"),
+        };
         let count: i64 = tx.query_row(
-            &format!("SELECT COUNT(*) FROM {t} WHERE project = ?1"),
-            [slug],
+            &format!("SELECT COUNT(*) FROM {t} WHERE project = ?1 {of_role}"),
+            params![slug, role],
             |r| r.get(0),
         )?;
         if count as usize > keep + JOURNAL_SLACK {
             tx.execute(
                 &format!(
-                    "DELETE FROM {t} WHERE project = ?1 AND id <
-                       (SELECT id FROM {t} WHERE project = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)"
+                    "DELETE FROM {t} WHERE project = ?1 {of_role} AND id <
+                       (SELECT id FROM {t} WHERE project = ?1 {of_role}
+                        ORDER BY id DESC LIMIT 1 OFFSET ?3)"
                 ),
-                params![slug, (keep - 1) as i64],
+                params![slug, role, (keep - 1) as i64],
             )?;
         }
         Ok(())
@@ -1623,6 +2135,7 @@ trait SeqRecord: Serialize + DeserializeOwned {
 impl SeqRecord for JournalEntry {
     const TABLE: &'static str = "journal";
     const COLUMNS: &'static [&'static str] = &["at_ms", "kind", "session", "key", "author"];
+    const TRIM_ROLE: Option<&'static str> = None;
     fn seq(&self) -> u64 {
         self.seq
     }
@@ -1683,7 +2196,11 @@ impl SeqRecord for ThreadMessage {
         "reply_to",
         "reply_certainty",
         "run_id",
+        "scope",
+        "ingest",
     ];
+    /// Only activity lines go; the conversation is kept whole.
+    const TRIM_ROLE: Option<&'static str> = Some("event");
     fn seq(&self) -> u64 {
         self.seq
     }
@@ -1701,6 +2218,8 @@ impl SeqRecord for ThreadMessage {
             self.reply_certainty
                 .map_or(Sql::Null, |c| Sql::Text(label(&c))),
             self.run_id.clone().map_or(Sql::Null, Sql::Text),
+            Sql::Text(label(&self.scope)),
+            self.ingest.map_or(Sql::Null, |i| Sql::Text(label(&i))),
         ]
     }
     /// Thread text loses its credentials before it is written.
@@ -1776,27 +2295,118 @@ fn rewrite_seq<T: SeqRecord>(tx: &Transaction<'_>, slug: &str, record: &T) -> Re
     Ok(())
 }
 
-/// Insert one effect row; a duplicate key is an error.
-fn insert_effect(tx: &Transaction<'_>, slug: &str, e: &MessageEffect) -> Result<(), DbError> {
-    let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+/// Insert one effect row; a duplicate key is an error. Returns its row id.
+fn insert_effect(tx: &Transaction<'_>, slug: &str, e: &MessageEffect) -> Result<u64, DbError> {
     tx.execute(
         "INSERT INTO message_effects (project, message_seq, ord, kind, state, receipt_seq,
            created_at_ms, updated_at_ms, pending_write, body)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             slug,
-            int(e.message_seq),
+            sql_int(e.message_seq),
             e.ord,
             e.kind(),
             label(&e.state),
-            e.receipt_seq.map(int),
-            int(e.created_at_ms),
-            int(e.updated_at_ms),
+            e.receipt_seq.map(sql_int),
+            sql_int(e.created_at_ms),
+            sql_int(e.updated_at_ms),
             i64::from(e.pending_write),
             serde_json::to_string(e)?,
         ],
     )?;
-    Ok(())
+    Ok(u64::try_from(tx.last_insert_rowid()).unwrap_or_default())
+}
+
+/// An effect read from its row: the body decoded, `id` filled in. `None`
+/// when the body is not text or does not decode.
+fn decode_effect(id: i64, body: Option<String>) -> Option<MessageEffect> {
+    let mut effect: MessageEffect = serde_json::from_str(&body?).ok()?;
+    effect.id = u64::try_from(id).ok()?;
+    Some(effect)
+}
+
+/// The effects `sql` selects as `id, body`, in its order; unreadable rows
+/// are skipped.
+fn effect_rows(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<MessageEffect>, DbError> {
+    let rows: Vec<(i64, Option<String>)> = conn
+        .prepare_cached(sql)?
+        .query_map(params, |r| {
+            Ok((r.get(0)?, r.get_ref(1)?.as_str().ok().map(str::to_owned)))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, body)| decode_effect(id, body))
+        .collect())
+}
+
+/// The thread rows `sql` selects as `body`, in its order; a body that is
+/// not text or does not decode is skipped.
+fn thread_rows(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<ThreadMessage>, DbError> {
+    let bodies: Vec<Option<String>> = conn
+        .prepare_cached(sql)?
+        .query_map(params, |r| {
+            Ok(r.get_ref(0)?.as_str().ok().map(str::to_owned))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(bodies
+        .into_iter()
+        .flatten()
+        .filter_map(|b| serde_json::from_str(&b).ok())
+        .collect())
+}
+
+/// The `ingest` column of message `seq`, or `None` when it has none or the
+/// message is not stored.
+fn ingest_of(conn: &Connection, slug: &str, seq: u64) -> Result<Option<String>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT ingest FROM thread WHERE project = ?1 AND seq = ?2 ORDER BY id DESC LIMIT 1",
+            params![slug, sql_int(seq)],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Is message `seq` still `pending`?
+fn is_pending(conn: &Connection, slug: &str, seq: u64) -> Result<bool, DbError> {
+    Ok(ingest_of(conn, slug, seq)?.as_deref() == Some("pending"))
+}
+
+/// Set message `seq`'s `ingest` column and, when its body is JSON text, the
+/// same field in it; a body that is not is left as it is, so this cannot
+/// fail on a malformed row. With `only_from`, only a message in that state
+/// changes.
+fn set_ingest_on(
+    conn: &Connection,
+    slug: &str,
+    seq: u64,
+    state: IngestState,
+    only_from: Option<IngestState>,
+) -> Result<usize, DbError> {
+    let to = label(&state);
+    let from = only_from.map(|s| label(&s));
+    Ok(conn.execute(
+        "UPDATE thread SET ingest = ?3,
+           body = CASE WHEN typeof(body) = 'text' AND json_valid(body)
+                       THEN json_set(body, '$.ingest', ?3) ELSE body END
+         WHERE project = ?1 AND seq = ?2 AND (?4 IS NULL OR ingest = ?4)",
+        params![slug, sql_int(seq), to, from],
+    )?)
+}
+
+/// A `u64` as SQLite stores it.
+fn sql_int(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 fn insert_seq<T: SeqRecord>(tx: &Transaction<'_>, slug: &str, record: &T) -> Result<(), DbError> {
@@ -1973,6 +2583,8 @@ fn int(v: &Value, key: &str) -> Sql {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod chat;
     use crate::doppel::duty::{DutyKind, NewDuty, Opened};
     use crate::doppel::effects::{Effect, Lean};
     use crate::doppel::model::{
@@ -2313,18 +2925,25 @@ mod tests {
         assert!(store.read_thread("other", 10).is_empty());
     }
 
+    fn event(text: &str) -> ThreadMessage {
+        ThreadMessage {
+            role: ThreadRole::Event,
+            ..message(text)
+        }
+    }
+
     #[test]
     fn thread_trims_to_its_window() {
         let dir = tempfile::tempdir().unwrap();
         let store = DoppelStore::new(dir.path());
-        for i in 0..=THREAD_KEEP + JOURNAL_SLACK {
-            store.append_thread("p", message(&i.to_string())).unwrap();
+        for i in 0..=EVENT_KEEP + JOURNAL_SLACK {
+            store.append_thread("p", event(&i.to_string())).unwrap();
         }
         let all = store.read_thread("p", usize::MAX);
-        assert_eq!(all.len(), THREAD_KEEP);
+        assert_eq!(all.len(), EVENT_KEEP);
         assert_eq!(
             all.last().unwrap().seq,
-            (THREAD_KEEP + JOURNAL_SLACK + 1) as u64
+            (EVENT_KEEP + JOURNAL_SLACK + 1) as u64
         );
     }
 
@@ -2624,6 +3243,63 @@ mod tests {
         assert_eq!(again.read_thread("b", 10), b);
         assert_eq!(snapshot(&conn), before);
         assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
+
+        // Search (migration 6) finds the valid rows of both projects, none
+        // of the bad ones, and not the credential.
+        let found = |slug: &str, query: &str| -> Vec<(String, u64)> {
+            again
+                .search_thread(slug, query, 10)
+                .into_iter()
+                .map(|(p, m)| (p, m.seq))
+                .collect()
+        };
+        assert_eq!(found("a", "shall"), vec![("a".into(), 1)]);
+        assert_eq!(found("a", "yes"), vec![("a".into(), 2)]);
+        assert_eq!(found("b", "hello"), vec![("b".into(), 1)]);
+        assert!(found("a", "cut").is_empty());
+        assert!(found("a", "abcdefghijklmnop1234").is_empty());
+        assert!(found("b", "abcdefghijklmnop1234").is_empty());
+        assert_eq!(bad_bodies(&conn)[..3], bad_before[..]);
+
+        // Writes touching a malformed or BLOB body go through the triggers
+        // without an error, and a repaired row becomes searchable.
+        conn.execute(
+            "INSERT INTO thread (project, seq, at_ms, role, body)
+             VALUES ('a', 20, 20, 'user', '{\"text\":\"half')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread (project, seq, at_ms, role, body)
+             VALUES ('a', 21, 21, 'doppel', x'7b2274657874223a2268696464656e227d')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE thread SET body = '{\"text\":7' WHERE project = 'a' AND seq = 4",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE thread SET body = x'00ff' WHERE project = 'a' AND seq = 5",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM thread WHERE project = 'a' AND seq = 20", [])
+            .unwrap();
+        assert!(found("a", "hidden").is_empty());
+        conn.execute(
+            "UPDATE thread SET body = ?1 WHERE project = 'a' AND seq = 3",
+            [serde_json::json!({"seq": 3, "atMs": 3, "role": "user",
+                "text": "repaired parser crash"})
+            .to_string()],
+        )
+        .unwrap();
+        assert_eq!(found("a", "repaired"), vec![("a".into(), 3)]);
+        conn.execute("DELETE FROM thread WHERE project = 'a' AND seq = 3", [])
+            .unwrap();
+        assert!(found("a", "repaired").is_empty());
+        assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
     }
 
     #[test]
@@ -2653,9 +3329,14 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
+            // `message_effects_by_kind` is migration 6's.
             assert_eq!(
                 indexes,
-                vec!["message_effects_by_receipt", "message_effects_pending"]
+                vec![
+                    "message_effects_by_kind",
+                    "message_effects_by_receipt",
+                    "message_effects_pending"
+                ]
             );
             // A turn can be committed in it right away.
             let written = store
@@ -2791,6 +3472,7 @@ mod tests {
             ledger,
             effects,
             receipts,
+            ingest: None,
         }
     }
 

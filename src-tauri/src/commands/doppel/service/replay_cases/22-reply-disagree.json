@@ -72,16 +72,17 @@
     "nextBeat": null,
     "sideEffects": {
       "allow": [
-        "retire",
-        "rule",
-        "know"
+        "verdict",
+        "instruction"
       ],
       "forbid": [
-        "add",
-        "resolve"
+        "task"
       ],
       "mustMatch": {},
-      "verdict": []
+      "verdict": [
+        "wrong",
+        "not_wanted"
+      ]
     }
   }
 }

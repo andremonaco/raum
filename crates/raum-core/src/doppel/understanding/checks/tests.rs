@@ -480,7 +480,6 @@ fn no_model_op_allows_a_check() {
         l.apply_ops(
             &ops,
             LedgerLimits {
-                allow_rules: true,
                 allow_lessons: true,
                 ..LedgerLimits::default()
             },

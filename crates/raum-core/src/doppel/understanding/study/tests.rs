@@ -166,10 +166,7 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
 #[test]
 fn a_look_or_chat_cannot_write_the_model() {
     let mut l = Ledger::default();
-    let limits = LedgerLimits {
-        allow_rules: true,
-        ..LedgerLimits::default()
-    };
+    let limits = LedgerLimits::default();
     let r = l.apply_ops(
         &ops(vec![
             op("entry", "stack.languages", "Written in Rust", &[RUST]),

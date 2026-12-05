@@ -204,6 +204,17 @@ pub struct DoppelItem {
     /// "Why this?" shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub because: Option<String>,
+    /// The developer said in the chat that this card is right.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub endorsed: bool,
+    /// What the developer said is right instead, in the chat (redacted, at
+    /// most 600 characters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<String>,
+    /// The developer asked for this card in the chat, in message `seq`. Their
+    /// own task is no verdict on what doppel raises.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_seq: Option<u64>,
 }
 
 /// Where in the software lifecycle something sits. doppel is meant to keep
@@ -328,6 +339,10 @@ impl DoppelItem {
 
     /// What the user's handling of this item says about its worth.
     pub fn response(&self) -> Response {
+        // The developer's own task says nothing about what doppel raises.
+        if self.requested_seq.is_some() {
+            return Response::None;
+        }
         let claimed = self.claimed_by.is_some() || self.claimed_harness.is_some();
         // A fix doppel started on its own is doppel acting, not the user:
         // it says nothing about their interest until they merge it.
@@ -341,7 +356,10 @@ impl DoppelItem {
             || self.research_requested
             || self.dismiss_reason == Some(DismissReason::AlreadyDone)
             // The user merged doppel's fix.
-            || (by_doppel && merged);
+            || (by_doppel && merged)
+            // They said in the chat that it is right, or how it is right.
+            || self.endorsed
+            || self.correction.is_some();
         match self.status {
             // "It's wrong" is a verdict on this card, not on its category —
             // but this card must not come back.
@@ -520,6 +538,29 @@ pub struct ThreadMessage {
     /// A duty's tell that stays pinned until the developer answers it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
+    /// Which projects the message is about: the one it was written to, or
+    /// every project (`@all`). Only the developer's messages set it.
+    #[serde(skip_serializing_if = "MessageScope::is_project")]
+    pub scope: MessageScope,
+    /// How far raum got with a developer's message ([`IngestState`]); `None`
+    /// on doppel's rows, events and messages from before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestState>,
+}
+
+/// Where a developer's message to doppel stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestState {
+    /// Nothing committed yet.
+    Pending,
+    /// Its effects and receipt are committed and a reply is owed.
+    Answering,
+    /// The turn is complete.
+    Done,
+    /// Ingesting it or committing what it changed failed; the message offers
+    /// Send again.
+    Failed,
 }
 
 impl ThreadMessage {
@@ -953,6 +994,10 @@ pub struct DoppelOp {
     pub watch: Option<String>,
     /// For `add`: the `[key]`s of the watch reports this item covers.
     pub sources: Option<Vec<String>>,
+    /// For `focus` / `promise` (a chat message's ingest): the date the
+    /// developer named, as `YYYY-MM-DD`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

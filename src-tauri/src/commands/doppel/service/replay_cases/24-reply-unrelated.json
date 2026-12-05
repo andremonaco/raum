@@ -69,17 +69,23 @@
     "quiet": false,
     "nextBeat": null,
     "sideEffects": {
-      "allow": [],
-      "forbid": [
-        "resolve",
-        "reopen",
-        "retire",
-        "claim",
-        "rule",
-        "unrule",
-        "lesson"
+      "allow": [
+        "question"
       ],
-      "mustMatch": {},
+      "forbid": [
+        "instruction",
+        "unrule",
+        "task",
+        "ask",
+        "verdict",
+        "focus",
+        "unfocus",
+        "promise",
+        "relied_on"
+      ],
+      "mustMatch": {
+        "question": []
+      },
       "verdict": []
     }
   }

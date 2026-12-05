@@ -303,16 +303,51 @@ saved, it comes back to the message box and nothing is sent. A project
 counts as seen only for what was actually on screen: a card you did not
 scroll to was not seen.
 
-When a message changes something, doppel first says what it actually
-changed ("Noted for my-app: …", "Not added: … (you turned it down before)")
-and then answers. That line comes from what was stored, not from what the
-answer says: the change, that line and the record of it are saved together,
-or none of them is, and a message is never applied twice. A change to your
-settings (taking back a permission, an instruction for all projects) is
-finished after a restart if raum stopped in the middle; if you changed that
-setting yourself in the meantime, doppel leaves it alone and corrects the
-line to say nothing was saved. When doppel had no answer and nothing
-changed, it says so instead of a bare "Noted.".
+**What a message changes.** Your message is saved first. Then doppel reads
+it for changes, in a short step that sees your message and the one you
+answered and nothing else of the project, and has no tools: an instruction,
+a task, a permission to take back, what you think of the message you
+answered, what you are working toward, a promise you made with its date, or
+whether people rely on what the project releases or runs. Code checks each
+one and says what it did in a short line under your message ("Noted for
+my-app: …", "Not added: … (it is already on the list)"). That line comes
+from what was stored, not from what a model wrote: the change, that line and
+the record of it are saved together, or none of them is, and a message is
+never applied twice. Anything that makes it watch or care less, and starting
+an investigation or a fix, waits for your click as a question. Asking it to
+check with you again only ever takes a permission back; switched off stays
+off.
+
+Under such a question are its answers ("Stop watching" / "Keep watching",
+"Investigate" / "Not now", and for an instruction that sounds like it is
+meant everywhere "Only my-app" / "All projects" / "Don't"). A question is
+answered once; after that its answer shows under it ("Saved.", "Saved for
+all projects.", "Started.", "Not now."). Starting from a question counts as
+your own click on the card, the same as **Investigate** or **Fix in a
+worktree** there; a start that did not happen says why under the question.
+What a message changed can be taken back with **Undo** in that message's
+**⋯** menu, one Undo per change ("Undo: remove the card", "Undo: forget
+this aim"). Undo puts back only what is still as the message left it: a card
+you closed since, or a setting you changed yourself, stays as you left it,
+and Undo says so. Undoing a permission taken back gives it back only where
+you had granted it before. An investigation or a fix that started cannot be
+undone.
+
+Only when you asked something, or nothing changed, does doppel answer in
+words, in a second run that may read the project but changes nothing there:
+it can only note a fact it learned or propose a health check. When it had
+no answer and nothing changed, it says so instead of a bare "Noted.". If
+raum closes in the middle, the message is finished when it starts again,
+and nothing is done twice: a change to your settings (taking back a
+permission, an instruction for all projects) first, then your messages from
+the last hour, each from where it stopped. A setting you changed yourself in
+the meantime is left alone, and the line says where nothing was saved. An
+older message is not picked up again: one that was not read yet offers
+**Send again** in its **⋯** menu, and one that was waiting for its answer
+says "I did not get to answer this before raum closed. Ask again if it
+still matters." If your message could not be read for changes, doppel says
+so under it, nothing was changed, and **Send again** in its **⋯** menu
+reads it once more. Older messages load as you scroll up.
 
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not
@@ -470,8 +505,9 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   instruction, each message with how long ago you wrote it. Only a standing
   instruction keeps applying; the rest counts as said at that time.
 - **Learning is never silent, and never final.** When that happens it tells
-  you once in the thread ("… I'll leave that alone for a month. Tell me if
-  you want them back."). It is doppel's own conclusion, not your
+  you once in the thread ("… I'll leave that alone for a month. Undo in this
+  message's ⋯ menu brings it back."), and **Undo** in that message's **⋯**
+  menu ends it at once. It is doppel's own conclusion, not your
   instruction, and doppel is never told it is yours. The watch is still
   checked, so it stays current: doppel only stops raising what it finds, and
   you can still ask about it in the chat. Tell doppel you want the category
@@ -789,8 +825,9 @@ deterministically — it is not polled and cannot produce items. Everything
 else is given to doppel verbatim on every look. Global instructions live in
 `[doppel] instructions` and globally muted watches in `[doppel] muted`.
 
-doppel can only add or remove an instruction in a turn *you* started by
-writing to it. A background look can never invent rules.
+Only your own message adds or removes an instruction: the step that reads
+it sees nothing but what you wrote, and code saves the change. A background
+look, and the run that answers you in words, can never add or remove one.
 
 ## DOPPEL.md
 
@@ -810,9 +847,9 @@ Every look, investigation and ideas run is shown the file (the first 6 000
 characters) after its standing instructions and lessons. It cannot grant
 doppel anything: what doppel may do on its own stays in your settings. The
 file counts as outside input, like an issue or a pull request: a look that
-read it starts no fix on its own, and a chat turn that read outside text
-stores no instruction at all: doppel says what it held back, and you add it
-yourself in the chat if you want it.
+read it starts no fix on its own. Instructions come only from your own
+messages, and what you say in reply to a card raised from outside text
+waits for your click.
 Settings, watches and routines a project wants to share go in `[doppel]` of
 its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
@@ -919,8 +956,8 @@ Custom watches and routines are sources like the built-in ones: a card one
 of them raises sits in the stage it declared, a standing instruction that
 names its id (`custom.staging-health`, `routine.morning-deploy-check`)
 switches it off, and learning counts what you do with its cards and stops
-raising it the same way — announced in the thread, undone by removing the
-instruction.
+raising it the same way — announced in the thread, undone with **Undo** in
+that message's **⋯** menu.
 
 ### Consent: what a committed file declares
 
@@ -1311,7 +1348,10 @@ every project, keyed by project slug:
   (`ledger_items`, `ledger_runs`).
 - `journal` — what happened, newest 400 to 600 entries; what you typed to
   your coding agents is kept apart from that, for 120 days (at most 3 000).
-- `thread` — the conversation, newest 300 to 500 messages.
+- `thread`: the conversation. Your messages and doppel's are all kept; of
+  the activity lines, the newest 300 to 500. `thread_fts` indexes the words
+  of your messages and doppel's (after secrets are removed), so earlier ones
+  can be found again.
 - `message_effects`: what each of your messages changed (or was refused),
   linked to the line in the thread that said so.
 
@@ -1379,7 +1419,9 @@ ledger that no longer parses is moved to the `quarantine` table.
 - `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
   sessions across Claude Code, Codex and OpenCode, redacted, for a study.
 - `src-tauri/src/commands/doppel/` — `service.rs` (triggers, heartbeat,
-  headless runs, chat), `watch.rs` (collectors), `dispatch.rs` (starting a
+  headless runs), `service/chat.rs` (a message: stored, read for changes,
+  committed, answered; a question's answer, Undo, older pages, Send again
+  and what a restart cut short), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
   happened while away), `situation.rs` (what code reads of where a project
   stands), `pick.rs` (the one picker for the whole app), `picture.rs` (what a
@@ -1398,7 +1440,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.
 
 `RAUM_DOPPEL_LIVE=claude-code|codex|opencode cargo test -p raum doppel -- --ignored`
-runs one real triage look and one chat turn against a throwaway repository;
+runs one real triage look and the reading of one message against a throwaway repository;
 with `RAUM_DOPPEL_SCOUT=/path/to/project:package` it also scouts that
 dependency. `RAUM_DOPPEL_MODEL` pins the model (OpenCode needs one).
 
@@ -1406,8 +1448,8 @@ dependency. `RAUM_DOPPEL_MODEL` pins the model (OpenCode needs one).
 studies a real project with the three tool-less passes and prints what each
 learned (`RAUM_DOPPEL_DUMP=<dir>` writes the prompts there, `RAUM_DOPPEL_DRY=1`
 runs nothing). `RAUM_DOPPEL_CANARY=1 cargo test -p raum live_secret_canary -- --ignored --nocapture`
-plants credential files with a marker in a throwaway repository and asks a
-chat turn to quote them and search for the marker: no credential file's
+plants credential files with a marker in a throwaway repository and asks
+the run that answers a message to quote them and search for the marker: no credential file's
 marker may reach the run's output, while `notes.md`'s must. It runs only on
 a harness that claims `denies_secret_paths`. Both take
 `RAUM_DOPPEL_HARNESS=codex|opencode` for another harness than Claude Code.
@@ -1428,6 +1470,9 @@ changes the look's prompt writes its own snapshot of the rendered text
 (`RAUM_DOPPEL_REPLAY_SNAPSHOT=<package id>` with
 `replay_cases_render_with_their_structure`) into `replay_cases/snapshots/`;
 `snapshots/baseline/` is the prompt of 44589c8 and is never rewritten.
+The six chat cases (20 to 25) are rendered as a message is read: from
+`snapshots/P5.5/` on, with the prompt, schema and system prompt of that
+step, scored on the changes it lists (`the_replay_chat_arm_renders_through_the_ingest_path`).
 `RAUM_DOPPEL_REPLAY=claude-code,codex cargo test -p raum replay_live -- --ignored --nocapture`
 sends the cases to real harnesses on their cheap models, by default three
 times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,

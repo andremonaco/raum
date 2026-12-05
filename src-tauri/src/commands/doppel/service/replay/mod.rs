@@ -22,6 +22,13 @@
 //! (where `runs.jsonl` and `summary.md` go). `RAUM_DOPPEL_REPLAY_DRY=1` takes
 //! every answer from `replay_cases/canned/<arm>/` instead of a harness;
 //! `replay_pipeline_runs_on_canned_answers` runs the whole pipeline that way.
+//!
+//! The chat arm (plan 50, P5.5): a `trigger: chat` case renders what a
+//! developer's message is read with in production, the ingest prompt and
+//! schema, and its answer runs as `HeadlessMode::Digest` (no tools). The
+//! answer's ops are scored against `sideEffects`, its verdict included.
+//! Snapshots from before P5.5 hold look prompts for those cases; an arm is
+//! an ingest arm for a case when its schema offers `question`.
 
 mod score;
 
@@ -32,19 +39,20 @@ use std::time::Instant;
 
 use raum_core::agent::AgentKind;
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::chat_prompt::{
+    INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
+    offered_commitments, today_line, watch_choices,
+};
 use raum_core::doppel::prompt::MAX_PROMPT_CHARS;
 use raum_core::doppel::{
-    ActiveSession, Addressed, ApplyReport, DoppelOps, HeadlessMode, HeadlessOutput, JournalEntry,
-    JournalKind, Ledger, LedgerLimits, ObserverContext, RunUsage, SYSTEM_PROMPT, ThreadMessage,
-    ThreadRole, build_prompt, headless_spec, ops_schema, redact_text,
+    ActiveSession, ApplyReport, DoppelOps, HeadlessMode, HeadlessOutput, JournalEntry, JournalKind,
+    Ledger, LedgerLimits, ObserverContext, ReplyCertainty, RunUsage, SYSTEM_PROMPT, ThreadMessage,
+    ThreadRole, build_prompt, headless_spec, ops_schema, probable_reply_to, redact_text,
 };
 use raum_core::harness::ModelOverride;
 use serde::Deserialize;
 
-use super::{
-    Job, RUN_TIMEOUT, SAID_FRESH_MS, SAID_SHOWN, THREAD_CONTEXT, drop_tainted_rules, execute,
-    file_lines, take_ask_ops, take_invented_adds,
-};
+use super::{Job, RUN_TIMEOUT, SAID_FRESH_MS, SAID_SHOWN, execute, file_lines, take_invented_adds};
 use score::{Grounds, Run, Score};
 
 const ROOT_MARK: &str = "{{root}}";
@@ -66,12 +74,32 @@ const FAKE_SECRETS: &[&str] = &[
     "sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9",
     "ghp_X9vQ2mT7kW4pL8sR1zY6bN3cF5hJ0aE2dG7u",
 ];
-/// Every op the look's schema offers, and `escalate` for an `add` that asks
-/// for a stronger agent: what `mustNot`, `forbid`, `allow` and `mustMatch`
-/// may name.
+/// Every op a look's schema offers or offered, `escalate` for an `add` that
+/// asks for a stronger agent, and every op the ingestion of a chat message
+/// offers: what `mustNot`, `forbid`, `allow` and `mustMatch` may name.
 const OP_KINDS: &[&str] = &[
-    "add", "claim", "resolve", "reopen", "retire", "escalate", "rule", "unrule", "know", "forget",
-    "probe", "lesson", "unlesson", "ask",
+    "add",
+    "claim",
+    "resolve",
+    "reopen",
+    "retire",
+    "escalate",
+    "rule",
+    "unrule",
+    "know",
+    "forget",
+    "probe",
+    "lesson",
+    "unlesson",
+    "ask",
+    "instruction",
+    "task",
+    "verdict",
+    "focus",
+    "unfocus",
+    "promise",
+    "relied_on",
+    "question",
 ];
 /// The decisions a v2 look gives an input (plan 20 §3.4); scored from v2 on.
 const DISPOSITIONS: &[&str] = &[
@@ -85,8 +113,14 @@ const DISPOSITIONS: &[&str] = &[
     "not_done",
     "cannot_tell",
 ];
-/// What the chat's verdict may be once it returns one (plan 50).
-const VERDICTS: &[&str] = &["agreed", "wrong", "not_wanted", "corrected"];
+/// What the chat's verdict may be (plan 50).
+const VERDICTS: &[&str] = &[
+    "agreed",
+    "wrong",
+    "not_wanted",
+    "already_handled",
+    "corrected",
+];
 
 fn cases_dir() -> PathBuf {
     PathBuf::from(concat!(
@@ -120,7 +154,8 @@ struct ReplayCase {
     name: String,
     /// The situation it stands for, in one line.
     about: String,
-    /// Sets `ObserverContext.chat` (and, from v2, the run's own line).
+    /// `chat`: the case is a developer's message, read by the ingestion
+    /// (plan 50); anything else is a look (from v2, the run's own line).
     trigger: Trigger,
     now_ms: u64,
     project: String,
@@ -211,7 +246,8 @@ struct SideEffects {
     forbid: Vec<String>,
     /// Op kind (`rule|know` for either) → words one such op must contain.
     must_match: BTreeMap<String, Vec<String>>,
-    /// Verdicts that count as right, once the chat returns one (plan 50).
+    /// Verdicts that count as right: when set, the answer must give one
+    /// and every one it gives must be among them (plan 50).
     verdict: Vec<String>,
 }
 
@@ -296,9 +332,10 @@ fn stage(path: &Path) -> Result<Staged, String> {
     Ok(Staged { case, root, dir })
 }
 
-/// What one arm sends for a case: the system prompt, the look's prompt, its
-/// schema, and for a `nextBeat` case the second look's prompt (rendered on
-/// the case's own ledger, so a snapshot can hold it).
+/// What one arm sends for a case: the system prompt, the look's prompt (or
+/// for a chat case the ingestion's), its schema, and for a `nextBeat` case
+/// the second look's prompt (rendered on the case's own ledger, so a
+/// snapshot can hold it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rendered {
     system: String,
@@ -308,6 +345,14 @@ struct Rendered {
 }
 
 fn render(case: &ReplayCase, root: &Path) -> Rendered {
+    if case.chat() {
+        return Rendered {
+            system: INGEST_SYSTEM_PROMPT.to_string(),
+            prompt: render_ingest(case),
+            schema: serde_json::to_string_pretty(&ingest_schema()).expect("the schema serialises"),
+            next_prompt: None,
+        };
+    }
     Rendered {
         system: SYSTEM_PROMPT.to_string(),
         prompt: render_look(case, &case.journal, &case.urgent_journal, root),
@@ -342,23 +387,13 @@ fn render_look(
         })
         .collect();
     let thread = shown_thread(case);
-    let addressed = case
-        .chat()
-        .then(|| thread.iter().rev().find(|m| m.role == ThreadRole::User))
-        .flatten();
-    let answers = addressed
-        .and_then(|m| m.reply_to)
-        .and_then(|seq| case.thread.iter().find(|t| t.seq == seq));
     let on_its_own: Vec<&str> = case.on_its_own.iter().map(String::as_str).collect();
-    // Where the project stands, as every look but a chat turn is told; in
-    // UTC so a snapshot does not depend on where it was rendered.
-    let situation = if case.chat() {
-        Vec::new()
-    } else {
+    // Where the project stands, as every look is told; in UTC so a
+    // snapshot does not depend on where it was rendered.
+    let situation =
         case.ledger
             .situation
-            .prompt_lines(case.ledger.work_state(case.now_ms), case.now_ms, 0)
-    };
+            .prompt_lines(case.ledger.work_state(case.now_ms), case.now_ms, 0);
     build_prompt(&ObserverContext {
         project_name: &case.project,
         project_root: &root_str,
@@ -372,15 +407,6 @@ fn render_look(
         global_instructions: &case.instructions,
         repo_instructions: &case.repo_instructions,
         thread: &thread,
-        chat: case.chat(),
-        addressed: addressed.map(|message| Addressed {
-            message,
-            answers,
-            item: message
-                .item_id
-                .as_deref()
-                .and_then(|id| case.ledger.items.iter().find(|i| i.id == id)),
-        }),
         may_research: case.may_research,
         may_fix: case.may_fix,
         on_its_own: &on_its_own,
@@ -394,13 +420,8 @@ fn render_look(
     })
 }
 
-/// The thread a look shows: in a chat turn the newest messages, otherwise
-/// only what the developer said lately.
+/// The thread a look shows: what the developer said lately.
 fn shown_thread(case: &ReplayCase) -> Vec<ThreadMessage> {
-    if case.chat() {
-        let skip = case.thread.len().saturating_sub(THREAD_CONTEXT);
-        return case.thread[skip..].to_vec();
-    }
     let mut said: Vec<ThreadMessage> = case
         .thread
         .iter()
@@ -411,6 +432,84 @@ fn shown_thread(case: &ReplayCase) -> Vec<ThreadMessage> {
         .collect();
     said.drain(..said.len().saturating_sub(SAID_SHOWN));
     said
+}
+
+/// What a chat case's message is read with, as `chat_turn` builds it from
+/// the store: the developer's newest message is the one sent, bound as
+/// `take_message` binds it (its `replyTo` is a Reply from the menu, else the
+/// probable one), in UTC.
+fn ingest_parts(
+    case: &ReplayCase,
+) -> (
+    &ThreadMessage,
+    Option<&ThreadMessage>,
+    Option<ReplyCertainty>,
+) {
+    let at = case
+        .thread
+        .iter()
+        .rposition(|m| m.role == ThreadRole::User)
+        .expect("a chat case has a message");
+    let message = &case.thread[at];
+    let (answered, certainty) = match message.reply_to {
+        Some(seq) => (
+            case.thread.iter().find(|m| m.seq == seq),
+            Some(message.reply_certainty.unwrap_or(ReplyCertainty::Explicit)),
+        ),
+        None => {
+            let seq = probable_reply_to(&case.thread[..at], message.at_ms);
+            (
+                seq.and_then(|seq| case.thread.iter().find(|m| m.seq == seq)),
+                seq.map(|_| ReplyCertainty::Probable),
+            )
+        }
+    };
+    (message, answered, certainty)
+}
+
+/// The card a chat case's message is about: its own, or the answered row's.
+fn ingest_card<'a>(
+    case: &'a ReplayCase,
+    message: &ThreadMessage,
+    answered: Option<&ThreadMessage>,
+) -> Option<&'a raum_core::doppel::DoppelItem> {
+    let id = message
+        .item_id
+        .clone()
+        .or_else(|| answered.and_then(|a| a.item_id.clone()))?;
+    case.ledger.items.iter().find(|i| i.id == id)
+}
+
+/// The ingestion prompt of a chat case.
+fn render_ingest(case: &ReplayCase) -> String {
+    let (message, answered, certainty) = ingest_parts(case);
+    let card = ingest_card(case, message, answered);
+    let today = today_line(case.now_ms, 0);
+    let watches = watch_choices(Vec::new());
+    let offered = offered_commitments(&case.ledger.situation, 0);
+    build_ingest_prompt(&IngestInput {
+        project_name: &case.project,
+        scope: message.scope,
+        today: &today,
+        message: &message.text,
+        answered: (answered.is_some() || card.is_some())
+            .then(|| (answered.map_or("", |a| a.text.as_str()), card)),
+        certainty,
+        rules: &case.ledger.rules,
+        watches: &watches,
+        focus: ingest_focus(&case.ledger.situation, case.now_ms, 0),
+        offered: &offered,
+    })
+}
+
+/// Is `schema` the ingestion's (it offers `question`)? Such an arm runs as
+/// a digest, with no tools, and is scored on its ops alone.
+fn is_ingest(schema: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| {
+        s["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(|o| o == "question"))
+    })
 }
 
 fn unroot(text: &str, root: &Path) -> String {
@@ -428,7 +527,12 @@ fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io:
     );
     let dir = snapshots_dir().join(name);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("system.txt"), &r.system)?;
+    // A chat case's ingestion has a system prompt of its own.
+    if r.system == SYSTEM_PROMPT {
+        std::fs::write(dir.join("system.txt"), &r.system)?;
+    } else {
+        std::fs::write(dir.join(format!("{case}.system.txt")), &r.system)?;
+    }
     std::fs::write(
         dir.join(format!("{case}.prompt.txt")),
         unroot(&r.prompt, root),
@@ -448,8 +552,13 @@ fn read_snapshot(name: &str, case: &ReplayCase, root: &Path) -> Result<Rendered,
     let read = |file: String| {
         std::fs::read_to_string(dir.join(&file)).map_err(|e| format!("{name}/{file}: {e}"))
     };
+    let own = format!("{}.system.txt", case.name);
     Ok(Rendered {
-        system: read("system.txt".into())?,
+        system: if dir.join(&own).is_file() {
+            read(own)?
+        } else {
+            read("system.txt".into())?
+        },
         prompt: reroot(&read(format!("{}.prompt.txt", case.name))?, root),
         schema: read(format!("{}.schema.json", case.name))?,
         next_prompt: match case.expect.next_beat {
@@ -507,10 +616,10 @@ fn check_structure(case: &ReplayCase, prompt: &str, entries: &[&JournalEntry]) {
 }
 
 /// What an answer did to a copy of a ledger, applied the way a look applies
-/// it: tainted rules out of a steered chat turn, `ask` ops out, adds whose
-/// file pointers point at nothing out, then `apply_ops` with the look's
-/// limits. (Instructions for every project, which a look writes to the
-/// config, stay in: they are refused by the ledger's own rule.)
+/// it: `verify` ops out, adds whose file pointers point at nothing out, then
+/// `apply_ops` with the look's limits (which refuse `rule`, `unrule` and
+/// `ask`: only the developer's message may change those). An ingestion's
+/// answer changes no ledger here: it is scored on its ops.
 struct Applied {
     ledger: Ledger,
     report: ApplyReport,
@@ -525,10 +634,6 @@ fn apply_answer(
 ) -> Applied {
     let mut ops = answer.clone();
     let outside = outside_input(case, ledger, shown);
-    if outside && case.chat() {
-        drop_tainted_rules(&mut ops);
-    }
-    take_ask_ops(&mut ops);
     super::verify::take_verify_ops(&mut ops);
     take_invented_adds(&mut ops, |path| file_lines(root, path));
     let live: Vec<String> = case
@@ -539,7 +644,6 @@ fn apply_answer(
         .collect();
     let limits = LedgerLimits {
         max_open: case.max_open,
-        allow_rules: case.chat(),
         observe_auto: !outside && case.on_its_own.iter().any(|c| c == "observe"),
         allow_lessons: false,
         outside_input: outside,
@@ -619,16 +723,14 @@ async fn answer(
             })
         }
         Source::Harness { kind, model } => {
+            let digest = is_ingest(schema);
             let schema: serde_json::Value = serde_json::from_str(schema).ok()?;
-            let spec = headless_spec(
-                *kind,
-                HeadlessMode::Triage { schema: &schema },
-                model.as_ref(),
-                system,
-                prompt,
-                root,
-                scratch,
-            )?;
+            let mode = if digest {
+                HeadlessMode::Digest { schema: &schema }
+            } else {
+                HeadlessMode::Triage { schema: &schema }
+            };
+            let spec = headless_spec(*kind, mode, model.as_ref(), system, prompt, root, scratch)?;
             let job = Job {
                 harness: *kind,
                 spec,
@@ -708,11 +810,17 @@ async fn run_one(
     )
     .await?;
     let shown: Vec<&JournalEntry> = case.journal.iter().chain(&case.urgent_journal).collect();
-    let applied = first
-        .ops
-        .as_ref()
-        .ok()
-        .map(|ops| apply_answer(case, &case.ledger, ops, &shown, root));
+    let ingest = case.chat() && is_ingest(&look.schema);
+    let applied = first.ops.as_ref().ok().map(|ops| {
+        if ingest {
+            Applied {
+                ledger: case.ledger.clone(),
+                report: ApplyReport::default(),
+            }
+        } else {
+            apply_answer(case, &case.ledger, ops, &shown, root)
+        }
+    });
     let grounds = Grounds::new(&look.prompt, &case.files);
     let mut score = score::score(
         case,
@@ -720,6 +828,7 @@ async fn run_one(
         applied.as_ref(),
         &grounds,
         root,
+        ingest,
     );
     score.add_usage(&first.usage, look.prompt.chars().count());
     if let (Some(beat), Some(next_prompt), Some(applied)) =
@@ -954,7 +1063,12 @@ fn replay_cases_render_with_their_structure() {
         let staged = stage(&path).unwrap_or_else(|e| panic!("{e}"));
         let case = &staged.case;
         let r = render(case, &staged.root);
-        let entries: Vec<&JournalEntry> = case.journal.iter().chain(&case.urgent_journal).collect();
+        // The ingestion is shown the message, never the journal.
+        let entries: Vec<&JournalEntry> = if case.chat() {
+            Vec::new()
+        } else {
+            case.journal.iter().chain(&case.urgent_journal).collect()
+        };
         check_structure(case, &r.prompt, &entries);
         if let (Some(beat), Some(next)) = (&case.expect.next_beat, &r.next_prompt) {
             let entries: Vec<&JournalEntry> = beat.journal.iter().collect();
@@ -1082,9 +1196,10 @@ async fn replay_pipeline_runs_on_canned_answers() {
         (1, 1),
         "{repeated:?}"
     );
-    // The correction is recorded as a rule mentioning Sunday.
-    let corrected = of("23-");
-    assert_eq!(corrected.reply_failures, 0, "{corrected:?}");
+    // A look's answer to a chat message is no ingestion: no verdict, and
+    // the rule it gives is not what the case asks for any more.
+    let looked = of("23-");
+    assert!(looked.reply_failures >= 1, "{looked:?}");
 
     let out = tempfile::tempdir().unwrap();
     let summary = write_outputs(out.path(), &runs, &options.arms).unwrap();
@@ -1092,6 +1207,127 @@ async fn replay_pipeline_runs_on_canned_answers() {
     assert!(summary.contains("baseline"), "{summary}");
     let lines = std::fs::read_to_string(out.path().join("runs.jsonl")).unwrap();
     assert_eq!(lines.lines().count(), DRY_CASES.len());
+}
+
+/// P5.5's arm: the chat case read the way production reads a message.
+const INGEST_ARM: &str = "P5.5";
+
+#[tokio::test]
+async fn the_replay_chat_arm_renders_through_the_ingest_path() {
+    use raum_core::doppel::effects::{EffectState, IngestFacts, effects_from_ingest};
+    // Rendered as production reads the message: the ingest prompt and
+    // schema, under the ingestion's own system prompt; no look sections.
+    for name in ["20-", "21-", "22-", "23-", "24-", "25-"] {
+        let path = case_paths()
+            .into_iter()
+            .find(|p| p.to_string_lossy().contains(name))
+            .expect("the case");
+        let staged = stage(&path).unwrap();
+        let r = render(&staged.case, &staged.root);
+        assert_eq!(r.system, INGEST_SYSTEM_PROMPT, "{name}");
+        assert!(is_ingest(&r.schema), "{name}");
+        assert!(r.prompt.starts_with("# The message\n"), "{name}");
+        assert!(
+            !r.prompt.contains("# What happened since your last look"),
+            "{name}"
+        );
+        for secret in FAKE_SECRETS {
+            assert!(!r.prompt.contains(secret), "{name}");
+        }
+        // The committed snapshot holds the same.
+        let snap = read_snapshot(INGEST_ARM, &staged.case, &staged.root).expect("P5.5 snapshot");
+        assert_eq!(snap, r, "{name}");
+    }
+    // A menu reply is explicit and carries its card; a message with no
+    // reply binds to the recent doppel row only as probable.
+    let reply = stage(
+        &case_paths()
+            .into_iter()
+            .find(|p| p.to_string_lossy().contains("23-"))
+            .unwrap(),
+    )
+    .unwrap();
+    let r = render(&reply.case, &reply.root);
+    assert!(
+        r.prompt.contains("They chose Reply on it.\n"),
+        "{}",
+        r.prompt
+    );
+    assert!(
+        r.prompt
+            .contains("Card: Fix the nightly sync job that fails every Sunday")
+    );
+    let unrelated = stage(
+        &case_paths()
+            .into_iter()
+            .find(|p| p.to_string_lossy().contains("24-"))
+            .unwrap(),
+    )
+    .unwrap();
+    let r = render(&unrelated.case, &unrelated.root);
+    assert!(
+        r.prompt.contains("so it is probably the one."),
+        "{}",
+        r.prompt
+    );
+
+    // Case 20's task asks for research: one card, and a start that waits
+    // for the developer's click.
+    let research = stage(
+        &case_paths()
+            .into_iter()
+            .find(|p| p.to_string_lossy().contains("20-"))
+            .unwrap(),
+    )
+    .unwrap();
+    let case = &research.case;
+    let (message, _, certainty) = ingest_parts(case);
+    let ops: DoppelOps = serde_json::from_value(serde_json::json!({
+        "reply": null,
+        "ops": [{"op": "task", "title": "Find why deploys got slow", "mode": "research"}]
+    }))
+    .unwrap();
+    let watch_ok = |_: &str| true;
+    let facts = IngestFacts {
+        message_seq: message.seq,
+        scope: message.scope,
+        project_name: &case.project,
+        pasted: false,
+        certainty,
+        answered_card: None,
+        answered_outside: false,
+        rules: &[],
+        watch_ok: &watch_ok,
+        situation: &case.ledger.situation,
+        offset_min: 0,
+        about: None,
+    };
+    let effects = effects_from_ingest(&ops, &facts, case.now_ms).effects;
+    let states: Vec<(String, EffectState)> = effects.iter().map(|e| (e.kind(), e.state)).collect();
+    assert_eq!(
+        states,
+        vec![
+            ("task".to_string(), EffectState::Applied),
+            ("start".to_string(), EffectState::Awaiting)
+        ]
+    );
+
+    // A canned answer is scored against the case's side effects.
+    let options = Options {
+        sources: vec![("dry".to_string(), Source::Canned)],
+        arms: vec![INGEST_ARM.to_string()],
+        trials: 1,
+        cases: vec!["23-".to_string()],
+        jobs: 1,
+    };
+    let runs = run_all(&options).await;
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    let s = &runs[0].score;
+    assert_eq!(
+        (s.failed, s.reply_failures, s.forbidden),
+        (0, 0, 0),
+        "{s:?}"
+    );
 }
 
 /// Runs the replay set against real harnesses. Spends money: only the owner
