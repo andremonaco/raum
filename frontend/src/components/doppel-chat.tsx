@@ -26,6 +26,7 @@ import {
   Match,
   Show,
   Switch,
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -44,6 +45,7 @@ import {
   type DoppelBriefing,
   type DoppelEntry,
   type DoppelCheckQuestion,
+  type DoppelDismissReason,
   type DoppelItem,
   type DoppelSource,
   type DoppelUsageMeter,
@@ -102,6 +104,18 @@ import {
   markDoppelSeen,
   restoreDoppelItem,
   sendToDoppel,
+  confirmDoppelEffect,
+  type DoppelEffect,
+  type DoppelEffectChoice,
+  type DoppelMessage,
+  type DoppelMessageAction,
+  type DoppelThreadPage,
+  doppelDestination,
+  doppelMentionedProject,
+  doppelMessageActions,
+  loadDoppelThreadPage,
+  retryDoppelMessage,
+  undoDoppelEffect,
   setDoppelDraft,
   setDoppelSourceConsent,
   showDoppelSession,
@@ -140,6 +154,10 @@ import "./doppel-chat.css";
 const RUN_MS = 5 * 60_000;
 /** How far from the end still counts as reading the newest message. */
 const NEAR_END_PX = 64;
+/** This close to the top, the previous page of the conversation loads. */
+const NEAR_TOP_PX = 40;
+/** Messages a page holds. */
+const PAGE = 40;
 
 /** The usage bar's fill, in the tones of the sidebar's usage meters. */
 const USAGE_FILL: Record<DoppelUsageMeter["level"], string> = {
@@ -192,9 +210,6 @@ function openDoppelSettings(): void {
 
 // A name may hold dots and dashes, but does not end in one: "@my-app." at
 // the end of a sentence names `my-app`.
-const MENTION = /@(\w+(?:[.-]\w+)*)/g;
-/** An `@name` the message starts with. */
-const LEADING_MENTION = /^\s*@(\w+(?:[.-]\w+)*)/;
 
 /** The start of `text` on one line, at most `max` characters. */
 function firstChars(text: string, max: number): string {
@@ -202,23 +217,12 @@ function firstChars(text: string, max: number): string {
   return line.length > max ? `${line.slice(0, max).trimEnd()}…` : line;
 }
 
-/** The project an `@name` names: by slug, or by name written without spaces. */
-function mentionedProject(
-  token: string,
-  projects: readonly ProjectListItem[],
-): ProjectListItem | undefined {
-  const want = token.toLowerCase();
-  return projects.find(
-    (p) => p.slug.toLowerCase() === want || p.name.toLowerCase().replace(/\s+/g, "-") === want,
-  );
-}
-
 /** Plain text with `@project` mentions in the project's colour. */
 const Mentions: Component<{ text: string; projects?: readonly ProjectListItem[] }> = (p) => (
   <For each={p.text.split(/(@\w+(?:[.-]\w+)*)/)}>
     {(part) => {
       const project = () =>
-        part.startsWith("@") ? mentionedProject(part.slice(1), p.projects ?? []) : undefined;
+        part.startsWith("@") ? doppelMentionedProject(part.slice(1), p.projects ?? []) : undefined;
       return (
         <Show when={project()} fallback={<>{part}</>}>
           {(found) => (
@@ -280,6 +284,8 @@ const Bubble: Component<{
   /** The answers to a question doppel asks, as buttons under it. Only a
    *  question has them. */
   choices?: JSX.Element;
+  /** A quiet line under it: the answer a question got. */
+  note?: JSX.Element;
 }> = (p) => (
   <div classList={{ "pr-4": p.side === "doppel", "pl-12": p.side === "user" }}>
     <div class="flex items-end gap-1.5" classList={{ "flex-row-reverse": p.side === "user" }}>
@@ -320,7 +326,35 @@ const Bubble: Component<{
         {p.choices}
       </div>
     </Show>
+    <Show when={p.note}>
+      <p class="mt-1 pl-[26px] text-[11px] text-muted-foreground" data-testid="doppel-outcome">
+        {p.note}
+      </p>
+    </Show>
   </div>
+);
+
+/** The answers to a question of doppel's, as buttons: the first is the
+ *  one it suggests. */
+const Choices: Component<{
+  what: string;
+  choices: readonly { label: string; run: () => void }[];
+  disabled?: boolean;
+}> = (p) => (
+  <For each={p.choices}>
+    {(c, i) => (
+      <button
+        type="button"
+        class="doppel-chip focus-ring"
+        data-primary={i() === 0 ? "" : undefined}
+        aria-label={`${c.label}: ${p.what}`}
+        disabled={p.disabled}
+        onClick={() => c.run()}
+      >
+        {c.label}
+      </button>
+    )}
+  </For>
 );
 
 /** The two answers to a question of doppel's. `no` names the second one
@@ -330,26 +364,28 @@ const AllowChoices: Component<{
   no?: string;
   onAnswer: (allow: boolean) => void;
 }> = (p) => (
-  <>
-    <button
-      type="button"
-      class="doppel-chip focus-ring"
-      data-primary=""
-      aria-label={`Allow: ${p.what}`}
-      onClick={() => p.onAnswer(true)}
-    >
-      Allow
-    </button>
-    <button
-      type="button"
-      class="doppel-chip focus-ring"
-      aria-label={`${p.no ?? "Not this one"}: ${p.what}`}
-      onClick={() => p.onAnswer(false)}
-    >
-      {p.no ?? "Not this one"}
-    </button>
-  </>
+  <Choices
+    what={p.what}
+    choices={[
+      { label: "Allow", run: () => p.onAnswer(true) },
+      { label: p.no ?? "Not this one", run: () => p.onAnswer(false) },
+    ]}
+  />
 );
+
+/** A card's ways to close it. The last stays until a reply can close a
+ *  card as wrong (`CARD_VERDICTS`, after the owner's G4 run); it goes in
+ *  the same change that switches that on. */
+const CARD_CLOSE_ACTIONS = [
+  { label: "Mark done", what: "mark it done", reason: "already_done" },
+  { label: "Remind me tomorrow", what: "snooze it", reason: null },
+  { label: "Dismiss", what: "dismiss it", reason: "not_wanted" },
+  { label: "Dismiss — it's wrong", what: "dismiss it", reason: "wrong" }, // until G4
+] as const satisfies readonly {
+  label: string;
+  what: string;
+  reason: DoppelDismissReason | null;
+}[];
 
 /** A card doppel raised: what it found and why, and under the bubble what
  *  can be done about it. */
@@ -360,7 +396,7 @@ const CardBubble: Component<{
   tail: boolean;
   now: number;
   onHint: (hint: string | null) => void;
-  /** Answer the card in the chat. Missing when its "New:" line is gone. */
+  /** Answer the card in the chat. */
   onReply?: () => void;
 }> = (p) => {
   const [open, setOpen] = createSignal(false);
@@ -486,34 +522,23 @@ const CardBubble: Component<{
             </DropdownMenuItem>
             <DropdownMenuSeparator />
           </Show>
-          <DropdownMenuItem
-            class="text-[13px]"
-            onSelect={() =>
-              change("mark it done", dismissDoppelItem(slug(), p.item.id, "already_done"))
-            }
-          >
-            Already done
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            class="text-[13px]"
-            onSelect={() => change("snooze it", snoozeDoppelItem(slug(), p.item.id, 24))}
-          >
-            Remind me tomorrow
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            class="text-[13px]"
-            onSelect={() =>
-              change("dismiss it", dismissDoppelItem(slug(), p.item.id, "not_wanted"))
-            }
-          >
-            Dismiss — not interested
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            class="text-[13px]"
-            onSelect={() => change("dismiss it", dismissDoppelItem(slug(), p.item.id, "wrong"))}
-          >
-            Dismiss — it's wrong
-          </DropdownMenuItem>
+          <For each={CARD_CLOSE_ACTIONS}>
+            {(a) => (
+              <DropdownMenuItem
+                class="text-[13px]"
+                onSelect={() =>
+                  change(
+                    a.what,
+                    a.reason === null
+                      ? snoozeDoppelItem(slug(), p.item.id, 24)
+                      : dismissDoppelItem(slug(), p.item.id, a.reason),
+                  )
+                }
+              >
+                {a.label}
+              </DropdownMenuItem>
+            )}
+          </For>
         </div>
       )}
     >
@@ -1005,6 +1030,12 @@ export const DoppelChat: Component<{
   const [now, setNow] = createSignal(Date.now());
   const [atEnd, setAtEnd] = createSignal(true);
   const [pinIndex, setPinIndex] = createSignal(0);
+  /** Older messages loaded by scrolling up, per project, and the projects
+   *  with nothing older left. */
+  const [older, setOlder] = createSignal<Record<string, DoppelThreadPage[]>>({});
+  const [startOf, setStartOf] = createSignal<Record<string, true>>({});
+  /** Answers to questions on their way. */
+  const [confirming, setConfirming] = createSignal<ReadonlySet<number>>(new Set());
   const openedAt = Date.now();
   // The note on what doppel costs is said once: read when this chat closes.
   // oxlint-disable-next-line solid/reactivity
@@ -1060,7 +1091,12 @@ export const DoppelChat: Component<{
   };
 
   const rows = createMemo<Row[]>(() => {
-    const seeds: RowSeed[] = [...doppelTimeline(sources().map((s) => s.view))];
+    const seeds: RowSeed[] = [
+      ...doppelTimeline(
+        sources().map((s) => s.view),
+        older(),
+      ),
+    ];
     // The briefing and the return brief belong to when the user came back;
     // the note on cost is the newest thing until it was read.
     const extras: RowSeed[] = [];
@@ -1144,29 +1180,41 @@ export const DoppelChat: Component<{
   // ── Reply ────────────────────────────────────────────────────────────
   // Reply in a message's menu: what is written next answers that message,
   // in its project, and doppel answers with it in mind.
-  const [replying, setReplying] = createSignal<{ slug: string; seq: number; text: string } | null>(
-    null,
+  /** What is being answered: a message by its seq, or a card whose line
+   *  is gone by its id. */
+  type ReplyingTo = { slug: string; text: string } & (
+    | { seq: number; itemId?: undefined }
+    | { seq?: undefined; itemId: string }
   );
-  /** Projects picked from the @ list for the message being written. */
-  const picked = new Set<string>();
-  const reply = (target: { slug: string; seq: number; text: string }) => {
+  const [replying, setReplying] = createSignal<ReplyingTo | null>(null);
+  const reply = (target: ReplyingTo) => {
     setReplying(target);
     queueMicrotask(() => composer?.focus());
   };
-  /** Reply on a card answers the line that announced it. */
+  /** Reply on a card answers the line that announced it, or the card
+   *  itself once that line is gone. */
   const cardReply = (s: string, view: DoppelView, card: DoppelItem) => {
     const line = [...view.thread].reverse().find((m) => m.role === "event" && m.itemId === card.id);
-    return line ? () => reply({ slug: s, seq: line.seq, text: card.title }) : undefined;
+    return () =>
+      reply(
+        line
+          ? { slug: s, seq: line.seq, text: card.title }
+          : { slug: s, itemId: card.id, text: card.title },
+      );
   };
-  /** The quote over the user's reply: what it answers, unless that is the
-   *  row right above it or the card the bubble names already. */
+  /** The quote over a reply (the user's, or doppel's to the user): what it
+   *  answers, unless that is the row right above it or the card the bubble
+   *  names already. */
   const replyQuote = (row: Row): string | null => {
     if (row.kind !== "message") return null;
     const m = row.message;
-    if (m.role !== "user" || m.replyCertainty !== "explicit" || m.replyTo == null) return null;
+    if (m.role === "event" || m.replyCertainty !== "explicit" || m.replyTo == null) return null;
     const view = viewOf(row.slug);
     if (!view || (m.itemId && itemTitle(view, m.itemId))) return null;
-    const answered = view.thread.find((t) => t.seq === m.replyTo);
+    const answered = [
+      ...view.thread,
+      ...(older()[row.slug] ?? []).flatMap((page) => page.messages),
+    ].find((t) => t.seq === m.replyTo);
     if (!answered) return null;
     const all = rows();
     const above = all[all.findIndex((r) => r.key === row.key) - 1];
@@ -1257,6 +1305,79 @@ export const DoppelChat: Component<{
     observer.observe(el);
   };
 
+  // ── Older messages ───────────────────────────────────────────────────
+  const oldestSeq = (s: string): number => {
+    const seqs = [
+      ...(viewOf(s)?.thread ?? []),
+      ...(older()[s] ?? []).flatMap((page) => page.messages),
+    ].map((m) => m.seq);
+    return seqs.length > 0 ? Math.min(...seqs) : 0;
+  };
+  /** Every project's conversation is shown from its first message. */
+  const atStart = () =>
+    sources().every((src) => {
+      const s = src.view.projectSlug;
+      return startOf()[s] === true || oldestSeq(s) === 0;
+    });
+  let loadingOlder = false;
+  /** The page before what is shown, for each project that has more; the
+   *  reader stays where they were. */
+  const loadOlder = async () => {
+    if (loadingOlder) return;
+    const due = sources()
+      .map((src) => src.view.projectSlug)
+      .filter((s) => startOf()[s] !== true && oldestSeq(s) > 0)
+      .map((s) => [s, oldestSeq(s)] as const);
+    if (due.length === 0) return;
+    loadingOlder = true;
+    const box = scroller;
+    const fromBottom = box ? box.scrollHeight - box.scrollTop : 0;
+    const pages = await Promise.all(
+      due.map(async ([s, before]) => [s, await loadDoppelThreadPage(s, before, PAGE)] as const),
+    );
+    batch(() => {
+      for (const [s, page] of pages) {
+        if (!page) continue;
+        setOlder((o) => ({ ...o, [s]: [page, ...(o[s] ?? [])] }));
+        if (page.atStart || page.messages.length === 0) {
+          setStartOf((a) => ({ ...a, [s]: true as const }));
+        }
+      }
+    });
+    if (box) box.scrollTop = box.scrollHeight - fromBottom;
+    loadingOlder = false;
+  };
+
+  // ── A message's ⋯ and a question's answers ───────────────────────────
+  const runAction = (s: string, m: DoppelMessage, action: DoppelMessageAction) => {
+    switch (action.id) {
+      case "reply":
+        reply({ slug: s, seq: m.seq, text: m.text });
+        return;
+      case "undo": {
+        const effect = action.effect;
+        if (!effect) return;
+        void undoDoppelEffect(s, effect.id).then((r) => {
+          if ("error" in r) setHint(r.error);
+        });
+        return;
+      }
+      case "send_again":
+        void retryDoppelMessage(s, m.seq).then((error) => {
+          if (error) setHint(error);
+        });
+        return;
+    }
+  };
+  const answer = (s: string, effect: DoppelEffect, choice: DoppelEffectChoice["choice"]) => {
+    if (confirming().has(effect.id)) return;
+    setConfirming((a) => new Set([...a, effect.id]));
+    void confirmDoppelEffect(s, effect.id, choice).then((r) => {
+      setConfirming((a) => new Set([...a].filter((id) => id !== effect.id)));
+      if ("error" in r) setHint(r.error);
+    });
+  };
+
   const toEnd = (smooth = false) => {
     const box = scroller;
     if (!box) return;
@@ -1315,20 +1436,31 @@ export const DoppelChat: Component<{
   const [caret, setCaret] = createSignal(0);
   const [mentionIndex, setMentionIndex] = createSignal(0);
   const [mentionClosed, setMentionClosed] = createSignal(false);
-  const mentionQuery = () => /(?:^|\s)@([\w.-]*)$/.exec(draft().slice(0, caret()))?.[1];
-  const mentionMatches = createMemo(() => {
+  // Only an `@` the message starts with names where it goes.
+  const mentionQuery = () => /^\s*@([\w.-]*)$/.exec(draft().slice(0, caret()))?.[1];
+  /** "All projects", as the @ list offers it. */
+  const ALL = { all: true } as const;
+  type Mention = ProjectListItem | typeof ALL;
+  const mentionMatches = createMemo((): Mention[] => {
     const query = mentionQuery()?.toLowerCase();
     if (query === undefined || mentionClosed()) return [];
-    return projects()
-      .filter((p) => p.slug.toLowerCase().includes(query) || p.name.toLowerCase().includes(query))
-      .slice(0, 6);
+    const all: Mention[] = projects().length > 1 && "all".startsWith(query) ? [ALL] : [];
+    return [
+      ...all,
+      ...projects().filter(
+        (p) => p.slug.toLowerCase().includes(query) || p.name.toLowerCase().includes(query),
+      ),
+    ].slice(0, 6);
   });
-  const pickMention = (project: ProjectListItem) => {
-    picked.add(project.slug);
+  const pickMention = (choice: Mention) => {
+    const name = "all" in choice ? "all" : choice.slug;
+    // Another project than the one answered: no longer an answer.
+    const answering = replying();
+    if (answering && ("all" in choice || answering.slug !== choice.slug)) setReplying(null);
     const query = mentionQuery() ?? "";
     const start = caret() - query.length - 1;
-    const text = `${draft().slice(0, start)}@${project.slug} ${draft().slice(caret())}`;
-    const at = start + project.slug.length + 2;
+    const text = `${draft().slice(0, start)}@${name} ${draft().slice(caret())}`;
+    const at = start + name.length + 2;
     setDraft(text);
     setCaret(at);
     queueMicrotask(() => {
@@ -1336,21 +1468,15 @@ export const DoppelChat: Component<{
       composer?.setSelectionRange(at, at);
     });
   };
-  /** The project a message is for: the one of the message it replies to;
-   *  else the one it starts with (`@shop is CI red?`); else one picked from
-   *  the @ list that is still in it; else the active one. A name typed or
-   *  pasted later in the text does not move it. */
-  const recipient = (text: string): string => {
-    const answering = replying();
-    if (answering) return answering.slug;
-    const lead = LEADING_MENTION.exec(text)?.[1];
-    const leading = lead ? mentionedProject(lead, projects()) : undefined;
-    if (leading) return leading.slug;
-    for (const match of text.matchAll(MENTION)) {
-      const project = mentionedProject(match[1]!, projects());
-      if (project && picked.has(project.slug)) return project.slug;
-    }
-    return slug();
+  /** Where what is written goes: see `doppelDestination`. */
+  const destination = (text: string) =>
+    doppelDestination({ text, reply: replying(), active: slug(), projects: projects() });
+  /** The line above the message box. */
+  const toLine = () => {
+    const to = destination(draft());
+    return to.scope === "all"
+      ? "To doppel · all projects"
+      : `To doppel · ${sourceOf(to.slug)?.project.name ?? to.slug}`;
   };
 
   const lastSeq = (s: string) =>
@@ -1367,36 +1493,32 @@ export const DoppelChat: Component<{
   const send = async () => {
     const text = draft().trim();
     if (!text || sending()) return;
-    // The project it is for, decided now: `doppel_send` resolves only after
-    // the reply.
-    const to = recipient(text);
+    // Where it goes, decided now.
+    const { slug: to, scope } = destination(text);
     const from = slug();
     const answering = replying();
-    const replyTo = answering && answering.slug === to ? answering.seq : undefined;
-    const pickedBefore = [...picked];
+    const replyTo =
+      answering && answering.slug === to
+        ? answering.seq != null
+          ? { seq: answering.seq }
+          : { itemId: answering.itemId }
+        : undefined;
     setOutgoing({ text, to, afterSeq: lastSeq(to) });
     setDraft("");
     setReplying(null);
-    picked.clear();
     setSending(true);
     setHint(null);
     toEnd();
-    const sent = await sendToDoppel({
-      slug: to,
-      scope: "project",
-      text,
-      replyTo: replyTo != null ? { seq: replyTo } : undefined,
-    });
+    const sent = await sendToDoppel({ slug: to, scope, text, replyTo });
     const skip = sent && "skip" in sent ? sent.skip : null;
     setSending(false);
     setOutgoing(null);
     if (skip) {
-      // Nothing was sent to a model: give the text back, where it was
-      // written, still as the answer it was.
+      // Nothing was stored: give the text back, where it was written,
+      // still as the answer it was.
       if (slug() === from) {
         setDraft(text);
         if (!replying()) setReplying(answering);
-        for (const s of pickedBefore) picked.add(s);
       } else setDoppelDraft(from, text);
       const name = to === slug() ? "" : `${sourceOf(to)?.project.name ?? to}: `;
       setHint(`${name}${doppelSkipLabel(skip)}`);
@@ -1459,15 +1581,66 @@ export const DoppelChat: Component<{
             <Match when={as("message")}>
               {(r) => {
                 const m = () => r().message;
+                const actions = createMemo(() =>
+                  doppelMessageActions(m(), r().effects, {
+                    project: src()?.project.name ?? row().slug,
+                  }),
+                );
+                const menu = () =>
+                  actions().length > 0
+                    ? () => (
+                        <For each={actions()}>
+                          {(a) => (
+                            <DropdownMenuItem
+                              class="text-[13px]"
+                              onSelect={() => runAction(row().slug, m(), a)}
+                            >
+                              {a.label}
+                            </DropdownMenuItem>
+                          )}
+                        </For>
+                      )
+                    : undefined;
+                // A question about a change: its answers, then what it got.
+                const asking = () =>
+                  r().effects.filter((e) => e.state === "awaiting" && e.choices.length > 0);
+                const outcomes = () =>
+                  r().effects.flatMap((e) =>
+                    e.state !== "awaiting" && e.outcome ? [e.outcome] : [],
+                  );
                 return (
                   <Show
                     when={m().role !== "event"}
                     fallback={
-                      <div data-testid="doppel-message" data-role="event">
+                      <div
+                        class="flex items-center justify-center gap-1"
+                        data-testid="doppel-message"
+                        data-role="event"
+                      >
                         <Notice>
                           <Show when={tag(row().slug)}>{(name) => <>{name()} · </>}</Show>
                           <Inline text={m().text} projects={projects()} />
                         </Notice>
+                        <Show when={menu()}>
+                          {(items) => (
+                            <DropdownMenu placement="bottom-start">
+                              <DropdownMenuTrigger
+                                as="button"
+                                type="button"
+                                class="flex size-5 shrink-0 items-center justify-center rounded-md text-foreground-dim transition-colors hover:bg-hover hover:text-foreground focus-ring"
+                                aria-label="Message actions"
+                                data-testid="doppel-message-menu"
+                              >
+                                <MoreGlyph class="size-3" />
+                              </DropdownMenuTrigger>
+                              <DropdownMenuPortal>
+                                <DropdownMenuContent class="ui-sans min-w-56">
+                                  {items()()}
+                                </DropdownMenuContent>
+                              </DropdownMenuPortal>
+                            </DropdownMenu>
+                          )}
+                        </Show>
                       </div>
                     }
                   >
@@ -1475,20 +1648,24 @@ export const DoppelChat: Component<{
                       <Bubble
                         side={m().role === "user" ? "user" : "doppel"}
                         tail={row().tail}
-                        menu={
-                          m().role === "doppel"
-                            ? () => (
-                                <DropdownMenuItem
-                                  class="text-[13px]"
-                                  onSelect={() =>
-                                    reply({ slug: row().slug, seq: m().seq, text: m().text })
-                                  }
-                                >
-                                  Reply
-                                </DropdownMenuItem>
-                              )
-                            : undefined
+                        menu={menu()}
+                        choices={
+                          asking().length > 0 ? (
+                            <For each={asking()}>
+                              {(e) => (
+                                <Choices
+                                  what={e.line}
+                                  disabled={confirming().has(e.id)}
+                                  choices={e.choices.map((c) => ({
+                                    label: c.label,
+                                    run: () => answer(row().slug, e, c.choice),
+                                  }))}
+                                />
+                              )}
+                            </For>
+                          ) : undefined
                         }
+                        note={outcomes().length > 0 ? outcomes().join(" ") : undefined}
                       >
                         <Show when={replyQuote(row())}>
                           {(quote) => (
@@ -1804,6 +1981,7 @@ export const DoppelChat: Component<{
           onScroll={(e) => {
             const box = e.currentTarget;
             setAtEnd(box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END_PX);
+            if (box.scrollTop < NEAR_TOP_PX) void loadOlder();
           }}
         >
           <Show when={rows().length === 0 && !outgoingShown()}>
@@ -1818,6 +1996,11 @@ export const DoppelChat: Component<{
             </div>
           </Show>
           <ol aria-label="Conversation">
+            <Show when={rows().length > 0 && Object.keys(startOf()).length > 0 && atStart()}>
+              <li class="doppel-row mt-2.5" data-testid="doppel-start">
+                <Notice>Start of your conversation with doppel</Notice>
+              </li>
+            </Show>
             <For each={rows().map((r) => r.key)}>{renderRow}</For>
             <Show when={outgoingShown()}>
               {(out) => (
@@ -1936,7 +2119,7 @@ export const DoppelChat: Component<{
             data-testid="doppel-mentions"
           >
             <For each={mentionMatches()}>
-              {(project, i) => (
+              {(choice, i) => (
                 <li role="option" aria-selected={i() === mentionIndex() % mentionMatches().length}>
                   <button
                     type="button"
@@ -1946,22 +2129,42 @@ export const DoppelChat: Component<{
                     }}
                     // Keep the cursor in the message box.
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => pickMention(project)}
+                    onClick={() => pickMention(choice)}
                   >
-                    <span
-                      class="w-4 text-center font-mono font-semibold"
-                      style={{ color: project.color }}
+                    <Show
+                      when={"all" in choice ? null : choice}
+                      fallback={
+                        <>
+                          <span class="w-4" />
+                          <span class="min-w-0 flex-1 truncate">All projects</span>
+                          <span class="font-mono text-[11px] text-muted-foreground">@all</span>
+                        </>
+                      }
                     >
-                      {project.sigil}
-                    </span>
-                    <span class="min-w-0 flex-1 truncate">{project.name}</span>
-                    <span class="font-mono text-[11px] text-muted-foreground">@{project.slug}</span>
+                      {(project) => (
+                        <>
+                          <span
+                            class="w-4 text-center font-mono font-semibold"
+                            style={{ color: project().color }}
+                          >
+                            {project().sigil}
+                          </span>
+                          <span class="min-w-0 flex-1 truncate">{project().name}</span>
+                          <span class="font-mono text-[11px] text-muted-foreground">
+                            @{project().slug}
+                          </span>
+                        </>
+                      )}
+                    </Show>
                   </button>
                 </li>
               )}
             </For>
           </ul>
         </Show>
+        <p class="mb-1 truncate px-1 text-[11px] text-foreground-subtle" data-testid="doppel-to">
+          {toLine()}
+        </p>
         <Show when={replying()}>
           {(r) => (
             <p

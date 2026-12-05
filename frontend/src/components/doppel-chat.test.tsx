@@ -38,6 +38,7 @@ import {
 } from "../lib/doppel.testkit";
 import type {
   DoppelCheckQuestion,
+  DoppelEffect,
   DoppelMessage,
   DoppelProjectConfig,
   DoppelSource,
@@ -851,12 +852,20 @@ describe("<DoppelChat> cards", () => {
     expect(called("doppel_fix_prompt")).toHaveLength(0);
   });
 
-  it("marks a card done, snoozes or dismisses it from its menu", async () => {
+  it("card menu shows Mark done, Remind me tomorrow, Dismiss, and Dismiss — it's wrong until G4", async () => {
     chat(view({ items: [item()] }));
     const more = () => screen.getByLabelText("Actions for: Cover the retry path with a test");
-    await choose(more(), "Already done");
+    const labels = (await menuOf("Cover the retry path with a test")).map((i) => i.textContent);
+    expect(labels.slice(-4)).toEqual([
+      "Mark done",
+      "Remind me tomorrow",
+      "Dismiss",
+      "Dismiss — it's wrong",
+    ]);
+    await fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await choose(more(), "Mark done");
     await choose(more(), "Remind me tomorrow");
-    await choose(more(), "Dismiss — not interested");
+    await choose(more(), "Dismiss");
     await choose(more(), "Dismiss — it's wrong");
     expect(called("doppel_item_dismiss")).toEqual([
       { projectSlug: "p", id: "ab12cd", reason: "already_done" },
@@ -869,10 +878,7 @@ describe("<DoppelChat> cards", () => {
   it("turns a dismissed card into a closed line in place, which restores it", async () => {
     const setView = live(view({ items: [item()] }));
     const row = rowOf(screen.getByTestId("doppel-item"));
-    await choose(
-      screen.getByLabelText("Actions for: Cover the retry path with a test"),
-      "Dismiss — not interested",
-    );
+    await choose(screen.getByLabelText("Actions for: Cover the retry path with a test"), "Dismiss");
     // The backend closed it.
     setView(view({ closed: [item({ status: "dismissed", dismissReason: "not_wanted" })] }));
     expect(screen.queryByTestId("doppel-item")).toBeNull();
@@ -890,10 +896,7 @@ describe("<DoppelChat> cards", () => {
       return null;
     });
     chat(view({ items: [item()] }));
-    await choose(
-      screen.getByLabelText("Actions for: Cover the retry path with a test"),
-      "Dismiss — not interested",
-    );
+    await choose(screen.getByLabelText("Actions for: Cover the retry path with a test"), "Dismiss");
     await waitFor(() =>
       expect(screen.getByTestId("doppel-hint").textContent).toContain(
         "Could not dismiss it: ledger write failed",
@@ -1751,25 +1754,25 @@ describe("<DoppelChat> one chat for every project", () => {
         replyTo: null,
       });
     }
-    // One picked from the @ list goes where it says, wherever it stands.
+    // Picked from the @ list, it stands at the start and goes there.
     await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
-    await fireEvent.input(box(), { target: { value: "ask @oth" } });
+    await fireEvent.input(box(), { target: { value: "@oth" } });
     await fireEvent.click(within(screen.getByTestId("doppel-mentions")).getByText("Other"));
-    expect(box().value).toBe("ask @q ");
-    await fireEvent.input(box(), { target: { value: "ask @q about CI" } });
+    expect(box().value).toBe("@q ");
+    await fireEvent.input(box(), { target: { value: "@q about CI" } });
     await fireEvent.keyDown(box(), { key: "Enter" });
     await waitFor(() => expect(called("doppel_send")).toHaveLength(5));
     expect(called("doppel_send")[4]).toEqual({
       projectSlug: "q",
-      text: "ask @q about CI",
+      text: "@q about CI",
       scope: "project",
       replyTo: null,
     });
-    // Picked for that message only.
-    expect(await sendNow("and @q again")).toEqual({
+    // `@all`: every project, kept in the active one's chat.
+    expect(await sendNow("@all no CI please")).toEqual({
       projectSlug: "p",
-      text: "and @q again",
-      scope: "project",
+      text: "@all no CI please",
+      scope: "all",
       replyTo: null,
     });
   });
@@ -1844,41 +1847,49 @@ describe("<DoppelChat> one chat for every project", () => {
     ]);
   });
 
-  it("suggests projects while an @ is typed, and picks one without sending", async () => {
+  it("suggests projects while a leading @ is typed, and picks one without sending", async () => {
     both();
     expect(box().placeholder).toBe("Message doppel… @ names a project");
-    await fireEvent.input(box(), { target: { value: "ask @" } });
+    await fireEvent.input(box(), { target: { value: "@" } });
     const options = () =>
       within(screen.getByTestId("doppel-mentions"))
         .getAllByRole("option")
         .map((o) => [o.textContent, o.getAttribute("aria-selected")]);
     expect(options()).toEqual([
-      ["αProject@p", "true"],
+      ["All projects@all", "true"],
+      ["αProject@p", "false"],
       ["αOther@q", "false"],
     ]);
     await fireEvent.keyDown(box(), { key: "ArrowDown" });
-    expect(options()[1]).toEqual(["αOther@q", "true"]);
+    await fireEvent.keyDown(box(), { key: "ArrowDown" });
+    expect(options()[2]).toEqual(["αOther@q", "true"]);
     await fireEvent.keyDown(box(), { key: "Enter" });
-    expect(box().value).toBe("ask @q ");
+    expect(box().value).toBe("@q ");
     expect(screen.queryByTestId("doppel-mentions")).toBeNull();
     expect(called("doppel_send")).toHaveLength(0);
 
     // Typing narrows it; Escape puts the list away and leaves the text.
-    await fireEvent.input(box(), { target: { value: "ask @q and @oth" } });
+    await fireEvent.input(box(), { target: { value: "@oth" } });
     expect(options()).toEqual([["αOther@q", "true"]]);
     await fireEvent.keyDown(box(), { key: "Escape" });
     expect(screen.queryByTestId("doppel-mentions")).toBeNull();
-    expect(box().value).toBe("ask @q and @oth");
+    expect(box().value).toBe("@oth");
     // Up from the first wraps to the last; Tab picks like Enter.
     await fireEvent.input(box(), { target: { value: "@" } });
     await fireEvent.keyDown(box(), { key: "ArrowUp" });
-    expect(options()[1]).toEqual(["αOther@q", "true"]);
+    expect(options()[2]).toEqual(["αOther@q", "true"]);
     await fireEvent.keyDown(box(), { key: "Tab" });
     expect(box().value).toBe("@q ");
-    // A click picks too.
-    await fireEvent.input(box(), { target: { value: "ask @pro" } });
+    // A click picks too, "All projects" as well.
+    await fireEvent.input(box(), { target: { value: "@pro" } });
     await fireEvent.click(within(screen.getByTestId("doppel-mentions")).getByText("Project"));
-    expect(box().value).toBe("ask @p ");
+    expect(box().value).toBe("@p ");
+    await fireEvent.input(box(), { target: { value: "@a" } });
+    await fireEvent.click(within(screen.getByTestId("doppel-mentions")).getByText("All projects"));
+    expect(box().value).toBe("@all ");
+    // Later in the text an @ names nothing, so nothing is offered.
+    await fireEvent.input(box(), { target: { value: "ask @" } });
+    expect(screen.queryByTestId("doppel-mentions")).toBeNull();
   });
 
   it("gives a refused message back, saying for which project it was", async () => {
@@ -2126,5 +2137,252 @@ describe("<DoppelChat> where a project stands", () => {
     });
     const items = await screen.findAllByRole("menuitem");
     expect(items.map((el) => el.textContent)).not.toContain("Why this?");
+  });
+});
+
+describe("<DoppelChat> what a message changed", () => {
+  const box = () => screen.getByLabelText("Message doppel") as HTMLTextAreaElement;
+  const effect = (over: Partial<DoppelEffect> = {}): DoppelEffect => ({
+    id: 1,
+    messageSeq: 10,
+    ord: 0,
+    kind: "task",
+    state: "applied",
+    receiptSeq: 11,
+    itemId: null,
+    line: "Added a card: Cover the retry path",
+    choices: [],
+    undoLabel: "Undo: remove the card",
+    outcome: null,
+    ...over,
+  });
+  const said = (text: string) =>
+    screen.getAllByTestId("doppel-message").find((m) => m.textContent?.includes(text))!;
+  const menuOf = (el: Element) => within(rowOf(el)).queryByTestId("doppel-message-menu");
+
+  it("the To line follows the leading mention and the reply", async () => {
+    markDoppelIntroRead();
+    chat(view({ thread: [message({ seq: 3, text: "Two Dependabot PRs wait." })] }), {
+      others: [
+        {
+          project: OTHER,
+          view: view({
+            projectSlug: "q",
+            thread: [message({ seq: 4, atMs: 5, text: "CI went red on main" })],
+          }),
+        },
+      ],
+    });
+    const to = () => screen.getByTestId("doppel-to").textContent;
+    expect(to()).toBe("To doppel · Project");
+    await fireEvent.input(box(), { target: { value: "@q is CI red?" } });
+    expect(to()).toBe("To doppel · Other");
+    await fireEvent.input(box(), { target: { value: "@all no CI please" } });
+    expect(to()).toBe("To doppel · all projects");
+    // Later in the text a name moves nothing.
+    await fireEvent.input(box(), { target: { value: "is it @q?" } });
+    expect(to()).toBe("To doppel · Project");
+    // A reply goes to the project of what it answers, whatever it names.
+    await choose(menuOf(said("CI went red"))!, "Reply");
+    expect(to()).toBe("To doppel · Other");
+    await fireEvent.input(box(), { target: { value: "@p but here?" } });
+    expect(to()).toBe("To doppel · Other");
+    // Picking another project from the @ list drops the reply.
+    await fireEvent.input(box(), { target: { value: "@pro" } });
+    await fireEvent.click(within(screen.getByTestId("doppel-mentions")).getByText("Project"));
+    expect(screen.queryByTestId("doppel-replying")).toBeNull();
+    expect(to()).toBe("To doppel · Project");
+  });
+
+  it("Reply in a doppel message's menu shows the reply chip and sends with replyTo", async () => {
+    markDoppelIntroRead();
+    chat(view({ thread: [message({ seq: 3, text: "Shall I look into the flaky test?" })] }));
+    await choose(menuOf(said("Shall I look"))!, "Reply");
+    expect(screen.getByTestId("doppel-replying").textContent).toContain(
+      "Replying to: Shall I look into the flaky test?",
+    );
+    await fireEvent.input(box(), { target: { value: "yes" } });
+    await fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(called("doppel_send")).toHaveLength(1));
+    expect(called("doppel_send")[0]).toEqual({
+      projectSlug: "p",
+      text: "yes",
+      scope: "project",
+      replyTo: { seq: 3 },
+    });
+    expect(screen.queryByTestId("doppel-replying")).toBeNull();
+  });
+
+  it("Reply on a card whose line is gone answers the card itself", async () => {
+    markDoppelIntroRead();
+    chat(view({ items: [item()] }));
+    await choose(screen.getByLabelText("Actions for: Cover the retry path with a test"), "Reply");
+    expect(screen.getByTestId("doppel-replying").textContent).toContain(
+      "Replying to: Cover the retry path with a test",
+    );
+    await fireEvent.input(box(), { target: { value: "that's wrong, it has a test" } });
+    await fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(called("doppel_send")).toHaveLength(1));
+    expect(called("doppel_send")[0]).toEqual({
+      projectSlug: "p",
+      text: "that's wrong, it has a test",
+      scope: "project",
+      replyTo: { itemId: "ab12cd" },
+    });
+  });
+
+  it("a question from an effect shows its buttons and then its outcome", async () => {
+    markDoppelIntroRead();
+    const asking = effect({
+      id: 7,
+      kind: "instruction",
+      state: "awaiting",
+      receiptSeq: 11,
+      line: "Stop watching issues for Project?",
+      undoLabel: null,
+      choices: [
+        { choice: "accept", label: "Stop watching" },
+        { choice: "decline", label: "Keep watching" },
+      ],
+    });
+    const thread = [
+      message({ seq: 10, role: "user", text: "stop telling me about issues", ingest: "done" }),
+      message({ seq: 11, text: "Stop watching issues for Project?", replyTo: 10 }),
+    ];
+    invoke.mockImplementation(async (cmd: unknown) =>
+      cmd === "doppel_effect_confirm" ? { ...asking, state: "applied", outcome: "Saved." } : null,
+    );
+    const setView = live(view({ thread, effects: [asking] }));
+    const row = rowOf(said("Stop watching issues"));
+    const buttons = within(row)
+      .getAllByRole("button")
+      .filter((b) => b.closest("[data-testid=doppel-choices]"));
+    expect(buttons.map((b) => b.textContent)).toEqual(["Stop watching", "Keep watching"]);
+    // Only the user's message under it has no buttons.
+    expect(within(rowOf(said("stop telling me"))).queryByTestId("doppel-choices")).toBeNull();
+    await fireEvent.click(within(row).getByText("Stop watching"));
+    expect(called("doppel_effect_confirm")).toEqual([
+      { projectSlug: "p", effectId: 7, choice: "accept" },
+    ]);
+    // Answered (the backend says so): the answer, quietly, and no buttons.
+    setView(
+      view({ thread, effects: [{ ...asking, state: "applied", outcome: "Saved.", choices: [] }] }),
+    );
+    const answered = rowOf(said("Stop watching issues"));
+    expect(within(answered).queryByTestId("doppel-choices")).toBeNull();
+    expect(within(answered).getByTestId("doppel-outcome").textContent).toBe("Saved.");
+  });
+
+  it("Undo in a receipt's menu calls undoDoppelEffect", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_effect_undo") throw "It changed since; nothing was undone.";
+      return null;
+    });
+    chat(
+      view({
+        thread: [
+          message({ seq: 10, role: "user", text: "add a card for the retry path", ingest: "done" }),
+          message({ seq: 11, text: "Added a card: Cover the retry path", replyTo: 10 }),
+        ],
+        effects: [
+          effect({ id: 3 }),
+          effect({
+            id: 4,
+            ord: 1,
+            kind: "instruction",
+            undoLabel: "Undo: forget this instruction",
+          }),
+        ],
+      }),
+    );
+    // The user's own message has nothing to do in it.
+    expect(menuOf(said("add a card"))).toBeNull();
+    const menu = menuOf(said("Added a card"))!;
+    await fireEvent.keyDown(menu, { key: "Enter" });
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "Reply",
+      "Undo: remove the card",
+      "Undo: forget this instruction",
+    ]);
+    await fireEvent.keyDown(screen.getByText("Undo: forget this instruction"), { key: "Enter" });
+    await waitFor(() =>
+      expect(called("doppel_effect_undo")).toEqual([{ projectSlug: "p", effectId: 4 }]),
+    );
+    // Why not, in words.
+    await waitFor(() =>
+      expect(screen.getByText("It changed since; nothing was undone.")).toBeTruthy(),
+    );
+  });
+
+  it("a failed message offers Send again", async () => {
+    markDoppelIntroRead();
+    chat(
+      view({
+        thread: [
+          message({ seq: 10, role: "user", text: "look at the deploy", ingest: "failed" }),
+          message({ seq: 12, role: "user", text: "and the logs", ingest: "done" }),
+        ],
+      }),
+    );
+    expect(menuOf(said("and the logs"))).toBeNull();
+    await choose(menuOf(said("look at the deploy"))!, "Send again");
+    await waitFor(() =>
+      expect(called("doppel_message_retry")).toEqual([{ projectSlug: "p", seq: 10 }]),
+    );
+  });
+
+  it("scrolling to the top loads older messages and keeps the position", async () => {
+    markDoppelIntroRead();
+    const pages: Record<number, unknown> = {
+      50: {
+        messages: [
+          message({ seq: 48, role: "user", text: "older question", atMs: 48 }),
+          message({ seq: 49, text: "older answer", atMs: 49, replyTo: 48 }),
+        ],
+        effects: [],
+        atStart: false,
+      },
+      48: {
+        messages: [message({ seq: 1, role: "user", text: "the very first", atMs: 1 })],
+        effects: [],
+        atStart: true,
+      },
+    };
+    invoke.mockImplementation(async (cmd: unknown, args: unknown) =>
+      cmd === "doppel_thread_page" ? pages[(args as { beforeSeq: number }).beforeSeq] : null,
+    );
+    chat(view({ thread: [message({ seq: 50, text: "newest", atMs: 50 })] }));
+    const thread = screen.getByTestId("doppel-thread");
+    // A box 100 px per row.
+    Object.defineProperty(thread, "scrollHeight", {
+      configurable: true,
+      get: () => document.querySelectorAll("li[data-kind]").length * 100,
+    });
+    thread.scrollTop = 10;
+    await fireEvent.scroll(thread);
+    await waitFor(() => expect(screen.getByText("older answer")).toBeTruthy());
+    expect(called("doppel_thread_page")).toEqual([{ projectSlug: "p", beforeSeq: 50, limit: 40 }]);
+    // Where the reader was: two rows further down, the same message in view.
+    expect(thread.scrollTop).toBe(210);
+    expect(screen.queryByTestId("doppel-start")).toBeNull();
+    // Again, to the first message.
+    thread.scrollTop = 0;
+    await fireEvent.scroll(thread);
+    await waitFor(() => expect(screen.getByText("the very first")).toBeTruthy());
+    expect(called("doppel_thread_page")).toHaveLength(2);
+    expect(screen.getByTestId("doppel-start").textContent).toBe(
+      "Start of your conversation with doppel",
+    );
+    // At the top of the conversation.
+    expect(
+      screen.getByLabelText("Conversation").firstElementChild?.getAttribute("data-testid"),
+    ).toBe("doppel-start");
+    // Nothing older to ask for.
+    await fireEvent.scroll(thread);
+    expect(called("doppel_thread_page")).toHaveLength(2);
+    // The older rows are in order.
+    const texts = screen.getAllByTestId("doppel-message").map((m) => m.textContent);
+    expect(texts).toEqual(["the very first", "older question", "older answer", "newest"]);
   });
 });
