@@ -283,14 +283,55 @@ it("refuses a negative budget and keeps the saved one", async () => {
   expect(configured()).toEqual([]);
 });
 
-it("warns that Codex reports no cost when a dollar budget is counted on it", async () => {
+it("says Codex costs are estimated from its tokens when a dollar budget is counted on it", async () => {
   preferences.daily_budget_cents = 500;
   preferences.harness = "codex";
   open();
   const budget = await screen.findByTestId("doppel-budget");
-  expect(budget.querySelector('[role="note"]')!.textContent).toContain(
-    "Codex does not report costs",
+  expect(budget.querySelector('[role="note"]')!.textContent).toBe(
+    "Codex does not report costs; raum estimates them from its token counts.",
   );
+});
+
+it("shows every project's last 7 days under the budget, and nothing when it cannot be read", async () => {
+  const week = {
+    sinceMs: 0,
+    days: 7,
+    costMicros: 3_100_000,
+    estimatedMicros: 0,
+    unpricedRuns: 0,
+    looks: 40,
+    emptyLooks: 30,
+    failedRuns: 0,
+    cards: 9,
+    closedByDoppel: 0,
+    investigations: 1,
+    fixesStarted: 0,
+    prsMerged: 0,
+    acted: 5,
+    turnedDown: 0,
+    wrong: 0,
+    inputTokens: 1000,
+    outputTokens: 100,
+  };
+  const answer = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (cmd: string, args) =>
+    cmd === "doppel_week" ? week : answer(cmd, args),
+  );
+  open();
+  const total = await screen.findByTestId("doppel-week-total");
+  expect(total.textContent).toBe("Last 7 days, all projects: $3.10 · 9 cards: 5 acted on");
+  expect(screen.getByTestId("doppel-budget").contains(total)).toBe(true);
+  expect(invoke).toHaveBeenCalledWith("doppel_week", { projectSlug: null });
+  cleanup();
+
+  invoke.mockImplementation(async (cmd: string, args) => {
+    if (cmd === "doppel_week") throw new Error("no service");
+    return answer(cmd, args);
+  });
+  open();
+  await screen.findByTestId("doppel-budget");
+  expect(screen.queryByTestId("doppel-week-total")).toBeNull();
 });
 
 it("warns about Codex too when the project's harness is Codex", async () => {

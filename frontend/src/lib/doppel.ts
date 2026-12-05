@@ -2804,6 +2804,144 @@ export function doppelUsageMeter(view: DoppelView): DoppelUsageMeter | null {
   return { percent: Math.round(Math.min(100, Math.max(0, used))), level };
 }
 
+/** What doppel cost and what came of it over the last 7 days, for one
+ *  project or summed over every visible one (backend `DoppelWeek`,
+ *  `doppel_week`). Counted by code from each project's day tally. */
+export interface DoppelWeek {
+  /** Midnight UTC of the first day counted. */
+  sinceMs: number;
+  /** Days counted: 7, fewer when doppel has not run that long, 0 never. */
+  days: number;
+  /** Reported and estimated runs, and the sessions it started, in
+   *  millionths of a dollar. */
+  costMicros: number;
+  /** How much of `costMicros` is estimated from tokens and list prices. */
+  estimatedMicros: number;
+  /** Runs neither reported nor estimated (not in `costMicros`). */
+  unpricedRuns: number;
+  looks: number;
+  /** Looks that changed nothing. */
+  emptyLooks: number;
+  failedRuns: number;
+  cards: number;
+  closedByDoppel: number;
+  investigations: number;
+  fixesStarted: number;
+  prsMerged: number;
+  /** What doppel reported, by how the developer took it in those days. */
+  acted: number;
+  turnedDown: number;
+  wrong: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** The last 7 days of one project (`projectSlug`), or of every visible one
+ *  (`null`). `null` when it cannot be read. */
+export async function fetchDoppelWeek(projectSlug: string | null): Promise<DoppelWeek | null> {
+  try {
+    return (await invoke<DoppelWeek | null>("doppel_week", { projectSlug })) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const WEEKDAY_NAMES = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+
+const counted = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/** Whether anything at all ran in the week. */
+function weekRan(w: DoppelWeek): boolean {
+  return (
+    w.days > 0 &&
+    (w.looks > 0 ||
+      w.investigations > 0 ||
+      w.failedRuns > 0 ||
+      w.costMicros > 0 ||
+      w.unpricedRuns > 0 ||
+      w.inputTokens + w.outputTokens > 0)
+  );
+}
+
+/** "Last 7 days", "Since Wednesday" or "Today": the days the tally knows
+ *  (UTC days, like the tally). */
+function weekSpan(w: DoppelWeek): string {
+  if (w.days >= 7) return "Last 7 days";
+  if (w.days <= 1) return "Today";
+  return `Since ${WEEKDAY_NAMES[new Date(w.sinceMs).getUTCDay()]}`;
+}
+
+/** "$1.24 (about $0.30 of it estimated)"; "cost not reported" when no run
+ *  was priced at all. */
+function weekCost(w: DoppelWeek): string {
+  if (w.costMicros === 0 && w.unpricedRuns > 0) return "cost not reported";
+  const usd = w.costMicros / 1e6;
+  const notes: string[] = [];
+  if (w.estimatedMicros > 0 && w.estimatedMicros >= w.costMicros) notes.push("estimated");
+  else if (w.estimatedMicros > 0)
+    notes.push(`about ${dollars(w.estimatedMicros / 1e6)} of it estimated`);
+  if (w.unpricedRuns > 0) notes.push(`${counted(w.unpricedRuns, "run", "runs")} not priced`);
+  return notes.length > 0 ? `${dollars(usd)} (${notes.join(", ")})` : dollars(usd);
+}
+
+/** "4 cards: 2 acted on, 1 turned down"; how they were taken alone when no
+ *  card was added in those days; `null` when there is neither. */
+function weekCards(w: DoppelWeek): string | null {
+  const taken = [
+    w.acted > 0 ? `${w.acted} acted on` : null,
+    w.turnedDown > 0 ? `${w.turnedDown} turned down` : null,
+    w.wrong > 0 ? `${w.wrong} marked wrong` : null,
+  ].filter((p): p is string => p !== null);
+  if (w.cards === 0) return taken.length > 0 ? taken.join(", ") : null;
+  const cards = counted(w.cards, "card", "cards");
+  return taken.length > 0 ? `${cards}: ${taken.join(", ")}` : cards;
+}
+
+/** "1 fix started, 1 merged"; "1 fix merged" when none was started in
+ *  those days. */
+function weekFixes(w: DoppelWeek): string | null {
+  if (w.fixesStarted > 0) {
+    const started = `${counted(w.fixesStarted, "fix", "fixes")} started`;
+    return w.prsMerged > 0 ? `${started}, ${w.prsMerged} merged` : started;
+  }
+  return w.prsMerged > 0 ? `${counted(w.prsMerged, "fix", "fixes")} merged` : null;
+}
+
+/**
+ * One project's last 7 days in one line: what doppel cost and what came of
+ * it. `Last 7 days: $1.24 (about $0.30 of it estimated) · 61 looks, 48 found
+ * nothing · 4 cards: 2 acted on, 1 turned down · 1 investigation · 1 fix
+ * started, 1 merged`. Parts that are zero are left out, except the looks.
+ */
+export function doppelWeekLine(w: DoppelWeek): string {
+  if (!weekRan(w)) return "Nothing ran in the last 7 days.";
+  const looks = counted(w.looks, "look", "looks");
+  const parts = [
+    weekCost(w),
+    w.emptyLooks > 0 ? `${looks}, ${w.emptyLooks} found nothing` : looks,
+    weekCards(w),
+    w.investigations > 0 ? counted(w.investigations, "investigation", "investigations") : null,
+    weekFixes(w),
+  ].filter((p): p is string => p !== null);
+  return `${weekSpan(w)}: ${parts.join(" · ")}`;
+}
+
+/** Every project's last 7 days in one short line, under the budget:
+ *  `Last 7 days, all projects: $3.10 · 9 cards: 5 acted on`. */
+export function doppelWeekTotalLine(w: DoppelWeek): string {
+  if (!weekRan(w)) return "Nothing ran in the last 7 days.";
+  const parts = [weekCost(w), weekCards(w)].filter((p): p is string => p !== null);
+  return `${weekSpan(w)}, all projects: ${parts.join(" · ")}`;
+}
+
 /** One-line transparency footer: when it last looked and on what. */
 export function doppelFooter(view: DoppelView, now: number): string {
   if (!view.harness) return "no harness installed";

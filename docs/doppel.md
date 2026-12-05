@@ -1087,8 +1087,13 @@ the window lost focus, or raum quit while you were in it — so coming back
 can be met with a briefing of what doppel raised, what got handled and how
 (a merged pull request, a session, handled elsewhere, dismissed), which pull
 requests merged, what it checked and what it could not see, and what that
-cost. Looks and cost cover at most the last two days (the run history it
-keeps).
+cost. Looks and cost in that briefing cover at most the last two days (the
+run history it keeps).
+
+Settings shows the last 7 days for each project: what doppel cost and what
+came of it (looks, cards and how you took them, investigations, fixes).
+Costs a harness does not report are estimated from its token counts and
+list prices, and marked as estimated.
 
 ## Two tiers
 
@@ -1184,16 +1189,17 @@ doppel shows what it consumes itself under the chat's message box, as a bar
 of how much of its budget is used (the day's dollars, or the plan) next to the
 figure; a click opens Settings → doppel. It counts
 looks and investigations against their daily caps, the tokens those runs used,
-and their cost where the harness reports one (Claude Code and OpenCode do;
-Codex reports tokens only). The numbers come from each harness's own run
-report, not from an estimate.
+and their cost. Claude Code and OpenCode report the cost of each run; Codex
+reports tokens only, so raum estimates its cost from those tokens at list
+price.
 
 Sessions started from doppel — a card's ▶, "Fix in a worktree", or a fix it
 dispatched on its own — are doppel's spending too. At the end of each of their
 turns raum reads the tokens the session has used off its transcript and shows
 the total as "in sessions it started". This works for Claude Code and Codex;
 it needs the harness's session id, which raum learns from the session's first
-prompt. These are token counts only, without a price.
+prompt. Their cost is an estimate from those tokens at list price, for the
+models raum has a price for.
 
 ## Staying out of your way
 
@@ -1218,9 +1224,12 @@ prompt. These are token counts only, without a price.
 
 ## Budget
 
-doppel spends what your harnesses spend, and nobody can tell you yet how
-much that is for your projects. Until there are estimates, watch your usage
-closely for the first days, and set a budget in **Settings → doppel**.
+doppel spends what your harnesses spend, and nobody can tell you in
+advance how much that is for your projects. Watch your usage closely for
+the first days, and set a budget in **Settings → doppel**. Under the budget
+one line says what doppel cost across all projects in the last 7 days and
+how you took its cards; each project's own settings, under doppel, have
+the same for that project under **Last 7 days**.
 
 Under **Backend** you pick the harness doppel runs on (Claude Code, Codex,
 OpenCode, or the same one the project uses; `harness` in `config.toml`). How

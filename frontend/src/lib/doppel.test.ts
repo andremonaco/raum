@@ -107,6 +107,9 @@ import {
   doppelDutyLine,
   doppelDutySettle,
   doppelOwedGroups,
+  doppelWeekLine,
+  doppelWeekTotalLine,
+  fetchDoppelWeek,
 } from "./doppel";
 import {
   NOW,
@@ -114,6 +117,7 @@ import {
   doppelHydrationFixture as hydration,
   doppelItem as item,
   doppelViewFixture as view,
+  doppelWeekFixture as week,
 } from "./doppel.testkit";
 
 const spawns = (): { detail: Record<string, unknown>[]; stop: () => void } => {
@@ -2314,5 +2318,98 @@ describe("duties (plan 40)", () => {
     });
     invoke.mockRejectedValueOnce("doppel no longer has that.");
     await expect(doppelDutySettle("p", "d1", "done")).rejects.toBe("doppel no longer has that.");
+  });
+});
+
+describe("the last 7 days (plan 20)", () => {
+  /** Wednesday 2 Dec 2026, midnight UTC. */
+  const WEDNESDAY = Date.UTC(2026, 11, 2);
+
+  it("doppelWeekLine says cost, estimate, looks and what came of them", () => {
+    const w = week({
+      costMicros: 1_240_000,
+      estimatedMicros: 300_000,
+      looks: 61,
+      emptyLooks: 48,
+      cards: 4,
+      acted: 2,
+      turnedDown: 1,
+      investigations: 1,
+      fixesStarted: 1,
+      prsMerged: 1,
+    });
+    expect(doppelWeekLine(w)).toBe(
+      "Last 7 days: $1.24 (about $0.30 of it estimated) · 61 looks, 48 found nothing · " +
+        "4 cards: 2 acted on, 1 turned down · 1 investigation · 1 fix started, 1 merged",
+    );
+    // Everything estimated, a run that could not be priced, plurals.
+    expect(
+      doppelWeekLine(
+        week({
+          costMicros: 500_000,
+          estimatedMicros: 500_000,
+          unpricedRuns: 2,
+          looks: 1,
+          cards: 2,
+          wrong: 1,
+          investigations: 2,
+          fixesStarted: 2,
+        }),
+      ),
+    ).toBe(
+      "Last 7 days: $0.50 (estimated, 2 runs not priced) · 1 look · 2 cards: 1 marked wrong · " +
+        "2 investigations · 2 fixes started",
+    );
+  });
+
+  it("doppelWeekLine leaves out parts that are zero but keeps looks", () => {
+    expect(doppelWeekLine(week({ costMicros: 20_000, investigations: 1 }))).toBe(
+      "Last 7 days: $0.02 · 0 looks · 1 investigation",
+    );
+    // How cards were taken without a card added in those days; a merge alone.
+    expect(doppelWeekLine(week({ costMicros: 10_000, looks: 3, acted: 1, prsMerged: 1 }))).toBe(
+      "Last 7 days: $0.01 · 3 looks · 1 acted on · 1 fix merged",
+    );
+  });
+
+  it("doppelWeekLine says Since <day> when fewer than 7 days are known", () => {
+    expect(
+      doppelWeekLine(week({ sinceMs: WEDNESDAY, days: 3, costMicros: 90_000, looks: 5 })),
+    ).toBe("Since Wednesday: $0.09 · 5 looks");
+    expect(
+      doppelWeekLine(week({ sinceMs: WEDNESDAY, days: 1, costMicros: 90_000, looks: 5 })),
+    ).toBe("Today: $0.09 · 5 looks");
+  });
+
+  it("doppelWeekLine says cost not reported when nothing was priced", () => {
+    expect(doppelWeekLine(week({ unpricedRuns: 4, looks: 4, emptyLooks: 4 }))).toBe(
+      "Last 7 days: cost not reported · 4 looks, 4 found nothing",
+    );
+  });
+
+  it("doppelWeekLine says nothing ran", () => {
+    expect(doppelWeekLine(week())).toBe("Nothing ran in the last 7 days.");
+    // A tally that knows no day: nothing ran, whatever else is counted.
+    expect(doppelWeekLine(week({ days: 0, acted: 2 }))).toBe("Nothing ran in the last 7 days.");
+    expect(doppelWeekTotalLine(week({ days: 0 }))).toBe("Nothing ran in the last 7 days.");
+  });
+
+  it("doppelWeekTotalLine says what all projects cost and how their cards were taken", () => {
+    expect(
+      doppelWeekTotalLine(week({ costMicros: 3_100_000, looks: 90, cards: 9, acted: 5 })),
+    ).toBe("Last 7 days, all projects: $3.10 · 9 cards: 5 acted on");
+    expect(
+      doppelWeekTotalLine(week({ sinceMs: WEDNESDAY, days: 2, unpricedRuns: 1, looks: 1 })),
+    ).toBe("Since Wednesday, all projects: cost not reported");
+  });
+
+  it("fetchDoppelWeek asks for one project or all, and is null when it cannot be read", async () => {
+    invoke.mockImplementation(async () => week({ looks: 2 }));
+    expect((await fetchDoppelWeek("p"))?.looks).toBe(2);
+    expect(invoke).toHaveBeenLastCalledWith("doppel_week", { projectSlug: "p" });
+    await fetchDoppelWeek(null);
+    expect(invoke).toHaveBeenLastCalledWith("doppel_week", { projectSlug: null });
+    invoke.mockRejectedValueOnce("no service");
+    expect(await fetchDoppelWeek("p")).toBeNull();
   });
 });

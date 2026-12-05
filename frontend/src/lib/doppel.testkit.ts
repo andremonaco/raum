@@ -5,6 +5,7 @@ import type {
   DoppelHydration,
   DoppelItem,
   DoppelView,
+  DoppelWeek,
 } from "./doppel";
 
 export const NOW = 1_800_000_000_000;
@@ -95,5 +96,28 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
     heartbeatMinutes: 30,
     ideasDays: 7,
   },
+  ...over,
+});
+
+/** A week in which nothing ran; tests set what they count. */
+export const doppelWeekFixture = (over: Partial<DoppelWeek> = {}): DoppelWeek => ({
+  sinceMs: 0,
+  days: 7,
+  costMicros: 0,
+  estimatedMicros: 0,
+  unpricedRuns: 0,
+  looks: 0,
+  emptyLooks: 0,
+  failedRuns: 0,
+  cards: 0,
+  closedByDoppel: 0,
+  investigations: 0,
+  fixesStarted: 0,
+  prsMerged: 0,
+  acted: 0,
+  turnedDown: 0,
+  wrong: 0,
+  inputTokens: 0,
+  outputTokens: 0,
   ...over,
 });

@@ -30,6 +30,7 @@ import { HARNESS_ICONS } from "../icons";
 import { Button } from "../ui/button";
 import { Select, type SelectOption } from "../ui/select";
 import { DoppelProjectsPanel } from "./doppel-project";
+import { DoppelWeekTotal } from "./doppel-week";
 import { SettingsPanel, ToggleRow } from "./shared";
 
 type Backend = AgentKind | "auto";
@@ -209,11 +210,12 @@ export const DoppelSection: Component = () => {
                     <Show when={(cfg().harness ?? runningOn()) === "codex"}>
                       <div class="settings-row">
                         <p class="settings-description text-foreground" role="note">
-                          Codex does not report costs, so a daily budget cannot be counted on it.
+                          Codex does not report costs; raum estimates them from its token counts.
                         </p>
                       </div>
                     </Show>
                   </Show>
+                  <DoppelWeekTotal />
                 </div>
               </SettingsPanel>
               <DoppelProjectsPanel />
