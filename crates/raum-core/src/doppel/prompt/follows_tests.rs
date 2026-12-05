@@ -1,6 +1,7 @@
 //! What a look and a chat turn are told about what doppel follows (plan 40,
-//! P4.3): finished turns by their entry, with where they left their work;
-//! turns earlier looks never judged; the `verify` op; what is owed.
+//! P4.3): finished turns by their id under "To decide", with where they
+//! left their work; turns earlier looks never judged; the `verify` op; what
+//! is owed.
 
 use super::*;
 use crate::doppel::duty::Revision;
@@ -43,7 +44,7 @@ fn finished(seq: u64, text: &str, revision: Option<Revision>) -> JournalEntry {
 }
 
 #[test]
-fn render_journal_numbers_finished_turns() {
+fn finished_turns_are_listed_by_id_with_where_they_left_their_work() {
     let head = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0".to_string();
     let entries = [
         finished(
@@ -75,27 +76,31 @@ fn render_journal_numbers_finished_turns() {
         ),
         finished(44, "Outside git.", None),
     ];
-    let mut p = String::new();
-    render_journal(&mut p, &entries);
+    let ledger = Ledger::default();
+    let p = build_prompt(&ctx(&ledger, &entries));
     assert!(
         p.contains(
-            "- session raum-claude-1 (entry 41, on main at a1b2c3d) — agent finished; its final \
-             message:\n  I did not run cargo test.\n"
+            "[j41] just now — session raum-claude-1 (on main at a1b2c3d) — agent finished; its \
+             final message:\n  I did not run cargo test.\n"
         ),
         "{p}"
     );
     assert!(
         p.contains(
-            "- session raum-claude-1 (entry 42, on feat/x at a1b2c3d, with uncommitted changes) \
-             — agent finished;"
+            "[j42] just now — session raum-claude-1 (on feat/x at a1b2c3d, with uncommitted \
+             changes) — agent finished;"
         ),
         "{p}"
     );
     assert!(
-        p.contains("(entry 43, at a1b2c3d) — agent finished;"),
+        p.contains("[j43] just now — session raum-claude-1 (at a1b2c3d) — agent finished;"),
         "{p}"
     );
-    assert!(p.contains("(entry 44) — agent finished;"), "{p}");
+    assert!(
+        p.contains("[j44] just now — session raum-claude-1 — agent finished;"),
+        "{p}"
+    );
+    assert!(!p.contains("(entry "), "{p}");
 }
 
 #[test]
@@ -109,12 +114,20 @@ fn verify_op_in_schema() {
     let p = build_prompt(&ctx(&ledger, &[]));
     assert!(
         p.contains(
-            "- `verify` — for each finished agent turn above that changed code, say whether the \
-             checks for that change were run."
+            "- `verify` — for each finished agent turn under \"To decide\" that changed code, say \
+             whether the checks for that change were run."
         ),
         "{p}"
     );
-    assert!(p.contains("for a check you reported with `verify`: doppel follows it up itself.\n"));
+    assert!(p.contains(
+        "A turn whose checks you report this way is `followed`, or `done` when every check \
+         passed.\n"
+    ));
+    let schema = crate::doppel::look::look_schema(&[], false, false);
+    let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(ops.iter().any(|o| o == "verify"));
 }
 
 #[test]
@@ -124,15 +137,15 @@ fn unjudged_turns_come_before_the_new_entries() {
     let unjudged = [finished(41, "An old turn nobody judged.", None)];
     let mut c = ctx(&ledger, &journal);
     let p = build_prompt(&c);
-    assert!(!p.contains("# Finished turns not judged yet"));
+    assert!(!p.contains("not judged yet"));
     c.follows.unjudged = &unjudged;
     let p = build_prompt(&c);
+    let heading = p.find("# To decide").expect("the section");
     let old = p
-        .find("# Finished turns not judged yet")
-        .expect("the section");
-    let entry = p.find("(entry 41)").expect("the old turn");
-    let new = p.find("# What happened since your last look").unwrap();
-    assert!(old < entry && entry < new && new < p.find("(entry 50)").unwrap());
+        .find("[j41] just now (earlier, not judged yet) — session raum-claude-1")
+        .expect("the old turn");
+    let new = p.find("[j50] just now — session").expect("the new turn");
+    assert!(heading < old && old < new, "{p}");
 }
 
 #[test]
@@ -144,10 +157,20 @@ fn followed_checks_reach_a_look_and_what_is_owed_a_chat_answer() {
     assert!(!p.contains("already follows"), "nothing followed: no line");
     c.follows.owed = &owed;
     let look = build_prompt(&c);
-    assert!(look.contains(
-        "A session at rest covers nothing.\nChecks and fixes doppel already follows are not new \
-         items.\n- doppel: cargo test not confirmed on main at a1b2c3d (since 3h)\n2. Never add"
-    ));
+    assert!(
+        look.contains(
+            "- add what a session under \"Sessions working now\" covers, or what doppel \
+             already follows;\n"
+        ),
+        "{look}"
+    );
+    assert!(
+        look.contains(
+            "nobody told you.\nChecks and fixes doppel already follows (not new cards):\n- \
+             doppel: cargo test not confirmed on main at a1b2c3d (since 3h)\n"
+        ),
+        "{look}"
+    );
     assert!(!look.contains("# What is owed in this project"));
     // A chat answer gets every duty under its own heading, before the job.
     let chat = crate::doppel::chat_prompt::build_chat_prompt(
@@ -175,5 +198,5 @@ fn followed_checks_reach_a_look_and_what_is_owed_a_chat_answer() {
         owed_at < chat.find("\n# Your job\n").unwrap(),
         "before the job"
     );
-    assert!(!chat.contains("already follows are not new items"));
+    assert!(!chat.contains("already follows (not new cards)"));
 }

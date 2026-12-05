@@ -46,8 +46,8 @@ use raum_core::doppel::chat_prompt::{
 use raum_core::doppel::prompt::MAX_PROMPT_CHARS;
 use raum_core::doppel::{
     ActiveSession, ApplyReport, DoppelOps, HeadlessMode, HeadlessOutput, JournalEntry, JournalKind,
-    Ledger, LedgerLimits, ObserverContext, ReplyCertainty, RunUsage, SYSTEM_PROMPT, ThreadMessage,
-    ThreadRole, build_prompt, headless_spec, ops_schema, probable_reply_to, redact_text,
+    Ledger, LedgerLimits, ObserverContext, ReplyCertainty, RunUsage, ThreadMessage, ThreadRole,
+    build_prompt, headless_spec, look_system_prompt, ops_schema, probable_reply_to, redact_text,
 };
 use raum_core::harness::ModelOverride;
 use serde::Deserialize;
@@ -354,7 +354,7 @@ fn render(case: &ReplayCase, root: &Path) -> Rendered {
         };
     }
     Rendered {
-        system: SYSTEM_PROMPT.to_string(),
+        system: look_system_prompt(),
         prompt: render_look(case, &case.journal, &case.urgent_journal, root),
         schema: serde_json::to_string_pretty(&ops_schema()).expect("the schema serialises"),
         next_prompt: case
@@ -520,6 +520,12 @@ fn reroot(text: &str, root: &Path) -> String {
     text.replace(ROOT_MARK, &root.to_string_lossy())
 }
 
+/// A chat case's ingestion has a system prompt of its own; every look
+/// shares one.
+fn case_has_own_system(r: &Rendered) -> bool {
+    r.system == INGEST_SYSTEM_PROMPT
+}
+
 fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io::Result<()> {
     assert_ne!(
         name, BASELINE,
@@ -528,10 +534,10 @@ fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io:
     let dir = snapshots_dir().join(name);
     std::fs::create_dir_all(&dir)?;
     // A chat case's ingestion has a system prompt of its own.
-    if r.system == SYSTEM_PROMPT {
-        std::fs::write(dir.join("system.txt"), &r.system)?;
-    } else {
+    if case_has_own_system(r) {
         std::fs::write(dir.join(format!("{case}.system.txt")), &r.system)?;
+    } else {
+        std::fs::write(dir.join("system.txt"), &r.system)?;
     }
     std::fs::write(
         dir.join(format!("{case}.prompt.txt")),
