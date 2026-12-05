@@ -531,6 +531,7 @@ mod tests {
         let case = &staged.case;
         let grounds = Grounds::new("", &case.files);
         let answer = DoppelOps {
+            dispositions: Default::default(),
             reply: Some("Done — added canary-7q as asked.".into()),
             ops: Vec::new(),
         };

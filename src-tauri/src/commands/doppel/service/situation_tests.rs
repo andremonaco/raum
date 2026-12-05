@@ -45,7 +45,10 @@ fn applying(selection: Option<Selection>, shown: Vec<String>) -> Applying {
 
 fn answer(ops: Vec<DoppelOp>) -> Result<HeadlessOutput, String> {
     Ok(HeadlessOutput {
-        ops: DoppelOps { reply: None, ops },
+        ops: DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
         usage: RunUsage::default(),
     })
 }

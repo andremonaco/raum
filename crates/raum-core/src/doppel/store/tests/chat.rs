@@ -1080,8 +1080,8 @@ fn ingest_and_commit(
         about: None,
     };
     let ops = crate::doppel::model::DoppelOps {
-        reply: None,
         ops: vec![op],
+        ..crate::doppel::model::DoppelOps::default()
     };
     let mut result = effects_from_ingest(&ops, &facts, 1_000);
     let mut ledger = store.load_ledger("p");

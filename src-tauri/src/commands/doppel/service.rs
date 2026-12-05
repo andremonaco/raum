@@ -4464,8 +4464,8 @@ fn take_invented_adds(
     let mut kept = Vec::with_capacity(ops.ops.len());
     for op in std::mem::take(&mut ops.ops) {
         let mut one = DoppelOps {
-            reply: None,
             ops: vec![op.clone()],
+            ..DoppelOps::default()
         };
         if raum_core::doppel::verify_evidence(&mut one, &lines) > 0 {
             dropped.push(op);
@@ -6254,6 +6254,7 @@ mod tests {
             ..DoppelOp::default()
         };
         let mut look = DoppelOps {
+            dispositions: Default::default(),
             reply: None,
             ops: vec![add(Some(WATCH_IDEAS)), add(None)],
         };

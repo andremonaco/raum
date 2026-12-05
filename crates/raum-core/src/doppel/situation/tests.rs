@@ -1801,7 +1801,10 @@ fn focus_op(note: &str, kind: &str, evidence: &[&str]) -> DoppelOp {
 }
 
 fn answer(ops: Vec<DoppelOp>) -> DoppelOps {
-    DoppelOps { reply: None, ops }
+    DoppelOps {
+        ops,
+        ..DoppelOps::default()
+    }
 }
 
 /// Two typed prompts on two days and a commit.

@@ -292,6 +292,7 @@ mod tests {
 
     fn focus_answer(note: &str) -> DoppelOps {
         DoppelOps {
+            dispositions: Default::default(),
             reply: None,
             ops: vec![DoppelOp {
                 op: "focus".into(),

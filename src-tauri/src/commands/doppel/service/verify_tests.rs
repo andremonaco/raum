@@ -74,7 +74,10 @@ fn skipped(id: String) -> DoppelOp {
 
 fn answered(ops: Vec<DoppelOp>) -> Result<HeadlessOutput, String> {
     Ok(HeadlessOutput {
-        ops: DoppelOps { reply: None, ops },
+        ops: DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
         usage: RunUsage::default(),
     })
 }
@@ -98,6 +101,7 @@ fn apply(
 #[test]
 fn take_verify_ops_leaves_the_rest() {
     let mut ops = DoppelOps {
+        dispositions: Default::default(),
         reply: None,
         ops: vec![
             DoppelOp {

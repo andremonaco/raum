@@ -998,6 +998,11 @@ pub struct DoppelOp {
     /// developer named, as `YYYY-MM-DD`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// For a look's `add`: the ids under "To decide" this card comes from
+    /// (`j41`). Code derives `sources` and `watch` from them
+    /// ([`crate::doppel::look::fill_from_inputs`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1006,6 +1011,11 @@ pub struct DoppelOps {
     /// What doppel says in the thread. Only used when the user wrote to it.
     pub reply: Option<String>,
     pub ops: Vec<DoppelOp>,
+    /// A look's decision for every id under "To decide" (`j41` →
+    /// `new_card`), checked by [`crate::doppel::look::check_dispositions`].
+    /// Empty on every other run and on answers from before decisions.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub dispositions: std::collections::BTreeMap<String, String>,
 }
 
 /// The five kinds of work doppel does, none privileged. A focus, a selection
