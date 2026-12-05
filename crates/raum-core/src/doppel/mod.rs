@@ -51,6 +51,7 @@ pub mod select;
 pub mod situation;
 pub mod sources;
 pub mod store;
+pub mod tally;
 pub mod tempo;
 pub mod trust;
 pub mod understanding;

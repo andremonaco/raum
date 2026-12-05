@@ -1577,8 +1577,18 @@ impl Ledger {
         true
     }
 
+    /// Keep `run` in the history and book it into its day. The first run
+    /// booked into a ledger that has no tally yet books the runs the
+    /// history still keeps first, so the week after the upgrade does not
+    /// start empty.
     pub fn record_run(&mut self, run: RunRecord) {
         self.clamp_future_runs(run.at_ms);
+        if self.days.is_empty() {
+            for kept in &self.runs {
+                crate::doppel::tally::book(&mut self.days, kept);
+            }
+        }
+        crate::doppel::tally::book(&mut self.days, &run);
         let cutoff = run.at_ms.saturating_sub(RUN_HISTORY_MS);
         self.runs.push(run);
         self.runs.retain(|r| r.at_ms >= cutoff);
@@ -1789,6 +1799,44 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_run_backfills_the_kept_runs_once() {
+        use crate::doppel::tally::DAY_MS;
+        let now = 50 * DAY_MS + 1_000;
+        // A ledger from before the tally: two days of history, no days.
+        let mut ledger = Ledger {
+            runs: vec![
+                RunRecord {
+                    at_ms: now - DAY_MS,
+                    cost_usd: Some(0.25),
+                    ..RunRecord::default()
+                },
+                RunRecord {
+                    at_ms: now - 10,
+                    ..RunRecord::default()
+                },
+            ],
+            ..Ledger::default()
+        };
+        ledger.record_run(RunRecord {
+            at_ms: now,
+            ..RunRecord::default()
+        });
+        let today = now / DAY_MS;
+        assert_eq!(ledger.days[&(today - 1)].looks, 1);
+        assert_eq!(ledger.days[&(today - 1)].cost_micros, 250_000);
+        assert_eq!(ledger.days[&today].looks, 2);
+        // The next run books itself only: the kept runs are not counted
+        // again.
+        ledger.record_run(RunRecord {
+            at_ms: now + 5,
+            ..RunRecord::default()
+        });
+        assert_eq!(ledger.days[&(today - 1)].looks, 1);
+        assert_eq!(ledger.days[&today].looks, 3);
+        assert_eq!(ledger.runs.len(), 4);
+    }
 
     fn add(title: &str) -> DoppelOp {
         DoppelOp {

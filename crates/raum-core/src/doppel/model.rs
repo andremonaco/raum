@@ -777,6 +777,11 @@ pub struct RunRecord {
     /// Reported by the harness when it knows (Claude Code does).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Estimated from tokens and list prices when the harness reported no
+    /// cost ([`super::headless::RunUsage::estimate`]). `None` when it did,
+    /// or the model has no price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
     /// Prompt tokens (cached and uncached) and output tokens of the run.
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -819,6 +824,11 @@ pub struct Ledger {
     pub unjudged_turns: std::collections::BTreeMap<u64, u64>,
     /// Newest last. Trimmed to [`crate::doppel::ledger::MAX_RUN_HISTORY`].
     pub runs: Vec<RunRecord>,
+    /// Every run counted by day (UTC day number), kept for
+    /// [`crate::doppel::tally::KEEP_DAYS`]: what a week of runs cost and
+    /// did, after the run history above is gone.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub days: std::collections::BTreeMap<u64, crate::doppel::tally::RunDay>,
     /// Standing instructions for this project.
     pub rules: Vec<Rule>,
     /// Last report per fact key (see [`FactState`]).
