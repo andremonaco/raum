@@ -7,12 +7,18 @@
 //! A look goes through its gates here: the cap on looks started this way
 //! (`select::elective_cap`), the pace, the project's look gap and share of
 //! the budget, no session working there, and no other such look in flight
-//! anywhere. A duty's model step comes back with its duty id untouched;
-//! plan 60's P6.0 adds its gate and its start in [`start`].
+//! anywhere. A duty's model step (plan 60) comes back with its duty id
+//! untouched and goes through its own gate (`duties::work::check_step`:
+//! the same budget, the kind's caps); at most one step runs across the
+//! app. A step that must wait says until when on its duty, and the walk
+//! goes on to the next entry.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::duty::work;
+use raum_core::doppel::duty::{Budget, Duty};
 use raum_core::doppel::select::{
     self, LookCheck, ProjectRanking, SelectInput, elective_cap, look_allowed, pick_order,
 };
@@ -21,8 +27,9 @@ use raum_core::doppel::{Ledger, Pace, Rung, Selection, budget_share};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info};
 
+use super::duties::work::{AppStepEnv, ProjectBudget, StepCheck, check_step, start_step};
 use super::service::{
-    self, DoppelService, Trigger, is_look, observer_harness, project_session_working, runs_today,
+    self, DoppelService, Trigger, is_look, observer_harness_in, project_session_working, runs_today,
 };
 use super::watch;
 use crate::state::AppHandleState;
@@ -33,16 +40,22 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// of it. Called after each beat; returns once it started (or did not
 /// start) something, not when that finished.
 pub(super) async fn pick_and_start<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) {
-    // At most one look started this way is in flight across the app.
-    if svc.elective_in_flight() {
+    // At most one look started this way, and one paid duty step, is in
+    // flight across the app.
+    if svc.elective_in_flight() && svc.duty_step_in_flight() {
         return;
     }
     let (s, handle) = (svc.clone(), app.clone());
-    let picked = tauri::async_runtime::spawn_blocking(move || pick(&s, &handle))
-        .await
-        .ok()
-        .flatten();
-    if let Some((slug, selection)) = picked {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let state: tauri::State<'_, AppHandleState> = handle.state();
+        pick_in(&s, &state, service::now_ms())
+    })
+    .await
+    .unwrap_or_default();
+    for slug in &picked.changed {
+        super::notify(app, slug);
+    }
+    if let Some((slug, selection)) = picked.chosen {
         start(svc, app, slug, selection);
     }
 }
@@ -68,10 +81,11 @@ fn start<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>, slug: String, sele
                 drop(guard);
             });
         }
-        // Plan 60's P6.0: load this duty by its id, run its step gate and
-        // start its step. Until then a duty never passes the walk's gate.
-        Action::DutyStep { duty_id } => {
-            debug!(project = %slug, duty = %duty_id, "doppel: duty steps start with plan 60");
+        // Its gate passed in the walk; the step takes the app's one paid
+        // step, or does not start when another took it meanwhile.
+        Action::DutyStep { .. } => {
+            let env = AppStepEnv { app: app.clone() };
+            let _ = start_step(svc, &env, slug, selection);
         }
     }
 }
@@ -144,24 +158,44 @@ fn walk(
 }
 
 /// One project's ranking (`select::rank_work`): signals from its built-in
-/// watches (none from a muted one), its situation, and its duties. Also
-/// what the project's settings show as next (`super::picture`).
+/// watches (none from a muted one, none a live duty already follows), its
+/// situation, and its duties' steps (`work::candidates`). Also what the
+/// project's settings show as next (`super::picture`). `duties`: the
+/// project's duties; only the live ones count.
 pub(super) fn rank(
     ledger: &Ledger,
     cfg: &DoppelConfig,
-    live_duties: &[String],
+    duties: &[Duty],
     now_ms: u64,
     offset_min: i32,
 ) -> Vec<Selection> {
+    let live: Vec<Duty> = duties
+        .iter()
+        .filter(|d| d.state.is_live())
+        .cloned()
+        .collect();
     let muted = |w: &str| ledger.is_muted(w) || cfg.is_muted(w);
-    // What an open duty follows is plan 60's `work::covers`; none yet.
-    let signals = select::signals_from_ledger(ledger, muted, |_| false);
+    let followed = |key: &str| {
+        let text = ledger.facts.get(key).map_or("", |f| f.summary.as_str());
+        work::followed_by(&live, key, text).is_some()
+    };
+    let signals = select::signals_from_ledger(ledger, muted, followed);
+    let subjects: Vec<String> = live.iter().map(|d| d.subject.clone()).collect();
+    // A step of a kind whose source is muted waits with its watch.
+    let candidates: Vec<select::Candidate> = work::candidates(&live, &ledger.situation, now_ms)
+        .into_iter()
+        .filter(|c| {
+            live.iter()
+                .find(|d| d.id == c.duty_id)
+                .and_then(|d| work::spec(d.kind))
+                .is_some_and(|spec| !muted(spec.source))
+        })
+        .collect();
     select::rank_work(&SelectInput {
         now_ms,
         utc_offset_minutes: offset_min,
-        // Duty candidates come from plan 60's `work::candidates` (P6.0).
-        duties: &[],
-        live_duty_subjects: live_duties,
+        duties: &candidates,
+        live_duty_subjects: &subjects,
         situation: &ledger.situation,
         signals: &signals,
         owner_focus_gap_ms: ledger.tempo(now_ms).elective_gap_ms(),
@@ -178,14 +212,22 @@ pub(super) fn understood_only(ranked: Vec<Selection>, ready: bool) -> Vec<Select
     ranked.into_iter().filter(|s| s.rung == Rung::Due).collect()
 }
 
-/// Rank every project and choose the one entry to start, if any.
-fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, Selection)> {
-    let projects = svc.active_projects(app);
+/// What one pick chose, and the projects where a duty step that must wait
+/// said until when on its duty.
+#[derive(Debug, Default)]
+pub(super) struct Picked {
+    pub chosen: Option<(String, Selection)>,
+    pub changed: Vec<String>,
+}
+
+/// Rank every project and choose the one entry to start, if any. A duty
+/// step that must wait is written onto its duty here
+/// (`duties::work::check_step`).
+pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> Picked {
+    let projects = DoppelService::active_projects_in(state);
     if projects.is_empty() {
-        return None;
+        return Picked::default();
     }
-    let state: tauri::State<'_, AppHandleState> = app.state();
-    let now = service::now_ms();
     let ledgers: Vec<(String, DoppelConfig, Ledger)> = projects
         .into_iter()
         .map(|(slug, _, cfg)| {
@@ -199,13 +241,13 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
         .iter()
         .map(|(slug, cfg, ledger)| {
             understood_only(
-                rank(ledger, cfg, &svc.live_duty_subjects(slug), now, offset_min),
+                rank(ledger, cfg, &svc.live_duties(slug), now, offset_min),
                 ledger.understanding.ready(),
             )
         })
         .collect();
     if ranked.iter().all(Vec::is_empty) {
-        return None;
+        return Picked::default();
     }
     let order = pick_order(
         &ledgers
@@ -233,15 +275,15 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
         .and_then(|store| store.read_sessions().ok())
         .map(|s| s.sessions)
         .unwrap_or_default();
-    let weights = svc.weights(&state, now);
+    let weights = svc.weights(state, now);
     // Read once per project, and only for projects the walk reaches.
-    let mut gates: HashMap<String, ProjectGate> = HashMap::new();
-    let mut gate_of = |slug: &str| -> Option<ProjectGate> {
-        if let Some(gate) = gates.get(slug) {
+    let gates: RefCell<HashMap<String, ProjectGate>> = RefCell::new(HashMap::new());
+    let gate_of = |slug: &str| -> Option<ProjectGate> {
+        if let Some(gate) = gates.borrow().get(slug) {
             return Some(*gate);
         }
         let (_, cfg, ledger) = ledgers.iter().find(|(s, _, _)| s == slug)?;
-        let observer = observer_harness(app, slug, cfg);
+        let observer = observer_harness_in(state, slug, cfg);
         let working = {
             let agents = state
                 .agents
@@ -258,8 +300,8 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
                 .map_or(0, |r| r.at_ms),
             look_gap_ms: ledger.tempo(now).look_gap_ms(),
             backing_off: svc.backing_off(cfg, observer),
-            budget_spent: svc.budget_spent(&state, cfg),
-            pace: svc.pace(&state, cfg, observer),
+            budget_spent: svc.budget_spent(state, cfg),
+            pace: svc.pace(state, cfg, observer),
             looks_today: runs_today(ledger, false),
             share: budget_share(cfg.daily_run_cap, ledger.budget_weight(now), &weights, 3),
             elective_24h,
@@ -267,15 +309,50 @@ fn pick<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) -> Option<(String, 
             session_working: working,
             running: svc.is_running(slug),
         };
-        gates.insert(slug.to_string(), gate);
+        gates.borrow_mut().insert(slug.to_string(), gate);
         Some(gate)
     };
-    walk(
+    let looks_free = !svc.elective_in_flight();
+    let mut changed: Vec<String> = Vec::new();
+    let chosen = walk(
         order,
-        |slug, selection| gate_of(slug).is_some_and(|g| look_gate(&g, selection, now)),
-        // Plan 60's P6.0 puts its `step_gate` here.
-        |_, _, _| false,
-    )
+        |slug, selection| {
+            looks_free && gate_of(slug).is_some_and(|g| look_gate(&g, selection, now))
+        },
+        |slug, duty_id, _| {
+            let Some(gate) = gate_of(slug) else {
+                return false;
+            };
+            let Some((_, cfg, ledger)) = ledgers.iter().find(|(s, _, _)| s == slug) else {
+                return false;
+            };
+            let project = ProjectBudget {
+                budget: Budget {
+                    spent: gate.budget_spent,
+                    pace: gate.pace,
+                    frees_at_ms: if gate.budget_spent {
+                        svc.budget_frees_at(state, cfg)
+                    } else {
+                        None
+                    },
+                },
+                backing_off: gate.backing_off,
+                session_working: gate.session_working,
+                look_running: gate.running,
+                look_runs_today: u32::try_from(gate.looks_today).unwrap_or(u32::MAX),
+                look_share: gate.share,
+            };
+            match check_step(svc, slug, ledger, cfg, duty_id, &project, now) {
+                StepCheck::Go => true,
+                StepCheck::Written => {
+                    changed.push(slug.to_string());
+                    false
+                }
+                StepCheck::Skip => false,
+            }
+        },
+    );
+    Picked { chosen, changed }
 }
 
 #[cfg(test)]
@@ -410,8 +487,8 @@ mod tests {
         );
         assert_eq!(chosen.1.subject, "duty:d1");
         assert_eq!(stepped, [("alpha".to_string(), "d1".to_string())]);
-        // While duty steps cannot start (until plan 60), the look behind it
-        // is picked instead.
+        // A step that may not start now (its gate, or another step in
+        // flight) gives way to the look behind it.
         let chosen = walk(order, |_, _| true, |_, _, _| false).unwrap();
         assert_eq!(chosen.0, "beta");
         assert_eq!(chosen.1.action, Action::Look);

@@ -1325,8 +1325,10 @@ async fn replay_pipeline_runs_on_canned_answers() {
     assert_eq!(lines.lines().count(), DRY_CASES.len());
 }
 
-/// P5.5's arm: the chat case read the way production reads a message.
-const INGEST_ARM: &str = "P5.5";
+/// The newest ingest arm: the chat case read the way production reads a
+/// message (P5.5's, re-rendered at P6.0 when the watch list gained `tidy`
+/// and `logs`).
+const INGEST_ARM: &str = "P6.0";
 
 #[tokio::test]
 async fn the_replay_chat_arm_renders_through_the_ingest_path() {
@@ -1351,7 +1353,8 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
             assert!(!r.prompt.contains(secret), "{name}");
         }
         // The committed snapshot holds the same.
-        let snap = read_snapshot(INGEST_ARM, &staged.case, &staged.root).expect("P5.5 snapshot");
+        let snap = read_snapshot(INGEST_ARM, &staged.case, &staged.root)
+            .expect("the ingest arm's snapshot");
         assert_eq!(snap, r, "{name}");
     }
     // A menu reply is explicit and carries its card; a message with no

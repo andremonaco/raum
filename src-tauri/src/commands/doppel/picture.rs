@@ -80,7 +80,7 @@ pub struct LastSelection {
 pub(super) fn situation_view(
     ledger: &Ledger,
     cfg: &DoppelConfig,
-    live_duties: &[String],
+    duties: &[Duty],
     now_ms: u64,
     offset_min: i32,
 ) -> SituationView {
@@ -92,7 +92,7 @@ pub(super) fn situation_view(
         outside: situation.inventory.outside.filter(|o| o.people > 0),
         blind: situation.inventory.blind.clone(),
         next: pick::understood_only(
-            pick::rank(ledger, cfg, live_duties, now_ms, offset_min),
+            pick::rank(ledger, cfg, duties, now_ms, offset_min),
             ledger.understanding.ready(),
         )
         .into_iter()
@@ -137,11 +137,6 @@ fn picture(
     now: u64,
     offset_min: i32,
 ) -> ProjectPicture {
-    let live_subjects: Vec<String> = duties
-        .iter()
-        .filter(|d| d.state.is_live())
-        .map(|d| d.subject.clone())
-        .collect();
     let mut owed: Vec<&Duty> = duties.iter().filter(|d| d.state.is_live()).collect();
     owed.sort_by(|a, b| {
         (a.next_actor != Actor::Developer)
@@ -182,7 +177,7 @@ fn picture(
         settled: settled.into_iter().map(view_of).collect(),
         checked_at_ms: ledger.checked_at_ms.clone(),
         blind: ledger.blind.clone(),
-        situation: situation_view(ledger, cfg, &live_subjects, now, offset_min),
+        situation: situation_view(ledger, cfg, duties, now, offset_min),
     }
 }
 
@@ -233,6 +228,26 @@ pub fn doppel_duty_settle<R: Runtime>(
     settle(svc.store(), &project_slug, &duty_id, &how, now_ms())?;
     super::notify(&app, &project_slug);
     Ok(())
+}
+
+/// The developer picked one of a duty's own ⋯ entries (plan 60), beyond
+/// `done` and `drop`. Returns the sentence the hint line shows; an error
+/// sentence when the duty is gone or the entry is not offered. `arg`: what
+/// the entry needs, if anything. A click bypasses the duty's run and money
+/// caps, never a switch the developer turned off.
+#[tauri::command(async)]
+pub fn doppel_duty_act<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    duty_id: String,
+    action: String,
+    arg: Option<String>,
+) -> Result<String, String> {
+    let _ = arg;
+    let said = super::duties::work::act(svc.store(), &project_slug, &duty_id, &action)?;
+    super::notify(&app, &project_slug);
+    Ok(said)
 }
 
 /// Why `how` is not taken on `duty`: it is not among what the duty offers

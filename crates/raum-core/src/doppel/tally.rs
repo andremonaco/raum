@@ -32,6 +32,8 @@ pub struct RunDay {
     pub failed: u32,
     /// Stronger-agent runs.
     pub investigations: u32,
+    /// Cheap model steps inside a duty (an issue, an update, a tidy pass).
+    pub duty_steps: u32,
     /// Studies, reflections and focus drafts.
     pub studies: u32,
     pub scouts: u32,
@@ -64,6 +66,8 @@ impl RunDay {
     pub fn book(&mut self, run: &RunRecord) {
         let counter = if run.strong {
             &mut self.investigations
+        } else if run.duty.is_some() {
+            &mut self.duty_steps
         } else if run.study {
             &mut self.studies
         } else if run.scout {
@@ -97,6 +101,7 @@ impl RunDay {
         self.empty_looks += other.empty_looks;
         self.failed += other.failed;
         self.investigations += other.investigations;
+        self.duty_steps += other.duty_steps;
         self.studies += other.studies;
         self.scouts += other.scouts;
         self.answers += other.answers;

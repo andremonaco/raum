@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::{
     Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
-    SHIP_DENIED, extract_ops, first_line, has_flag, json_lines,
+    SHIP_DENIED, extract_object, extract_ops, first_line, has_flag, json_lines,
 };
 use crate::agent::AgentKind;
 use crate::config::GateRole;
@@ -175,6 +175,17 @@ impl HeadlessHarness for ClaudeCode {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string())
+    }
+
+    /// `--json-schema` puts the answer in `structured_output`; a run that
+    /// wrote it as text instead still counts.
+    fn answer(&self, stdout: &str, _last_message: Option<&str>) -> Result<Value, String> {
+        let envelope = checked_envelope(stdout)?;
+        if let Some(answer) = envelope.get("structured_output").filter(|v| v.is_object()) {
+            return Ok(answer.clone());
+        }
+        let text = envelope.get("result").and_then(Value::as_str).unwrap_or("");
+        extract_object(text).ok_or_else(|| "claude returned no JSON object".to_string())
     }
 
     /// The `rate_limit_event` a headless run emits: the highest of the

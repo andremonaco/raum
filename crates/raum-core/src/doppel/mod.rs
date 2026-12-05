@@ -71,6 +71,8 @@ pub const WATCHES: &[&str] = &[
     WATCH_ISSUES,
     WATCH_OPERATIONS,
     WATCH_DEPENDENCIES,
+    WATCH_TIDY,
+    WATCH_LOGS,
 ];
 /// Ideate — the slow "how could this project be better" look.
 pub const WATCH_IDEAS: &str = "ideas";
@@ -98,6 +100,13 @@ pub const WATCH_OPERATIONS: &str = "operations";
 /// dependencies: releases that matter for how it uses them, capabilities it
 /// re-implements by hand, abandoned packages and better alternatives.
 pub const WATCH_DEPENDENCIES: &str = "dependencies";
+/// Build — the tidy pass: what the project's own tools and git find piled
+/// up (unused code and dependencies, merged branches, old TODOs). Muting it
+/// stops the pass.
+pub const WATCH_TIDY: &str = "tidy";
+/// Operate — error counts from a log the developer allowed (`logs.rs`
+/// reduces the lines; a model never sees one raw).
+pub const WATCH_LOGS: &str = "logs";
 
 /// Watches doppel never switches off on its own, however often their
 /// reports go unanswered: a vulnerability, a red build, a failing deployment
@@ -112,6 +121,7 @@ pub const NEVER_AUTO_MUTED: &[&str] = &[
     WATCH_AUDIT,
     WATCH_DEPLOYMENTS,
     WATCH_OPERATIONS,
+    WATCH_LOGS,
 ];
 
 /// Watches whose text is written by people or sites outside the project:
@@ -140,6 +150,8 @@ pub fn watch_label(watch: &str) -> &'static str {
         WATCH_ISSUES => "new issues",
         WATCH_OPERATIONS => "health checks",
         WATCH_DEPENDENCIES => "dependency research",
+        WATCH_TIDY => "tidying up",
+        WATCH_LOGS => "error counts from logs",
         _ => "that",
     }
 }
@@ -153,7 +165,7 @@ pub use harness::{
 pub use headless::plan_utilization;
 pub use headless::{
     HeadlessMode, HeadlessOutput, HeadlessSpec, RunUsage, default_observer_model, headless_spec,
-    parse_research,
+    parse_answer, parse_research,
 };
 pub use hydrate::{
     HYDRATE_SYSTEM_PROMPT, Hydration, HydrationPhase, HydrationRead, HydrationScope,

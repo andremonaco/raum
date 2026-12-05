@@ -182,7 +182,7 @@ impl DoppelBriefing {
         let runs: Vec<&RunRecord> = ledger.runs.iter().filter(|r| within(r.at_ms)).collect();
         self.looks += runs
             .iter()
-            .filter(|r| !r.strong && !r.scout && !r.study)
+            .filter(|r| !r.strong && !r.scout && !r.study && r.duty.is_none())
             .count() as u32;
         self.cost_micros += runs
             .iter()

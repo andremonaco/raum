@@ -311,7 +311,9 @@ impl DoppelItem {
             d::WATCH_CI | d::WATCH_DEPENDABOT_PRS | d::WATCH_SECURITY_ALERTS | d::WATCH_AUDIT => {
                 Stage::Ship
             }
-            d::WATCH_DEPLOYMENTS | d::WATCH_ISSUES | d::WATCH_OPERATIONS => Stage::Operate,
+            d::WATCH_DEPLOYMENTS | d::WATCH_ISSUES | d::WATCH_OPERATIONS | d::WATCH_LOGS => {
+                Stage::Operate
+            }
             d::WATCH_DEPENDENCIES => Stage::Plan,
             _ if self.kind == ItemKind::Next => Stage::Plan,
             _ => Stage::Build,
@@ -722,6 +724,9 @@ pub enum ActivityKind {
     Scouting,
     /// A fix's worktree and session are being created.
     StartingFix,
+    /// One model step inside a duty: an issue, a dependency update, a tidy
+    /// pass, an exploration, an error in a log.
+    Duty,
 }
 
 /// One thing doppel is doing right now. Lives in memory only (see
@@ -797,6 +802,11 @@ pub struct RunRecord {
     /// Selection alone started this run: nothing new had happened.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub elective: bool,
+    /// The duty this run was one step of (`kind` is then
+    /// [`ActivityKind::Duty`]). It counts against the day's looks, never
+    /// toward the gap before the next look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duty: Option<String>,
 }
 
 /// A new run id: the time in hex and a counter, unique within this process
@@ -885,6 +895,10 @@ pub struct Ledger {
     /// study fills it; an old ledger loads with an empty model.
     #[serde(skip_serializing_if = "crate::doppel::understanding::Understanding::is_empty")]
     pub understanding: crate::doppel::understanding::Understanding,
+    /// What the work kinds remember between their duties (plan 60): since
+    /// when issues are followed, findings judged worth keeping, …
+    #[serde(skip_serializing_if = "crate::doppel::duty::work::WorkMemory::is_empty")]
+    pub work: crate::doppel::duty::work::WorkMemory,
 }
 
 /// A pull request doppel merged by itself.
@@ -1318,6 +1332,7 @@ mod tests {
             ActivityKind::Ideas,
             ActivityKind::Scouting,
             ActivityKind::StartingFix,
+            ActivityKind::Duty,
         ]
         .iter()
         .map(|k| serde_json::to_value(k).unwrap())
@@ -1335,7 +1350,8 @@ mod tests {
                 "researching",
                 "ideas",
                 "scouting",
-                "starting_fix"
+                "starting_fix",
+                "duty"
             ]
         );
         let scouting = DoppelActivity {

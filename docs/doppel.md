@@ -370,10 +370,12 @@ doppel says what it is busy with while it is at it, per project:
 | A scout researching a dependency | magnifier | "researching tokio…" |
 | Polling the watches, running a health check, merging a dependency update | slow scan | "checking the watches", "running fly status -a my-app…", "merging dependency update #123…" |
 | A look, an answer to you, a reflection, a fix being started | looking around | "checking", "answering", "thinking over how its reports landed", "starting a fix" |
+| A step in something it follows (an issue, an update, a tidy pass) | looking around | "following up" |
 
 Several can run at once (a scout beside an investigation). The face and the
 status words show the most telling one — a fix being started, then a study,
-an investigation, an answer, a look, a scout, a reflection, and the
+an investigation, an answer, a look or a step in something it follows, a
+scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
 next to the face stays readable; the chat's header shows the activity
@@ -868,6 +870,8 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
 | `issues`          | operate | Open issues, led by the newest                            | `gh issue list` |
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
+| `tidy`            | build   | A tidy pass over what the project's own tools find (not yet) | the project's tools and git, when a pass is due |
+| `logs`            | operate | New errors in the logs you let doppel read (not yet)      | the log targets you allowed |
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
 condition as raum's GitHub integration. A watch that cannot run is skipped,
@@ -1194,6 +1198,18 @@ something to tune. Without a budget, or on a harness raum can neither
 price nor read plan use from, doppel runs at full pace inside those
 defaults.
 
+**Steps in what it follows.** Some things doppel follows for days (an issue
+waiting for an answer, a dependency update that needs a decision, a tidy
+pass) need a model run now and then to judge the next step. Code picks such
+a step the way it picks a look, and the step passes the same budget: the
+dollar budget and the pace, your plan, the project's share of the day's
+runs, and nobody working in the project. Each kind also has a few runs a
+day of its own, and each thing it follows a cap on runs and cost; past that
+cap it waits for you and says so. A step that has to wait says why and
+until when. Only one such step runs at a time, across all projects. Its runs
+count toward the project's daily looks, but the next regular look does not
+wait for it.
+
 The line under the chat's message box shows only what doppel used today:
 dollars (against the budget when one is set), the share of your plan, and
 that it is holding back when it is.
@@ -1430,7 +1446,9 @@ ledger that no longer parses is moved to the `quarantine` table.
   and what a restart cut short), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
   happened while away), `situation.rs` (what code reads of where a project
-  stands), `pick.rs` (the one picker for the whole app), `picture.rs` (what a
+  stands), `pick.rs` (the one picker for the whole app), `duties/` (what it
+  follows, after each beat; `duties/work.rs` the paid steps: their gate,
+  one at a time, their runs), `picture.rs` (what a
   project's settings show of it), `understanding.rs` (posting the overview,
   answering the check question, the lookups), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
