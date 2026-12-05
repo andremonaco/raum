@@ -188,7 +188,7 @@ its title.
 | ------- | -------------------- |
 | ideate  | Improvement ideas from the stronger agent (`ideas`). |
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
-| build   | What sessions skipped, deferred or left unverified (`sessions`). |
+| build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until it is run or a CI workflow that runs it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
 | ship    | Failing CI on the default branch, security alerts, Dependabot PRs, dependency audits. |
 | operate | Deployments whose latest status failed, newly opened issues, and the probes doppel learned to run against the project's own infrastructure. |
@@ -223,7 +223,8 @@ requests count as new, not only cards.
 **While you were away.** raum tells doppel when its window loses and regains
 focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
-with the face cheering), what is new and needs you (the most pressing with
+with the face cheering) and what it followed up, under each project, what is
+new and needs you (the most pressing with
 its one action), what it checked and what it could not see, per project,
 and how many looks it
 took and what they cost. When nothing needed you it says so in one line and
@@ -363,10 +364,15 @@ so under it, nothing was changed, and **Send again** in its **⋯** menu
 reads it once more. Older messages load as you scroll up; above the first
 one the chat says "Start of your conversation with doppel".
 
-When nothing needs you, the chat says what that covers: "All clear · checked
-pull requests, CI and issues 4m ago", and below it what doppel **could not
-see** and why (gh not signed in, a missing permission, a rate limit). A watch
-it cannot read never counts as checked. Each project is judged on its own:
+When nothing needs you and nothing is failing, the chat says what that
+covers: "All clear · checked pull requests, CI and issues 4m ago", and below
+it what doppel **could not see** and why (gh not signed in, a missing
+permission, a rate limit). A watch it cannot read never counts as checked.
+While a failure doppel saw is still reported (a red build on the default
+branch, a failing deployment or health check, an open security alert, an
+audit finding) it never says all clear: it names the failure, since when,
+and when it last checked ("Not all clear · CI build is failing on main since
+3h, checked 4m ago"). Each project is judged on its own:
 CI it cannot read in one project does not hide CI that answered in another,
 and with several projects each line names the project ("CI on shop").
 
@@ -398,6 +404,41 @@ its bubble: which harness is working on it, the fix's branch, **on its own**
 when doppel started it without a click, and the pull request with its checks
 once there is one. **Show the session** brings the session into the grid. A
 fix doppel started on its own also gets one toast, since nobody asked for it.
+
+## What doppel follows
+
+Some things doppel does not just report; it keeps them until they are
+settled:
+
+- **A check a session did not run.** When an agent ends a turn saying it
+  skipped a check, doppel notes that check, the worktree and the commit,
+  uncommitted changes included. Each skipped check is followed on its own.
+  It is settled when a later session runs that check on the same work, or
+  when a CI workflow that runs that check passes at that commit; another
+  green workflow does not count. It says so in your next briefing. The
+  workflow fails, no CI workflow runs that check, nothing ran after a day,
+  or the session could not run it: one message, pinned until you answer it.
+- **A failure.** A red default branch, a failing deployment or health
+  check, an open security alert or audit finding stays open until a watch
+  that looked at it reports it gone. A watch doppel could not read, or one
+  that returned only part of a long list, does not count. Until then the
+  chat does not say all clear.
+- **A fix it started.** After the merge it checks every workflow on the
+  default branch at the merge commit, then a deployment of that commit to
+  each environment that deploys from there, then, with a fresh look, that
+  the original report is gone. If something is still wrong, or it could not
+  see one of these, it tells you; it never calls a fix done without seeing
+  it.
+- **An investigation.** Every investigation ends in a decision: worth
+  fixing (you start the fix), one question for you, or not a real problem
+  (the card closes; restore brings it back).
+
+What is owed, and who acts next, is listed in the project's settings under
+doppel ("What doppel owes": waiting on you, doppel is following, an agent is
+on it, waiting on others, settled this week). A message about one of these
+has **Already done** and **Not needed** in its ⋯ menu. Following up uses
+`git` and `gh` only and costs nothing; it runs when the budget is spent. A
+message interrupts you only when something is about to miss its date.
 
 ## The thread
 
@@ -1438,7 +1479,9 @@ ledger that no longer parses is moved to the `quarantine` table.
   the worktree hydration of `raum-hydration`); `secrets.rs` redaction, the
   credential files and their deny globs; `activity.rs` what is in flight;
   `situation.rs` where a project stands (commitments, focus, activity) and
-  `select.rs` what is worth doing when nothing new happened;
+  `select.rs` what is worth doing when nothing new happened; `duty/` what
+  doppel owes (the record, the engine, failures, checks a session left
+  open, fixes past their merge, investigations' decisions);
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
@@ -1454,15 +1497,18 @@ ledger that no longer parses is moved to the `quarantine` table.
   and what a restart cut short), `watch.rs` (collectors), `dispatch.rs` (starting a
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
   happened while away), `situation.rs` (what code reads of where a project
-  stands), `pick.rs` (the one picker for the whole app), `picture.rs` (what a
-  project's settings show of it), `understanding.rs` (posting the overview,
+  stands), `pick.rs` (the one picker for the whole app), `duties/` (what
+  following a duty reads: CI runs, workflow files, pull requests,
+  deployments, replies), `picture.rs` (what a project's settings show of
+  it: what is owed and where it stands), `understanding.rs` (posting the overview,
   answering the check question, the lookups), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
 - `frontend/src/components/doppel.tsx` (the face and its popover),
   `doppel-chat.tsx` (the chat), `settings-modal/doppel.tsx` and
-  `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-situation.tsx`
+  `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-owed.tsx`
+  (what doppel owes), `settings-modal/doppel-situation.tsx`
   (where a project stands), `settings-modal/doppel-understanding.tsx` (how
   doppel understands a project), `doppel-root.tsx` (listener, shortcut,
   toasts, briefing, first look), `doppel-parts.tsx` (what they share),
