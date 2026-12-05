@@ -249,8 +249,10 @@ pub struct MessageEffect {
     pub updated_at_ms: u64,
 }
 
-/// What the UI gets; all wording made here.
+/// What the UI gets; all wording made here. camelCase on the wire, like
+/// the view it arrives in (`DoppelEffect` in `frontend/src/lib/doppel.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EffectView {
     /// The effect's row id, for Confirm and Undo.
     pub id: u64,

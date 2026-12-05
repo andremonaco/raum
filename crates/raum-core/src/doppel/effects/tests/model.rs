@@ -873,3 +873,46 @@ fn no_chat_effect_allows_a_check_opens_a_question_or_starts_a_study() {
     // Undo of `wrong` resumed exactly what that `wrong` paused.
     assert_eq!(running(&l), running_before);
 }
+
+#[test]
+fn the_effect_view_is_camel_case_on_the_wire() {
+    let l = Ledger::default();
+    let text = "it's monitored in Sentry, project web";
+    let mut e = ingest(
+        vec![note(
+            "observe.monitoring",
+            "monitored in Sentry, project web",
+        )],
+        text,
+        &l,
+    )
+    .effects[0]
+        .clone();
+    e.receipt_seq = Some(SEQ + 1);
+    let wire = serde_json::to_value(view(&e, "shop", |_| None, 0)).unwrap();
+    let mut keys: Vec<&str> = wire
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "choices",
+            "id",
+            "itemId",
+            "kind",
+            "line",
+            "messageSeq",
+            "ord",
+            "outcome",
+            "receiptSeq",
+            "state",
+            "undoLabel"
+        ]
+    );
+    assert_eq!(wire["kind"], "note");
+    assert_eq!(wire["state"], "applied");
+}

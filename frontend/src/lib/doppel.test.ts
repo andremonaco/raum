@@ -93,6 +93,14 @@ import {
   doppelSituationAnswer,
   doppelSituationForget,
   doppelWorkStateLabel,
+  type DoppelEffect,
+  type DoppelMessage,
+  confirmDoppelEffect,
+  doppelDestination,
+  doppelMessageActions,
+  loadDoppelThreadPage,
+  retryDoppelMessage,
+  undoDoppelEffect,
 } from "./doppel";
 import {
   NOW,
@@ -127,6 +135,172 @@ describe("doppelLaunchPrompt", () => {
   it("falls back to the title when there is no prompt", () => {
     expect(doppelLaunchPrompt(item({ prompt: "  ", why: "" }))).toBe(
       "(doppel:ab12cd)\n\nCover the retry path with a test",
+    );
+  });
+
+  it("doppelLaunchPrompt: carries the developer's correction", () => {
+    const prompt = doppelLaunchPrompt(
+      item({ correction: "The retry path is in src/backoff.rs, not src/retry.rs." }),
+    );
+    expect(
+      prompt.endsWith(
+        "Context: The agent said it did not run the e2e suite.\n\nThe developer added: The retry path is in src/backoff.rs, not src/retry.rs.",
+      ),
+    ).toBe(true);
+    expect(doppelLaunchPrompt(item({ correction: "  " }))).not.toContain("The developer added");
+  });
+});
+
+const effect = (over: Partial<DoppelEffect> = {}): DoppelEffect => ({
+  id: 1,
+  messageSeq: 10,
+  ord: 0,
+  kind: "task",
+  state: "applied",
+  receiptSeq: 11,
+  itemId: null,
+  line: "Added a card: Cover the retry path",
+  choices: [],
+  undoLabel: "Undo: remove the card",
+  outcome: null,
+  ...over,
+});
+
+const PROJECTS = [
+  { slug: "shop", name: "Shop" },
+  { slug: "api", name: "Acme API" },
+];
+
+describe("doppelDestination", () => {
+  it("doppelDestination: a reply's project wins over a mention", () => {
+    expect(
+      doppelDestination({
+        text: "@api not this one",
+        reply: { slug: "shop" },
+        active: "api",
+        projects: PROJECTS,
+      }),
+    ).toEqual({ slug: "shop", scope: "project" });
+  });
+
+  it("doppelDestination: only a leading @ names a project; a pasted one does not", () => {
+    const to = (text: string) => doppelDestination({ text, active: "shop", projects: PROJECTS });
+    expect(to("@api is CI red?")).toEqual({ slug: "api", scope: "project" });
+    expect(to("  @acme-api is CI red?")).toEqual({ slug: "api", scope: "project" });
+    expect(to("@api")).toEqual({ slug: "api", scope: "project" });
+    // Later in the text, pasted or typed: the active project.
+    expect(to("the log says @api failed")).toEqual({ slug: "shop", scope: "project" });
+    expect(to("see @all of it")).toEqual({ slug: "shop", scope: "project" });
+    // Not a whole name, or no project of that name.
+    expect(to("@apis are slow")).toEqual({ slug: "shop", scope: "project" });
+    expect(to("@api.v2 is down")).toEqual({ slug: "shop", scope: "project" });
+  });
+
+  it("doppelDestination: @all sends to all projects", () => {
+    expect(
+      doppelDestination({ text: "@all stop flagging lint", active: "shop", projects: PROJECTS }),
+    ).toEqual({ slug: "shop", scope: "all" });
+    expect(
+      doppelDestination({ text: "@ALL\nno CI please", active: "api", projects: PROJECTS }),
+    ).toEqual({ slug: "api", scope: "all" });
+    // A reply goes to its project even then.
+    expect(
+      doppelDestination({
+        text: "@all yes",
+        reply: { slug: "api" },
+        active: "shop",
+        projects: PROJECTS,
+      }),
+    ).toEqual({ slug: "api", scope: "project" });
+  });
+});
+
+describe("doppelMessageActions", () => {
+  const msg = (over: Partial<DoppelMessage>): DoppelMessage => ({
+    seq: 11,
+    atMs: NOW,
+    role: "doppel",
+    text: "Added a card: Cover the retry path",
+    ...over,
+  });
+  it("doppelMessageActions: reply on doppel rows, one undo per undoable effect, send again on failed messages", () => {
+    const ids = (m: DoppelMessage, effects: DoppelEffect[] = []) =>
+      doppelMessageActions(m, effects, { project: "shop" }).map((a) => [a.id, a.label]);
+    // A receipt reporting two changes: one Undo each, while each can be
+    // undone; not for another row's effect, a waiting one or one undone.
+    const effects = [
+      effect({ id: 1, undoLabel: "Undo: remove the card" }),
+      effect({ id: 2, ord: 1, kind: "instruction", undoLabel: "Undo: forget this instruction" }),
+      effect({ id: 3, receiptSeq: 12, undoLabel: "Undo: elsewhere" }),
+      effect({
+        id: 4,
+        state: "awaiting",
+        undoLabel: null,
+        choices: [{ choice: "accept", label: "Stop watching" }],
+      }),
+      effect({ id: 5, state: "undone", undoLabel: "Undo: again" }),
+      effect({ id: 6, undoLabel: null }),
+    ];
+    expect(ids(msg({}), effects)).toEqual([
+      ["reply", "Reply"],
+      ["undo", "Undo: remove the card"],
+      ["undo", "Undo: forget this instruction"],
+    ]);
+    expect(doppelMessageActions(msg({}), effects, { project: "shop" })[1]!.effect?.id).toBe(1);
+    // An event about a card can be answered; one about nothing cannot.
+    expect(ids(msg({ role: "event", itemId: "ab12cd" }))).toEqual([["reply", "Reply"]]);
+    expect(ids(msg({ role: "event" }))).toEqual([]);
+    // The user's own message: Send again only when doppel could not read it.
+    expect(ids(msg({ role: "user", ingest: "failed" }))).toEqual([["send_again", "Send again"]]);
+    for (const ingest of ["pending", "answering", "done", undefined] as const) {
+      expect(ids(msg({ role: "user", ingest }))).toEqual([]);
+    }
+  });
+});
+
+describe("chat commands", () => {
+  it("confirm, undo, page and send again call the backend and say why not", async () => {
+    invoke.mockResolvedValueOnce(effect({ state: "applied", outcome: "Saved." }));
+    expect(await confirmDoppelEffect("p", 4, "accept_all")).toEqual({
+      effect: effect({ state: "applied", outcome: "Saved." }),
+    });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_effect_confirm", {
+      projectSlug: "p",
+      effectId: 4,
+      choice: "accept_all",
+    });
+    invoke.mockRejectedValueOnce("That question was answered already.");
+    expect(await confirmDoppelEffect("p", 4, "decline")).toEqual({
+      error: "That question was answered already.",
+    });
+
+    invoke.mockResolvedValueOnce(effect({ state: "undone", undoLabel: null }));
+    expect(await undoDoppelEffect("p", 1)).toEqual({
+      effect: effect({ state: "undone", undoLabel: null }),
+    });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_effect_undo", {
+      projectSlug: "p",
+      effectId: 1,
+    });
+    invoke.mockRejectedValueOnce("It changed since; nothing was undone.");
+    expect(await undoDoppelEffect("p", 1)).toEqual({
+      error: "It changed since; nothing was undone.",
+    });
+
+    const page = { messages: [], effects: [], atStart: true };
+    invoke.mockResolvedValueOnce(page);
+    expect(await loadDoppelThreadPage("p", 30)).toEqual(page);
+    expect(invoke).toHaveBeenLastCalledWith("doppel_thread_page", {
+      projectSlug: "p",
+      beforeSeq: 30,
+      limit: 40,
+    });
+
+    expect(await retryDoppelMessage("p", 9)).toBeNull();
+    expect(invoke).toHaveBeenLastCalledWith("doppel_message_retry", { projectSlug: "p", seq: 9 });
+    invoke.mockRejectedValueOnce("Only a message doppel could not read can be sent again.");
+    expect(await retryDoppelMessage("p", 9)).toBe(
+      "Only a message doppel could not read can be sent again.",
     );
   });
 });
@@ -270,18 +444,40 @@ describe("backend skips", () => {
     expect(await runDoppelNow("p")).toBe("already_running");
     expect(await runDoppelNow("p")).toBeNull();
     invoke.mockRejectedValueOnce("daily_cap");
-    expect(await sendToDoppel("p", "hi")).toBe("daily_cap");
+    expect(await sendToDoppel({ slug: "p", scope: "project", text: "hi" })).toEqual({
+      skip: "daily_cap",
+    });
     expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
       projectSlug: "p",
       text: "hi",
+      scope: "project",
       replyTo: null,
     });
     invoke.mockRejectedValueOnce("not_saved");
-    expect(await sendToDoppel("p", "yes", 7)).toBe("not_saved");
+    expect(
+      await sendToDoppel({ slug: "p", scope: "project", text: "yes", replyTo: { seq: 7 } }),
+    ).toEqual({ skip: "not_saved" });
     expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
       projectSlug: "p",
       text: "yes",
-      replyTo: 7,
+      scope: "project",
+      replyTo: { seq: 7 },
+    });
+    // Stored: its seq, at once.
+    invoke.mockResolvedValueOnce({ seq: 12 });
+    expect(
+      await sendToDoppel({
+        slug: "p",
+        scope: "all",
+        text: "@all stop",
+        replyTo: { itemId: "ab12cd" },
+      }),
+    ).toEqual({ seq: 12 });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
+      projectSlug: "p",
+      text: "@all stop",
+      scope: "all",
+      replyTo: { itemId: "ab12cd" },
     });
     expect(doppelSkipLabel("not_saved")).toBe(
       "your message could not be saved, so nothing was sent",
@@ -1577,6 +1773,48 @@ describe("the conversation", () => {
     expect(t.map((e) => e.kind)).toEqual(["message", "message", "card", "closed", "message"]);
     // Cards are doppel speaking; a closed item is a note between the bubbles.
     expect(t.map(doppelEntrySide)).toEqual(["user", "doppel", "doppel", "event", "doppel"]);
+  });
+
+  it("doppelTimeline: older pages merge in order without duplicates", () => {
+    const v = view({
+      thread: [
+        { seq: 41, atMs: NOW - 2000, role: "user", text: "stop flagging lint" },
+        { seq: 42, atMs: NOW - 1000, role: "doppel", text: "Noted for p: Stop flagging lint" },
+      ],
+      effects: [effect({ id: 9, messageSeq: 41, receiptSeq: 42, kind: "instruction" })],
+    });
+    const older = {
+      p: [
+        // The second page loaded: older still.
+        {
+          messages: [{ seq: 2, atMs: NOW - 9000, role: "user" as const, text: "hi" }],
+          effects: [],
+          atStart: true,
+        },
+        {
+          messages: [
+            { seq: 3, atMs: NOW - 8000, role: "user" as const, text: "add a card" },
+            { seq: 4, atMs: NOW - 7000, role: "doppel" as const, text: "Added a card: X" },
+            // Also in the view, which is newer: the view's copy is shown.
+            { seq: 41, atMs: NOW - 2000, role: "user" as const, text: "old copy" },
+          ],
+          effects: [
+            effect({ id: 5, messageSeq: 3, receiptSeq: 4 }),
+            effect({ id: 9, messageSeq: 41, receiptSeq: 42, state: "awaiting" }),
+          ],
+          atStart: false,
+        },
+      ],
+    };
+    const t = doppelTimeline([v], older);
+    expect(t.map((e) => e.key)).toEqual(["p:m:2", "p:m:3", "p:m:4", "p:m:41", "p:m:42"]);
+    const rows = t.flatMap((e) => (e.kind === "message" ? [e] : []));
+    expect(rows[3]!.message.text).toBe("stop flagging lint");
+    // Effects hang on the row that reports them, once.
+    expect(rows.map((r) => r.effects.map((e) => e.id))).toEqual([[], [], [5], [], [9]]);
+    expect(rows[4]!.effects[0]!.state).toBe("applied");
+    // Another project's pages stay with it.
+    expect(doppelTimeline([v], { q: older.p }).length).toBe(2);
   });
 
   it("keeps the thread's order among messages sent at the same moment", () => {

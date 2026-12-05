@@ -138,6 +138,11 @@ export interface DoppelItem {
   /** Why the look that raised this was started, when doppel picked the work
    *  on its own: what the card's "Why this?" shows. */
   because?: string;
+  /** What the developer said is wrong with it, from a reply: an agent
+   *  started on it is told. */
+  correction?: string;
+  /** The chat message the developer asked for it in. */
+  requestedSeq?: number;
 }
 
 /** Mirror of `raum_core::doppel::FixPr`. */
@@ -260,6 +265,69 @@ export interface DoppelMessage {
   replyCertainty?: "explicit" | "probable";
   /** The run that posted it. */
   runId?: string;
+  /** A message the user wrote to every project. Absent: one project. */
+  scope?: DoppelScope;
+  /** How far doppel got reading the user's message for changes; absent on
+   *  doppel's own rows and on messages from before. */
+  ingest?: DoppelIngestState;
+  /** The duty a row is about (plan 40). */
+  dutyId?: string;
+  /** A row that interrupts (plan 40). */
+  urgent?: boolean;
+}
+
+/** Who a message to doppel is for. */
+export type DoppelScope = "project" | "all";
+
+/** `pending`: stored, not read yet; `answering`: its changes are saved and
+ *  the answer is being written; `failed`: it could not be read. */
+export type DoppelIngestState = "pending" | "answering" | "done" | "failed";
+
+/** What became of one change a message asked for. */
+export type DoppelEffectState =
+  | "applied"
+  | "awaiting"
+  | "declined"
+  | "refused"
+  | "undone"
+  | "failed"
+  | "recorded";
+
+/** One answer under a question about a change. */
+export interface DoppelEffectChoice {
+  choice: "accept" | "accept_all" | "decline";
+  label: string;
+}
+
+/** One change a message asked for, as the backend words it: the UI shows
+ *  `line`, `choices`, `outcome` and `undoLabel` and never branches on
+ *  `kind`. */
+export interface DoppelEffect {
+  id: number;
+  /** The user's message it came from. */
+  messageSeq: number;
+  ord: number;
+  /** `instruction`, `task`, `note`, … */
+  kind: string;
+  state: DoppelEffectState;
+  /** The row that reports it: the receipt, or the question it waits under. */
+  receiptSeq?: number | null;
+  itemId?: string | null;
+  line: string;
+  /** Buttons while it waits for an answer. */
+  choices: DoppelEffectChoice[];
+  /** "Undo: remove the card", while it can be undone. */
+  undoLabel?: string | null;
+  /** The answer it got ("Saved."), once answered. */
+  outcome?: string | null;
+}
+
+/** Older messages of one project's chat, with their effects. */
+export interface DoppelThreadPage {
+  messages: DoppelMessage[];
+  effects: DoppelEffect[];
+  /** Nothing older is left. */
+  atStart: boolean;
 }
 
 export interface DoppelFact {
@@ -453,6 +521,8 @@ export interface DoppelView {
   situationQuestion?: DoppelSituationQuestion;
   /** doppel's one open question which read-only checks it may run. */
   checkQuestion?: DoppelCheckQuestion;
+  /** What the shown messages changed, for their receipts and questions. */
+  effects: DoppelEffect[];
 }
 
 /** Where a custom source, or a project setting, was declared. */
@@ -1550,20 +1620,163 @@ export async function runDoppelNow(
   }
 }
 
-/** Write to doppel. Resolves once it has answered (or could not). */
-/** Send the user's message. `replyTo`: the seq of the message they replied
- *  to from its menu. */
-export async function sendToDoppel(
-  slug: string,
-  text: string,
-  replyTo?: number,
-): Promise<DoppelRunSkip | null> {
+/** Send the user's message to `slug` (or, with scope `all`, to every
+ *  project, kept in `slug`'s chat). `replyTo`: the message or card they
+ *  answered from its menu. Resolves once the message is stored, with its
+ *  seq; what doppel made of it arrives with the next `doppel-changed`.
+ *  `skip`: it was not stored; `null`: there was nothing to send. */
+export async function sendToDoppel(args: {
+  slug: string;
+  scope: DoppelScope;
+  text: string;
+  replyTo?: { seq?: number; itemId?: string };
+}): Promise<{ seq: number } | { skip: DoppelRunSkip } | null> {
   try {
-    await invoke("doppel_send", { projectSlug: slug, text, replyTo: replyTo ?? null });
+    const sent = await invoke<{ seq: number } | null>("doppel_send", {
+      projectSlug: args.slug,
+      text: args.text,
+      scope: args.scope,
+      replyTo: args.replyTo ?? null,
+    });
+    return sent ?? null;
+  } catch (e) {
+    return { skip: asSkip(e) };
+  }
+}
+
+/** The plain sentence a chat command rejected with. */
+const sentence = (e: unknown, fallback: string): string =>
+  typeof e === "string" && e.trim() ? e : e instanceof Error && e.message ? e.message : fallback;
+
+/** An answer to a question about a change ("Stop watching", "Don't"). */
+export async function confirmDoppelEffect(
+  slug: string,
+  effectId: number,
+  choice: DoppelEffectChoice["choice"],
+): Promise<{ effect: DoppelEffect } | { error: string }> {
+  try {
+    const effect = await invoke<DoppelEffect>("doppel_effect_confirm", {
+      projectSlug: slug,
+      effectId,
+      choice,
+    });
+    return { effect };
+  } catch (e) {
+    return { error: sentence(e, "That answer could not be saved.") };
+  }
+}
+
+/** Undo in a receipt's ⋯ menu. */
+export async function undoDoppelEffect(
+  slug: string,
+  effectId: number,
+): Promise<{ effect: DoppelEffect } | { error: string }> {
+  try {
+    const effect = await invoke<DoppelEffect>("doppel_effect_undo", {
+      projectSlug: slug,
+      effectId,
+    });
+    return { effect };
+  } catch (e) {
+    return { error: sentence(e, "That could not be undone.") };
+  }
+}
+
+/** The page of `slug`'s chat before `beforeSeq`, oldest first. */
+export async function loadDoppelThreadPage(
+  slug: string,
+  beforeSeq: number,
+  limit = 40,
+): Promise<DoppelThreadPage | null> {
+  try {
+    return await invoke<DoppelThreadPage>("doppel_thread_page", {
+      projectSlug: slug,
+      beforeSeq,
+      limit,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Send again, on a message doppel could not read. Resolves with why not,
+ *  else `null`. */
+export async function retryDoppelMessage(slug: string, seq: number): Promise<string | null> {
+  try {
+    await invoke("doppel_message_retry", { projectSlug: slug, seq });
     return null;
   } catch (e) {
-    return asSkip(e);
+    return sentence(e, "It could not be sent again.");
   }
+}
+
+/** What a leading `@` names: a project by slug or by name written without
+ *  spaces. */
+export function doppelMentionedProject<P extends { slug: string; name: string }>(
+  token: string,
+  projects: readonly P[],
+): P | undefined {
+  const want = token.toLowerCase();
+  return projects.find(
+    (p) => p.slug.toLowerCase() === want || p.name.toLowerCase().replace(/\s+/g, "-") === want,
+  );
+}
+
+/** `@name` (or `@all`) at the very start of a message, before a space or
+ *  the end. */
+const LEADING_AT = /^\s*@(\w+(?:[.-]\w+)*)(?=\s|$)/;
+
+/** Where a message goes: the project of the message it replies to; else
+ *  every project for a leading `@all`; else the project a leading `@`
+ *  names; else the active one. A name later in the text, typed or pasted,
+ *  does not move it. */
+export function doppelDestination(args: {
+  text: string;
+  reply?: { slug: string } | null;
+  active: string;
+  projects: readonly { slug: string; name: string }[];
+}): { slug: string; scope: DoppelScope } {
+  if (args.reply) return { slug: args.reply.slug, scope: "project" };
+  const lead = LEADING_AT.exec(args.text)?.[1];
+  if (lead) {
+    const named = doppelMentionedProject(lead, args.projects);
+    if (named) return { slug: named.slug, scope: "project" };
+    if (lead.toLowerCase() === "all") return { slug: args.active, scope: "all" };
+  }
+  return { slug: args.active, scope: "project" };
+}
+
+/** What a message's ⋯ menu offers. Other plans add ids. */
+export type DoppelMessageActionId = "reply" | "undo" | "send_again";
+
+export interface DoppelMessageAction {
+  id: DoppelMessageActionId;
+  label: string;
+  /** The change an Undo takes back. */
+  effect?: DoppelEffect;
+}
+
+/** The ⋯ menu of one message: Reply on what doppel wrote (and on an event
+ *  about a card), one Undo per change its line reports that can still be
+ *  undone, Send again on a message doppel could not read. */
+export function doppelMessageActions(
+  m: DoppelMessage,
+  effects: readonly DoppelEffect[],
+  _ctx: { project: string },
+): DoppelMessageAction[] {
+  const actions: DoppelMessageAction[] = [];
+  if (m.role === "doppel" || (m.role === "event" && m.itemId != null)) {
+    actions.push({ id: "reply", label: "Reply" });
+  }
+  for (const effect of effects) {
+    if (effect.receiptSeq === m.seq && effect.state === "applied" && effect.undoLabel) {
+      actions.push({ id: "undo", label: effect.undoLabel, effect });
+    }
+  }
+  if (m.role === "user" && m.ingest === "failed") {
+    actions.push({ id: "send_again", label: "Send again" });
+  }
+  return actions;
 }
 
 /** Ask the stronger agent to investigate an item (read-only). */
@@ -1581,11 +1794,19 @@ export async function researchDoppelItem(slug: string, id: string): Promise<Dopp
  *  first because raum keeps only the first 4 KB of a submitted prompt. Keep
  *  the `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
 export function doppelLaunchPrompt(
-  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why">,
+  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why" | "correction">,
 ): string {
   const body = item.prompt.trim() || item.title.trim();
   const why = item.why.trim();
-  return [`(doppel:${item.id})\n`, body, why ? `\nContext: ${why}` : ""].join("\n").trim();
+  const correction = item.correction?.trim();
+  return [
+    `(doppel:${item.id})\n`,
+    body,
+    why ? `\nContext: ${why}` : "",
+    correction ? `\nThe developer added: ${correction}` : "",
+  ]
+    .join("\n")
+    .trim();
 }
 
 /** Launch `harness` on `item` where it is (its worktree, or the project
@@ -2425,7 +2646,12 @@ export function doppelClosedLabel(item: DoppelItem): string {
 /** One thing in the conversation. Everything doppel has to say is a message:
  *  what it wrote, a card it raised, a question it asks. */
 export type DoppelEntry = { key: string; atMs: number; slug: string } & (
-  | { kind: "message"; message: DoppelMessage }
+  | {
+      kind: "message";
+      message: DoppelMessage;
+      /** The changes this row reports or asks about (`receiptSeq`). */
+      effects: DoppelEffect[];
+    }
   | { kind: "card"; item: DoppelItem }
   | { kind: "closed"; item: DoppelItem }
   | { kind: "checks"; question: DoppelCheckQuestion }
@@ -2447,14 +2673,34 @@ export const doppelEntrySide = (e: DoppelEntry): "user" | "doppel" | "event" =>
  * a watch from the repository) at the end. The thread's "New: …" line for a
  * card that is shown is left out: the card says it. A check doppel
  * proposes is no row of its own: it is an item of the check question.
+ * `older`: pages loaded by scrolling up, per project; they merge in before
+ * the view's own messages, each message and effect once.
  */
-export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
+export function doppelTimeline(
+  views: DoppelView[],
+  older: Record<string, readonly DoppelThreadPage[]> = {},
+): DoppelEntry[] {
   const entries: DoppelEntry[] = [];
   const asks: DoppelEntry[] = [];
   for (const view of views) {
     const slug = view.projectSlug;
     const shown = new Set([...view.items, ...view.closed].map((i) => i.id));
-    for (const message of view.thread) {
+    const pages = older[slug] ?? [];
+    // The view's copy wins: it is the newer one.
+    const bySeq = new Map<number, DoppelMessage>();
+    for (const m of [...pages.flatMap((p) => p.messages), ...view.thread]) bySeq.set(m.seq, m);
+    const byId = new Map<number, DoppelEffect>();
+    for (const e of [...pages.flatMap((p) => p.effects), ...(view.effects ?? [])])
+      byId.set(e.id, e);
+    const reported = new Map<number, DoppelEffect[]>();
+    for (const e of [...byId.values()].sort(
+      (a, b) => a.messageSeq - b.messageSeq || a.ord - b.ord,
+    )) {
+      if (e.receiptSeq == null) continue;
+      reported.set(e.receiptSeq, [...(reported.get(e.receiptSeq) ?? []), e]);
+    }
+    const thread = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    for (const message of thread) {
       const announces =
         message.role === "event" &&
         message.itemId != null &&
@@ -2467,6 +2713,7 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
         atMs: message.atMs,
         slug,
         message,
+        effects: reported.get(message.seq) ?? [],
       });
     }
     for (const item of view.items) {

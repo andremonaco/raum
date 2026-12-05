@@ -1381,7 +1381,13 @@ export const DoppelChat: Component<{
     setSending(true);
     setHint(null);
     toEnd();
-    const skip = await sendToDoppel(to, text, replyTo);
+    const sent = await sendToDoppel({
+      slug: to,
+      scope: "project",
+      text,
+      replyTo: replyTo != null ? { seq: replyTo } : undefined,
+    });
+    const skip = sent && "skip" in sent ? sent.skip : null;
     setSending(false);
     setOutgoing(null);
     if (skip) {

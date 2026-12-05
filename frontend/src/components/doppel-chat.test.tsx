@@ -318,7 +318,7 @@ describe("<DoppelChat> the conversation", () => {
     await fireEvent.input(box, { target: { value: "stop flagging dependabot PRs" } });
     await fireEvent.keyDown(box, { key: "Enter" });
     expect(called("doppel_send")).toEqual([
-      { projectSlug: "p", text: "stop flagging dependabot PRs", replyTo: null },
+      { projectSlug: "p", text: "stop flagging dependabot PRs", scope: "project", replyTo: null },
     ]);
     await waitFor(() => expect(box.value).toBe(""));
   });
@@ -413,7 +413,9 @@ describe("<DoppelChat> the conversation", () => {
         "your message could not be saved, so nothing was sent",
       ),
     );
-    expect(called("doppel_send")).toEqual([{ projectSlug: "p", text: "yes please", replyTo: 3 }]);
+    expect(called("doppel_send")).toEqual([
+      { projectSlug: "p", text: "yes please", scope: "project", replyTo: { seq: 3 } },
+    ]);
     // Back as it was: the text, and still as the answer it was.
     expect(box.value).toBe("yes please");
     expect(screen.getByTestId("doppel-replying").textContent).toContain("Shall I look into it?");
@@ -1717,7 +1719,7 @@ describe("<DoppelChat> one chat for every project", () => {
     await fireEvent.input(box(), { target: { value: "@q is CI red?" } });
     await fireEvent.keyDown(box(), { key: "Enter" });
     expect(called("doppel_send")).toEqual([
-      { projectSlug: "q", text: "@q is CI red?", replyTo: null },
+      { projectSlug: "q", text: "@q is CI red?", scope: "project", replyTo: null },
     ]);
     // What was sent names the project the way the conversation does.
     const out = screen.getByTestId("doppel-outgoing");
@@ -1733,6 +1735,7 @@ describe("<DoppelChat> one chat for every project", () => {
     expect(called("doppel_send")[1]).toEqual({
       projectSlug: "q",
       text: "@Other and the deploy?",
+      scope: "project",
       replyTo: null,
     });
   });
@@ -1741,7 +1744,12 @@ describe("<DoppelChat> one chat for every project", () => {
     both();
     // Typed or pasted later in the text, a name goes to the project in front.
     for (const text of ["and @Other?", "is CI red in @q.", "mail me @nobody", "@nobody look"]) {
-      expect(await sendNow(text)).toEqual({ projectSlug: "p", text, replyTo: null });
+      expect(await sendNow(text)).toEqual({
+        projectSlug: "p",
+        text,
+        scope: "project",
+        replyTo: null,
+      });
     }
     // One picked from the @ list goes where it says, wherever it stands.
     await waitFor(() => expect(screen.queryByTestId("doppel-thread-busy")).toBeNull());
@@ -1754,12 +1762,14 @@ describe("<DoppelChat> one chat for every project", () => {
     expect(called("doppel_send")[4]).toEqual({
       projectSlug: "q",
       text: "ask @q about CI",
+      scope: "project",
       replyTo: null,
     });
     // Picked for that message only.
     expect(await sendNow("and @q again")).toEqual({
       projectSlug: "p",
       text: "and @q again",
+      scope: "project",
       replyTo: null,
     });
   });
@@ -1778,7 +1788,8 @@ describe("<DoppelChat> one chat for every project", () => {
     expect(await sendNow("unlike @q, merge them")).toEqual({
       projectSlug: "p",
       text: "unlike @q, merge them",
-      replyTo: 3,
+      scope: "project",
+      replyTo: { seq: 3 },
     });
     expect(screen.queryByTestId("doppel-replying")).toBeNull();
 
@@ -1787,12 +1798,18 @@ describe("<DoppelChat> one chat for every project", () => {
     expect(screen.getByTestId("doppel-replying").textContent).toContain("Replying to: There");
     await fireEvent.click(screen.getByLabelText("Stop replying"));
     expect(screen.queryByTestId("doppel-replying")).toBeNull();
-    expect(await sendNow("plain")).toEqual({ projectSlug: "p", text: "plain", replyTo: null });
+    expect(await sendNow("plain")).toEqual({
+      projectSlug: "p",
+      text: "plain",
+      scope: "project",
+      replyTo: null,
+    });
     await choose(screen.getByLabelText("Actions for: There"), "Reply");
     expect(await sendNow("why is it red?")).toEqual({
       projectSlug: "q",
       text: "why is it red?",
-      replyTo: 1,
+      scope: "project",
+      replyTo: { seq: 1 },
     });
   });
 

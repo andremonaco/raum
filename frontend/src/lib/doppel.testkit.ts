@@ -83,6 +83,7 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
     hydration: doppelHydrationFixture(),
   },
   checkedAtMs: {},
+  effects: [],
   blind: {},
   lessons: [],
   settings: {
