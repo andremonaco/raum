@@ -414,6 +414,29 @@ pub fn check_dispositions(
     }
 }
 
+/// The decision `ops` gives `input`, if it gives one this code knows.
+#[must_use]
+pub fn decision(ops: &DoppelOps, input: &LookInput) -> Option<Disposition> {
+    ops.dispositions
+        .iter()
+        .find(|(id, _)| input.named(id))
+        .and_then(|(_, d)| Disposition::parse(d))
+}
+
+/// The finished turns an answer decided `followed` on the strength of its
+/// `verify` ops alone (no live duty follows them). The decision counts only
+/// once one of the turn's claims is applied; until then the turn is kept
+/// unjudged and shown to the next look again.
+#[must_use]
+pub fn followed_on_a_claim(inputs: &[LookInput], ops: &DoppelOps) -> Vec<u64> {
+    inputs
+        .iter()
+        .filter(|i| i.kind == InputKind::Journal && i.followed_by.is_none())
+        .filter(|i| decision(ops, i) == Some(Disposition::Followed))
+        .filter_map(|i| i.seq)
+        .collect()
+}
+
 /// What code fills in from the decisions, so the model never writes it: for
 /// each `add`, `inputs` keeps only this run's journal ids (as `j41`),
 /// `sources` becomes the fact keys of the watch reports it lists (an ideas

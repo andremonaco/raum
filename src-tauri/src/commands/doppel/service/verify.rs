@@ -78,6 +78,9 @@ pub(super) struct Verifying {
     /// Kept turns the journal no longer has.
     gone: Vec<u64>,
     ops: Vec<DoppelOp>,
+    /// Turns the answer decided `followed` on the strength of these ops
+    /// alone (`look::followed_on_a_claim`).
+    followed: Vec<u64>,
 }
 
 impl Verifying {
@@ -124,6 +127,7 @@ impl Verifying {
             completed,
             gone,
             ops: Vec::new(),
+            followed: Vec::new(),
         }
     }
 
@@ -133,10 +137,18 @@ impl Verifying {
         self
     }
 
+    /// The turns its answer decided `followed` on a claim alone.
+    pub(super) fn with_followed(mut self, seqs: Vec<u64>) -> Self {
+        self.followed = seqs;
+        self
+    }
+
     /// The run answered: open or settle a duty for each claim that holds,
     /// then forget the turns it was shown (and those the journal no longer
-    /// has). Called inside the look's ledger mutation, before its other
-    /// ops; `applied_verify_seqs` is what plan 20's decisions read.
+    /// has). A turn decided `followed` whose claims all failed to hold or be
+    /// written is not judged: it is kept, and the next look is shown it
+    /// again (plan 20 §3.5). Called inside the look's ledger mutation,
+    /// before its other ops.
     pub(super) fn judge(&self, ledger: &mut Ledger, slug: &str, now: u64) -> Applied {
         let applied = match &self.store {
             Some(store) if !self.ops.is_empty() => {
@@ -153,8 +165,26 @@ impl Verifying {
             _ => Applied::default(),
         };
         self.forget_gone(ledger, slug);
-        let shown: Vec<u64> = self.completed.iter().map(|e| e.seq).collect();
-        ledger.judged(&shown);
+        let pending: Vec<u64> = self
+            .followed
+            .iter()
+            .copied()
+            .filter(|seq| !applied.applied_verify_seqs.contains(seq))
+            .collect();
+        let judged: Vec<u64> = self
+            .completed
+            .iter()
+            .map(|e| e.seq)
+            .filter(|seq| !pending.contains(seq))
+            .collect();
+        ledger.judged(&judged);
+        if ledger.keep_unjudged(&pending, now) {
+            info!(
+                project = slug,
+                turns = ?pending,
+                "doppel: turns decided followed without an applied claim kept for the next look"
+            );
+        }
         applied
     }
 

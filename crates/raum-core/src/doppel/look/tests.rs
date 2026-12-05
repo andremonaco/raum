@@ -499,3 +499,17 @@ fn old_answers_without_dispositions_still_parse() {
     assert_eq!(new.dispositions["j41"], "new_card");
     assert_eq!(new.ops[0].inputs.as_deref(), Some(&["j41".to_string()][..]));
 }
+
+#[test]
+fn only_a_followed_turn_without_a_duty_waits_for_its_claim() {
+    let journal = [turn(41), turn(42), turn(43)];
+    let mut inputs = look_inputs(&[], &journal, &[], &Ledger::default());
+    // Plan 60 sets this: a duty already follows the turn.
+    inputs[2].followed_by = Some("d1".into());
+    let ops = answer(
+        &[("j41", "followed"), ("42", "done"), ("[j43]", "followed")],
+        Vec::new(),
+    );
+    assert_eq!(decision(&ops, &inputs[1]), Some(Disposition::Done));
+    assert_eq!(followed_on_a_claim(&inputs, &ops), vec![41]);
+}

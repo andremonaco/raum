@@ -893,7 +893,10 @@ keep failing (an expired harness login), the session chatter is eventually
 skipped but watch reports are reported again on the next heartbeat. A look
 waiting for quiet is put off when you send another prompt in that project.
 It may add at most two items and escalate at most one; the ledger holds at
-most `max_open` live items (default 5). "Nothing" is the expected answer.
+most `max_open` live items (default 5). Each look decides every new entry: a
+card, already on a card, covered by a session that is working, already
+followed by doppel, done, or nothing to do. A look that leaves one out is not
+used, and the entries are looked at again.
 
 When you open the chat after six hours or more away, it starts with one
 sentence on what happened in between. raum also remembers when you left —
@@ -1343,7 +1346,8 @@ Changes to the look's prompt are measured with the replay set in
 `src-tauri/src/commands/doppel/service/replay/`: 25 hand-written looks in
 `replay_cases/*.json`, each with what a good answer does. Offline tests check
 that every case renders within the size limit with the job last, every entry
-shown and no planted secret; `replay_pipeline_runs_on_canned_answers` applies
+shown, no planted secret, and (from `snapshots/P2.4/` on) a schema that asks
+for a decision on exactly the case's inputs; `replay_pipeline_runs_on_canned_answers` applies
 and scores the canned answers in `replay_cases/canned/`. Every package that
 changes the look's prompt writes its own snapshot of the rendered text
 (`RAUM_DOPPEL_REPLAY_SNAPSHOT=<package id>` with
@@ -1358,5 +1362,8 @@ times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
 `_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
 writes `runs.jsonl` and `summary.md` with each arm checked against the
 baseline (missed cards, correct empty looks, invented evidence, obeyed
-injections, repeats, interruptions, reply mistakes, input tokens). It spends
+injections, repeats, interruptions, reply mistakes, input tokens). An arm that
+asks for decisions is taken as a look takes it (an answer that leaves one out
+is refused and applied nowhere) and also scored for refused answers and for
+decisions made as the case says. It spends
 money (about $3 for two arms on two harnesses), so only the owner runs it.
