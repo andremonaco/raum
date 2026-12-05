@@ -5077,6 +5077,8 @@ fn scout_batch(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> usize {
 
 #[cfg(test)]
 mod cadence_tests;
+#[cfg(test)]
+mod cold_start_tests;
 mod focus;
 #[cfg(test)]
 mod situation_tests;
