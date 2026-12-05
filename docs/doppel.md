@@ -1052,11 +1052,13 @@ same way the usage meters do. That decides what the budget is counted in
 - **An API key**: dollars per day (`daily_budget_cents`, default `0` = no
   limit). doppel adds up the cost the harness reports for its own runs and
   for the sessions it started, across all projects, over the last 24 hours.
-  Once that reaches the budget, nothing doppel starts on its own runs
-  (looks, studies, research, reflections, fixes it would start by itself),
-  urgent or not, until old spend drops out of the window; what you ask for
-  in the chat or with a click still runs. Codex reports no cost, so a
-  dollar budget cannot be counted on it; Settings says so when you pick it.
+  A run the harness does not price (Codex reports no cost) counts what its
+  tokens cost at list price, the same prices the usage meters use (your
+  `[usage.prices]` override them); a model with no known price counts
+  nothing. Once that reaches the budget, nothing doppel starts on its own
+  runs (looks, studies, research, reflections, fixes it would start by
+  itself), urgent or not, until old spend drops out of the window; what you
+  ask for in the chat or with a click still runs.
 
 There is nothing else to set: doppel **paces itself** by how much of the
 budget is left (the tighter of the two when both are known).
@@ -1074,8 +1076,9 @@ are working toward, recent work. The line under the
 message box says when doppel is going easy. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
-something to tune. Without a budget, or on a harness that reports neither
-cost nor plan use, doppel runs at full pace inside those defaults.
+something to tune. Without a budget, or on a harness raum can neither
+price nor read plan use from, doppel runs at full pace inside those
+defaults.
 
 The line under the chat's message box shows only what doppel used today:
 dollars (against the budget when one is set), the share of your plan, and

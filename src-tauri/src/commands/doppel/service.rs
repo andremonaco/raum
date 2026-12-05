@@ -1477,9 +1477,10 @@ impl DoppelService {
                 .is_some_and(|used| used * 100.0 >= f64::from(cfg.plan_ceiling_percent))
     }
 
-    /// What doppel's own runs and the sessions it started reported as cost
-    /// in the last 24 h, across every project, in millionths of a dollar.
-    /// Runs on a harness that does not price itself count as nothing.
+    /// What doppel's own runs and the sessions it started cost in the last
+    /// 24 h, across every project, in millionths of a dollar. A run on a
+    /// harness that does not price itself counts its tokens at list price
+    /// ([`spends_since`]).
     pub(crate) fn spent_today_micros(&self, state: &AppHandleState, now: u64) -> u64 {
         let slugs = state
             .config_store
@@ -2148,6 +2149,7 @@ impl DoppelService {
                 model: job.spec.model.clone(),
                 duration_ms: started.elapsed().as_millis() as u64,
                 cost_usd: usage.cost_usd,
+                estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
                 input_tokens: usage.input_tokens + usage.cached_tokens,
                 output_tokens: usage.output_tokens,
                 ..RunRecord::default()
@@ -2484,6 +2486,7 @@ impl DoppelService {
                 model: job.spec.model.clone(),
                 duration_ms: started.elapsed().as_millis() as u64,
                 cost_usd: usage.cost_usd,
+                estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
                 input_tokens: usage.input_tokens + usage.cached_tokens,
                 output_tokens: usage.output_tokens,
                 ..RunRecord::default()
@@ -2861,6 +2864,7 @@ impl DoppelService {
             model: job.spec.model.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             ..RunRecord::default()
@@ -3074,6 +3078,7 @@ impl DoppelService {
             harness: Some(plan.job.harness),
             model: plan.job.spec.model.clone(),
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&plan.job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -3248,6 +3253,7 @@ impl DoppelService {
             kind: Some(kind),
             strong: true,
             cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             harness: Some(job.harness),
@@ -5263,8 +5269,9 @@ pub(super) fn is_look(run: &RunRecord) -> bool {
     !run.strong && !run.scout && !run.study && !run.manual
 }
 
-/// Reported cost since `since`, in millionths of a dollar: the ledger's own
-/// runs plus the sessions started from its cards.
+/// Cost since `since`, in millionths of a dollar: the ledger's own runs
+/// (as reported, else as estimated from their tokens) plus the sessions
+/// started from its cards.
 pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
     spends_since(ledger, since)
         .iter()
@@ -5273,20 +5280,46 @@ pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
 }
 
 /// Each spend since `since`: `(at_ms, millionths of a dollar)`, the
-/// ledger's own runs and the sessions started from its cards.
+/// ledger's own runs and the sessions started from its cards. A run the
+/// harness did not price counts what its tokens cost at list price, so a
+/// dollar budget also holds on a harness that reports no cost; a run with
+/// neither counts nothing.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(super) fn spends_since(ledger: &Ledger, since: u64) -> Vec<(u64, u64)> {
     let runs = ledger
         .runs
         .iter()
         .filter(|r| r.at_ms >= since)
-        .filter_map(|r| Some((r.at_ms, (r.cost_usd?.max(0.0) * 1e6).round() as u64)));
+        .filter_map(|r| {
+            let usd = r.cost_usd.or(r.estimated_cost_usd)?;
+            Some((r.at_ms, (usd.max(0.0) * 1e6).round() as u64))
+        });
     let dispatched = ledger
         .items
         .iter()
         .filter(|i| i.dispatched && i.dispatch_at_ms >= since)
         .map(|i| (i.dispatch_at_ms, i.dispatch_cost_micros));
     runs.chain(dispatched).collect()
+}
+
+/// List prices to estimate what a run cost when its harness reported
+/// nothing: the built-in table with the user's `[usage.prices]`, as
+/// `session_tokens` prices the sessions doppel starts.
+pub(super) fn run_prices(state: &AppHandleState) -> raum_core::usage::PriceTable {
+    let overrides = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|s| s.read_config().ok())
+        .map(|cfg| cfg.usage.prices)
+        .unwrap_or_default();
+    raum_core::usage::PriceTable::with_overrides(&overrides)
+}
+
+/// [`run_prices`] of the running app.
+pub(super) fn app_prices<R: Runtime>(app: &AppHandle<R>) -> raum_core::usage::PriceTable {
+    let state: tauri::State<'_, AppHandleState> = app.state();
+    run_prices(&state)
 }
 
 pub(super) fn runs_today(ledger: &Ledger, strong: bool) -> usize {

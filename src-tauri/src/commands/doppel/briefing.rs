@@ -1,11 +1,13 @@
 //! "While you were away": what doppel found, handled, followed and spent
 //! since a moment, counted from the ledgers and the duties — no model
-//! involved.
+//! involved. And the last seven days: what doppel cost beside what came of
+//! it ([`doppel_week`], plan 20 §3.2).
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use raum_core::doppel::duty::covering;
+use raum_core::doppel::tally::{Week, week};
 use raum_core::doppel::{
     Actor, DismissReason, DoppelItem, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, ItemKind,
     ItemStatus, Ledger, RunRecord,
@@ -356,6 +358,129 @@ fn briefing_duties(store: &DoppelStore, slug: &str, since_ms: u64) -> Vec<Duty> 
     duties
 }
 
+/// The projects a summary of "all projects" covers: every one not hidden.
+fn visible_slugs(state: &AppHandleState) -> Vec<String> {
+    state
+        .config_store
+        .lock()
+        .ok()
+        .map(|store| {
+            store
+                .list_project_slugs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|slug| {
+                    store
+                        .read_project(slug)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| !p.hidden)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What doppel cost and what came of it over the last seven days, in one
+/// project or summed over every visible one. Counted from each ledger's
+/// day tally and what the ledger keeps (`tally::week`), no model involved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoppelWeek {
+    /// Midnight UTC of the first day counted.
+    pub since_ms: u64,
+    /// Days counted: 7, fewer when doppel has not run that long, 0 when it
+    /// never ran.
+    pub days: u32,
+    /// Its runs (reported or estimated) and the sessions it started, in
+    /// millionths of a dollar.
+    pub cost_micros: u64,
+    /// How much of `cost_micros` is estimated from tokens and list prices.
+    pub estimated_micros: u64,
+    /// Runs neither reported nor estimated: not in `cost_micros`.
+    pub unpriced_runs: u32,
+    pub looks: u32,
+    /// Looks that changed nothing.
+    pub empty_looks: u32,
+    pub failed_runs: u32,
+    /// Cards doppel added, and closed.
+    pub cards: u32,
+    pub closed_by_doppel: u32,
+    pub investigations: u32,
+    pub fixes_started: u32,
+    pub prs_merged: u32,
+    /// What doppel reported, by how the developer took it in those days.
+    pub acted: u32,
+    pub turned_down: u32,
+    pub wrong: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl DoppelWeek {
+    /// The sum of `weeks` (one per project) at `now_ms`: from the earliest
+    /// first day counted, as many days as the project known longest.
+    fn of(weeks: &[Week], now_ms: u64) -> Self {
+        let mut out = Self {
+            since_ms: weeks
+                .iter()
+                .map(|w| w.since_ms)
+                .min()
+                .unwrap_or_else(|| week(&Ledger::default(), now_ms).since_ms),
+            days: weeks.iter().map(|w| w.days).max().unwrap_or(0),
+            ..Self::default()
+        };
+        for w in weeks {
+            let r = &w.runs;
+            out.cost_micros += r.cost_micros + r.estimated_micros + w.sessions_cost_micros;
+            out.estimated_micros += r.estimated_micros;
+            out.unpriced_runs += r.unpriced;
+            out.looks += r.looks;
+            out.empty_looks += r.empty_looks;
+            out.failed_runs += r.failed;
+            out.cards += r.cards;
+            out.closed_by_doppel += r.closed;
+            out.investigations += r.investigations;
+            out.fixes_started += w.fixes_started;
+            out.prs_merged += w.prs_merged;
+            out.acted += w.acted;
+            out.turned_down += w.turned_down;
+            out.wrong += w.wrong;
+            out.input_tokens += r.input_tokens;
+            out.output_tokens += r.output_tokens;
+        }
+        out
+    }
+}
+
+/// [`doppel_week`] at `now_ms`.
+fn week_of(
+    state: &AppHandleState,
+    svc: &DoppelService,
+    project_slug: Option<String>,
+    now_ms: u64,
+) -> DoppelWeek {
+    let slugs = match project_slug {
+        Some(slug) => vec![slug],
+        None => visible_slugs(state),
+    };
+    let weeks: Vec<Week> = slugs
+        .iter()
+        .map(|slug| week(&svc.ledger(slug), now_ms))
+        .collect();
+    DoppelWeek::of(&weeks, now_ms)
+}
+
+/// The last seven days of one project, or of every visible one (`None`).
+#[tauri::command(async)]
+pub fn doppel_week(
+    state: State<'_, AppHandleState>,
+    svc: State<'_, DoppelService>,
+    project_slug: Option<String>,
+) -> DoppelWeek {
+    week_of(&state, &svc, project_slug, now_ms())
+}
+
 /// What happened since `since_ms` in one project, or in every visible one
 /// (`project_slug = None`).
 #[tauri::command(async)]
@@ -367,25 +492,7 @@ pub fn doppel_briefing(
 ) -> DoppelBriefing {
     let slugs = match project_slug {
         Some(slug) => vec![slug],
-        None => state
-            .config_store
-            .lock()
-            .ok()
-            .map(|store| {
-                store
-                    .list_project_slugs()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|slug| {
-                        store
-                            .read_project(slug)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| !p.hidden)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        None => visible_slugs(&state),
     };
     let projects: Vec<(String, Ledger, Vec<Duty>)> = slugs
         .into_iter()
@@ -557,6 +664,136 @@ mod tests {
             json["blind"][1],
             serde_json::json!({ "projectSlug": "shop", "watch": "ci" })
         );
+    }
+
+    /// A config store with projects `p1`, `p2` and the hidden `h`, and a
+    /// service whose ledgers are kept in `dir`.
+    fn three_projects(dir: &std::path::Path) -> (AppHandleState, DoppelService) {
+        use raum_core::store::ConfigStore;
+        let config = ConfigStore::new(dir.join("config"));
+        config.ensure_layout().unwrap();
+        for (slug, hidden) in [("p1", false), ("p2", false), ("h", true)] {
+            let root = dir.join(slug);
+            std::fs::create_dir_all(&root).unwrap();
+            let mut project = raum_core::project::project_with_defaults(slug, root);
+            project.slug = slug.into();
+            project.hidden = hidden;
+            config.write_project(&project).unwrap();
+        }
+        let state = AppHandleState {
+            config_store: std::sync::Mutex::new(config),
+            ..AppHandleState::default()
+        };
+        (state, DoppelService::with_root(&dir.join("doppel")))
+    }
+
+    #[test]
+    fn the_week_adds_runs_sessions_and_responses() {
+        use raum_core::doppel::tally::DAY_MS;
+        use raum_core::doppel::{Reported, Response, RunOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let (state, svc) = three_projects(dir.path());
+        let now = 400 * DAY_MS + 1_000;
+        let busy = |slug: &str, cost: Option<f64>, estimate: Option<f64>| {
+            svc.mutate(slug, |ledger, _| {
+                ledger.record_run(RunRecord {
+                    at_ms: now - DAY_MS,
+                    cost_usd: cost,
+                    estimated_cost_usd: estimate,
+                    added: 1,
+                    outcome: RunOutcome::Changed,
+                    input_tokens: 1_000,
+                    output_tokens: 100,
+                    ..RunRecord::default()
+                });
+                ledger.record_run(RunRecord {
+                    at_ms: now,
+                    ..RunRecord::default()
+                });
+                ledger.memory.push(Reported {
+                    id: "r1".into(),
+                    response: Response::Acted,
+                    at_ms: now,
+                    ..Reported::default()
+                });
+                ledger.items.push(DoppelItem {
+                    id: "fix001".into(),
+                    dispatched: true,
+                    dispatched_at_ms: now - 10,
+                    dispatch_cost_micros: 100_000,
+                    fix_branch: Some("doppel/fix001".into()),
+                    ..DoppelItem::default()
+                });
+                true
+            });
+        };
+        busy("p1", Some(0.5), None);
+        // Codex reports no cost: an estimate.
+        busy("p2", None, Some(0.25));
+        busy("h", Some(9.0), None);
+
+        let p1 = week_of(&state, &svc, Some("p1".into()), now);
+        assert_eq!(p1.days, 2);
+        assert_eq!(p1.since_ms, (now / DAY_MS - 1) * DAY_MS);
+        assert_eq!((p1.cost_micros, p1.estimated_micros), (600_000, 0));
+        assert_eq!((p1.looks, p1.empty_looks, p1.cards), (2, 1, 1));
+        assert_eq!((p1.fixes_started, p1.acted, p1.unpriced_runs), (1, 1, 1));
+        let p2 = week_of(&state, &svc, Some("p2".into()), now);
+        assert_eq!((p2.cost_micros, p2.estimated_micros), (350_000, 250_000));
+
+        // Every visible project, summed; the hidden one left out.
+        let all = week_of(&state, &svc, None, now);
+        assert_eq!(all.cost_micros, 950_000);
+        assert_eq!(all.estimated_micros, 250_000);
+        assert_eq!((all.looks, all.cards, all.fixes_started), (4, 2, 2));
+        assert_eq!(
+            (all.acted, all.input_tokens, all.output_tokens),
+            (2, 2_000, 200)
+        );
+        assert_eq!(all.days, 2);
+
+        // Nothing ran anywhere: no days, nothing spent.
+        let quiet = tempfile::tempdir().unwrap();
+        let (state, svc) = three_projects(quiet.path());
+        let none = week_of(&state, &svc, None, now);
+        assert_eq!((none.days, none.cost_micros, none.looks), (0, 0, 0));
+        assert_eq!(none.since_ms, (now / DAY_MS - 6) * DAY_MS);
+    }
+
+    #[test]
+    fn the_week_serialises_to_the_agreed_shape() {
+        let json = serde_json::to_value(DoppelWeek::of(&[], 0)).unwrap();
+        let keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected = vec![
+            "sinceMs",
+            "days",
+            "costMicros",
+            "estimatedMicros",
+            "unpricedRuns",
+            "looks",
+            "emptyLooks",
+            "failedRuns",
+            "cards",
+            "closedByDoppel",
+            "investigations",
+            "fixesStarted",
+            "prsMerged",
+            "acted",
+            "turnedDown",
+            "wrong",
+            "inputTokens",
+            "outputTokens",
+        ];
+        let mut keys = keys;
+        keys.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert!(json["costMicros"].is_u64() && json["days"].is_u64());
     }
 
     #[test]
