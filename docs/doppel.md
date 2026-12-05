@@ -264,13 +264,14 @@ are the answers under a question doppel asks. Everything it has to say is a mess
 - **What it writes**: answers to you, investigation reports, and short
   system lines ("Merged Dependabot PR #12 …"). **Reply** in the **⋯** menu
   beside one of its messages answers that message: doppel then answers with
-  it in mind.
+  it in mind. When doppel answers a message that is not right above, its
+  answer quotes it in one line.
 - **Cards**: something nobody is handling, as a message with its stage and
   kind, a title and why it matters. What can be done about it is in the
   quiet **⋯** menu beside the message: **Reply**, the recommended action
-  with what it costs ("Investigate · read-only"), the others, and already
-  done, snooze or dismiss. **Details** unfolds the evidence,
-  an investigation's report and the exact text an agent would be told. A
+  with what it costs ("Investigate · read-only"), the others, and **Mark
+  done**, **Remind me tomorrow**, **Dismiss** and **Dismiss — it's wrong**.
+  **Details** unfolds the evidence, an investigation's report and the exact text an agent would be told. A
   card a session is working on says so, with **Show the session**. A card
   from a look doppel started on its own has **Why this?**, which says what
   it picked and why.
@@ -294,10 +295,14 @@ works, the conversation ends in its typing dots with what it is doing.
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
 its project, in the project's colour. What you write goes to the active
-project, or to the one you reply to. To send it elsewhere, start the message
-with **@** and the project (`@my-app is the release ready?`) or pick one from
-the list that **@** opens; a name later in the text does not move it. Each
-answer is to one message: doppel answers the message you replied to, or the
+project. Start a message with **@** and a project's name to send it there
+(`@my-app is the release ready?`; an **@** at the start opens the list of
+projects), or with **@all** for all your projects; a name later in the text
+does not move it, and a line above the message box says where it goes ("To
+doppel · my-app", "To doppel · all projects"). **Reply**, in a message's
+**⋯** menu, answers that message and goes to its project, whatever the
+message names; choosing another project from the **@** list stops replying.
+Each answer is to one message: doppel answers the message you replied to, or the
 one you just wrote, not whatever came last. If your message could not be
 saved, it comes back to the message box and nothing is sent. A project
 counts as seen only for what was actually on screen: a card you did not
@@ -333,9 +338,9 @@ answered once; after that its answer shows under it ("Saved.", "Saved for
 all projects.", "Started.", "Not now."). Starting from a question counts as
 your own click on the card, the same as **Investigate** or **Fix in a
 worktree** there; a start that did not happen says why under the question.
-What a message changed can be taken back with **Undo** in that message's
-**⋯** menu, one Undo per change ("Undo: remove the card", "Undo: forget
-this aim"). Undo puts back only what is still as the message left it: a card
+What a message changed can be taken back with **Undo** in the **⋯** menu
+of the line that says so, one Undo per change ("Undo: remove the card",
+"Undo: forget this aim"). Undo puts back only what is still as the message left it: a card
 you closed since, or a setting you changed yourself, stays as you left it,
 and Undo says so. Undoing a permission taken back gives it back only where
 you had granted it before. An investigation or a fix that started cannot be
@@ -355,7 +360,8 @@ older message is not picked up again: one that was not read yet offers
 says "I did not get to answer this before raum closed. Ask again if it
 still matters." If your message could not be read for changes, doppel says
 so under it, nothing was changed, and **Send again** in its **⋯** menu
-reads it once more. Older messages load as you scroll up.
+reads it once more. Older messages load as you scroll up; above the first
+one the chat says "Start of your conversation with doppel".
 
 When nothing needs you, the chat says what that covers: "All clear · checked
 pull requests, CI and issues 4m ago", and below it what doppel **could not
@@ -430,11 +436,14 @@ session for everything else.
   which checks it ran and how they went, and not to merge it. raum starts it itself, so a fix doppel
   decides on starts even when the chat is not open. The card then
   shows the pull request and its checks,
-- mark it *already done*, snooze it for a day, or dismiss it as *not wanted* /
-  *wrong*, each with an **Undo** for a few seconds. Dismissed items are kept
-  as memory and not proposed again, unless something new shows the same
-  thing now breaks (a failing check, an error, a new alert): then it comes
-  back as a new risk that says what changed.
+- mark it done, remind you tomorrow, or dismiss it. To say why, reply to the
+  card ("that's wrong", "already fixed in #12", "yes, but only for the
+  API"); doppel says what it did with your reply. For now a reply does not
+  close the card: doppel notes what you said, and **Dismiss — it's wrong**
+  in the card's menu closes it. Dismissed items are kept as
+  memory and not proposed again, unless something new shows the same thing
+  now breaks (a failing check, an error, a new alert): then it comes back as
+  a new risk that says what changed.
 
 **What the agent will be told** unfolds the exact prompt a fix would be
 started with, as raum would send it, so you approve the instruction and not
@@ -508,28 +517,31 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   written down in the project, the reflection proposes recording it. A
   reflection that fails is tried again a few hours later; only one that
   worked waits for new verdicts.
-- **It remembers what you told it.** Background looks see what you wrote to
-  doppel in the last two weeks, also when it did not become a standing
-  instruction, each message with how long ago you wrote it. Only a standing
-  instruction keeps applying; the rest counts as said at that time.
+- **It remembers what you told it.** What you asked for is kept as
+  instructions and cards. When it answers you it also looks up earlier
+  messages on the same subject and says from when. Background looks see what
+  you wrote to doppel in the last two weeks, also when it did not become a
+  standing instruction, each message with how long ago you wrote it. Only a
+  standing instruction keeps applying; the rest counts as said at that
+  time.
 - **Learning is never silent, and never final.** When that happens it tells
   you once in the thread ("… I'll leave that alone for a month. Undo in this
   message's ⋯ menu brings it back."), and **Undo** in that message's **⋯**
   menu ends it at once. It is doppel's own conclusion, not your
   instruction, and doppel is never told it is yours. The watch is still
   checked, so it stays current: doppel only stops raising what it finds, and
-  you can still ask about it in the chat. Tell doppel you want the category
-  back, or act on one of its reports again (start a session, have it
-  investigated, say it is done), and it raises them again; it tells you so.
-  That also resets what it had counted, and what is still reported is judged
-  afresh. A report you turned down stays turned down.
+  you can still ask about it in the chat. Acting on one of its reports again
+  (start a session, have it investigated, say it is done) brings the
+  category back too, and it tells you so. Either way it resets what it had
+  counted, and what is still reported is judged afresh. A report you turned
+  down stays turned down.
 
 **The conversation**: write to doppel like to a colleague:
 
-- "look into why the deploy workflow keeps failing" → it adds an item and, if
-  it cannot judge it itself, escalates.
-- "stop flagging Dependabot PRs" → it records a **standing instruction**, and
-  its answer starts with the instruction as it was stored.
+- "look into why the deploy workflow keeps failing" → it adds a card and
+  asks whether to start an investigation now.
+- "stop flagging Dependabot PRs" → it asks once whether to keep that as a
+  **standing instruction**.
 
 ## Getting to know a project
 
@@ -829,11 +841,13 @@ dumps, and output stripped of credentials before anything keeps it.
 
 ## Standing instructions
 
-You give instructions by writing them to doppel, and take them back the same
+You give instructions by writing them to doppel and take them back the same
 way ("you can flag Dependabot PRs again"); ask it what it was told and it
 lists them — yours for this project, the ones it learned, and the ones for
-all projects. Say "never flag Dependabot PRs in any of my projects" and it
-records a global one. An
+all projects. Instructions that make it watch or raise less, and taking one
+back, are confirmed with one click. An instruction is for the project you
+wrote to; it is for all projects when you wrote to **@all** or chose **All
+projects** on its question, never because of how it was worded. An
 instruction that names a whole watch switches that watch off
 deterministically — it is not polled and cannot produce items. Everything
 else is given to doppel verbatim on every look. Global instructions live in
@@ -1391,6 +1405,8 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 ## Not yet
 
+- doppel does not summarise old conversation. It finds earlier messages by
+  their words, so a message phrased very differently may not come up.
 - doppel does not use MCP servers or other connections configured in your
   harness; it observes through CLIs on your `PATH`.
 - Codex files its sessions by date, not by project: a study opens the 5 000
