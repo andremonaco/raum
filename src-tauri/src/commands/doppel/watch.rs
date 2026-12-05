@@ -733,15 +733,7 @@ async fn run_bounded(
         return Err("empty command".to_string());
     };
     let resolved = which::which(program).map_err(|_| format!("`{program}` is not installed"))?;
-    let mut cmd = tokio::process::Command::new(resolved);
-    cmd.args(args)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for var in SCRUBBED_ENV {
-        cmd.env_remove(var);
-    }
+    let mut cmd = readonly_command(&resolved, program, args, root);
     let mut child = match in_own_group(&mut cmd).spawn() {
         Ok(child) => child,
         Err(e) => return Ok((None, clip_output(&format!("could not run: {e}"), false))),
@@ -783,6 +775,39 @@ async fn run_bounded(
         ),
     };
     Ok((exit, clip_output(&text, cut)))
+}
+
+/// What `az` needs to run a read-only command and nothing more (plan 25
+/// §3.10): it never installs an extension on demand, prints errors only and
+/// no colour.
+const AZ_ENV: &[(&str, &str)] = &[
+    ("AZURE_EXTENSION_USE_DYNAMIC_INSTALL", "no"),
+    ("AZURE_CORE_ONLY_SHOW_ERRORS", "1"),
+    ("AZURE_CORE_NO_COLOR", "1"),
+];
+
+/// The process for a read-only command: `program` resolved to `resolved`,
+/// in `root`, no stdin, without raum's session variables, with what its
+/// program needs to stay read-only ([`AZ_ENV`]).
+fn readonly_command(
+    resolved: &Path,
+    program: &str,
+    args: &[String],
+    root: &Path,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(resolved);
+    cmd.args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+    if program == "az" {
+        cmd.envs(AZ_ENV.iter().copied());
+    }
+    cmd
 }
 
 /// Redact, then keep the first [`WATCH_OUTPUT_CHARS`]. Output that was cut
@@ -1649,6 +1674,33 @@ mod tests {
         assert!(parse_security_alerts(&json!([])).is_empty());
         // An error object instead of a list (alerts disabled) yields nothing.
         assert!(parse_security_alerts(&json!({ "message": "Not Found" })).is_empty());
+    }
+
+    #[test]
+    fn az_checks_run_without_installing_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let envs = |program: &str| -> Vec<(String, Option<String>)> {
+            readonly_command(Path::new("/usr/bin/true"), program, &[], dir.path())
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+        let az = envs("az");
+        for (key, value) in AZ_ENV {
+            assert!(
+                az.contains(&((*key).to_string(), Some((*value).to_string()))),
+                "{key}"
+            );
+        }
+        // raum's session variables are removed for every program.
+        assert!(az.contains(&(SCRUBBED_ENV[0].to_string(), None)));
+        assert!(!envs("kubectl").iter().any(|(k, _)| k.starts_with("AZURE_")));
     }
 
     #[tokio::test]

@@ -460,23 +460,17 @@ describe("one doppel for every project", () => {
       items: [item({ title: "Only this" }), item({ id: "bbbbbb", status: "claimed" })],
     });
     expect(doppelOverview([claimed], "a").line).toBe("Only this");
-    // A health check waiting for an answer needs the user as well.
+    // The check question waiting for an answer needs the user as well.
     const asks = view({
       projectSlug: "a",
       items: [item()],
-      knowledge: {
-        facts: [],
-        lastStudyMs: 0,
-        probes: [
-          {
-            id: "p1",
-            command: "fly status",
-            purpose: "",
-            status: "proposed",
-            createdAtMs: 1,
-            lastRunMs: 0,
-            lastOutput: "",
-          },
+      checkQuestion: {
+        id: "q1",
+        askedMs: 1,
+        first: true,
+        items: [
+          { key: "p1", kind: "status", label: "x", command: "fly status", leftOut: false },
+          { key: "p2", kind: "status", label: "y", command: "fly status -a b", leftOut: false },
         ],
       },
     });
@@ -1631,7 +1625,7 @@ describe("the conversation", () => {
     expect(seqs).toEqual([3, 4, 5]);
   });
 
-  it("puts what waits for an answer last: health checks, then what the repository asks to run", () => {
+  it("puts what the repository asks to run last, and has no row for a proposed check", () => {
     const a = view({
       projectSlug: "a",
       sources: [source()],
@@ -1649,35 +1643,51 @@ describe("the conversation", () => {
       knowledge: { facts: [], lastStudyMs: 0, probes: [probe("p4", "proposed")] },
     });
     const t = doppelTimeline([a, b]);
-    expect(t.map((e) => e.key)).toEqual([
-      "b:i:ab12cd",
-      "a:m:1",
-      "a:p:p1",
-      "b:p:p4",
-      "a:c:custom.migrations",
-    ]);
-    expect(t.slice(2).map(doppelEntrySide)).toEqual(["doppel", "doppel", "doppel"]);
-    // An allowed watch asks nothing; only the proposed health check does.
+    expect(t.map((e) => e.key)).toEqual(["b:i:ab12cd", "a:m:1", "a:c:custom.migrations"]);
+    expect(t.map((e) => e.kind)).not.toContain("probe");
+    expect(doppelEntrySide(t[2]!)).toBe("doppel");
+    // An allowed watch asks nothing, and a proposed check asks only through
+    // the check question.
     expect(
-      doppelTimeline([
-        view({ sources: [source({ status: "active" })], knowledge: a.knowledge }),
-      ]).map((e) => e.key),
-    ).toEqual(["p:p:p1"]);
+      doppelTimeline([view({ sources: [source({ status: "active" })], knowledge: a.knowledge })]),
+    ).toEqual([]);
   });
 
-  it("no longer offers a health check that is paused because it reads logs", () => {
-    const paused = { ...probe("p1", "proposed"), paused: "reads log lines" };
-    const t = doppelTimeline([
-      view({ knowledge: { facts: [], lastStudyMs: 0, probes: [paused, probe("p2", "proposed")] } }),
-    ]);
-    expect(t.map((e) => e.key)).toEqual(["p:p:p2"]);
+  it("doppelTimeline places the check question at askedMs", () => {
+    const question = {
+      id: "q1",
+      askedMs: NOW - 2000,
+      first: true,
+      items: [
+        { key: "p1", kind: "status" as const, label: "x", command: "fly status", leftOut: false },
+      ],
+    };
+    const a = view({
+      projectSlug: "a",
+      thread: [
+        { seq: 1, atMs: NOW - 3000, role: "doppel", text: "Before." },
+        // The overview it was posted with, at the same moment.
+        { seq: 2, atMs: NOW - 2000, role: "doppel", text: "Here is what I understand." },
+        { seq: 3, atMs: NOW - 1000, role: "user", text: "After." },
+      ],
+      knowledge: { facts: [], lastStudyMs: 0, probes: [probe("p1", "proposed")] },
+      permissionOffers: [{ capability: "research", times: 4 }],
+      checkQuestion: question,
+    });
+    const t = doppelTimeline([a]);
+    expect(t.map((e) => e.key)).toEqual(["a:m:1", "a:m:2", "a:k:q1", "a:m:3", "a:o:research"]);
+    const asked = t[2]!;
+    expect(asked.atMs).toBe(NOW - 2000);
+    expect(asked.kind === "checks" && asked.question).toBe(question);
+    expect(doppelEntrySide(asked)).toBe("doppel");
+    // Answered (or closed): gone.
+    expect(doppelTimeline([view({ projectSlug: "a" })])).toEqual([]);
   });
 
   it("asks whether it may do something on its own among the questions, before the repository's", () => {
     const a = view({
       projectSlug: "a",
       sources: [source()],
-      knowledge: { facts: [], lastStudyMs: 0, probes: [probe("p1", "proposed")] },
       permissionOffers: [
         { capability: "research", times: 4 },
         { capability: "fix", times: 3 },
@@ -1688,7 +1698,6 @@ describe("the conversation", () => {
     const t = doppelTimeline([a, b]);
     expect(t.map((e) => e.key)).toEqual([
       "a:m:1",
-      "a:p:p1",
       "a:o:research",
       "a:o:fix",
       "b:o:observe",

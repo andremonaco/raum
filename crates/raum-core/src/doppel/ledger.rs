@@ -261,6 +261,9 @@ impl Ledger {
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     }
                 }
+                // The project model is written by a study alone
+                // (`understanding::study::apply_study_ops`).
+                "entry" | "absent" => Err(Refusal::NotHere),
                 // Once the overview is shown, how the project works lives in
                 // the project model, which only a study writes: no look,
                 // chat turn or scout adds a fact about it.
@@ -335,6 +338,9 @@ impl Ledger {
                     report.knowledge += u32::from(forgotten.is_ok());
                     forgotten
                 }
+                // Before the first overview no run proposes a check; after
+                // it a proposal waits for the next check question.
+                "probe" if !self.understanding.ready() => Err(Refusal::NotHere),
                 "probe" => {
                     let command = op.prompt.as_deref().unwrap_or_default();
                     let id = self.fresh_id(command, now_ms);
@@ -1633,7 +1639,7 @@ impl Ledger {
             .retain(|i| i.status.is_live() || i.updated_at_ms >= cutoff);
     }
 
-    fn fresh_id(&self, title: &str, now_ms: u64) -> String {
+    pub(crate) fn fresh_id(&self, title: &str, now_ms: u64) -> String {
         let mut salt = 0u32;
         loop {
             let mut h = Sha256::new();
@@ -3553,6 +3559,8 @@ mod tests {
     #[test]
     fn every_op_leaves_an_outcome() {
         let mut l = ledger_with(&["Fix the parser"]);
+        // After the first overview, where a look may propose a check.
+        l.understanding.overview.shown_ms = 1;
         let card = l.items[0].id.clone();
         let rule_id = l.add_rule("Be brief", None, 1).unwrap();
         let ops = DoppelOps {
@@ -3563,8 +3571,10 @@ mod tests {
                     ..op("escalate", &card)
                 },
                 DoppelOp {
-                    kind: Some("deploy".into()),
-                    note: Some("Runs on Fly.io".into()),
+                    // Recent work: after the overview the model holds how
+                    // it runs.
+                    kind: Some("history".into()),
+                    note: Some("Moved the app to Fly.io".into()),
                     ..DoppelOp::default()
                 }
                 .with_op("know"),
@@ -3784,10 +3794,13 @@ mod tests {
     #[test]
     fn doppel_learns_facts_and_proposes_only_safe_probes() {
         let mut l = Ledger::default();
+        // After the first overview, where a look may propose a check.
+        l.understanding.overview.shown_ms = 1;
         let know = DoppelOp {
             op: "know".into(),
-            kind: Some("deploy".into()),
-            note: Some("Deployed to Fly.io as app raum-web".into()),
+            // Recent work: after the overview the model holds how it runs.
+            kind: Some("history".into()),
+            note: Some("Moved the app to Fly.io as raum-web".into()),
             ..DoppelOp::default()
         };
         let probe = |command: &str| DoppelOp {

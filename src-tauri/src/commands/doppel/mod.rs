@@ -16,6 +16,7 @@ mod process;
 pub mod reach;
 pub mod service;
 mod situation;
+mod understanding;
 pub mod watch;
 
 use raum_core::ConfigStore;
@@ -180,6 +181,10 @@ pub struct DoppelView {
     /// (shown in the chat with Yes and No).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub situation_question: Option<SituationQuestion>,
+    /// The one open question which read-only checks doppel may run (shown
+    /// in the chat with Allow and Not these).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_question: Option<raum_core::doppel::understanding::CheckQuestion>,
 }
 
 /// The settings in force for one project after its overlays.
@@ -389,6 +394,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         },
         duties: picture::duty_views(&live_duties),
         situation_question: ledger.situation.question.clone(),
+        check_question: ledger.understanding.question.clone(),
     }
 }
 
@@ -409,7 +415,7 @@ fn brief_duties(svc: &DoppelService, slug: &str, since: u64, live: &[Duty]) -> V
 
 /// Everything that arrived since the inbox was last opened and that the
 /// user would want to know about: new cards, doppel's replies and reports,
-/// and health checks waiting for a yes or no.
+/// and the check question (once, however many checks it asks about).
 fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize {
     let since = ledger.seen_at_ms;
     let said = thread
@@ -417,12 +423,11 @@ fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize
         .filter(|m| m.role == ThreadRole::Doppel && m.at_ms > since)
         .count();
     let asked = ledger
-        .knowledge
-        .probes
-        .iter()
-        .filter(|p| p.status == ProbeStatus::Proposed && p.created_at_ms > since)
-        .count();
-    ledger.unseen_count() + said + asked
+        .understanding
+        .question
+        .as_ref()
+        .is_some_and(|q| q.asked_ms > since);
+    ledger.unseen_count() + said + usize::from(asked)
 }
 
 /// Away for at least this long before a return brief is worth showing.
@@ -890,7 +895,9 @@ pub async fn doppel_research<R: Runtime>(
     Ok(())
 }
 
-/// Allow, deny or re-propose one probe.
+/// Stop one check, or allow again one the owner said no to (the project's
+/// settings). A check doppel proposes is allowed only through the chat's
+/// question (`doppel_checks_answer`).
 #[tauri::command(async)]
 pub fn doppel_probe_set<R: Runtime>(
     app: AppHandle<R>,
@@ -898,11 +905,10 @@ pub fn doppel_probe_set<R: Runtime>(
     project_slug: String,
     id: String,
     status: ProbeStatus,
-) {
-    svc.mutate(&project_slug, |ledger, _| {
-        ledger.knowledge.set_probe_status(&id, status)
-    });
+) -> Result<(), String> {
+    let set = understanding::set_probe(&svc, &project_slug, &id, status);
     notify(&app, &project_slug);
+    set
 }
 
 /// Answer doppel's question whether it may do something on its own in this
@@ -1009,6 +1015,48 @@ fn answer_situation(
     }
     svc.post(slug, ThreadRole::Event, &change.line, None);
     Ok(())
+}
+
+/// The owner's click on the check question: `allow` runs every check not
+/// left out (each checked again first), otherwise none of them. Only ever
+/// called from a click; no model output reaches it.
+#[tauri::command(async)]
+pub fn doppel_checks_answer<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    question_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    let answered = understanding::answer(&svc, &project_slug, &question_id, allow);
+    notify(&app, &project_slug);
+    answered
+}
+
+/// How doppel understands a project, for the project's settings
+/// (plan 25 §3.15): read-only.
+#[tauri::command(async)]
+pub fn doppel_understanding<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+) -> raum_core::doppel::understanding::UnderstandingView {
+    let cfg = understanding::config_of(&app, &project_slug);
+    understanding::view(&svc, &project_slug, &cfg)
+}
+
+/// Leave one check out of the open question (its ⋯ menu). Only removes.
+#[tauri::command(async)]
+pub fn doppel_check_leave_out<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    question_id: String,
+    key: String,
+) -> Result<(), String> {
+    let left = understanding::leave_out_item(&svc, &project_slug, &question_id, &key);
+    notify(&app, &project_slug);
+    left
 }
 
 /// The developer said an entry of where the project stands is wrong ("Not
@@ -1336,7 +1384,8 @@ mod tests {
     }
 
     #[test]
-    fn replies_and_health_check_requests_count_as_unseen() {
+    fn replies_and_the_check_question_count_as_unseen() {
+        use raum_core::doppel::understanding::CheckQuestion;
         use raum_core::doppel::{Ledger, Probe};
         let mut ledger = Ledger {
             seen_at_ms: 100,
@@ -1354,17 +1403,31 @@ mod tests {
             message(ThreadRole::Doppel, 170), // an answer they have not read
         ];
         assert_eq!(unseen(&ledger, &thread), 1);
+        // The checks of one question count once, with the question.
+        for id in ["a", "b"] {
+            ledger.knowledge.probes.push(Probe {
+                id: id.into(),
+                status: ProbeStatus::Proposed,
+                created_at_ms: 180,
+                set: Some("q1".into()),
+                ..Probe::default()
+            });
+        }
         ledger.knowledge.probes.push(Probe {
-            status: ProbeStatus::Proposed,
-            created_at_ms: 180,
-            ..Probe::default()
-        });
-        ledger.knowledge.probes.push(Probe {
+            id: "c".into(),
             status: ProbeStatus::Allowed,
             created_at_ms: 190,
             ..Probe::default()
         });
+        assert_eq!(unseen(&ledger, &thread), 1, "not asked yet");
+        ledger.understanding.question = Some(CheckQuestion {
+            id: "q1".into(),
+            asked_ms: 180,
+            ..CheckQuestion::default()
+        });
         assert_eq!(unseen(&ledger, &thread), 2);
+        ledger.seen_at_ms = 200;
+        assert_eq!(unseen(&ledger, &[]), 0, "seen once opened");
     }
 
     #[test]

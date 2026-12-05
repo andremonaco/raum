@@ -5,8 +5,9 @@
  *     for whether doppel watches it. A name and a switch, nothing else: how
  *     hard doppel works on a project is its own business, not shown here.
  *   • `DoppelProjectKnowledge` — the project's own settings, under doppel:
- *     where the project stands (`DoppelProjectSituation`), what doppel knows
- *     about it (to read, add to and take back) and what it learned about the
+ *     where the project stands (`DoppelProjectSituation`), how doppel
+ *     understands it (`DoppelProjectUnderstanding`, read-only), what else it
+ *     noted (to read, add to and take back) and what it learned about the
  *     user there.
  *
  * What the user told or allowed doppel is listed in neither: they ask it,
@@ -31,6 +32,7 @@ import {
   doppelFactGroups,
   doppelHydration,
   doppelHydrationLine,
+  doppelIsModelTopic,
   doppelSkipLabel,
   doppelView,
   forgetDoppelKnowledge,
@@ -50,6 +52,7 @@ import {
   doppelTry,
 } from "../doppel-parts";
 import { DoppelProjectSituation } from "./doppel-situation";
+import { DoppelProjectUnderstanding, createDoppelUnderstanding } from "./doppel-understanding";
 import { SettingsPanel } from "./shared";
 
 /** Facts a topic shows in "What it knows" before "show N more". */
@@ -58,10 +61,14 @@ const FACTS_SHOWN = 3;
 const INPUT = "settings-control min-w-0 flex-1";
 
 /** What doppel knows about a project and what it learned about the user: to
- *  read, and to take back. */
-const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) => void }> = (
-  p,
-) => {
+ *  read, and to take back. Once the overview was shown (`modelled`), what
+ *  the project is and how it runs lives in the project model above, and
+ *  this keeps the rest: recent work it noted, and what the developer added. */
+const ProjectSetup: Component<{
+  view: DoppelView;
+  modelled: boolean;
+  onHint: (hint: string | null) => void;
+}> = (p) => {
   const [fact, setFact] = createSignal("");
   const [asCheck, setAsCheck] = createSignal(false);
   const [shown, setShown] = createSignal<string | null>(null);
@@ -69,7 +76,17 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
   const slug = () => v().projectSlug;
   const k = () => v().knowledge;
   const hydration = () => doppelHydration(k());
-  const factGroups = createMemo(() => doppelFactGroups(k().facts));
+  const facts = createMemo(() =>
+    p.modelled
+      ? k().facts.filter(
+          (f) =>
+            f.origin === "developer_typed" ||
+            f.origin === "developer_click" ||
+            !doppelIsModelTopic(f.topic),
+        )
+      : k().facts,
+  );
+  const factGroups = createMemo(() => doppelFactGroups(facts()));
   // Topics whose every fact is shown; the rest show their first few.
   const [openTopics, setOpenTopics] = createSignal<ReadonlySet<string>>(new Set());
   const toggleTopic = (topic: string) =>
@@ -92,7 +109,9 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
   };
   return (
     <div class="flex flex-col gap-5" data-testid="doppel-setup">
-      <SettingsPanel title="What it knows about this project">
+      <SettingsPanel
+        title={p.modelled ? "Recent work it noted" : "What it knows about this project"}
+      >
         <div class="space-y-2 px-3.5 py-3" data-testid="doppel-knowledge">
           <p
             class="mt-1 text-[13px] text-muted-foreground"
@@ -180,7 +199,7 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
                             ` · paused: ${probe.paused}`}
                           {probe.status === "proposed" &&
                             !probe.paused &&
-                            " · waiting for your answer"}
+                            " · waiting for your answer in the chat"}
                           {probe.status === "denied" && " · you said no"}
                           {probe.status === "allowed" &&
                             !probe.paused &&
@@ -191,7 +210,9 @@ const ProjectSetup: Component<{ view: DoppelView; onHint: (hint: string | null) 
                               : " · runs soon")}
                         </span>
                       </button>
-                      <Show when={probe.status !== "allowed" && !probe.paused}>
+                      {/* One doppel proposes is allowed in the chat's question;
+                          here only one the user said no to can be allowed again. */}
+                      <Show when={probe.status === "denied" && !probe.paused}>
                         <button
                           type="button"
                           class={TEXT_BUTTON}
@@ -397,11 +418,15 @@ export const DoppelProjectsPanel: Component = () => {
 export const DoppelProjectKnowledge: Component<{ slug: string }> = (props) => {
   const view = () => doppelView(props.slug);
   const [hint, setHint] = createSignal<string | null>(null);
+  const understanding = createDoppelUnderstanding(() => props.slug);
   createEffect(() => loadMissing(props.slug));
 
   return (
     <div class="flex flex-col gap-5" data-testid="doppel-project-section">
       <DoppelProjectSituation slug={props.slug} />
+      <Show when={understanding()}>
+        {(u) => <DoppelProjectUnderstanding understanding={u()} />}
+      </Show>
       <Show when={hint()}>
         {(text) => (
           <p class="text-xs text-foreground" role="status" data-testid="doppel-hint">
@@ -418,7 +443,13 @@ export const DoppelProjectKnowledge: Component<{ slug: string }> = (props) => {
           </p>
         }
       >
-        {(v) => <ProjectSetup view={v()} onHint={setHint} />}
+        {(v) => (
+          <ProjectSetup
+            view={v()}
+            modelled={(understanding()?.overviewMs ?? null) !== null}
+            onHint={setHint}
+          />
+        )}
       </Show>
     </div>
   );

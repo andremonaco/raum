@@ -401,7 +401,7 @@ fn the_look_schema_is_unchanged_by_extra_fields() {
                             "enum": [
                                 "add", "claim", "resolve", "reopen", "retire", "escalate",
                                 "know", "forget", "probe", "lesson", "unlesson", "focus",
-                                "verify"
+                                "verify", "entry", "absent"
                             ]
                         },
                         "id": nullable_string,

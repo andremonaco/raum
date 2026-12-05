@@ -11,7 +11,7 @@
 //! ordinary background harness session in its own worktree, a chip in the
 //! dock (see [`super::dispatch`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,13 @@ use raum_core::doppel::look::{
     LookInput, check_dispositions, fill_from_inputs, followed_on_a_claim, look_schema,
 };
 use raum_core::doppel::prompt::{any_working, look_inputs_of};
+use raum_core::doppel::understanding::study::{
+    GapPass, StudyReport, directed_pass, hints_from, next_gap_pass, pass_stages,
+};
+use raum_core::doppel::understanding::survey::{
+    self as survey, NO_BLOB, Survey, current_lines, listing_without_git,
+};
+use raum_core::doppel::understanding::{LifeStage, StageSight, listed};
 use raum_core::doppel::{
     ActiveSession, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
@@ -52,8 +59,8 @@ use raum_core::doppel::{
 };
 use raum_core::doppel::{
     HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationRead, HydrationScope, PassTally,
-    ProjectReading, ProjectState, build_chats_prompt, build_docs_prompt, build_infra_prompt,
-    collect_state, finish_hydration, hydration_due, hydration_summary, read_project,
+    ProjectReading, ProjectState, StudyInput, StudyPrompt, build_study_prompt, collect_state,
+    finish_hydration, read_project, study_due,
 };
 use raum_core::doppel::{NEVER_AUTO_MUTED, WATCH_ISSUES, plan_utilization};
 use raum_core::doppel::{Probe, WATCH_OPERATIONS, build_reflect_prompt, validate_probe};
@@ -1820,6 +1827,9 @@ impl DoppelService {
         let mut observed = false;
         let probes_from = now_ms();
         if cfg.observe != Autonomy::Off && !muted(WATCH_OPERATIONS) {
+            // The lookups the owner allowed first: a status check is built
+            // from what they find.
+            super::understanding::run_lookups(self, slug, root).await;
             let probes = self.probes_to_run(slug);
             // Shown only while allowed probes run.
             let activity = (!probes.is_empty()).then(|| {
@@ -1877,11 +1887,27 @@ impl DoppelService {
             .ok()
             .and_then(|m| m.get(slug).copied())
             .is_some_and(|t| t.elapsed() < STUDY_RETRY);
+        // Keep the model current: once a day code compares what it cites
+        // with the files as they are (no model). Stages that changed are
+        // studied again, at most once a day.
+        if scheduled
+            && !self.hydration_claimed(slug)
+            && before.understanding.freshness_due(now_ms())
+        {
+            self.check_freshness(slug, root).await;
+        }
         if scheduled
             && !attempted_recently
-            && hydration_due(&before.knowledge, now_ms(), self.hydration_claimed(slug)).is_some()
+            && study_due(&self.ledger(slug), now_ms(), self.hydration_claimed(slug)).is_some()
         {
             self.hydrate_soon(app, slug);
+        }
+        // An overview still owed; after it, new checks the model's parts
+        // allow (at most weekly once the first question was answered) and
+        // at most one question about a gap.
+        if scheduled && !self.hydration_claimed(slug) {
+            let name = super::understanding::project_name(app, slug);
+            super::understanding::on_beat(self, slug, cfg, &name);
         }
 
         // Think over how its reports were taken once enough verdicts are in.
@@ -2413,139 +2439,319 @@ impl DoppelService {
         );
         let docs_read = match plan.scope {
             HydrationScope::Full => evidence.reading.docs.len(),
-            HydrationScope::Refresh => 0,
+            _ => 0,
         };
-        self.mutate(slug, |ledger, now| {
-            ledger.knowledge.hydration.begin(now);
-            ledger.knowledge.hydration.docs_read = u32::try_from(docs_read).unwrap_or(u32::MAX);
-            true
-        });
-        emit_changed(app, slug);
-
-        let mut tally = PassTally::default();
-        let mut learned: BTreeMap<String, u32> = BTreeMap::new();
-        let mut proposed: Vec<String> = Vec::new();
-        let mut chats_read = 0;
-        let mut ran_last = false;
-        for &phase in plan.scope.phases() {
-            if std::mem::take(&mut ran_last) {
-                // A chat turn or look waiting for the project gets it first.
-                tokio::time::sleep(PASS_GAP).await;
-            }
-            // A look or chat turn in progress finishes first (bounded).
-            let Some(running) = self.take_running(slug).await else {
-                tally.ran += 1;
-                tally
-                    .failures
-                    .push((phase, "doppel stayed busy with something else".to_string()));
-                continue;
-            };
-            let (svc, owned, pass_plan, ev) = (
-                self.clone(),
-                slug.to_string(),
-                plan.clone(),
-                evidence.clone(),
-            );
-            let pass = tauri::async_runtime::spawn_blocking(move || {
-                svc.plan_pass(&owned, &pass_plan, phase, &ev)
-            })
-            .await
-            .ok()
-            .flatten();
-            emit_changed(app, slug);
-            // Nothing to read for this pass: skipped, not failed.
-            let Some((job, taken)) = pass else {
-                continue;
-            };
-            let detail = match phase {
-                HydrationPhase::Docs => format!("reading {}", count(docs_read, "doc", "docs")),
-                HydrationPhase::Chats => {
-                    chats_read = taken;
-                    format!("reading {}", count(taken, "chat", "chats"))
-                }
-                HydrationPhase::Infra => "working out where it runs".to_string(),
-            };
-            activity.set_detail(Some(detail));
-
-            let started = Instant::now();
-            let (result, usage) = match self.exec(&job, RUN_TIMEOUT).await {
-                Ok((stdout, last)) => (
-                    HeadlessOutput::parse(job.harness, &stdout, last.as_deref()),
-                    RunUsage::parse(job.harness, &stdout),
-                ),
-                Err(e) => (Err(e), RunUsage::default()),
-            };
-            tally.ran += 1;
-            ran_last = true;
-            let record = RunRecord {
-                at_ms: now_ms(),
-                kind: Some(ActivityKind::Studying),
-                // Background upkeep: never counted against the look budget.
-                study: true,
-                harness: Some(job.harness),
-                model: job.spec.model.clone(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                cost_usd: usage.cost_usd,
-                estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
-                input_tokens: usage.input_tokens + usage.cached_tokens,
-                output_tokens: usage.output_tokens,
-                ..RunRecord::default()
-            };
-            let (svc, owned, observe_auto) = (self.clone(), slug.to_string(), plan.observe_auto);
-            let applied = tauri::async_runtime::spawn_blocking(move || {
-                svc.apply_pass(&owned, phase, result, record, observe_auto, taken)
-            })
-            .await
-            .unwrap_or_else(|_| Err("the pass was interrupted".to_string()));
-            match applied {
-                Ok((topics, probes)) => {
-                    tally.succeeded += 1;
-                    for topic in topics {
-                        *learned.entry(topic).or_default() += 1;
-                    }
-                    proposed.extend(probes);
-                }
-                Err(e) => tally.failures.push((phase, short_reason(&e))),
-            }
-            drop(running);
-            emit_changed(app, slug);
-        }
-
-        let (svc, owned, final_tally) = (self.clone(), slug.to_string(), tally.clone());
+        let (svc, owned, ev, full) = (
+            self.clone(),
+            slug.to_string(),
+            evidence.clone(),
+            plan.scope == HydrationScope::Full,
+        );
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
-                finish_hydration(&mut ledger.knowledge, &final_tally, now);
+                ledger.knowledge.hydration.begin(now);
+                ledger.knowledge.hydration.docs_read = u32::try_from(docs_read).unwrap_or(u32::MAX);
+                // What code read without a model goes in at once.
+                ledger.understanding.begin_study(&ev.survey, full, now);
                 true
             })
         })
         .await;
-        info!(project = %slug, ?tally, ?learned, "doppel: hydration finished");
-        // The next project may start while this one says how it went.
-        drop(place);
+        emit_changed(app, slug);
 
-        // Say what came of it — always after a full hydration that worked,
-        // after a refresh only when there is something new. A hydration
-        // that failed outright shows as `failed` and is retried tomorrow.
-        let news = !learned.is_empty() || !proposed.is_empty();
-        if tally.succeeded > 0 && (plan.scope == HydrationScope::Full || news) {
-            let read = HydrationRead::of(
-                &evidence.chats[..chats_read],
+        let mut tally = PassTally::default();
+        let mut entries = 0;
+        let mut ran_last = false;
+        // Files this study has shown, so a gap pass shows what is new first.
+        let mut shown_so_far: BTreeSet<String> = BTreeSet::new();
+        // The study stopped before its gap passes were done (budget).
+        let mut left_for_later = false;
+        let directed = match plan.scope {
+            HydrationScope::Directed(stages) => Some(stages.stages()),
+            _ => None,
+        };
+        let mut directed_done = false;
+        // Sessions the chats pass was shown, for what the overview says it read.
+        let mut chats_read = 0;
+        for &phase in plan.scope.phases() {
+            loop {
+                // A gap pass: the next one, until none is left (converged),
+                // or the one directed pass.
+                let gap = if phase == HydrationPhase::Gaps {
+                    let ledger = self.ledger(slug);
+                    let hints = hints_from(&evidence.survey, &ledger);
+                    let next = match &directed {
+                        Some(stages) if !directed_done => Some(directed_pass(
+                            &ledger.understanding,
+                            &evidence.survey,
+                            stages,
+                            &hints,
+                            now_ms(),
+                        )),
+                        Some(_) => None,
+                        None => next_gap_pass(
+                            &ledger.understanding,
+                            &evidence.survey,
+                            &shown_so_far,
+                            &hints,
+                            now_ms(),
+                        ),
+                    };
+                    let Some(next) = next else {
+                        if directed.is_none() {
+                            self.mutate(slug, |ledger, now| {
+                                ledger.understanding.converge(now);
+                                true
+                            });
+                        }
+                        break;
+                    };
+                    // Each gap pass is budgeted like a study (plan 25 T7);
+                    // what is left goes on another day.
+                    if !manual && !self.gap_pass_allowed(app, slug, plan.harness).await {
+                        left_for_later = true;
+                        break;
+                    }
+                    let is_directed = directed.is_some();
+                    directed_done = is_directed;
+                    let (svc, owned, ev, pass) = (
+                        self.clone(),
+                        slug.to_string(),
+                        evidence.clone(),
+                        next.clone(),
+                    );
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        svc.mutate(&owned, |ledger, _| {
+                            ledger
+                                .understanding
+                                .start_gap_pass(&pass, &ev.survey, is_directed);
+                            true
+                        })
+                    })
+                    .await;
+                    Some(next)
+                } else {
+                    None
+                };
+                if std::mem::take(&mut ran_last) {
+                    // A chat turn or look waiting for the project gets it first.
+                    tokio::time::sleep(PASS_GAP).await;
+                }
+                // A look or chat turn in progress finishes first (bounded).
+                let Some(running) = self.take_running(slug).await else {
+                    tally.ran += 1;
+                    tally
+                        .failures
+                        .push((phase, "doppel stayed busy with something else".to_string()));
+                    if gap.is_some() && directed.is_none() {
+                        continue;
+                    }
+                    break;
+                };
+                let (svc, owned, pass_plan, ev, pass_gap) = (
+                    self.clone(),
+                    slug.to_string(),
+                    plan.clone(),
+                    evidence.clone(),
+                    gap.clone(),
+                );
+                let pass = tauri::async_runtime::spawn_blocking(move || {
+                    svc.plan_pass(&owned, &pass_plan, phase, &ev, pass_gap.as_ref())
+                })
+                .await
+                .ok()
+                .flatten();
+                emit_changed(app, slug);
+                // Nothing to read for this pass: skipped, not failed.
+                let Some((job, prompt)) = pass else {
+                    drop(running);
+                    if gap.is_some() && directed.is_none() {
+                        continue;
+                    }
+                    break;
+                };
+                shown_so_far.extend(prompt.shown.files.keys().cloned());
+                if phase == HydrationPhase::Chats {
+                    chats_read = prompt.chats_taken;
+                }
+                let detail = match phase {
+                    HydrationPhase::Docs => {
+                        format!("reading {}", count(docs_read, "doc", "docs"))
+                    }
+                    HydrationPhase::Chats => {
+                        format!("reading {}", count(prompt.chats_taken, "chat", "chats"))
+                    }
+                    HydrationPhase::Infra | HydrationPhase::Gaps => phase.label().to_string(),
+                };
+                activity.set_detail(Some(detail));
+
+                let started = Instant::now();
+                let (result, usage) = match self.exec(&job, RUN_TIMEOUT).await {
+                    Ok((stdout, last)) => (
+                        HeadlessOutput::parse(job.harness, &stdout, last.as_deref()),
+                        RunUsage::parse(job.harness, &stdout),
+                    ),
+                    Err(e) => (Err(e), RunUsage::default()),
+                };
+                tally.ran += 1;
+                ran_last = true;
+                let record = RunRecord {
+                    at_ms: now_ms(),
+                    kind: Some(ActivityKind::Studying),
+                    // Background upkeep: never counted against the look budget.
+                    study: true,
+                    harness: Some(job.harness),
+                    model: job.spec.model.clone(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    cost_usd: usage.cost_usd,
+                    estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
+                    input_tokens: usage.input_tokens + usage.cached_tokens,
+                    output_tokens: usage.output_tokens,
+                    ..RunRecord::default()
+                };
+                let (svc, owned, ev) = (self.clone(), slug.to_string(), evidence.clone());
+                let stages: Vec<LifeStage> = match &gap {
+                    Some(gap) => gap.stages.iter().copied().collect(),
+                    None => pass_stages(phase).to_vec(),
+                };
+                let applied = tauri::async_runtime::spawn_blocking(move || {
+                    svc.apply_pass(&owned, phase, result, record, &prompt, &stages, &ev.survey)
+                })
+                .await
+                .unwrap_or_else(|_| Err("the pass was interrupted".to_string()));
+                match applied {
+                    Ok(report) => {
+                        tally.succeeded += 1;
+                        entries += report.entries.len();
+                    }
+                    Err(e) => tally.failures.push((phase, short_reason(&e))),
+                }
+                drop(running);
+                emit_changed(app, slug);
+                if gap.is_none() {
+                    break;
+                }
+            }
+            if left_for_later {
+                break;
+            }
+        }
+
+        // What a full study read, in the owner's words, for its overview.
+        let listed = full.then(|| {
+            let chats = &evidence.chats[..chats_read.min(evidence.chats.len())];
+            listed(&HydrationRead::of(
+                chats,
                 docs_read,
                 evidence.reading.infra.len(),
+            ))
+        });
+        let (svc, owned, final_tally) = (self.clone(), slug.to_string(), tally.clone());
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            svc.mutate(&owned, |ledger, now| {
+                finish_hydration(&mut ledger.knowledge, &final_tally, now);
+                let round = &mut ledger.understanding.round;
+                round.failed = if final_tally.ran > 0 && final_tally.succeeded == 0 {
+                    round.failed.saturating_add(1)
+                } else {
+                    0
+                };
+                if let Some(listed) = listed {
+                    round.listed = listed;
+                }
+                true
+            })
+        })
+        .await;
+        info!(project = %slug, ?tally, entries, left_for_later, "doppel: study finished");
+        // The overview once the study converged (or kept failing), with the
+        // one check question; after it, a note on what changed and newly
+        // wanted checks.
+        let cfg = super::understanding::config_of(app, slug);
+        let failure = tally.failures.last().map(|(_, why)| why.clone());
+        let (svc, owned, name, study_again) = (
+            self.clone(),
+            slug.to_string(),
+            plan.name.clone(),
+            manual && full,
+        );
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            super::understanding::after_study(
+                &svc,
+                &owned,
+                &cfg,
+                &name,
+                study_again,
+                failure.as_deref(),
             );
-            let summary = hydration_summary(
-                plan.scope,
-                &read,
-                &learned,
-                &proposed,
-                plan.observe_auto,
-                &tally.failures,
-            );
-            self.post(slug, ThreadRole::Doppel, &summary, None);
-        }
-        // Ending the activity tells the frontend, the summary included.
+        })
+        .await;
+        drop(place);
         drop(activity);
         Ok(())
+    }
+
+    /// The daily freshness check (plan 25 §3.8), code only: cites move with
+    /// their quote or go stale, entries whose files are gone go, and the
+    /// stages whose material changed are marked to study again. Outside
+    /// git there is nothing to compare; it waits a day.
+    async fn check_freshness(&self, slug: &str, root: &Path) {
+        let (svc, owned, root) = (self.clone(), slug.to_string(), root.to_path_buf());
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let Some(survey) = freshness_survey(&root) else {
+                svc.mutate(&owned, |ledger, now| {
+                    ledger.understanding.fresh_at_ms = now;
+                    true
+                });
+                return;
+            };
+            // Read what must be read before taking the ledger.
+            let lines: BTreeMap<String, Vec<String>> = svc
+                .ledger(&owned)
+                .understanding
+                .cited_and_changed(&survey)
+                .into_iter()
+                .filter_map(|rel| current_lines(&root, &rel).map(|l| (rel, l)))
+                .collect();
+            svc.mutate(&owned, |ledger, now| {
+                let fresh =
+                    ledger
+                        .understanding
+                        .freshen(&survey, |rel| lines.get(rel).cloned(), now);
+                debug!(project = %owned, ?fresh, "doppel: freshness checked");
+                ledger.understanding.restudy.extend(fresh.restudy);
+                true
+            });
+        })
+        .await;
+    }
+
+    /// Whether one more gap pass may run now: the budget and pace a study
+    /// must pass to start (plan 25 T7).
+    async fn gap_pass_allowed<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        harness: AgentKind,
+    ) -> bool {
+        let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = handle.state::<AppHandleState>();
+            let Some(cfg) = state
+                .config_store
+                .lock()
+                .ok()
+                .map(|store| super::config_for_project(&store, &owned))
+            else {
+                return false;
+            };
+            gap_pass_may_run(
+                svc.budget_spent(&state, &cfg),
+                svc.pace(&state, &cfg, Some(harness)),
+            )
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// [`Self::plan_hydration`] on the blocking pool.
@@ -2624,7 +2830,7 @@ impl DoppelService {
         let scope = if manual {
             HydrationScope::Full
         } else {
-            hydration_due(&ledger.knowledge, now_ms(), false).ok_or(RunSkip::NothingNew)?
+            study_due(&ledger, now_ms(), false).ok_or(RunSkip::NothingNew)?
         };
         Ok(HydrationPlan {
             scope,
@@ -2635,14 +2841,12 @@ impl DoppelService {
                 .or_else(|| default_observer_model(harness)),
             name: project.name,
             root: project.root_path,
-            // The infra pass reads committed files — written by whoever can
-            // get a change into the repository, like a `.raum.toml` watch —
-            // so a probe it derives waits for the user's OK even with
-            // `observe = "auto"`, and the summary says so.
-            observe_auto: false,
-            chats_since_ms: match scope {
-                HydrationScope::Full => 0,
-                HydrationScope::Refresh => ledger.knowledge.hydration.finished_at_ms,
+            // A refresh, a directed study or one that goes on reads only
+            // the sessions since the last study.
+            chats_since_ms: if scope.new_chats_only() {
+                ledger.knowledge.hydration.finished_at_ms
+            } else {
+                0
             },
         })
     }
@@ -2675,64 +2879,37 @@ impl DoppelService {
         }
     }
 
-    /// The run for one pass, and how many sessions it shows (chats only);
-    /// `None` when there is nothing for it to read. Marks the pass as the
-    /// one in progress.
+    /// The run for one pass and the prompt it was given (what it was shown
+    /// and how many sessions it read); `None` when there is nothing for it
+    /// to read. Marks the pass as the one in progress.
     fn plan_pass(
         &self,
         slug: &str,
         plan: &HydrationPlan,
         phase: HydrationPhase,
         evidence: &HydrationEvidence,
-    ) -> Option<(Job, usize)> {
+        gap: Option<&GapPass>,
+    ) -> Option<(Job, StudyPrompt)> {
         let mut ledger = Ledger::default();
         self.mutate(slug, |l, _| {
             l.knowledge.hydration.enter(phase);
             ledger = l.clone();
             true
         });
-        let ev = evidence;
-        let (prompt, taken) = match phase {
-            HydrationPhase::Docs => {
-                if ev.reading.docs.is_empty() && ev.reading.manifests.is_empty() {
-                    return None;
-                }
-                (build_docs_prompt(&plan.name, &ledger, &ev.reading), 0)
-            }
-            HydrationPhase::Chats => {
-                // Where the repository stands is worth a pass on its own
-                // only the first time; a refresh needs new sessions.
-                if ev.chats.is_empty()
-                    && (plan.scope == HydrationScope::Refresh || ev.state.is_empty())
-                {
-                    return None;
-                }
-                build_chats_prompt(&plan.name, &ledger, &ev.chats, &ev.state)
-            }
-            HydrationPhase::Infra => {
-                if ev.ops.is_empty()
-                    && ev.reading.infra_paths.is_empty()
-                    && ev.reading.variables.is_empty()
-                {
-                    return None;
-                }
-                (
-                    build_infra_prompt(&plan.name, &ledger, &ev.ops, &ev.reading),
-                    0,
-                )
-            }
-        };
+        let prompt = study_pass_prompt(
+            &plan.name,
+            plan.scope,
+            phase,
+            &ledger,
+            evidence,
+            gap,
+            now_ms(),
+        )?;
         let scratch = self.run_dir(slug);
-        // No tools at all, in an empty directory: the prompt is everything
-        // the model can see, and all of it was redacted.
-        let spec = headless_spec(
+        let spec = study_spec(
             plan.harness,
-            HeadlessMode::Digest {
-                schema: &ops_schema(),
-            },
             plan.model.as_ref(),
-            HYDRATE_SYSTEM_PROMPT,
-            &prompt,
+            &prompt.prompt,
             &plan.root,
             &scratch,
         )?;
@@ -2742,79 +2919,46 @@ impl DoppelService {
                 spec,
                 scratch,
             },
-            taken,
+            prompt,
         ))
     }
 
-    /// Fold one pass's answer into the knowledge and record the run.
-    /// Returns the topics of the facts it added and the probes it proposed
-    /// (formatted), or why it failed.
+    /// Fold one pass's answer into the model (and, from the chats pass,
+    /// recent work into the knowledge) and record the run. Returns what it
+    /// noted, or why it failed.
+    #[allow(clippy::too_many_arguments)]
     fn apply_pass(
         &self,
         slug: &str,
         phase: HydrationPhase,
         result: Result<HeadlessOutput, String>,
         mut record: RunRecord,
-        observe_auto: bool,
-        sessions_shown: usize,
-    ) -> Result<(Vec<String>, Vec<String>), String> {
+        prompt: &StudyPrompt,
+        stages: &[LifeStage],
+        survey: &Survey,
+    ) -> Result<StudyReport, String> {
         let mut applied = Err(String::new());
         self.mutate(slug, |ledger, now| {
             if phase == HydrationPhase::Chats {
                 ledger.knowledge.hydration.sessions_read =
-                    u32::try_from(sessions_shown).unwrap_or(u32::MAX);
+                    u32::try_from(prompt.chats_taken).unwrap_or(u32::MAX);
             }
             match result {
-                Ok(mut out) => {
-                    // A hydration only ever learns; it cannot touch items.
-                    // Only the infra pass, which saw the infrastructure,
-                    // may propose probes.
-                    out.ops.ops.retain(|op| match op.op.trim() {
-                        "know" | "forget" => true,
-                        "probe" => phase == HydrationPhase::Infra,
-                        _ => false,
-                    });
-                    let facts_before: HashSet<String> = ledger
-                        .knowledge
-                        .facts
-                        .iter()
-                        .map(|f| f.id.clone())
-                        .collect();
-                    let probes_before: HashSet<String> = ledger
-                        .knowledge
-                        .probes
-                        .iter()
-                        .map(|p| p.id.clone())
-                        .collect();
-                    let limits = LedgerLimits {
-                        observe_auto,
-                        ..LedgerLimits::default()
-                    };
-                    let report = ledger.apply_ops(&out.ops, limits, now);
+                Ok(out) => {
+                    // A study only ever notes what it was shown; it cannot
+                    // touch items or propose a probe.
+                    let report =
+                        ledger.fold_study_pass(phase, &out.ops, &prompt.shown, survey, stages, now);
                     record.outcome = if report.changed() {
                         RunOutcome::Changed
                     } else {
                         RunOutcome::Nothing
                     };
-                    let topics = ledger
-                        .knowledge
-                        .facts
-                        .iter()
-                        .filter(|f| !facts_before.contains(&f.id))
-                        .map(|f| f.topic.clone())
-                        .collect();
-                    let proposed = ledger
-                        .knowledge
-                        .probes
-                        .iter()
-                        .filter(|p| !probes_before.contains(&p.id))
-                        .map(|p| format!("`{}`", p.command))
-                        .collect();
-                    info!(project = %slug, ?phase, ?report, "doppel: hydration pass finished");
-                    applied = Ok((topics, proposed));
+                    info!(project = %slug, ?phase, ?report, "doppel: study pass finished");
+                    applied = Ok(report);
                 }
                 Err(e) => {
-                    warn!(project = %slug, ?phase, error = %e, "doppel: hydration pass failed");
+                    warn!(project = %slug, ?phase, error = %e, "doppel: study pass failed");
                     record.outcome = RunOutcome::Failed;
                     record.error = Some(e.clone());
                     applied = Err(e);
@@ -3496,7 +3640,8 @@ impl DoppelService {
             watch::local_utc_offset() / 60,
         );
         // How the project works, in every look and chat answer.
-        let understanding = understanding_lines(&ledger, look_at);
+        let sights = super::understanding::sights_of(self, slug, &cfg, &ledger, look_at);
+        let understanding = understanding_lines(&ledger, &sights, look_at);
         let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
         let owed = verify::owed(&self.store, slug, false, look_at);
         let request = look_request(&ObserverContext {
@@ -3874,7 +4019,6 @@ struct HydrationPlan {
     model: Option<ModelOverride>,
     name: String,
     root: PathBuf,
-    observe_auto: bool,
     /// The chats pass reads sessions newer than this (0: all recent ones).
     chats_since_ms: u64,
 }
@@ -3882,6 +4026,9 @@ struct HydrationPlan {
 /// Everything one hydration reads, collected before any model runs.
 #[derive(Debug, Default)]
 struct HydrationEvidence {
+    /// The material per stage, numbered and redacted (plan 25 §3.6).
+    survey: Survey,
+    /// Today's readers: the variable names the infra pass is shown.
     reading: ProjectReading,
     /// Sessions for the chats pass, newest first.
     chats: Vec<SessionDigest>,
@@ -3908,13 +4055,14 @@ fn collect_hydration(
             .map(PathBuf::from)
             .filter(|p| p != root),
     );
-    // Empty outside a git repository: `read_project` then looks at a fixed
+    // Empty outside a git repository: both readers then look at a fixed
     // set of likely files instead.
-    let tracked: Vec<String> = git(root, &["-c", "core.quotePath=false", "ls-files"])
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let reading = read_project(root, &tracked);
+    let mut listing = git(root, &["-c", "core.quotePath=false", "ls-files", "-s"]);
+    if listing.trim().is_empty() {
+        listing = listing_without_git(root);
+    }
+    let survey = survey::survey(root, &listing);
+    let reading = read_project(root, &survey.tracked);
     let sessions = project_sessions(&cwds, home, SessionLimits::default());
     // How it is operated shows across every recent session, not only the
     // ones since the last hydration.
@@ -3944,11 +4092,85 @@ fn collect_hydration(
         pull_requests_json,
     );
     HydrationEvidence {
+        survey,
         reading,
         chats,
         ops,
         state,
     }
+}
+
+/// The prompt for one study pass; `None` when it has nothing to read. The
+/// chats pass of anything but a full study runs only for new sessions.
+fn study_pass_prompt(
+    name: &str,
+    scope: HydrationScope,
+    phase: HydrationPhase,
+    ledger: &Ledger,
+    ev: &HydrationEvidence,
+    gap: Option<&GapPass>,
+    now: u64,
+) -> Option<StudyPrompt> {
+    if phase == HydrationPhase::Chats && ev.chats.is_empty() && scope.new_chats_only() {
+        return None;
+    }
+    let hints = hints_from(&ev.survey, ledger);
+    build_study_prompt(
+        phase,
+        &StudyInput {
+            project_name: name,
+            ledger,
+            survey: &ev.survey,
+            hints: &hints,
+            variables: &ev.reading.variables,
+            chats: &ev.chats,
+            state: &ev.state,
+            ops: &ev.ops,
+            now_ms: now,
+        },
+        gap,
+    )
+}
+
+/// Every study pass, gap passes included: no tools at all, in an empty
+/// directory, so the prompt is everything the model can see, and all of
+/// it was redacted.
+fn study_spec(
+    harness: AgentKind,
+    model: Option<&ModelOverride>,
+    prompt: &str,
+    root: &Path,
+    scratch: &Path,
+) -> Option<HeadlessSpec> {
+    headless_spec(
+        harness,
+        HeadlessMode::Digest {
+            schema: &ops_schema(),
+        },
+        model,
+        HYDRATE_SYSTEM_PROMPT,
+        prompt,
+        root,
+        scratch,
+    )
+}
+
+/// One more gap pass may run when the budget is not spent and the pace
+/// still allows optional work, as for a study to start.
+fn gap_pass_may_run(budget_spent: bool, pace: Pace) -> bool {
+    !budget_spent && pace.optional()
+}
+
+/// The daily freshness check's reading (blocking): the listing and the
+/// survey of the material, and each cited file's lines as they are now.
+/// `None` outside git, where there are no blob ids to compare.
+fn freshness_survey(root: &Path) -> Option<Survey> {
+    let listing = git(root, &["-c", "core.quotePath=false", "ls-files", "-s"]);
+    if listing.trim().is_empty() {
+        return None;
+    }
+    let s = survey::survey(root, &listing);
+    (!s.blobs.values().any(|b| b == NO_BLOB)).then_some(s)
 }
 
 /// `1 doc`, `12 docs`.
@@ -4833,11 +5055,12 @@ pub(super) fn elective(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> Electiv
 }
 
 /// The lines of "# How this project works" for a look or a chat turn
-/// (`Understanding::prompt_lines`).
-pub(super) fn understanding_lines(ledger: &Ledger, now: u64) -> Vec<String> {
+/// (`Understanding::prompt_lines`): with what doppel sees of each stage,
+/// and the slots judged as the last study judged them.
+pub(super) fn understanding_lines(ledger: &Ledger, sights: &[StageSight], now: u64) -> Vec<String> {
     ledger.understanding.prompt_lines(
-        &[],
-        &raum_core::doppel::understanding::Hints::default(),
+        sights,
+        &raum_core::doppel::understanding::study::kept_hints(ledger),
         now,
     )
 }
@@ -7550,10 +7773,145 @@ mod tests {
         assert_eq!(evidence.reading.docs.len(), 1);
         assert_eq!(evidence.reading.docs[0].path, "README.md");
         assert_eq!(evidence.reading.infra_paths, ["fly.toml"]);
+        // The survey reads the same files, with no blob ids to compare.
+        let material: Vec<&str> = evidence
+            .survey
+            .material
+            .values()
+            .flatten()
+            .map(|m| m.path.as_str())
+            .collect();
+        assert!(material.contains(&"README.md") && material.contains(&"fly.toml"));
+        assert!(evidence.survey.blobs.values().all(|b| b == NO_BLOB));
         assert!(format!("{evidence:?}").contains("app = \\\"shop\\\""));
         assert!(!format!("{evidence:?}").contains("nope"));
         assert!(evidence.chats.is_empty() && evidence.ops.is_empty());
         assert!(evidence.state.is_empty());
+        // And no freshness check runs on it.
+        assert_eq!(freshness_survey(repo.path()), None);
+    }
+
+    /// Every study pass, gap passes included, on every harness: the Digest
+    /// spec with no tools, run in the scratch directory, never reading the
+    /// repository.
+    #[test]
+    fn every_study_pass_is_a_digest_with_no_tools() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("README.md"), "# Shop\n\nSells plants.\n").unwrap();
+        std::fs::write(repo.path().join("fly.toml"), "app = \"shop\"\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut evidence = collect_hydration(repo.path(), home.path(), 0, "");
+        evidence.chats = vec![SessionDigest {
+            harness: AgentKind::Codex,
+            at_ms: 1,
+            prompts: vec!["fix the cart".into()],
+            closing: Some("Fixed.".into()),
+            commands: vec![],
+        }];
+        let ledger = Ledger::default();
+        let gap = next_gap_pass(
+            &ledger.understanding,
+            &evidence.survey,
+            &BTreeSet::new(),
+            &hints_from(&evidence.survey, &ledger),
+            now_ms(),
+        )
+        .expect("something is unclear");
+        let scratch = tempfile::tempdir().unwrap();
+        for kind in HARNESSES.iter().map(|h| h.kind()) {
+            let model = default_observer_model(kind);
+            for (phase, gap) in [
+                (HydrationPhase::Docs, None),
+                (HydrationPhase::Chats, None),
+                (HydrationPhase::Infra, None),
+                (HydrationPhase::Gaps, Some(&gap)),
+            ] {
+                let prompt = study_pass_prompt(
+                    "shop",
+                    HydrationScope::Full,
+                    phase,
+                    &ledger,
+                    &evidence,
+                    gap,
+                    now_ms(),
+                )
+                .unwrap_or_else(|| panic!("{phase:?} has something to read"));
+                let Some(spec) = study_spec(
+                    kind,
+                    model.as_ref(),
+                    &prompt.prompt,
+                    repo.path(),
+                    scratch.path(),
+                ) else {
+                    // A harness with no safe default model runs no study.
+                    assert!(model.is_none(), "{kind:?}");
+                    continue;
+                };
+                let digest = headless_spec(
+                    kind,
+                    HeadlessMode::Digest {
+                        schema: &ops_schema(),
+                    },
+                    model.as_ref(),
+                    HYDRATE_SYSTEM_PROMPT,
+                    &prompt.prompt,
+                    repo.path(),
+                    scratch.path(),
+                )
+                .unwrap();
+                assert_eq!(spec, digest, "{kind:?} {phase:?}");
+                assert_eq!(spec.cwd, scratch.path(), "{kind:?} {phase:?}");
+                assert!(!spec.reads_repo, "{kind:?} {phase:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gap_passes_wait_for_budget_and_pace() {
+        assert!(gap_pass_may_run(false, Pace::Full));
+        assert!(!gap_pass_may_run(true, Pace::Full));
+        for pace in [Pace::Saving, Pace::Low, Pace::Spent] {
+            assert!(!gap_pass_may_run(false, pace), "{pace:?}");
+        }
+    }
+
+    #[test]
+    fn chats_pass_only_with_new_sessions() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("README.md"), "# Shop\n").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut evidence = collect_hydration(repo.path(), home.path(), 0, "");
+        evidence.state = collect_state("main\n", "main\n", "", "2026-12-01 fix the cart\n", "");
+        let ledger = Ledger::default();
+        let chats = |scope, ev: &HydrationEvidence| {
+            study_pass_prompt(
+                "shop",
+                scope,
+                HydrationPhase::Chats,
+                &ledger,
+                ev,
+                None,
+                now_ms(),
+            )
+        };
+        // A full study reads where the repository stands even with no
+        // sessions; a refresh, a directed study or one that goes on does not.
+        assert!(chats(HydrationScope::Full, &evidence).is_some());
+        for scope in [
+            HydrationScope::Refresh,
+            HydrationScope::Resume,
+            HydrationScope::Directed(raum_core::doppel::StageSet::default()),
+        ] {
+            assert!(chats(scope, &evidence).is_none(), "{scope:?}");
+        }
+        evidence.chats = vec![SessionDigest {
+            harness: AgentKind::ClaudeCode,
+            at_ms: 1,
+            prompts: vec!["fix the cart".into()],
+            closing: None,
+            commands: vec![],
+        }];
+        assert!(chats(HydrationScope::Refresh, &evidence).is_some());
     }
 
     #[test]
@@ -7777,16 +8135,23 @@ mod tests {
             tokio::task::spawn_blocking(move || collect_hydration(&collect_root, &home, 0, &prs))
                 .await
                 .unwrap();
+        let survey = &evidence.survey;
         eprintln!(
-            "docs: {:?}\nmanifests: {:?}\ninfra: {:?}\nvariables: {:?}\nsessions: {} ({:?})\nops: {:#?}\nstate: {:#?}",
-            evidence
-                .reading
-                .docs
+            "survey: {} files, {} bytes, unread {:?}\nmaterial: {:#?}\nmarkers: {:?}\ncode entries: {:?}\nvariables: {:?}\nsessions: {}\nops: {:#?}\nstate: {:#?}",
+            survey.files_read,
+            survey.bytes_read,
+            survey.unread,
+            survey
+                .material
                 .iter()
-                .map(|d| (&d.path, d.text.chars().count(), d.clipped))
+                .map(|(stage, m)| (stage, m.iter().map(|m| &m.path).collect::<Vec<_>>()))
                 .collect::<Vec<_>>(),
-            evidence.reading.manifests,
-            evidence.reading.infra_paths,
+            survey.markers,
+            survey
+                .code_entries
+                .iter()
+                .map(|d| (d.slot.kind(), &d.text))
+                .collect::<Vec<_>>(),
             evidence
                 .reading
                 .variables
@@ -7794,102 +8159,138 @@ mod tests {
                 .map(|v| &v.name)
                 .collect::<Vec<_>>(),
             evidence.chats.len(),
-            HydrationRead::of(&evidence.chats, 0, 0).sessions,
             evidence.ops,
             evidence.state,
         );
 
         let mut ledger = Ledger::default();
+        ledger.understanding.begin_study(survey, true, now_ms());
         let mut tally = PassTally::default();
+        let mut shown_so_far = BTreeSet::new();
+        let mut gap_passes = 0;
         for &phase in HydrationScope::Full.phases() {
-            let (prompt, taken) = match phase {
-                HydrationPhase::Docs => {
-                    (build_docs_prompt("project", &ledger, &evidence.reading), 0)
+            loop {
+                let gap = if phase == HydrationPhase::Gaps {
+                    let hints = hints_from(survey, &ledger);
+                    let Some(pass) = next_gap_pass(
+                        &ledger.understanding,
+                        survey,
+                        &shown_so_far,
+                        &hints,
+                        now_ms(),
+                    ) else {
+                        break;
+                    };
+                    ledger.understanding.start_gap_pass(&pass, survey, false);
+                    gap_passes += 1;
+                    Some(pass)
+                } else {
+                    None
+                };
+                let Some(prompt) = study_pass_prompt(
+                    "project",
+                    HydrationScope::Full,
+                    phase,
+                    &ledger,
+                    &evidence,
+                    gap.as_ref(),
+                    now_ms(),
+                ) else {
+                    if gap.is_some() {
+                        continue;
+                    }
+                    break;
+                };
+                shown_so_far.extend(prompt.shown.files.keys().cloned());
+                let name = if gap.is_some() {
+                    format!("{phase:?}{gap_passes}")
+                } else {
+                    format!("{phase:?}")
+                };
+                if let Some(dir) = std::env::var_os("RAUM_DOPPEL_DUMP") {
+                    std::fs::write(
+                        PathBuf::from(dir).join(format!("{name}.md")),
+                        &prompt.prompt,
+                    )
+                    .unwrap();
                 }
-                HydrationPhase::Chats => {
-                    build_chats_prompt("project", &ledger, &evidence.chats, &evidence.state)
-                }
-                HydrationPhase::Infra => (
-                    build_infra_prompt("project", &ledger, &evidence.ops, &evidence.reading),
-                    0,
-                ),
-            };
-            if let Some(dir) = std::env::var_os("RAUM_DOPPEL_DUMP") {
-                std::fs::write(PathBuf::from(dir).join(format!("{phase:?}.md")), &prompt).unwrap();
-            }
-            if std::env::var_os("RAUM_DOPPEL_DRY").is_some() {
-                eprintln!(
-                    "{phase:?}: {} chars, {taken} sessions",
-                    prompt.chars().count()
-                );
-                continue;
-            }
-            let scratch = tempfile::tempdir().unwrap();
-            let spec = headless_spec(
-                kind,
-                HeadlessMode::Digest {
-                    schema: &ops_schema(),
-                },
-                default_observer_model(kind).as_ref(),
-                HYDRATE_SYSTEM_PROMPT,
-                &prompt,
-                &root,
-                scratch.path(),
-            )
-            .unwrap();
-            assert_eq!(
-                spec.cwd,
-                scratch.path(),
-                "a digest runs outside the project"
-            );
-            let job = Job {
-                harness: kind,
-                spec,
-                scratch: scratch.path().to_path_buf(),
-            };
-            let started = Instant::now();
-            tally.ran += 1;
-            let out = match execute(&job, RUN_TIMEOUT).await {
-                Ok((stdout, last)) => HeadlessOutput::parse(kind, &stdout, last.as_deref()),
-                Err(e) => Err(e),
-            };
-            match out {
-                Ok(mut out) => {
-                    tally.succeeded += 1;
-                    out.ops.ops.retain(|op| match op.op.trim() {
-                        "know" | "forget" => true,
-                        "probe" => phase == HydrationPhase::Infra,
-                        _ => false,
-                    });
-                    let before: HashSet<String> = ledger
-                        .knowledge
-                        .facts
-                        .iter()
-                        .map(|f| f.id.clone())
-                        .collect();
-                    let report = ledger.apply_ops(&out.ops, LedgerLimits::default(), now_ms());
+                if std::env::var_os("RAUM_DOPPEL_DRY").is_some() {
                     eprintln!(
-                        "\n== {phase:?}: {} chars, {taken} sessions, {:.1}s, usage {:?}, report {report:?}",
-                        prompt.chars().count(),
-                        started.elapsed().as_secs_f32(),
-                        out.usage,
+                        "{name}: {} chars, {} sessions",
+                        prompt.prompt.chars().count(),
+                        prompt.chats_taken
                     );
-                    for fact in ledger
-                        .knowledge
-                        .facts
-                        .iter()
-                        .filter(|f| !before.contains(&f.id))
-                    {
-                        eprintln!("  ({}) {}", fact.topic, fact.text);
+                    if gap.is_some() {
+                        continue;
+                    }
+                    break;
+                }
+                let scratch = tempfile::tempdir().unwrap();
+                let spec = study_spec(
+                    kind,
+                    default_observer_model(kind).as_ref(),
+                    &prompt.prompt,
+                    &root,
+                    scratch.path(),
+                )
+                .unwrap();
+                assert_eq!(
+                    spec.cwd,
+                    scratch.path(),
+                    "a digest runs outside the project"
+                );
+                let job = Job {
+                    harness: kind,
+                    spec,
+                    scratch: scratch.path().to_path_buf(),
+                };
+                let started = Instant::now();
+                tally.ran += 1;
+                let out = match execute(&job, RUN_TIMEOUT).await {
+                    Ok((stdout, last)) => HeadlessOutput::parse(kind, &stdout, last.as_deref()),
+                    Err(e) => Err(e),
+                };
+                match out {
+                    Ok(out) => {
+                        tally.succeeded += 1;
+                        let stages: Vec<LifeStage> = match &gap {
+                            Some(gap) => gap.stages.iter().copied().collect(),
+                            None => pass_stages(phase).to_vec(),
+                        };
+                        let report = ledger.fold_study_pass(
+                            phase,
+                            &out.ops,
+                            &prompt.shown,
+                            survey,
+                            &stages,
+                            now_ms(),
+                        );
+                        eprintln!(
+                            "\n== {name}: {} chars, {} sessions, {:.1}s, usage {:?}, report {report:?}",
+                            prompt.prompt.chars().count(),
+                            prompt.chats_taken,
+                            started.elapsed().as_secs_f32(),
+                            out.usage,
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("\n== {name} failed: {e}");
+                        tally.failures.push((phase, short_reason(&e)));
                     }
                 }
-                Err(e) => {
-                    eprintln!("\n== {phase:?} failed: {e}");
-                    tally.failures.push((phase, short_reason(&e)));
+                if gap.is_none() {
+                    break;
                 }
             }
         }
-        eprintln!("\nprobes: {:#?}", ledger.knowledge.probes);
+        eprintln!(
+            "\nmodel:\n{}",
+            ledger
+                .understanding
+                .prompt_lines(&[], &hints_from(survey, &ledger), now_ms())
+                .join("\n")
+        );
+        eprintln!("facts: {:#?}", ledger.knowledge.facts);
         finish_hydration(&mut ledger.knowledge, &tally, now_ms());
         eprintln!("hydration: {:?}", ledger.knowledge.hydration);
         assert!(

@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => undefin
 
 import { DoppelProjectKnowledge, DoppelProjectsPanel } from "./doppel-project";
 import { __resetDoppelForTests, __setDoppelViewForTests } from "../../lib/doppel";
-import type { DoppelView } from "../../lib/doppel";
+import type { DoppelUnderstanding, DoppelView } from "../../lib/doppel";
 import {
   doppelHydrationFixture as hydration,
   doppelViewFixture as view,
@@ -289,24 +289,29 @@ describe("<DoppelProjectKnowledge> setup", () => {
               lastExit: 22,
               lastOutput: "curl: (22) 503",
             }),
+            probe({ id: "p3p3p3", command: "heroku ps -a raum", status: "denied" }),
           ],
         },
       }),
     );
     expect(screen.getByTestId("doppel-fact").textContent).toContain("Runs on Fly.io");
     const probes = screen.getAllByTestId("doppel-probe");
-    expect(probes[0]!.textContent).toContain("waiting for your answer");
+    expect(probes[0]!.textContent).toContain("waiting for your answer in the chat");
     expect(probes[1]!.textContent).toContain("last run failed (exit 22)");
+    expect(probes[2]!.textContent).toContain("you said no");
     expect(screen.queryByText("curl: (22) 503")).toBeNull();
     await fireEvent.click(screen.getByText("curl -fsS https://raum.example/healthz"));
     expect(screen.getByText("curl: (22) 503")).toBeTruthy();
 
-    await fireEvent.click(screen.getByLabelText("Allow health check: fly status -a raum-web"));
+    // One doppel proposes is allowed only in the chat's question; one the
+    // user said no to can be allowed again here.
+    expect(screen.queryByLabelText("Allow health check: fly status -a raum-web")).toBeNull();
+    await fireEvent.click(screen.getByLabelText("Allow health check: heroku ps -a raum"));
     await fireEvent.click(
       screen.getByLabelText("Do not run: curl -fsS https://raum.example/healthz"),
     );
     expect(called("doppel_probe_set")).toEqual([
-      { projectSlug: "p", id: "p1p1p1", status: "allowed" },
+      { projectSlug: "p", id: "p3p3p3", status: "allowed" },
       { projectSlug: "p", id: "p2p2p2", status: "denied" },
     ]);
     await fireEvent.click(screen.getByLabelText("Forget: Runs on Fly.io as raum-web"));
@@ -540,5 +545,184 @@ describe("<DoppelProjectKnowledge> setup", () => {
     expect(called("doppel_knowledge_forget")).toEqual([{ projectSlug: "p", id: "c5" }]);
     await fireEvent.click(more);
     expect(facts(commands)).toHaveLength(3);
+  });
+});
+
+describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
+  const understanding = (over: Partial<DoppelUnderstanding> = {}): DoppelUnderstanding => ({
+    studying: null,
+    overviewMs: 5,
+    filesOnly: false,
+    question: null,
+    stages: [
+      {
+        stage: "deploy",
+        label: "Where it runs",
+        line: "Fly.io app `shop-web`, deployed by the deploy.yml workflow",
+        entries: [
+          {
+            id: "e1",
+            slot: "deploy.targets",
+            slotLabel: "where it runs",
+            text: "Runs as shop-web",
+            absent: false,
+            cites: ["fly.toml:1"],
+            origin: "model_from_project",
+            verified: true,
+            stale: false,
+          },
+          {
+            id: "e2",
+            slot: "deploy.pipeline",
+            slotLabel: "how it gets there",
+            text: "`fly deploy` by hand",
+            absent: false,
+            cites: ["a Codex chat on 3 Dec"],
+            origin: "model_from_project",
+            verified: false,
+            stale: false,
+          },
+        ],
+        now: ["last deployed to `production` on 1 Dec"],
+        sights: [
+          { what: "deployments", status: "allowed" },
+          { what: "Fly.io app `shop-web`", status: "waiting" },
+          {
+            what: "Sentry `shop-web`",
+            status: "not_possible",
+            why: "reading errors from Sentry is not supported yet",
+          },
+        ],
+        gaps: ["which environments there are"],
+      },
+      {
+        stage: "release",
+        label: "Releases",
+        line: "none: it is deployed from main, not released",
+        entries: [
+          {
+            id: "e3",
+            slot: "release.process",
+            slotLabel: "how it is released",
+            text: "it is deployed from main, not released",
+            absent: true,
+            cites: ["README.md:9"],
+            origin: "model_from_project",
+            verified: true,
+            stale: true,
+          },
+        ],
+        now: [],
+        sights: [],
+        gaps: [],
+      },
+    ],
+    ...over,
+  });
+  const withModel = (u: DoppelUnderstanding | null, v = view()) => {
+    invoke.mockImplementation(async (cmd: unknown) => (cmd === "doppel_understanding" ? u : null));
+    knowledge("p", v);
+  };
+
+  it("understanding view shows cites, gaps and reasons, with no toggle", async () => {
+    withModel(understanding());
+    const panel = await screen.findByTestId("doppel-understanding");
+    expect(called("doppel_understanding")).toEqual([{ projectSlug: "p" }]);
+    const [deploy, release] = within(panel).getAllByTestId("doppel-understanding-stage");
+    expect(deploy!.dataset.stage).toBe("deploy");
+    expect(deploy!.textContent).toContain("Where it runs");
+    expect(deploy!.textContent).toContain("Fly.io app `shop-web`, deployed by");
+    const entries = within(deploy!).getAllByTestId("doppel-understanding-entry");
+    expect(entries.map((e) => e.textContent)).toEqual([
+      "where it runs: Runs as shop-web (fly.toml:1)",
+      "how it gets there: `fly deploy` by hand (a Codex chat on 3 Dec) (not confirmed)",
+    ]);
+    expect(within(deploy!).getByTestId("doppel-understanding-now").textContent).toBe(
+      "Right now: last deployed to `production` on 1 Dec",
+    );
+    expect(within(deploy!).getByTestId("doppel-understanding-sees").textContent).toBe(
+      "Sees: deployments",
+    );
+    expect(within(deploy!).getByTestId("doppel-understanding-blind").textContent).toBe(
+      "Cannot see: Fly.io app `shop-web` (waiting for your answer in the chat); Sentry `shop-web` (reading errors from Sentry is not supported yet)",
+    );
+    expect(within(deploy!).getByTestId("doppel-understanding-gaps").textContent).toBe(
+      "Not found yet: which environments there are",
+    );
+    expect(within(release!).getByTestId("doppel-understanding-entry").textContent).toBe(
+      "how it is released: none here, it is deployed from main, not released (README.md:9) (the file changed since)",
+    );
+    // Read-only: nothing to switch or click.
+    expect(within(panel).queryAllByRole("switch")).toEqual([]);
+    expect(within(panel).queryAllByRole("button")).toEqual([]);
+    expect(within(panel).queryAllByRole("checkbox")).toEqual([]);
+  });
+
+  it("sits above what else it noted, which keeps only facts outside the model", async () => {
+    withModel(
+      understanding(),
+      view({
+        knowledge: {
+          lastStudyMs: 5,
+          facts: [
+            { id: "f1f1f1", topic: "deploy", text: "Runs on Fly.io", atMs: 1 },
+            { id: "f2f2f2", topic: "state", text: "Halfway through the v2 importer", atMs: 2 },
+            {
+              id: "f3f3f3",
+              topic: "deploy",
+              text: "Staging is on Render",
+              atMs: 3,
+              origin: "developer_typed",
+            },
+          ],
+          probes: [],
+        },
+      }),
+    );
+    await screen.findByTestId("doppel-understanding");
+    const el = screen.getByTestId("doppel-project-section");
+    expect([...el.querySelectorAll("h3")].map((h) => h.textContent)).toEqual([
+      "How doppel understands this project",
+      "Recent work it noted",
+      "What it has learned about you",
+    ]);
+    // What the developer added stays, whatever its topic.
+    expect(screen.getAllByTestId("doppel-fact").map((f) => f.textContent)).toEqual([
+      "Halfway through the v2 importerforget",
+      "Staging is on Renderforget",
+    ]);
+  });
+
+  it("says when it is still getting to know the project, and keeps every fact until then", async () => {
+    withModel(
+      understanding({ overviewMs: null, studying: "reading the chats" }),
+      view({
+        knowledge: {
+          lastStudyMs: 5,
+          facts: [{ id: "f1f1f1", topic: "deploy", text: "Runs on Fly.io", atMs: 1 }],
+          probes: [],
+        },
+      }),
+    );
+    const panel = await screen.findByTestId("doppel-understanding");
+    expect(within(panel).getByTestId("doppel-understanding-studying").textContent).toBe(
+      "Studying it now: reading the chats",
+    );
+    expect(screen.getByTestId("doppel-fact").textContent).toContain("Runs on Fly.io");
+    expect(screen.getByText("What it knows about this project")).toBeTruthy();
+  });
+
+  it("says when the overview was made from the files alone", async () => {
+    withModel(understanding({ filesOnly: true }));
+    expect((await screen.findByTestId("doppel-understanding-files-only")).textContent).toContain(
+      "only what raum could read from the files",
+    );
+  });
+
+  it("shows nothing of the model while it cannot be read", async () => {
+    withModel(null);
+    await waitFor(() => expect(called("doppel_understanding")).toHaveLength(1));
+    expect(screen.queryByTestId("doppel-understanding")).toBeNull();
+    expect(screen.getByText("What it knows about this project")).toBeTruthy();
   });
 });

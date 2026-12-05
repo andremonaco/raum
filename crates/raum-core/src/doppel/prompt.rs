@@ -1329,9 +1329,9 @@ forcing it.",
 }
 
 /// The ops a look may return, in the look schema's order.
-const LOOK_OPS: [&str; 13] = [
+const LOOK_OPS: [&str; 15] = [
     "add", "claim", "resolve", "reopen", "retire", "escalate", "know", "forget", "probe", "lesson",
-    "unlesson", "focus", "verify",
+    "unlesson", "focus", "verify", "entry", "absent",
 ];
 
 /// JSON Schema for [`super::model::DoppelOps`]. Strict-mode compatible (every

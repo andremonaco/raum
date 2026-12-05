@@ -43,11 +43,12 @@ import {
   type DoppelAction,
   type DoppelBriefing,
   type DoppelEntry,
+  type DoppelCheckQuestion,
   type DoppelItem,
-  type DoppelProbe,
   type DoppelSource,
   type DoppelUsageMeter,
   type DoppelView,
+  answerDoppelChecks,
   closeDoppelInbox,
   dismissDoppelItem,
   doppelActionStarted,
@@ -55,6 +56,9 @@ import {
   doppelActivity,
   doppelActivityPhrase,
   doppelAge,
+  doppelCheckParts,
+  doppelChecksAsk,
+  doppelChecksHeading,
   doppelBriefing,
   doppelBriefingSummary,
   doppelClock,
@@ -93,12 +97,12 @@ import {
   setDoppelPermission,
   loadDoppelFixPrompt,
   performDoppelAction,
+  leaveOutDoppelCheck,
   markDoppelIntroRead,
   markDoppelSeen,
   restoreDoppelItem,
   sendToDoppel,
   setDoppelDraft,
-  setDoppelProbe,
   setDoppelSourceConsent,
   showDoppelSession,
   snoozeDoppelItem,
@@ -319,8 +323,13 @@ const Bubble: Component<{
   </div>
 );
 
-/** The two answers to a question of doppel's. */
-const AllowChoices: Component<{ what: string; onAnswer: (allow: boolean) => void }> = (p) => (
+/** The two answers to a question of doppel's. `no` names the second one
+ *  ("Not this one" unless said). */
+const AllowChoices: Component<{
+  what: string;
+  no?: string;
+  onAnswer: (allow: boolean) => void;
+}> = (p) => (
   <>
     <button
       type="button"
@@ -334,10 +343,10 @@ const AllowChoices: Component<{ what: string; onAnswer: (allow: boolean) => void
     <button
       type="button"
       class="doppel-chip focus-ring"
-      aria-label={`Not this one: ${p.what}`}
+      aria-label={`${p.no ?? "Not this one"}: ${p.what}`}
       onClick={() => p.onAnswer(false)}
     >
-      Not this one
+      {p.no ?? "Not this one"}
     </button>
   </>
 );
@@ -702,38 +711,84 @@ const CardBubble: Component<{
   );
 };
 
-/** A health check doppel would like to run: a question that needs a yes or
- *  a no. */
-const ProbeBubble: Component<{
-  probe: DoppelProbe;
+/** doppel's one question which read-only checks it may run (plan 25
+ *  §3.11): every check, built by code from the project's files, with Allow
+ *  and Not these under it. One can be left out from the ⋯ menu first; a
+ *  left-out one is struck through. */
+const ChecksBubble: Component<{
+  question: DoppelCheckQuestion;
   view: DoppelView;
   tail: boolean;
   onHint: (hint: string | null) => void;
 }> = (p) => {
-  const answer = (status: "allowed" | "denied", what: string) =>
-    doppelTry(setDoppelProbe(p.view.projectSlug, p.probe.id, status), what, p.onHint);
+  const slug = () => p.view.projectSlug;
+  const every = () => (p.view.projectConfig?.settings ?? p.view.settings).heartbeatMinutes;
+  const open = () => p.question.items.filter((i) => !i.leftOut);
+  const answer = (allow: boolean) =>
+    doppelTry(
+      answerDoppelChecks(slug(), p.question.id, allow),
+      allow ? "allow them" : "record that",
+      p.onHint,
+    );
   return (
     <Bubble
       side="doppel"
       tail={p.tail}
       wide
-      choices={
-        <AllowChoices
-          what={p.probe.command}
-          onAnswer={(allow) =>
-            allow ? answer("allowed", "allow it") : answer("denied", "record that")
-          }
-        />
+      menuLabel="Leave out a check"
+      menu={
+        open().length > 0
+          ? () => (
+              <For each={open()}>
+                {(item) => (
+                  <DropdownMenuItem
+                    class="text-[13px]"
+                    onSelect={() =>
+                      doppelTry(
+                        leaveOutDoppelCheck(slug(), p.question.id, item.key),
+                        "leave it out",
+                        p.onHint,
+                      )
+                    }
+                  >
+                    Leave out: {item.label.replaceAll("`", "")}
+                  </DropdownMenuItem>
+                )}
+              </For>
+            )
+          : undefined
       }
+      choices={<AllowChoices what="the read-only checks" no="Not these" onAnswer={answer} />}
     >
-      <p>May I keep an eye on this by running a health check?</p>
-      <pre class={`mt-1.5 ${CODE_BLOCK}`}>{p.probe.command}</pre>
-      <p class="mt-1.5 text-[12px] text-muted-foreground">
-        {p.probe.purpose.replace(/[.\s]+$/, "") || "shows whether the running system is healthy"}.
-        Read-only. Runs on this computer with your own login, about every{" "}
-        {(p.view.projectConfig?.settings ?? p.view.settings).heartbeatMinutes || 30} minutes, and I
-        only speak up when the result changes.
-      </p>
+      <p>{doppelChecksHeading(p.question, every())}</p>
+      <ul class="mt-1.5 space-y-1 text-[13px]">
+        <For each={p.question.items}>
+          {(item) => {
+            const parts = doppelCheckParts(item);
+            return (
+              <li
+                class="break-words"
+                classList={{ "line-through opacity-60": item.leftOut }}
+                data-testid="doppel-check-item"
+                data-left-out={item.leftOut ? "" : undefined}
+              >
+                <Inline text={parts.label} />
+                <Show when={parts.note}>{(note) => <> ({note()})</>}</Show>
+                <For each={parts.commands}>
+                  {(command, i) => (
+                    <>
+                      {i() === 0 ? ": " : ", then "}
+                      <code class="break-all rounded bg-surface-sunken px-1 py-px font-mono text-[11.5px]">
+                        {command}
+                      </code>
+                    </>
+                  )}
+                </For>
+              </li>
+            );
+          }}
+        </For>
+      </ul>
     </Bubble>
   );
 };
@@ -1055,7 +1110,7 @@ export const DoppelChat: Component<{
     rows().filter(
       (r) =>
         (r.kind === "card" && r.item.status === "open") ||
-        r.kind === "probe" ||
+        r.kind === "checks" ||
         r.kind === "consent" ||
         r.kind === "offer" ||
         r.kind === "situation_question",
@@ -1064,8 +1119,8 @@ export const DoppelChat: Component<{
   const pinTitle = (r: Row): string =>
     r.kind === "card"
       ? r.item.title
-      : r.kind === "probe"
-        ? `Health check: ${r.probe.command}`
+      : r.kind === "checks"
+        ? doppelChecksAsk(r.question)
         : r.kind === "consent"
           ? `The repository asks to run “${r.source.label}”`
           : r.kind === "offer"
@@ -1174,7 +1229,7 @@ export const DoppelChat: Component<{
     switch (row.kind) {
       case "card":
         return row.item.status === "open" ? { card: true, id: row.item.id } : {};
-      case "probe":
+      case "checks":
       case "consent":
       case "offer":
       case "situation_question":
@@ -1521,13 +1576,13 @@ export const DoppelChat: Component<{
                 </div>
               )}
             </Match>
-            <Match when={as("probe")}>
+            <Match when={as("checks")}>
               {(r) => (
                 <Show when={src()}>
                   {(s) => (
-                    <div data-testid="doppel-request">
-                      <ProbeBubble
-                        probe={r().probe}
+                    <div data-testid="doppel-checks" data-question={r().question.id}>
+                      <ChecksBubble
+                        question={r().question}
                         view={s().view}
                         tail={row().tail}
                         onHint={setHint}

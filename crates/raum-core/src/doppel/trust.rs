@@ -63,6 +63,7 @@ impl Capability {
                 .iter()
                 .filter(|i| i.dispatched && !i.dispatch_auto)
                 .count(),
+            // Allowing a set of checks in one click is one approval.
             Self::Observe => {
                 let probes = &ledger.knowledge.probes;
                 if probes.iter().any(|p| p.status == ProbeStatus::Denied) {
@@ -71,7 +72,9 @@ impl Capability {
                     probes
                         .iter()
                         .filter(|p| p.status == ProbeStatus::Allowed)
-                        .count()
+                        .map(|p| p.set.as_deref().unwrap_or(&p.id))
+                        .collect::<std::collections::BTreeSet<&str>>()
+                        .len()
                 }
             }
         }
@@ -124,8 +127,11 @@ mod tests {
         }
     }
 
+    /// A probe of its own, allowed on its own (not in a set).
     fn probe(status: ProbeStatus) -> Probe {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         Probe {
+            id: format!("p{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             status,
             ..Probe::default()
         }
@@ -182,7 +188,7 @@ mod tests {
     #[test]
     fn one_refused_health_check_means_keep_asking() {
         let mut ledger = Ledger::default();
-        ledger.knowledge.probes = vec![probe(ProbeStatus::Allowed); 3];
+        ledger.knowledge.probes = (0..3).map(|_| probe(ProbeStatus::Allowed)).collect();
         let cfg = DoppelConfig::default();
         assert_eq!(
             permission_offers(&ledger, &cfg)[0].capability,
