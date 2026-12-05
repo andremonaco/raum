@@ -11,7 +11,10 @@ use crate::doppel::model::{EscalationMode, MessageScope};
 use crate::doppel::situation::{FILES_SERVICE_ID, RELEASE_ID};
 use crate::doppel::sources::source_label;
 use crate::doppel::trust::Capability;
+use crate::doppel::understanding::{Part, find_provider};
 use crate::usage::time::local_day_label;
+
+use super::apply::slot_missing;
 
 /// The one line a message whose only effects are recorded verdicts gets.
 pub const NOTED: &str = "Noted.";
@@ -54,6 +57,15 @@ fn verb(capability: Capability) -> &'static str {
         Capability::Fix => "start fixes",
         Capability::Observe => "run health checks",
     }
+}
+
+/// " (Sentry project `web`)": a noted part as the receipt names it.
+fn part_suffix(part: Option<&Part>) -> String {
+    part.map(|p| {
+        let label = find_provider(&p.provider).map_or(p.provider.as_str(), |pr| pr.label);
+        format!(" ({label} `{}`)", p.name)
+    })
+    .unwrap_or_default()
 }
 
 /// What people rely on, as the receipt names it.
@@ -149,6 +161,24 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
             Supported::Files => "Noted: it does not run anywhere people use yet.".to_string(),
             _ => format!("Noted: nobody relies on {subject} yet."),
         },
+        Effect::LeaveOut { label, .. } => {
+            format!("Left out of the checks I asked about: {label}.")
+        }
+        Effect::Note { slot, text, part } => format!(
+            "Noted for {}, {}: \"{text}\"{}",
+            w.project,
+            slot_missing(slot),
+            part_suffix(part.as_ref())
+        ),
+        Effect::Wrong { text, pauses, .. } => {
+            if *pauses {
+                format!(
+                    "Forgot: \"{text}\" The checks built from it are paused; Undo resumes them."
+                )
+            } else {
+                format!("Forgot: \"{text}\"")
+            }
+        }
         Effect::Start { .. } | Effect::Learned { .. } => return None,
     })
 }
@@ -289,10 +319,27 @@ fn question<F: Fn(&str) -> Option<String>>(
                  Problems in it would then wait behind other work."
             ),
         },
+        Effect::Note { slot, text, part } => format!(
+            "Note for {}, {}: \"{text}\"{}?",
+            w.project,
+            slot_missing(slot),
+            part_suffix(part.as_ref())
+        ),
+        Effect::Wrong { text, pauses, .. } => {
+            let mut q = format!(
+                "Forget this from how I understand {}? \"{text}\"",
+                w.project
+            );
+            if *pauses {
+                q.push_str(" The checks built from it would pause.");
+            }
+            q
+        }
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::Verdict { .. }
-        | Effect::Learned { .. } => return None,
+        | Effect::Learned { .. }
+        | Effect::LeaveOut { .. } => return None,
     })
 }
 
@@ -354,13 +401,16 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
             ..
         } => pair("Fix it", "Not now"),
         Effect::Unfocus { .. } => pair("Stop", "Keep it"),
-        Effect::Focus { .. } | Effect::Promise { .. } | Effect::Support { .. } => {
-            pair("Note it", "Don't")
-        }
+        Effect::Focus { .. }
+        | Effect::Promise { .. }
+        | Effect::Support { .. }
+        | Effect::Note { .. } => pair("Note it", "Don't"),
+        Effect::Wrong { .. } => pair("Forget it", "Keep it"),
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::Verdict { .. }
-        | Effect::Learned { .. } => Vec::new(),
+        | Effect::Learned { .. }
+        | Effect::LeaveOut { .. } => Vec::new(),
     }
 }
 
@@ -399,6 +449,9 @@ fn undo_label<F: Fn(&str) -> Option<String>>(
             Supported::Files => "Undo: forget what you said about where it runs".to_string(),
             _ => format!("Undo: forget what you said about {subject}"),
         },
+        Effect::LeaveOut { label, .. } => format!("Undo: ask about {label} again"),
+        Effect::Note { text, .. } => format!("Undo: forget \"{text}\""),
+        Effect::Wrong { text, .. } => format!("Undo: bring back \"{text}\""),
         Effect::Start { .. } => return None,
     })
 }

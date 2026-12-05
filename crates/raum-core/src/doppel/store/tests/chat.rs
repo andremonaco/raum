@@ -664,6 +664,26 @@ fn every_kind() -> Vec<Effect> {
             subject: "v1.2.0".into(),
             relied_on: false,
         },
+        Effect::LeaveOut {
+            question_id: "q1".into(),
+            key: "c1a2b3".into(),
+            label: "the az check of web-ai".into(),
+        },
+        Effect::Note {
+            slot: "observe.monitoring".into(),
+            text: "it's monitored in Sentry, project web".into(),
+            part: Some(crate::doppel::understanding::Part {
+                provider: "sentry".into(),
+                name: "web".into(),
+                scope: std::collections::BTreeMap::new(),
+                deployed: None,
+            }),
+        },
+        Effect::Wrong {
+            entry_id: "u1a2b3c".into(),
+            text: "Runs on Fly as shop-web".into(),
+            pauses: true,
+        },
     ];
     for e in &all {
         match e {
@@ -677,7 +697,10 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Focus { .. }
             | Effect::Unfocus { .. }
             | Effect::Promise { .. }
-            | Effect::Support { .. } => {}
+            | Effect::Support { .. }
+            | Effect::LeaveOut { .. }
+            | Effect::Note { .. }
+            | Effect::Wrong { .. } => {}
         }
     }
     all
@@ -727,8 +750,9 @@ fn every_effect_kind_round_trips_through_its_row() {
             .collect();
         let unique: HashSet<&String> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len(), "{body}");
-        assert_eq!(body.matches("\"note\"").count(), 1, "{body}");
-        assert_eq!(body.matches("\"kind\"").count(), 1, "{body}");
+        // As keys: the kind `note` is also a value.
+        assert_eq!(body.matches("\"note\":").count(), 1, "{body}");
+        assert_eq!(body.matches("\"kind\":").count(), 1, "{body}");
     }
     let kinds: Vec<String> = raw(dir.path())
         .prepare("SELECT kind FROM message_effects WHERE project = 'p' ORDER BY ord")
@@ -750,7 +774,10 @@ fn every_effect_kind_round_trips_through_its_row() {
             "focus",
             "unfocus",
             "promise",
-            "support"
+            "support",
+            "leave_out",
+            "note",
+            "wrong"
         ]
     );
     // The stored kind is the effect's own name for itself.
@@ -1078,6 +1105,9 @@ fn ingest_and_commit(
         situation: &situation,
         offset_min: 0,
         about: None,
+        message: &answer.text,
+        understanding: &crate::doppel::understanding::Understanding::default(),
+        probes: &[],
     };
     let ops = crate::doppel::model::DoppelOps {
         reply: None,

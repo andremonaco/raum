@@ -55,6 +55,8 @@ fn input<'a>(
         watches,
         focus: None,
         offered,
+        entries: &[],
+        checks: &[],
     }
 }
 
@@ -100,6 +102,8 @@ fn the_ingest_prompt_holds_only_the_message_the_answer_and_the_instructions() {
             "# Watches an instruction can switch off",
             "# What doppel has as their current aim in this project",
             "# What this project releases or runs, as doppel saw it",
+            "# What doppel has noted about how this project works",
+            "# Where a note can go",
             "# Your job",
         ],
         "{p}"
@@ -178,8 +182,11 @@ fn a_long_message_is_cut_and_the_ingest_prompt_stays_small() {
             "deployments to `production`, last on 2026-12-03".to_string(),
         ),
     ];
+    // Without the project model's sections (a message to all projects);
+    // with them, see the next test.
     let p = build_ingest_prompt(&IngestInput {
         message: "this week I'm getting the 2.0 release out, and stop flagging Dependabot PRs",
+        scope: MessageScope::All,
         focus: Some(("Ship the importer".into(), true, "2026-12-01".into())),
         ..input(&rules, &watches, &offered)
     });
@@ -352,6 +359,9 @@ fn the_ingest_schema_allows_only_effect_ops() {
             "unfocus",
             "promise",
             "relied_on",
+            "note",
+            "wrong",
+            "leave_out",
             "question"
         ]
     );
@@ -807,4 +817,275 @@ fn corrections_reach_fix_and_research_prompts() {
     let plain = card();
     assert!(!build_research_prompt("raum", "/repo", &plain).contains("The developer added"));
     assert!(!build_fix_prompt(&plain).contains("The developer added"));
+}
+
+/// An entry of the project model, as a study or the owner left it.
+fn entry(n: usize, slot: &str, text: &str, part: Option<(&str, &str)>) -> Entry {
+    let (stage, key) = slot.split_once('.').unwrap();
+    Entry {
+        id: format!("u{n:06x}"),
+        stage: LifeStage::parse(stage).unwrap(),
+        slot: key.into(),
+        text: text.into(),
+        part: part.map(|(provider, name)| crate::doppel::understanding::Part {
+            provider: provider.into(),
+            name: name.into(),
+            ..crate::doppel::understanding::Part::default()
+        }),
+        origin: Origin::ModelFromProject,
+        ..Entry::default()
+    }
+}
+
+/// Fourteen parts (security first, to be sorted behind where it runs) and
+/// sixteen sentences, three of them about the build.
+fn a_large_model() -> Understanding {
+    let channel = crate::doppel::understanding::PROVIDERS
+        .iter()
+        .find(|p| p.slots.contains(&"release.channels"))
+        .unwrap()
+        .key;
+    let mut u = Understanding::default();
+    let mut n = 0;
+    for i in 0..2 {
+        n += 1;
+        u.entries.push(entry(
+            n,
+            "security.secrets",
+            &format!("Secrets are kept in Doppler project vault-{i}"),
+            Some(("doppler", &format!("vault-{i}"))),
+        ));
+    }
+    for i in 0..4 {
+        n += 1;
+        u.entries.push(entry(
+            n,
+            "observe.monitoring",
+            &format!("Errors are reported to Sentry project web-{i}"),
+            Some(("sentry", &format!("web-{i}"))),
+        ));
+    }
+    for i in 0..4 {
+        n += 1;
+        u.entries.push(entry(
+            n,
+            "deploy.targets",
+            &format!("It runs on Fly as app-{i}"),
+            Some(("fly", &format!("app-{i}"))),
+        ));
+    }
+    for i in 0..4 {
+        n += 1;
+        u.entries.push(entry(
+            n,
+            "release.channels",
+            &format!("It is published as package pkg-{i}"),
+            Some((channel, &format!("pkg-{i}"))),
+        ));
+    }
+    for i in 0..13 {
+        n += 1;
+        u.entries.push(entry(
+                n,
+                "product.users",
+                &format!(
+                    "Used by team number {i} of the company for planning their week, reading reports and sharing notes"
+                ),
+                None,
+            ),
+        );
+    }
+    n += 1;
+    u.entries.push(entry(
+        n,
+        "build.build",
+        "The nightly build runs cargo test and the cargo build",
+        None,
+    ));
+    n += 1;
+    u.entries.push(entry(
+        n,
+        "workflow.ci",
+        "The build workflow runs on every push",
+        None,
+    ));
+    n += 1;
+    let mut absent = entry(
+        n,
+        "release.process",
+        "Nothing is released; the nightly build is the product",
+        None,
+    );
+    absent.absent = true;
+    u.entries.push(absent);
+    u
+}
+
+fn a_question(u: &mut Understanding) {
+    u.question = Some(crate::doppel::understanding::checks::CheckQuestion {
+        id: "q1".into(),
+        items: (0..3)
+            .map(|i| crate::doppel::understanding::checks::CheckItem {
+                key: format!("c{i}"),
+                part: "u000009".into(),
+                label: format!("whether the Fly app app-{i} is up"),
+                command: format!("fly status -a app-{i}"),
+                left_out: i == 2,
+                ..crate::doppel::understanding::checks::CheckItem::default()
+            })
+            .collect(),
+        asked_ms: NOW,
+        first: true,
+    });
+}
+
+#[test]
+fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
+    let mut u = a_large_model();
+    let message = "the nightly build fails in cargo again";
+    let offered = offered_entries(&u, message);
+    assert!(offered.len() <= OFFERED_ENTRIES);
+    // Parts first, where it runs before how it is watched before releases,
+    // at most twelve.
+    let stage_of = |line: &str| line.split(':').next().unwrap().to_string();
+    let firsts: Vec<String> = offered[..12].iter().map(|(_, l)| stage_of(l)).collect();
+    assert_eq!(
+        firsts,
+        [
+            vec!["Where it runs"; 4],
+            vec!["How it is watched"; 4],
+            vec!["Releases"; 4]
+        ]
+        .concat()
+    );
+    assert_eq!(
+        offered[0],
+        (
+            "u000007".to_string(),
+            "Where it runs: It runs on Fly as app-0 (Fly.io app `app-0`)".to_string()
+        )
+    );
+    // Then what shares words with the message, most shared first; nothing
+    // else.
+    let rest: Vec<&str> = offered[12..].iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(rest[0], "u00001c", "nightly, build and cargo");
+    assert!(rest.contains(&"u00001d"), "build");
+    assert!(rest.contains(&"u00001e"), "nightly and build");
+    assert_eq!(rest.len(), 3, "{offered:?}");
+    assert!(
+        offered
+            .iter()
+            .any(|(_, l)| l.ends_with("the nightly build is the product (does not apply)"))
+    );
+
+    let checks = open_checks(&u);
+    assert!(checks.is_empty(), "no question open");
+    let p = build_ingest_prompt(&IngestInput {
+        message,
+        entries: &offered,
+        checks: &checks,
+        ..input(&[], &[], &[])
+    });
+    assert!(p.contains("\n# What doppel has noted about how this project works\n- [u000007] Where it runs: It runs on Fly as app-0 (Fly.io app `app-0`)\n"));
+    assert!(!p.contains("# The checks doppel is asking to run"));
+    assert!(p.contains("\n# Where a note can go\n- `product.what`: "));
+    for slot in crate::doppel::understanding::SLOTS {
+        let part = if slot.part { " (part)" } else { "" };
+        assert!(
+            p.contains(&format!("- `{}`{part}: ", slot.kind())),
+            "{}",
+            slot.kind()
+        );
+    }
+    assert!(p.contains("Providers for a part: `fly` (Fly.io app), "));
+
+    a_question(&mut u);
+    let checks = open_checks(&u);
+    assert_eq!(
+        checks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["c0", "c1"],
+        "a left-out item is not offered again"
+    );
+    let p = build_ingest_prompt(&IngestInput {
+        message,
+        entries: &offered,
+        checks: &checks,
+        ..input(&[], &[], &[])
+    });
+    let at = |h: &str| p.find(h).unwrap_or_else(|| panic!("{h}"));
+    assert!(at("# What this project releases or runs") < at("# What doppel has noted"));
+    assert!(
+        at("# What doppel has noted")
+            < at(
+                "# The checks doppel is asking to run (the question is still open)\n- [c0] whether the Fly app app-0 is up\n"
+            )
+    );
+    assert!(at("# The checks doppel is asking to run") < at("# Where a note can go"));
+    assert!(at("# Where a note can go") < at("# Your job"));
+    for op in ["- `note` —", "- `wrong` —", "- `leave_out` —"] {
+        assert!(at(op) < at("- `question` —"), "{op}");
+    }
+
+    // Nothing of the model under @all, and "(nothing yet)" for none.
+    let p = build_ingest_prompt(&IngestInput {
+        scope: MessageScope::All,
+        message,
+        ..input(&[], &[], &[])
+    });
+    for h in [
+        "# What doppel has noted",
+        "# The checks doppel",
+        "# Where a note can go",
+    ] {
+        assert!(!p.contains(h), "{h}");
+    }
+    let p = build_ingest_prompt(&IngestInput {
+        message,
+        ..input(&[], &[], &[])
+    });
+    assert!(p.contains("# What doppel has noted about how this project works\n(nothing yet)\n"));
+}
+
+#[test]
+fn a_message_with_a_full_model_and_an_open_question_stays_under_12000_characters() {
+    let rules: Vec<Rule> = (0..8)
+        .map(|n| {
+            rule(
+                &format!("r{n:05}"),
+                "Do not raise style nits in the frontend unless a test fails",
+                None,
+                false,
+            )
+        })
+        .collect();
+    let watches = watch_choices([]);
+    let commitments = [
+        (
+            "release".to_string(),
+            "v2.1.0, published 2026-11-28".to_string(),
+        ),
+        (
+            "service:production".to_string(),
+            "deployments to `production`, last on 2026-12-03".to_string(),
+        ),
+    ];
+    let mut u = a_large_model();
+    a_question(&mut u);
+    // Twenty-four entries offered: the message shares a word with every one.
+    let message = "the build, the company, Fly, Sentry and the package: some of it is wrong";
+    let offered = offered_entries(&u, message);
+    assert_eq!(offered.len(), OFFERED_ENTRIES);
+    let checks = open_checks(&u);
+    let p = build_ingest_prompt(&IngestInput {
+        message,
+        focus: Some(("Ship the importer".into(), true, "2026-12-01".into())),
+        entries: &offered,
+        checks: &checks,
+        ..input(&rules, &watches, &commitments)
+    });
+    assert!(
+        p.chars().count() < 12_000,
+        "{} characters",
+        p.chars().count()
+    );
 }

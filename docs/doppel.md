@@ -318,6 +318,14 @@ an investigation or a fix, waits for your click as a question. Asking it to
 check with you again only ever takes a permission back; switched off stays
 off.
 
+You can also tell it how the project works ("it's monitored in Sentry,
+project web"): it keeps your own words, and only names that are in your
+message. Say that something it noted is wrong and it asks once before
+forgetting it; it does not pick it up from your files again, and checks
+built from it pause until you undo that. "Not the az one" leaves that check
+out of the checks it is asking to run. No message lets it run a check: only
+**Allow** under its question does.
+
 Under such a question are its answers ("Stop watching" / "Keep watching",
 "Investigate" / "Not now", and for an instruction that sounds like it is
 meant everywhere "Only my-app" / "All projects" / "Don't"). A question is
@@ -627,12 +635,17 @@ for a project something runs for or people rely on, a day after the
 overview at the soonest, at most once a month, and never about the same
 thing within three months.
 
-**Answering and correcting it.** Answer a gap, or say a note is wrong, in a
-reply. "It is monitored in Sentry, project web" becomes your own note,
-citing your message. "That is wrong, we left Fly" takes the note out once
-you confirm it, and pauses the checks built from it; Undo in the message's
-⋯ menu puts both back. A reply never allows a check: a part you name gets
-checks only through the next question, answered with a click.
+**Answering and correcting it.** Answer a gap, or say a note is wrong, in
+any message to the project, a reply or not (see
+[What a message changes](#the-chat)). "It is monitored in Sentry, project
+web" becomes your own note, in your words, citing your message; a name or a
+value that is not in your message is not kept. When you pasted the text, or
+answered something written outside raum, it asks before noting it. "That is
+wrong, we left Fly" takes the note out once you confirm it, and pauses the
+checks built from it; Undo in the message's ⋯ menu puts both back. Undo of
+a note takes it out again, and only while it is still as you left it. A
+message never allows a check: a part you name gets checks only through the
+next question, answered with a click.
 
 **Staying current.** Once a day code compares the files the notes cite with
 what is there now. A quote that moved is followed (within 20 lines), one
@@ -694,8 +707,9 @@ app, a Kubernetes deployment with its namespace, an Azure web, function or
 container app with its resource group, a Heroku app, a Worker, a Vercel
 project, a URL with its path), from the names and values found on a cited
 line that fit a short character set, and only when the command passes the
-read-only test below on its own. A part named only in a chat or in text
-anyone can write gets none. All of them are asked together, as **one
+read-only test below on its own. A part named only in an agent's chat or in text
+anyone can write gets none; one you name in a message to doppel gets its
+check through the next question. All of them are asked together, as **one
 question** in the chat, right under the overview: "May I run these 2
 read-only checks? They run on this computer with your own login, about
 every 30 minutes, and I only speak up when something changes.", then each
@@ -703,8 +717,8 @@ check with its exact command. **Allow** runs every check not left out (each
 is checked again first; one that no longer passes is not allowed, and the
 line in the chat says so), **Not these** runs none, and **Leave out** in the ⋯ menu
 takes a single one off the list (it stays in the question, struck through).
-You can also leave one out in a reply ("leave out the az one"); a reply
-never allows one. Later, new checks are asked at most once a week ("I found
+You can also leave one out in a message ("leave out the az one"); a
+message never allows one. Later, new checks are asked at most once a week ("I found
 more I could check."). With `observe = off` nothing is asked.
 
 When an Azure app's resource group is not in the files, the question offers

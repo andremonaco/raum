@@ -1,6 +1,7 @@
 use super::*;
 
 mod chat;
+mod model;
 use crate::doppel::model::{Ledger, ThreadRole};
 
 fn instruction(text: &str) -> MessageEffect {

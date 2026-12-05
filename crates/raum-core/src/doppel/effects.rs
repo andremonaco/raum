@@ -24,19 +24,22 @@ use super::model::{
 };
 use super::secrets::redact_text;
 use super::trust::Capability;
+use super::understanding::Part;
 
 mod apply;
 mod ingest;
 mod wording;
 
 pub use apply::{
-    ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, FOCUS_CHANGED, NOTHING_TO_UNDO,
-    TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, closes, undo, writes_config,
+    ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, FOCUS_CHANGED, NOTE_GONE, NOTHING_TO_UNDO,
+    QUESTION_ANSWERED, TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, closes, slot_missing,
+    undo, writes_config,
 };
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
-    NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, TASKS_NEED_A_PROJECT, effects_from_ingest,
-    looks_pasted, needs_confirmation, parse_due,
+    NO_DATE, NOT_OWN_WORDS, ONE_PROJECT, OWN_WORDS_MAX, OWN_WORDS_MIN, TASK_TITLE_CHARS,
+    TASKS_NEED_A_PROJECT, effects_from_ingest, looks_pasted, needs_confirmation, not_in_message,
+    own_words, parse_due, said_in,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
 
@@ -158,6 +161,29 @@ pub enum Effect {
         subject: String,
         relied_on: bool,
     },
+    /// They took one check out of the open check question. A take-back.
+    /// `question_id` and `label` are copied by code from the open question,
+    /// never from the model.
+    LeaveOut {
+        question_id: String,
+        key: String,
+        label: String,
+    },
+    /// They said how the project works. `text` is their own words, cut from
+    /// their message by code; `part` only on a part slot, with a name and
+    /// values found in the message. `slot` is `stage.slot`.
+    Note {
+        slot: String,
+        text: String,
+        part: Option<Part>,
+    },
+    /// They said a noted entry is wrong. `text` is the entry's, copied by
+    /// code; `pauses`: checks built from its part pause.
+    Wrong {
+        entry_id: String,
+        text: String,
+        pauses: bool,
+    },
 }
 
 impl Effect {
@@ -177,6 +203,9 @@ impl Effect {
             Self::Unfocus { .. } => "unfocus",
             Self::Promise { .. } => "promise",
             Self::Support { .. } => "support",
+            Self::LeaveOut { .. } => "leave_out",
+            Self::Note { .. } => "note",
+            Self::Wrong { .. } => "wrong",
         }
     }
 

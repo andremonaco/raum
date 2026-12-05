@@ -7185,6 +7185,8 @@ mod tests {
             watches: &watches,
             focus: None,
             offered: &[],
+            entries: &[],
+            checks: &[],
         });
         let schema = ingest_schema();
         let spec = headless_spec(
@@ -7223,6 +7225,9 @@ mod tests {
             situation: &ledger.situation,
             offset_min: 0,
             about: None,
+            message: said,
+            understanding: &ledger.understanding,
+            probes: &ledger.knowledge.probes,
         };
         let effects = effects_from_ingest(&out.ops, &facts, now_ms()).effects;
         eprintln!("ingest: {:?}\n{effects:#?}", out.ops);

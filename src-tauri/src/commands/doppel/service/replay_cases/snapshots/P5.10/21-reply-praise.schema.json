@@ -1,0 +1,143 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reply",
+    "ops"
+  ],
+  "properties": {
+    "reply": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ops": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "op",
+          "id",
+          "title",
+          "why",
+          "kind",
+          "evidence",
+          "prompt",
+          "worktree",
+          "session",
+          "note",
+          "mode",
+          "watch",
+          "sources",
+          "due"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "instruction",
+              "unrule",
+              "task",
+              "ask",
+              "verdict",
+              "focus",
+              "unfocus",
+              "promise",
+              "relied_on",
+              "note",
+              "wrong",
+              "leave_out",
+              "question"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "watch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sources": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
