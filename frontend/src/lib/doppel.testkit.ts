@@ -84,6 +84,7 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
   },
   checkedAtMs: {},
   effects: [],
+  duties: [],
   blind: {},
   lessons: [],
   settings: {

@@ -38,6 +38,7 @@ import {
 } from "../lib/doppel.testkit";
 import type {
   DoppelCheckQuestion,
+  DoppelDuty,
   DoppelEffect,
   DoppelMessage,
   DoppelProjectConfig,
@@ -1524,6 +1525,7 @@ describe("<DoppelChat> first contact and an empty chat", () => {
       merged: [],
       checked: [{ projectSlug: "p", watch: "ci" }],
       blind: [],
+      duties: [],
     });
     chat();
     const box = screen.getByTestId("doppel-chat-briefing");
@@ -2384,5 +2386,98 @@ describe("<DoppelChat> what a message changed", () => {
     // The older rows are in order.
     const texts = screen.getAllByTestId("doppel-message").map((m) => m.textContent);
     expect(texts).toEqual(["the very first", "older question", "older answer", "newest"]);
+  });
+});
+
+describe("<DoppelChat> what doppel owes", () => {
+  const said = (text: string) =>
+    screen.getAllByTestId("doppel-message").find((m) => m.textContent?.includes(text))!;
+  const menuOf = (el: Element) => within(rowOf(el)).queryByTestId("doppel-message-menu");
+  const duty = (over: Partial<DoppelDuty> = {}): DoppelDuty => ({
+    id: "d1",
+    kind: "verify",
+    state: "blocked",
+    nextActor: "developer",
+    title: "cargo test on main",
+    result: "No CI workflow runs cargo test.",
+    dueMs: null,
+    retryAtMs: null,
+    itemId: null,
+    createdAtMs: Date.now() - 3 * 3600_000,
+    updatedAtMs: Date.now() - 3600_000,
+    closedAtMs: null,
+    link: null,
+    checkedAtMs: Date.now() - 4 * 60_000,
+    actions: ["done", "drop"],
+    standing: false,
+    coveredBy: null,
+    ...over,
+  });
+  const owing = (d: DoppelDuty) =>
+    view({
+      thread: [message({ seq: 5, text: "cargo test was not run on main.", dutyId: d.id })],
+      duties: [d],
+    });
+
+  it("a message whose duty waits on you is pinned, and its menu settles it", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_duty_settle") throw "That is settled already.";
+      return null;
+    });
+    chat(owing(duty()));
+    expect(screen.getByTestId("doppel-pinned").textContent).toBe("1needs youcargo test on main");
+    const menu = menuOf(said("cargo test was not run"))!;
+    await fireEvent.keyDown(menu, { key: "Enter" });
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "Reply",
+      "Already done",
+      "Not needed",
+    ]);
+    await fireEvent.keyDown(screen.getByText("Not needed"), { key: "Enter" });
+    await waitFor(() =>
+      expect(called("doppel_duty_settle")).toEqual([
+        { projectSlug: "p", dutyId: "d1", how: "drop" },
+      ]),
+    );
+    await waitFor(() =>
+      expect(screen.getByText("Could not save that: That is settled already.")).toBeTruthy(),
+    );
+  });
+
+  it("a duty doppel follows itself is not pinned, and a publish duty has no actions", async () => {
+    markDoppelIntroRead();
+    chat(owing(duty({ nextActor: "doppel" })));
+    expect(screen.queryByTestId("doppel-pinned")).toBeNull();
+    cleanup();
+    chat(owing(duty({ kind: "publish", actions: [] })));
+    const menu = menuOf(said("cargo test was not run"))!;
+    await fireEvent.keyDown(menu, { key: "Enter" });
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual(["Reply"]);
+  });
+
+  it("with a failure still reported and nothing pinned, it is not all clear", () => {
+    markDoppelIntroRead();
+    chat(
+      view({
+        checkedAtMs: { ci: Date.now() - 60_000 },
+        duties: [
+          duty({
+            id: "c1",
+            kind: "condition",
+            state: "open",
+            nextActor: "doppel",
+            title: "CI build is failing on main",
+            result: null,
+            actions: [],
+            standing: true,
+          }),
+        ],
+      }),
+    );
+    expect(screen.queryByTestId("doppel-pinned")).toBeNull();
+    expect(screen.getByTestId("doppel-receipt").textContent).toBe(
+      "Not all clear · CI build is failing on main since 3h, checked 4m ago",
+    );
   });
 });

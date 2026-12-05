@@ -301,6 +301,7 @@ const briefing = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   merged: [],
   checked: ["pull_requests", "ci", "issues"].map((watch) => ({ projectSlug: "p", watch })),
   blind: [],
+  duties: [],
   ...over,
 });
 
@@ -413,6 +414,56 @@ describe("<DoppelRoot> while you were away", () => {
     render(() => <DoppelBriefingToast briefing={quiet} toastId="b" />);
     expect(screen.getByTestId("doppel-briefing-quiet").textContent).toBe("Nothing needed you.");
     expect(screen.queryByTestId("doppel-briefing-open")).toBeNull();
+  });
+
+  it("shows what doppel followed under each project, and a duty alone is worth a toast", async () => {
+    const duty = (over: Partial<DoppelBriefing["duties"][number]>) => ({
+      projectSlug: "p",
+      id: "d1",
+      kind: "verify" as const,
+      state: "done" as const,
+      title: "cargo test on main",
+      result: "CI ran it and passed.",
+      sinceMs: NOW_MS - 3600_000,
+      standing: false,
+      ...over,
+    });
+    const b = briefing({
+      looks: 0,
+      checked: [],
+      costMicros: 0,
+      duties: [
+        duty({}),
+        duty({ id: "d2", title: "typos on main", result: "You marked it done." }),
+        duty({ id: "d3", title: "bun run lint on main", result: "CI ran it and passed." }),
+        duty({
+          projectSlug: "q",
+          id: "c1",
+          kind: "condition",
+          state: "open",
+          title: "CI build is failing on main",
+          result: null,
+          sinceMs: NOW_MS - 2 * 3600_000,
+          standing: true,
+        }),
+      ],
+    });
+    backend({ since: b.sinceMs, briefing: b });
+    render(() => <DoppelRoot />);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() =>
+      expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(1),
+    );
+    cleanup();
+    render(() => <DoppelBriefingToast briefing={b} toastId="b" />);
+    const groups = screen.getAllByTestId("doppel-briefing-duties");
+    expect(groups.map((g) => g.dataset.project)).toEqual(["p", "q"]);
+    // The toast keeps two lines a project.
+    expect(groups[0]!.textContent).toBe(
+      `${PROJECT.name}cargo test on main: CI ran it and passed.typos on main: You marked it done.and 1 more`,
+    );
+    expect(groups[1]!.textContent).toBe(`${OTHER.name}CI build is failing on main, since 2h`);
+    expect(screen.queryByTestId("doppel-briefing-quiet")).toBeNull();
   });
 
   it("stays silent when doppel did nothing at all while you were away", async () => {

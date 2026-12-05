@@ -523,6 +523,8 @@ export interface DoppelView {
   checkQuestion?: DoppelCheckQuestion;
   /** What the shown messages changed, for their receipts and questions. */
   effects: DoppelEffect[];
+  /** What doppel follows here, live (plan 40). */
+  duties: DoppelDuty[];
 }
 
 /** Where a custom source, or a project setting, was declared. */
@@ -665,11 +667,144 @@ export interface DoppelSituationQuestion {
 /** What doppel holds about one project, for its settings. */
 export interface DoppelProjectPicture {
   projectSlug: string;
+  /** Live, the user's first, then by date, then the oldest. */
+  owed: DoppelDuty[];
+  /** Settled in the last seven days, newest first. */
+  settled: DoppelDuty[];
+  checkedAtMs: Record<string, number>;
+  blind: Record<string, string>;
   situation: DoppelSituation;
 }
 
 export const doppelProjectPicture = (slug: string) =>
   invoke<DoppelProjectPicture>("doppel_project_picture", { projectSlug: slug });
+
+// ── What doppel owes (plan 40) ───────────────────────────────────────────
+
+/** `publish`: the learning plan's; `recipe`: plan 25's. An older or newer
+ *  kind the backend does not know arrives as `other`. */
+export type DoppelDutyKind =
+  | "verify"
+  | "condition"
+  | "fix"
+  | "decision"
+  | "publish"
+  | "recipe"
+  | "other";
+export type DoppelDutyState = "open" | "waiting" | "blocked" | "done" | "dropped";
+/** Who moves next. */
+export type DoppelActor = "doppel" | "developer" | "agent" | "outside";
+
+/** Mirror of `raum_core::doppel::duty::DutyView`: something doppel follows
+ *  until it is settled. */
+export interface DoppelDuty {
+  id: string;
+  kind: DoppelDutyKind;
+  state: DoppelDutyState;
+  nextActor: DoppelActor;
+  title: string;
+  result: string | null;
+  dueMs: number | null;
+  retryAtMs: number | null;
+  itemId: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  closedAtMs: number | null;
+  link: string | null;
+  checkedAtMs: number;
+  /** What the user may do about it: `done`, `drop`. */
+  actions: string[];
+  /** A failure still reported: while one is live, nothing is all clear. */
+  standing: boolean;
+  /** The live duty standing in for this one. */
+  coveredBy: string | null;
+}
+
+/** The result a step waiting for the budget leaves (`duty::spend_gate`). */
+export const DOPPEL_BUDGET_WAIT = "Waiting for the budget";
+
+export const doppelDutyLive = (d: Pick<DoppelDuty, "state">): boolean =>
+  d.state === "open" || d.state === "waiting" || d.state === "blocked";
+
+/** Failures still reported, each by the title of what stands in for it
+ *  (its cover, when it has a live one), with since when it fails and when
+ *  it was last checked. */
+function standingDuties(
+  duties: readonly DoppelDuty[] | undefined,
+): { title: string; sinceMs: number; checkedAtMs: number }[] {
+  const all = duties ?? [];
+  return all
+    .filter((d) => d.standing && doppelDutyLive(d))
+    .map((d) => {
+      const cover = d.coveredBy ? all.find((c) => c.id === d.coveredBy) : undefined;
+      return { title: cover?.title ?? d.title, sinceMs: d.createdAtMs, checkedAtMs: d.checkedAtMs };
+    });
+}
+
+/** "14:30" today, "tomorrow 09:00", else "2 Dec 14:30". */
+export function doppelWhen(atMs: number, now: number): string {
+  const time = doppelClock(atMs);
+  if (sameDay(atMs, now)) return time;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (sameDay(atMs, tomorrow.getTime())) return `tomorrow ${time}`;
+  return `${doppelDate(atMs, now)} ${time}`;
+}
+
+/** One duty in a line, as the project's settings list it. */
+export function doppelDutyLine(d: DoppelDuty, now: number): string {
+  const due = d.dueMs != null && doppelDutyLive(d) ? ` · due ${doppelWhen(d.dueMs, now)}` : "";
+  if (!doppelDutyLive(d)) {
+    return `${d.title} — ${d.result ?? (d.state === "done" ? "done" : "no longer needed")}`;
+  }
+  if (d.standing) {
+    return `${d.title} — since ${doppelAge(d.createdAtMs, now)} · checked ${doppelAge(d.checkedAtMs, now)} ago${due}`;
+  }
+  switch (d.nextActor) {
+    case "developer":
+      return `${d.title} — ${d.result ?? "waiting on you"}${due}`;
+    case "doppel": {
+      if (d.result === DOPPEL_BUDGET_WAIT) {
+        const until = d.retryAtMs != null ? ` until ${doppelWhen(d.retryAtMs, now)}` : "";
+        return `${d.title} — waiting for the budget${until}${due}`;
+      }
+      const next =
+        d.retryAtMs != null && d.retryAtMs > now
+          ? ` · next try ${doppelWhen(d.retryAtMs, now)}`
+          : "";
+      return `${d.title} — doppel is following it${next}${due}`;
+    }
+    case "agent":
+      return `${d.title} — an agent is on it${due}`;
+    case "outside":
+      return `${d.title} — ${d.kind === "verify" ? "waiting on CI" : "waiting on others"}${due}`;
+  }
+}
+
+/** What a project owes, in the groups its settings show, in this order;
+ *  empty groups left out. */
+export function doppelOwedGroups(
+  p: Pick<DoppelProjectPicture, "owed" | "settled">,
+): { heading: string; duties: DoppelDuty[] }[] {
+  const by = (actor: DoppelActor) => p.owed.filter((d) => d.nextActor === actor);
+  return [
+    { heading: "Waiting on you", duties: by("developer") },
+    { heading: "doppel is following", duties: by("doppel") },
+    { heading: "An agent is on it", duties: by("agent") },
+    { heading: "Waiting on others", duties: by("outside") },
+    { heading: "Settled this week", duties: p.settled },
+  ].filter((g) => g.duties.length > 0);
+}
+
+/** Already done (`done`) or Not needed (`drop`) on a duty. Rejects with the
+ *  backend's reason when the duty no longer offers it. */
+export async function doppelDutySettle(
+  slug: string,
+  id: string,
+  how: "done" | "drop",
+): Promise<void> {
+  await invoke("doppel_duty_settle", { projectSlug: slug, dutyId: id, how });
+}
 
 // ── How doppel understands a project (plan 25) ──────────────────────────
 
@@ -1483,8 +1618,9 @@ export function doppelSnapshot(view: DoppelView): DoppelSnapshot {
 /** What arrived since `before`: new open cards that pass
  *  {@link doppelToastworthy}, doppel answering the user (a reply to something
  *  they wrote, or an investigation's report), and cards that were handled
- *  (closed as done since). Study summaries, learned notices and health-check
- *  requests only count as unseen. */
+ *  (closed as done since). A message about something doppel follows (a
+ *  duty) arrives only when it is urgent. Study summaries, learned notices
+ *  and health-check requests only count as unseen. */
 export function doppelArrivals(
   before: DoppelSnapshot,
   view: DoppelView,
@@ -1498,7 +1634,8 @@ export function doppelArrivals(
   const messages: DoppelMessage[] = [];
   let lastSpeaker: DoppelMessage["role"] | undefined;
   for (const m of view.thread) {
-    if (m.seq > before.seq && m.role === "doppel" && (m.itemId || lastSpeaker === "user")) {
+    const news = m.dutyId ? m.urgent === true : m.itemId || lastSpeaker === "user";
+    if (m.seq > before.seq && m.role === "doppel" && news) {
       messages.push(m);
     }
     if (m.role !== "event") lastSpeaker = m.role;
@@ -1747,22 +1884,41 @@ export function doppelDestination(args: {
 }
 
 /** What a message's ⋯ menu offers. Other plans add ids. */
-export type DoppelMessageActionId = "reply" | "undo" | "send_again";
+export type DoppelMessageActionId = "reply" | "undo" | "send_again" | "already_done" | "not_needed";
 
 export interface DoppelMessageAction {
   id: DoppelMessageActionId;
   label: string;
   /** The change an Undo takes back. */
   effect?: DoppelEffect;
+  /** The duty Already done or Not needed settles. */
+  duty?: DoppelDuty;
+}
+
+/** A duty's own actions, as a message's ⋯ menu names them. */
+const DUTY_ACTIONS: Record<string, { id: DoppelMessageActionId; label: string }> = {
+  done: { id: "already_done", label: "Already done" },
+  drop: { id: "not_needed", label: "Not needed" },
+};
+
+/** The live duty a message is about, if it still is one. */
+export function doppelMessageDuty(
+  m: Pick<DoppelMessage, "dutyId">,
+  duties: readonly DoppelDuty[] | undefined,
+): DoppelDuty | undefined {
+  if (!m.dutyId) return undefined;
+  const duty = duties?.find((d) => d.id === m.dutyId);
+  return duty && doppelDutyLive(duty) ? duty : undefined;
 }
 
 /** The ⋯ menu of one message: Reply on what doppel wrote (and on an event
  *  about a card), one Undo per change its line reports that can still be
- *  undone, Send again on a message doppel could not read. */
+ *  undone, Send again on a message doppel could not read, and on a message
+ *  about a live duty the actions that duty offers (none for some kinds). */
 export function doppelMessageActions(
   m: DoppelMessage,
   effects: readonly DoppelEffect[],
-  _ctx: { project: string },
+  ctx: { project: string; duties?: readonly DoppelDuty[] },
 ): DoppelMessageAction[] {
   const actions: DoppelMessageAction[] = [];
   if (m.role === "doppel" || (m.role === "event" && m.itemId != null)) {
@@ -1775,6 +1931,11 @@ export function doppelMessageActions(
   }
   if (m.role === "user" && m.ingest === "failed") {
     actions.push({ id: "send_again", label: "Send again" });
+  }
+  const duty = doppelMessageDuty(m, ctx.duties);
+  for (const how of duty?.actions ?? []) {
+    const action = DUTY_ACTIONS[how];
+    if (action) actions.push({ ...action, duty });
   }
   return actions;
 }
@@ -1919,6 +2080,23 @@ export interface DoppelBriefing {
   checked: DoppelBriefWatch[];
   /** Watches that could not be read, each in its project. */
   blind: DoppelBriefWatch[];
+  /** What doppel follows, project by project: what waits on the user, then
+   *  failures still reported, then what was settled. */
+  duties: DoppelBriefDuty[];
+}
+
+/** One duty in the briefing. */
+export interface DoppelBriefDuty {
+  projectSlug: string;
+  id: string;
+  kind: DoppelDutyKind;
+  state: DoppelDutyState;
+  title: string;
+  result: string | null;
+  /** When it began; for a failure, since when it fails. */
+  sinceMs: number;
+  /** A failure still reported, itself or through the duty listed for it. */
+  standing: boolean;
 }
 
 /** How long the user has to be gone for a briefing to be worth showing. */
@@ -1969,9 +2147,9 @@ export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
 export const doppelBriefingOpen = (b: DoppelBriefing): DoppelBriefItem[] =>
   b.raised.filter((i) => i.status === "open");
 
-/** Nothing raised, handled or merged while the user was away. */
+/** Nothing raised, handled, merged or followed while the user was away. */
 export const doppelBriefingQuiet = (b: DoppelBriefing): boolean =>
-  b.raised.length + doppelBriefingWins(b).count === 0;
+  b.raised.length + doppelBriefingWins(b).count + b.duties.length === 0;
 
 /**
  * What got handled: cards closed as done (`handled` also lists cards the
@@ -2001,7 +2179,7 @@ export function doppelBriefingSummary(b: DoppelBriefing): string {
   const lines = doppelBriefingLines(b);
   const what = lines.quiet
     ? "nothing needed you"
-    : [lines.handled?.toLowerCase(), lines.needs].filter(Boolean).join(" · ") ||
+    : [lines.handled?.toLowerCase(), lines.needs, lines.followed].filter(Boolean).join(" · ") ||
       `${b.raised.length} raised, already taken up`;
   return `While you were away (${lines.away}): ${what}`;
 }
@@ -2024,7 +2202,9 @@ function usd(micros: number): string {
  *  nothing to say about it; `quiet` is the one line for an absence where
  *  nothing needed the user. A watch counts as checked when it answered in a
  *  project where it was not blind; what could not be seen is said per
- *  project ("CI on shop"), unless only one project is involved. */
+ *  project ("CI on shop"), unless only one project is involved. What doppel
+ *  follows is one line per duty under its project (`byProject`), counted in
+ *  `followed`. */
 export function doppelBriefingLines(
   b: DoppelBriefing,
   projectName: (slug: string) => string = (slug) => slug,
@@ -2032,6 +2212,8 @@ export function doppelBriefingLines(
   away: string;
   handled: string | null;
   needs: string | null;
+  followed: string | null;
+  byProject: { projectSlug: string; lines: string[] }[];
   checked: string | null;
   blind: string | null;
   cost: string | null;
@@ -2048,10 +2230,29 @@ export function doppelBriefingLines(
   const projects = new Set([...b.checked, ...b.blind].map((w) => w.projectSlug));
   const looks = b.looks > 0 ? `${b.looks} ${b.looks === 1 ? "look" : "looks"}` : null;
   const cost = b.costMicros > 0 ? usd(b.costMicros) : null;
+  const byProject: { projectSlug: string; lines: string[] }[] = [];
+  for (const d of b.duties) {
+    let group = byProject.find((g) => g.projectSlug === d.projectSlug);
+    if (!group) {
+      group = { projectSlug: d.projectSlug, lines: [] };
+      byProject.push(group);
+    }
+    group.lines.push(briefDutyLine(d, b.untilMs));
+  }
+  const settled = b.duties.filter((d) => d.state === "done").length;
+  const failing = b.duties.filter((d) => d.standing).length;
+  const waiting = b.duties.length - settled - failing;
+  const followed = [
+    settled > 0 ? `${settled} settled` : null,
+    waiting > 0 ? `${waiting} ${waiting === 1 ? "waits" : "wait"} on you` : null,
+    failing > 0 ? `${failing} still failing` : null,
+  ].filter(Boolean);
   return {
     away: away === "now" ? "a moment" : away,
     handled: done > 0 ? `Handled ${done}` : null,
     needs: open > 0 ? `${open} new ${open === 1 ? "needs" : "need"} you` : null,
+    followed: followed.length > 0 ? followed.join(" · ") : null,
+    byProject,
     checked: checkedLine,
     blind:
       b.blind.length > 0
@@ -2060,6 +2261,14 @@ export function doppelBriefingLines(
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
     quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
   };
+}
+
+/** A duty in the briefing: a failure with since when ("CI on main is
+ *  failing, since 3h"), anything else with what became of it. */
+function briefDutyLine(d: DoppelBriefDuty, until: number): string {
+  if (d.standing) return `${d.title}, since ${doppelAge(d.sinceMs, until)}`;
+  const result = d.result ?? (d.state === "done" ? "done" : "waiting on you");
+  return `${d.title}: ${result}`;
 }
 
 /**
@@ -2160,9 +2369,14 @@ function inWatchOrder(ids: string[]): string[] {
  * there is not counted as checked there, however recently it last answered,
  * and it says nothing about the same watch in another project. With more
  * than one project, each watch that could not be seen names its project.
+ * While a failure doppel follows is still reported (a standing duty, also
+ * one another duty stands in for), the line is "Not all clear", never "All
+ * clear".
  */
 export function doppelReceipt(
-  views: Pick<DoppelView, "projectSlug" | "checkedAtMs" | "blind">[],
+  views: (Pick<DoppelView, "projectSlug" | "checkedAtMs" | "blind"> & {
+    duties?: readonly DoppelDuty[];
+  })[],
   now: number,
   projectName: (slug: string) => string = (slug) => slug,
 ): { line: string; blind: string | null } {
@@ -2192,6 +2406,18 @@ export function doppelReceipt(
     byReason.size > 0
       ? `Could not see: ${[...byReason].map(([reason, w]) => `${listWords(w)} (${reason})`).join("; ")}`
       : null;
+  const failing = views.flatMap((v) => standingDuties(v.duties));
+  if (failing.length === 1) {
+    const f = failing[0]!;
+    const checkedAgo = doppelAge(f.checkedAtMs, now);
+    return {
+      line: `Not all clear · ${f.title} since ${doppelAge(f.sinceMs, now)}, checked ${checkedAgo === "now" ? "just now" : `${checkedAgo} ago`}`,
+      blind: blindLine,
+    };
+  }
+  if (failing.length > 1) {
+    return { line: `Not all clear · ${failing.length} failures open`, blind: blindLine };
+  }
   if (checked.size === 0) {
     return {
       line: blindLine
@@ -2410,6 +2636,9 @@ function statusLine(
   }
   if (view.paused) return { text: "paused here", titled: false };
   if (title) return { text: title, titled: true };
+  const failing = standingDuties(view.duties);
+  if (failing.length === 1) return { text: failing[0]!.title, titled: true };
+  if (failing.length > 1) return { text: `${failing.length} failing`, titled: false };
   if (view.items.length > 0) return { text: `${view.items.length} open`, titled: false };
   return { text: "all quiet", titled: false };
 }

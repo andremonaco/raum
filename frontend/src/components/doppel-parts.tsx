@@ -221,7 +221,8 @@ const projectName = (slug: string) => projectBySlug().get(slug)?.name ?? slug;
 /**
  * What happened while the user was away, reward first: what it handled, what
  * is new and needs them (the most pressing with its one action), what it
- * checked and could not see, and what it cost. `compact` keeps it to a few
+ * follows under each project, what it checked and could not see, and what
+ * it cost. `compact` keeps it to a few
  * lines (toasts); the chat shows it all.
  */
 export const DoppelBriefingView: Component<{
@@ -326,6 +327,25 @@ export const DoppelBriefingView: Component<{
           </div>
         )}
       </Show>
+      <For each={lines().byProject}>
+        {(group) => (
+          <div data-testid="doppel-briefing-duties" data-project={group.projectSlug}>
+            <p class="text-foreground">{projectName(group.projectSlug)}</p>
+            <ul>
+              <For each={p.compact ? group.lines.slice(0, 2) : group.lines}>
+                {(line) => (
+                  <li class="truncate" title={line}>
+                    {line}
+                  </li>
+                )}
+              </For>
+              <Show when={p.compact && group.lines.length > 2}>
+                <li>and {group.lines.length - 2} more</li>
+              </Show>
+            </ul>
+          </div>
+        )}
+      </For>
       <Show when={lines().quiet}>
         {(line) => (
           <p class="text-foreground" data-testid="doppel-briefing-quiet">

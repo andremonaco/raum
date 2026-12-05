@@ -113,6 +113,9 @@ import {
   doppelDestination,
   doppelMentionedProject,
   doppelMessageActions,
+  doppelMessageDuty,
+  doppelDutySettle,
+  type DoppelDuty,
   loadDoppelThreadPage,
   retryDoppelMessage,
   undoDoppelEffect,
@@ -1141,6 +1144,14 @@ export const DoppelChat: Component<{
     });
   });
 
+  const viewOf = (s: string) =>
+    s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
+  /** The live duty a message is about while it waits for the user. */
+  const owedDuty = (r: Row): DoppelDuty | undefined => {
+    if (r.kind !== "message") return undefined;
+    const duty = doppelMessageDuty(r.message, viewOf(r.slug)?.duties);
+    return duty?.nextActor === "developer" ? duty : undefined;
+  };
   /** What still waits for the user, oldest first: pinned above the chat. */
   const pinned = createMemo(() =>
     rows().filter(
@@ -1149,33 +1160,26 @@ export const DoppelChat: Component<{
         r.kind === "checks" ||
         r.kind === "consent" ||
         r.kind === "offer" ||
-        r.kind === "situation_question",
+        r.kind === "situation_question" ||
+        owedDuty(r) !== undefined,
     ),
   );
   const pinTitle = (r: Row): string =>
     r.kind === "card"
       ? r.item.title
-      : r.kind === "checks"
-        ? doppelChecksAsk(r.question)
-        : r.kind === "consent"
-          ? `The repository asks to run “${r.source.label}”`
-          : r.kind === "offer"
-            ? `May I ${DOPPEL_CAPABILITY_LABEL[r.offer.capability].replace(" it proposes", " I propose")} on my own?`
-            : r.kind === "situation_question"
-              ? r.question.text
-              : "";
+      : r.kind === "message"
+        ? (owedDuty(r)?.title ?? "")
+        : r.kind === "checks"
+          ? doppelChecksAsk(r.question)
+          : r.kind === "consent"
+            ? `The repository asks to run “${r.source.label}”`
+            : r.kind === "offer"
+              ? `May I ${DOPPEL_CAPABILITY_LABEL[r.offer.capability].replace(" it proposes", " I propose")} on my own?`
+              : r.kind === "situation_question"
+                ? r.question.text
+                : "";
   const itemTitle = (view: DoppelView, id: string | undefined) =>
     id ? [...view.items, ...view.closed].find((i) => i.id === id)?.title : undefined;
-
-  // ── What was seen ────────────────────────────────────────────────────
-  // Opening the chat is not reading it. A project counts as seen once its
-  // content was on screen: one of its cards or questions, or (when it has
-  // none) one of its messages. A card further up than the reader scrolled,
-  // or another project's card the "all projects" switch has not revealed,
-  // was not seen. Without IntersectionObserver (tests, old webviews)
-  // whatever is rendered counts as seen.
-  const viewOf = (s: string) =>
-    s === slug() ? v() : props.others?.find((o) => o.view.projectSlug === s)?.view;
 
   // ── Reply ────────────────────────────────────────────────────────────
   // Reply in a message's menu: what is written next answers that message,
@@ -1224,6 +1228,13 @@ export const DoppelChat: Component<{
     }
     return firstChars(answered.text, 60);
   };
+  // ── What was seen ────────────────────────────────────────────────────
+  // Opening the chat is not reading it. A project counts as seen once its
+  // content was on screen: one of its cards or questions, or (when it has
+  // none) one of its messages. A card further up than the reader scrolled,
+  // or another project's card the "all projects" switch has not revealed,
+  // was not seen. Without IntersectionObserver (tests, old webviews)
+  // whatever is rendered counts as seen.
   const sawCards = new Map<string, Set<string>>();
   const sawCard = new Set<string>();
   const marked = new Set<string>();
@@ -1283,6 +1294,7 @@ export const DoppelChat: Component<{
       case "situation_question":
         return { card: true };
       case "message":
+        return owedDuty(row) ? { card: true } : {};
       case "brief":
         return {};
       default:
@@ -1367,6 +1379,17 @@ export const DoppelChat: Component<{
           if (error) setHint(error);
         });
         return;
+      case "already_done":
+      case "not_needed": {
+        const duty = action.duty;
+        if (!duty) return;
+        doppelTry(
+          doppelDutySettle(s, duty.id, action.id === "already_done" ? "done" : "drop"),
+          "save that",
+          setHint,
+        );
+        return;
+      }
     }
   };
   const answer = (s: string, effect: DoppelEffect, choice: DoppelEffectChoice["choice"]) => {
@@ -1584,6 +1607,7 @@ export const DoppelChat: Component<{
                 const actions = createMemo(() =>
                   doppelMessageActions(m(), r().effects, {
                     project: src()?.project.name ?? row().slug,
+                    duties: viewOf(row().slug)?.duties,
                   }),
                 );
                 const menu = () =>
