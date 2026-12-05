@@ -74,8 +74,8 @@ as "nothing there".
 
 doppel never concludes that nobody depends on a project, that it only needs
 upkeep, or that you paused it. Only you can say so. It asks at most one
-question a week per project, and none twice within three months; a question
-you leave alone for a week is closed. Every look is told where the project
+question a week per project, with **Yes** and **No** under it, and none twice
+within three months; a question you leave alone for a week is closed. Every look is told where the project
 stands.
 
 The project's own settings, under doppel, show it under **Where this
@@ -1057,7 +1057,8 @@ A triage look happens when
    `quiet_secs` (default 45 s),
 2. a heartbeat ran and there is something in the journal it has not looked at,
    and enough time has passed (see "How often it checks" above),
-3. you wrote to it, or chose **Look now**, or
+3. a project doppel has never looked at becomes the active one (see "The
+   first look"), or
 4. nothing new happened, but there is something worth doing (see "What it
    works on" above).
 
@@ -1068,8 +1069,9 @@ build, an audit finding or a security alert is looked at right away, whatever
 the tempo. All projects share `daily_run_cap` background looks per 24 hours
 (default 96), split by what each project has going (see "How often it checks"
 above); the line under the chat's message box
-shows the project's share. Looks you ask for
-(a message in the chat) and studies do not count against it. A look
+shows the project's share. Studies do not count against it. A message to
+doppel starts no look: it is sorted into what it changes and answered on its
+own (see "The chat"). A look
 takes the oldest 40 journal entries and works through a backlog look by look;
 urgent watch reports further back are shown ahead of their turn. When looks
 keep failing (an expired harness login), the session chatter is eventually
