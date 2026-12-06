@@ -210,8 +210,10 @@ claimed.**
   retired (`permission-expired`) and the session leaves `waiting`
   (`→ working` if a turn is visibly running, `→ idle` if the input box is at
   rest).
-- Codex draws a working timer or spinner while raum has the session as
-  `idle` or `completed` → `working`.
+- Codex draws its working timer (`Working (12s • esc to interrupt)`) while
+  raum has the session as `idle` or `completed` → `working`. Only a rule
+  marked `turn = true` counts: Codex also spins its title spinner for a
+  moment after start-up, with nothing running.
 - A reading that matches no rule, or that shows dialog-like text no rule
   recognises, is *uncertain* and changes nothing.
 

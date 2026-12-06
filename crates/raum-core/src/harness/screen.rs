@@ -23,6 +23,8 @@
 //! [[rules]]
 //! id = "permission_dialog"
 //! state = "blocked"            # blocked | working | idle | ignore
+//! turn = true                  # working only: the harness's own mark of a
+//!                              #   running turn, not just a busy harness
 //! region = "bottom:40"         # title | screen | bottom:<n non-empty lines>
 //! all = ["…"]                  # every substring present (case-insensitive)
 //! any = ["…"]                  # at least one present
@@ -32,8 +34,9 @@
 //! ```
 //!
 //! Rules are tried in file order; the first one whose every stated condition
-//! holds is the reading. `ignore` ends matching with no reading (menus the
-//! user opened themselves).
+//! holds is the reading, so a `turn` rule goes before any other working rule
+//! that can show at the same time. `ignore` ends matching with no reading
+//! (menus the user opened themselves).
 //!
 //! The dialog shapes were cross-checked against herdr's detection manifests
 //! (<https://github.com/ogulcancelik/herdr>, Apache-2.0), which solve the
@@ -66,6 +69,11 @@ pub enum ScreenReading {
         state: ScreenState,
         /// Id of the rule that matched — for logs and diagnostics.
         rule: String,
+        /// The rule sees the turn itself (Codex's `Working (12s • esc to
+        /// interrupt)` line), not only a busy harness: a Codex title spinner
+        /// also turns while the harness starts up with the input box at
+        /// rest. Only a turn reading may start `Working` on its own.
+        turn: bool,
         /// For [`ScreenState::Blocked`]: the question on screen, when one
         /// could be picked out.
         prompt: Option<String>,
@@ -135,6 +143,8 @@ struct RawRules {
 struct RawRule {
     id: String,
     state: RuleState,
+    #[serde(default)]
+    turn: bool,
     region: String,
     #[serde(default)]
     all: Vec<String>,
@@ -152,6 +162,7 @@ struct RawRule {
 struct Rule {
     id: String,
     state: RuleState,
+    turn: bool,
     region: Region,
     all: Vec<String>,
     any: Vec<String>,
@@ -211,12 +222,16 @@ impl ScreenRules {
     ///
     /// # Errors
     /// A message naming the offending rule when the TOML does not parse, a
-    /// region is unknown, or a regex does not compile.
+    /// region is unknown, a regex does not compile, or `turn` is set on a
+    /// rule that is not `working`.
     pub fn parse(source: &str) -> Result<Self, String> {
         let raw: RawRules = toml::from_str(source).map_err(|e| e.to_string())?;
         let lower = |v: Vec<String>| v.into_iter().map(|s| s.to_lowercase()).collect::<Vec<_>>();
         let mut rules = Vec::with_capacity(raw.rules.len());
         for r in raw.rules {
+            if r.turn && r.state != RuleState::Working {
+                return Err(format!("rule `{}`: `turn` needs state = \"working\"", r.id));
+            }
             let compile = |patterns: &[String]| {
                 patterns
                     .iter()
@@ -229,6 +244,7 @@ impl ScreenRules {
                 regex: compile(&r.regex)?,
                 id: r.id,
                 state: r.state,
+                turn: r.turn,
                 all: lower(r.all),
                 any: lower(r.any),
                 none: lower(r.none),
@@ -320,6 +336,7 @@ impl ScreenRules {
             return ScreenReading::State {
                 state,
                 rule: rule.id.clone(),
+                turn: rule.turn,
                 prompt: (state == ScreenState::Blocked)
                     .then(|| prompt_line(screen))
                     .flatten(),
@@ -636,6 +653,30 @@ mod tests {
     }
 
     #[test]
+    fn codex_turn_is_the_timer_not_the_title_spinner() {
+        let r = rules(AgentKind::Codex);
+        let turn =
+            |reading: ScreenReading| matches!(reading, ScreenReading::State { turn: true, .. });
+        // Codex 0.174 spins its title for about two seconds after start-up,
+        // over an input box at rest (captured from a fresh pane).
+        let startup = "\
+────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────
+  gpt-5 high fast · ~/code/raum
+  ← for agents · ? for shortcuts
+";
+        let reading = r.read("⠴ raum", startup);
+        assert_eq!(reading.state(), Some(ScreenState::Working));
+        assert!(!turn(reading));
+        // The timer is the turn, whatever the title shows.
+        let working = "• Working (12s • esc to interrupt)\n\n› \n";
+        for title in ["⠹ raum", "raum"] {
+            assert!(turn(r.read(title, working)), "title {title:?}");
+        }
+    }
+
+    #[test]
     fn opencode_blocker_is_seen_but_never_clears_waiting() {
         let r = rules(AgentKind::OpenCode);
         assert!(!r.clears_waiting);
@@ -690,5 +731,10 @@ mod tests {
             ScreenRules::parse("[[rules]]\nid = \"a\"\nstate = \"nope\"\nregion = \"title\"\n")
                 .is_err()
         );
+        let err = ScreenRules::parse(
+            "[[rules]]\nid = \"dialog\"\nstate = \"blocked\"\nturn = true\nregion = \"title\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("dialog") && err.contains("turn"), "{err}");
     }
 }

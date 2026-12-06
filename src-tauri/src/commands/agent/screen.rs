@@ -12,7 +12,9 @@
 //!   harness's own TUI. No harness reports that; the parked request is
 //!   retired and the session leaves Waiting.
 //! * Codex visibly shows a running turn while raum has it as Idle or
-//!   Completed → recover Working even when the start hook was missed.
+//!   Completed → recover Working even when the start hook was missed. Only
+//!   a rule that sees the turn itself counts (the timer line); the title
+//!   spinner also turns while Codex starts up.
 //!
 //! Sampling is driven by output, never by a free-running poll: a pane is
 //! read only after it drew something, and a working pane only once it went
@@ -141,8 +143,13 @@ impl Track {
         reading: &ScreenReading,
         now: Instant,
     ) -> Vec<Action> {
-        let (state, prompt) = match reading {
-            ScreenReading::State { state, prompt, .. } => (*state, prompt.clone()),
+        let (state, turn, prompt) = match reading {
+            ScreenReading::State {
+                state,
+                turn,
+                prompt,
+                ..
+            } => (*state, *turn, prompt.clone()),
             ScreenReading::Uncertain => {
                 self.clear_streak = 0;
                 self.recheck = false;
@@ -162,7 +169,9 @@ impl Track {
         if !something_to_clear || !rules.clears_waiting {
             self.clear_streak = 0;
             self.recheck = false;
-            if obs.can_recover_working() && state == ScreenState::Working {
+            // A busy harness is not a turn: Codex spins its title while it
+            // starts up, before anybody typed anything.
+            if obs.can_recover_working() && turn {
                 return vec![Action::RecoverWorking];
             }
             return Vec::new();
@@ -410,6 +419,7 @@ mod tests {
         ScreenReading::State {
             state,
             rule: "t".into(),
+            turn: false,
             prompt: None,
         }
     }
@@ -447,6 +457,8 @@ mod tests {
         let rules = ScreenRules::builtin(AgentKind::Codex).unwrap();
         let working = rules.read("host.local", "• Working (1m 53s • esc to interrupt)\n\n› ");
         let idle = rules.read("host.local", "› Ask Codex to do anything");
+        // Codex spins its title while it starts up: busy, but no turn.
+        let starting = rules.read("⠴ raum", "› Ask Codex to do anything");
         let now = Instant::now();
         for state in [AgentState::Idle, AgentState::Completed] {
             let mut registry = super::super::AgentRegistry::with_defaults();
@@ -466,6 +478,7 @@ mod tests {
             track.mark_sampled(observed, now);
             assert!(!track.wants_sample(observed, now + MIN_SAMPLE_GAP));
             assert!(track.decide(&rules, observed, &idle, now).is_empty());
+            assert!(track.decide(&rules, observed, &starting, now).is_empty());
             assert_eq!(
                 track.decide(&rules, observed, &working, now),
                 vec![Action::RecoverWorking]
@@ -503,6 +516,7 @@ mod tests {
         let blocked = ScreenReading::State {
             state: ScreenState::Blocked,
             rule: "t".into(),
+            turn: false,
             prompt: Some("Do you want to proceed?".into()),
         };
         assert_eq!(

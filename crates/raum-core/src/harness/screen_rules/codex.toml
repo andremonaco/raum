@@ -35,18 +35,24 @@ any = [
     "enter to submit all",
 ]
 
+# "Working (12s • esc to interrupt)": Codex draws it for the pane's own turn
+# only, so it alone may bring an idle session back to Working (`turn`). It
+# goes before the title spinner, which shows during a turn as well.
+[[rules]]
+id = "status_timer"
+state = "working"
+turn = true
+region = "bottom:12"
+line_regex = ['^\s*•\s+[^()]+ \((?:\d+[hm] )*\d+s • [^)]*to interrupt\)']
+
+# The title spinner says Codex is busy, not that a turn runs: Codex 0.174
+# also spins it for about two seconds after start-up, over an input box at
+# rest. It still tells a resumed turn from an idle one after a dialog.
 [[rules]]
 id = "title_spinner"
 state = "working"
 region = "title"
 regex = ['^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)']
-
-# "Working (12s • esc to interrupt)"
-[[rules]]
-id = "status_timer"
-state = "working"
-region = "bottom:12"
-line_regex = ['^\s*•\s+[^()]+ \((?:\d+[hm] )*\d+s • [^)]*to interrupt\)']
 
 # No idle rule on purpose: tmux reports the host name as the title of a pane
 # whose program never set one, so "some title, no spinner" is not evidence.
