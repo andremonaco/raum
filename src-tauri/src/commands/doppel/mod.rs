@@ -975,6 +975,56 @@ pub fn doppel_probe_set<R: Runtime>(
     set
 }
 
+/// What the owner does to a log target in the project's settings. Allowing
+/// one is not here: only the check question's click allows a target
+/// (`answer_checks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogTargetChange {
+    /// Stop reading it; kept as "you said no", so it is not proposed again.
+    Denied,
+    /// Forget it, and the probe it stood for.
+    Removed,
+}
+
+/// The owner stopped or removed a log target in the project's own
+/// settings (`Knowledge::deny_target`, `Knowledge::remove_target`). No model
+/// op reaches either.
+#[tauri::command(async)]
+pub fn doppel_log_target_set<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    id: String,
+    change: LogTargetChange,
+) -> Result<(), String> {
+    let set = set_log_target(&svc, &project_slug, &id, change);
+    notify(&app, &project_slug);
+    set
+}
+
+/// [`doppel_log_target_set`] without the app.
+fn set_log_target(
+    svc: &DoppelService,
+    slug: &str,
+    id: &str,
+    change: LogTargetChange,
+) -> Result<(), String> {
+    let mut found = false;
+    svc.mutate(slug, |ledger, _| {
+        found = match change {
+            LogTargetChange::Denied => ledger.knowledge.deny_target(id),
+            LogTargetChange::Removed => ledger.knowledge.remove_target(id),
+        };
+        found
+    });
+    if found {
+        Ok(())
+    } else {
+        Err("doppel no longer has that.".to_string())
+    }
+}
+
 /// Answer doppel's question whether it may do something on its own in this
 /// project from now on. `auto` is written to the project's own
 /// `project.toml`; `keep_asking` only stops the question from coming back.
@@ -1373,6 +1423,41 @@ pub fn doppel_source_consent<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_owner_stops_or_removes_a_log_target_and_never_allows_one_here() {
+        use raum_core::doppel::knowledge::LogTarget;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        svc.mutate("a", |ledger, _| {
+            ledger.knowledge.log_targets.push(LogTarget {
+                id: "t1".into(),
+                label: "fly app web".into(),
+                status: ProbeStatus::Allowed,
+                ..LogTarget::default()
+            });
+            true
+        });
+        let status = |svc: &DoppelService| {
+            svc.ledger("a")
+                .knowledge
+                .log_targets
+                .iter()
+                .find(|t| t.id == "t1")
+                .map(|t| t.status)
+        };
+        set_log_target(&svc, "a", "t1", LogTargetChange::Denied).unwrap();
+        assert_eq!(status(&svc), Some(ProbeStatus::Denied));
+        set_log_target(&svc, "a", "t1", LogTargetChange::Removed).unwrap();
+        assert_eq!(status(&svc), None);
+        assert!(set_log_target(&svc, "a", "t1", LogTargetChange::Removed).is_err());
+        // Allowing is not something this command can be asked.
+        assert!(serde_json::from_str::<LogTargetChange>("\"allowed\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<LogTargetChange>("\"denied\"").unwrap(),
+            LogTargetChange::Denied
+        );
+    }
 
     #[test]
     fn the_user_can_still_forget_a_probe() {

@@ -456,6 +456,17 @@ impl Duty {
     /// looked at (a condition passes its `observed_at_ms`).
     #[must_use]
     pub fn view(&self, checked_at_ms: u64, covered_by: Option<String>) -> DutyView {
+        let actions = self.actions();
+        let cleanups = if actions.contains(&tidy::ACTION_CLEANUP) {
+            tidy::TidyDetail::of(self)
+                .proposals
+                .into_iter()
+                .map(|p| p.title)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let operate = (self.kind == DutyKind::Operate).then(|| operate::OperateDetail::of(self));
         DutyView {
             id: self.id.clone(),
             kind: self.kind,
@@ -471,9 +482,12 @@ impl Duty {
             closed_at_ms: self.closed_at_ms,
             link: self.link().map(str::to_owned),
             checked_at_ms,
-            actions: self.actions(),
+            actions,
             standing: self.kind.standing(),
             covered_by,
+            target: operate.as_ref().map(|o| o.target.clone()),
+            sig: operate.and_then(|o| o.sig),
+            cleanups,
         }
     }
 
@@ -624,6 +638,17 @@ pub struct DutyView {
     pub standing: bool,
     /// The live duty standing in for this one ([`covering`]).
     pub covered_by: Option<String>,
+    /// An error a log target showed (operate): the target's id and the
+    /// error's signature, what ⋯ Show examples asks `doppel_log_samples`
+    /// for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
+    /// A tidy pass's cleanup proposals, by title, in order: one ⋯ Open a
+    /// cleanup PR each, its index the action's `arg`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleanups: Vec<String>,
 }
 
 /// For each live standing duty, the live duty that covers it, if any: one

@@ -2139,6 +2139,104 @@ describe("duties (plan 40)", () => {
     ).toMatch(/^All clear/);
   });
 
+  // ── plan 60: the work kinds' own ⋯ entries ──────────────────────────
+  const said = (dutyId: string): DoppelMessage => ({
+    seq: 21,
+    atMs: NOW,
+    role: "doppel",
+    text: "prod web logged 47 errors in the last hour (usually 2).",
+    dutyId,
+  });
+  const menu = (d: DoppelDuty) =>
+    doppelMessageActions(said(d.id), [], { project: "shop", duties: [d] }).map((a) => [
+      a.id,
+      a.label,
+    ]);
+
+  it("doppelMessageActions offers a work duty's actions after already_done and not_needed", () => {
+    // An error a log target showed: no settle entries, it closes by itself.
+    const operate = duty({
+      id: "o1",
+      kind: "operate",
+      actions: ["investigate", "samples", "fix"],
+      standing: true,
+      target: "t1",
+      sig: "TypeError@src/api/user.ts:88",
+    });
+    expect(menu(operate)).toEqual([
+      ["reply", "Reply"],
+      ["investigate", "Investigate"],
+      ["samples", "Show examples"],
+      ["fix", "Fix in a worktree"],
+    ]);
+    // Show examples needs the error it shows.
+    expect(menu({ ...operate, sig: undefined }).map(([id]) => id)).not.toContain("samples");
+    // An issue: its own entries, then Already done and Not needed, in the
+    // backend's order.
+    const respond = duty({
+      id: "r1",
+      kind: "respond",
+      nextActor: "developer",
+      actions: ["investigate", "fix", "schedule", "copy_reply", "done", "drop"],
+    });
+    expect(menu(respond).map(([, label]) => label)).toEqual([
+      "Reply",
+      "Investigate",
+      "Fix in a worktree",
+      "Schedule",
+      "Copy draft reply",
+      "Already done",
+      "Not needed",
+    ]);
+    expect(menu(duty({ id: "m1", kind: "maintain", actions: ["hold"] }))).toContainEqual([
+      "hold",
+      "Hold",
+    ]);
+    // A tidy pass: one cleanup per proposal, each with its index.
+    const tidy = duty({
+      id: "t1",
+      kind: "tidy",
+      actions: ["cleanup", "delete_branches", "show_findings", "drop"],
+      cleanups: ["Remove unused serde_yaml", "Delete 3 dead parse helpers"],
+    });
+    expect(menu(tidy)).toEqual([
+      ["reply", "Reply"],
+      ["cleanup", "Open a cleanup PR: Remove unused serde_yaml"],
+      ["cleanup", "Open a cleanup PR: Delete 3 dead parse helpers"],
+      ["delete_branches", "Delete merged branches"],
+      ["show_findings", "Show findings"],
+      ["not_needed", "Not needed"],
+    ]);
+    const cleanups = doppelMessageActions(said("t1"), [], { project: "shop", duties: [tidy] });
+    expect(cleanups.filter((a) => a.id === "cleanup").map((a) => a.index)).toEqual([0, 1]);
+    expect(
+      menu(duty({ id: "e1", kind: "evolve", actions: ["explore", "drop"] })).map(([id]) => id),
+    ).toEqual(["reply", "explore", "not_needed"]);
+    // Settled: nothing but Reply.
+    expect(menu({ ...respond, state: "done" })).toEqual([["reply", "Reply"]]);
+  });
+
+  it("an_open_operate_duty_keeps_the_receipt_from_all_clear", () => {
+    const checked = { checkedAtMs: { logs: NOW - 60_000 } };
+    const operate = duty({
+      id: "o1",
+      kind: "operate",
+      title: "prod web: TypeError at src/api/user.ts:88",
+      actions: ["investigate", "samples", "fix"],
+      standing: true,
+    });
+    expect(doppelReceipt([view({ ...checked, duties: [operate] })], NOW).line).toBe(
+      "Not all clear · prod web: TypeError at src/api/user.ts:88 since 3h, checked 4m ago",
+    );
+    expect(doppelStatusLine(view({ duties: [operate] }))).toBe(
+      "prod web: TypeError at src/api/user.ts:88",
+    );
+    // Closed once the error is gone for long enough.
+    expect(
+      doppelReceipt([view({ ...checked, duties: [{ ...operate, state: "done" }] })], NOW).line,
+    ).toMatch(/^All clear/);
+  });
+
   it("statusLine names the one open failure", () => {
     expect(doppelStatusLine(view({ duties: [failing()] }))).toBe("CI build is failing on main");
     expect(doppelStatusLine(view({ items: [item()], duties: [failing()] }))).toBe(
