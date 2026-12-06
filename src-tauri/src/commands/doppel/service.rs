@@ -23,6 +23,7 @@ use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, TrackedSession, resolve_doppel_config,
 };
 use raum_core::doppel::PromptAuthor;
+use raum_core::doppel::authority;
 use raum_core::doppel::deps::{
     Dep, Ecosystem, RankedDep, ScoutState, due_for_scouting, parse_bun_lock, parse_cargo_lock,
     parse_cargo_toml, parse_go_mod, parse_package_json, parse_package_lock, parse_pyproject,
@@ -35,7 +36,9 @@ use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::look::{
     LookInput, check_dispositions, fill_from_inputs, followed_on_a_claim, look_schema,
 };
-use raum_core::doppel::prompt::{any_working, look_inputs_of};
+use raum_core::doppel::prompt::{
+    OutsideContext, any_working, build_outside_prompt, look_inputs_of, outside_spec,
+};
 use raum_core::doppel::understanding::study::{
     GapPass, StudyReport, directed_pass, hints_from, next_gap_pass, pass_stages,
 };
@@ -1014,6 +1017,7 @@ impl DoppelService {
         // Decided where raum delivered it (`raum_core::provenance`); never
         // read from the text here.
         let author = update.author;
+        let mut outside = false;
         let changed = self.mutate(&slug, |ledger, now| {
             journal = !ledger.is_muted(WATCH_SESSIONS) && !cfg.is_muted(WATCH_SESSIONS);
             note_session_prompt(
@@ -1024,6 +1028,10 @@ impl DoppelService {
                 author,
                 now,
             );
+            // A session doppel started on a card from outside text works
+            // from that text: what it says goes to the outside run (plan 70
+            // §3.2). From the ledger, never from the prompt.
+            outside = authority::session_is_outside(&session.session_id, ledger);
             // Saved even when only the prompt was noted.
             true
         });
@@ -1042,6 +1050,7 @@ impl DoppelService {
                     // What another session or doppel sent is not the
                     // developer's words (reflection, tempo).
                     author: Some(author),
+                    outside,
                     ..JournalEntry::default()
                 },
             );
@@ -1068,8 +1077,10 @@ impl DoppelService {
             .then(|| session_tokens(app, &slug, &session))
             .flatten();
         let mut muted = false;
+        let mut outside = false;
         let changed = self.mutate(&slug, |ledger, now| {
             muted = ledger.is_muted(WATCH_SESSIONS) || cfg.is_muted(WATCH_SESSIONS);
+            outside = authority::session_is_outside(&session.session_id, ledger);
             // The turn's prompt: only one the developer typed makes the turn
             // theirs. A session from before authors were kept has none.
             note_session_turn(ledger, &session.session_id, session.last_prompt_author, now);
@@ -1118,6 +1129,7 @@ impl DoppelService {
                     worktree: session.worktree_id.clone(),
                     text,
                     revision,
+                    outside,
                     ..JournalEntry::default()
                 },
             );
@@ -1737,6 +1749,16 @@ impl DoppelService {
             .optional();
         self.mutate(slug, |ledger, now| {
             (fresh, cleared) = reconcile_report(ledger, &report, now);
+            // A card from outside text closes when what it came from ended:
+            // by code, never by a look (plan 70 §3.2).
+            let closed = ledger.close_outside_cleared(&cleared, now);
+            if !closed.is_empty() {
+                info!(
+                    project = slug,
+                    ?closed,
+                    "doppel: outside cards' sources closed"
+                );
+            }
             ledger.last_beat_ms = now;
             for watch in report
                 .collected
@@ -3105,8 +3127,10 @@ impl DoppelService {
         self.run_turn(app, slug, trigger).await
     }
 
-    /// One triage run: a look. The developer's messages are answered by
-    /// [`chat`] instead.
+    /// One trigger: the look over what nobody outside the project wrote,
+    /// then, when reports written outside it wait, the run that reads them
+    /// (plan 70 §3.2), each under the running lock in turn. The developer's
+    /// messages are answered by [`chat`] instead and never split.
     async fn run_turn<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -3114,9 +3138,137 @@ impl DoppelService {
         trigger: Trigger,
     ) -> Result<(), RunSkip> {
         let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
-        let plan = tauri::async_runtime::spawn_blocking(move || svc.plan(&handle, &owned, trigger))
-            .await
-            .map_err(|_| RunSkip::UnknownProject)??;
+        let LookPlan { look, outside } =
+            tauri::async_runtime::spawn_blocking(move || svc.plan(&handle, &owned, trigger))
+                .await
+                .map_err(|_| RunSkip::UnknownProject)??;
+        let looked = look.is_some();
+        if let Some(look) = look {
+            self.run_look(app, slug, trigger, look).await?;
+        }
+        let Some(outside) = outside else {
+            return Ok(());
+        };
+        match self.run_outside(app, slug, trigger, outside).await {
+            // The look ran: what kept the outside run back waits for the
+            // next trigger, its cursor where it was.
+            Err(skip) if looked => {
+                debug!(project = slug, ?skip, "doppel: outside run skipped");
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// The run that reads text written outside the project: a digest with
+    /// no tools, whose answer can only add cards (`apply_outside_ops`).
+    /// Nothing starts from it.
+    async fn run_outside<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        trigger: Trigger,
+        plan: OutsidePlan,
+    ) -> Result<(), RunSkip> {
+        if trigger.is_background() {
+            let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
+            tauri::async_runtime::spawn_blocking(move || svc.outside_gate(&handle, &owned))
+                .await
+                .map_err(|_| RunSkip::UnknownProject)??;
+        }
+        if !self
+            .inner
+            .running
+            .lock()
+            .is_ok_and(|mut r| r.insert(slug.to_string()))
+        {
+            return Err(RunSkip::AlreadyRunning);
+        }
+        if let Ok(mut m) = self.inner.last_run_at.lock() {
+            m.insert(slug.to_string(), Instant::now());
+        }
+        let run_id = new_run_id(now_ms());
+        let kind = ActivityKind::Looking;
+        let activity = self.begin_activity(app, slug, kind, None, None, trigger.is_background());
+        let started = Instant::now();
+        let (result, usage) = match self.exec(&plan.job, RUN_TIMEOUT).await {
+            Ok((stdout, last)) => (
+                HeadlessOutput::parse(plan.job.harness, &stdout, last.as_deref()),
+                RunUsage::parse(plan.job.harness, &stdout),
+            ),
+            Err(e) => (Err(e), RunUsage::default()),
+        };
+        let result = result.map(|mut out| {
+            let cfg = {
+                let state: tauri::State<'_, AppHandleState> = app.state();
+                state
+                    .config_store
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.read_config().ok())
+                    .unwrap_or_default()
+            };
+            drop_muted_adds(&cfg, &mut out.ops);
+            out
+        });
+        let record = RunRecord {
+            at_ms: now_ms(),
+            kind: Some(kind),
+            manual: !trigger.is_background(),
+            harness: Some(plan.job.harness),
+            model: plan.job.spec.model.clone(),
+            cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&plan.job.spec.model, &app_prices(app)),
+            input_tokens: usage.input_tokens + usage.cached_tokens,
+            output_tokens: usage.output_tokens,
+            duration_ms: started.elapsed().as_millis() as u64,
+            id: run_id.clone(),
+            ..RunRecord::default()
+        };
+        let (svc, owned, applying) = (self.clone(), slug.to_string(), plan.applying);
+        let added = tauri::async_runtime::spawn_blocking(move || {
+            let mut added = Vec::new();
+            svc.mutate(&owned, |ledger, now| {
+                added = applying.apply(ledger, now, &owned, &result, record);
+                true
+            });
+            added
+        })
+        .await
+        .unwrap_or_default();
+        if let Ok(mut r) = self.inner.running.lock() {
+            r.remove(slug);
+        }
+        for (id, title) in &added {
+            self.post_message(
+                slug,
+                answering(
+                    ThreadMessage {
+                        at_ms: now_ms(),
+                        role: ThreadRole::Event,
+                        text: format!("New: {title}"),
+                        item_id: Some(id.clone()),
+                        ..ThreadMessage::default()
+                    },
+                    None,
+                    Some(run_id.as_str()),
+                ),
+            );
+        }
+        // Ending the activity tells the frontend, the new cards included.
+        drop(activity);
+        Ok(())
+    }
+
+    /// The look: what nobody outside the project wrote, and the cards and
+    /// sessions as code shows them.
+    async fn run_look<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        trigger: Trigger,
+        plan: RunPlan,
+    ) -> Result<(), RunSkip> {
         let run_id = new_run_id(now_ms());
 
         if !self
@@ -3200,6 +3352,7 @@ impl DoppelService {
             // A look may claim an item only for a session that exists.
             live_sessions: plan.live_sessions.clone(),
             cursor: plan.journal_cursor,
+            outside_from: plan.outside_from,
             skipped_facts: plan.fact_keys.clone(),
             stages: plan.source_stages.clone(),
             selection: plan.selection.clone(),
@@ -3458,7 +3611,7 @@ impl DoppelService {
         app: &AppHandle<R>,
         slug: &str,
         trigger: Trigger,
-    ) -> Result<RunPlan, RunSkip> {
+    ) -> Result<LookPlan, RunSkip> {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let (cfg, project, sessions) = {
             let store = state.config_store.lock().map_err(|_| RunSkip::Disabled)?;
@@ -3482,25 +3635,47 @@ impl DoppelService {
         }
         let ledger = self.ledger(slug);
         // What the developer wrote to doppel lately, read by role: however
-        // many events came after it, a look still sees it.
-        let (mut journal, said) = {
+        // many events came after it, a look still sees it. The journal is
+        // split by who wrote it (plan 70 §3.2): the look reads what nobody
+        // outside the project wrote, the outside run the rest, each behind
+        // its own cursor.
+        let (windows, said) = {
             let _io = self.inner.io.lock();
+            let from = ledger.journal_cursor.min(authority::outside_from(&ledger));
             (
-                self.store.journal_since(slug, ledger.journal_cursor),
+                authority::windows(&self.store.journal_since(slug, from), &ledger, &cfg),
                 self.said_lately(slug, now_ms()),
             )
         };
+        let authority::Windows {
+            clean: mut journal,
+            outside: outside_journal,
+            outside_to,
+            last_seq,
+        } = windows;
         // The cursor covers the entire oldest-first window. Urgent reports
         // beyond it are previewed without advancing past intervening entries.
+        let cut = raum_core::doppel::MAX_JOURNAL_ENTRIES.min(journal.len());
+        let read_all = cut == journal.len();
         let urgent_journal: Vec<_> = journal
-            .drain(raum_core::doppel::MAX_JOURNAL_ENTRIES.min(journal.len())..)
+            .drain(cut..)
             .filter(|entry| {
                 entry.kind == JournalKind::Fact
                     && NEVER_AUTO_MUTED.contains(&entry.session.as_str())
             })
             .take(raum_core::doppel::MAX_URGENT_JOURNAL_ENTRIES)
             .collect();
+        // All of it read: the outside reports between are the outside
+        // run's, so the look's cursor moves past them too.
+        let journal_cursor = if read_all {
+            last_seq
+        } else {
+            journal.last().map_or(ledger.journal_cursor, |e| e.seq)
+        };
         let shown = || journal.iter().chain(&urgent_journal);
+        // Whether the look runs, and whether the outside run may.
+        let mut look = true;
+        let mut outside_may = !outside_journal.is_empty();
         // What the picker started this look for; nothing else has one.
         let selection = if trigger == Trigger::Elective {
             Some(self.take_elective(slug).ok_or(RunSkip::NothingNew)?)
@@ -3512,22 +3687,30 @@ impl DoppelService {
                 return Err(RunSkip::Paused);
             }
             let now = now_ms();
-            let last_look = ledger
-                .runs
-                .iter()
-                .rev()
-                .find(|r| is_look(r))
-                .map_or(0, |r| r.at_ms);
+            let last_at = |outside_too: bool| {
+                ledger
+                    .runs
+                    .iter()
+                    .rev()
+                    .find(|r| is_look(r) && (outside_too || !r.outside))
+                    .map_or(0, |r| r.at_ms)
+            };
+            // The gap follows either run; a verdict and a first look only
+            // the look.
+            let (last_look, last_clean) = (last_at(true), last_at(false));
             // A landed item earns one look for its verdict, not one per
             // heartbeat until the budget is gone.
             let has_landed = ledger
                 .items
                 .iter()
-                .any(|i| i.status == ItemStatus::Landed && i.updated_at_ms > last_look);
-            let first_look = trigger == Trigger::FirstLook && last_look == 0;
+                .any(|i| i.status == ItemStatus::Landed && i.updated_at_ms > last_clean);
+            let first_look = trigger == Trigger::FirstLook && last_clean == 0;
             // A look the picker started has its own reason to run.
             if selection.is_none() && !first_look && journal.is_empty() && !has_landed {
-                return Err(RunSkip::NothingNew);
+                if !outside_may {
+                    return Err(RunSkip::NothingNew);
+                }
+                look = false;
             }
             // How soon it may look again, and how much of the daily budget
             // it gets, follow the project's tempo — except for what cannot
@@ -3539,7 +3722,7 @@ impl DoppelService {
             });
             // A routine the user scheduled is looked at on time, but within
             // the budget and the plan back-off below.
-            let scheduled = shown().any(|e| {
+            let scheduled = shown().chain(&outside_journal).any(|e| {
                 e.kind == JournalKind::Fact && raum_core::doppel::sources::is_routine(&e.session)
             });
             let gap = if urgent || scheduled {
@@ -3551,26 +3734,27 @@ impl DoppelService {
                 // Not lost: the entries stay in the journal for the next look.
                 return Err(RunSkip::NothingNew);
             }
-            // The user's plan is nearly used up: routine looks wait.
+            // The user's plan is nearly used up: routine looks wait. The
+            // outside run is never urgent.
             let observer = resolve_observer_harness(&cfg, project.agent_defaults.default);
-            if !urgent && self.backing_off(&cfg, observer) {
-                return Err(RunSkip::PlanNearlyUsed);
+            if self.backing_off(&cfg, observer) {
+                if !urgent {
+                    return Err(RunSkip::PlanNearlyUsed);
+                }
+                outside_may = false;
             }
             // A budget is a ceiling: urgent looks wait for it too.
             if self.budget_spent(&state, &cfg) {
                 return Err(RunSkip::BudgetSpent);
             }
             // With little left only what is urgent is looked at.
-            if !urgent && !self.pace(&state, &cfg, observer).routine() {
-                return Err(RunSkip::SavingBudget);
+            if !self.pace(&state, &cfg, observer).routine() {
+                if !urgent {
+                    return Err(RunSkip::SavingBudget);
+                }
+                outside_may = false;
             }
-            let share = budget_share(
-                cfg.daily_run_cap,
-                ledger.budget_weight(now),
-                &self.weights(&state, now),
-                3,
-            );
-            if runs_today(&ledger, false) >= share as usize {
+            if !within_share(&ledger, self.look_share(&state, &cfg, &ledger, now)) {
                 return Err(RunSkip::DailyCap);
             }
         }
@@ -3581,6 +3765,51 @@ impl DoppelService {
             .model_for(harness)
             .cloned()
             .or_else(|| default_observer_model(harness));
+        // The outside run (plan 70 §3.2): no tools, the same cheap model,
+        // shown only the reports written outside the project, the cards
+        // they raised and the developer's own instructions. Unapproved
+        // DOPPEL.md and `.raum.toml` instructions stay with the look until
+        // the developer can approve them (A6).
+        let outside = if outside_may {
+            let prompt = build_outside_prompt(&OutsideContext {
+                project_name: &project.name,
+                ledger: &ledger,
+                entries: &outside_journal,
+                global_instructions: &cfg.instructions,
+                playbook: "",
+                repo_instructions: &[],
+                now_ms: now_ms(),
+            });
+            let scratch = self.run_dir(slug);
+            let spec = outside_spec(harness, model.as_ref(), &prompt, &scratch)
+                .ok_or(RunSkip::NoHarness)?;
+            Some(OutsidePlan {
+                job: Job {
+                    harness,
+                    spec,
+                    scratch,
+                },
+                applying: OutsideApplying {
+                    max_open: cfg.max_open as usize,
+                    shown: authority::shown_sources(&outside_journal),
+                    cursor: outside_to,
+                    fact_keys: outside_journal
+                        .iter()
+                        .filter_map(|e| e.key.clone())
+                        .collect(),
+                    stages: raum_core::doppel::sources::declared_stages(&cfg),
+                },
+            })
+        } else {
+            None
+        };
+        if !look {
+            self.not_mid_turn(&state, slug, trigger)?;
+            return Ok(LookPlan {
+                look: None,
+                outside,
+            });
+        }
         let root = project.root_path.clone();
         let scratch = self.run_dir(slug);
         let active: Vec<ActiveSession> = sessions
@@ -3651,24 +3880,8 @@ impl DoppelService {
             &scratch,
         )
         .ok_or(RunSkip::NoHarness)?;
-        if trigger.is_background() {
-            // Prompt preparation can take a while. Check the live registry
-            // and include sessions added while it was built.
-            let sessions = state
-                .config_store
-                .lock()
-                .map_err(|_| RunSkip::Disabled)?
-                .read_sessions()
-                .map_err(|_| RunSkip::Disabled)?;
-            let agents = state
-                .agents
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if project_session_working(&sessions.sessions, slug, |id| agents.state_for(id)) {
-                return Err(RunSkip::SessionWorking);
-            }
-        }
-        Ok(RunPlan {
+        self.not_mid_turn(&state, slug, trigger)?;
+        let look = RunPlan {
             job: Job {
                 harness,
                 spec,
@@ -3676,7 +3889,8 @@ impl DoppelService {
             },
             max_open: cfg.max_open as usize,
             live_sessions: live_session_ids(&sessions, slug),
-            journal_cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
+            journal_cursor,
+            outside_from: authority::outside_from(&ledger),
             verify: verifying,
             inputs: request.inputs,
             any_working: request.any_working,
@@ -3686,17 +3900,85 @@ impl DoppelService {
             guess: selection.as_ref().is_some_and(|s| s.guess),
             understood: ledger.understanding.ready(),
             selection,
-            // Built-ins by the registry; a custom watch unless the user vouched
-            // for it in their own config; a routine from `.raum.toml`.
-            // A committed DOPPEL.md speaks with the authority of the
-            // `.raum.toml` instructions, and is written the same way.
-            outside_input: request.authority.outside
-                || chat::outside_input(&cfg, &playbook, &ledger, shown()),
+            // Decided where the prompt was rendered (plan 70 §3.2): outside
+            // reports are not in it, so only what still is (DOPPEL.md and
+            // `.raum.toml` instructions nobody approved) makes it outside.
+            // A live card from outside text no longer does: the look sees
+            // it only as its id and sources.
+            outside_input: request.authority.outside,
             research: cfg.research,
             fix: cfg.fix,
             observe: cfg.observe,
             source_stages: raum_core::doppel::sources::declared_stages(&cfg),
+        };
+        Ok(LookPlan {
+            look: Some(look),
+            outside,
         })
+    }
+
+    /// A background run never starts while a session of the project
+    /// works. Prompt preparation can take a while: the live registry is
+    /// read again, sessions added while it was built included.
+    fn not_mid_turn(
+        &self,
+        state: &AppHandleState,
+        slug: &str,
+        trigger: Trigger,
+    ) -> Result<(), RunSkip> {
+        if !trigger.is_background() {
+            return Ok(());
+        }
+        let sessions = state
+            .config_store
+            .lock()
+            .map_err(|_| RunSkip::Disabled)?
+            .read_sessions()
+            .map_err(|_| RunSkip::Disabled)?;
+        let agents = state
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if project_session_working(&sessions.sessions, slug, |id| agents.state_for(id)) {
+            return Err(RunSkip::SessionWorking);
+        }
+        Ok(())
+    }
+
+    /// How many looks the project may use today: its share of the daily
+    /// cap, by how much its situation weighs against the others'.
+    fn look_share(
+        &self,
+        state: &AppHandleState,
+        cfg: &DoppelConfig,
+        ledger: &Ledger,
+        now: u64,
+    ) -> u32 {
+        budget_share(
+            cfg.daily_run_cap,
+            ledger.budget_weight(now),
+            &self.weights(state, now),
+            3,
+        )
+    }
+
+    /// The gates the outside run passes again right before it starts, the
+    /// look before it having spent what it did: the day's dollar budget
+    /// and the project's share of looks.
+    fn outside_gate<R: Runtime>(&self, app: &AppHandle<R>, slug: &str) -> Result<(), RunSkip> {
+        let state: tauri::State<'_, AppHandleState> = app.state();
+        let cfg = {
+            let store = state.config_store.lock().map_err(|_| RunSkip::Disabled)?;
+            super::config_for_project(&store, slug)
+        };
+        if self.budget_spent(&state, &cfg) {
+            return Err(RunSkip::BudgetSpent);
+        }
+        let ledger = self.ledger(slug);
+        if !within_share(&ledger, self.look_share(&state, &cfg, &ledger, now_ms())) {
+            return Err(RunSkip::DailyCap);
+        }
+        Ok(())
     }
 
     /// Mark `key` as being investigated. `cap`: the daily budget of
@@ -4168,6 +4450,109 @@ pub(super) struct Job {
     pub(super) scratch: PathBuf,
 }
 
+/// What one trigger runs (plan 70 §3.2): the look over what nobody
+/// outside the project wrote, then the run that reads the rest. Either may
+/// have nothing to do.
+#[derive(Debug)]
+struct LookPlan {
+    look: Option<RunPlan>,
+    outside: Option<OutsidePlan>,
+}
+
+/// The run that reads text written outside the project: tool-less, it can
+/// only add cards tied to what it was shown.
+#[derive(Debug)]
+struct OutsidePlan {
+    job: Job,
+    applying: OutsideApplying,
+}
+
+/// What applying the outside run's answer needs.
+#[derive(Debug)]
+struct OutsideApplying {
+    max_open: usize,
+    /// The source keys it was shown: every card it adds cites only these.
+    shown: BTreeSet<String>,
+    /// Where its cursor goes when it succeeds.
+    cursor: u64,
+    /// Keys of the reports it was shown, forgotten when it gives up on them.
+    fact_keys: Vec<String>,
+    stages: BTreeMap<String, raum_core::doppel::Stage>,
+}
+
+impl OutsideApplying {
+    /// Apply the outside run's answer (or failure) and record the run:
+    /// only adds, through [`Ledger::apply_outside_ops`]; its own cursor
+    /// moves on success. Returns the cards added, id and title.
+    fn apply(
+        &self,
+        ledger: &mut Ledger,
+        now: u64,
+        slug: &str,
+        result: &Result<HeadlessOutput, String>,
+        mut record: RunRecord,
+    ) -> Vec<(String, String)> {
+        record.outside = true;
+        let mut added = Vec::new();
+        match result {
+            Ok(out) => {
+                let limits = LedgerLimits {
+                    max_open: self.max_open,
+                    ..LedgerLimits::default()
+                };
+                let report = ledger.apply_outside_ops(&out.ops, &self.shown, limits, now);
+                for id in &report.added_ids {
+                    if let Some(item) = ledger.item_mut(id) {
+                        item.source_stage = item
+                            .watch
+                            .as_deref()
+                            .and_then(|w| self.stages.get(w).copied());
+                        added.push((item.id.clone(), item.title.clone()));
+                    }
+                }
+                record.added = report.added;
+                record.outcome = if report.changed() {
+                    RunOutcome::Changed
+                } else {
+                    RunOutcome::Nothing
+                };
+                ledger.outside_cursor = Some(ledger.outside_cursor.unwrap_or(0).max(self.cursor));
+                info!(project = %slug, ?report, "doppel: outside run finished");
+            }
+            Err(e) => {
+                warn!(project = %slug, error = %e, "doppel: outside run failed");
+                // Its own failures only: three in a row on the same
+                // reports, and it moves on; the watches report them afresh.
+                let failing = ledger
+                    .runs
+                    .iter()
+                    .rev()
+                    .filter(|r| r.outside)
+                    .take(2)
+                    .filter(|r| r.outcome == RunOutcome::Failed)
+                    .count();
+                if failing == 2 {
+                    ledger.outside_cursor =
+                        Some(ledger.outside_cursor.unwrap_or(0).max(self.cursor));
+                    for key in &self.fact_keys {
+                        ledger.facts.remove(key);
+                    }
+                }
+                record.outcome = RunOutcome::Failed;
+                record.error = Some(e.clone());
+            }
+        }
+        ledger.record_run(record);
+        added
+    }
+}
+
+/// Whether the project has looks left today: every look and outside run,
+/// and every cheap step inside a duty, counts ([`counts_as_look`]).
+fn within_share(ledger: &Ledger, share: u32) -> bool {
+    runs_today(ledger, false) < share as usize
+}
+
 #[derive(Debug)]
 struct RunPlan {
     job: Job,
@@ -4176,6 +4561,9 @@ struct RunPlan {
     /// claim an item for.
     live_sessions: Vec<String>,
     journal_cursor: u64,
+    /// Where the outside run reads from ([`authority::outside_from`]): kept
+    /// when the look moves its own cursor first.
+    outside_from: u64,
     /// The finished turns it is shown, for their `verify` claims.
     verify: verify::Verifying,
     /// What it must decide, as "# To decide" lists it and its schema
@@ -4308,6 +4696,8 @@ struct Applying {
     outside_input: bool,
     live_sessions: Vec<String>,
     cursor: u64,
+    /// [`RunPlan::outside_from`].
+    outside_from: u64,
     skipped_facts: Vec<String>,
     stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
     /// What the picker started the run for, if it did.
@@ -4387,7 +4777,9 @@ impl Applying {
                     RunOutcome::Nothing
                 };
                 // Only a successful look consumes the journal; a failed one
-                // retries the same entries next time.
+                // retries the same entries next time. The outside run keeps
+                // its place even when it has not run yet.
+                ledger.outside_cursor.get_or_insert(self.outside_from);
                 ledger.journal_cursor = ledger.journal_cursor.max(self.cursor);
                 // What it judged is not picked again for a week.
                 ledger.situation.note_shown(&self.shown, now);
@@ -4410,14 +4802,19 @@ impl Applying {
                     .runs
                     .iter()
                     .rev()
-                    // A chat answer is no look: its failures are its own.
-                    .filter(|r| is_look(r) || (r.manual && r.kind == Some(ActivityKind::Looking)))
+                    // A chat answer is no look, nor is the outside run:
+                    // their failures are their own.
+                    .filter(|r| {
+                        !r.outside
+                            && (is_look(r) || (r.manual && r.kind == Some(ActivityKind::Looking)))
+                    })
                     .take(2)
                     .filter(|r| r.outcome == RunOutcome::Failed)
                     .count();
                 if failing == 2 {
                     // The finished turns it read wait for the next look.
                     self.verify.keep(ledger, slug, now);
+                    ledger.outside_cursor.get_or_insert(self.outside_from);
                     ledger.journal_cursor = ledger.journal_cursor.max(self.cursor);
                     // The chatter is given up; what the watches reported is
                     // not. Forgetting their digests has the next heartbeat
@@ -4447,6 +4844,8 @@ mod chat;
 pub use chat::{Outgoing, ReplyTarget, SentMessage, ThreadPage};
 #[cfg(test)]
 mod look_tests;
+#[cfg(test)]
+mod split_tests;
 mod verify;
 #[cfg(test)]
 mod verify_tests;

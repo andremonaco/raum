@@ -19,6 +19,7 @@ use std::sync::LazyLock;
 use crate::config::DoppelConfig;
 use crate::doppel::model::{DoppelItem, JournalEntry, JournalKind, Ledger, Reported};
 use crate::doppel::origin::Origin;
+use crate::doppel::prompt::MAX_JOURNAL_ENTRIES;
 use crate::doppel::sources::outside_written;
 
 /// Who stands behind the text of one run's prompt: `outside` once anything
@@ -127,6 +128,62 @@ pub fn split_window(
         .iter()
         .cloned()
         .partition(|e| !entry_is_outside(e, ledger, cfg))
+}
+
+/// Where the outside run reads from: its own cursor, or, before it first
+/// ran, where the look's stood.
+#[must_use]
+pub fn outside_from(ledger: &Ledger) -> u64 {
+    ledger.outside_cursor.unwrap_or(ledger.journal_cursor)
+}
+
+/// One trigger's two windows over the journal (plan 70 §3.2), each behind
+/// its own cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Windows {
+    /// What the clean look may read: every entry nobody outside the project
+    /// wrote after [`Ledger::journal_cursor`], oldest first. The look cuts
+    /// its own window from it.
+    pub clean: Vec<JournalEntry>,
+    /// What the outside run reads: reports written outside the project after
+    /// [`outside_from`], oldest first, at most [`MAX_JOURNAL_ENTRIES`], none
+    /// that only says one ended (code closes those cards).
+    pub outside: Vec<JournalEntry>,
+    /// Where the outside run's cursor goes when it succeeds.
+    pub outside_to: u64,
+    /// The newest entry read: where the look's cursor goes when it read all
+    /// of [`Self::clean`].
+    pub last_seq: u64,
+}
+
+/// Split `entries` (the journal after the older of the two cursors, oldest
+/// first) into what each run reads. An entry already consumed by its own
+/// run is in neither.
+#[must_use]
+pub fn windows(entries: &[JournalEntry], ledger: &Ledger, cfg: &DoppelConfig) -> Windows {
+    let from_outside = outside_from(ledger);
+    let last_seq = entries.last().map_or(0, |e| e.seq);
+    let mut w = Windows {
+        last_seq: last_seq.max(ledger.journal_cursor),
+        ..Windows::default()
+    };
+    let mut cut = None;
+    for e in entries {
+        if entry_is_outside(e, ledger, cfg) {
+            if e.seq <= from_outside || e.kind == JournalKind::FactCleared || cut.is_some() {
+                continue;
+            }
+            if w.outside.len() == MAX_JOURNAL_ENTRIES {
+                cut = w.outside.last().map(|l| l.seq);
+            } else {
+                w.outside.push(e.clone());
+            }
+        } else if e.seq > ledger.journal_cursor {
+            w.clean.push(e.clone());
+        }
+    }
+    w.outside_to = cut.unwrap_or_else(|| last_seq.max(from_outside));
+    w
 }
 
 /// The source key a card from this entry is tied to: the report's fact key,

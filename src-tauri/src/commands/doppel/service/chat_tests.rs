@@ -535,6 +535,7 @@ fn chat_runs_do_not_count_toward_a_looks_failure_streak() {
         outside_input: false,
         live_sessions: Vec::new(),
         cursor: 5,
+        outside_from: 0,
         skipped_facts: Vec::new(),
         stages: BTreeMap::new(),
         elective: false,
@@ -2172,4 +2173,62 @@ async fn the_owner_corrects_the_model_through_the_chat() {
     assert!(l.understanding.entry(&fly).is_none());
     assert!(l.understanding.rejected.contains_key(&fly));
     untouched(&f);
+}
+
+/// A chat turn is one run (plan 70 §3.2): it is not split, sees an outside
+/// card as it always did, and starts no outside run, whatever outside
+/// reports wait in the journal.
+#[tokio::test]
+async fn the_split_leaves_chat_turns_alone() {
+    let f = Fixture::new();
+    f.svc
+        .store()
+        .append_journal(
+            SLUG,
+            JournalEntry {
+                at_ms: 1,
+                kind: JournalKind::Fact,
+                session: WATCH_ISSUES.into(),
+                key: Some("issues:42".into()),
+                text: "Issue #42: saving crashes".into(),
+                ..JournalEntry::default()
+            },
+        )
+        .unwrap();
+    f.svc.mutate(SLUG, |ledger, _| {
+        ledger.items.push(raum_core::doppel::DoppelItem {
+            id: "iss001".into(),
+            title: "Saving crashes".into(),
+            watch: Some(WATCH_ISSUES.into()),
+            sources: vec!["issues:42".into()],
+            outside_input: true,
+            created_at_ms: now_ms(),
+            updated_at_ms: now_ms(),
+            ..raum_core::doppel::DoppelItem::default()
+        });
+        true
+    });
+    let before = f.svc.ledger(SLUG);
+    // The chat's own rule is unchanged: an open outside card makes what a
+    // chat turn starts wait for a click.
+    assert!(super::outside_input(
+        &DoppelConfig::default(),
+        "",
+        &before,
+        std::iter::empty()
+    ));
+
+    let m = f.send("what is open?", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, Vec::new(), None);
+    f.answer(RunKind::Reply, Vec::new(), Some("One issue card."));
+    f.turn(m.seq).await;
+    assert_eq!(f.kinds(), vec![RunKind::Ingest, RunKind::Reply]);
+    // The answer saw the card as it is, not as a reference.
+    assert!(f.ran()[1].text.contains("Saving crashes"));
+    let after = f.svc.ledger(SLUG);
+    assert!(after.runs.iter().all(|r| !r.outside));
+    assert_eq!(
+        (after.journal_cursor, after.outside_cursor),
+        (before.journal_cursor, before.outside_cursor)
+    );
 }

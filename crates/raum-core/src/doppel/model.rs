@@ -837,9 +837,11 @@ pub struct Ledger {
     pub paused: bool,
     /// Sequence number of the last journal entry an observer run consumed.
     pub journal_cursor: u64,
-    /// The same for the run that reads outside text (plan 70 §3.2); 0 until
-    /// it first runs, when it starts from [`Self::journal_cursor`].
-    pub outside_cursor: u64,
+    /// The same for the run that reads outside text (plan 70 §3.2). `None`
+    /// until the first look after it existed, which starts it at
+    /// [`Self::journal_cursor`]: what earlier looks read is not read again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside_cursor: Option<u64>,
     /// Finished turns (journal seq → when kept) a look read but never
     /// judged, because three looks in a row failed on them: shown again to
     /// the next look until one judges them, for a week at most

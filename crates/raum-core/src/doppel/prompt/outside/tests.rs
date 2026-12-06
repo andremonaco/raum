@@ -131,17 +131,6 @@ fn outside_prompt_shows_each_report_with_its_source_key() {
 }
 
 #[test]
-fn outside_entries_leave_out_ended_reports() {
-    let ended = JournalEntry {
-        kind: JournalKind::FactCleared,
-        ..fact(2, "issues:41", "closed")
-    };
-    let kept = outside_entries(&[fact(1, "issues:42", "open"), ended]);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].seq, 1);
-}
-
-#[test]
 fn outside_run_spec_is_digest() {
     let scratch = tempfile::tempdir().unwrap();
     for h in HARNESSES {

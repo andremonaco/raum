@@ -422,3 +422,55 @@ fn a_remembered_line_says_whether_it_was_outside() {
     let _ = ledger.learn(1);
     assert_eq!(ledger.memory[0].outside, Some(true));
 }
+
+#[test]
+fn windows_keep_each_run_behind_its_own_cursor() {
+    let seqs = |w: &[JournalEntry]| w.iter().map(|e| e.seq).collect::<Vec<_>>();
+    let journal = vec![
+        fact(1, WATCH_ISSUES, "issues:1", "an old issue"),
+        turn(2, "raum-claude-1", "an old turn"),
+        fact(3, WATCH_ISSUES, "issues:3", "a new issue"),
+        turn(4, "raum-claude-1", "a new turn"),
+        JournalEntry {
+            kind: JournalKind::FactCleared,
+            ..fact(5, WATCH_ISSUES, "issues:1", "closed")
+        },
+        fact(6, WATCH_CI, "ci:main", "main is red"),
+    ];
+    // Before the outside run first ran it starts where the look stood:
+    // what earlier looks read is not read again.
+    let mut ledger = Ledger {
+        journal_cursor: 2,
+        ..Ledger::default()
+    };
+    let w = windows(&journal, &ledger, no_config());
+    assert_eq!(seqs(&w.clean), [4, 6]);
+    assert_eq!(seqs(&w.outside), [3], "an ended report is code's");
+    assert_eq!((w.outside_to, w.last_seq), (6, 6));
+
+    // The look moved on, the outside run did not: it still reads issue 3,
+    // and the look does not read it again.
+    ledger.journal_cursor = 6;
+    ledger.outside_cursor = Some(2);
+    let w = windows(&journal, &ledger, no_config());
+    assert!(w.clean.is_empty());
+    assert_eq!(seqs(&w.outside), [3]);
+    // The outside run moved on, the look did not.
+    ledger.journal_cursor = 2;
+    ledger.outside_cursor = Some(6);
+    let w = windows(&journal, &ledger, no_config());
+    assert_eq!(seqs(&w.clean), [4, 6]);
+    assert!(w.outside.is_empty());
+    assert_eq!(w.outside_to, 6);
+}
+
+#[test]
+fn the_outside_window_is_cut_where_it_is_full() {
+    let journal: Vec<JournalEntry> = (1..=MAX_JOURNAL_ENTRIES as u64 + 5)
+        .map(|n| fact(n, WATCH_ISSUES, &format!("issues:{n}"), "an issue"))
+        .collect();
+    let w = windows(&journal, &Ledger::default(), no_config());
+    assert_eq!(w.outside.len(), MAX_JOURNAL_ENTRIES);
+    assert_eq!(w.outside_to, MAX_JOURNAL_ENTRIES as u64);
+    assert_eq!(w.last_seq, MAX_JOURNAL_ENTRIES as u64 + 5);
+}

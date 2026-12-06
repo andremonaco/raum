@@ -54,6 +54,7 @@ fn look(svc: &DoppelService, ops: Vec<DoppelOp>) -> Applying {
         outside_input: false,
         live_sessions: Vec::new(),
         cursor: journal.last().map_or(ledger.journal_cursor, |e| e.seq),
+        outside_from: 0,
         skipped_facts: Vec::new(),
         stages: BTreeMap::new(),
         selection: None,

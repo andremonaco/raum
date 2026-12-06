@@ -10,8 +10,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::{
-    JournalEntry, Ledger, MAX_JOURNAL_ENTRIES, MAX_PROMPT_CHARS, ago, clip_chars, clip_within,
-    entry_text, one_line, ops_schema_for, redact_text, split_rules,
+    JournalEntry, Ledger, MAX_PROMPT_CHARS, ago, clip_chars, clip_within, entry_text, one_line,
+    ops_schema_for, redact_text, split_rules,
 };
 use crate::agent::AgentKind;
 use crate::doppel::authority::{self, source_key};
@@ -35,7 +35,8 @@ const MAX_PROJECT_TEXT_CHARS: usize = 6000;
 pub struct OutsideContext<'a> {
     pub project_name: &'a str,
     pub ledger: &'a Ledger,
-    /// The reports written outside the project it reads, oldest first.
+    /// The reports written outside the project it reads, oldest first
+    /// ([`authority::windows`]).
     pub entries: &'a [JournalEntry],
     /// The developer's own instructions from their config.
     pub global_instructions: &'a [String],
@@ -44,19 +45,6 @@ pub struct OutsideContext<'a> {
     pub playbook: &'a str,
     pub repo_instructions: &'a [String],
     pub now_ms: u64,
-}
-
-/// The entries an outside run reads of `outside`: the reports themselves,
-/// not that one ended (code closes the cards of ended reports), at most
-/// [`MAX_JOURNAL_ENTRIES`], oldest first.
-#[must_use]
-pub fn outside_entries(outside: &[JournalEntry]) -> Vec<JournalEntry> {
-    outside
-        .iter()
-        .filter(|e| e.kind != crate::doppel::model::JournalKind::FactCleared)
-        .take(MAX_JOURNAL_ENTRIES)
-        .cloned()
-        .collect()
 }
 
 /// The outside run's prompt.

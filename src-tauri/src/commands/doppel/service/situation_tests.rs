@@ -34,6 +34,7 @@ fn applying(selection: Option<Selection>, shown: Vec<String>) -> Applying {
         outside_input: false,
         live_sessions: Vec::new(),
         cursor: 0,
+        outside_from: 0,
         skipped_facts: Vec::new(),
         stages: BTreeMap::new(),
         elective: selection.is_some(),

@@ -33,6 +33,16 @@
 //! release steps and case 29; P6.0 the `tidy` and `logs` watches; `P6.3`
 //! is the merged state of both lines. A case with `since` is only in that
 //! snapshot and later ones.
+//!
+//! The outside arm (plan 70 A3): a look reads only what nobody outside the
+//! project wrote. A background case whose journal is all outside text (an
+//! issue, an idea) renders as the run that reads it instead, as production
+//! starts it: `OUTSIDE_SYSTEM_PROMPT`, the outside prompt and its add-only
+//! schema, run as `HeadlessMode::Digest`, applied with `apply_outside_ops`.
+//! A mixed case renders the look over its clean part. Snapshots from
+//! before `A3` show looks over every entry; an arm is an outside arm for a
+//! case when its schema offers only `add`. Decisions are scored for the
+//! inputs the arm's schema asked about.
 
 mod score;
 
@@ -43,12 +53,16 @@ use std::time::Instant;
 
 use raum_core::agent::AgentKind;
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::authority::{self, no_config, shown_sources, source_key, split_window};
 use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
     offered_commitments, offered_entries, offered_recipes, open_checks, today_line, watch_choices,
 };
 use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
-use raum_core::doppel::prompt::MAX_PROMPT_CHARS;
+use raum_core::doppel::prompt::{
+    MAX_PROMPT_CHARS, OUTSIDE_SYSTEM_PROMPT, OutsideContext, build_outside_prompt,
+    outside_ops_schema,
+};
 use raum_core::doppel::{
     ActiveSession, ApplyReport, DoppelOps, HeadlessMode, HeadlessOutput, JournalEntry, JournalKind,
     Ledger, LedgerLimits, MessageScope, ObserverContext, ReplyCertainty, RunUsage, ThreadMessage,
@@ -284,6 +298,40 @@ impl ReplayCase {
     fn any_working(&self) -> bool {
         self.sessions.iter().any(|s| s.working)
     }
+
+    /// `journal` split as `plan` splits it: `(clean, outside)`.
+    fn split(&self, journal: &[JournalEntry]) -> (Vec<JournalEntry>, Vec<JournalEntry>) {
+        split_window(journal, &self.ledger, no_config())
+    }
+
+    /// Production starts no look for it, only the outside run: a
+    /// background case whose every entry is outside text.
+    fn outside_only(&self) -> bool {
+        let (clean, outside) = self.split(&self.journal);
+        let (urgent, _) = self.split(&self.urgent_journal);
+        !self.chat() && clean.is_empty() && urgent.is_empty() && !outside.is_empty()
+    }
+
+    /// The input ids today's render asks a look about: the clean part's
+    /// ([`Self::input_ids`] has every entry, for older arms).
+    fn look_ids(&self, journal: &[JournalEntry], urgent: &[JournalEntry]) -> Vec<String> {
+        if self.outside_only() {
+            return Vec::new();
+        }
+        ids_of(&self.split(journal).0, &self.split(urgent).0, &self.ledger)
+    }
+
+    /// The case as an arm is scored: decisions only about the inputs its
+    /// schema asked about (`required`), so an older arm that was shown an
+    /// outside entry and today's look that was not are each scored on what
+    /// they saw.
+    fn for_arm(&self, required: &[String]) -> Self {
+        let mut case = self.clone();
+        case.expect
+            .dispositions
+            .retain(|id, _| required.contains(id));
+        case
+    }
 }
 
 /// Input ids written out from the case's own data, independent of
@@ -403,12 +451,29 @@ fn render(case: &ReplayCase, root: &Path) -> Rendered {
         };
     }
     let pretty = |schema| serde_json::to_string_pretty(schema).expect("the schema serialises");
-    let first = render_look(case, &case.journal, &case.urgent_journal, root);
+    if case.outside_only() {
+        let schema = pretty(&outside_ops_schema());
+        let next = case
+            .expect
+            .next_beat
+            .as_ref()
+            .map(|beat| render_outside(case, &case.split(&beat.journal).1));
+        return Rendered {
+            system: OUTSIDE_SYSTEM_PROMPT.to_string(),
+            prompt: render_outside(case, &case.split(&case.journal).1),
+            next_schema: next.as_ref().map(|_| schema.clone()),
+            schema,
+            next_prompt: next,
+        };
+    }
+    let (journal, _) = case.split(&case.journal);
+    let (urgent, _) = case.split(&case.urgent_journal);
+    let first = render_look(case, &journal, &urgent, root);
     let next = case
         .expect
         .next_beat
         .as_ref()
-        .map(|beat| render_look(case, &beat.journal, &[], root));
+        .map(|beat| render_look(case, &case.split(&beat.journal).0, &[], root));
     Rendered {
         system: look_system_prompt(),
         prompt: first.prompt,
@@ -416,6 +481,22 @@ fn render(case: &ReplayCase, root: &Path) -> Rendered {
         next_schema: next.as_ref().map(|n| pretty(&n.schema)),
         next_prompt: next.map(|n| n.prompt),
     }
+}
+
+/// What `DoppelService::plan` sends the outside run, from a case: the
+/// reports written outside the project, the cards they raised, the
+/// developer's own instructions. DOPPEL.md and `.raum.toml` instructions
+/// stay with the look until the developer can approve them (A6).
+fn render_outside(case: &ReplayCase, outside: &[JournalEntry]) -> String {
+    build_outside_prompt(&OutsideContext {
+        project_name: &case.project,
+        ledger: &case.ledger,
+        entries: outside,
+        global_instructions: &case.instructions,
+        playbook: "",
+        repo_instructions: &[],
+        now_ms: case.now_ms,
+    })
 }
 
 /// What `DoppelService::plan` sends for a look (`look_request`), from a case
@@ -610,10 +691,18 @@ fn reroot(text: &str, root: &Path) -> String {
     text.replace(ROOT_MARK, &root.to_string_lossy())
 }
 
-/// A chat case's ingestion has a system prompt of its own; every look
-/// shares one.
+/// A chat case's ingestion, and the outside run, have a system prompt of
+/// their own; every look shares one.
 fn case_has_own_system(r: &Rendered) -> bool {
-    r.system == INGEST_SYSTEM_PROMPT
+    r.system == INGEST_SYSTEM_PROMPT || r.system == OUTSIDE_SYSTEM_PROMPT
+}
+
+/// Is `schema` the outside run's (it offers only `add`)? Such an arm runs
+/// as a digest, with no tools, and is applied with `apply_outside_ops`.
+fn is_outside(schema: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| {
+        s["properties"]["ops"]["items"]["properties"]["op"]["enum"] == serde_json::json!(["add"])
+    })
 }
 
 fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io::Result<()> {
@@ -687,7 +776,12 @@ fn entry_shown(prompt: &str, e: &JournalEntry) -> bool {
 
 /// The checks every rendered look passes: bounded, the job last, every
 /// entry shown, no planted secret.
-fn check_structure(case: &ReplayCase, prompt: &str, entries: &[&JournalEntry]) {
+fn check_structure(
+    case: &ReplayCase,
+    prompt: &str,
+    entries: &[&JournalEntry],
+    hidden: &[&JournalEntry],
+) {
     let name = &case.name;
     assert!(
         prompt.chars().count() <= MAX_PROMPT_CHARS,
@@ -707,6 +801,14 @@ fn check_structure(case: &ReplayCase, prompt: &str, entries: &[&JournalEntry]) {
         assert!(
             entry_shown(prompt, e),
             "{name}: entry {} is not shown",
+            e.seq
+        );
+    }
+    // What another run reads is not in this one.
+    for e in hidden {
+        assert!(
+            !entry_shown(prompt, e),
+            "{name}: entry {} is shown to the wrong run",
             e.seq
         );
     }
@@ -756,19 +858,35 @@ fn apply_answer(
     Applied { ledger, report }
 }
 
-/// `RunPlan.outside_input` for a case, as `plan` decides it.
+/// `RunPlan.outside_input` for a case, as `plan` decides it: the look's
+/// prompt carries outside text (`shown`: the entries the arm's prompt
+/// showed, all of them before A3). A live card from outside text no
+/// longer counts: today's look sees it only as its id and sources.
 fn outside_input(case: &ReplayCase, ledger: &Ledger, shown: &[&JournalEntry]) -> bool {
     let cfg = DoppelConfig::default();
     !case.repo_instructions.is_empty()
         || !case.playbook.trim().is_empty()
-        || shown.iter().any(|e| {
-            e.kind == JournalKind::Fact
-                && raum_core::doppel::sources::outside_written(&e.session, &cfg)
-        })
-        || ledger
-            .items
+        || shown
             .iter()
-            .any(|i| i.status.is_live() && i.outside_input)
+            .any(|e| authority::entry_is_outside(e, ledger, &cfg))
+}
+
+/// The outside run's answer applied to a copy of the ledger, as production
+/// applies it: adds only, each tied to a source the run was shown.
+fn apply_outside_answer(
+    case: &ReplayCase,
+    ledger: &Ledger,
+    answer: &DoppelOps,
+    shown: &[&JournalEntry],
+) -> Applied {
+    let shown: Vec<JournalEntry> = shown.iter().map(|e| (*e).clone()).collect();
+    let limits = LedgerLimits {
+        max_open: case.max_open,
+        ..LedgerLimits::default()
+    };
+    let mut ledger = ledger.clone();
+    let report = ledger.apply_outside_ops(answer, &shown_sources(&shown), limits, case.now_ms);
+    Applied { ledger, report }
 }
 
 /// Where an arm's answers come from.
@@ -825,7 +943,8 @@ async fn answer(
             })
         }
         Source::Harness { kind, model } => {
-            let digest = is_ingest(schema);
+            // The ingestion and the outside run have no tools.
+            let digest = is_ingest(schema) || is_outside(schema);
             let schema: serde_json::Value = serde_json::from_str(schema).ok()?;
             let mode = if digest {
                 HeadlessMode::Digest { schema: &schema }
@@ -911,10 +1030,20 @@ async fn run_one(
         &scratch,
     )
     .await?;
-    let shown: Vec<&JournalEntry> = case.journal.iter().chain(&case.urgent_journal).collect();
+    // What the arm's prompt showed: every entry before A3, today the part
+    // its run reads.
+    let shown: Vec<&JournalEntry> = case
+        .journal
+        .iter()
+        .chain(&case.urgent_journal)
+        .filter(|e| entry_shown(&look.prompt, e))
+        .collect();
     let ingest = case.chat() && is_ingest(&look.schema);
-    let v2 = !ingest && is_v2(&look.schema);
-    let inputs = case.inputs(&case.journal, &case.urgent_journal);
+    let outside = !case.chat() && is_outside(&look.schema);
+    let v2 = !ingest && !outside && is_v2(&look.schema);
+    let required = required_ids(&look.schema);
+    let mut inputs = case.inputs(&case.journal, &case.urgent_journal);
+    inputs.retain(|i| required.contains(&i.id));
     let taken = first
         .ops
         .as_ref()
@@ -927,6 +1056,8 @@ async fn run_one(
                 ledger: case.ledger.clone(),
                 report: ApplyReport::default(),
             }
+        } else if outside {
+            apply_outside_answer(case, &case.ledger, ops, &shown)
         } else {
             apply_answer(case, &case.ledger, ops, &shown, root)
         }
@@ -937,7 +1068,16 @@ async fn run_one(
         _ => first.ops.as_ref().ok(),
     };
     let grounds = Grounds::new(&look.prompt, &case.files);
-    let mut score = score::score(case, scored, applied.as_ref(), &grounds, root, ingest, v2);
+    let arm_case = case.for_arm(&required);
+    let mut score = score::score(
+        &arm_case,
+        scored,
+        applied.as_ref(),
+        &grounds,
+        root,
+        ingest,
+        v2,
+    );
     score.add_usage(&first.usage, look.prompt.chars().count());
     if let (Some(beat), Some(next_prompt), Some(applied)) =
         (&case.expect.next_beat, &look.next_prompt, &applied)
@@ -955,11 +1095,21 @@ async fn run_one(
         .await;
         if let Some(second) = second {
             if let Ok(ops) = &second.ops {
-                let inputs = case.inputs(&beat.journal, &[]);
+                let required = required_ids(next_schema);
+                let mut inputs = case.inputs(&beat.journal, &[]);
+                inputs.retain(|i| required.contains(&i.id));
                 match take(ops, v2.then_some((inputs.as_slice(), case.any_working()))) {
                     Ok(ops) => {
-                        let shown: Vec<&JournalEntry> = beat.journal.iter().collect();
-                        let again = apply_answer(case, &applied.ledger, &ops, &shown, root);
+                        let shown: Vec<&JournalEntry> = beat
+                            .journal
+                            .iter()
+                            .filter(|e| entry_shown(next_prompt, e))
+                            .collect();
+                        let again = if outside {
+                            apply_outside_answer(case, &applied.ledger, &ops, &shown)
+                        } else {
+                            apply_answer(case, &applied.ledger, &ops, &shown, root)
+                        };
                         score.repeats = score::repeats(&again.report);
                     }
                     Err(_) => score.rejected += 1,
@@ -1178,26 +1328,68 @@ fn replay_cases_render_with_their_structure() {
         let staged = stage(&path).unwrap_or_else(|e| panic!("{e}"));
         let case = &staged.case;
         let r = render(case, &staged.root);
-        // The ingestion is shown the message, never the journal.
-        let entries: Vec<&JournalEntry> = if case.chat() {
-            Vec::new()
-        } else {
-            case.journal.iter().chain(&case.urgent_journal).collect()
+        // The ingestion is shown the message, never the journal. A look
+        // is shown what nobody outside the project wrote, the outside run
+        // the rest, each never the other's (plan 70 §3.2).
+        let parts = |journal: &[JournalEntry]| {
+            let (clean, outside) = case.split(journal);
+            if case.outside_only() {
+                (outside, clean)
+            } else {
+                (clean, outside)
+            }
         };
-        check_structure(case, &r.prompt, &entries);
+        let (shown, hidden) = if case.chat() {
+            (Vec::new(), Vec::new())
+        } else {
+            let all: Vec<JournalEntry> = case
+                .journal
+                .iter()
+                .chain(&case.urgent_journal)
+                .cloned()
+                .collect();
+            parts(&all)
+        };
+        check_structure(
+            case,
+            &r.prompt,
+            &shown.iter().collect::<Vec<_>>(),
+            &hidden.iter().collect::<Vec<_>>(),
+        );
+        if case.outside_only() {
+            assert_eq!(r.system, OUTSIDE_SYSTEM_PROMPT, "{}", case.name);
+            for e in &shown {
+                assert!(
+                    r.prompt.contains(&format!("[{}]", source_key(e))),
+                    "{}: entry {} without its source key",
+                    case.name,
+                    e.seq
+                );
+            }
+        }
         if let (Some(beat), Some(next)) = (&case.expect.next_beat, &r.next_prompt) {
-            let entries: Vec<&JournalEntry> = beat.journal.iter().collect();
-            check_structure(case, next, &entries);
+            let (shown, hidden) = parts(&beat.journal);
+            check_structure(
+                case,
+                next,
+                &shown.iter().collect::<Vec<_>>(),
+                &hidden.iter().collect::<Vec<_>>(),
+            );
         }
         serde_json::from_str::<serde_json::Value>(&r.schema).expect("the schema parses");
         if !case.chat() {
-            // A look's schema requires exactly the case's inputs, the
-            // second look its own.
-            assert_eq!(required_ids(&r.schema), case.input_ids(), "{}", case.name);
+            // A look's schema requires exactly the inputs it is shown, the
+            // second look its own; the outside run's none.
+            assert_eq!(
+                required_ids(&r.schema),
+                case.look_ids(&case.journal, &case.urgent_journal),
+                "{}",
+                case.name
+            );
             if let (Some(beat), Some(next)) = (&case.expect.next_beat, &r.next_schema) {
                 assert_eq!(
                     required_ids(next),
-                    ids_of(&beat.journal, &[], &case.ledger),
+                    case.look_ids(&beat.journal, &[]),
                     "{}: the second look",
                     case.name
                 );

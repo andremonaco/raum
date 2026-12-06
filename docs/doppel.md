@@ -1065,9 +1065,10 @@ stage         = "operate"          # plan / build / review / ship / operate
   off. Mute one with `muted = ["custom.staging-health"]`, or tell doppel in
   the chat to stop it.
 - **What it prints counts as outside-written** unless you set
-  `outside_written = false` in `config.toml` or `project.toml`: a look that
-  was shown it will not start a fix on its own. A command that reads log
-  lines always counts as outside-written, whatever you set.
+  `outside_written = false` in `config.toml` or `project.toml`: only the run
+  that can add cards and nothing else reads it, and no fix starts from it on
+  its own. A command that reads log lines always counts as outside-written,
+  whatever you set.
 
 ### Routines
 
@@ -1115,8 +1116,8 @@ get a change into the repository, so they are treated like outside input:
   `state/doppel/<project>/sources.json`) for the exact watch or routine
   definition. When the repository changes it, you are asked again.
 - What a committed watch prints, and what a committed routine says, always
-  count as outside-written, so nothing a look builds on them is acted on
-  without you.
+  count as outside-written: only the run that can add cards and nothing else
+  reads them, so nothing built on them is acted on without you.
 - A committed watch or routine cannot replace one of yours with the same
   name.
 
@@ -1393,18 +1394,21 @@ project's `project.toml`.
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
 
 A fix set to *on its own* is still bounded: one in flight per project, two
-per project per day, and never for anything added by a look that had read
-text written outside the project — an issue, someone else's pull request, a
-web page from dependency research. Anyone can write those, and their text
-must not become a coding agent's instructions without you. raum decides this
-from what the look was shown, not from how the model labelled the card, and
-it carries over to cards added while such a card is still open. Probes
-proposed by such a look wait for your click too, even with probes set to *on
-its own*. A later look sees such a card only as its id and where it came
-from, never its text, and cannot take it, close it or start anything from
-it: only you, its age, or its fix merging close it. Facts doppel learned from
-outside text, or kept before it recorded where a fact came from, are not shown
-to a look either.
+per project per day. Text written outside the project (an issue, someone
+else's pull request, a web page from dependency research or an idea) is read
+in a separate run that can only add new cards. That run has no tools; it
+cannot change or close a card, every card it adds names the reports it came
+from, and its cards wait for you without holding up anything else. The look
+that decides what doppel does on its own never sees that text: it sees such a
+card only as its id and where it came from, and cannot take it, close it or
+start anything from it. Such a card closes when what it came from closes (the
+issue is closed, the pull request merged), when it gets old, when its fix
+merges, or when you close it. Anyone can write that text, and it must not
+become a coding agent's instructions without you. Facts doppel learned from
+outside text, or kept before it recorded where a fact came from, are not
+shown to a look either. DOPPEL.md and instructions committed in `.raum.toml`
+still reach the look; a look that read them starts nothing on its own, and
+probes it proposes wait for your click even with probes set to *on its own*.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
