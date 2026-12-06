@@ -21,7 +21,10 @@ extension GridView {
         terminal.view.onContextMenu = { [weak self] event in
             self?.terminalContextMenu(session: session, event: event)
         }
-        terminal.onViewport = { viewport in gridSessions.noteViewport(session, viewport) }
+        terminal.onViewport = { [weak self] viewport in
+            gridSessions.noteViewport(session, viewport)
+            self?.viewportMoved(session: session)
+        }
         terminal.onHistoryRequest = { [weak self] rows, maxRows in
             self?.emit(.historyRequest(sessionId: session, rows: rows, maxRows: maxRows))
         }

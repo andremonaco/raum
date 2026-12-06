@@ -113,7 +113,8 @@ pub struct AppHandleState {
     /// The commands each session's latest final reply asked its user to run
     /// (`commands::agent::suggest`). In memory only.
     pub suggested_commands: crate::commands::agent::SuggestedCommandsStore,
-    pub(crate) command_runs: Arc<crate::commands::agent::CommandRuns>,
+    /// The panes a suggested command is being typed into right now.
+    pub(crate) pane_writes: Arc<crate::commands::agent::PaneWrites>,
     /// Cross-harness review feature: per-kind cache of available harness
     /// models, filled in the background at launch and renewed in the
     /// background as it ages (`commands::agent::models`), so no picker waits
@@ -443,7 +444,7 @@ impl Default for AppHandleState {
             terminal_resize_locks: Mutex::new(HashMap::new()),
             review_links: Mutex::new(HashMap::new()),
             suggested_commands: crate::commands::agent::SuggestedCommandsStore::default(),
-            command_runs: Arc::default(),
+            pane_writes: Arc::default(),
             models_cache: Arc::new(ModelsCache::default()),
             webview_health: crate::commands::webview_health::WebviewHealthState::default(),
             rehydrate_done_tx: tokio::sync::watch::channel(false).0,

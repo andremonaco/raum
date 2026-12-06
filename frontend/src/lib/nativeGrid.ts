@@ -83,6 +83,7 @@ import { paneUsage, type PaneUsage } from "./paneUsage";
 import { kindDisplayLabel, type AgentKind } from "./agentKind";
 import { pasteDroppedPaths } from "./fileDrop";
 import { copySessionReference } from "./sessionReference";
+import { gridCommands, pressCommand } from "./suggestedCommands";
 import { WINDOW_RESIZE_ACTIVE_CLASS } from "./gridResizeClass";
 import { leafIds, projectToRects, type Axis, type Direction, type LayoutNode } from "./layoutTree";
 import {
@@ -197,6 +198,24 @@ export interface GridTab {
   tooltip?: string;
   /** Contract 4: double-click on the label edits it in place (`tab-rename`). */
   renamable?: boolean;
+  /** Contract 10: the commands the tab's agent suggested
+   *  (`lib/suggestedCommands.ts`). The grid draws a run button after each
+   *  where it shows in the terminal; a press sends `command-press`. Absent
+   *  when there are none. */
+  commands?: GridCommand[];
+}
+
+/** Contract 10: one suggested command of a tab. */
+export interface GridCommand {
+  /** Its place in the suggestion, which `command-press` names. */
+  index: number;
+  /** What the grid looks for on screen: the command's first line. */
+  text: string;
+  /** Its menu is open: the grid draws the button pressed. */
+  open?: boolean;
+  /** What a click does ("Run in a terminal"), once the user chose where:
+   *  the button's tip. Absent: a click opens the menu. */
+  run?: string;
 }
 
 /** Contract 4: a pane's highlight state, drawn by the grid: the pane's
@@ -392,6 +411,7 @@ export function buildGridSnapshot(input: GridSnapshotInput): GridSnapshot {
           renamable: tab.renamable === true,
         };
         if (tab.tooltip) out.tooltip = tab.tooltip;
+        if (tab.commands?.length) out.commands = tab.commands;
         return out;
       }),
       draggable: pane.draggable === true,
@@ -474,6 +494,8 @@ export interface CollectGridPanesArgs {
   reviewLinked?: (sessionId: string) => boolean;
   doppelAttribution?: (sessionId: string) => string | undefined;
   sessionUsage?: (sessionId: string) => PaneUsage | undefined;
+  /** The commands the session's agent suggested (contract 10). */
+  suggestedCommands?: (sessionId: string, kind: AgentKind) => GridCommand[] | undefined;
   /** Panes playing their entrance (`paneMotion.ts` `enteringPaneIds`). */
   entering?: ReadonlySet<string>;
 }
@@ -572,6 +594,11 @@ export function collectGridPanes(args: CollectGridPanesArgs): GridPaneInput[] {
         project,
       );
       if (tooltip) out.tooltip = tooltip;
+      // Run buttons only where the chrome is live (not the spotlight): a
+      // press may open a shell pane next to the agent's.
+      const commands =
+        interactive && sessionId ? args.suggestedCommands?.(sessionId, kind) : undefined;
+      if (commands?.length) out.commands = commands;
       return out;
     });
     const activeSession = tabs.find((tab) => tab.id === activeTabId)?.sessionId ?? null;
@@ -2185,6 +2212,15 @@ type GridEvent =
   | { type: "drag-end"; committed?: unknown }
   | { type: "pane-review"; pane?: unknown; tab?: unknown }
   | { type: "pane-reference"; pane?: unknown; tab?: unknown }
+  | {
+      type: "command-press";
+      pane?: unknown;
+      tab?: unknown;
+      index?: unknown;
+      menu?: unknown;
+      x?: unknown;
+      y?: unknown;
+    }
   | { type: "drag-active"; active?: unknown; kind?: unknown; source?: unknown; tab?: unknown };
 
 export interface PaneDropEvent {
@@ -2569,7 +2605,10 @@ export type NativeTerminalAction =
   // Start the in-place editor on the label of the tab that shows the session
   // (a `renamable` one): the grid takes the keyboard and answers the edit
   // with `tab-rename` (the tab menu's Rename…).
-  | "rename";
+  | "rename"
+  // The session's reference was copied: a tip ("Session link", clipboard
+  // icon) flashes under the link button of the pane showing it (no toast).
+  | "reference-copied";
 
 // One entry per session, so a pane reading its own tracks only its own.
 const [searchResults, setSearchResults] = createStore<
@@ -3841,6 +3880,38 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         if (pane && chromeEditable(pane)) {
           void copySessionReference(snapshotTab(published, pane, idOf(event.tab))?.sessionId);
         }
+        return;
+      }
+      case "command-press": {
+        // A suggested command's run button in the terminal: it runs where
+        // the user chose for the agent, or opens the menu of where to run it
+        // (`terminal-grid/command-menu.tsx`) under the button — the first
+        // time, and on a right-click (`menu`).
+        const pane = idOf(event.pane);
+        const tab = idOf(event.tab);
+        const x = finiteOf(event.x);
+        const y = finiteOf(event.y);
+        if (!pane || !tab || typeof event.index !== "number" || x === null || y === null) return;
+        if (!chromeEditable(pane)) return;
+        const sessionId = snapshotTab(published, pane, tab)?.sessionId;
+        const layout = runtimeLayoutStore.panes[pane];
+        if (!sessionId || !layout) return;
+        const layoutTab = layout.tabs.find((t) => t.id === tab);
+        pressCommand(
+          {
+            target: {
+              sessionId,
+              cellId: pane,
+              projectSlug: layoutTab?.projectSlug ?? layout.projectSlug,
+              worktreeId: layoutTab?.worktreeId ?? layout.worktreeId,
+            },
+            kind: layout.kind as AgentKind,
+            index: event.index,
+            x,
+            y,
+          },
+          event.menu === true,
+        );
         return;
       }
       case "tab-rename": {

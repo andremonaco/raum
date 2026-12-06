@@ -212,11 +212,6 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
         "CmdOrCtrl+Shift+J",
         "Focus the next pane waiting for input",
     ),
-    (
-        "run-suggested-commands",
-        "CmdOrCtrl+Shift+Enter",
-        "Run the commands the focused agent suggested",
-    ),
     // ---- chrome -----------------------------------------------------------
     ("toggle-sidebar", "CmdOrCtrl+B", "Collapse/expand sidebar"),
     (
@@ -494,8 +489,6 @@ mod tests {
             // fleet / broadcast
             "toggle-broadcast",
             "focus-next-waiting",
-            // an agent's suggested commands
-            "run-suggested-commands",
         ] {
             assert!(actions.contains(&needed), "missing action `{needed}`");
         }
@@ -770,11 +763,13 @@ mod tests {
         );
     }
 
-    /// `cheat-sheet` opened a keymap cheat sheet that no longer exists, and
-    /// `switch-worktree` never had a handler. A `keybindings.toml` that
-    /// rebinds them still loads: the actions are unknown now (warned, left
-    /// out of the keymap), the other overrides apply, nothing is
-    /// quarantined, and a later save keeps the old lines.
+    /// `cheat-sheet` opened a keymap cheat sheet that no longer exists,
+    /// `switch-worktree` never had a handler, and `run-suggested-commands`
+    /// gave way to the run buttons in the agent's terminal (they are only
+    /// clicked). A `keybindings.toml` that rebinds them still loads: the
+    /// actions are unknown now (warned, left out of the keymap), the other
+    /// overrides apply, nothing is quarantined, and a later save keeps the
+    /// old lines.
     #[traced_test]
     #[test]
     fn keybindings_overriding_the_removed_cheat_sheet_still_load() {
@@ -787,6 +782,7 @@ mod tests {
             "[overrides]\n\
              \"cheat-sheet\" = \"CmdOrCtrl+Shift+/\"\n\
              \"switch-worktree\" = \"CmdOrCtrl+Shift+P\"\n\
+             \"run-suggested-commands\" = \"CmdOrCtrl+Shift+Enter\"\n\
              \"toggle-sidebar\" = \"Ctrl+Alt+B\"\n",
         )
         .unwrap();
@@ -794,6 +790,7 @@ mod tests {
         let merged = merged_keymap(&store);
         assert!(!merged.iter().any(|e| e.action == "cheat-sheet"));
         assert!(!merged.iter().any(|e| e.action == "switch-worktree"));
+        assert!(!merged.iter().any(|e| e.action == "run-suggested-commands"));
         let sidebar = merged
             .iter()
             .find(|e| e.action == "toggle-sidebar")
@@ -802,6 +799,7 @@ mod tests {
         assert!(logs_contain("unknown action"));
         assert!(logs_contain("cheat-sheet"));
         assert!(logs_contain("switch-worktree"));
+        assert!(logs_contain("run-suggested-commands"));
 
         assert!(path.is_file());
         let quarantined = std::fs::read_dir(dir.path())

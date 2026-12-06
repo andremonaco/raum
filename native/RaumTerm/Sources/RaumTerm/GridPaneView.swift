@@ -48,6 +48,9 @@ final class GridPaneView: GridBaseView {
     let headerView = HeaderView(frame: .zero)
     let bodyView = GridBaseView(frame: .zero)
     let scrollToBottomButton = GlyphButton(glyph: .scrollToBottom, cornerRadius: 6)
+    /// The run buttons of the agent's suggested commands, over the terminal
+    /// (contract 10, `GridView+Commands.swift`).
+    let commandOverlay = CommandOverlayView(frame: .zero)
     private let borderView = PassiveView(frame: .zero)
     /// Files over the pane: the dimmed body (`brightness(.46)`).
     private let bodyDim = PassiveView(frame: .zero)
@@ -150,6 +153,7 @@ final class GridPaneView: GridBaseView {
         addSubview(clipView)
         clipView.addSubview(bodyView)
         clipView.addSubview(bodyTint)
+        clipView.addSubview(commandOverlay)
         scrollToBottomButton.name = "Scroll to bottom"
         scrollToBottomButton.glyphSize = 14
         scrollToBottomButton.layer?.borderWidth = 1
@@ -667,6 +671,7 @@ final class GridPaneView: GridBaseView {
         headerView.layoutContents(size: header.size, animated: false)
         place(headerVeil, header, animated: false)
         place(bodyView, body, animated: false)
+        place(commandOverlay, body, animated: false)
         let buttonSize: CGFloat = 28
         let buttonInset: CGFloat = 10
         let buttonFrame = CGRect(
@@ -705,6 +710,7 @@ final class GridPaneView: GridBaseView {
         guard let hit = super.hitTest(point) else { return nil }
         if hit.isDescendant(of: headerView) { return hit }
         if hit === scrollToBottomButton { return hasNativeBody && !mock ? hit : nil }
+        if hit.isDescendant(of: commandOverlay) { return hasNativeBody && !mock ? hit : nil }
         if hasNativeBody, hit.isDescendant(of: bodyView), !hit.isHidden { return hit }
         return nil
     }

@@ -99,6 +99,9 @@ struct GridTab: Equatable, Decodable {
     var tooltip: String?
     /// Double-click on the label edits it in place (contract 4).
     var renamable: Bool
+    /// Commands the tab's agent suggested (contract 10): each gets a run
+    /// button where it shows in the terminal.
+    var commands: [GridCommand]
 
     init(
         id: String,
@@ -108,7 +111,8 @@ struct GridTab: Equatable, Decodable {
         unread: Bool = false,
         nativeBody: Bool = false,
         tooltip: String? = nil,
-        renamable: Bool = false
+        renamable: Bool = false,
+        commands: [GridCommand] = []
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -118,6 +122,7 @@ struct GridTab: Equatable, Decodable {
         self.nativeBody = nativeBody
         self.tooltip = tooltip
         self.renamable = renamable
+        self.commands = commands
     }
 
     init(from decoder: Decoder) throws {
@@ -136,12 +141,53 @@ struct GridTab: Equatable, Decodable {
         let tip = c.lenient(String.self, .tooltip)
         tooltip = (tip?.isEmpty ?? true) ? nil : tip
         renamable = c.lenient(Bool.self, .renamable) ?? false
+        commands = c.lenient(LossyArray<GridCommand>.self, .commands)?.elements ?? []
     }
 
     var agentState: AgentState { AgentState(rawValue: state) ?? .idle }
 
     private enum CodingKeys: String, CodingKey {
-        case id, sessionId, label, state, unread, nativeBody, tooltip, renamable
+        case id, sessionId, label, state, unread, nativeBody, tooltip, renamable, commands
+    }
+}
+
+/// A command a tab's agent suggested (contract 10). The grid looks for its
+/// first line in the viewport and draws a run button after it; a press
+/// sends `command-press` with `index` (a right-click with `menu`), and the
+/// web runs it where the user chose before, or opens the menu of where to
+/// run it.
+struct GridCommand: Equatable, Decodable {
+    /// Its place in the suggestion.
+    var index: Int
+    /// What the grid looks for: the command's first line.
+    var text: String
+    /// Its menu is open: the button is drawn pressed.
+    var open: Bool
+    /// What a click does ("Run in a terminal"), once the user chose where;
+    /// nil: a click opens the menu.
+    var run: String?
+
+    init(index: Int, text: String, open: Bool = false, run: String? = nil) {
+        self.index = index
+        self.text = text
+        self.open = open
+        self.run = run
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let index = c.lenient(Int.self, .index), let text = c.lenient(String.self, .text) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .text, in: c, debugDescription: "command without an index or text")
+        }
+        self.index = index
+        self.text = text
+        open = c.lenient(Bool.self, .open) ?? false
+        run = c.lenient(String.self, .run).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case index, text, open, run
     }
 }
 

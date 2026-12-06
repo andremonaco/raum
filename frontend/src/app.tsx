@@ -48,6 +48,7 @@ import { loadThemeFromConfig } from "./lib/theme/themeController";
 import { initHomeDir } from "./lib/pathDisplay";
 import { loadNativeLibraryStatus, nativeLibraryStatus } from "./lib/nativeGrid";
 import { installPaneFocusAcknowledger } from "./lib/paneFocusAcknowledger";
+import { commandRouteFrom } from "./lib/suggestedCommands";
 import { installWebviewHealth } from "./lib/webviewHealth";
 import { installWindowActivation } from "./lib/windowActivation";
 import { flushPendingAcks } from "./stores/agentStore";
@@ -199,6 +200,8 @@ async function hydrateActiveLayout(): Promise<Set<string> | null> {
         label: t.label,
         projectSlug: t.project_slug,
         worktreeId: t.worktree_id,
+        commandRoute: commandRouteFrom(t.command_route),
+        runsFor: t.runs_for,
       })),
       minimized: c.minimized === true,
     }));

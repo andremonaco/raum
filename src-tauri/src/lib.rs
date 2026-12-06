@@ -249,9 +249,7 @@ pub fn run() {
             commands::agent::agent_ack_state,
             commands::agent::agent_suggested_commands,
             commands::agent::agent_run_suggested,
-            commands::agent::agent_send_shell_output,
-            commands::agent::terminal_run_in_shell,
-            commands::agent::terminal_commands_finished,
+            commands::agent::terminal_run_command,
             // Cross-review picker: enumerate models per harness kind so the
             // overlay can present a real choice instead of a hardcoded list.
             commands::agent::list_harness_models,

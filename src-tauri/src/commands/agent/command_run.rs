@@ -1,24 +1,39 @@
-//! Run selected shell source without injecting it into a user's shell prompt.
+//! Running one suggested command for the user, in one of two places:
+//!
+//! * In the agent, through its harness's own shell escape: [`agent_script`]
+//!   writes the command to a private script, and the harness is handed the
+//!   one line that runs it.
+//! * In a shell pane, typed at its prompt as if the user had typed it
+//!   ([`type_into_shell`]): the pane stays a shell, and the command lands in
+//!   its history.
 
-use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use raum_core::harness::shell_single_quote;
-use raum_core::suggested_commands::{MAX_COMMAND_BYTES, MAX_COMMANDS, ShellDialect};
+use raum_core::suggested_commands::{MAX_COMMAND_BYTES, ShellDialect};
 use raum_tmux::TmuxManager;
 use serde::Deserialize;
 use tempfile::TempDir;
 
-const OUTPUT_BYTES: usize = 8 * 1024;
-const TRANSCRIPT_TAIL_BYTES: usize = 64 * 1024;
+use crate::prompt_delivery::lead_pane;
 
-const BUSY: &str = "the shell pane is busy with another run";
-const UNAVAILABLE: &str = "the shell pane is no longer a managed command runner";
+/// The start of the error a busy terminal answers with. On it, and on
+/// [`GONE`], the frontend opens another terminal for the command.
+pub(crate) const BUSY: &str = "the terminal is busy";
+/// The error of a terminal whose shell exited, or that is no shell pane raum
+/// tracks.
+pub(crate) const GONE: &str = "the terminal is gone";
+
+/// How often a shell's prompt is looked at while waiting for it.
+const PROMPT_POLL: Duration = Duration::from_millis(50);
+/// How long a command just typed may take to leave the prompt. Until it has,
+/// the shell looks idle, and another command typed then would reach the
+/// first one's input instead.
+const LEAVE_PROMPT: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CommandSpec {
@@ -27,39 +42,18 @@ pub struct CommandSpec {
     pub(crate) shell: ShellDialect,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShellRunRequest {
-    pub run_id: String,
-    pub agent_session_id: String,
-    pub commands: Vec<CommandSpec>,
-}
-
-pub(super) fn validate_commands(commands: &[CommandSpec]) -> Result<(), String> {
-    if commands.is_empty() || commands.len() > MAX_COMMANDS {
-        return Err("select commands to run".into());
-    }
-    if commands.iter().any(|command| {
-        command.text.trim().is_empty()
-            || command.text.len() > MAX_COMMAND_BYTES
-            || command
-                .text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-    }) {
+pub(super) fn validate_command(text: &str) -> Result<(), String> {
+    if text.trim().is_empty()
+        || text.len() > MAX_COMMAND_BYTES
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
         return Err(
-            "a command is empty, exceeds the size limit, or contains control characters".into(),
+            "the command is empty, exceeds the size limit, or contains control characters".into(),
         );
     }
     Ok(())
-}
-
-pub(super) fn describe_commands(commands: &[CommandSpec]) -> String {
-    commands
-        .iter()
-        .map(|command| command.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn interpreter(shell: ShellDialect) -> Result<PathBuf, String> {
@@ -75,65 +69,36 @@ fn interpreter(shell: ShellDialect) -> Result<PathBuf, String> {
     }))
 }
 
-/// A wrapper runs one child per consecutive group of the same dialect. Commands
-/// within a group share shell state and each selected unit has its own AND
-/// operand, so operators inside one card entry cannot escape the chain.
-fn write_commands(
-    dir: &Path,
-    commands: &[CommandSpec],
-    show_commands: bool,
-) -> Result<PathBuf, String> {
-    validate_commands(commands)?;
-    let mut wrapper = String::new();
-    let mut execution = String::new();
-    if show_commands {
-        let quoted = shell_single_quote(&describe_commands(commands));
-        let _ = writeln!(wrapper, "printf '$ %s\\n' {quoted}");
-    }
-    for (index, group) in commands.chunk_by(|a, b| a.shell == b.shell).enumerate() {
-        let dialect = group[0].shell;
-        let shell = interpreter(dialect)?;
-        let mut source = String::new();
-        for (index, command) in group.iter().enumerate() {
-            if index != 0 {
-                source.push_str(if dialect == ShellDialect::Fish {
-                    "; and "
-                } else {
-                    " && "
-                });
-            }
-            if dialect == ShellDialect::Fish {
-                let _ = write!(source, "begin\n{}\nend", command.text);
-            } else {
-                let _ = write!(source, "{{\n{}\n}}", command.text);
-            }
-        }
-        let path = dir.join(format!("source-{index}"));
-        fs::write(&path, source).map_err(|e| format!("write shell source: {e}"))?;
-        let shell = shell_single_quote(&shell.to_string_lossy());
-        let path = shell_single_quote(&path.to_string_lossy());
-        // Parse each unit with its intended interpreter before running any of
-        // the selected commands. The shell's diagnostic is visible in the pane.
-        let _ = writeln!(wrapper, "{shell} -n {path} || exit \"$?\"");
-        let _ = writeln!(execution, "{shell} {path} || exit \"$?\"");
-    }
-    wrapper.push_str(&execution);
-    let path = dir.join("commands");
-    fs::write(&path, wrapper).map_err(|e| format!("write command script: {e}"))?;
-    Ok(path)
-}
+/// The prompt the agent script shows the command it runs after. The native
+/// grid puts no run button after it (`CommandLocator.runPrompt`): the button
+/// stays on the reply that suggested the command.
+const RUN_PROMPT: &str = "raum$";
 
-pub(super) fn agent_script(commands: &[CommandSpec]) -> Result<(TempDir, String), String> {
+/// A private script that shows `command`, checks its syntax with the shell
+/// of its dialect, runs it, and removes itself. Returns its directory (keep
+/// it: the harness runs the script after this returns) and the line to hand
+/// the harness.
+pub(super) fn agent_script(command: &CommandSpec) -> Result<(TempDir, String), String> {
+    validate_command(&command.text)?;
     let dir = temp_dir()?;
-    let commands = write_commands(dir.path(), commands, true)?;
+    let shell = shell_single_quote(&interpreter(command.shell)?.to_string_lossy());
+    let source = dir.path().join("source");
+    fs::write(&source, format!("{}\n", command.text))
+        .map_err(|e| format!("write shell source: {e}"))?;
+    let source = shell_single_quote(&source.to_string_lossy());
     let dir_arg = shell_single_quote(&dir.path().to_string_lossy());
-    let commands = shell_single_quote(&commands.to_string_lossy());
     let script = dir.path().join("run");
     fs::write(
         &script,
         format!(
-            "trap {cleanup} EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n/bin/sh {commands}\n",
-            cleanup = shell_single_quote(&format!("/bin/rm -rf -- {dir_arg}"))
+            "trap {cleanup} EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n\
+             printf '%s %s\\n' {prompt} {display}\n\
+             {shell} -n {source} || exit \"$?\"\n\
+             {shell} {source}\n",
+            cleanup = shell_single_quote(&format!("/bin/rm -rf -- {dir_arg}")),
+            prompt = shell_single_quote(RUN_PROMPT),
+            // From its first nonblank line on, so that line is after the prompt.
+            display = shell_single_quote(command.text.trim_start()),
         ),
     )
     .map_err(|e| format!("write agent script: {e}"))?;
@@ -148,420 +113,321 @@ fn temp_dir() -> Result<TempDir, String> {
         .map_err(|e| format!("create private command directory: {e}"))
 }
 
-#[derive(Debug)]
-pub(crate) struct ShellRun {
-    request: ShellRunRequest,
-    dir: TempDir,
-    launch: String,
-}
-
-impl ShellRun {
-    fn new(request: ShellRunRequest) -> Result<Self, String> {
-        let dir = temp_dir()?;
-        let commands = write_commands(dir.path(), &request.commands, false)?;
-        let runner = dir.path().join("runner");
-        let transcript = dir.path().join("output");
-        let stream = dir.path().join("stream");
-        let fifo = Command::new("/usr/bin/mkfifo")
-            .arg(&stream)
-            .status()
-            .map_err(|e| format!("start mkfifo: {e}"))?;
-        if !fifo.success() {
-            return Err("could not create the command transcript stream".into());
-        }
-        let status = dir.path().join("status");
-        let pending_status = dir.path().join("status-pending");
-        let quote = |p: &Path| shell_single_quote(&p.to_string_lossy());
-        let display = shell_single_quote(&describe_commands(&request.commands));
-        fs::write(
-            &runner,
-            format!(
-                "printf '$ %s\\n' {display}\n\
-                 /usr/bin/tail -c {buffer} < {stream} > {output} &\n\
-                 collector=$!\n\
-                 exec 3> {stream}\n\
-                 /usr/bin/script -q -e {stream} /bin/sh {commands} 3>&-\n\
-                 code=$?\n\
-                 exec 3>&-\n\
-                 wait \"$collector\"\n\
-                 printf '\\n[Command finished with exit code %s]\\n' \"$code\"\n\
-                 printf '%s\\n' \"$code\" > {pending} && /bin/mv {pending} {status} || exit 1\n\
-                 exec /usr/bin/tail -f /dev/null\n",
-                buffer = TRANSCRIPT_TAIL_BYTES + 1,
-                stream = quote(&stream),
-                output = quote(&transcript),
-                commands = quote(&commands),
-                pending = quote(&pending_status),
-                status = quote(&status)
-            ),
-        )
-        .map_err(|e| format!("write shell runner: {e}"))?;
-        let launch = format!("exec /bin/sh {}", quote(&runner));
-        Ok(Self {
-            request,
-            dir,
-            launch,
-        })
-    }
-
-    pub(super) fn request(&self) -> &ShellRunRequest {
-        &self.request
-    }
-
-    pub(super) fn finished(&self, tmux: &TmuxManager, pane: &str) -> Result<bool, String> {
-        if self.dir.path().join("status").is_file() {
-            return Ok(true);
-        }
-        if tmux
-            .check_pane_dead(pane)
-            .map_err(|e| format!("check shell pane: {e}"))?
-            .is_some()
-        {
-            return Err("the shell closed before recording a result".into());
-        }
-        Ok(false)
-    }
-
-    pub(super) fn exit_code(&self) -> Result<i32, String> {
-        fs::read_to_string(self.dir.path().join("status"))
-            .map_err(|e| format!("read the command exit status: {e}"))?
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid command exit status: {e}"))
-    }
-
-    pub(super) fn output(&self) -> Result<String, String> {
-        let mut file = File::open(self.dir.path().join("output"))
-            .map_err(|e| format!("read the command transcript: {e}"))?;
-        let length = file
-            .metadata()
-            .map_err(|e| format!("read transcript length: {e}"))?
-            .len();
-        let start = length.saturating_sub(TRANSCRIPT_TAIL_BYTES as u64);
-        file.seek(SeekFrom::Start(start))
-            .map_err(|e| format!("seek in the command transcript: {e}"))?;
-        let mut bytes = Vec::new();
-        file.take(TRANSCRIPT_TAIL_BYTES as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("read the command transcript: {e}"))?;
-        Ok(output_tail(&bytes, start > 0))
-    }
-}
-
-/// Remove terminal formatting and control characters from the recorded PTY
-/// stream. The original transcript remains private and is kept for this run.
-fn output_tail(bytes: &[u8], truncated: bool) -> String {
-    let input = String::from_utf8_lossy(bytes);
-    let mut text = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => match chars.next() {
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']' | 'P' | '^' | '_') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
-                            break;
-                        }
-                    }
-                }
-                Some('(' | ')') => {
-                    chars.next();
-                }
-                _ => {}
-            },
-            '\n' | '\t' => text.push(c),
-            '\x08' if !text.ends_with('\n') => {
-                text.pop();
-            }
-            c if !c.is_control() => text.push(c),
-            _ => {}
-        }
-    }
-    let text = text.trim_end();
-    let mut start = text.len().saturating_sub(OUTPUT_BYTES);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    if start > 0 || truncated {
-        format!("… (earlier output cut)\n{}", &text[start..])
-    } else {
-        text.to_string()
-    }
-}
-
+/// The panes something is being typed into right now. One write at a time
+/// per pane: two would interleave their keystrokes.
 #[derive(Debug, Default)]
-pub(crate) struct CommandRuns {
-    shells: Mutex<HashMap<String, Arc<ShellRun>>>,
-    deliveries: Mutex<HashSet<String>>,
-    start_failures: Mutex<HashMap<String, String>>,
+pub(crate) struct PaneWrites {
+    panes: Mutex<HashSet<String>>,
 }
 
-pub(super) struct Delivery<'a> {
-    runs: &'a CommandRuns,
+/// A claim on one pane, released when dropped.
+pub(super) struct PaneWrite<'a> {
+    writes: &'a PaneWrites,
     pane: &'a str,
 }
 
-impl Drop for Delivery<'_> {
+impl Drop for PaneWrite<'_> {
     fn drop(&mut self) {
-        self.runs
-            .deliveries
+        self.writes
+            .panes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(self.pane);
     }
 }
 
-impl CommandRuns {
-    pub(super) fn delivery<'a>(&'a self, pane: &'a str) -> Result<Delivery<'a>, String> {
-        if self
-            .deliveries
+impl PaneWrites {
+    /// Claim `pane`, or `None` while another write to it is under way.
+    pub(super) fn claim<'a>(&'a self, pane: &'a str) -> Option<PaneWrite<'a>> {
+        self.panes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(pane.to_string())
-        {
-            Ok(Delivery { runs: self, pane })
-        } else {
-            Err("another action is already writing to the agent's prompt".into())
-        }
+            .then_some(PaneWrite { writes: self, pane })
     }
+}
 
-    /// Only a pane created for this feature can be reused. Claim it before
-    /// talking to tmux so a parallel invocation cannot replace the same job.
-    pub(crate) fn start(
-        &self,
-        tmux: &TmuxManager,
-        pane: &str,
-        request: ShellRunRequest,
-        fresh: bool,
-    ) -> Result<(), String> {
-        let previous = {
-            let shells = self.shells.lock().unwrap_or_else(PoisonError::into_inner);
-            shells.get(pane).cloned()
-        };
-        match &previous {
-            Some(run) if run.dir.path().join("status").is_file() => {}
-            None if fresh => {}
-            Some(_) => return Err(BUSY.into()),
-            None => return Err(UNAVAILABLE.into()),
-        }
-        let run = Arc::new(ShellRun::new(request)?);
-        {
-            let mut shells = self.shells.lock().unwrap_or_else(PoisonError::into_inner);
-            match (shells.get(pane), &previous) {
-                (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-                (None, None) => {}
-                _ => return Err(BUSY.into()),
+/// The shell `command` (tmux's `pane_current_command`) names, if it is one:
+/// a login shell shows as `-zsh`.
+fn shell_name(command: &str) -> Option<&str> {
+    let name = command.rsplit('/').next()?.trim_start_matches('-');
+    matches!(
+        name,
+        "zsh" | "bash" | "fish" | "sh" | "dash" | "ksh" | "mksh" | "tcsh" | "csh" | "nu"
+    )
+    .then_some(name)
+}
+
+/// Where a shell pane is.
+#[derive(Debug, PartialEq, Eq)]
+enum Prompt {
+    /// At its prompt, waiting for a line. `bracketed`: it takes a paste as
+    /// one piece (bracketed paste on).
+    Ready { bracketed: bool },
+    /// Running `command`, or still starting up.
+    Busy { command: String },
+    /// Its shell exited.
+    Gone,
+}
+
+fn prompt(tmux: &TmuxManager, session: &str, pane: &str) -> Result<Prompt, String> {
+    let screen = tmux
+        .capture_prompt(pane)
+        .map_err(|e| format!("read the terminal: {e}"))?;
+    if screen.dead {
+        return Ok(Prompt::Gone);
+    }
+    let command = tmux
+        .pane_context(session)
+        .map_err(|e| format!("read the terminal: {e}"))?
+        .current_command;
+    let Some(shell) = shell_name(&command) else {
+        return Ok(Prompt::Busy { command });
+    };
+    // zsh and fish switch bracketed paste on only while their line editor
+    // waits for input: not while their startup files run or a builtin reads.
+    // bash does too from 5.1 on, but macOS's own bash, sh and the rest never
+    // do: for them, the shell being in front is all there is to go by.
+    if screen.bracketed_paste || !matches!(shell, "zsh" | "fish") {
+        Ok(Prompt::Ready {
+            bracketed: screen.bracketed_paste,
+        })
+    } else {
+        Ok(Prompt::Busy { command })
+    }
+}
+
+/// Type `text` at the prompt of the shell in `session` and run it, as if the
+/// user had typed it. `wait` is how long the shell may take to get to its
+/// prompt: a new pane's shell is still starting up. A shell that is not at
+/// its prompt by then is busy, and nothing is typed.
+pub(crate) fn type_into_shell(
+    tmux: &TmuxManager,
+    writes: &PaneWrites,
+    session: &str,
+    text: &str,
+    wait: Duration,
+) -> Result<(), String> {
+    validate_command(text)?;
+    let pane = lead_pane(tmux, session).map_err(|_| GONE.to_string())?;
+    let Some(_write) = writes.claim(&pane) else {
+        return Err(busy("another command"));
+    };
+    let until = Instant::now() + wait;
+    let bracketed = loop {
+        match prompt(tmux, session, &pane)? {
+            Prompt::Ready { bracketed } => break bracketed,
+            Prompt::Gone => return Err(GONE.into()),
+            Prompt::Busy { command } if Instant::now() >= until => {
+                return Err(busy(&command));
             }
-            shells.insert(pane.to_string(), run.clone());
+            Prompt::Busy { .. } => std::thread::sleep(PROMPT_POLL),
         }
-        let launched = if let Some(previous) = &previous {
-            let previous_dir = previous
-                .dir
-                .path()
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            tmux.respawn_managed_script(pane, &previous_dir, &run.dir.path().join("runner"))
-        } else {
-            tmux.respawn_with(pane, &run.launch).map(|()| true)
-        };
-        match launched {
-            Ok(true) => return Ok(()),
-            Err(ref error) if error.is_timeout() => {
-                if tmux.pane_launch(pane).is_ok_and(|launch| {
-                    !launch.dead && launch.start_command.trim_matches('"') == run.launch
-                }) {
-                    return Ok(());
-                }
-                // tmux may still launch it. Keep the claim while the outcome
-                // is unclear instead of putting the last run back.
-                return Err(format!("could not confirm the shell run: {error}"));
-            }
-            Ok(false) | Err(_) => {}
-        }
-
-        let mut shells = self.shells.lock().unwrap_or_else(PoisonError::into_inner);
-        if shells
-            .get(pane)
-            .is_some_and(|current| Arc::ptr_eq(current, &run))
-        {
-            if let Some(previous) = previous {
-                shells.insert(pane.to_string(), previous);
-            } else {
-                shells.remove(pane);
-            }
-        }
-        match launched {
-            Err(error) => Err(format!("start the shell run: {error}")),
-            Ok(_) => Err(UNAVAILABLE.into()),
-        }
+    };
+    let send = |key: &str| {
+        tmux.send_key(&pane, key)
+            .map_err(|e| format!("type into the terminal: {e}"))
+    };
+    // A draft at the prompt would run as one line with the command: clear
+    // the line first (zsh, bash and fish keep it in their kill ring). The
+    // line editors' default keys end the line and kill it; a shell without
+    // one takes Ctrl-U as the terminal's kill character.
+    send("C-e")?;
+    send("C-u")?;
+    let buffer = format!("raum-run-{}", uuid::Uuid::new_v4());
+    tmux.paste_into_pane(&pane, &buffer, text.trim_end().as_bytes(), bracketed)
+        .map_err(|e| format!("type into the terminal: {e}"))?;
+    send("Enter")?;
+    // Hold the pane until the command has left the prompt (or was done at
+    // once), so the next one cannot be typed into its input.
+    let until = Instant::now() + LEAVE_PROMPT;
+    while Instant::now() < until && matches!(prompt(tmux, session, &pane), Ok(Prompt::Ready { .. }))
+    {
+        std::thread::sleep(PROMPT_POLL);
     }
+    Ok(())
+}
 
-    pub(crate) fn record_start_failure(&self, pane: &str, error: String) {
-        self.start_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(pane.into(), error);
-    }
-
-    pub(super) fn get(&self, pane: &str, run_id: &str) -> Result<Arc<ShellRun>, String> {
-        if let Some(error) = self
-            .start_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(pane)
-        {
-            return Err(error.clone());
-        }
-        self.shells
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(pane)
-            .filter(|run| run.request.run_id == run_id)
-            .cloned()
-            .ok_or_else(|| "that run is no longer available in the shell pane".into())
-    }
-
-    pub(crate) fn forget(&self, pane: &str) {
-        self.start_failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(pane);
-        self.shells
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(pane);
+/// Why nothing was typed: the terminal is running `command`.
+fn busy(command: &str) -> String {
+    let command = command.trim_start_matches('-');
+    if command.is_empty() {
+        BUSY.to_string()
+    } else {
+        format!("{BUSY} ({command})")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::Command;
     use std::thread;
-    use std::time::{Duration, Instant};
 
-    fn bash(text: &str) -> CommandSpec {
-        CommandSpec {
-            text: text.into(),
+    #[test]
+    fn the_agent_script_shows_and_runs_a_command_then_removes_itself() {
+        let (dir, launch) = agent_script(&CommandSpec {
+            text: "/bin/cat <<'EOF'\nhello\n$ USER\nEOF\nprintf '%s\\n' foo\\\nbar".into(),
             shell: ShellDialect::Bash,
-        }
+        })
+        .unwrap();
+        let path = dir.keep();
+        let result = Command::new("/bin/sh")
+            .args(["-c", &launch])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.starts_with("raum$ /bin/cat <<'EOF'\n"), "{stdout:?}");
+        assert!(stdout.ends_with("hello\n$ USER\nfoobar\n"), "{stdout:?}");
+        assert!(!path.exists());
     }
 
     #[test]
-    fn scripts_preserve_heredocs_and_individual_chain_operands() {
-        let dir = temp_dir().unwrap();
-        let script = write_commands(
-            dir.path(),
-            &[
-                bash("/bin/cat <<'EOF'\nhello\n$ USER\nEOF\nprintf '%s\\n' foo\\\nbar"),
-                bash("false"),
-                bash("printf skipped || printf also-skipped"),
-            ],
-            false,
-        )
+    fn the_agent_script_checks_the_syntax_before_running_anything() {
+        let (dir, launch) = agent_script(&CommandSpec {
+            text: "printf first\nif true; then".into(),
+            shell: ShellDialect::Sh,
+        })
         .unwrap();
-        let result = Command::new("/bin/sh").arg(script).output().unwrap();
-        assert_eq!(result.status.code(), Some(1));
+        let _ = dir.keep();
+        let result = Command::new("/bin/sh")
+            .args(["-c", &launch])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        // Shown, but not run: `printf first` would print `first` after it.
         assert_eq!(
             String::from_utf8_lossy(&result.stdout),
-            "hello\n$ USER\nfoobar\n"
+            "raum$ printf first\nif true; then\n"
         );
     }
 
     #[test]
-    fn script_syntax_is_checked_before_running_any_group() {
-        let dir = temp_dir().unwrap();
-        let malformed = CommandSpec {
-            text: "if true; then".into(),
-            shell: ShellDialect::Sh,
-        };
-        let script = write_commands(dir.path(), &[bash("printf first"), malformed], false).unwrap();
-        let result = Command::new("/bin/sh").arg(script).output().unwrap();
-        assert!(!result.status.success());
-        assert!(result.stdout.is_empty());
+    fn a_login_shell_is_a_shell_and_a_program_is_not() {
+        assert_eq!(shell_name("-zsh"), Some("zsh"));
+        assert_eq!(shell_name("/opt/homebrew/bin/fish"), Some("fish"));
+        assert_eq!(shell_name("bash"), Some("bash"));
+        assert_eq!(shell_name("node"), None);
+        assert_eq!(shell_name(""), None);
+        assert_eq!(busy("-zsh"), "the terminal is busy (zsh)");
+        assert_eq!(busy(""), "the terminal is busy");
     }
 
-    fn wait_for(condition: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(8);
-        while !condition() {
-            assert!(Instant::now() < until, "timed out waiting for tmux");
-            thread::sleep(Duration::from_millis(50));
+    /// A private tmux server whose `shell` session runs zsh without any
+    /// startup files.
+    struct Shell(TmuxManager);
+
+    impl Drop for Shell {
+        fn drop(&mut self) {
+            let _ = self.0.kill_server();
+        }
+    }
+
+    impl Shell {
+        fn wait(&self, what: &str, done: impl Fn(&str) -> bool) {
+            let until = Instant::now() + Duration::from_secs(8);
+            loop {
+                let screen = self.0.capture_visible_text("shell").unwrap_or_default();
+                if done(&screen) {
+                    return;
+                }
+                assert!(Instant::now() < until, "{what}; screen:\n{screen}");
+                thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 
     #[test]
-    fn runner_has_a_tty_tracks_large_output_and_reuses_only_its_own_pane() {
+    fn a_command_is_typed_at_the_prompt_and_the_shell_stays() {
         let _path = super::super::tests::ENV_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if cfg!(not(target_os = "macos")) || Command::new("tmux").arg("-V").output().is_err() {
+        if Command::new("tmux").arg("-V").output().is_err() {
             return;
         }
-
-        struct TestServer(TmuxManager);
-        impl Drop for TestServer {
-            fn drop(&mut self) {
-                let _ = self.0.kill_server();
-            }
-        }
-        let server = TestServer(TmuxManager::with_socket(format!(
-            "raum-run-test-{}",
+        let shell = Shell(TmuxManager::with_socket(format!(
+            "raum-type-test-{}",
             uuid::Uuid::new_v4()
         )));
-        let tmux = &server.0;
+        let tmux = &shell.0;
         tmux.new_session(
-            "runner",
+            "shell",
             Path::new("/tmp"),
             Some("placeholder"),
             Some((100, 25)),
         )
         .unwrap();
-        let runs = CommandRuns::default();
-        let request = |id: &str, cmd| ShellRunRequest {
-            run_id: id.into(),
-            agent_session_id: "agent".into(),
-            commands: vec![bash(cmd)],
-        };
-        runs.start(tmux, "runner", request("first",
-            "test -t 0 && test -t 1 && printf 'type here: ' && read -r reply && /usr/bin/seq 1 30000 && printf 'answer: %s\\n' \"$reply\""), true).unwrap();
-        let first = runs.get("runner", "first").unwrap();
-        wait_for(|| {
-            tmux.capture_visible_text("runner")
-                .is_ok_and(|text| text.lines().any(|line| line.trim() == "type here:"))
-        });
-        assert_eq!(
-            runs.start(tmux, "runner", request("next", "echo other"), false)
-                .unwrap_err(),
-            BUSY
-        );
-        tmux.send_literal("runner", "hello").unwrap();
-        tmux.send_key("runner", "Enter").unwrap();
-        wait_for(|| first.finished(tmux, "runner") == Ok(true));
-        assert_eq!(first.exit_code().unwrap(), 0);
-        let output = first.output().unwrap();
-        assert!(output.starts_with("… (earlier output cut)"));
-        assert!(output.ends_with("30000\nanswer: hello"), "{output:?}");
-        assert!(!output.contains("type here"));
-        runs.start(tmux, "runner", request("next", "echo other"), false)
-            .unwrap();
-        assert!(runs.get("runner", "first").is_err());
-        let next = runs.get("runner", "next").unwrap();
-        wait_for(|| next.finished(tmux, "runner") == Ok(true));
-        assert_eq!(next.output().unwrap(), "other");
+        tmux.respawn_with("shell", "exec /bin/zsh -f -i").unwrap();
+        let writes = PaneWrites::default();
 
-        tmux.respawn_with("runner", "exec /bin/bash --noprofile --norc -i")
-            .unwrap();
+        // A new shell: typed once its prompt is up, and the shell stays.
+        type_into_shell(
+            tmux,
+            &writes,
+            "shell",
+            "echo one-$((40 + 2))",
+            Duration::from_secs(8),
+        )
+        .unwrap();
+        shell.wait("the command never ran", |s| s.contains("one-42"));
+        assert!(matches!(
+            prompt(tmux, "shell", &lead_pane(tmux, "shell").unwrap()),
+            Ok(Prompt::Ready { bracketed: true })
+        ));
+
+        // A draft at the prompt is cleared, not run with the command; a
+        // command over several lines runs as one.
+        tmux.send_literal("shell", "rm -rf nothing-here").unwrap();
+        type_into_shell(
+            tmux,
+            &writes,
+            "shell",
+            "for n in 1 2; do\n  echo two-$n\ndone\n",
+            Duration::ZERO,
+        )
+        .unwrap();
+        shell.wait("the loop never ran", |s| s.contains("two-2"));
+        let screen = tmux.capture_visible_text("shell").unwrap();
+        assert!(!screen.contains("rm -rf"), "{screen}");
+
+        // Busy running something else: nothing is typed.
+        type_into_shell(tmux, &writes, "shell", "sleep 30", Duration::ZERO).unwrap();
+        let error = type_into_shell(
+            tmux,
+            &writes,
+            "shell",
+            "echo three",
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(error, "the terminal is busy (sleep)");
+        tmux.send_key("shell", "C-c").unwrap();
+        type_into_shell(tmux, &writes, "shell", "echo four", Duration::from_secs(4)).unwrap();
+        shell.wait("the next command never ran", |s| {
+            s.lines().any(|l| l.trim() == "four")
+        });
+        assert!(
+            !tmux
+                .capture_visible_text("shell")
+                .unwrap()
+                .contains("three")
+        );
+
+        // Its shell exited (raum keeps the dead pane): the terminal is gone.
+        type_into_shell(tmux, &writes, "shell", "exit", Duration::ZERO).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        while tmux
+            .check_pane_dead("shell")
+            .is_ok_and(|dead| dead.is_none())
+        {
+            assert!(Instant::now() < until, "the shell never exited");
+            thread::sleep(Duration::from_millis(50));
+        }
         assert_eq!(
-            runs.start(tmux, "runner", request("third", "echo third"), false)
-                .unwrap_err(),
-            UNAVAILABLE
+            type_into_shell(tmux, &writes, "shell", "echo five", Duration::ZERO).unwrap_err(),
+            GONE
         );
     }
 }

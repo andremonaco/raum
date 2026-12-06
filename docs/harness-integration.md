@@ -351,43 +351,78 @@ exit code reach the caller; everything else still opens the app detached.
 
 Agents often end a turn by asking the user to run commands themselves (Claude
 Code writes `! <command>`, Codex and OpenCode a fenced shell block). When a
-turn ends with commands, the agent's pane shows a card listing them, with two
-ways to run any number of them. **⌘⇧↵** runs the highlighted one.
+turn ends with commands, each one gets a small terminal button right after it
+in the agent's terminal.
+
+The first click on an agent's buttons opens a menu of where to run the
+command, so a stray click runs nothing. The menu shows the command as a shell
+line (`$ git status`, cut short with "…"; hover it for the full text) and
+under it "Run in" with two icon buttons: the agent's logo and a terminal.
+Choosing one runs the command, and raum keeps that choice for the agent: from
+then on a click runs the command there directly, and the button's tip says
+where. A right-click opens the menu again to change it. The choice is saved with the layout, so it outlives a restart.
+
+- **The agent's logo** sends it to the harness's own shell escape (`!`), so
+  the agent sees the output. raum checks for an empty composer, confirms
+  shell mode, and verifies the invocation before submitting. The button is
+  greyed out, with the reason under it, while the agent is working or waiting
+  for an answer, and for a command that asks for input on a terminal
+  (`sudo`, a login). It also
+  refuses to type into a dialog or a draft. If the pane is too narrow to
+  verify the invocation, widen it or run the command in a terminal.
+- **The terminal** opens a shell pane below the agent, in the same
+  worktree, and types the command at its prompt, as if you had typed it. The
+  pane stays an ordinary shell: the command is in its history, and you can
+  answer prompts such as `sudo` there. The agent's next commands are typed
+  into the same pane while its shell waits at its prompt. raum tells that
+  from the process in front and from bracketed paste, which zsh, fish and
+  bash 5 switch on only while their line editor waits for input. Whatever is
+  typed at the prompt is cleared first (Ctrl-E Ctrl-U; zsh, bash and fish
+  keep it in their kill ring). A command for a pane that is busy, or whose
+  shell exited, opens another pane, which takes over as the agent's terminal.
+
+Commands run only from their button; there is no keyboard shortcut. A
+double-click runs a command once.
 
 **What counts.** raum reads the turn's final reply from the Claude Code or Codex
 Stop payload, the Codex completion notification, or OpenCode's session server.
+A reply raum did not see end (it started since: a restart, an update) is read
+from the harness's own transcript when the pane comes up: Claude Code's and
+Codex's session files, OpenCode's session store. That needs the harness's
+session id, which raum learns from the session's hooks; a session without one
+gets no buttons until its next turn ends.
 
 - Shell fences such as `bash`, `sh`, `zsh` and `fish` preserve the shell source.
-  Simple standalone lines get separate checkboxes. Blocks with continuations,
-  heredocs, compound commands, or uncertain boundaries stay together.
+  Simple standalone lines get a button each. Blocks with continuations,
+  heredocs, compound commands, or uncertain boundaries stay together, with
+  one button after their first line.
 - Transcript fences such as `console` and `shell-session` contribute their
   prompt and continuation lines.
 - Inline code and non-shell fences can contain explicit `! <command>` suggestions.
 
-The card offers at most ten entries and marks commands that look destructive
-or need a terminal. Selected entries run in order, and a failed entry skips
-the remaining ones. A fenced script runs with its named interpreter when
-available. Generic shell suggestions use zsh.
+At most 50 commands are taken from a reply. Through the agent's `!`, a fenced
+script runs with its named interpreter when available, and generic shell
+suggestions use zsh. Multiline source reaches its interpreter, or the shell
+pane's prompt, with newlines and quoting intact.
 
-**Run in the agent.** A short `!` shell invocation runs a private temporary
-script. Multiline source reaches its interpreter with newlines and quoting
-intact. The harness receives the command and its output. raum checks for an
-empty composer, confirms shell mode, and verifies the invocation before
-submitting. It refuses to type into an active turn, a dialog, or a draft. If
-the pane is too narrow to verify the invocation, widen it or use the shell
-button. Commands that need a terminal use **Run in shell**.
-
-**Run in a shell.** raum starts the command in a managed terminal pane below the
-agent, in the same worktree. You can interact with prompts such as `sudo` in
-that terminal. Later runs reuse the managed pane when it is available. Each
-run has its own output and exit status. **Send output to <agent>** forwards the
-last 8 KiB and the exit code when the agent's composer is ready.
+**Where the button goes.** The native grid looks for each command's first line
+in what the terminal shows. It takes the newest occurrence and follows a
+command the harness wrapped onto the next rows. It places the button one cell
+after the command's text. When raum runs a command through the agent's `!`, it
+shows it as `raum$ <command>` above the output; the button stays on the
+reply, not on that line. A command that has scrolled out of view has no
+button until it is back. The buttons go away when the agent starts working
+again.
 
 Code: `crates/raum-core/src/suggested_commands.rs` (the parser),
-`src-tauri/src/commands/agent/suggest.rs` (turn ends, both routes),
-`src-tauri/src/prompt_delivery.rs` (screen-checked typing, shared with
-`raum session send`), `frontend/src/lib/suggestedCommands.ts` and
-`frontend/src/components/terminal-grid/suggested-commands-card.tsx`.
+`src-tauri/src/commands/agent/suggest.rs` (turn ends, the transcript
+fallback, both routes), `src-tauri/src/commands/agent/command_run.rs` (the
+`!` script, typing at a shell's prompt), `src-tauri/src/prompt_delivery.rs`
+(screen-checked typing into the agent, shared with `raum session send`),
+`frontend/src/lib/suggestedCommands.ts` (the commands per session, a press,
+running them), `frontend/src/components/terminal-grid/command-menu.tsx`
+(the menu), `native/RaumTerm/Sources/RaumTerm/SuggestedCommands.swift` and
+`GridView+Commands.swift` (finding them on screen, the buttons).
 
 ## Missing-binary + minimum-version handling
 

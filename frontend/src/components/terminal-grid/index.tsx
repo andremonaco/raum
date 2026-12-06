@@ -107,11 +107,11 @@ import { crossProjectViewMode, setCrossProjectViewMode } from "../top-row";
 import { PlusGlyph } from "./glyphs";
 import { PaneOverlayFrame } from "./pane-overlay-frame";
 import { ReviewBracesLayer } from "./review-overlay";
+import { CommandMenuHost } from "./command-menu";
 import { TabMenuHost } from "./tab-menu";
 import { TerminalSurfaceLayer } from "./surfaces";
 import { KIND_LABELS } from "./constants";
 import { getScopedProjection, requestTerminalKill } from "./utils";
-import { runDefault as runSuggestedDefault } from "../../lib/suggestedCommands";
 
 export const TerminalGrid: Component = () => {
   const keymap = useKeymap();
@@ -468,24 +468,6 @@ export const TerminalGrid: Component = () => {
     unregs.push(keymap.register("split-pane-right", () => spawnSiblingOfFocused("right")));
     unregs.push(keymap.register("split-pane-down", () => spawnSiblingOfFocused("bottom")));
 
-    // Run the focused agent's suggested commands: the card's highlighted
-    // action (`lib/suggestedCommands.ts`).
-    unregs.push(
-      keymap.register("run-suggested-commands", () => {
-        const paneId = focusedPaneId();
-        if (!paneId) return;
-        const pane = runtimeLayoutStore.panes[paneId];
-        const tab = pane?.tabs.find((t) => t.id === pane.activeTabId);
-        if (!pane || !tab?.sessionId) return;
-        runSuggestedDefault({
-          sessionId: tab.sessionId,
-          cellId: pane.id,
-          projectSlug: tab.projectSlug ?? pane.projectSlug,
-          worktreeId: tab.worktreeId ?? pane.worktreeId,
-        });
-      }),
-    );
-
     unregs.push(
       keymap.register("close-pane", () => {
         const paneId = focusedPaneId();
@@ -756,7 +738,9 @@ export const TerminalGrid: Component = () => {
       window.removeEventListener("resize", measure);
     });
   });
-  const tabMenuPlacement = createMemo((): string => {
+  // What the grid's menus (tab menu, command menu) are placed against: they
+  // close when it changes.
+  const menuPlacement = createMemo((): string => {
     const view = crossProjectMode() ?? viewKey();
     const rects = Array.from(previewCellMap() ?? activeRectMap(), ([id, r]) => {
       return `${id}:${r.x},${r.y},${r.w},${r.h}`;
@@ -933,7 +917,8 @@ export const TerminalGrid: Component = () => {
       </div>
       <Dock minimizedPanes={scopedMinimizedPanes()} onRestore={onRestoreFromDock} />
       {/* The tab menu and rename field, opened by the native grid's tabs. */}
-      <TabMenuHost placement={tabMenuPlacement} />
+      <TabMenuHost placement={menuPlacement} />
+      <CommandMenuHost placement={menuPlacement} />
     </div>
   );
 };

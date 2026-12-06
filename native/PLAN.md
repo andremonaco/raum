@@ -2651,6 +2651,65 @@ Swift, as built (`p2-swift`, 2026-12-02):
   (`RaumTerm: error: …`) when the font is first needed and not installed
   system-wide; the chrome then uses the system monospaced font.
 
+## Suggested commands in the terminal
+
+The commands an agent's last reply suggested used to be listed on a web card
+over its pane. Now each gets a run button right after it in the terminal.
+The first press opens the web's menu of where to run it (the agent's `!`,
+or a terminal), so a stray click runs nothing. The web keeps the choice for
+the agent: then a press runs the command there, and a right-click opens the
+menu again.
+
+### Contract 10: run buttons for suggested commands
+
+Snapshot (contract 1), optional and additive:
+
+- Tab: `"commands": [{ "index": 0, "text": "git status", "open": false,
+  "run": "Run in a terminal" }]`. These are the commands the tab's agent
+  suggested (`lib/suggestedCommands.ts`, `gridCommands`). `text` is the
+  command's first nonblank line, which is what the grid looks for. `open`
+  (default false) is set while that command's menu is open: the button is
+  drawn pressed. `run` (optional) names what a press does once the user
+  chose where; absent, a press opens the menu. Only project-view tabs carry
+  it; a malformed entry is dropped.
+
+Event (contract 3):
+
+| `type` | Fields | Web does |
+| --- | --- | --- |
+| `command-press` | `pane`, `tab`, `index`, `menu`, `x`, `y` | `pressCommand`: runs that command where the user chose for the agent (`agent_run_suggested`, the harness's `!`; or `terminal_run_command`, typed at the prompt of the agent's runner shell, split in below the agent's pane in its worktree). Before a choice, for a command the agent's `!` cannot take now, and with `menu` (a right-click), it opens the menu of where to run it instead (`terminal-grid/command-menu.tsx`), its top-left at `x`, `y` (window CSS pixels; the grid sends the button's bottom-left, 4 px down). |
+
+The grid (`SuggestedCommands.swift`, `GridView+Commands.swift`):
+
+- It reads every viewport row of the pane's active terminal and finds each
+  command's text (`CommandLocator`). Runs of blanks match runs of blanks. A
+  command must stand on its own: a letter, digit or one of `_-/.=` on either
+  side is not a match, but a full stop that ends a sentence is. A command may
+  wrap onto at most 8 following rows, after their indent. Each command takes
+  its newest (lowest) occurrence, but for one after the prompt `raum$`
+  (standing on its own, on its row or ending the row before): that is raum
+  echoing the command it runs through the agent's `!` (`command_run.rs`,
+  `RUN_PROMPT`), and the button stays on the reply. Longer commands are placed first, and a
+  shorter one is not found inside text a longer one took.
+- The button (`GlyphButton`, glyph `terminal`: `M2 3L5.5 6L2 9` and
+  `M7 9.5H10.5`, round caps and joins) sits one cell after the text,
+  vertically centred on its row. It is `max(12, min(cell − 2, 20))` pt high
+  and 6 pt wider, with corner radius 4. It is moved in from the right edge,
+  and none is drawn when its row is cut off. The resting look is the
+  scroll-to-bottom button's. With `open` it holds its hover look (`tabActive`
+  fill, foreground glyph, 28 % edge). Tooltip: "Run…", or with `run`
+  "<run> — right-click to choose where". A right-click (VoiceOver: show
+  menu) sends the press with `menu`.
+- The buttons are in a click-through layer over the terminal, under the
+  scroll-to-bottom button, the mock card and the veils. Only the buttons take
+  the pointer, and only on a native body that is not a mock card. While the
+  menu is open its backdrop is a veil, so a second press closes the menu.
+- A pane looks again when its terminal's viewport moves (coalesced to once
+  per run-loop turn), on every snapshot and drag change, and every 300 ms
+  while a drawn pane has commands: a harness redraws in place without
+  scrolling. There are no buttons in spotlight panes, on mock cards, or while
+  a terminal is being seeded.
+
 ## Deferred, with the reason
 
 - **Backend owns layout state.** The Rust layout model exists and matches the

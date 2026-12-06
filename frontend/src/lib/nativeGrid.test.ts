@@ -45,6 +45,13 @@ import {
 } from "./broadcastStore";
 import { leaf, split } from "./layoutTree";
 import {
+  __resetSuggestedCommandsForTests,
+  closeCommandMenu,
+  commandMenu,
+  runSuggested,
+  setSuggestion,
+} from "./suggestedCommands";
+import {
   DROP_WAIT_MS,
   FALLBACK_MOTION,
   FALLBACK_THEME,
@@ -798,6 +805,38 @@ describe("collectGridPanes", () => {
     const snapshot = buildGridSnapshot(input({ panes: [spotlit] }));
     expect(snapshot.panes[0].spotlight).toBe(true);
     expect("spotlight" in buildGridSnapshot(input({ panes: [inProject] })).panes[0]).toBe(false);
+  });
+
+  it("sends a tab's suggested commands, but not in the spotlight", () => {
+    const commands = [
+      { index: 0, text: "make" },
+      { index: 1, text: "rm -rf build", open: true },
+    ];
+    const args = collectArgs({
+      surfaces: [
+        surface("t1"),
+        surface("t2", { visible: false, rect: null, sessionId: "raum-t2" }),
+      ],
+      panes: {
+        "cell-1": {
+          id: "cell-1",
+          kind: "claude-code",
+          activeTabId: "t1",
+          tabs: [
+            { id: "t1", sessionId: "raum-t1" },
+            { id: "t2", sessionId: "raum-t2" },
+          ],
+        },
+      },
+      suggestedCommands: (sessionId) => (sessionId === "raum-t1" ? commands : []),
+    });
+    const [pane] = buildGridSnapshot(input({ panes: collectGridPanes(args) })).panes;
+    expect(pane.tabs[0].commands).toEqual(commands);
+    // None: no key.
+    expect("commands" in pane.tabs[1]).toBe(false);
+
+    const [spotlit] = collectGridPanes({ ...args, crossProject: true });
+    expect(spotlit.tabs.every((tab) => tab.commands === undefined)).toBe(true);
   });
 });
 
@@ -2278,6 +2317,7 @@ describe("native terminals (contract 7)", () => {
         { type: "pane-close", pane },
         { type: "pane-review", pane, tab: "b1" },
         { type: "pane-reference", pane, tab: "b1" },
+        { type: "command-press", pane, tab: "b1", index: 0, x: 10, y: 10 },
         { type: "tab-rename", pane, tab: "b1", label: "renamed" },
       ]) {
         grid.emit(event);
@@ -2290,6 +2330,7 @@ describe("native terminals (contract 7)", () => {
       expect(grid.calls.map(([command]) => command)).not.toContain("terminal_kill");
       expect(grid.calls.map(([command]) => command)).not.toContain("session_reference_copy");
       expect(tabMenu()).toBeNull();
+      expect(commandMenu()).toBeNull();
       expect(pendingReviewPicker()).toBeNull();
 
       // Back in the project view, the same events act again.
@@ -2341,6 +2382,64 @@ describe("native terminals (contract 7)", () => {
       ]);
     } finally {
       grid.dispose();
+    }
+  });
+
+  it("sends an agent's suggested commands with its tab, and a press opens the menu or runs it where chosen", async () => {
+    __resetSuggestedCommandsForTests();
+    const grid = await startGrid();
+    try {
+      setSuggestion({
+        session_id: AGENT,
+        harness: "claude-code",
+        at_ms: 1,
+        commands: [
+          { text: "make", origin: "block", needs_tty: false, multiline: false },
+          { text: "make test", origin: "block", needs_tty: false, multiline: false },
+        ],
+      });
+      const agentTab = () => grid.applied.at(-1)?.panes.find((p) => p.id === "b")?.tabs[0];
+      await vi.waitFor(() =>
+        expect(agentTab()?.commands).toEqual([
+          { index: 0, text: "make" },
+          { index: 1, text: "make test" },
+        ]),
+      );
+
+      // Malformed presses do nothing.
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", x: 10, y: 20 });
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1 });
+      expect(commandMenu()).toBeNull();
+
+      // The first press opens the menu under the button; nothing runs yet.
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1, x: 10, y: 20 });
+      expect(commandMenu()).toMatchObject({
+        target: { sessionId: AGENT, cellId: "b" },
+        kind: "claude-code",
+        index: 1,
+        x: 10,
+        y: 20,
+      });
+      expect(Object.keys(runtimeLayoutStore.panes)).toHaveLength(2);
+      expect(grid.calls.map(([command]) => command)).not.toContain("agent_run_suggested");
+      // The grid draws that button pressed meanwhile.
+      await vi.waitFor(() => expect(agentTab()?.commands?.[1].open).toBe(true));
+
+      // Once the user chose, the buttons say where, and a press runs the
+      // command there; a right-click opens the menu all the same.
+      closeCommandMenu();
+      runSuggested({ sessionId: AGENT, cellId: "b" }, 0, "agent");
+      await vi.waitFor(() => expect(agentTab()?.commands?.[1].run).toBe("Run in Claude"));
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1, x: 10, y: 20 });
+      expect(commandMenu()).toBeNull();
+      await vi.waitFor(() =>
+        expect(grid.calls.filter(([command]) => command === "agent_run_suggested")).toHaveLength(2),
+      );
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1, menu: true, x: 1, y: 2 });
+      expect(commandMenu()).toMatchObject({ index: 1, x: 1, y: 2 });
+    } finally {
+      grid.dispose();
+      __resetSuggestedCommandsForTests();
     }
   });
 

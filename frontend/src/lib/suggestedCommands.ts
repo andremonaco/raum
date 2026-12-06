@@ -1,32 +1,54 @@
 /**
- * Run suggested commands: the commands an agent's final reply asks its user to
- * run, and the two ways to run them from the agent's pane.
+ * Run suggested commands: the commands an agent's final reply asks its user
+ * to run, each with a run button right where it shows in the agent's
+ * terminal.
  *
  * The backend reads each turn's final reply, parses it
  * (`raum_core::suggested_commands`) and emits `agent:commands-suggested`
- * (`src-tauri/src/commands/agent/suggest.rs`). This store keeps one card per
- * agent session; `<SuggestedCommandsCard>` draws it over the pane.
+ * (`src-tauri/src/commands/agent/suggest.rs`); a pane that mounts later asks
+ * for it (`seedSuggestion`), and the backend reads a reply it has not seen
+ * (raum started since) from the harness's own transcript. This store keeps
+ * the latest suggestion per agent session. The grid snapshot carries its
+ * commands with the agent's tab (`gridCommands`), the native grid finds each
+ * one in the terminal's text and draws a terminal button after it, and a
+ * press comes back as `command-press` (`lib/nativeGrid.ts`, `pressCommand`).
  *
- * - **Run in agent**: `agent_run_suggested` starts a script through the
- *   harness's own shell escape, so the output lands in the agent's context.
- *   Commands that need a terminal go to the shell pane.
- * - **Run in shell**: the agent's runner shell (a shell pane below it, in its
- *   worktree) runs them; a new one is split in when there is none or it is
- *   busy. Once it is back at its prompt, **Send output to agent** pastes what
- *   it printed into the agent's prompt (`agent_send_shell_output`).
+ * A command runs in one of two places:
  *
- * A card goes away when the agent starts working again (unless its commands
- * are still running in a shell), when a new reply suggests nothing, when it is
- * dismissed, and when its session is removed.
+ * - **In the agent**: `agent_run_suggested` runs it through the harness's
+ *   own shell escape (`!`), so the output lands in the agent's context. Not
+ *   for a command that needs a terminal, nor while the agent is busy.
+ * - **In a terminal**: `terminal_run_command` types it at the prompt of the
+ *   agent's runner shell, as if the user had typed it: a shell pane below
+ *   the agent, in its worktree, opened for the first command and again
+ *   whenever the last one is busy or gone. It stays a shell.
+ *
+ * The first press opens the menu of where to run it
+ * (`terminal-grid/command-menu.tsx`), so a stray click runs nothing. The
+ * choice is kept with the agent's tab (`commandRoute`, saved with the
+ * layout, as is the runner's link to it): from then on a press runs the
+ * command there, and a right-click opens the menu again. Only the buttons run
+ * commands: there is no keyboard shortcut. The buttons go away when the agent
+ * starts working again, when a new reply suggests nothing, and when its
+ * session is removed.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { type Event, listen } from "@tauri-apps/api/event";
-import { createStore, produce } from "solid-js/store";
+import { createSignal } from "solid-js";
+import { createStore } from "solid-js/store";
+import { toast } from "solid-sonner";
 
-import type { AgentKind } from "./agentKind";
+import { type AgentKind, kindDisplayLabel } from "./agentKind";
+import type { GridCommand } from "./nativeGrid";
 import { type AgentState, agentStore } from "../stores/agentStore";
-import { spawnCommandRunnerPane, takeTabPendingRun } from "../stores/runtimeLayoutStore";
+import {
+  commandRouteOf,
+  commandRunnerTab,
+  setCommandRoute,
+  spawnCommandRunnerPane,
+  takeTabPendingCommand,
+} from "../stores/runtimeLayoutStore";
 import { terminalStore } from "../stores/terminalStore";
 
 export type ShellDialect = "default" | "bash" | "sh" | "zsh" | "fish" | "ksh";
@@ -36,20 +58,12 @@ export interface CommandSpec {
   shell?: ShellDialect;
 }
 
-export interface ShellRunRequest {
-  runId: string;
-  agentSessionId: string;
-  commands: CommandSpec[];
-}
-
 export interface SuggestedCommand extends CommandSpec {
   origin: "bang" | "block";
-  /** Wants a terminal (`sudo`, a login): only a shell can run it. */
+  /** Wants a terminal (`sudo`, a login): the agent's `!` cannot run it. */
   needs_tty: boolean;
   /** Spans lines (a heredoc, a loop). */
   multiline: boolean;
-  /** Destructive or hard to undo. */
-  risky: boolean;
 }
 
 export interface Suggestion {
@@ -59,125 +73,12 @@ export interface Suggestion {
   at_ms: number;
 }
 
-export type CardPhase = "ready" | "running-agent" | "starting-shell" | "running-shell" | "sending";
+/** Where an agent's suggested commands run, once the user chose. */
+export type CommandRoute = "agent" | "terminal";
 
-export interface SuggestionCard {
-  suggestion: Suggestion;
-  /** Per command (same order): whether it is selected to run. */
-  selected: boolean[];
-  phase: CardPhase;
-  /** Shell route: the runner the commands went to, once it exists. */
-  shellSessionId?: string;
-  shellRunId?: string;
-  /** Shell route: the runner is back at its prompt. */
-  shellDone?: boolean;
-  /** The last action's failure, shown on the card. */
-  error?: string;
-}
-
-const RUNNER_BUSY = "the shell pane is busy with another run";
-const RUNNER_UNAVAILABLE = "the shell pane is no longer a managed command runner";
-let nextRun = 0;
-
-const [cards, setCards] = createStore<Record<string, SuggestionCard | undefined>>({});
-
-/** Agent session → its runner shell's session. */
-const runnerShells = new Map<string, string>();
-const deferredSuggestions = new Map<string, Suggestion>();
-
-export function suggestionCard(sessionId: string | undefined): SuggestionCard | undefined {
-  return sessionId ? cards[sessionId] : undefined;
-}
-
-/** Show `suggestion` as its session's card, or drop the card when it has no
- *  commands. A repeat of the card already shown keeps its selection. */
-export function setSuggestion(suggestion: Suggestion): void {
-  const id = suggestion.session_id;
-  if (!id) return;
-  const current = cards[id];
-  if (current?.suggestion.at_ms === suggestion.at_ms) return;
-  if (current && current.phase !== "ready") {
-    deferredSuggestions.set(id, suggestion);
-    return;
-  }
-  if (suggestion.commands.length === 0) {
-    clearSuggestion(id);
-    return;
-  }
-  setCards(id, {
-    suggestion,
-    selected: suggestion.commands.map(() => true),
-    phase: "ready",
-  });
-}
-
-export function clearSuggestion(sessionId: string): void {
-  if (cards[sessionId]) setCards(sessionId, undefined);
-  const deferred = deferredSuggestions.get(sessionId);
-  deferredSuggestions.delete(sessionId);
-  if (deferred) setSuggestion(deferred);
-}
-
-export function toggleSelected(sessionId: string, index: number): void {
-  const card = cards[sessionId];
-  if (!card || index < 0 || index >= card.selected.length) return;
-  setCards(sessionId, "selected", index, !card.selected[index]);
-}
-
-/** The commands of `card` that are selected. */
-export function selectedCommands(card: SuggestionCard): SuggestedCommand[] {
-  return card.suggestion.commands.filter((_, i) => card.selected[i]);
-}
-
-/** Why "Run in agent" cannot take `commands` right now, or null when it can. */
-export function agentRouteBlocker(
-  commands: readonly SuggestedCommand[],
-  agentState: AgentState | undefined,
-): string | null {
-  if (commands.length === 0) return "Select a command to run";
-  const tty = commands.find((c) => c.needs_tty);
-  if (tty) return `${tty.text} asks for input on a terminal, so it runs in a shell`;
-  if (agentState === "working") return "The agent is still working";
-  if (agentState === "waiting") return "The agent is waiting for an answer";
-  return null;
-}
-
-/** The action the card's highlighted button and ⌘⇧↵ run. */
-export function defaultRoute(card: SuggestionCard, agentState: AgentState | undefined) {
-  return agentRouteBlocker(selectedCommands(card), agentState) === null ? "agent" : "shell";
-}
-
-function errorText(e: unknown): string {
-  if (typeof e === "string" && e !== "") return e;
-  if (e instanceof Error && e.message) return e.message;
-  return "Something went wrong.";
-}
-
-function patch(sessionId: string, fields: Partial<SuggestionCard>): void {
-  if (!cards[sessionId]) return;
-  setCards(
-    sessionId,
-    produce((card) => {
-      if (card) Object.assign(card, fields);
-    }),
-  );
-}
-
-/** Run the selected commands in the agent's own shell escape (`!`). */
-export async function runInAgent(sessionId: string): Promise<void> {
-  const card = cards[sessionId];
-  if (!card || card.phase !== "ready") return;
-  const commands = selectedCommands(card).map(({ text, shell }) => ({ text, shell }));
-  patch(sessionId, { phase: "running-agent", error: undefined });
-  try {
-    await invoke("agent_run_suggested", { sessionId, commands });
-    // The agent runs it and answers; its next reply brings the next card.
-    if (cards[sessionId]?.suggestion.at_ms === card.suggestion.at_ms) clearSuggestion(sessionId);
-  } catch (e) {
-    if (cards[sessionId]?.suggestion.at_ms === card.suggestion.at_ms) {
-      patch(sessionId, { phase: "ready", error: errorText(e) });
-    }
-  }
+/** A saved route (`command_route`); anything else is no choice yet. */
+export function commandRouteFrom(value: unknown): CommandRoute | undefined {
+  return value === "agent" || value === "terminal" ? value : undefined;
 }
 
 /** Where the agent's pane sits, so a runner shell can open next to it. */
@@ -188,81 +89,236 @@ export interface RunnerTarget {
   worktreeId?: string;
 }
 
+/** A press on a command's run button, and the menu it may open. */
+export interface CommandMenuRequest {
+  target: RunnerTarget;
+  /** The agent's harness, which names the `!` route. */
+  kind: AgentKind;
+  /** The command's place in the session's suggestion. */
+  index: number;
+  /** Window CSS pixels: the menu's top-left. */
+  x: number;
+  y: number;
+}
+
+/** How the backend's errors for a terminal that cannot take a command start
+ *  (`command_run.rs`): busy with another, or its shell gone. Either way the
+ *  command gets a terminal of its own. */
+const TERMINAL_UNAVAILABLE = ["the terminal is busy", "the terminal is gone"];
+/** A second press on the same button this soon belongs to the first click
+ *  (a double-click): it runs the command once. */
+const REPEAT_PRESS_MS = 600;
+
+const [suggestions, setSuggestions] = createStore<Record<string, Suggestion | undefined>>({});
+const [menu, setMenu] = createSignal<CommandMenuRequest | null>(null);
+let lastPress: { sessionId: string; index: number; at: number } | null = null;
+
+/** The command at `index` of a session's latest suggestion. */
+export function suggestedCommand(sessionId: string, index: number): SuggestedCommand | undefined {
+  return suggestions[sessionId]?.commands[index];
+}
+
+/** The command's first nonblank line: what the grid looks for on screen. */
+export function firstLine(text: string): string {
+  return (
+    text
+      .split("\n")
+      .find((line) => line.trim() !== "")
+      ?.trim() ?? ""
+  );
+}
+
+/** Where a press on the command's button runs it right away, if anywhere:
+ *  where the user chose for the agent, unless its `!` cannot take the
+ *  command now (then the press opens the menu, which says why). */
+function directRoute(sessionId: string, command: SuggestedCommand): CommandRoute | undefined {
+  const route = commandRouteOf(sessionId);
+  if (route === "agent" && agentRouteBlocker(command, agentStore.sessions[sessionId]?.state)) {
+    return undefined;
+  }
+  return route;
+}
+
+/** What `route` does, as a run button's tip says it. */
+function routeLabel(route: CommandRoute, kind: AgentKind): string {
+  return route === "agent" ? `Run in ${kindDisplayLabel(kind)}` : "Run in a terminal";
+}
+
+/** A session's commands as the grid snapshot carries them (contract 10);
+ *  `kind` is the agent's harness. */
+export function gridCommands(sessionId: string, kind: AgentKind): GridCommand[] | undefined {
+  const current = suggestions[sessionId];
+  if (!current) return undefined;
+  const open = menu();
+  return current.commands.map((command, index) => {
+    const out: GridCommand = { index, text: firstLine(command.text) };
+    if (open?.target.sessionId === sessionId && open.index === index) out.open = true;
+    const route = directRoute(sessionId, command);
+    if (route) out.run = routeLabel(route, kind);
+    return out;
+  });
+}
+
+/** Show `suggestion`'s commands, or drop them when it has none. A repeat of
+ *  the one shown (a reload's seed) changes nothing. */
+export function setSuggestion(suggestion: Suggestion): void {
+  const id = suggestion.session_id;
+  if (!id) return;
+  if (suggestions[id]?.at_ms === suggestion.at_ms) return;
+  if (suggestion.commands.length === 0) {
+    clearSuggestion(id);
+    return;
+  }
+  if (menu()?.target.sessionId === id) setMenu(null);
+  setSuggestions(id, suggestion);
+}
+
+export function clearSuggestion(sessionId: string): void {
+  if (menu()?.target.sessionId === sessionId) setMenu(null);
+  if (suggestions[sessionId]) setSuggestions(sessionId, undefined);
+}
+
+// ---- a press, and the menu -------------------------------------------------
+
+/** The open menu of where to run a command, if any. */
+export const commandMenu = menu;
+
+/** Open the menu for a command's run button (one menu at a time). */
+export function openCommandMenu(request: CommandMenuRequest): void {
+  if (suggestedCommand(request.target.sessionId, request.index)) setMenu(request);
+}
+
+export function closeCommandMenu(): void {
+  setMenu(null);
+}
+
+/** A command's run button was pressed (`command-press`): run the command
+ *  where the user chose for the agent, or open the menu of where to run it —
+ *  the first time, and for a right-click (`menu`). */
+export function pressCommand(request: CommandMenuRequest, menu: boolean): void {
+  const { sessionId } = request.target;
+  const command = suggestedCommand(sessionId, request.index);
+  if (!command) return;
+  const route = menu ? undefined : directRoute(sessionId, command);
+  if (!route) {
+    openCommandMenu(request);
+    return;
+  }
+  const now = Date.now();
+  const repeat =
+    lastPress?.sessionId === sessionId &&
+    lastPress.index === request.index &&
+    now - lastPress.at < REPEAT_PRESS_MS;
+  lastPress = { sessionId, index: request.index, at: now };
+  if (!repeat) runSuggested(request.target, request.index, route);
+}
+
+/** Run the command at `index` where `route` says, and keep that as where
+ *  the agent's commands run from now on. */
+export function runSuggested(target: RunnerTarget, index: number, route: CommandRoute): void {
+  setCommandRoute(target.sessionId, route);
+  if (route === "agent") void runSuggestedInAgent(target.sessionId, index);
+  else void runSuggestedInTerminal(target, index);
+}
+
+// ---- running ---------------------------------------------------------------
+
+function errorText(e: unknown): string {
+  if (typeof e === "string" && e !== "") return e;
+  if (e instanceof Error && e.message) return e.message;
+  return "Something went wrong.";
+}
+
+function reportFailure(e: unknown): void {
+  toast.error("Could not run the command", { description: errorText(e) });
+}
+
 function focusSession(sessionId: string): void {
   window.dispatchEvent(new CustomEvent("terminal-focus-requested", { detail: { sessionId } }));
 }
 
-/** Run the selected commands in the agent's runner shell, splitting a new
- *  one in below the agent's pane when it has none or it is busy. */
-export async function runInShell(target: RunnerTarget): Promise<void> {
-  const id = target.sessionId;
-  const card = cards[id];
-  if (!card || card.phase !== "ready") return;
-  const commands = selectedCommands(card).map(({ text, shell }) => ({ text, shell }));
-  if (commands.length === 0) {
-    patch(id, { error: "Select a command to run" });
+/** Why the agent's `!` cannot run `command` right now, or null when it can. */
+export function agentRouteBlocker(
+  command: SuggestedCommand,
+  agentState: AgentState | undefined,
+): string | null {
+  if (command.needs_tty) return "It asks for input on a terminal: run it in a terminal";
+  if (agentState === "working") return "The agent is still working";
+  if (agentState === "waiting") return "The agent is waiting for an answer";
+  return null;
+}
+
+/** Run the command at `index` through the agent's own shell escape (`!`). */
+async function runSuggestedInAgent(sessionId: string, index: number): Promise<void> {
+  const command = suggestedCommand(sessionId, index);
+  if (!command) return;
+  try {
+    await invoke("agent_run_suggested", {
+      sessionId,
+      command: { text: command.text, shell: command.shell },
+    });
+  } catch (e) {
+    reportFailure(e);
+  }
+}
+
+/** Type the command at `index` at the prompt of the agent's runner shell,
+ *  or open a new one below the agent's pane when it has none, or it is busy
+ *  or gone. */
+async function runSuggestedInTerminal(target: RunnerTarget, index: number): Promise<void> {
+  const command = suggestedCommand(target.sessionId, index);
+  if (!command) return;
+  const runner = commandRunnerTab(target.sessionId);
+  if (runner?.pendingCommand !== undefined) {
+    reportFailure("The terminal is still starting; try again once it is up");
     return;
   }
-  const run: ShellRunRequest = {
-    runId: `${Date.now()}-${++nextRun}`,
-    agentSessionId: id,
-    commands,
-  };
-  patch(id, {
-    phase: "starting-shell",
-    shellRunId: run.runId,
-    shellSessionId: undefined,
-    shellDone: false,
-    error: undefined,
-  });
-
-  const runner = runnerShells.get(id);
-  if (runner && terminalStore.byId[runner]) {
+  const shell = runner?.sessionId;
+  if (shell && terminalStore.byId[shell]) {
     try {
-      await invoke("terminal_run_in_shell", { sessionId: runner, run });
-      if (cards[id]?.shellRunId !== run.runId) return;
-      patch(id, { phase: "running-shell", shellSessionId: runner });
-      focusSession(runner);
+      await invoke("terminal_run_command", {
+        sessionId: shell,
+        text: command.text,
+        newShell: false,
+      });
+      focusSession(shell);
       return;
     } catch (e) {
-      if (cards[id]?.shellRunId !== run.runId) return;
-      if (![RUNNER_BUSY, RUNNER_UNAVAILABLE].includes(errorText(e))) {
-        setShellFailure(id, run.runId, e);
+      const message = errorText(e);
+      if (!TERMINAL_UNAVAILABLE.some((start) => message.startsWith(start))) {
+        reportFailure(e);
         return;
       }
     }
   }
-
   if (!target.cellId) {
-    setShellFailure(id, run.runId, "Show this pane in the grid to run commands in a shell");
+    reportFailure("Show this pane in the grid to run commands in a terminal");
     return;
   }
   const spawned = spawnCommandRunnerPane(target.cellId, {
+    agentSessionId: target.sessionId,
     projectSlug: target.projectSlug,
     worktreeId: target.worktreeId,
-    run,
+    command: command.text,
   });
-  if (!spawned) {
-    setShellFailure(id, run.runId, "The agent's pane is gone");
-  }
+  if (!spawned) reportFailure("The agent's pane is gone");
 }
 
-/** A shell tab opened by `runInShell` spawned: it is now the agent's runner,
- *  and it takes the keyboard (a `sudo` prompt waits there). */
+/** A runner shell opened by `runSuggestedInTerminal` spawned: it takes the
+ *  keyboard (a `sudo` prompt waits there) and, once its shell is at its
+ *  prompt, its command. */
 export function consumeRunSpawn(
   cellId: string | undefined,
   tabId: string | undefined,
   shellSessionId: string,
 ): void {
   if (!cellId || !tabId) return;
-  const pending = takeTabPendingRun(cellId, tabId);
-  if (!pending) return;
-  runnerShells.set(pending.agentSessionId, shellSessionId);
-  const card = cards[pending.agentSessionId];
-  if (card?.phase === "starting-shell" && card.shellRunId === pending.runId) {
-    patch(pending.agentSessionId, { phase: "running-shell", shellSessionId });
-  }
+  const text = takeTabPendingCommand(cellId, tabId);
+  if (text === undefined) return;
   focusSession(shellSessionId);
+  invoke("terminal_run_command", { sessionId: shellSessionId, text, newShell: true }).catch(
+    reportFailure,
+  );
 }
 
 export function consumeRunSpawnFailure(
@@ -271,106 +327,27 @@ export function consumeRunSpawnFailure(
   error: unknown,
 ): void {
   if (!cellId || !tabId) return;
-  const pending = takeTabPendingRun(cellId, tabId);
-  if (pending) setShellFailure(pending.agentSessionId, pending.runId, error);
+  if (takeTabPendingCommand(cellId, tabId) !== undefined) reportFailure(error);
 }
 
-export function setShellDone(sessionId: string, runId: string): void {
-  if (cards[sessionId]?.shellRunId === runId) patch(sessionId, { shellDone: true });
-}
+// ---- lifecycle -------------------------------------------------------------
 
-export function setShellFailure(sessionId: string, runId: string, error: unknown): void {
-  if (cards[sessionId]?.shellRunId !== runId) return;
-  patch(sessionId, {
-    phase: "ready",
-    shellSessionId: undefined,
-    shellRunId: undefined,
-    shellDone: false,
-    error: errorText(error),
-  });
-}
-
-/** Paste what the runner shell printed for the commands into the agent. */
-export async function sendShellOutput(sessionId: string): Promise<void> {
-  const card = cards[sessionId];
-  if (
-    !card ||
-    card.phase !== "running-shell" ||
-    !card.shellSessionId ||
-    !card.shellRunId ||
-    !card.shellDone
-  ) {
-    return;
-  }
-  const state = agentStore.sessions[sessionId]?.state;
-  if (state === "working" || state === "waiting") return;
-  const shellSessionId = card.shellSessionId;
-  const runId = card.shellRunId;
-  patch(sessionId, { phase: "sending", error: undefined });
-  try {
-    await invoke("agent_send_shell_output", {
-      agentSessionId: sessionId,
-      shellSessionId,
-      runId,
-    });
-    if (cards[sessionId]?.shellRunId === runId) clearSuggestion(sessionId);
-  } catch (e) {
-    if (cards[sessionId]?.shellRunId === runId) {
-      patch(sessionId, { phase: "running-shell", error: errorText(e) });
-    }
-  }
-}
-
-/** Run the card's default action (⌘⇧↵). */
-export function runDefault(target: RunnerTarget): void {
-  const card = cards[target.sessionId];
-  if (!card) return;
-  if (card.phase === "running-shell" && card.shellDone) {
-    void sendShellOutput(target.sessionId);
-    return;
-  }
-  if (card.phase !== "ready") return;
-  const state = agentStore.sessions[target.sessionId]?.state;
-  if (defaultRoute(card, state) === "agent") void runInAgent(target.sessionId);
-  else void runInShell(target);
-}
-
-/** Fetch a session's current suggestion, for a pane mounted after it came. */
+/** Fetch a session's current suggestion, for a pane mounted after it came
+ *  (or after raum started: the backend reads the harness's transcript). */
 export async function seedSuggestion(sessionId: string): Promise<void> {
-  if (cards[sessionId]) return;
+  if (suggestions[sessionId]) return;
   try {
-    const suggestion = await invoke<Suggestion | null>("agent_suggested_commands", { sessionId });
-    if (suggestion && !cards[sessionId]) setSuggestion(suggestion);
+    const seeded = await invoke<Suggestion | null>("agent_suggested_commands", { sessionId });
+    if (seeded && !suggestions[sessionId]) setSuggestion(seeded);
   } catch (e) {
     console.debug("[suggestedCommands] agent_suggested_commands failed", e);
   }
 }
 
-/** The agent's state moved: working again makes the card stale, unless its
- *  commands are still running in a shell (their output may still go back). */
+/** The agent's state moved: working again makes its commands stale. */
 export function onAgentStateChanged(sessionId: string, to: AgentState, seeded?: boolean): void {
   if (seeded || to !== "working") return;
-  const card = cards[sessionId];
-  if (card?.phase === "ready") clearSuggestion(sessionId);
-}
-
-/** A session went away: its card, and any card or runner pointing at it. */
-export function onSessionRemoved(sessionId: string): void {
-  deferredSuggestions.delete(sessionId);
   clearSuggestion(sessionId);
-  runnerShells.delete(sessionId);
-  for (const [agent, shell] of runnerShells) {
-    if (shell !== sessionId) continue;
-    runnerShells.delete(agent);
-    if (cards[agent]?.shellSessionId === sessionId) {
-      patch(agent, {
-        phase: "ready",
-        shellSessionId: undefined,
-        shellRunId: undefined,
-        shellDone: undefined,
-      });
-    }
-  }
 }
 
 let listening: Promise<void> | null = null;
@@ -392,7 +369,7 @@ function handleStateChanged(ev: Event<StateChangedPayload>): void {
 }
 
 function handleSessionRemoved(ev: Event<{ session_id: string }>): void {
-  if (ev.payload.session_id) onSessionRemoved(ev.payload.session_id);
+  if (ev.payload.session_id) clearSuggestion(ev.payload.session_id);
 }
 
 /** Subscribe to the backend's events once per app. */
@@ -409,12 +386,8 @@ export function ensureSuggestedCommandsListener(): Promise<void> {
 }
 
 export function __resetSuggestedCommandsForTests(): void {
-  for (const id of Object.keys(cards)) setCards(id, undefined);
-  runnerShells.clear();
-  deferredSuggestions.clear();
+  for (const id of Object.keys(suggestions)) clearSuggestion(id);
+  setMenu(null);
+  lastPress = null;
   listening = null;
-}
-
-export function __setRunnerShellForTests(agentSessionId: string, shellSessionId: string): void {
-  runnerShells.set(agentSessionId, shellSessionId);
 }

@@ -15,7 +15,6 @@ pub fn cleanup_harness_session(state: &AppHandleState, session_id: &str) {
     crate::native_term::forget_session(session_id);
     state.session_cwds.forget(session_id);
     state.suggested_commands.clear(session_id);
-    state.command_runs.forget(session_id);
     if let Ok(store) = state.config_store.lock()
         && let Err(e) = store.forget_session(session_id)
     {

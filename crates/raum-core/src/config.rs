@@ -1861,6 +1861,15 @@ pub struct ActiveLayoutTab {
     pub project_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    /// An agent tab: where a press on a suggested command's run button runs
+    /// it, once the user chose (`agent` or `terminal`). Read by the frontend
+    /// only, which ignores any other value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_route: Option<String>,
+    /// A shell tab opened to run an agent's suggested commands: the agent's
+    /// tab id. Its next command in a terminal is typed here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_for: Option<String>,
 }
 
 #[cfg(test)]
@@ -2530,6 +2539,8 @@ mod tests {
                             label: Some("Main agent".into()),
                             project_slug: Some("acme".into()),
                             worktree_id: Some("/path/to/wt".into()),
+                            command_route: Some("terminal".into()),
+                            runs_for: None,
                         },
                         ActiveLayoutTab {
                             id: "tab-2".into(),
@@ -2537,6 +2548,8 @@ mod tests {
                             label: None,
                             project_slug: None,
                             worktree_id: None,
+                            command_route: None,
+                            runs_for: Some("tab-1".into()),
                         },
                     ],
                     minimized: false,
@@ -2558,6 +2571,8 @@ mod tests {
                         label: None,
                         project_slug: None,
                         worktree_id: None,
+                        command_route: None,
+                        runs_for: None,
                     }],
                     minimized: true,
                 },

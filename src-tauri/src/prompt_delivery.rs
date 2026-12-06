@@ -66,7 +66,7 @@ fn tag_with(prefix: &str) -> String {
 /// the screen checked would be the helper's, and the text, the Enter or the
 /// Backspace would be typed into it. Resolved once, so a delivery cannot
 /// drift onto another pane halfway.
-fn lead_pane(tmux: &TmuxManager, session: &str) -> Result<String, String> {
+pub(crate) fn lead_pane(tmux: &TmuxManager, session: &str) -> Result<String, String> {
     tmux.lead_pane(session)
         .map_err(|e| format!("tmux pane lookup failed: {e}"))?
         .ok_or_else(|| "the session's pane no longer exists. Nothing was sent".to_string())
@@ -479,71 +479,6 @@ fn retains_invocation(kind: AgentKind, screen: &PanePrompt, command: &str) -> bo
             .lines()
             .take(screen.y)
             .any(|line| line.contains(command))
-}
-
-fn output_at_cursor(kind: AgentKind, screen: &PanePrompt, tag: &str) -> bool {
-    if !composer_available(screen) {
-        return false;
-    }
-    let Some(line) = screen.screen.lines().nth(screen.y) else {
-        return false;
-    };
-    let close = format!("[/{tag}]");
-    if line.trim_end().ends_with(&close) && screen.x >= close.len() {
-        let open = format!("[{tag} ");
-        return match kind {
-            AgentKind::OpenCode => screen.screen.lines().skip(screen.y + 1).any(|row| {
-                let footer = row.trim();
-                footer.contains("ctrl+p commands") || footer.contains("tab agents")
-            }),
-            AgentKind::ClaudeCode | AgentKind::Codex => {
-                let glyph = if kind == AgentKind::ClaudeCode {
-                    '❯'
-                } else {
-                    '›'
-                };
-                screen.screen.lines().take(screen.y + 1).any(|row| {
-                    row.strip_prefix(glyph)
-                        .is_some_and(|body| body.trim_start().starts_with(&open))
-                })
-            }
-            AgentKind::Shell => false,
-        };
-    }
-    let Some((body, start)) = prompt_body(kind, screen, false) else {
-        return false;
-    };
-    let placeholder = body.starts_with("[Pasted text #") || body.starts_with("[Pasted Content ");
-    placeholder && body.ends_with(']') && screen.x == body.len() + start
-}
-
-/// Forward a shell transcript only into a verified empty agent composer.
-pub(crate) fn deliver_to_agent(
-    tmux: &TmuxManager,
-    pane: &str,
-    message: &str,
-    tag: &str,
-    channel: Channel,
-    kind: AgentKind,
-    ready: impl Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    let pane = &lead_pane(tmux, pane)?;
-    confirm_empty(tmux, pane, kind, false)?;
-    ready()?;
-    paste_prompt(tmux, pane, message, channel)?;
-    std::thread::sleep(PASTE_SETTLE);
-    if !wait_for_prompt(tmux, pane, |screen| output_at_cursor(kind, screen, tag))? {
-        return Err(
-            "the output could not be verified in the composer; check the prompt before retrying"
-                .into(),
-        );
-    }
-    ready()?;
-    submit_prompt(tmux, pane, channel)?;
-    if wait_for_prompt(tmux, pane, |screen| !output_at_cursor(kind, screen, tag))? {
-        return Ok(());
-    }
-    Err("the harness kept the output in its composer after submission; check the prompt before retrying".into())
 }
 
 /// What the pane shows right now (no scrollback), as plain text.

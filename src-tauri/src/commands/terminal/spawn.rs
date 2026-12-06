@@ -182,12 +182,7 @@ pub async fn terminal_spawn<R: Runtime>(
 
     let mgr_for_new = tmux.clone();
     let id_for_new = session_id.clone();
-    let initial_run = if args.kind == AgentKind::Shell {
-        args.initial_run
-    } else {
-        None
-    };
-    let use_placeholder = harness_cmd.is_some() || initial_run.is_some();
+    let use_placeholder = harness_cmd.is_some();
     let initial_size = sanitize_initial_size(args.cols, args.rows);
     // Phase 2 — export RAUM_SESSION into the new tmux session's env so
     // the hook script embeds the session id in every event. The wire
@@ -382,23 +377,6 @@ pub async fn terminal_spawn<R: Runtime>(
             return Err(err);
         }
         install_monitor(&app, &state, &tmux, &session_id);
-    }
-
-    // A managed runner starts the script as the pane's foreground process.
-    // It never reads or submits a login shell's input buffer.
-    if let Some(run) = initial_run {
-        let runs = state.command_runs.clone();
-        let tmux_for_run = tmux.clone();
-        let id_for_run = session_id.clone();
-        let result =
-            tokio::task::spawn_blocking(move || runs.start(&tmux_for_run, &id_for_run, run, true))
-                .await
-                .map_err(|e| format!("shell run task failed: {e}"))?;
-        if let Err(error) = result {
-            // Keep the new pane visible on ambiguous start failures. Its
-            // tracked run will report the start error to the card.
-            state.command_runs.record_start_failure(&session_id, error);
-        }
     }
 
     // Cross-harness review: when an OpenCode reviewer is spawned with a

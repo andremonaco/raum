@@ -4,7 +4,8 @@ import GhosttyTerminal
 
 /// Reading a terminal's text through Ghostty's C API, which the Swift
 /// package does not expose beyond the viewport: the whole screen (search
-/// counts) and one viewport row (the link under the pointer).
+/// counts) and viewport rows (the link under the pointer, where suggested
+/// commands show).
 ///
 /// The package keeps the C surface behind `TerminalSurface` private. It is
 /// read by reflection, which depends on the pinned package (1.5.2) naming
@@ -17,9 +18,9 @@ import GhosttyTerminal
 enum GhosttyText {
     /// The C surface behind a package surface, nil once freed — and nil
     /// for good if a package update renamed or retyped the field: then
-    /// search reports no count (it still highlights and steps) and the body
-    /// menu's `link` comes only from Ghostty's hovered link. Nothing else
-    /// reads it.
+    /// search reports no count (it still highlights and steps), the body
+    /// menu's `link` comes only from Ghostty's hovered link, and suggested
+    /// commands get no run buttons. Nothing else reads it.
     static func rawSurface(of surface: TerminalSurface) -> ghostty_surface_t? {
         let mirror = Mirror(reflecting: surface)
         guard mirror.children.contains(where: { $0.label == "surface" }) else {
@@ -70,6 +71,14 @@ enum GhosttyText {
             rectangle: false
         )
         return read(surface, selection).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Every viewport row as text, top first, and a cell's size in pixels.
+    static func viewportRows(_ surface: ghostty_surface_t) -> (rows: [String], cellPixels: CGSize)? {
+        let size = ghostty_surface_size(surface)
+        guard size.columns > 0, size.rows > 0, size.cell_width_px > 0, size.cell_height_px > 0 else { return nil }
+        let rows = (0 ..< Int(size.rows)).map { viewportRow(surface, row: $0) ?? "" }
+        return (rows, CGSize(width: Int(size.cell_width_px), height: Int(size.cell_height_px)))
     }
 
     /// The viewport cell under a point in view coordinates (top-left origin,

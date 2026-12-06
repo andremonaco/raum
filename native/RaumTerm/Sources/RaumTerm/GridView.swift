@@ -133,6 +133,12 @@ final class GridView: CutoutView {
     /// Recounts the matches of open searches while output arrives
     /// (`GridView+Terminal.swift`).
     var searchRefresh: DispatchSourceTimer?
+    /// Looks for suggested commands again while some pane has them
+    /// (`GridView+Commands.swift`).
+    var commandScan: DispatchSourceTimer?
+    /// Panes whose terminal scrolled, to look at once this turn of the run
+    /// loop is done.
+    var commandRescans: Set<String> = []
     /// The web took the keyboard over a native terminal (`blur`).
     var keyboard = KeyboardHandoff()
     /// Searched sessions that received output just before the last tick.
@@ -552,6 +558,14 @@ final class GridView: CutoutView {
             perform(session: session, action: TerminalAction.scrollToBottom.rawValue)
             perform(session: session, action: "focus")
         }
+        view.commandOverlay.onPress = { [weak self, weak view] index, menu, button in
+            guard let self, let tab = view?.model.activeTab?.id else { return }
+            // A menu opens under the button, its left edges aligned.
+            let rect = windowCSSRect(of: button)
+            emitChrome(
+                .commandPress(pane: id, tab: tab, index: index, menu: menu, x: rect.minX, y: rect.maxY + 4),
+                pane: id)
+        }
         view.headerView.actions = HeaderActions(
             selectTab: { [weak self] tab in self?.emitChrome(.tabSelect(pane: id, tab: tab), pane: id) },
             closeTab: { [weak self] tab in self?.emitChrome(.tabClose(pane: id, tab: tab), pane: id) },
@@ -858,6 +872,7 @@ final class GridView: CutoutView {
             }
         }
         for pane in panes.values { refreshScrollToBottom(in: pane) }
+        refreshCommandButtons()
     }
 
     /// Whether `view` is (inside) one of the grid's terminals.
@@ -988,6 +1003,15 @@ final class GridView: CutoutView {
         return CGPoint(x: point.x, y: content.isFlipped ? point.y : content.bounds.height - point.y)
     }
 
+    /// A view's bounds in window CSS pixels (top-left origin), as the web
+    /// places things.
+    func windowCSSRect(of view: NSView) -> CGRect {
+        guard let content = window?.contentView else { return .zero }
+        let rect = content.convert(view.bounds, from: view)
+        let top = content.isFlipped ? rect.minY : content.bounds.height - rect.maxY
+        return CGRect(x: rect.minX, y: top, width: rect.width, height: rect.height)
+    }
+
     // MARK: - Inspection
 
     /// The view of a pane in the latest snapshot.
@@ -1013,6 +1037,8 @@ final class GridView: CutoutView {
     func tearDown() {
         searchRefresh?.cancel()
         searchRefresh = nil
+        commandScan?.cancel()
+        commandScan = nil
         for timer in landingTimers.values { timer.cancel() }
         landingTimers.removeAll()
         press = nil

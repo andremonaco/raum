@@ -483,6 +483,9 @@ final class GlyphButton: GridBaseView {
     /// Side of the glyph inside the button (`h-2.5 w-2.5`).
     var glyphSize: CGFloat = 10
     var onPress: (() -> Void)?
+    /// A right-click (VoiceOver: show menu). Unset, the surrounding chrome
+    /// takes the right-click for its context menu.
+    var onSecondaryPress: (() -> Void)?
     /// Transition of the hover chip (`--motion-fast`).
     var transitionDuration = 0.12
     private var hovered = false
@@ -577,8 +580,13 @@ final class GlyphButton: GridBaseView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // The surrounding chrome owns the context menu.
-        superview?.rightMouseDown(with: event)
+        guard let onSecondaryPress else {
+            // The surrounding chrome owns the context menu.
+            superview?.rightMouseDown(with: event)
+            return
+        }
+        hideTip()
+        onSecondaryPress()
     }
 
     override func isAccessibilityElement() -> Bool { !isHiddenOrHasHiddenAncestor }
@@ -586,6 +594,12 @@ final class GlyphButton: GridBaseView {
     override func accessibilityPerformPress() -> Bool {
         guard let onPress, !isHiddenOrHasHiddenAncestor else { return false }
         onPress()
+        return true
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let onSecondaryPress, !isHiddenOrHasHiddenAncestor else { return false }
+        onSecondaryPress()
         return true
     }
 

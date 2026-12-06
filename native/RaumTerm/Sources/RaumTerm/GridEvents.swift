@@ -40,6 +40,12 @@ enum GridEvent {
     case paneReview(pane: String, tab: String?)
     /// The header's link button: copy that tab's session reference.
     case paneReference(pane: String, tab: String?)
+    /// A suggested command's run button in the terminal was pressed
+    /// (contract 10): `index` is the command's in that tab's `commands`;
+    /// `menu`: a right-click, for the menu of where to run it whatever the
+    /// user chose before; `x`, `y` (window CSS pixels) is where that menu
+    /// opens, under the button.
+    case commandPress(pane: String, tab: String, index: Int, menu: Bool, x: Double, y: Double)
     /// The drag look turned on or off: the grid shrinks every pane but the
     /// dragged one; the web times its answers by it and shrinks what it
     /// draws under see-through bodies with them.
@@ -151,6 +157,10 @@ enum GridEvent {
             return ["type": "pane-review", "pane": pane, "tab": tab ?? NSNull()]
         case let .paneReference(pane, tab):
             return ["type": "pane-reference", "pane": pane, "tab": tab ?? NSNull()]
+        case let .commandPress(pane, tab, index, menu, x, y):
+            return [
+                "type": "command-press", "pane": pane, "tab": tab, "index": index, "menu": menu, "x": x, "y": y,
+            ]
         case let .dragActive(active, kind, source, tab):
             var payload: [String: Any] = [
                 "type": "drag-active", "active": active, "kind": kind.rawValue, "source": source,

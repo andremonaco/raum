@@ -909,65 +909,6 @@ impl TmuxManager {
         Ok(())
     }
 
-    /// Reuse a managed runner only if the previous script still owns the
-    /// pane. Tmux evaluates the guard and enqueues the respawn together.
-    pub fn respawn_managed_script(
-        &self,
-        id: &str,
-        previous_dir: &str,
-        script: &std::path::Path,
-    ) -> Result<bool, TmuxError> {
-        let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
-        let script = script.to_string_lossy();
-        if id.is_empty()
-            || !id.bytes().all(safe)
-            || !previous_dir.starts_with("raum-cmd-")
-            || !previous_dir.bytes().all(safe)
-            || !script.starts_with("/tmp/raum-cmd-")
-            || !script.bytes().all(|b| b == b'/' || safe(b))
-        {
-            return Err(TmuxError::NonZero {
-                status: 1,
-                stderr: "invalid managed runner path or pane".into(),
-            });
-        }
-        // The lead pane is a tmux-made `%N`, safe on this command line.
-        let target = self.lead_target(id)?;
-        let id = target.as_str();
-        let guard = format!(
-            "#{{&&:#{{==:#{{pane_dead}},0}},#{{m:*/{previous_dir}/runner*,#{{pane_start_command}}}}}}"
-        );
-        let launch = format!(
-            "respawn-pane -k -t {id} \"exec /bin/sh '{script}'\"; display-message -p started"
-        );
-        let out = self
-            .cmd()
-            .args([
-                "if-shell",
-                "-F",
-                "-t",
-                id,
-                &guard,
-                &launch,
-                "display-message -p unavailable",
-            ])
-            .output_within(self.timeouts.call)?;
-        if !out.status.success() {
-            return Err(TmuxError::NonZero {
-                status: out.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        match decode_lossy(out.stdout).trim() {
-            "started" => Ok(true),
-            "unavailable" => Ok(false),
-            output => Err(TmuxError::NonZero {
-                status: 1,
-                stderr: format!("unexpected managed runner response: {output}"),
-            }),
-        }
-    }
-
     /// Set the pane's retained history (`TMUX_HISTORY_LIMIT`: how deep a
     /// native terminal can load back). This is called for both newly-created
     /// sessions and already-existing sessions during reattach so old panes

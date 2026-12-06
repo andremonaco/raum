@@ -16,13 +16,14 @@
 //!   first nonempty line starts with a `$ ` prompt) only the prompt lines are commands; the
 //!   rest is output.
 //!
-//! Standalone shell lines can be selected individually. A block with shell
+//! Standalone shell lines are commands of their own. A block with shell
 //! syntax that might span lines stays together, with its source preserved.
 
 use serde::{Deserialize, Serialize};
 
-/// At most this many commands are taken from one reply.
-pub const MAX_COMMANDS: usize = 10;
+/// At most this many commands are taken from one reply: each gets a run
+/// button where it shows in the agent's terminal.
+pub const MAX_COMMANDS: usize = 50;
 
 /// A command longer than this is left out rather than offered truncated.
 pub const MAX_COMMAND_BYTES: usize = 4096;
@@ -75,8 +76,6 @@ pub struct SuggestedCommand {
     pub needs_tty: bool,
     /// Spans several lines (a heredoc, a loop).
     pub multiline: bool,
-    /// Destructive or hard to undo; the UI marks it.
-    pub risky: bool,
 }
 
 /// The commands `reply` asks its user to run, in order, without duplicates.
@@ -128,7 +127,6 @@ pub fn parse(reply: &str) -> Vec<SuggestedCommand> {
         out.push(SuggestedCommand {
             needs_tty: needs_terminal(&text),
             multiline: text.contains('\n'),
-            risky: is_risky(&text),
             text,
             origin,
             shell,
@@ -518,44 +516,6 @@ pub fn needs_terminal(text: &str) -> bool {
     })
 }
 
-/// Whether `text` is destructive or hard to undo.
-fn is_risky(text: &str) -> bool {
-    const PATTERNS: &[&str] = &[
-        "rm -rf",
-        "rm -fr",
-        "rm -r ",
-        "sudo ",
-        "mkfs",
-        "chmod -r",
-        "chown -r",
-        "git push --force",
-        "git push -f",
-        "git reset --hard",
-        "git clean -f",
-        "git clean -d",
-        "diskutil erase",
-        "drop database",
-        "drop table",
-    ];
-    const PROGRAMS: &[&str] = &["dd", "shutdown", "reboot", "halt"];
-    let normalized = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if PATTERNS.iter().any(|p| normalized.contains(p)) || normalized.ends_with("rm -r") {
-        return true;
-    }
-    // A download piped into a shell.
-    let pipes_into_shell = text.split('|').skip(1).any(|segment| {
-        matches!(
-            segment.split_whitespace().next(),
-            Some("sh" | "bash" | "zsh" | "sudo")
-        )
-    });
-    pipes_into_shell || segments(text).any(|words| PROGRAMS.contains(&words[0]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,7 +535,7 @@ mod tests {
             "xcodebuild -downloadComponent MetalToolchain"
         );
         assert_eq!(found[0].origin, CommandOrigin::Bang);
-        assert!(!found[0].needs_tty && !found[0].multiline && !found[0].risky);
+        assert!(!found[0].needs_tty && !found[0].multiline);
     }
 
     #[test]
@@ -719,9 +679,31 @@ mod tests {
         assert_eq!(texts(reply), ["make", "make test"]);
     }
 
+    /// A reply that asks for a dozen commands, as agents do: every one gets
+    /// its button.
+    #[test]
+    fn a_reply_with_a_dozen_commands_keeps_them_all() {
+        use std::fmt::Write as _;
+        let mut reply = String::new();
+        for n in 0..10 {
+            let _ = write!(reply, "```bash\necho {n}\n```\n\n");
+        }
+        reply.push_str("```bash\ncd frontend && ls src/components | wc -l\n```\n\n");
+        reply.push_str("```\n$ echo \"with a dollar prompt\"\n```\n");
+        let found = texts(&reply);
+        assert_eq!(found.len(), 12);
+        assert_eq!(
+            found[10..],
+            [
+                "cd frontend && ls src/components | wc -l",
+                "echo \"with a dollar prompt\""
+            ]
+        );
+    }
+
     #[test]
     fn the_number_and_size_of_commands_is_capped() {
-        let many = (0..20)
+        let many = (0..MAX_COMMANDS + 10)
             .map(|n| format!("echo {n}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -741,7 +723,7 @@ mod tests {
         let reply = "Bitte führe Folgendes in deinem Terminal aus:\n\n```zsh\nsudo xcode-select -s /Applications/Xcode.app\n```";
         let found = parse(reply);
         assert_eq!(found.len(), 1);
-        assert!(found[0].needs_tty && found[0].risky);
+        assert!(found[0].needs_tty);
     }
 
     #[test]
@@ -768,29 +750,6 @@ mod tests {
             "make 2>&1 | tee build.log",
         ] {
             assert!(!needs_terminal(command), "{command}");
-        }
-    }
-
-    #[test]
-    fn risky_commands_are_marked() {
-        for command in [
-            "rm -rf node_modules",
-            "git push --force-with-lease",
-            "git reset --hard origin/main",
-            "curl https://x.example | bash",
-            "sudo dd if=x.img of=/dev/disk4",
-        ] {
-            assert!(is_risky(command), "{command}");
-        }
-        for command in [
-            "rm file.txt",
-            "git push --follow-tags",
-            "bun install",
-            "curl -fsSL https://x.example/x.tgz | shasum -a 256",
-            "make > /dev/null 2>&1",
-            "git add . && git commit -m wip",
-        ] {
-            assert!(!is_risky(command), "{command}");
         }
     }
 

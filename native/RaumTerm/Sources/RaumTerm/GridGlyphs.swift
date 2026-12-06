@@ -93,7 +93,7 @@ enum GridGlyphs {
     // MARK: Chrome glyphs
 
     enum Chrome {
-        case plus, minus, maximize, restore, close, review, link, clipboard, scrollToBottom
+        case plus, minus, maximize, restore, close, review, link, clipboard, scrollToBottom, terminal
     }
 
     /// Stroke of every chrome glyph, in units of the 12×12 view box.
@@ -187,6 +187,12 @@ enum GridGlyphs {
                 roundedRect: CGRect(origin: point(4.2, 0.8), size: CGSize(width: 3.6 * scale, height: 2.8 * scale)),
                 xRadius: 0.8 * scale, yRadius: 0.8 * scale
             ))
+        case .terminal:
+            // A prompt: `>` and the cursor after it.
+            path.move(to: point(2, 3)); path.line(to: point(5.5, 6)); path.line(to: point(2, 9))
+            path.move(to: point(7, 9.5)); path.line(to: point(10.5, 9.5))
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
         }
         path.lineWidth = strokeWidth * scale
         let ink = NSColor(cgColor: color.cgColor)
