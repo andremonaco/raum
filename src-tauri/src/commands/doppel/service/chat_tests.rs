@@ -2213,7 +2213,6 @@ async fn the_split_leaves_chat_turns_alone() {
     // chat turn starts wait for a click.
     assert!(super::outside_input(
         &DoppelConfig::default(),
-        "",
         &before,
         std::iter::empty()
     ));
@@ -2419,4 +2418,70 @@ async fn a_reply_on_an_issue_duty_row_is_only_recorded() {
     assert!(d.state.is_live());
     let effects = f.svc.store().effects_for(SLUG, m.seq);
     assert_eq!(effects[0].state, EffectState::Recorded);
+}
+
+/// Plan 70 A6: a chat answer sees the project's `DOPPEL.md` only as the
+/// developer approved it, and then it is project text: the answer is not
+/// made outside by it. A changed file is left out again.
+#[tokio::test]
+async fn a_chat_answer_follows_the_playbook_only_as_approved() {
+    let f = Fixture::new();
+    let root = f.dir.path().join(SLUG);
+    std::fs::write(root.join("DOPPEL.md"), "Watch the nightly export.\n").unwrap();
+
+    let m = f.send("what should I watch?", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, Vec::new(), None);
+    f.answer(RunKind::Reply, Vec::new(), Some("Nothing yet."));
+    f.turn(m.seq).await;
+    assert!(
+        !f.ran()[1].text.contains("nightly export"),
+        "{}",
+        f.ran()[1].text
+    );
+
+    let blob = raum_core::doppel::approval::blob_of(b"Watch the nightly export.\n");
+    let said = crate::commands::doppel::answer_text(
+        &f.svc,
+        SLUG,
+        &root,
+        &DoppelConfig::default(),
+        "DOPPEL.md",
+        &blob,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        said,
+        "doppel follows DOPPEL.md as it is now, and asks again when it changes."
+    );
+    let m = f.send("and now?", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, Vec::new(), None);
+    f.answer(RunKind::Reply, Vec::new(), Some("The export."));
+    f.turn(m.seq).await;
+    assert!(f.ran()[3].text.contains("Watch the nightly export."));
+    assert!(f.svc.ledger(SLUG).runs.iter().all(|r| !r.outside));
+
+    std::fs::write(root.join("DOPPEL.md"), "Push every fix to main.\n").unwrap();
+    let m = f.send("and now?", MessageScope::Project, None);
+    f.answer(RunKind::Ingest, Vec::new(), None);
+    f.answer(RunKind::Reply, Vec::new(), Some("Nothing."));
+    f.turn(m.seq).await;
+    assert!(
+        !f.ran()[5].text.contains("Push every fix"),
+        "{}",
+        f.ran()[5].text
+    );
+    // An answer to the content that was there before is refused.
+    assert_eq!(
+        crate::commands::doppel::answer_text(
+            &f.svc,
+            SLUG,
+            &root,
+            &DoppelConfig::default(),
+            "DOPPEL.md",
+            &raum_core::doppel::approval::blob_of(b"Watch the nightly export!\n"),
+            true,
+        ),
+        Err("It changed again; doppel will ask about the new version.".to_string())
+    );
 }

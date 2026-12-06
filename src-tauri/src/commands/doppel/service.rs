@@ -23,6 +23,7 @@ use raum_core::config::{
     Autonomy, DependabotMerge, DoppelConfig, TrackedSession, resolve_doppel_config,
 };
 use raum_core::doppel::PromptAuthor;
+use raum_core::doppel::approval::{self, ProjectText};
 use raum_core::doppel::authority;
 use raum_core::doppel::deps::{
     Dep, Ecosystem, RankedDep, ScoutState, due_for_scouting, parse_bun_lock, parse_cargo_lock,
@@ -1930,9 +1931,14 @@ impl DoppelService {
         }
         drop(watching);
 
+        // DOPPEL.md and `.raum.toml` instructions nobody approved as they
+        // are now: one question per path and content, raised by code
+        // (plan 70 A6).
+        let texts = project_texts(root, cfg);
         let mut fresh = Vec::new();
         let mut cleared = Vec::new();
         self.mutate(slug, |ledger, now| {
+            approval::sync_questions(ledger, &texts, now);
             (fresh, cleared) = reconcile_report(ledger, &report, now);
             // A card from outside text closes when what it came from ended:
             // by code, never by a look (plan 70 §3.2).
@@ -3996,19 +4002,21 @@ impl DoppelService {
             .model_for(harness)
             .cloned()
             .or_else(|| default_observer_model(harness));
+        // DOPPEL.md and `.raum.toml` instructions reach the look only as the
+        // developer approved them (plan 70 A6); the rest is outside text.
+        let texts = TextsFor::new(&ledger, &project_texts(&project.root_path, &cfg));
         // The outside run (plan 70 §3.2): no tools, the same cheap model,
         // shown only the reports written outside the project, the cards
-        // they raised and the developer's own instructions. Unapproved
-        // DOPPEL.md and `.raum.toml` instructions stay with the look until
-        // the developer can approve them (A6).
+        // they raised, the developer's own instructions, and DOPPEL.md and
+        // `.raum.toml` instructions nobody approved.
         let outside = if outside_may {
             let prompt = build_outside_prompt(&OutsideContext {
                 project_name: &project.name,
                 ledger: &ledger,
                 entries: &outside_journal,
                 global_instructions: &cfg.instructions,
-                playbook: "",
-                repo_instructions: &[],
+                playbook: &texts.outside_playbook,
+                repo_instructions: &texts.outside_instructions,
                 now_ms: now_ms(),
             });
             let scratch = self.run_dir(slug);
@@ -4052,7 +4060,6 @@ impl DoppelService {
         let strong_left = runs_today(&ledger, true) < cfg.daily_strong_cap as usize;
         let git = git_facts(&root);
         let root_str = root.to_string_lossy();
-        let playbook = read_playbook(&root);
         let look_at = now_ms();
         // Every look is told where the project stands.
         let situation = ledger.situation.prompt_lines(
@@ -4076,7 +4083,7 @@ impl DoppelService {
             max_open: cfg.max_open as usize,
             can_read_repo: harness_for(harness).is_some_and(|h| h.capabilities().reads_repo),
             global_instructions: &cfg.instructions,
-            repo_instructions: &cfg.repo_instructions,
+            repo_instructions: &texts.instructions,
             // A background look still knows what the developer said to
             // doppel lately — a wish that never became a standing
             // instruction must not be forgotten one look later.
@@ -4089,7 +4096,8 @@ impl DoppelService {
                 .map(Capability::key)
                 .collect::<Vec<_>>(),
             now_ms: now_ms(),
-            playbook: &playbook,
+            playbook: &texts.playbook,
+            texts_approved: true,
             selection: selection.as_ref(),
             situation: &situation,
             understanding: &understanding,
@@ -4132,10 +4140,10 @@ impl DoppelService {
             understood: ledger.understanding.ready(),
             selection,
             // Decided where the prompt was rendered (plan 70 §3.2): outside
-            // reports are not in it, so only what still is (DOPPEL.md and
-            // `.raum.toml` instructions nobody approved) makes it outside.
-            // A live card from outside text no longer does: the look sees
-            // it only as its id and sources.
+            // reports are not in it, and DOPPEL.md and `.raum.toml`
+            // instructions only as the developer approved them (A6). A live
+            // card from outside text no longer makes it outside either: the
+            // look sees it only as its id and sources.
             outside_input: request.authority.outside,
             research: cfg.research,
             fix: cfg.fix,
@@ -4312,7 +4320,9 @@ impl DoppelService {
                     .ok_or(RunSkip::NothingNew)?;
                 let mut brief = build_research_prompt(&project.name, &root_str, item);
                 brief.push_str(&raum_core::doppel::lessons_section(&ledger));
-                brief.push_str(&raum_core::doppel::playbook_section(&read_playbook(&root)));
+                brief.push_str(&raum_core::doppel::playbook_section(&approved_playbook(
+                    &root, &ledger,
+                )));
                 brief
             }
             Research::Explore(duty_id) => {
@@ -4333,7 +4343,9 @@ impl DoppelService {
                     root: root_str.to_string(),
                     commitments: evolve::commitment_lines(&ledger.situation, now, offset_min),
                     memory: raum_core::doppel::explore_memory(&ledger),
-                    playbook: raum_core::doppel::playbook_section(&read_playbook(&root)),
+                    playbook: raum_core::doppel::playbook_section(&approved_playbook(
+                        &root, &ledger,
+                    )),
                     offset_min,
                     files: BTreeMap::new(),
                 };
@@ -5408,7 +5420,7 @@ fn settle_locations(store: &ConfigStore, e: &MessageEffect) -> Settled {
 }
 
 /// The project's display name, or its slug when it cannot be read.
-fn project_name(config: &Mutex<ConfigStore>, slug: &str) -> String {
+pub(super) fn project_name(config: &Mutex<ConfigStore>, slug: &str) -> String {
     config
         .lock()
         .ok()
@@ -5910,9 +5922,10 @@ pub(super) fn file_lines(root: &Path, rel: &str) -> Option<usize> {
     Some(String::from_utf8_lossy(&text).lines().count().max(1))
 }
 
-/// The project's `DOPPEL.md` (root, then `.raum/`), or nothing. Redacted:
-/// it is committed prose, and goes into every prompt.
-pub(super) fn read_playbook(root: &Path) -> String {
+/// The project's `DOPPEL.md` (root, then `.raum/`) as read now, with the
+/// path it was found at, or nothing. Its text is redacted (it is committed
+/// prose); its blob is over the bytes as read (plan 70 A6).
+pub(super) fn playbook_text(root: &Path) -> Option<ProjectText> {
     use raum_core::doppel::{PLAYBOOK_FILE, hydrate::read_project_file};
 
     [
@@ -5922,10 +5935,54 @@ pub(super) fn read_playbook(root: &Path) -> String {
     .iter()
     .find_map(|path| {
         let bytes = read_project_file(root, path)?;
-        String::from_utf8(bytes).ok()
+        ProjectText::playbook(&path.to_string_lossy(), &bytes)
     })
-    .map(|text| redact_text(&text))
-    .unwrap_or_default()
+}
+
+/// The project texts that steer doppel (plan 70 A6): its `DOPPEL.md` and
+/// the instructions of its committed `.raum.toml`, as read now.
+pub(super) fn project_texts(root: &Path, cfg: &DoppelConfig) -> Vec<ProjectText> {
+    playbook_text(root)
+        .into_iter()
+        .chain(ProjectText::repo_instructions(&cfg.repo_instructions))
+        .collect()
+}
+
+/// [`project_texts`] split for prompts: what the developer approved (the
+/// look, a chat answer, a run that may start work) and the rest (only the
+/// outside run).
+#[derive(Debug, Default)]
+pub(super) struct TextsFor {
+    pub(super) playbook: String,
+    pub(super) instructions: Vec<String>,
+    pub(super) outside_playbook: String,
+    pub(super) outside_instructions: Vec<String>,
+}
+
+impl TextsFor {
+    pub(super) fn new(ledger: &Ledger, texts: &[ProjectText]) -> Self {
+        let mut out = Self::default();
+        for text in texts {
+            let approved = approval::is_approved(ledger, text);
+            match (text.path == approval::REPO_INSTRUCTIONS_PATH, approved) {
+                (true, true) => out.instructions = text.lines(),
+                (true, false) => out.outside_instructions = text.lines(),
+                (false, true) => out.playbook.clone_from(&text.text),
+                (false, false) => out.outside_playbook.clone_from(&text.text),
+            }
+        }
+        out
+    }
+}
+
+/// The project's `DOPPEL.md` when the developer approved it as it is now,
+/// else nothing: for a run that may lead to work (an investigation, an
+/// exploration), which never reads outside text (plan 70 A6).
+pub(super) fn approved_playbook(root: &Path, ledger: &Ledger) -> String {
+    playbook_text(root)
+        .filter(|t| approval::is_approved(ledger, t))
+        .map(|t| t.text)
+        .unwrap_or_default()
 }
 
 /// One line for the thread about what happened to a fix's pull request.
@@ -6654,12 +6711,15 @@ mod tests {
         fs::write(elsewhere.path().join(filename), "unrelated notes").unwrap();
         symlink(elsewhere.path().join(filename), root.join(filename)).unwrap();
         symlink(elsewhere.path(), root.join(".raum")).unwrap();
-        assert_eq!(read_playbook(root), "");
+        assert_eq!(playbook_text(root), None);
 
         fs::remove_file(root.join(".raum")).unwrap();
         fs::create_dir(root.join(".raum")).unwrap();
         fs::write(root.join(".raum").join(filename), "project notes").unwrap();
-        assert_eq!(read_playbook(root), "project notes");
+        let found = playbook_text(root).unwrap();
+        assert_eq!(found.path, ".raum/DOPPEL.md");
+        assert_eq!(found.text, "project notes");
+        assert_eq!(found.blob, approval::blob_of(b"project notes"));
     }
 
     #[test]
@@ -7890,6 +7950,7 @@ mod tests {
                 on_its_own: &[],
                 now_ms: now_ms(),
                 playbook: "",
+                texts_approved: false,
                 selection: None,
                 situation: &[],
                 understanding: &[],
@@ -8090,6 +8151,7 @@ mod tests {
                 on_its_own: &[],
                 now_ms: now_ms(),
                 playbook: "",
+                texts_approved: false,
                 selection: None,
                 situation: &[],
                 understanding: &[],

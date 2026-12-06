@@ -613,6 +613,9 @@ export interface DoppelView {
   /** A line the developer keeps telling their agents, proposed for the
    *  project's instruction file (Allow / Not this one). */
   conventionQuestion?: DoppelConventionQuestion;
+  /** A DOPPEL.md or `.raum.toml` instructions nobody approved as they are
+   *  now, one per path (Allow / Not this one; plan 70 A6). */
+  textApprovals?: DoppelTextApproval[];
   /** What the shown messages changed, for their receipts and questions. */
   effects: DoppelEffect[];
   /** What doppel follows here, live (plan 40). */
@@ -797,6 +800,30 @@ export async function answerDoppelConvention(
   allow: boolean,
 ): Promise<string> {
   return invoke<string>("doppel_convention_answer", { projectSlug, conventionId, allow });
+}
+
+/** doppel asks whether it may follow a DOPPEL.md or `.raum.toml`
+ *  instructions as they are now (plan 70 A6). The text is code-made;
+ *  `preview` is what "Show the file" expands (redacted, at most 6000
+ *  characters). */
+export interface DoppelTextApproval {
+  path: string;
+  blob: string;
+  text: string;
+  preview: string;
+  askedMs: number;
+}
+
+/** The user's Allow or Not this one under a text approval. Only a click
+ *  calls it. Resolves to the sentence to show; rejects when the file
+ *  changed again since (doppel then asks about the new version). */
+export async function answerDoppelTextApproval(
+  projectSlug: string,
+  path: string,
+  blob: string,
+  allow: boolean,
+): Promise<string> {
+  return invoke<string>("doppel_text_approve", { projectSlug, path, blob, allow });
 }
 
 /** doppel's one open question about a project (Yes or No in the chat). */
@@ -3012,6 +3039,7 @@ function onlyCard(view: DoppelView): DoppelItem | undefined {
     (view.checkQuestion ? 1 : 0) +
     (view.recipeQuestion ? 1 : 0) +
     (view.conventionQuestion ? 1 : 0) +
+    (view.textApprovals?.length ?? 0) +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
   return open.length === 1 && asks === 0 ? open[0] : undefined;
@@ -3425,6 +3453,7 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | { kind: "checks"; question: DoppelCheckQuestion }
   | { kind: "recipe_question"; question: DoppelRecipeQuestion }
   | { kind: "convention"; question: DoppelConventionQuestion }
+  | { kind: "text_approval"; approval: DoppelTextApproval }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
   | { kind: "situation_question"; question: DoppelSituationQuestion }
@@ -3543,6 +3572,18 @@ export function doppelTimeline(
         atMs: checks.askedMs,
         slug,
         question: checks,
+      });
+    }
+    // Whether doppel may follow a project's DOPPEL.md or `.raum.toml`
+    // instructions as they are now: it blocks nothing, but nothing those
+    // texts say starts work until it is answered.
+    for (const approval of view.textApprovals ?? []) {
+      asks.push({
+        kind: "text_approval",
+        key: `${slug}:t:${approval.path}`,
+        atMs: Number.MAX_SAFE_INTEGER,
+        slug,
+        approval,
       });
     }
     for (const offer of view.permissionOffers) {

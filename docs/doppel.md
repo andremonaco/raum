@@ -1202,13 +1202,20 @@ everyone who opens the project in raum.
 - Do not suggest frontend refactors; the UI is being rewritten.
 ```
 
-Every look, investigation and exploration is shown the file (the first 6 000
-characters) after its standing instructions and lessons. It cannot grant
-doppel anything: what doppel may do on its own stays in your settings. The
-file counts as outside input, like an issue or a pull request: a look that
-read it starts no fix on its own. Instructions come only from your own
-messages, and what you say in reply to a card raised from outside text
-waits for your click.
+Once you approved it, every look, investigation, exploration and chat
+answer is shown the file (the first 6 000 characters) after its standing
+instructions and lessons. It cannot grant doppel anything: what doppel may
+do on its own stays in your settings. When the file changes, doppel asks you
+once whether to follow it as it is now. Until you say yes, it counts as
+outside input: only the run that reads outside text sees it, and nothing it
+says starts work on its own. Who committed the change does not matter. The
+question sits at the end of the chat with *Allow* and *Not this one*; its
+**⋯** menu shows the file. If the file changed again before you answer,
+doppel says so and asks about the new version. *Not this one* is not asked
+again until the file changes. The instructions in `[doppel]` of a committed
+`.raum.toml` are asked about and treated the same way. Instructions come
+only from your own messages, and what you say in reply to a card raised
+from outside text waits for your click.
 Settings, watches and routines a project wants to share go in `[doppel]` of
 its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
@@ -1756,9 +1763,10 @@ issue is closed, the pull request merged), when it gets old, when its fix
 merges, or when you close it. Anyone can write that text, and it must not
 become a coding agent's instructions without you. Facts doppel learned from
 outside text, or kept before it recorded where a fact came from, are not
-shown to a look either. DOPPEL.md and instructions committed in `.raum.toml`
-still reach the look; a look that read them starts nothing on its own, and
-probes it proposes wait for your click even with probes set to *on its own*.
+shown to a look either. A `DOPPEL.md` and instructions committed in
+`.raum.toml` reach the look only as you approved them (see
+[DOPPEL.md](#doppelmd)); until then only the run that reads outside text
+sees them.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
@@ -1905,7 +1913,8 @@ muted                 = ["issues", "custom.staging-health"]     # added to the g
 What a committed `.raum.toml` may do: switch doppel off or pause it, lower
 `research`, `fix`, `observe` and `auto_merge_dependabot`, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
-`ideas_days` longer (or `0`), add instructions and mutes, and declare
+`ideas_days` longer (or `0`), add instructions (which doppel follows only
+as you approved them, see [DOPPEL.md](#doppelmd)) and mutes, and declare
 watches and routines (which wait for your consent). It cannot raise any of
 them above what your own files say, and it cannot pick harnesses or models
 (`harness`, `[doppel.<harness>]`, `[doppel.strong]`) — those spend your

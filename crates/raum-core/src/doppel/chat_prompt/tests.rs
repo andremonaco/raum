@@ -468,6 +468,7 @@ fn base(ledger: &Ledger) -> ObserverContext<'_> {
         on_its_own: &[],
         now_ms: NOW,
         playbook: "",
+        texts_approved: false,
         selection: None,
         situation: &[],
         understanding: &[],

@@ -2195,6 +2195,59 @@ describe("<DoppelChat> where a project stands", () => {
     );
   });
 
+  it("a text approval is a question with Allow and Not this one", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown, args: unknown) =>
+      cmd === "doppel_text_approve"
+        ? (args as { allow: boolean }).allow
+          ? "doppel follows DOPPEL.md as it is now, and asks again when it changes."
+          : Promise.reject("It changed again; doppel will ask about the new version.")
+        : null,
+    );
+    const approval = {
+      path: "DOPPEL.md",
+      blob: "ab12",
+      text: "DOPPEL.md in Shop has changed since you last said doppel may follow it. Should doppel follow it as it is now? Until you say yes, nothing it says starts work on its own.",
+      preview: "Watch the nightly export.",
+      askedMs: 50,
+    };
+    chat(
+      view({
+        thread: [message({ seq: 1, atMs: 10 }), message({ seq: 2, atMs: 90 })],
+        textApprovals: [approval],
+      }),
+    );
+    // Asked at the end, like every question that waits on the user.
+    expect(rowKinds()).toEqual(["message", "message", "text_approval"]);
+    const asked = screen.getByTestId("doppel-text-approval");
+    expect(asked.textContent).toContain(approval.text);
+    const buttons = within(within(asked).getByTestId("doppel-choices")).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual(["Allow", "Not this one"]);
+    // The file is behind the ⋯ menu.
+    expect(within(asked).queryByTestId("doppel-text-preview")).toBeNull();
+    await choose(screen.getByLabelText(`Actions for: ${approval.text}`), "Show the file");
+    expect(within(asked).getByTestId("doppel-text-preview").textContent).toBe(
+      "Watch the nightly export.",
+    );
+    expect(called("doppel_text_approve")).toEqual([]);
+    await fireEvent.click(buttons[0]!);
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "doppel follows DOPPEL.md as it is now",
+      ),
+    );
+    await waitFor(() => expect((buttons[1] as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(buttons[1]!);
+    expect(called("doppel_text_approve")).toEqual([
+      { projectSlug: "p", path: "DOPPEL.md", blob: "ab12", allow: true },
+      { projectSlug: "p", path: "DOPPEL.md", blob: "ab12", allow: false },
+    ]);
+    // A file that changed again is refused with the reason.
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain("It changed again"),
+    );
+  });
+
   it("Why this shows item.because", async () => {
     chat(
       view({

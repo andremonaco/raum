@@ -303,6 +303,7 @@ fn look_prompt(project: &Project, selection: Option<&Selection>) -> String {
         on_its_own: &[],
         now_ms: NOW,
         playbook: "",
+        texts_approved: false,
         selection,
         situation: &stands,
         understanding: &[],

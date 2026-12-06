@@ -30,6 +30,7 @@ fn ctx<'a>(
         on_its_own: &[],
         now_ms: 3 * 60 * 60 * 1000,
         playbook: "",
+        texts_approved: false,
         selection: None,
         situation: &[],
         understanding: &[],

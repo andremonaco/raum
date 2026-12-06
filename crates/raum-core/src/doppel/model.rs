@@ -939,6 +939,19 @@ pub struct Ledger {
     /// `learning::MAX_CONVENTIONS`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conventions: Vec<Convention>,
+    /// The exact content of a `DOPPEL.md` or of `.raum.toml`'s instructions
+    /// the developer said doppel may follow, one per path (plan 70 A6,
+    /// `doppel::approval`). Only text whose blob is here is project text.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approved_texts: Vec<ApprovedText>,
+    /// The content the developer said no to, one per path: not asked about
+    /// again until it changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub declined_texts: Vec<ApprovedText>,
+    /// The open questions whether doppel may follow such a text as it is
+    /// now, one per path, raised by code only (`approval::sync_questions`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub text_questions: Vec<TextQuestion>,
     /// When the weekly message on what doppel picked up was last posted.
     pub last_weekly_ms: u64,
     /// When the first one was (what the counts of undone changes start
@@ -1090,6 +1103,35 @@ pub enum ConventionState {
     /// Merged, then taken out of the file again.
     Reverted,
     Failed,
+}
+
+/// One exact content of a project text that steers doppel (`DOPPEL.md`, or
+/// the instructions in `.raum.toml`), and when the developer answered for
+/// it (plan 70 A6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ApprovedText {
+    /// Relative to the project root: `DOPPEL.md`, `.raum/DOPPEL.md` or
+    /// `.raum.toml`.
+    pub path: String,
+    /// `doppel::approval::blob_of` the content as read.
+    pub blob: String,
+    pub at_ms: u64,
+}
+
+/// doppel's question whether it may follow a project text as it is now
+/// (plan 70 A6). Raised by code when it sees content nobody approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TextQuestion {
+    pub path: String,
+    pub blob: String,
+    /// What "Show the file" expands: the text, redacted, at most
+    /// `approval::PREVIEW_CHARS`.
+    pub preview: String,
+    pub asked_ms: u64,
+    /// An earlier content of this path was approved.
+    pub changed: bool,
 }
 
 /// A line the developer keeps telling their agents, proposed for the

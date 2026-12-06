@@ -72,6 +72,7 @@ fn ctx<'a>(
         on_its_own: &[],
         now_ms: 1_000,
         playbook,
+        texts_approved: false,
         selection: None,
         situation: &[],
         understanding: &[],
@@ -354,6 +355,35 @@ fn untrusted_playbook_sets_authority() {
     // Nothing outside: nothing to say.
     let look = build_look(&ctx(&ledger, &[], &[], ""));
     assert_eq!(look.authority, RunAuthority::default());
+}
+
+/// Plan 70 A6: what the developer approved as it is is project text. The
+/// look shows it and stays the look that may start work.
+#[test]
+fn an_approved_playbook_and_instructions_leave_the_look_inside() {
+    let ledger = Ledger::default();
+    let instructions = ["Always open a PR".to_string()];
+    let mut c = ctx(&ledger, &[], &[], "Watch the queue depth.");
+    c.repo_instructions = &instructions;
+    c.texts_approved = true;
+    let look = build_look(&c);
+    assert_eq!(look.authority, RunAuthority::default());
+    assert!(
+        look.prompt.contains("Watch the queue depth."),
+        "{}",
+        look.prompt
+    );
+    assert!(
+        look.prompt
+            .contains("# Committed repository guidance (the developer approved it as it is)\n"),
+        "{}",
+        look.prompt
+    );
+    assert!(
+        look.prompt.contains("- Always open a PR"),
+        "{}",
+        look.prompt
+    );
 }
 
 #[test]

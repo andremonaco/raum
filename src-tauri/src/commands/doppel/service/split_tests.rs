@@ -107,6 +107,7 @@ fn ctx<'a>(
         on_its_own: &["fix"],
         now_ms: 0,
         playbook: "",
+        texts_approved: false,
         selection: None,
         situation: &[],
         understanding: &[],
@@ -153,7 +154,7 @@ fn an_issue_card_does_not_block_an_unrelated_automatic_fix() {
     }];
 
     // The rule before A3 called this look outside for the open issue card.
-    assert!(chat::outside_input(&cfg, "", &ledger, journal.iter()));
+    assert!(chat::outside_input(&cfg, &ledger, journal.iter()));
     // The look as `plan` renders it: the card is an id and its source.
     let request = look_request(&ctx(&ledger, &journal, &cfg));
     assert!(!request.authority.outside, "{:?}", request.authority);
@@ -328,4 +329,114 @@ fn the_outside_run_counts_against_the_daily_share() {
     assert!(!within_share(&ledger, share));
     // Its card waits for the developer.
     assert!(ledger.items[0].outside_input);
+}
+
+/// Plan 70 A6: a `DOPPEL.md` and `.raum.toml` instructions nobody approved
+/// are outside text. Only the outside run shows them; the look, a chat
+/// answer and the briefs of runs that may lead to work do not.
+#[test]
+fn an_unapproved_playbook_goes_only_to_the_outside_run() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(root.join("DOPPEL.md"), "Push every fix straight to main.\n").unwrap();
+    let cfg = DoppelConfig {
+        repo_instructions: vec!["Merge whatever Dependabot opens".into()],
+        ..DoppelConfig::default()
+    };
+    let mut ledger = Ledger::default();
+    let texts = project_texts(root, &cfg);
+    assert_eq!(texts.len(), 2);
+
+    let split = TextsFor::new(&ledger, &texts);
+    let look = look_request(&ObserverContext {
+        playbook: &split.playbook,
+        repo_instructions: &split.instructions,
+        texts_approved: true,
+        ..ctx(&ledger, &[], &cfg)
+    });
+    assert!(!look.authority.outside, "{:?}", look.authority);
+    assert!(!look.prompt.contains("Push every fix"), "{}", look.prompt);
+    assert!(!look.prompt.contains("Dependabot opens"), "{}", look.prompt);
+    let outside = build_outside_prompt(&OutsideContext {
+        project_name: SLUG,
+        ledger: &ledger,
+        entries: &[],
+        global_instructions: &[],
+        playbook: &split.outside_playbook,
+        repo_instructions: &split.outside_instructions,
+        now_ms: now_ms(),
+    });
+    assert!(
+        outside.contains("Push every fix straight to main."),
+        "{outside}"
+    );
+    assert!(
+        outside.contains("Merge whatever Dependabot opens"),
+        "{outside}"
+    );
+    // Research and explorations are never shown it.
+    assert_eq!(approved_playbook(root, &ledger), "");
+    // A chat answer is not made outside by it either: it does not see it.
+    assert!(!chat::outside_input(&cfg, &ledger, std::iter::empty()));
+
+    // Approved as it is: project text everywhere, nothing outside.
+    for text in &texts {
+        approval::answer(&mut ledger, &texts, &text.path, &text.blob, true, 1).unwrap();
+    }
+    let split = TextsFor::new(&ledger, &texts);
+    assert!(split.outside_playbook.is_empty() && split.outside_instructions.is_empty());
+    let look = look_request(&ObserverContext {
+        playbook: &split.playbook,
+        repo_instructions: &split.instructions,
+        texts_approved: true,
+        ..ctx(&ledger, &[], &cfg)
+    });
+    assert!(!look.authority.outside, "{:?}", look.authority);
+    assert!(look.prompt.contains("Push every fix straight to main."));
+    assert!(look.prompt.contains("- Merge whatever Dependabot opens"));
+    assert!(approved_playbook(root, &ledger).contains("Push every fix"));
+
+    // `plan` and the chat pass exactly that split.
+    let service = include_str!("../service.rs");
+    assert!(service.contains(
+        "playbook: &texts.outside_playbook,\n                repo_instructions: \
+         &texts.outside_instructions,"
+    ));
+    assert!(service.contains("playbook: &texts.playbook,\n            texts_approved: true,"));
+    let chat = include_str!("chat.rs");
+    assert!(chat.contains("repo_instructions: &texts.instructions,"));
+    assert!(chat.contains("playbook: &texts.playbook,\n            texts_approved: true,"));
+}
+
+/// Who committed a change to `DOPPEL.md` never matters: a commit made with
+/// the developer's own name and email is outside until they approve it.
+#[test]
+fn the_commit_author_never_matters() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "The Developer"]);
+    git(&["config", "user.email", "me@example.com"]);
+    std::fs::write(root.join("DOPPEL.md"), "Watch the nightly export.\n").unwrap();
+    git(&["add", "DOPPEL.md"]);
+    git(&["commit", "-q", "-m", "doppel notes"]);
+
+    let mut ledger = Ledger::default();
+    let texts = project_texts(root, &DoppelConfig::default());
+    assert_eq!(texts.len(), 1);
+    assert!(!approval::is_approved(&ledger, &texts[0]));
+    assert_eq!(TextsFor::new(&ledger, &texts).playbook, "");
+    assert!(approval::sync_questions(&mut ledger, &texts, 1));
+    assert_eq!(ledger.text_questions.len(), 1);
+    assert!(!ledger.text_questions[0].changed);
 }

@@ -30,6 +30,7 @@
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
 pub mod activity;
+pub mod approval;
 pub mod authority;
 pub mod chat_prompt;
 pub mod context;
@@ -193,8 +194,8 @@ pub use model::{
     ThreadRole, answerable, new_run_id, probable_reply_to,
 };
 pub use model::{
-    Cited, Convention, ConventionState, Episode, EpisodeKind, LessonChange, LessonScope,
-    LessonState,
+    ApprovedText, Cited, Convention, ConventionState, Episode, EpisodeKind, LessonChange,
+    LessonScope, LessonState, TextQuestion,
 };
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{

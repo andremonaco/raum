@@ -41,10 +41,10 @@ use super::{
     EffectState, HashSet, HeadlessMode, HeadlessOutput, Instant, Job, JournalEntry, JournalKind,
     Ledger, LedgerLimits, Manager, MessageEffect, MessageScope, Mutex, ObserverContext,
     RUN_TIMEOUT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome, RunRecord, RunSkip, RunUsage,
-    Runtime, Serialize, ThreadMessage, ThreadRole, TurnFailed, TurnWrite, TurnWritten,
+    Runtime, Serialize, TextsFor, ThreadMessage, ThreadRole, TurnFailed, TurnWrite, TurnWritten,
     active_session, ask_changes, autonomy_label, default_observer_model, effects, emit_changed,
     git_facts, harness_for, headless_spec, instruction_present, new_run_id, now_ms, project_name,
-    read_playbook, redact_text, resolve_observer_harness, runs_on_its_own, runs_today,
+    project_texts, redact_text, resolve_observer_harness, runs_on_its_own, runs_today,
     set_global_rule, short_reason, skip_text, understanding_lines, unrule_target_present, verify,
     warn, watch,
 };
@@ -620,25 +620,22 @@ fn receipt_rows(
     rows
 }
 
-/// Whether a run is shown text written outside the team: the committed
-/// instructions, a `DOPPEL.md`, a report from a watch the developer did not
-/// vouch for (`shown`), or a live card raised from such text.
+/// Whether a chat answer is shown text written outside the team: a report
+/// from a watch the developer did not vouch for (`shown`), or a live card
+/// raised from such text. A `DOPPEL.md` and the committed instructions
+/// reach it only as the developer approved them (plan 70 A6), and then they
+/// are project text.
 pub(super) fn outside_input<'a>(
     cfg: &DoppelConfig,
-    playbook: &str,
     ledger: &Ledger,
     mut shown: impl Iterator<Item = &'a JournalEntry>,
 ) -> bool {
-    !cfg.repo_instructions.is_empty()
-        || !playbook.trim().is_empty()
-        || shown.any(|e| {
-            e.kind == JournalKind::Fact
-                && raum_core::doppel::sources::outside_written(&e.session, cfg)
-        })
-        || ledger
-            .items
-            .iter()
-            .any(|i| i.status.is_live() && i.outside_input)
+    shown.any(|e| {
+        e.kind == JournalKind::Fact && raum_core::doppel::sources::outside_written(&e.session, cfg)
+    }) || ledger
+        .items
+        .iter()
+        .any(|i| i.status.is_live() && i.outside_input)
 }
 
 impl DoppelService {
@@ -1273,7 +1270,7 @@ impl DoppelService {
             .map(active_session)
             .collect();
         let git = git_facts(&root);
-        let playbook = read_playbook(&root);
+        let texts = TextsFor::new(&ledger, &project_texts(&root, &cfg));
         let situation = ledger
             .situation
             .prompt_lines(ledger.work_state(now), now, offset_min);
@@ -1283,8 +1280,7 @@ impl DoppelService {
         let owed = verify::owed(&self.store, slug, true, now);
         let held = held_back(&ledger);
         // What learned mutes hold back is outside text too.
-        let outside =
-            outside_input(&cfg, &playbook, &ledger, std::iter::empty()) || !held.is_empty();
+        let outside = outside_input(&cfg, &ledger, std::iter::empty()) || !held.is_empty();
         let on_its_own: Vec<&str> = Capability::ALL
             .into_iter()
             .filter(|c| c.of(&cfg) == Autonomy::Auto)
@@ -1302,13 +1298,14 @@ impl DoppelService {
             max_open: cfg.max_open as usize,
             can_read_repo: harness_for(harness).is_some_and(|h| h.capabilities().reads_repo),
             global_instructions: &cfg.instructions,
-            repo_instructions: &cfg.repo_instructions,
+            repo_instructions: &texts.instructions,
             thread: &[],
             may_research: cfg.research != Autonomy::Off && strong_left,
             may_fix: cfg.fix != Autonomy::Off,
             on_its_own: &on_its_own,
             now_ms: now,
-            playbook: &playbook,
+            playbook: &texts.playbook,
+            texts_approved: true,
             selection: None,
             situation: &situation,
             understanding: &understanding,

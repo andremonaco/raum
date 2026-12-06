@@ -52,6 +52,10 @@
 //! clipped line in the big journal case). The ingest prompt is unchanged.
 //! `L6` is also the merged state of both lines with lane 2 at V3 (V1 to V3
 //! change no rendered case), and `INGEST_ARM` stays `P6.3` for both.
+//!
+//! A6 (plan 70): a case's DOPPEL.md and `.raum.toml` instructions are
+//! rendered as the developer approved them, so they no longer make a look
+//! outside. The rendered text is the same as `L6`'s.
 
 mod score;
 
@@ -494,8 +498,9 @@ fn render(case: &ReplayCase, root: &Path) -> Rendered {
 
 /// What `DoppelService::plan` sends the outside run, from a case: the
 /// reports written outside the project, the cards they raised, the
-/// developer's own instructions. DOPPEL.md and `.raum.toml` instructions
-/// stay with the look until the developer can approve them (A6).
+/// developer's own instructions. A case's DOPPEL.md and `.raum.toml`
+/// instructions count as approved (plan 70 A6; see `render_look`), so they
+/// are not here.
 fn render_outside(case: &ReplayCase, outside: &[JournalEntry]) -> String {
     build_outside_prompt(&OutsideContext {
         project_name: &case.project,
@@ -555,6 +560,10 @@ fn render_look(
         on_its_own: &on_its_own,
         now_ms: case.now_ms,
         playbook: &case.playbook,
+        // A case's DOPPEL.md and `.raum.toml` instructions are rendered as
+        // the developer approved them (plan 70 A6): the state a project is
+        // in once the first beat asked and they said yes.
+        texts_approved: true,
         // The replay set has no elective case yet: no "# This run".
         selection: None,
         situation: &situation,
@@ -847,7 +856,7 @@ fn apply_answer(
     root: &Path,
 ) -> Applied {
     let mut ops = answer.clone();
-    let outside = outside_input(case, ledger, shown);
+    let outside = outside_input(ledger, shown);
     super::verify::take_verify_ops(&mut ops);
     take_invented_adds(&mut ops, |path| file_lines(root, path));
     let live: Vec<String> = case
@@ -872,14 +881,13 @@ fn apply_answer(
 /// `RunPlan.outside_input` for a case, as `plan` decides it: the look's
 /// prompt carries outside text (`shown`: the entries the arm's prompt
 /// showed, all of them before A3). A live card from outside text no
-/// longer counts: today's look sees it only as its id and sources.
-fn outside_input(case: &ReplayCase, ledger: &Ledger, shown: &[&JournalEntry]) -> bool {
+/// longer counts: today's look sees it only as its id and sources. Nor do
+/// the case's DOPPEL.md and instructions, which count as approved (A6).
+fn outside_input(ledger: &Ledger, shown: &[&JournalEntry]) -> bool {
     let cfg = DoppelConfig::default();
-    !case.repo_instructions.is_empty()
-        || !case.playbook.trim().is_empty()
-        || shown
-            .iter()
-            .any(|e| authority::entry_is_outside(e, ledger, &cfg))
+    shown
+        .iter()
+        .any(|e| authority::entry_is_outside(e, ledger, &cfg))
 }
 
 /// The outside run's answer applied to a copy of the ledger, as production

@@ -167,6 +167,7 @@ fn unjudged_turns_survive_cursor_skip() {
         on_its_own: &[],
         now_ms: 0,
         playbook: "",
+        texts_approved: false,
         selection: None,
         situation: &[],
         understanding: &[],

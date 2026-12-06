@@ -201,6 +201,24 @@ pub struct DoppelView {
     /// this one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub convention_question: Option<ConventionQuestion>,
+    /// A `DOPPEL.md` or `.raum.toml` instructions whose content nobody
+    /// approved yet, one per path (plan 70 A6; shown in the chat with Allow
+    /// and Not this one, and "Show the file" in the ⋯ menu).
+    pub text_approvals: Vec<TextApproval>,
+}
+
+/// doppel's question whether it may follow a project text as it is now
+/// (plan 70 A6).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextApproval {
+    pub path: String,
+    pub blob: String,
+    /// Code-made, exact.
+    pub text: String,
+    /// The text, redacted, at most 6000 characters ("Show the file").
+    pub preview: String,
+    pub asked_ms: u64,
 }
 
 /// doppel's question under a line it proposes for the instruction file
@@ -455,6 +473,22 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
                 cited: learning::cited_views(svc.store(), slug, &c.evidence),
             }
         }),
+        text_approvals: if global.enabled && cfg.enabled {
+            let name = service::project_name(&state.config_store, slug);
+            ledger
+                .text_questions
+                .iter()
+                .map(|q| TextApproval {
+                    path: q.path.clone(),
+                    blob: q.blob.clone(),
+                    text: raum_core::doppel::approval::question_text(q, &name),
+                    preview: q.preview.clone(),
+                    asked_ms: q.asked_ms,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -489,7 +523,12 @@ fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize
         .is_some_and(|q| q.asked_ms > since);
     let proposed = raum_core::doppel::learning::proposed_convention(ledger)
         .is_some_and(|c| c.created_at_ms > since);
-    ledger.unseen_count() + said + usize::from(asked) + usize::from(proposed)
+    let texts = ledger
+        .text_questions
+        .iter()
+        .filter(|q| q.asked_ms > since)
+        .count();
+    ledger.unseen_count() + said + usize::from(asked) + usize::from(proposed) + texts
 }
 
 /// Away for at least this long before a return brief is worth showing.
@@ -1239,6 +1278,66 @@ pub fn doppel_convention_answer<R: Runtime>(
             convention::apply(&app, &svc, &project_slug, &convention.id).await;
         });
     }
+    Ok(said)
+}
+
+/// The developer's Allow or Not this one under doppel's question whether
+/// it may follow a `DOPPEL.md` or `.raum.toml` instructions as they are now
+/// (plan 70 A6). Only ever called from a click; no model output reaches it.
+/// Refused when the content changed since it was asked about. Returns the
+/// sentence the chat shows.
+#[tauri::command(async)]
+pub fn doppel_text_approve<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppHandleState>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    path: String,
+    blob: String,
+    allow: bool,
+) -> Result<String, String> {
+    let root = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|s| s.read_project(&project_slug).ok().flatten())
+        .map(|p| p.root_path)
+        .ok_or_else(|| "That project is gone.".to_string())?;
+    let (cfg, _) = project_doppel_config(&state, &project_slug);
+    let answered = answer_text(&svc, &project_slug, &root, &cfg, &path, &blob, allow);
+    notify(&app, &project_slug);
+    answered
+}
+
+/// [`doppel_text_approve`] against the texts as read from `root` now; the
+/// click is kept as an episode either way it was answered.
+pub(crate) fn answer_text(
+    svc: &DoppelService,
+    slug: &str,
+    root: &std::path::Path,
+    cfg: &DoppelConfig,
+    path: &str,
+    blob: &str,
+    allow: bool,
+) -> Result<String, String> {
+    let current = service::project_texts(root, cfg);
+    let mut answered = None;
+    svc.mutate(slug, |ledger, now| {
+        let result = raum_core::doppel::approval::answer(ledger, &current, path, blob, allow, now);
+        let changed = result.is_ok();
+        answered = Some(result);
+        changed
+    });
+    let said = answered
+        .unwrap_or(Err(raum_core::doppel::approval::CHANGED_AGAIN))
+        .map_err(str::to_string)?;
+    learning::clicked(
+        svc,
+        slug,
+        &format!("T{path}"),
+        &format!("{path} {blob}"),
+        if allow { "allow" } else { "deny" },
+    );
     Ok(said)
 }
 

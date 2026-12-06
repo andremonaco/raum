@@ -100,6 +100,8 @@ import {
   doppelRecipeAnswer,
   type DoppelConventionQuestion,
   answerDoppelConvention,
+  type DoppelTextApproval,
+  answerDoppelTextApproval,
   type DoppelCitedView,
   keepDoppelLesson,
   forgetDoppelLesson,
@@ -937,6 +939,64 @@ const RecipeQuestionBubble: Component<{
 };
 
 /**
+ * doppel asks whether it may follow a project's DOPPEL.md or `.raum.toml`
+ * instructions as they are now (plan 70 A6). Until Allow, nothing they say
+ * starts work on its own. The ⋯ menu shows the file.
+ */
+const TextApprovalBubble: Component<{
+  approval: DoppelTextApproval;
+  view: DoppelView;
+  tail: boolean;
+  projects: readonly ProjectListItem[];
+  onHint: (hint: string | null) => void;
+}> = (p) => {
+  const [shown, setShown] = createSignal(false);
+  const [pending, setPending] = createSignal(false);
+  const answer = (allow: boolean) => {
+    setPending(true);
+    void answerDoppelTextApproval(p.view.projectSlug, p.approval.path, p.approval.blob, allow)
+      .then((said) => p.onHint(said))
+      .catch((e: unknown) => p.onHint(doppelReason(e)))
+      .finally(() => setPending(false));
+  };
+  return (
+    <Bubble
+      side="doppel"
+      tail={p.tail}
+      wide
+      menuLabel={`Actions for: ${p.approval.text}`}
+      menu={() => (
+        <DropdownMenuItem class="text-[13px]" onSelect={() => setShown((v) => !v)}>
+          {shown() ? "Hide the file" : "Show the file"}
+        </DropdownMenuItem>
+      )}
+      choices={
+        <Choices
+          what={p.approval.text}
+          disabled={pending()}
+          choices={[
+            { label: "Allow", run: () => answer(true) },
+            { label: "Not this one", run: () => answer(false) },
+          ]}
+        />
+      }
+    >
+      <p class="whitespace-pre-wrap break-words">
+        <Inline text={p.approval.text} projects={p.projects} />
+      </p>
+      <Show when={shown()}>
+        <pre
+          class="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap break-words text-[12px] text-muted-foreground"
+          data-testid="doppel-text-preview"
+        >
+          {p.approval.preview}
+        </pre>
+      </Show>
+    </Bubble>
+  );
+};
+
+/**
  * A line the developer keeps telling their agents, which doppel asks to
  * write down in the project's instruction file (plan 70 §3.1). Allow is the
  * only way it is written; Not this one declines it for good. The ⋯ menu
@@ -1305,6 +1365,7 @@ export const DoppelChat: Component<{
         r.kind === "situation_question" ||
         r.kind === "recipe_question" ||
         r.kind === "convention" ||
+        r.kind === "text_approval" ||
         owedDuty(r) !== undefined,
     ),
   );
@@ -1323,7 +1384,9 @@ export const DoppelChat: Component<{
                   r.kind === "recipe_question" ||
                   r.kind === "convention"
                 ? r.question.text
-                : "";
+                : r.kind === "text_approval"
+                  ? r.approval.text
+                  : "";
   const itemTitle = (view: DoppelView, id: string | undefined) =>
     id ? [...view.items, ...view.closed].find((i) => i.id === id)?.title : undefined;
 
@@ -1440,6 +1503,7 @@ export const DoppelChat: Component<{
       case "situation_question":
       case "recipe_question":
       case "convention":
+      case "text_approval":
         return { card: true };
       case "message":
         return owedDuty(row) ? { card: true } : {};
@@ -2157,6 +2221,23 @@ export const DoppelChat: Component<{
                         tail={row().tail}
                         projects={projects()}
                         now={now()}
+                        onHint={setHint}
+                      />
+                    </div>
+                  )}
+                </Show>
+              )}
+            </Match>
+            <Match when={as("text_approval")}>
+              {(r) => (
+                <Show when={src()}>
+                  {(s) => (
+                    <div data-testid="doppel-text-approval" data-path={r().approval.path}>
+                      <TextApprovalBubble
+                        approval={r().approval}
+                        view={s().view}
+                        tail={row().tail}
+                        projects={projects()}
                         onHint={setHint}
                       />
                     </div>

@@ -22,7 +22,7 @@ use raum_core::doppel::{
 use tauri::{AppHandle, Runtime};
 use tracing::{debug, warn};
 
-use super::super::service::{DoppelService, Research, now_ms, read_playbook, skip_text};
+use super::super::service::{DoppelService, Research, approved_playbook, now_ms, skip_text};
 use super::super::watch;
 
 /// `ideas` is switched off, by the developer or learned: what also stops
@@ -121,7 +121,7 @@ pub(super) fn material(svc: &DoppelService, slug: &str, root: &Path) -> Material
         root: root.to_string_lossy().into_owned(),
         commitments: evolve::commitment_lines(&ledger.situation, now, offset_min),
         memory: raum_core::doppel::explore_memory(&ledger),
-        playbook: raum_core::doppel::playbook_section(&read_playbook(root)),
+        playbook: raum_core::doppel::playbook_section(&approved_playbook(root, &ledger)),
         offset_min,
         files: BTreeMap::new(),
     }))

@@ -25,6 +25,7 @@ fn ctx<'a>(ledger: &'a Ledger, journal: &'a [JournalEntry]) -> ObserverContext<'
         on_its_own: &[],
         now_ms: 0,
         playbook: "",
+        texts_approved: false,
         selection: None,
         situation: &[],
         understanding: &[],
