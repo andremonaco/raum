@@ -46,6 +46,8 @@ struct TestEnv {
     hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     /// Fixes started on their own: `(slug, item id)`.
     auto_fixes: Arc<Mutex<Vec<(String, String)>>>,
+    /// Investigations started on their own: `(slug, item id)`.
+    auto_research: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl StepEnv for TestEnv {
@@ -61,6 +63,13 @@ impl StepEnv for TestEnv {
 
     fn auto_fix(&self, slug: &str, item_id: &str) {
         self.auto_fixes
+            .lock()
+            .unwrap()
+            .push((slug.to_string(), item_id.to_string()));
+    }
+
+    fn auto_research(&self, slug: &str, item_id: &str) {
+        self.auto_research
             .lock()
             .unwrap()
             .push((slug.to_string(), item_id.to_string()));
@@ -185,6 +194,7 @@ impl Fixture {
             answers: Arc::default(),
             hold: Arc::default(),
             auto_fixes: Arc::default(),
+            auto_research: Arc::default(),
         };
         Self {
             _dir: dir,
@@ -731,10 +741,102 @@ fn a_fix_from_maintain_may_start_on_its_own_only_where_fixes_are_auto() {
         } else {
             assert!(started.is_empty(), "{fix:?}");
         }
-        // No investigation starts on its own, even with research on auto:
-        // the one run is the step.
+        // No place was confirmed (the project has no src/config.rs) and
+        // research is on auto: one investigation starts on its own (plan 60
+        // P6.3), on top of what the fix does. Its run is recorded when it
+        // ends; the one run so far is the step.
+        assert_eq!(
+            *fx.env.auto_research.lock().unwrap(),
+            [("a".to_string(), card.id.clone())],
+            "{fix:?}"
+        );
         assert_eq!(ledger.runs.len(), 1);
     }
+}
+
+/// Plan 60 P6.3 with plan 70 A7: where the step said `fix` with no place
+/// code could confirm and research may start on its own, maintain starts
+/// one investigation of its own per head, through the research run doppel
+/// starts on its own (no web on any harness). A confirmed place, research
+/// that waits for a click, or a project without its first overview start
+/// none.
+#[test]
+fn an_investigation_started_on_its_own_has_no_web() {
+    use raum_core::config::Autonomy;
+    let started = |fx: &Fixture| fx.env.auto_research.lock().unwrap().len();
+    // Once per head.
+    let fx = Fixture::with(&["a"]);
+    let duty = red_major(&fx, Autonomy::Ask);
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &duty.id, None)).unwrap();
+    assert_eq!(started(&fx), 1);
+    let after = fx.duty("a", &duty.id);
+    assert_eq!(
+        maintain::MaintainDetail::of(&after).investigated_sha,
+        "a".repeat(40)
+    );
+    assert!(!maintain::wants_investigation(&after, Autonomy::Auto));
+    super::maintain::after_fix_answer(
+        &fx.svc,
+        &fx.env,
+        "a",
+        &after,
+        &Material::None,
+        &DoppelConfig {
+            research: Autonomy::Auto,
+            ..DoppelConfig::default()
+        },
+        false,
+    );
+    assert_eq!(started(&fx), 1, "a second step on the same head");
+
+    // Research waits for a click: none.
+    let fx = Fixture::with(&["a"]);
+    let duty = red_major(&fx, Autonomy::Ask);
+    {
+        let config = fx.env.state.config_store.lock().unwrap();
+        let mut cfg = config.read_config().unwrap();
+        cfg.doppel.research = Autonomy::Ask;
+        config.write_config(&cfg).unwrap();
+    }
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &duty.id, None)).unwrap();
+    assert_eq!(started(&fx), 0);
+
+    // A place the code confirmed: none.
+    let fx = Fixture::with(&["a"]);
+    let duty = red_major(&fx, Autonomy::Ask);
+    let root = fx
+        .env
+        .state
+        .config_store
+        .lock()
+        .unwrap()
+        .read_project("a")
+        .unwrap()
+        .unwrap()
+        .root_path;
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/config.rs"), "x\n".repeat(50)).unwrap();
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &duty.id, None)).unwrap();
+    let after = fx.duty("a", &duty.id);
+    let decision = maintain::MaintainDetail::of(&after).decision.unwrap();
+    assert_eq!(decision.places, ["src/config.rs:40"]);
+    assert_eq!(started(&fx), 0);
+
+    // Before the project's first overview: none.
+    let fx = Fixture::with(&["a"]);
+    fx.svc.mutate("a", |ledger, _| {
+        ledger.understanding.overview.shown_ms = 0;
+        true
+    });
+    let duty = red_major(&fx, Autonomy::Ask);
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &duty.id, None)).unwrap();
+    assert_eq!(started(&fx), 0);
+
+    // What production starts is the research run doppel starts on its own,
+    // which has no web tool on any harness
+    // (`automatic_research_has_no_web_tools_on_any_harness`).
+    let work = include_str!("work.rs");
+    assert!(work.contains(".research(&app, &slug, Research::Item(item), false)"));
 }
 
 #[test]

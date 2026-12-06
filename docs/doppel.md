@@ -1276,8 +1276,12 @@ an advisory or a log line, and suggests one of merge, fix (with the
 places), rerun, rebase, hold or decline. Its ⋯ menu offers Investigate,
 Fix in a worktree, Hold, Already done and Not needed. A fix it suggests
 becomes a card whose prompt names the Dependabot branch; it starts on its
-own only where fixes may (see [What it may do on its own](#what-it-may-do-on-its-own)),
-and an investigation only on your click. It moves on by itself when the
+own only where fixes may (see [What it may do on its own](#what-it-may-do-on-its-own)).
+When the run suggests a fix but raum could confirm no place in the project
+for it, and investigations may start on their own (`research = "auto"`),
+doppel starts one investigation of its own for that head of the pull
+request, without the web; otherwise an investigation runs only on your
+click. It moves on by itself when the
 pull request gets a new head or is replaced by a newer one (it looks
 again), when it is merged (done, or waiting for GitHub to close the
 alert), when it is closed, and when the alert is fixed or dismissed (with
@@ -2017,7 +2021,6 @@ ledger that no longer parses is moved to the `quarantine` table.
   on your clipboard for you to post.
 - A cleanup pull request never starts on its own: Open a cleanup PR is
   always your click.
-- A dependency update is investigated only on your click.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.
 
 ## Code

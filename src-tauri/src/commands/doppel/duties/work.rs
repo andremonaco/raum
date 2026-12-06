@@ -31,7 +31,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
 use super::super::service::{
-    ActivityGuard, DoppelService, file_lines, now_ms, resolve_observer_harness,
+    ActivityGuard, DoppelService, Research, file_lines, now_ms, resolve_observer_harness,
     resolve_strong_harness, run_prices, runs_today, skip_text,
 };
 use crate::state::AppHandleState;
@@ -62,6 +62,10 @@ pub(in super::super) trait StepEnv: Clone + Send + Sync + 'static {
     ) -> Option<AgentKind>;
     /// A step asked for a fix that may start on its own: start it.
     fn auto_fix(&self, slug: &str, item_id: &str);
+    /// A step asked for a fix with no place code could confirm: start the
+    /// read-only investigation of `item_id` doppel may start on its own
+    /// (no web, plan 70 A7; its own gates in `plan_research`).
+    fn auto_research(&self, slug: &str, item_id: &str);
     /// What the step is shown besides its duty, read by code first.
     fn material(
         &self,
@@ -143,6 +147,16 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
 
     fn auto_fix(&self, slug: &str, item_id: &str) {
         super::super::dispatch::spawn_auto_fix(&self.app, slug, item_id);
+    }
+
+    fn auto_research(&self, slug: &str, item_id: &str) {
+        let svc = self.app.state::<DoppelService>().inner().clone();
+        let (app, slug, item) = (self.app.clone(), slug.to_string(), item_id.to_string());
+        tauri::async_runtime::spawn(async move {
+            if let Err(skip) = svc.research(&app, &slug, Research::Item(item), false).await {
+                debug!(?skip, project = %slug, "doppel: an update's investigation did not start");
+            }
+        });
     }
 
     fn material(

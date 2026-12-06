@@ -26,6 +26,7 @@ use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
     NewDuty, Tell, one_line, work_title,
 };
+use crate::config::Autonomy;
 use crate::doppel::WATCH_SECURITY_ALERTS;
 use crate::doppel::logs::LogDigest;
 use crate::doppel::origin::Origin;
@@ -416,6 +417,10 @@ pub struct MaintainDetail {
     pub held_on: String,
     pub decision: Option<MaintainDecision>,
     pub decided_ms: u64,
+    /// The head an investigation doppel started on its own was for (plan
+    /// 60 P6.3): at most one per head.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub investigated_sha: String,
 }
 
 impl MaintainDetail {
@@ -1067,6 +1072,30 @@ pub fn wants_fix(duty: &Duty) -> bool {
         && duty.step == STEP_PROPOSED
         && d.decision
             .is_some_and(|dec| dec.kind == "fix" && dec.sha == d.head_sha)
+}
+
+/// The step said `fix` but code confirmed no place in the project for it,
+/// and investigations may start on their own here (plan 60 P6.3): one
+/// read-only investigation, without the web (plan 70 A7), once per head.
+#[must_use]
+pub fn wants_investigation(duty: &Duty, research: Autonomy) -> bool {
+    let d = MaintainDetail::of(duty);
+    research == Autonomy::Auto
+        && wants_fix(duty)
+        && d.decision.as_ref().is_some_and(|dec| dec.places.is_empty())
+        && d.investigated_sha != d.head_sha
+}
+
+/// Remember that an investigation started on its own for `duty`'s head.
+/// `false` (nothing written) when one already did.
+pub fn mark_investigated(duty: &mut Duty) -> bool {
+    let mut d = MaintainDetail::of(duty);
+    if d.head_sha.is_empty() || d.investigated_sha == d.head_sha {
+        return false;
+    }
+    d.investigated_sha.clone_from(&d.head_sha);
+    d.write(duty);
+    true
 }
 
 // ---- the developer's clicks ----------------------------------------------------

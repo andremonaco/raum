@@ -353,6 +353,18 @@ pub(super) fn after_fix_answer<E: StepEnv>(
             debug!(project = slug, item = %id, ?why, "doppel: the update's fix waits for a click");
         }
     }
+    // No place in the project code could confirm: one investigation of its
+    // own per head, without the web (plan 60 P6.3, plan 70 A7), once the
+    // project's first overview was shown. The duty remembers the head
+    // first, so a second step on the same head starts none.
+    if ledger.understanding.ready() && maintain::wants_investigation(duty, cfg.research) {
+        let marked = svc
+            .store()
+            .update_duty(slug, &duty.id, now_ms(), maintain::mark_investigated);
+        if matches!(marked, Ok(Some(_))) {
+            env.auto_research(slug, &id);
+        }
+    }
 }
 
 // ---- the developer's clicks ----------------------------------------------------

@@ -620,3 +620,37 @@ fn alerts_and_run_ids_parse() {
     );
     assert_eq!(run_id("https://ci.example/build/1"), None);
 }
+
+/// Plan 60 P6.3: an investigation of its own only for a `fix` without a
+/// confirmed place, only where research is on auto, once per head.
+#[test]
+fn an_investigation_of_its_own_is_once_per_head_and_only_without_a_place() {
+    let p = pr(31, RED_MAJOR, Checks::Red);
+    let fix = json!({ "decision": "fix", "summary": "serde 2 changed.", "reason": null,
+                      "evidence": ["src/config.rs:40"] });
+    // No place confirmed.
+    let mut duty = stored(opens_pr(&p, NOW).unwrap());
+    work::apply_answer(&mut duty, &fix, &update(UpdateMaterial::default()), NOW).unwrap();
+    assert!(wants_investigation(&duty, Autonomy::Auto));
+    for research in [Autonomy::Ask, Autonomy::Off] {
+        assert!(!wants_investigation(&duty, research));
+    }
+    assert!(mark_investigated(&mut duty));
+    assert!(!wants_investigation(&duty, Autonomy::Auto));
+    assert!(!mark_investigated(&mut duty), "once per head");
+    // A new head may be investigated again.
+    let mut d = MaintainDetail::of(&duty);
+    d.head_sha = "b".repeat(40);
+    if let Some(dec) = d.decision.as_mut() {
+        dec.sha = d.head_sha.clone();
+    }
+    d.write(&mut duty);
+    assert!(wants_investigation(&duty, Autonomy::Auto));
+    // A confirmed place: the fix knows where to start.
+    let mut placed = stored(opens_pr(&p, NOW).unwrap());
+    let mut material = update(UpdateMaterial::default());
+    material.confirm("src/config.rs", Some(120));
+    work::apply_answer(&mut placed, &fix, &material, NOW).unwrap();
+    assert!(wants_fix(&placed));
+    assert!(!wants_investigation(&placed, Autonomy::Auto));
+}
