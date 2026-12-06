@@ -367,6 +367,18 @@ fn closing_message_respects_the_known_session_id() {
         );
         assert!(read_last_assistant_message(kind, cwd, home, Some("missing")).is_none());
     }
+    // A Claude Code session started elsewhere (the repository, not the
+    // worktree raum has for it) is found by its id.
+    assert_eq!(
+        read_last_assistant_message(
+            AgentKind::ClaudeCode,
+            Path::new("/Users/foo/repo/.raum/feature"),
+            claude_home.path(),
+            Some("aaaa")
+        )
+        .as_deref(),
+        Some("Claude reply")
+    );
 }
 
 #[test]

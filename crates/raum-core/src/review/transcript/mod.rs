@@ -154,6 +154,8 @@ pub fn harness_session_id_matches_cwd(
 
 /// The closing assistant message of the harness session `harness_session_id`,
 /// or — when raum never learned that id — of the newest session in `cwd`.
+/// A Claude Code session that started in another directory than `cwd` is
+/// found by its id all the same.
 ///
 /// Best-effort and file-backed only: OpenCode (HTTP store) and Shell return
 /// `None`. Blocking; call from `spawn_blocking`.
@@ -166,7 +168,8 @@ pub fn read_last_assistant_message(
     match kind {
         AgentKind::ClaudeCode => {
             let path = match harness_session_id {
-                Some(id) => claude_transcript_path_for_id(cwd, home_dir, id),
+                Some(id) => claude_transcript_path_for_id(cwd, home_dir, id)
+                    .or_else(|| conversation::claude_transcript_path_by_id(home_dir, id)),
                 None => claude::discover_claude_code_transcript(cwd, home_dir),
             }?;
             assistant::last_claude_assistant_message(&path)
