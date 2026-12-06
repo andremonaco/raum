@@ -65,10 +65,10 @@ final class GridViewTests: XCTestCase {
         XCTAssertFalse(a.isHidden)
         XCTAssertEqual(a.alphaValue, 1)
         // Header: the 32 pt strip inside the 1 pt border. Body: `bodyInset`
-        // (2) in from the sides and bottom, header height from the top
-        // (relative to the clip, which is 1 pt in).
+        // (1, right inside the border) in from the sides and bottom, header
+        // height from the top (relative to the clip, which is 1 pt in).
         XCTAssertEqual(a.headerView.frame, CGRect(x: 0, y: 0, width: 392, height: 32))
-        XCTAssertEqual(a.bodyView.frame, CGRect(x: 1, y: 32, width: 390, height: 559))
+        XCTAssertEqual(a.bodyView.frame, CGRect(x: 0, y: 32, width: 392, height: 560))
         let leftEdge = try XCTUnwrap(grid.dividers[.init(divider: "0/1", pane: "a")])
         let rightEdge = try XCTUnwrap(grid.dividers[.init(divider: "0/1", pane: "b")])
         XCTAssertEqual(leftEdge.frame.maxX, a.frame.maxX)

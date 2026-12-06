@@ -1377,7 +1377,8 @@ const readerOf =
  * What the grid sent before its look moved to tokens, locked: `readGridStyle`
  * as it read the web chrome's rules in WebKit (the payload captured from the
  * pre-token code for every catalog theme; see `native/PLAN.md`, wave 7
- * clarifications (native-look)). Light themes differ only in two shadows.
+ * clarifications (native-look)). Changed on purpose since: panes lie flat,
+ * no shadow at rest or in focus, so light themes send what dark ones do.
  */
 const LOCKED_STYLE = {
   dark: {
@@ -1397,22 +1398,17 @@ const LOCKED_STYLE = {
       dim: { durationMs: 180, easing: [0, 0, 0.58, 1] },
       controls: { durationMs: 150, easing: [0, 0, 0.58, 1] },
     },
-    paneShadow: "0px 1px 2px 0px rgba(0, 0, 0, 0.5), 0px 6px 14px -8px rgba(0, 0, 0, 0.6)",
-    paneShadowFocused:
-      "0px 2px 4px 0px rgba(0, 0, 0, 0.5), 0px 12px 24px -10px rgba(0, 0, 0, 0.75)",
+    paneShadow: "none",
+    paneShadowFocused: "none",
     paneShadowLift: "0px 4px 10px 0px rgba(0, 0, 0, 0.4), 0px 28px 56px -18px rgba(0, 0, 0, 0.7)",
     headerDimOpacity: 0.6,
     bodyDimOpacity: 0.6,
     headerControlsOpacity: 0.45,
     headerHeight: 33,
-    bodyInset: 2,
+    bodyInset: 1,
     chromeFontSize: 11,
   },
-  light: {
-    paneShadow: "0px 1px 2px 0px rgba(0, 0, 0, 0.06), 0px 4px 12px -6px rgba(0, 0, 0, 0.12)",
-    paneShadowFocused:
-      "0px 1px 3px 0px rgba(0, 0, 0, 0.1), 0px 12px 26px -10px rgba(0, 0, 0, 0.22)",
-  },
+  light: {},
 };
 
 /** `matchMedia` answering `prefers-reduced-motion` with `matches`. */
@@ -1510,7 +1506,9 @@ describe("motion (contract 6)", () => {
       { x: 0, y: 6, blur: 14, spread: -8, color: "#000000", opacity: 0.6 },
     ]);
     // Sent as the CSS list the native theme parses.
-    expect(formatBoxShadow(rest ?? [])).toBe(FALLBACK_THEME.paneShadow);
+    expect(formatBoxShadow(rest ?? [])).toBe(
+      "0px 1px 2px 0px rgba(0, 0, 0, 0.5), 0px 6px 14px -8px rgba(0, 0, 0, 0.6)",
+    );
     // The token as written (`--pane-shadow`) gives the same.
     expect(parseBoxShadow("0 1px 2px rgb(0 0 0 / 0.5), 0 6px 14px -8px rgb(0 0 0 / 0.6)")).toEqual(
       rest,
@@ -1770,7 +1768,7 @@ describe("readGridTheme", () => {
       ...LOCKED_STYLE.light,
       paneShadowLift: LOCKED_STYLE.dark.paneShadowLift,
       headerHeight: 33,
-      bodyInset: 2,
+      bodyInset: 1,
       chromeFontSize: 11,
       radius: 12,
       headerDimOpacity: 0.6,

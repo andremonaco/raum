@@ -1390,9 +1390,9 @@ export const FALLBACK_THEME: GridTheme = {
   terminal: { fontSize: 13 },
   bodyDimOpacity: 0.6,
   headerControlsOpacity: 0.45,
-  bodyInset: 2,
-  paneShadow: "0px 1px 2px 0px rgba(0, 0, 0, 0.5), 0px 6px 14px -8px rgba(0, 0, 0, 0.6)",
-  paneShadowFocused: "0px 2px 4px 0px rgba(0, 0, 0, 0.5), 0px 12px 24px -10px rgba(0, 0, 0, 0.75)",
+  bodyInset: 1,
+  paneShadow: "none",
+  paneShadowFocused: "none",
   paneShadowLift: "0px 4px 10px 0px rgba(0, 0, 0, 0.4), 0px 28px 56px -18px rgba(0, 0, 0, 0.7)",
   headerReviewLink: "#19191d",
   headerReviewLinkHover: "#212125",
@@ -1407,8 +1407,8 @@ function px(value: string | undefined, fallback: number): number {
 }
 
 /** `--pane-gap` in CSS pixels. */
-function readGap(root: HTMLElement): number {
-  return px(getComputedStyle(root).getPropertyValue(GRID_TOKENS.gap), 10);
+export function readGap(root: HTMLElement): number {
+  return px(getComputedStyle(root).getPropertyValue(GRID_TOKENS.gap), 6);
 }
 
 /** What `readGridStyle` takes from the tokens: everything but the colors. */
@@ -1517,9 +1517,9 @@ function colorReader(): { read: (token: string) => Rgba | null; done: () => void
  * dev's pane design (`--app-canvas`, "windows floating over the app"): the
  * grid root paints nothing, so the canvas is `--app-canvas`; a pane is one
  * sheet of `--terminal-bg` — header included, no line under it, no gradient —
- * edged by `--pane-border` over the canvas; focus is elevation
- * (`--pane-border-focus`, a deeper shadow) and dimmed neighbours, not an
- * inverted header.
+ * edged by `--pane-border` over the canvas, flat (no shadow but in flight);
+ * focus is a stronger edge (`--pane-border-focus`) and dimmed neighbours,
+ * not an inverted header.
  */
 export function readGridTheme(root: HTMLElement): GridTheme {
   const reader = colorReader();

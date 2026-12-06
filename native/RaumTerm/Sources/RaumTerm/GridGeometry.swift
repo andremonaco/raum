@@ -55,9 +55,9 @@ enum GridGeometry {
 
     /// The body in frame coordinates: the frame inset by `inset` left, right
     /// and bottom and `headerHeight` on top. The terminal's body sits at
-    /// `bodyInset` (2: `.terminal-surface-body` is 1 px inside a frame with a
-    /// 1 px border, contract 6); the chrome body under the header (the mock
-    /// card, the review tint) at 1.
+    /// `bodyInset` (1: `.terminal-surface-body` right inside the frame's 1 px
+    /// border, contract 6), as does the chrome body under the header (the
+    /// mock card, the review tint).
     static func bodyRect(frameSize size: CGSize, headerHeight: Double, inset: Double = 1) -> CGRect {
         let top = min(max(0, headerHeight), size.height)
         let side = CGFloat(max(0, inset))

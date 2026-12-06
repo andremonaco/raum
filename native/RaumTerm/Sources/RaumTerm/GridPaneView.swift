@@ -194,8 +194,11 @@ final class GridPaneView: GridBaseView {
         borderView.layer?.borderWidth = 1
         borderView.layer?.cornerRadius = radius
         clipView.layer?.cornerRadius = max(0, radius - 1)
+        // Concentric with the edge's inner curve, so no canvas shows at the
+        // body's bottom corners.
+        let bodyRadius = max(0, radius - CGFloat(palette.bodyInset))
         for view in [bodyView, bodyVeil, bodyDim] {
-            view.layer?.cornerRadius = radius
+            view.layer?.cornerRadius = bodyRadius
             view.layer?.maskedCorners = bottomCorners(of: view)
         }
         // Focus firms up the edge (`border-color 180ms ease-out`).
@@ -625,7 +628,7 @@ final class GridPaneView: GridBaseView {
     /// The terminal body's size for a pane frame of `size`.
     func bodySize(for size: CGSize) -> CGSize {
         GridGeometry.bodyRect(
-            frameSize: size, headerHeight: palette?.headerHeight ?? 33, inset: palette?.bodyInset ?? 2
+            frameSize: size, headerHeight: palette?.headerHeight ?? 33, inset: palette?.bodyInset ?? 1
         ).size
     }
 
@@ -648,7 +651,7 @@ final class GridPaneView: GridBaseView {
         // edge), and the chrome's body under the header (the mock card and
         // the review tint), 1 pt in.
         let body = GridGeometry.relative(
-            GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight, inset: palette?.bodyInset ?? 2),
+            GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight, inset: palette?.bodyInset ?? 1),
             to: clip)
         let chromeBody = GridGeometry.relative(
             GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight), to: clip)
