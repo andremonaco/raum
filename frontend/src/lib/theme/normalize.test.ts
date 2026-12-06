@@ -112,6 +112,26 @@ describe("normalizeTheme — VSCode JSON to RaumTheme", () => {
     expect(dark.chrome.shadowMd).toContain("rgb(0 0 0");
     expect(light.chrome.shadowMd).toContain("rgb(15 23 42");
   });
+
+  it("draws every edge in the theme's text color, never its own borders", () => {
+    // Mist's panel border is its canvas' color, Rosé Pine's is transparent,
+    // Dracula's an accent: none of them reads as an edge on raum's canvas.
+    const theme = normalizeTheme(
+      {
+        type: "light",
+        colors: {
+          "editor.foreground": "#2f3634",
+          "panel.border": "#d3d9d7",
+          "widget.border": "#00000000",
+          focusBorder: "#bd93f9",
+        },
+      },
+      { id: "t", label: "T", sourceVersion: "test" },
+    );
+    expect(theme.chrome.border).toBe("color-mix(in oklab, #2f3634 12%, transparent)");
+    expect(theme.chrome.borderSubtle).toBe("color-mix(in oklab, #2f3634 8%, transparent)");
+    expect(theme.chrome.borderStrong).toBe("color-mix(in oklab, #2f3634 22%, transparent)");
+  });
 });
 
 describe("parseRawTheme — JSONC tolerance", () => {
