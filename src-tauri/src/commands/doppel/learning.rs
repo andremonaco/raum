@@ -22,7 +22,7 @@ use raum_core::doppel::{
     ReflectInput, RunOutcome, RunRecord, SaidLine, ThreadRole, build_reflect_prompt,
     default_observer_model, headless_spec, reflect_ops_schema,
 };
-use raum_core::doppel::{Cited, ThreadMessage, redact_text};
+use raum_core::doppel::{Cited, ConventionState, ThreadMessage, redact_text};
 use raum_core::harness::ModelOverride;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
@@ -147,14 +147,59 @@ pub(super) fn learning_counts(
     learning::counts(ledger, u32::try_from(deleted).unwrap_or(u32::MAX), receipts)
 }
 
+/// How many typed prompts are read to count the sessions after a merge.
+const SESSIONS_AFTER_PROMPTS: usize = 2_000;
+
+/// Count, for each line merged in the last two weeks, the sessions the
+/// developer typed in since (code only; plan 70 L7).
+pub(super) fn count_sessions_after(svc: &DoppelService, slug: &str, now: u64) {
+    for (id, merged_at) in learning::counting_sessions(&svc.ledger(slug), now) {
+        let prompts = svc
+            .store()
+            .typed_prompts_since(slug, merged_at, SESSIONS_AFTER_PROMPTS);
+        let sessions = learning::sessions_after(&prompts, merged_at);
+        svc.mutate(slug, |ledger, _| {
+            learning::note_sessions_after(ledger, &id, sessions)
+        });
+    }
+}
+
+/// Before a reflection (plan 70 L7): count the sessions since each recent
+/// merge, and mark a merged line that is gone from the default branch
+/// again as taken out. Blocking (git).
+pub(super) fn prove_conventions(svc: &DoppelService, slug: &str, root: &Path, now: u64) {
+    count_sessions_after(svc, slug, now);
+    let merged: Vec<_> = svc
+        .ledger(slug)
+        .conventions
+        .into_iter()
+        .filter(|c| c.state == ConventionState::Merged)
+        .collect();
+    if merged.is_empty() {
+        return;
+    }
+    let default = crate::commands::github::review_gate::default_branch(&root.to_string_lossy());
+    for c in merged {
+        let base = c
+            .destination
+            .as_ref()
+            .map_or(default.as_str(), |d| d.base.as_str());
+        if super::convention::line_gone(root, base, &c.target, &c.line) == Some(true) {
+            info!(project = slug, convention = %c.id, "doppel: a line written down was taken out");
+            svc.mutate(slug, |ledger, _| learning::mark_reverted(ledger, &c.id));
+        }
+    }
+}
+
 /// Post the weekly message when it is due ([`learning::WEEKLY_MS`] after
 /// the last) and something changed; code only. Returns whether one was
 /// posted.
 pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
-    let ledger = svc.ledger(slug);
-    if now.saturating_sub(ledger.last_weekly_ms) < learning::WEEKLY_MS {
+    if now.saturating_sub(svc.ledger(slug).last_weekly_ms) < learning::WEEKLY_MS {
         return false;
     }
+    count_sessions_after(svc, slug, now);
+    let ledger = svc.ledger(slug);
     let since = ledger
         .last_weekly_ms
         .max(now.saturating_sub(learning::WEEKLY_MS));
@@ -514,6 +559,7 @@ pub(super) fn plan_reflect<R: Runtime>(
         .cloned()
         .or_else(|| default_observer_model(harness));
     let now = now_ms();
+    prove_conventions(svc, slug, &project.root_path, now);
     let ledger = svc.ledger(slug);
     let (mut shown, said) = reflect_input(svc.store(), slug, &ledger, now);
     let sessions: Vec<TrackedSession> = state

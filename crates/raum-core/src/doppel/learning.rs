@@ -164,7 +164,10 @@ pub struct LearningReport {
 impl LearningReport {
     #[must_use]
     pub fn changed_anything(&self) -> bool {
-        !self.changed.is_empty() || !self.dropped.is_empty() || self.proposed.is_some()
+        !self.changed.is_empty()
+            || !self.dropped.is_empty()
+            || self.proposed.is_some()
+            || !self.recurred.is_empty()
     }
 }
 
@@ -189,6 +192,7 @@ pub fn apply_learning_ops(
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(|id| id.trim_start_matches(['L', 'l']).to_string());
+        let mut recurred: Option<(String, Vec<Cited>)> = None;
         let result = if id.as_ref().is_some_and(|id| touched.contains(id)) {
             Err(Refusal::Duplicate)
         } else {
@@ -205,13 +209,23 @@ pub fn apply_learning_ops(
                     "convention" => {
                         propose_convention(ledger, op, &evidence, shown.target.as_ref(), now_ms)
                     }
-                    // `recur` comes with L7; every other op is a look's.
+                    "recur" => recur(ledger, op.id.as_deref(), &evidence).map(|(cid, added)| {
+                        recurred = Some((cid.clone(), added));
+                        cid
+                    }),
+                    // Every other op is a look's.
                     _ => Err(Refusal::NotHere),
                 },
             }
         };
         match &result {
             Ok(id) if kind == "convention" => report.proposed = Some(id.clone()),
+            Ok(_) if kind == "recur" => {
+                if let Some(id) = &id {
+                    touched.insert(id.clone());
+                }
+                report.recurred.extend(recurred);
+            }
             Ok(id) => {
                 touched.insert(id.clone());
                 match ledger.lessons.iter().find(|l| &l.id == id) {
@@ -658,10 +672,11 @@ pub fn answer_convention(
     allow: bool,
     now_ms: u64,
 ) -> Result<Convention, Refusal> {
+    let id = convention_id(id);
     let c = ledger
         .conventions
         .iter_mut()
-        .find(|c| c.id == id.trim_start_matches(['C', 'c']))
+        .find(|c| c.id == id)
         .ok_or(Refusal::NotFound)?;
     if c.state != ConventionState::Proposed {
         return Err(Refusal::WrongState);
@@ -673,6 +688,128 @@ pub fn answer_convention(
     };
     c.answered_at_ms = now_ms;
     Ok(c.clone())
+}
+
+/// A convention's id as written: `C<id>`, or the bare 6 hex characters
+/// (which may themselves start with `c`).
+fn convention_id(raw: &str) -> &str {
+    let raw = raw.trim();
+    if let Some(id) = raw.strip_prefix('C') {
+        return id;
+    }
+    match raw.strip_prefix('c') {
+        Some(id) if raw.len() == 7 => id,
+        _ => raw,
+    }
+}
+
+/// `recur`: the developer typed again what a line already in the file says.
+/// Only for a line that was merged, only their own typed prompts, and only
+/// ones from the [`RECURRENCE_WINDOW_MS`] after the merge (the same window
+/// `sessions_after` counts); what is already counted is not counted twice.
+/// The line's id and the prompts it adds.
+fn recur(
+    ledger: &mut Ledger,
+    raw_id: Option<&str>,
+    evidence: &[Checked],
+) -> Result<(String, Vec<Cited>), Refusal> {
+    let id = convention_id(raw_id.ok_or(Refusal::Invalid)?);
+    let c = ledger
+        .conventions
+        .iter_mut()
+        .find(|c| c.id == id)
+        .ok_or(Refusal::NotFound)?;
+    if c.state != ConventionState::Merged || c.merged_at_ms == 0 {
+        return Err(Refusal::WrongState);
+    }
+    if evidence.is_empty()
+        || !evidence
+            .iter()
+            .all(|e| matches!(e.cited, Cited::Prompt(_)) && e.typed)
+    {
+        return Err(Refusal::NoEvidence);
+    }
+    let end = c.merged_at_ms + RECURRENCE_WINDOW_MS;
+    if !evidence
+        .iter()
+        .all(|e| e.at_ms > c.merged_at_ms && e.at_ms <= end)
+    {
+        return Err(Refusal::NoEvidence);
+    }
+    let added: Vec<Cited> = evidence
+        .iter()
+        .map(|e| e.cited)
+        .filter(|cited| !c.repeats_after.contains(cited))
+        .collect();
+    if added.is_empty() {
+        return Err(Refusal::Duplicate);
+    }
+    c.repeats_after.extend(added.iter().copied());
+    Ok((c.id.clone(), added))
+}
+
+/// How many sessions the developer typed a prompt in during the
+/// [`RECURRENCE_WINDOW_MS`] after `merged_at_ms`: how many chances they had
+/// to repeat a line, the weekly message's denominator. Prompts nobody can
+/// say the developer typed are not counted.
+#[must_use]
+pub fn sessions_after(prompts: &[JournalEntry], merged_at_ms: u64) -> u32 {
+    if merged_at_ms == 0 {
+        return 0;
+    }
+    let end = merged_at_ms + RECURRENCE_WINDOW_MS;
+    let sessions: HashSet<&str> = prompts
+        .iter()
+        .filter(|p| {
+            p.prompt_author() == Some(PromptAuthor::Typed)
+                && p.at_ms > merged_at_ms
+                && p.at_ms <= end
+        })
+        .map(|p| p.session.as_str())
+        .collect();
+    u32::try_from(sessions.len()).unwrap_or(u32::MAX)
+}
+
+/// The merged lines whose `sessions_after` may still grow (merged less than
+/// [`RECURRENCE_WINDOW_MS`] plus a day ago), with when they were merged.
+#[must_use]
+pub fn counting_sessions(ledger: &Ledger, now_ms: u64) -> Vec<(String, u64)> {
+    ledger
+        .conventions
+        .iter()
+        .filter(|c| {
+            c.state == ConventionState::Merged
+                && c.merged_at_ms > 0
+                && now_ms <= c.merged_at_ms + RECURRENCE_WINDOW_MS + DAY_MS
+        })
+        .map(|c| (c.id.clone(), c.merged_at_ms))
+        .collect()
+}
+
+/// Set a merged line's `sessions_after` (code counts it; it only grows).
+pub fn note_sessions_after(ledger: &mut Ledger, id: &str, sessions: u32) -> bool {
+    ledger
+        .conventions
+        .iter_mut()
+        .find(|c| c.id == id && c.state == ConventionState::Merged)
+        .is_some_and(|c| {
+            let grew = sessions > c.sessions_after;
+            c.sessions_after = c.sessions_after.max(sessions);
+            grew
+        })
+}
+
+/// A merged line found gone from the default branch: `Reverted`. Only a
+/// `Merged` one changes.
+pub fn mark_reverted(ledger: &mut Ledger, id: &str) -> bool {
+    ledger
+        .conventions
+        .iter_mut()
+        .find(|c| c.id == id && c.state == ConventionState::Merged)
+        .is_some_and(|c| {
+            c.state = ConventionState::Reverted;
+            true
+        })
 }
 
 /// The branches of lines raum committed whose pull request is still to

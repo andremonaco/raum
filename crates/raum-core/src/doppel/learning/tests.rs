@@ -1343,3 +1343,165 @@ fn keep_confirms_and_marks_kept() {
     let entry = weekly(&l, NOW + 15 * DAY_MS, &c);
     assert!(entry.is_none_or(|e| !e.text.contains("Confirmed:")));
 }
+
+// Proof (L7).
+
+/// A line merged on day 2 (after P1..P3, before the rest of `shown()`'s
+/// prompts), with id `c0ffee` (starts with a hex `c`).
+fn merged_line() -> Ledger {
+    Ledger {
+        conventions: vec![Convention {
+            id: "c0ffee".into(),
+            line: "Use bun, not npm.".into(),
+            target: "AGENTS.md".into(),
+            state: ConventionState::Merged,
+            merged_at_ms: NOW + 2 * DAY_MS - 1,
+            ..Convention::default()
+        }],
+        ..Ledger::default()
+    }
+}
+
+fn recur_op(id: &str, evidence: &[&str]) -> DoppelOp {
+    op("recur", Some(id), "", "", evidence)
+}
+
+fn recur_with(ledger: &mut Ledger, shown: &Shown, ops: Vec<DoppelOp>) -> LearningReport {
+    apply_learning_ops(
+        ledger,
+        &DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
+        shown,
+        NOW + 30 * DAY_MS,
+    )
+}
+
+#[test]
+fn recur_counts_only_episodes_after_the_merge() {
+    let mut l = merged_line();
+    let mut seen = shown();
+    // P10 is 20 days after the merge: past the two weeks it is measured on.
+    seen.prompts.push(typed(10, "s4", 22));
+    // Before the merge (P1, day 0): refused whole.
+    let r = recur_with(&mut l, &seen, vec![recur_op("Cc0ffee", &["P8", "P1"])]);
+    assert_eq!(refused(&r), Refusal::NoEvidence);
+    assert!(l.conventions[0].repeats_after.is_empty());
+    // A message to doppel is not a prompt to an agent; too late is too late.
+    for evidence in [&["S4"][..], &["P10"], &[]] {
+        let r = recur_with(&mut l, &seen, vec![recur_op("Cc0ffee", evidence)]);
+        assert_eq!(refused(&r), Refusal::NoEvidence, "{evidence:?}");
+    }
+    // After the merge: counted, by `C<id>` or the bare id; never twice.
+    let r = recur_with(&mut l, &seen, vec![recur_op("Cc0ffee", &["P8"])]);
+    assert_eq!(
+        r.recurred,
+        vec![("c0ffee".to_string(), vec![Cited::Prompt(8)])]
+    );
+    assert!(r.changed_anything());
+    let r = recur_with(&mut l, &seen, vec![recur_op("c0ffee", &["P8", "P9"])]);
+    assert_eq!(
+        r.recurred,
+        vec![("c0ffee".to_string(), vec![Cited::Prompt(9)])]
+    );
+    let r = recur_with(&mut l, &seen, vec![recur_op("Cc0ffee", &["P9"])]);
+    assert_eq!(refused(&r), Refusal::Duplicate);
+    assert_eq!(
+        l.conventions[0].repeats_after,
+        vec![Cited::Prompt(8), Cited::Prompt(9)]
+    );
+    // One op per line in a run.
+    let mut fresh = merged_line();
+    let r = recur_with(
+        &mut fresh,
+        &seen,
+        vec![recur_op("Cc0ffee", &["P8"]), recur_op("Cc0ffee", &["P9"])],
+    );
+    assert_eq!(r.outcomes[1].result, Err(Refusal::Duplicate));
+    // Only a line that was merged; never one that does not exist.
+    for state in [
+        ConventionState::Proposed,
+        ConventionState::Opened,
+        ConventionState::Reverted,
+        ConventionState::Declined,
+    ] {
+        let mut other = merged_line();
+        other.conventions[0].state = state;
+        let r = recur_with(&mut other, &seen, vec![recur_op("Cc0ffee", &["P8"])]);
+        assert_eq!(refused(&r), Refusal::WrongState, "{state:?}");
+    }
+    let r = recur_with(&mut l, &seen, vec![recur_op("Cabc123", &["P8"])]);
+    assert_eq!(refused(&r), Refusal::NotFound);
+    // A look cannot do it.
+    let mut look = merged_line();
+    let applied = look.apply_ops(
+        &DoppelOps {
+            ops: vec![recur_op("Cc0ffee", &["P8"])],
+            ..DoppelOps::default()
+        },
+        LedgerLimits::default(),
+        NOW + 30 * DAY_MS,
+    );
+    assert!(look.conventions[0].repeats_after.is_empty());
+    assert_eq!(applied.rejected, 1);
+}
+
+#[test]
+fn sessions_after_counts_sessions_with_a_typed_prompt() {
+    let merged = NOW + 2 * DAY_MS - 1;
+    let agent = JournalEntry {
+        author: Some(PromptAuthor::Agent),
+        ..typed(20, "s5", 3)
+    };
+    let unknown = JournalEntry {
+        author: None,
+        ..typed(21, "s6", 3)
+    };
+    let prompts = vec![
+        typed(1, "s1", 0),   // before the merge
+        typed(8, "s1", 2),   // after
+        typed(11, "s1", 4),  // the same session again
+        typed(9, "s3", 3),   // another session
+        typed(12, "s4", 20), // past the two weeks
+        agent,
+        unknown,
+    ];
+    assert_eq!(sessions_after(&prompts, merged), 2);
+    assert_eq!(sessions_after(&prompts, 0), 0);
+    assert_eq!(sessions_after(&[], merged), 0);
+    // Code keeps the count; it only grows, and only on a merged line.
+    let mut l = merged_line();
+    assert_eq!(
+        counting_sessions(&l, merged + DAY_MS),
+        vec![("c0ffee".to_string(), merged)]
+    );
+    assert!(counting_sessions(&l, merged + RECURRENCE_WINDOW_MS + 2 * DAY_MS).is_empty());
+    assert!(note_sessions_after(&mut l, "c0ffee", 2));
+    assert!(!note_sessions_after(&mut l, "c0ffee", 1));
+    assert_eq!(l.conventions[0].sessions_after, 2);
+    l.conventions[0].state = ConventionState::Reverted;
+    assert!(!note_sessions_after(&mut l, "c0ffee", 5));
+    assert!(counting_sessions(&l, merged + DAY_MS).is_empty());
+    // Reverted is only ever a merged line's next state.
+    let mut m = merged_line();
+    assert!(mark_reverted(&mut m, "c0ffee"));
+    assert_eq!(m.conventions[0].state, ConventionState::Reverted);
+    assert!(!mark_reverted(&mut m, "c0ffee"));
+}
+
+#[test]
+fn a_convention_id_starting_with_c_is_found_with_or_without_its_prefix() {
+    for written in ["Cc0ffee", "c0ffee", " Cc0ffee "] {
+        let mut l = merged_line();
+        l.conventions[0].state = ConventionState::Proposed;
+        let c = answer_convention(&mut l, written, false, NOW).unwrap();
+        assert_eq!(
+            (c.id.as_str(), c.state),
+            ("c0ffee", ConventionState::Declined),
+            "{written}"
+        );
+    }
+    assert_eq!(convention_id("cc0ffe"), "cc0ffe");
+    assert_eq!(convention_id("ab12cd"), "ab12cd");
+}

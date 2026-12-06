@@ -349,13 +349,14 @@ const REFLECT_RULE_CHARS: usize = 240;
 pub const REFLECT_TARGET_CHARS: usize = 6000;
 
 /// The ops a reflection may return.
-pub const REFLECT_OPS: [&str; 6] = [
+pub const REFLECT_OPS: [&str; 7] = [
     "lesson",
     "confirm",
     "contradict",
     "narrow",
     "unlesson",
     "convention",
+    "recur",
 ];
 
 /// The reflection's output schema: [`REFLECT_OPS`] only.
@@ -607,7 +608,9 @@ sessions.\n\
             "- `convention`: the developer gave their agents the same instruction at least three \
 times, in\n  at least two sessions, and the instruction file above does not say it. `note`: the \
 line to\n  add, in their words, one imperative sentence. `evidence`: those ids. `mode`: \
-`project` or\n  `developer`.\n",
+`project` or\n  `developer`.\n\
+- `recur`: the developer typed again something a line marked \"added\" already says. `id`: the\n  \
+line (C…). `evidence`: the new ids.\n",
         );
     }
     p.push_str(

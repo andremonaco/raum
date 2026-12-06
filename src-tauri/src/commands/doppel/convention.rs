@@ -259,6 +259,53 @@ async fn commit<R: Runtime>(
     Ok(())
 }
 
+/// Whether `line` is gone from `path` on the branch `base` (plan 70 L7):
+/// `Some(true)` when the branch once had it (git's pickaxe finds a commit
+/// that added or removed it) and no longer does, `Some(false)` while it is
+/// there, `None` when this checkout cannot tell (no such branch, or a copy
+/// of it from before the merge). The branch as the remote has it decides
+/// first, then the local one. Reads only; never fetches.
+pub(super) fn line_gone(root: &Path, base: &str, path: &str, line: &str) -> Option<bool> {
+    let root_s = root.to_string_lossy();
+    let git = |args: &[&str]| {
+        crate::git::git_cmd(&root_s)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .ok()
+    };
+    for r in [
+        format!("refs/remotes/origin/{base}"),
+        format!("refs/heads/{base}"),
+    ] {
+        let verified = git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{r}^{{commit}}"),
+        ])
+        .is_some_and(|o| o.status.success());
+        if !verified {
+            continue;
+        }
+        // A file the branch does not have says nothing.
+        let text = git(&["show", &format!("{r}:{path}")])
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if raum_core::doppel::instructions::already_written(&text, line) {
+            return Some(false);
+        }
+        let seen = git(&["log", "--format=%H", &format!("-S{line}"), &r, "--", path])
+            .filter(|o| o.status.success())
+            .is_some_and(|o| !o.stdout.trim_ascii().is_empty());
+        if seen {
+            return Some(true);
+        }
+    }
+    None
+}
+
 /// `origin/{base}`'s commit, else `{base}`'s.
 fn start_point(root: &str, base: &str) -> Option<String> {
     [

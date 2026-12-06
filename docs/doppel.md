@@ -698,7 +698,12 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   fix. You allowed that line, so a commit of exactly that line is not asked
   about again; a commit that changes anything more is. The line counts as
   added once the pull request is merged; closed without merging counts as
-  no.
+  no. Then doppel checks whether it helped. For two weeks after the merge
+  raum counts the sessions you typed in, and the reflection notes each
+  time you still told an agent what the line already says (only your own
+  prompts from after the merge count). Before each reflection raum reads
+  the file on the default branch: a line that is gone again counts as
+  taken out.
 - **Once a week it says what it picked up**, in one message made by raum
   without a model: lessons that are new and not confirmed yet (with the
   days you typed what they rest on), confirmed, narrowed (with what they

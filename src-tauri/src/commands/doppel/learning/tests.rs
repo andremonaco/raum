@@ -703,3 +703,127 @@ fn counts_are_made_without_a_model() {
     assert_eq!(rests_on.len(), 2);
     assert_eq!(rests_on[0].text, "use bun, not npm");
 }
+
+// Proof of a line written down (L7).
+
+fn git(cwd: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap_or_else(|e| panic!("git {args:?} did not start: {e}"));
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn commit_file(repo: &std::path::Path, path: &str, text: &str, message: &str) {
+    std::fs::write(repo.join(path), text).unwrap();
+    git(repo, &["add", "--", path]);
+    git(repo, &["commit", "--quiet", "--no-verify", "-m", message]);
+}
+
+fn merged(svc: &DoppelService, line: &str, base: Option<&str>) {
+    svc.mutate(SLUG, |ledger, _| {
+        ledger.conventions.push(raum_core::doppel::Convention {
+            id: "c0ffee".into(),
+            line: line.into(),
+            target: "AGENTS.md".into(),
+            state: ConventionState::Merged,
+            merged_at_ms: now_ms() - DAY,
+            destination: base.map(|b| raum_core::doppel::publish::Destination {
+                url: String::new(),
+                branch: "doppel/convention-c0ffee".into(),
+                base: b.into(),
+            }),
+            ..raum_core::doppel::Convention::default()
+        });
+        true
+    });
+}
+
+fn state_of(svc: &DoppelService) -> ConventionState {
+    svc.ledger(SLUG).conventions[0].state
+}
+
+#[test]
+fn a_line_gone_from_the_default_branch_is_reverted() {
+    let line = "Use bun, not npm.";
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "--quiet", "-b", "main"]);
+    git(root, &["config", "user.email", "dev@example.com"]);
+    git(root, &["config", "user.name", "Dev"]);
+    commit_file(root, "AGENTS.md", "# Agents\n\n- Run task fmt.\n", "init");
+    let gone = || super::super::convention::line_gone(root, "main", "AGENTS.md", line);
+    // A checkout from before the merge cannot tell.
+    assert_eq!(gone(), None);
+    let (_dir, svc) = service();
+    merged(&svc, line, None);
+    prove_conventions(&svc, SLUG, root, now_ms());
+    assert_eq!(state_of(&svc), ConventionState::Merged);
+    // Merged: the line is there.
+    commit_file(
+        root,
+        "AGENTS.md",
+        &format!("# Agents\n\n- Run task fmt.\n- {line}\n"),
+        "docs: use bun",
+    );
+    assert_eq!(gone(), Some(false));
+    // Work on another branch does not count; the default branch does.
+    git(root, &["checkout", "--quiet", "-b", "topic"]);
+    commit_file(
+        root,
+        "AGENTS.md",
+        "# Agents\n\n- Run task fmt.\n",
+        "drop it here",
+    );
+    assert_eq!(gone(), Some(false));
+    assert_eq!(
+        super::super::convention::line_gone(root, "topic", "AGENTS.md", line),
+        Some(true)
+    );
+    prove_conventions(&svc, SLUG, root, now_ms());
+    assert_eq!(state_of(&svc), ConventionState::Merged);
+    // Taken out on the default branch: Reverted, by the base it targeted.
+    git(root, &["checkout", "--quiet", "main"]);
+    commit_file(
+        root,
+        "AGENTS.md",
+        "# Agents\n\n- Run task fmt.\n",
+        "revert: use bun",
+    );
+    assert_eq!(gone(), Some(true));
+    prove_conventions(&svc, SLUG, root, now_ms());
+    assert_eq!(state_of(&svc), ConventionState::Reverted);
+    // A line on another base is read there, and the whole file gone counts.
+    let (_dir2, svc2) = service();
+    merged(&svc2, line, Some("topic"));
+    git(root, &["checkout", "--quiet", "topic"]);
+    git(root, &["rm", "--quiet", "AGENTS.md"]);
+    git(
+        root,
+        &["commit", "--quiet", "--no-verify", "-m", "no agents file"],
+    );
+    prove_conventions(&svc2, SLUG, root, now_ms());
+    assert_eq!(state_of(&svc2), ConventionState::Reverted);
+    // A branch that is not there says nothing.
+    assert_eq!(
+        super::super::convention::line_gone(root, "release", "AGENTS.md", line),
+        None
+    );
+}
+
+#[test]
+fn sessions_after_a_merge_are_counted_before_the_weekly_message() {
+    let (_dir, svc) = service();
+    merged(&svc, "Use bun, not npm.", None);
+    let merged_at = svc.ledger(SLUG).conventions[0].merged_at_ms;
+    typed_prompt(&svc, "raum-claude-1", merged_at - 1_000, "before");
+    typed_prompt(&svc, "raum-claude-2", merged_at + 1_000, "after");
+    typed_prompt(&svc, "raum-claude-2", merged_at + 2_000, "again");
+    typed_prompt(&svc, "raum-claude-3", merged_at + 3_000, "elsewhere");
+    count_sessions_after(&svc, SLUG, now_ms());
+    assert_eq!(svc.ledger(SLUG).conventions[0].sessions_after, 2);
+}
