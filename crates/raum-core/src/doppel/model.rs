@@ -969,6 +969,123 @@ impl JournalEntry {
     }
 }
 
+/// Which sort of thing an [`Episode`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeKind {
+    /// The developer clicked something doppel showed.
+    #[default]
+    Click,
+    /// doppel or an agent acted on its own: a fix, an investigation or a
+    /// merge it started, a session a look saw taking a card up.
+    Act,
+}
+
+impl EpisodeKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Act => "act",
+        }
+    }
+}
+
+/// Something that happened, kept for learning (table `episodes`, kept by
+/// age: `learning::EPISODE_KEEP_MS`). What the developer typed to their
+/// agents is never one: typed prompts stay in the journal, and messages to
+/// doppel in the thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Episode {
+    /// The row id, assigned by the store; `0` before it is written.
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub id: i64,
+    pub at_ms: u64,
+    pub kind: EpisodeKind,
+    pub actor: super::duty::Actor,
+    /// The raum session involved, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// What it was about: a card id, a capability, a check or a pull request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// The card's category (`DoppelItem::category`), when it was about one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// What it was about in words (a card's title). Redacted and clipped by
+    /// the store before the write.
+    pub text: String,
+    /// What was clicked or done: `dismiss`, `dismiss_wrong`, `already_done`,
+    /// `snooze`, `restore`, `started`, `fix`, `research`, `allow`, `deny`,
+    /// `forget`, `merge`, `claim`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
+/// What a lesson or a convention rests on, written `P<seq>` (a typed prompt
+/// in the journal), `S<seq>` (the developer's message to doppel in the
+/// thread) or `E<id>` (an [`Episode`]): the ids the reflection run is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Cited {
+    Prompt(u64),
+    Said(u64),
+    Episode(i64),
+}
+
+impl std::fmt::Display for Cited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prompt(seq) => write!(f, "P{seq}"),
+            Self::Said(seq) => write!(f, "S{seq}"),
+            Self::Episode(id) => write!(f, "E{id}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Cited {
+    type Err = String;
+
+    /// `P12`, `S3`, `E40`; surrounding space and a lowercase letter are
+    /// accepted, anything else is not an id.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let mut chars = s.chars();
+        let (Some(letter), digits) = (chars.next(), chars.as_str()) else {
+            return Err(format!("not an id: {s:?}"));
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("not an id: {s:?}"));
+        }
+        let bad = |_| format!("not an id: {s:?}");
+        match letter.to_ascii_uppercase() {
+            'P' => digits.parse().map(Self::Prompt).map_err(bad),
+            'S' => digits.parse().map(Self::Said).map_err(bad),
+            'E' => digits.parse().map(Self::Episode).map_err(bad),
+            _ => Err(format!("not an id: {s:?}")),
+        }
+    }
+}
+
+impl TryFrom<String> for Cited {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<Cited> for String {
+    fn from(c: Cited) -> Self {
+        c.to_string()
+    }
+}
+
 /// One ledger operation emitted by the observer. A single flat shape (every
 /// field nullable) instead of a tagged union: both Claude Code's
 /// `--json-schema` and Codex's strict `--output-schema` accept it as-is.

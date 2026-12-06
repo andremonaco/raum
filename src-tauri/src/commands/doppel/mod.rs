@@ -10,6 +10,7 @@
 pub mod briefing;
 pub mod dispatch;
 mod duties;
+mod learning;
 mod pick;
 pub mod picture;
 mod process;
@@ -651,10 +652,20 @@ pub fn doppel_item_dismiss<R: Runtime>(
     id: String,
     reason: DismissReason,
 ) {
-    svc.mutate(&project_slug, |ledger, now| {
-        ledger.dismiss(&id, reason, now)
-    });
+    dismiss_item(&svc, &project_slug, &id, reason);
     notify(&app, &project_slug);
+}
+
+/// Close card `id` for `reason`. The click is kept for learning.
+fn dismiss_item(svc: &DoppelService, slug: &str, id: &str, reason: DismissReason) -> bool {
+    let verdict = match reason {
+        DismissReason::NotWanted => "dismiss",
+        DismissReason::AlreadyDone => "already_done",
+        DismissReason::Wrong => "dismiss_wrong",
+    };
+    learning::clicked_card(svc, slug, id, verdict, |ledger, now| {
+        ledger.dismiss(id, reason, now)
+    })
 }
 
 #[tauri::command(async)]
@@ -665,14 +676,19 @@ pub fn doppel_item_snooze<R: Runtime>(
     id: String,
     hours: u32,
 ) {
-    svc.mutate(&project_slug, |ledger, now| {
+    snooze_item(&svc, &project_slug, &id, hours);
+    notify(&app, &project_slug);
+}
+
+/// Put card `id` away for `hours`. The click is kept for learning.
+fn snooze_item(svc: &DoppelService, slug: &str, id: &str, hours: u32) -> bool {
+    learning::clicked_card(svc, slug, id, "snooze", |ledger, now| {
         ledger.snooze(
-            &id,
+            id,
             now + u64::from(hours.clamp(1, 24 * 30)) * 60 * 60 * 1000,
             now,
         )
-    });
-    notify(&app, &project_slug);
+    })
 }
 
 /// Put a closed or snoozed item back on the doppel.
@@ -683,7 +699,9 @@ pub fn doppel_item_restore<R: Runtime>(
     project_slug: String,
     id: String,
 ) {
-    svc.mutate(&project_slug, |ledger, now| ledger.restore(&id, now));
+    learning::clicked_card(&svc, &project_slug, &id, "restore", |ledger, now| {
+        ledger.restore(&id, now)
+    });
     notify(&app, &project_slug);
 }
 
@@ -699,8 +717,21 @@ pub fn doppel_item_started<R: Runtime>(
     harness: Option<AgentKind>,
     session_id: Option<String>,
 ) {
-    svc.mutate(&project_slug, |ledger, now| {
-        let Some(item) = ledger.item_mut(&id) else {
+    start_item(&svc, &project_slug, &id, harness, session_id);
+    notify(&app, &project_slug);
+}
+
+/// Mark card `id` claimed by the session the developer started on it. The
+/// click is kept for learning.
+fn start_item(
+    svc: &DoppelService,
+    slug: &str,
+    id: &str,
+    harness: Option<AgentKind>,
+    session_id: Option<String>,
+) -> bool {
+    learning::clicked_card(svc, slug, id, "started", |ledger, now| {
+        let Some(item) = ledger.item_mut(id) else {
             return false;
         };
         if !item.status.is_live() {
@@ -718,8 +749,7 @@ pub fn doppel_item_started<R: Runtime>(
         item.snoozed_until_ms = None;
         item.updated_at_ms = now;
         true
-    });
-    notify(&app, &project_slug);
+    })
 }
 
 /// "Look now": poll the watches, then let triage look. Resolves once the
@@ -880,13 +910,7 @@ pub async fn doppel_research<R: Runtime>(
     if svc.researching(&project_slug).contains(&id) {
         return Err(RunSkip::AlreadyRunning);
     }
-    // The user asking for an investigation is a sign of interest in the
-    // item — unlike one doppel starts on its own.
-    svc.mutate(&project_slug, |ledger, _| {
-        ledger
-            .item_mut(&id)
-            .is_some_and(|item| !std::mem::replace(&mut item.research_requested, true))
-    });
+    ask_research(&svc, &project_slug, &id);
     svc.post(
         &project_slug,
         ThreadRole::Event,
@@ -915,6 +939,24 @@ pub async fn doppel_research<R: Runtime>(
         }
     });
     Ok(())
+}
+
+/// The developer asked for an investigation of card `id`: a sign of
+/// interest in it, unlike one doppel starts on its own. The click is kept
+/// for learning, each time it is asked.
+fn ask_research(svc: &DoppelService, slug: &str, id: &str) {
+    let mut episode = None;
+    svc.mutate(slug, |ledger, now| {
+        let Some(item) = ledger.item_mut(id) else {
+            return false;
+        };
+        let first = !std::mem::replace(&mut item.research_requested, true);
+        episode = Some(raum_core::doppel::learning::click_on_card(
+            ledger, id, "research", now,
+        ));
+        first
+    });
+    learning::record(svc, slug, episode);
 }
 
 /// Stop one check, or allow again one the owner said no to (the project's
@@ -954,6 +996,16 @@ pub fn doppel_permission_set<R: Runtime>(
     } {
         service::set_project_autonomy(&state, &project_slug, capability, to)?;
     }
+    learning::clicked(
+        &svc,
+        &project_slug,
+        key,
+        capability_text(capability),
+        match answer {
+            PermissionAnswer::Auto => "allow",
+            PermissionAnswer::KeepAsking => "deny",
+        },
+    );
     svc.mutate(&project_slug, |ledger, _| {
         let declined = ledger.keep_asking.iter().any(|k| k == key);
         match answer {
@@ -964,11 +1016,7 @@ pub fn doppel_permission_set<R: Runtime>(
         true
     });
     if answer == PermissionAnswer::Auto {
-        let what = match capability {
-            Capability::Research => "start investigations",
-            Capability::Fix => "start fixes in a new worktree",
-            Capability::Observe => "run the read-only health checks I propose",
-        };
+        let what = capability_text(capability);
         svc.post(
             &project_slug,
             ThreadRole::Event,
@@ -980,6 +1028,15 @@ pub fn doppel_permission_set<R: Runtime>(
     }
     notify(&app, &project_slug);
     Ok(())
+}
+
+/// What doppel may do on its own, in the words of its question.
+fn capability_text(capability: Capability) -> &'static str {
+    match capability {
+        Capability::Research => "start investigations",
+        Capability::Fix => "start fixes in a new worktree",
+        Capability::Observe => "run the read-only health checks I propose",
+    }
 }
 
 /// The user's answer to a permission question.
@@ -1160,8 +1217,24 @@ pub fn doppel_lesson_forget<R: Runtime>(
     project_slug: String,
     id: String,
 ) {
-    svc.mutate(&project_slug, |ledger, _| ledger.forget_lesson(&id));
+    forget_lesson(&svc, &project_slug, &id);
     notify(&app, &project_slug);
+}
+
+/// Drop lesson `id`. The click is kept for learning.
+fn forget_lesson(svc: &DoppelService, slug: &str, id: &str) {
+    let mut text = None;
+    svc.mutate(slug, |ledger, _| {
+        text = ledger
+            .lessons
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.text.clone());
+        ledger.forget_lesson(id)
+    });
+    if let Some(text) = text {
+        learning::clicked(svc, slug, id, &text, "forget");
+    }
 }
 
 /// Why a health check the developer typed is refused when it reads logs.

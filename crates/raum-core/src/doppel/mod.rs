@@ -39,6 +39,7 @@ pub mod harness;
 pub mod headless;
 pub mod hydrate;
 pub mod knowledge;
+pub mod learning;
 pub mod ledger;
 pub mod logs;
 pub mod look;
@@ -173,6 +174,7 @@ pub use model::{
     ReplyCertainty, Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage,
     ThreadRole, answerable, new_run_id, probable_reply_to,
 };
+pub use model::{Cited, Episode, EpisodeKind};
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
     ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,

@@ -1465,6 +1465,13 @@ every project, keyed by project slug:
   can be found again.
 - `message_effects`: what each of your messages changed (or was refused),
   linked to the line in the thread that said so.
+- `episodes`: what you clicked on what doppel showed you (dismissed,
+  snoozed, put back, started, asked to investigate or fix, allowed or said
+  no to, forgot), and what doppel or an agent did on its own (a fix or an
+  investigation it started, a Dependabot pull request it merged, a session
+  a look saw taking a card up), each marked with who acted. Secrets are
+  removed before it is written; kept for 120 days (at most 10 000). What you
+  typed to your agents is never copied here: it stays in `journal`.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for

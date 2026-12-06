@@ -296,6 +296,13 @@ pub(super) fn answer(
         return Err(NOT_SAVED.to_string());
     }
     svc.post(slug, ThreadRole::Event, &outcome.line, None);
+    super::learning::clicked(
+        svc,
+        slug,
+        question_id,
+        "the checks doppel asked to run",
+        if allow { "allow" } else { "deny" },
+    );
     Ok(())
 }
 
@@ -329,10 +336,12 @@ pub(super) fn set_probe(
     status: ProbeStatus,
 ) -> Result<(), String> {
     let mut result = Err("That check is gone.".to_string());
+    let mut purpose = String::new();
     svc.mutate(slug, |ledger, _| {
         let Some(probe) = ledger.knowledge.probes.iter().find(|p| p.id == id) else {
             return false;
         };
+        purpose.clone_from(&probe.purpose);
         result = match (status, probe.status) {
             (ProbeStatus::Denied, _) => Ok(()),
             (ProbeStatus::Allowed, ProbeStatus::Allowed) => Ok(()),
@@ -352,6 +361,14 @@ pub(super) fn set_probe(
         };
         result.is_ok() && ledger.knowledge.set_probe_status(id, status)
     });
+    if result.is_ok() {
+        let verdict = if status == ProbeStatus::Allowed {
+            "allow"
+        } else {
+            "deny"
+        };
+        super::learning::clicked(svc, slug, id, &purpose, verdict);
+    }
     result
 }
 
@@ -685,7 +702,16 @@ pub(super) fn answer_recipe(
     allow: bool,
 ) -> Result<(), String> {
     let mut line = None;
+    let mut learned_from = String::new();
     svc.mutate(slug, |ledger, now| {
+        if let Some(r) = ledger
+            .understanding
+            .recipes
+            .iter()
+            .find(|r| r.id == recipe_id)
+        {
+            learned_from.clone_from(&r.learned_from);
+        }
         line = recipe::answer(&mut ledger.understanding, recipe_id, allow, now)
             .ok()
             .map(|a| a.change.line);
@@ -703,5 +729,12 @@ pub(super) fn answer_recipe(
         return Err(NOT_SAVED.to_string());
     }
     svc.post(slug, ThreadRole::Event, &line, None);
+    super::learning::clicked(
+        svc,
+        slug,
+        recipe_id,
+        &format!("the release steps learned from {learned_from}"),
+        if allow { "allow" } else { "deny" },
+    );
     Ok(())
 }

@@ -53,6 +53,7 @@ use raum_core::doppel::{
     new_run_id, ops_schema, parse_research,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
+use raum_core::doppel::{Actor, Episode, learning};
 use raum_core::doppel::{
     Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share,
     build_scout_prompt,
@@ -989,9 +990,22 @@ impl DoppelService {
         let Some((cfg, session)) = enabled_session(app, update.session_id.as_str()) else {
             return;
         };
-        let Some(slug) = session.project_slug.clone() else {
-            return;
-        };
+        if let Some(slug) = self.note_prompt(&cfg, &session, update) {
+            emit_changed(app, &slug);
+        }
+    }
+
+    /// Note a prompt submitted in `session`: its claim markers, and the
+    /// journal entry with its author. A prompt is never copied into the
+    /// episodes learning keeps: a typed one is read from the journal.
+    /// Returns the project when the ledger changed.
+    pub(super) fn note_prompt(
+        &self,
+        cfg: &DoppelConfig,
+        session: &TrackedSession,
+        update: &PromptUpdated,
+    ) -> Option<String> {
+        let slug = session.project_slug.clone()?;
         // The developer is working in this project again: a look that was
         // waiting for quiet waits for the next finished turn instead.
         if let Ok(mut map) = self.inner.generation.lock() {
@@ -1035,9 +1049,7 @@ impl DoppelService {
                 },
             );
         }
-        if changed {
-            emit_changed(app, &slug);
-        }
+        changed.then_some(slug)
     }
 
     fn on_turn_end<R: Runtime>(&self, app: &AppHandle<R>, change: &AgentStateChanged) {
@@ -1810,6 +1822,13 @@ impl DoppelService {
                         self.mutate(slug, |ledger, now| {
                             ledger.note_merged(pr.number, &url, &title, now)
                         });
+                        super::learning::acted(
+                            self,
+                            slug,
+                            &format!("pr:{}", pr.number),
+                            &title,
+                            "merge",
+                        );
                     }
                     Err(e) => {
                         warn!(project = slug, pr = pr.number, error = %e, "doppel: merge failed");
@@ -3272,6 +3291,9 @@ impl DoppelService {
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
         }
+        for claim in outcome.claims.iter().cloned() {
+            super::learning::record(self, slug, Some(claim));
+        }
         // What its claims owe the developer, bound to their duties.
         for tell in &outcome.tells {
             self.post_tell(slug, tell);
@@ -3375,6 +3397,11 @@ impl DoppelService {
         .map_err(|_| RunSkip::UnknownProject)??;
 
         self.reserve_research(&key, cap)?;
+        // One doppel starts on its own is kept for learning; the
+        // developer's own request was kept as their click.
+        if let (false, Research::Item(id)) = (manual, &what) {
+            super::learning::acted_on_card(self, slug, id, Actor::Doppel, "research", None);
+        }
         let (kind, about) = match &what {
             Research::Item(id) => (ActivityKind::Researching, Some(id.as_str())),
             Research::Ideas => (ActivityKind::Ideas, None),
@@ -4378,6 +4405,23 @@ impl Applying {
                 // follows, before anything else in it is applied.
                 outcome.tells = self.verify.judge(ledger, slug, now).tells;
                 let report = ledger.apply_ops(&out.ops, limits, now);
+                outcome.claims = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.op == "claim")
+                    .filter_map(|o| {
+                        let id = o.result.as_ref().ok()?;
+                        let session = out.ops.ops.get(o.index)?.session.as_deref();
+                        Some(learning::act_on_card(
+                            ledger,
+                            id,
+                            Actor::Agent,
+                            "claim",
+                            session,
+                            now,
+                        ))
+                    })
+                    .collect();
                 // A card from a custom watch or routine sits in the stage
                 // that source declared.
                 for id in &report.added_ids {
@@ -4486,6 +4530,8 @@ pub struct TurnFailed {
 #[derive(Debug, Default)]
 struct Outcome {
     added: Vec<(String, String)>,
+    /// The sessions the look saw taking a card up, kept for learning.
+    claims: Vec<Episode>,
     escalation: Option<raum_core::doppel::Escalation>,
     /// What the run's `verify` claims owe the developer.
     tells: Vec<raum_core::doppel::duty::Tell>,
