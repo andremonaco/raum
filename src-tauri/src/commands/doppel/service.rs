@@ -303,6 +303,9 @@ struct Inner {
     /// id)`: taken before its run is spawned, released when it ends
     /// (`duties::work`).
     duty_step: Mutex<Option<(String, String)>>,
+    /// raum is quitting ([`DoppelService::shutdown`]): the quit is recorded
+    /// once, and the heartbeat no longer marks doppel alive.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 /// One entry on the activity board, ended when this is dropped — however
@@ -931,6 +934,15 @@ impl DoppelService {
         mut states: broadcast::Receiver<AgentStateChanged>,
         mut prompts: broadcast::Receiver<PromptUpdated>,
     ) {
+        // When doppel last ran: the span since then is stored as a gap.
+        let started = super::runtime::begin(&self.store, now_ms());
+        if started.gap.is_some() || !started.interrupted.is_empty() {
+            info!(
+                gap = started.gap.is_some(),
+                cut_off = started.interrupted.len(),
+                "doppel: starting after a stop"
+            );
+        }
         // Before any turn: config writes a restart cut short, then the
         // developer's messages it cut short.
         let env = chat::AppEnv { app: app.clone() };
@@ -982,9 +994,57 @@ impl DoppelService {
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(HEARTBEAT_TICK).await;
+                if svc.is_closing() {
+                    break;
+                }
+                super::runtime::mark_alive(&svc.store, now_ms());
                 svc.heartbeat(&handle).await;
             }
         });
+    }
+
+    /// raum is quitting. Records when, and what doppel was doing then, and
+    /// kills every process doppel started (an investigation would outlive
+    /// raum otherwise: a quitting process does not drop its tasks). Only the
+    /// first call does anything. Called on the real exit, next to the review
+    /// gate's shutdown.
+    pub fn shutdown(&self) {
+        if self.record_quit(now_ms()) {
+            let killed = super::process::kill_all_groups();
+            if killed > 0 {
+                info!(killed, "doppel: stopped its runs for exit");
+            }
+        }
+    }
+
+    /// Record the quit at `now`: when, and everything on the activity
+    /// board. `false` when it was recorded already.
+    pub(super) fn record_quit(&self, now: u64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.inner.closing.swap(true, SeqCst) {
+            return false;
+        }
+        let running = self
+            .inner
+            .activity
+            .all()
+            .into_iter()
+            .map(
+                |(project, activity)| raum_core::doppel::runtime::Interrupted { project, activity },
+            )
+            .collect();
+        super::runtime::record_stop(&self.store, running, now);
+        true
+    }
+
+    /// The activity board, for tests that cannot make an `AppHandle`.
+    #[cfg(test)]
+    pub(super) fn board(&self) -> &ActivityBoard {
+        &self.inner.activity
+    }
+
+    fn is_closing(&self) -> bool {
+        self.inner.closing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn on_prompt<R: Runtime>(&self, app: &AppHandle<R>, update: &PromptUpdated) {

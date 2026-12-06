@@ -597,15 +597,22 @@ pub fn run() {
                 // proceed rather than re-intercepting.
                 if code.is_none() && commands::lifecycle::begin_quit_flush_for_exit(app) {
                     api.prevent_exit();
-                } else if let Some(gate) = commands::github::review_gate::service_handle(
-                    &app.state::<state::AppHandleState>(),
-                ) {
-                    // The real exit: the process ends without dropping the
-                    // gate's tasks, so their reviewers (headless harness
-                    // processes, not tmux sessions) would outlive raum. The
-                    // cut-off runs stay `running` on disk and are reviewed
-                    // again on the next launch.
-                    gate.shutdown();
+                } else {
+                    if let Some(gate) = commands::github::review_gate::service_handle(
+                        &app.state::<state::AppHandleState>(),
+                    ) {
+                        // The real exit: the process ends without dropping the
+                        // gate's tasks, so their reviewers (headless harness
+                        // processes, not tmux sessions) would outlive raum. The
+                        // cut-off runs stay `running` on disk and are reviewed
+                        // again on the next launch.
+                        gate.shutdown();
+                    }
+                    // The same for doppel's headless runs; it also records
+                    // the quit and what it cut off, for the next start.
+                    if let Some(doppel) = app.try_state::<commands::doppel::DoppelService>() {
+                        doppel.shutdown();
+                    }
                 }
             }
         });

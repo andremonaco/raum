@@ -141,7 +141,8 @@ fn an_old_database_upgrades_with_the_new_tables() {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(applied, i64::try_from(MIGRATIONS.len()).unwrap());
-        assert_eq!(MIGRATIONS.len(), 8);
+        // The log tables are migration 8; later ones follow.
+        assert!(MIGRATIONS[7].contains("CREATE TABLE log_windows"));
         let tables: i64 = raw(dir.path())
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' \

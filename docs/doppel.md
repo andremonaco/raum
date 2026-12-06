@@ -404,6 +404,11 @@ among equals. In the top row something new for you still wins, so the count
 next to the face stays readable; the chat's header shows the activity
 anyway: the project, what it is doing, and for how long. This is kept in memory only: after a restart nothing is in flight.
 
+Quitting raum stops everything doppel runs in the background (looks,
+investigations, scouts, checks), so nothing of it keeps running after raum
+is gone. raum notes when it quit and what was cut off. The sessions you see
+in the grid are not stopped: they live in tmux.
+
 **Working for you.** A card doppel (or you) started a session for says so on
 its bubble: which harness is working on it, the fix's branch, **on its own**
 when doppel started it without a click, and the pull request with its checks
@@ -1812,6 +1817,10 @@ every project, keyed by project slug:
   many lines and errors each read counted, and the groups of errors it has
   seen, with up to three cleaned-up examples of each group. Reads are kept
   8 days, groups 30 days after they were last seen.
+- `runtime_state` and `runtime_gaps`, for all projects together: when
+  doppel was last running, when raum last quit and what doppel was doing
+  then, and each span of ten minutes or more in which raum was closed (the
+  newest 100).
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for
