@@ -26,6 +26,7 @@ use super::model::{
 use super::origin::Origin;
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
+use crate::provenance::PromptAuthor;
 
 /// Open items older than this are retired: a gap nobody acted on for two
 /// weeks is noise, not a reminder.
@@ -1317,6 +1318,30 @@ impl Ledger {
                 // The marker is only in prompts launched from the card.
                 item.claimed_by_look = false;
                 item.snoozed_until_ms = None;
+                item.updated_at_ms = now_ms;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A prompt by `author` reached `session`. When that session runs a fix
+    /// raum publishes and neither doppel (its launch brief) nor raum (text it
+    /// composed) wrote the prompt, the developer took the fix over: raum
+    /// stops publishing it. `author` comes from the delivery record, never
+    /// from the text, so a typed prompt that quotes the claim marker still
+    /// counts. Returns whether an item changed.
+    pub fn note_fix_prompt(&mut self, session: &str, author: PromptAuthor, now_ms: u64) -> bool {
+        if matches!(author, PromptAuthor::Doppel | PromptAuthor::Raum) {
+            return false;
+        }
+        let mut changed = false;
+        for item in &mut self.items {
+            if item.fix_session.as_deref() == Some(session)
+                && item.fix_destination.is_some()
+                && !item.fix_taken_over
+            {
+                item.fix_taken_over = true;
                 item.updated_at_ms = now_ms;
                 changed = true;
             }

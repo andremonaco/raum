@@ -415,6 +415,19 @@ pub(crate) fn covers(gate: &ReviewGate, head: &str) -> bool {
     !head.is_empty() && (gate.head_sha == head || gate.reviewed_sha.as_deref() == Some(head))
 }
 
+/// A finished, passing review of exactly `sha`, run Isolated, with no
+/// reviewer commit on top: the only review raum's publisher pushes on
+/// (plan 70, A4). Unlike [`covers`], a run still going and a reviewer's own
+/// commit never count, and neither do `Overridden` or `Exempt`.
+pub(crate) fn passed_exactly(gate: &ReviewGate, sha: &str) -> bool {
+    !sha.is_empty()
+        && gate.status == GateStatus::Passed
+        && gate.finished_at.is_some()
+        && gate.posture == GatePosture::Isolated
+        && gate.head_sha == sha
+        && gate.reviewed_sha.as_deref().is_none_or(|r| r == sha)
+}
+
 /// What a pull request's first sighting makes of the run its branch got
 /// before the pull request was opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -629,6 +642,11 @@ impl ReviewGateService {
             })
             .map(|cfg| cfg.pull_requests.review_gate)
             .unwrap_or_default()
+    }
+
+    /// The gate is switched on and has a reviewer.
+    pub(crate) fn is_active(&self) -> bool {
+        self.config().is_active()
     }
 
     fn record(&self, key: &str) -> Option<ReviewGate> {
@@ -955,6 +973,11 @@ impl ReviewGateService {
         if none_left {
             warn!(key = %key, path = %path, "review_gate: no reviewer can run isolated");
             self.announce(path, pr, GateStatus::Error);
+            crate::commands::doppel::publish::after_review(
+                &self.inner.app,
+                path,
+                &pr.head_ref_name,
+            );
             return;
         }
         info!(key = %key, path = %path, ?posture, "review_gate: run started");
@@ -1088,6 +1111,14 @@ impl ReviewGateService {
 
         self.announce(&path, &pr, gate.status);
         self.finish(&key, run);
+        if gate.posture == GatePosture::Isolated {
+            // A review of doppel's fix: raum's publisher takes it from here.
+            crate::commands::doppel::publish::after_review(
+                &self.inner.app,
+                &path,
+                &pr.head_ref_name,
+            );
+        }
     }
 
     /// Update reviewer `id` of run `run`. False when the run was replaced and
@@ -1285,6 +1316,60 @@ impl ReviewGateService {
         head: &str,
         base: Option<&str>,
     ) {
+        self.request_review(path, branch, head, base, |g| {
+            covers(g, head) && !g.interrupted()
+        })
+        .await;
+    }
+
+    /// A review of exactly `head` for raum's publisher (plan 70, A4): as
+    /// [`Self::request_pre_pr`], except that a run which only `covers` the
+    /// head (a reviewer's own commit on top of the one it was handed) does
+    /// not stand in for it. Nothing starts while a run of `head` is going
+    /// or once one passed it exactly.
+    pub(crate) async fn request_publish_review(
+        &self,
+        path: &str,
+        branch: &str,
+        head: &str,
+        base: &str,
+    ) {
+        self.request_review(path, branch, head, Some(base), |g| {
+            g.head_sha == head
+                && !g.interrupted()
+                && (g.status == GateStatus::Running || passed_exactly(g, head))
+        })
+        .await;
+    }
+
+    /// The newest review record of `branch` in the repository whose shared
+    /// git directory is `common`: its run before the pull request, or the
+    /// pull request's own run in the worktree at `path`.
+    pub(crate) fn branch_record(
+        &self,
+        common: &str,
+        path: &str,
+        branch: &str,
+    ) -> Option<ReviewGate> {
+        let key = pre_pr_key(common, branch);
+        let records = self.inner.records.lock().ok()?;
+        records
+            .values()
+            .filter(|g| g.branch.as_deref() == Some(branch) && (g.key == key || g.path == path))
+            .max_by_key(|g| g.started_at)
+            .cloned()
+    }
+
+    /// Start a run before the pull request unless `done` says the record
+    /// already answers for `head`.
+    async fn request_review(
+        &self,
+        path: &str,
+        branch: &str,
+        head: &str,
+        base: Option<&str>,
+        done: impl Fn(&ReviewGate) -> bool,
+    ) {
         let cfg = self.config();
         if !cfg.is_active() || worktree_head(path).as_deref() != Some(head) {
             return;
@@ -1295,10 +1380,7 @@ impl ReviewGateService {
         let key = pre_pr_key(&common, branch);
         let lock = self.observation_lock(&key);
         let _guard = lock.lock().await;
-        if self
-            .record(&key)
-            .is_some_and(|g| covers(&g, head) && !g.interrupted())
-        {
+        if self.record(&key).is_some_and(|g| done(&g)) {
             return;
         }
         let base = match base.map(str::trim).filter(|b| !b.is_empty()) {
@@ -1960,6 +2042,10 @@ mod tests {
 
     #[test]
     fn a_doppel_branch_is_reviewed_isolated_before_and_after_its_pr() {
+        // `git` is found on PATH, which another test empties meanwhile.
+        let _path = crate::commands::agent::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, doppel, projects, wt) =
             doppel_repo("doppel/x-0001-aa0001", "doppel/x-0001-aa0001");
         // The posture follows the branch and the repository only, so the run
@@ -1991,6 +2077,10 @@ mod tests {
 
     #[test]
     fn other_branches_keep_the_normal_posture() {
+        // `git` is found on PATH, which another test empties meanwhile.
+        let _path = crate::commands::agent::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, doppel, projects, wt) = doppel_repo("feat/mine", "doppel/x-0001-aa0001");
         assert_eq!(
             gate_posture(&doppel, &projects, &wt, "feat/mine"),

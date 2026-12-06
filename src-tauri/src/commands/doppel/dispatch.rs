@@ -211,6 +211,8 @@ pub(super) fn auto_fix_refusal(
         Some("the plan is nearly used up")
     } else if item.outside_input {
         Some("it came from text written outside the project")
+    } else if item.fix_declined {
+        Some("you said no to pushing its last fix")
     } else if item.pr.as_ref().is_some_and(|pr| pr.state == "open") {
         // Reopened (its session went quiet) while the last attempt's pull
         // request is still open: a new attempt would orphan it.
@@ -335,6 +337,16 @@ pub(super) fn mark_fix_started(
     item.fix_harness = Some(harness);
     item.fix_destination.clone_from(destination);
     item.fix_git_snapshot.clone_from(snapshot);
+    // What the publisher knows of the last attempt starts over.
+    item.fix_session = Some(started.session_id.clone());
+    item.fix_taken_over = false;
+    item.fix_handed_over = false;
+    item.fix_pushed = None;
+    item.fix_review_rounds = 0;
+    if origin == FixOrigin::User {
+        // Their click is a new decision about this card.
+        item.fix_declined = false;
+    }
     item.dispatched_at_ms = now_ms;
     item.dispatch_auto = origin == FixOrigin::Auto;
     item.fix_failed_at_ms = 0;

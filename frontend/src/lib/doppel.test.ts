@@ -98,6 +98,8 @@ import {
   confirmDoppelEffect,
   doppelDestination,
   doppelMessageActions,
+  doppelPublishQuestion,
+  answerDoppelPublish,
   DOPPEL_FIX_HANDOVER,
   copyDoppelFixBrief,
   loadDoppelThreadPage,
@@ -2343,6 +2345,41 @@ describe("duties (plan 40)", () => {
     });
     invoke.mockRejectedValueOnce("doppel no longer has that.");
     await expect(doppelDutySettle("p", "d1", "done")).rejects.toBe("doppel no longer has that.");
+  });
+
+  it("a held push is a question only while it is live, and its answer names only the duty", async () => {
+    const held = duty({
+      id: "p1",
+      kind: "publish",
+      state: "waiting",
+      nextActor: "developer",
+      actions: [],
+    });
+    expect(doppelPublishQuestion(held)).toBe(true);
+    expect(doppelPublishQuestion({ ...held, state: "done" })).toBe(false);
+    expect(doppelPublishQuestion({ ...held, state: "dropped" })).toBe(false);
+    expect(doppelPublishQuestion(duty({ kind: "fix" }))).toBe(false);
+    expect(doppelPublishQuestion(undefined)).toBe(false);
+    // No menu entries: only Allow / Not this one settle it.
+    const ask: DoppelMessage = {
+      seq: 3,
+      atMs: NOW,
+      role: "doppel",
+      text: 'The fix for "x" changes how CI runs (.github/workflows/ci.yml). Push commit 0123456 to `b` on r and open the pull request?',
+      dutyId: "p1",
+    };
+    expect(
+      doppelMessageActions(ask, [], { project: "p", duties: [held] }).map((a) => a.id),
+    ).toEqual(["reply"]);
+    invoke.mockResolvedValueOnce("Pushed 0123456; pull request #7.");
+    expect(await answerDoppelPublish("p", "p1", true)).toBe("Pushed 0123456; pull request #7.");
+    expect(invoke).toHaveBeenLastCalledWith("doppel_publish_answer", {
+      projectSlug: "p",
+      dutyId: "p1",
+      allow: true,
+    });
+    invoke.mockRejectedValueOnce("This is already settled.");
+    expect(await answerDoppelPublish("p", "p1", false)).toBe("This is already settled.");
   });
 });
 

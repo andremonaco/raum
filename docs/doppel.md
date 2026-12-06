@@ -1408,10 +1408,23 @@ project's `project.toml`.
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
 
 No fix pushes itself. A fix session, and every reviewer that checks it, runs
-in a sandbox without network: it changes the code and commits, and its commit
-waits in its worktree. If none
-of your agents can run in such a sandbox, doppel does not start fixes itself;
-it gives you the brief to start in your own session.
+in a sandbox without network: it changes the code and commits. raum then
+pushes exactly the commit the review passed and opens the pull request; if a
+reviewer changes something, the new commit is reviewed again. When the fix
+changes how CI runs, how releases are published, what your agents read, git
+hooks or doppel's settings, or when it was based on outside text, doppel asks
+you first, and Allow pushes that one commit. If none of your agents can run
+in such a sandbox, doppel does not start fixes itself; it gives you the brief
+to start in your own session.
+
+raum pushes from its own process with your git login, to the remote recorded
+when the fix started, never forced and without running any git hook. It
+leaves the fix to you, and says so on the card, when you typed into the fix
+session yourself, when the repository's git settings or hooks changed while
+it ran, when the review gate is off or the review did not pass, when the
+reviewers kept changing it, or when the branch on the remote has commits
+nobody reviewed. Not this one puts the card back as open, and doppel does not
+start another fix of it on its own.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
 per project per day. Text written outside the project (an issue, someone

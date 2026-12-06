@@ -455,27 +455,55 @@ impl DoppelService {
 
     /// `branch` is one a fix of doppel's runs on, in the repository whose
     /// shared git directory is `common_dir`: an item of a project in
-    /// `projects` (slug and root) started its fix there. Only projects with
-    /// such an item are asked for their git directory.
+    /// `projects` (slug and root) started its fix there.
     pub fn is_doppel_branch(
         &self,
         common_dir: &str,
         branch: &str,
         projects: &[(String, std::path::PathBuf)],
     ) -> bool {
+        !self
+            .fixes_on_branch(common_dir, branch, projects)
+            .is_empty()
+    }
+
+    /// The items (project and id) whose fix runs on `branch` in the
+    /// repository whose shared git directory is `common_dir`, among
+    /// `projects` (slug and root). Only projects with such an item are asked
+    /// for their git directory.
+    pub fn fixes_on_branch(
+        &self,
+        common_dir: &str,
+        branch: &str,
+        projects: &[(String, std::path::PathBuf)],
+    ) -> Vec<(String, String)> {
         let same = |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(a), Ok(b)) => a == b,
             _ => a == b,
         };
-        !branch.trim().is_empty()
-            && projects.iter().any(|(slug, root)| {
-                self.ledger(slug)
-                    .items
-                    .iter()
-                    .any(|i| i.fix_branch.as_deref() == Some(branch))
-                    && crate::commands::github::review_gate::git_common_dir(&root.to_string_lossy())
-                        .is_some_and(|dir| same(&dir, common_dir))
-            })
+        if branch.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        for (slug, root) in projects {
+            let ids: Vec<String> = self
+                .ledger(slug)
+                .items
+                .iter()
+                .filter(|i| i.fix_branch.as_deref() == Some(branch))
+                .map(|i| i.id.clone())
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let here =
+                crate::commands::github::review_gate::git_common_dir(&root.to_string_lossy())
+                    .is_some_and(|dir| same(&dir, common_dir));
+            if here {
+                found.extend(ids.into_iter().map(|id| (slug.clone(), id)));
+            }
+        }
+        found
     }
 
     pub fn thread(&self, slug: &str, limit: usize) -> Vec<ThreadMessage> {
@@ -1053,6 +1081,9 @@ impl DoppelService {
                 author,
                 now,
             );
+            // A prompt into a fix raum publishes that doppel or raum did not
+            // write: the developer took the fix over (plan 70, A4).
+            ledger.note_fix_prompt(&session.session_id, author, now);
             // A session doppel started on a card from outside text works
             // from that text: what it says goes to the outside run (plan 70
             // §3.2). From the ledger, never from the prompt.
@@ -1126,6 +1157,24 @@ impl DoppelService {
         });
         if changed {
             emit_changed(app, &slug);
+        }
+        // A fix raum publishes finished a turn: its commit goes to review,
+        // and from there to the remote (plan 70, A4).
+        if completed {
+            let fixes: Vec<String> = self
+                .ledger(&slug)
+                .items
+                .iter()
+                .filter(|i| {
+                    i.fix_session.as_deref() == Some(session.session_id.as_str())
+                        && i.fix_destination.is_some()
+                        && !i.fix_handed_over
+                })
+                .map(|i| i.id.clone())
+                .collect();
+            for id in fixes {
+                super::publish::after_turn(app, self, &slug, &id);
+            }
         }
         if muted && !changed {
             return;

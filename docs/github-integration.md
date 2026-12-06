@@ -268,7 +268,10 @@ MCP servers or plugins. The ship role commits its fixes and does not push;
 the review role only reads. A reviewer whose harness cannot be kept from
 pushing (today every harness but Codex) is *skipped* and says so; it neither
 passes nor blocks. When none is left the review ends as an error: "No
-reviewer could run without push access."
+reviewer could run without push access." Only a finished, passing isolated
+review of exactly the commit counts; raum then pushes that commit and opens
+the pull request itself (see [doppel](./doppel.md), "What it may do on its
+own"). A run you skipped or one that was exempt never does.
 
 **For agents.** raum's agent skill tells every harness: open pull requests
 with `gh pr create`; if it refuses, wait with `raum gate status --wait` and

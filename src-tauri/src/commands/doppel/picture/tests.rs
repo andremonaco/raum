@@ -232,8 +232,8 @@ fn settle_refuses_action_not_offered() {
         "untouched"
     );
 
-    // A publish duty (the learning plan's kind, held for the developer's
-    // Allow) loads here as a kind this build does not know: no actions.
+    // A publish duty (plan 70, held for the developer's Allow) offers no
+    // actions: only its own answer settles it.
     let publish: Duty = serde_json::from_value(serde_json::json!({
         "id": "d0000000001",
         "kind": "publish",
@@ -242,7 +242,7 @@ fn settle_refuses_action_not_offered() {
         "nextActor": "developer",
     }))
     .unwrap();
-    assert_eq!(publish.kind, DutyKind::Other);
+    assert_eq!(publish.kind, DutyKind::Publish);
     assert!(refusal(&publish, ACTION_DONE).is_some());
     assert!(refusal(&publish, ACTION_DROP).is_some());
 

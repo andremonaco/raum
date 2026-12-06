@@ -201,6 +201,29 @@ pub struct DoppelItem {
     /// The repository's git `config` and hooks when that fix started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_git_snapshot: Option<GitDirSnapshot>,
+    /// The session that fix runs in, as started. Kept when the claim moves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_session: Option<String>,
+    /// A prompt reached that session that neither doppel nor raum wrote (the
+    /// developer typed, another session sent, or nobody can tell): the fix
+    /// is theirs now and raum does not push it. From the delivery record,
+    /// never from the text ([`Ledger::note_fix_prompt`](super::Ledger::note_fix_prompt)).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix_taken_over: bool,
+    /// raum left the fix to the developer and said why on the card; it
+    /// publishes nothing more of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix_handed_over: bool,
+    /// The commit raum pushed for that fix, last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_pushed: Option<String>,
+    /// Reviews of a reviewer's own commit on top of the fix so far (at most
+    /// two, then the fix is handed over).
+    pub fix_review_rounds: u32,
+    /// The developer said no to pushing a commit of this fix: no automatic
+    /// attempt starts on it until they start one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fix_declined: bool,
     /// The stage the custom watch or routine this came from declared (set
     /// by raum when the card is added). Built-in watches have theirs in
     /// [`DoppelItem::stage`].

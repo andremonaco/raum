@@ -833,6 +833,27 @@ export async function doppelDutySettle(
   await invoke("doppel_duty_settle", { projectSlug: slug, dutyId: id, how });
 }
 
+/** A live held push (plan 70): a reviewed commit of doppel's fix that waits
+ *  for the user's Allow before raum pushes it. Its message asks the
+ *  question; only `answerDoppelPublish` settles it. */
+export const doppelPublishQuestion = (duty: DoppelDuty | undefined): boolean =>
+  duty !== undefined && duty.kind === "publish" && doppelDutyLive(duty);
+
+/** Allow (push exactly the commit asked about and open the pull request) or
+ *  Not this one. The commit and where it goes come from the duty, never from
+ *  here. Resolves to the sentence for the hint line. */
+export async function answerDoppelPublish(
+  slug: string,
+  dutyId: string,
+  allow: boolean,
+): Promise<string> {
+  try {
+    return await invoke<string>("doppel_publish_answer", { projectSlug: slug, dutyId, allow });
+  } catch (e) {
+    return String(e);
+  }
+}
+
 // ── How doppel understands a project (plan 25) ──────────────────────────
 
 export type DoppelLifeStage =

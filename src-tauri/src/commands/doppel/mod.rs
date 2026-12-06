@@ -14,6 +14,7 @@ mod learning;
 mod pick;
 pub mod picture;
 mod process;
+pub mod publish;
 pub mod reach;
 pub mod service;
 mod situation;

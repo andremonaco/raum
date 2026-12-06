@@ -195,6 +195,7 @@ pub fn work_kind(kind: DutyKind) -> Option<WorkKind> {
         | DutyKind::Fix
         | DutyKind::Decision
         | DutyKind::Recipe
+        | DutyKind::Publish
         | DutyKind::Other => return None,
     })
 }
@@ -445,6 +446,7 @@ fn reasons(duty: &Duty, now_ms: u64) -> (String, String) {
         | DutyKind::Fix
         | DutyKind::Decision
         | DutyKind::Recipe
+        | DutyKind::Publish
         | DutyKind::Other => {
             let title = work_title(duty);
             (title.clone(), title)
@@ -660,6 +662,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
         | DutyKind::Fix
         | DutyKind::Decision
         | DutyKind::Recipe
+        | DutyKind::Publish
         | DutyKind::Other => Vec::new(),
     }
 }

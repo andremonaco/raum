@@ -333,12 +333,12 @@ fn update_never_rewrites_unknown_kind() {
     let store = DoppelStore::new(dir.path());
     // Make sure the table exists, then write a row as a newer raum would.
     assert!(store.duties("p", DutyFilter::All).is_empty());
-    let body = r#"{"id":"dnew","kind":"publish","subject":"publish:a@b","state":"waiting","nextActor":"developer","shiny":true}"#;
+    let body = r#"{"id":"dnew","kind":"not_yet_known","subject":"later:a@b","state":"waiting","nextActor":"developer","shiny":true}"#;
     raw(dir.path())
         .execute(
             "INSERT INTO duties (project, id, kind, subject, state, next_actor,
                 created_at_ms, updated_at_ms, body)
-             VALUES ('p', 'dnew', 'publish', 'publish:a@b', 'waiting', 'developer', 1, 1, ?1)",
+             VALUES ('p', 'dnew', 'not_yet_known', 'later:a@b', 'waiting', 'developer', 1, 1, ?1)",
             [body],
         )
         .unwrap();

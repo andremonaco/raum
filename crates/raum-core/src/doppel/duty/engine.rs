@@ -266,6 +266,7 @@ pub fn reads(
             | DutyKind::Tidy
             | DutyKind::Evolve
             | DutyKind::Operate
+            | DutyKind::Publish
             | DutyKind::Other => {}
         }
     }
@@ -292,6 +293,7 @@ pub fn pairs_to_check(store: &DoppelStore, slug: &str, seen: &Seen) -> Vec<(Stri
             | DutyKind::Tidy
             | DutyKind::Evolve
             | DutyKind::Operate
+            | DutyKind::Publish
             | DutyKind::Other => Vec::new(),
         })
         .collect();
@@ -339,6 +341,7 @@ fn step_kind(
         DutyKind::Verify => verify::step(duty, ledger, seen, receipts),
         DutyKind::Fix => fix::step(duty, ledger, seen, held),
         DutyKind::Decision => decision::step(duty, ledger, seen),
+        DutyKind::Publish => super::publish::step(duty, ledger, seen),
         DutyKind::Condition
         | DutyKind::Recipe
         | DutyKind::Respond

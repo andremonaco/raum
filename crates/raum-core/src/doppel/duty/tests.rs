@@ -146,7 +146,7 @@ fn unknown_evidence_source_loads_as_code() {
     assert_eq!(e.at_ms, 5);
     // And a duty of a kind this build does not know loads as `other`.
     let d: Duty =
-        serde_json::from_str(r#"{"id":"d1","kind":"publish","state":"waiting"}"#).unwrap();
+        serde_json::from_str(r#"{"id":"d1","kind":"not_yet_known","state":"waiting"}"#).unwrap();
     assert_eq!(d.kind, DutyKind::Other);
     assert_eq!(d.state, DutyState::Waiting);
     // What is written reads back as written.

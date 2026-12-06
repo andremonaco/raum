@@ -373,7 +373,7 @@ pub(super) fn rate_limit_wait(raw: &str, now_unix: u64) -> Option<Duration> {
 /// logged into; `owner`/`repo` build release URLs and feed the GraphQL
 /// queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Remote {
+pub(crate) struct Remote {
     pub host: String,
     pub owner: String,
     pub repo: String,
@@ -384,7 +384,7 @@ pub(super) struct Remote {
 /// (`ssh://`, `https://`, `git://`, optional user and port) and plain
 /// `host/owner/repo`. Anything else — a local path, a single-segment URL —
 /// returns `None`, which the callers read as "not a GitHub remote".
-pub(super) fn parse_remote_url(url: &str) -> Option<Remote> {
+pub(crate) fn parse_remote_url(url: &str) -> Option<Remote> {
     let url = url.trim();
     if url.is_empty() {
         return None;

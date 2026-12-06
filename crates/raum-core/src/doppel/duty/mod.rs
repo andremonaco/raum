@@ -40,6 +40,7 @@ pub mod evolve;
 pub mod fix;
 pub mod maintain;
 pub mod operate;
+pub mod publish;
 pub mod respond;
 pub mod tidy;
 pub mod verify;
@@ -112,6 +113,9 @@ pub enum DutyKind {
     Evolve,
     /// An error a log the developer allowed keeps showing.
     Operate,
+    /// A reviewed commit of doppel's that waits for the developer's click
+    /// before raum pushes it (plan 70): free, settled only by their answer.
+    Publish,
     /// Written by a newer raum. Also the default, which the store refuses
     /// to open: every duty names its kind.
     #[default]
@@ -120,7 +124,7 @@ pub enum DutyKind {
 }
 
 impl DutyKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Verify,
         Self::Condition,
         Self::Fix,
@@ -131,6 +135,7 @@ impl DutyKind {
         Self::Tidy,
         Self::Evolve,
         Self::Operate,
+        Self::Publish,
     ];
 
     #[must_use]
@@ -146,6 +151,7 @@ impl DutyKind {
             Self::Tidy => "tidy",
             Self::Evolve => "evolve",
             Self::Operate => "operate",
+            Self::Publish => "publish",
             Self::Other => "other",
         }
     }
@@ -404,6 +410,8 @@ pub const ACTION_DROP: &str = "drop";
 /// Why an action a duty does not offer is refused, unless its kind says
 /// more.
 const NOT_OFFERED: &str = "That is not offered here.";
+/// Why a held push is not settled from a menu.
+pub const PUBLISH_REFUSAL: &str = "Answer its question: Allow or Not this one.";
 
 impl Duty {
     /// The ⋯ entries a message or line about this duty offers: `done`
@@ -424,7 +432,7 @@ impl Duty {
             | DutyKind::Tidy
             | DutyKind::Evolve
             | DutyKind::Operate => work::actions(self),
-            DutyKind::Condition | DutyKind::Other => Vec::new(),
+            DutyKind::Condition | DutyKind::Publish | DutyKind::Other => Vec::new(),
         }
     }
 
@@ -437,6 +445,7 @@ impl Duty {
         match self.kind {
             DutyKind::Condition => "A failure closes when it is no longer reported.",
             DutyKind::Other => "This version of raum cannot settle it.",
+            DutyKind::Publish => PUBLISH_REFUSAL,
             DutyKind::Respond
             | DutyKind::Maintain
             | DutyKind::Tidy
@@ -791,7 +800,7 @@ pub fn check_key(note: &str) -> String {
 pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
     if matches!(
         after.kind,
-        DutyKind::Condition | DutyKind::Decision | DutyKind::Other
+        DutyKind::Condition | DutyKind::Decision | DutyKind::Publish | DutyKind::Other
     ) || work::spec(after.kind).is_some()
     {
         return None;

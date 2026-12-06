@@ -2484,6 +2484,26 @@ describe("<DoppelChat> what doppel owes", () => {
     expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual(["Reply"]);
   });
 
+  it("a held push asks with Allow / Not this one and sends only the duty", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown) =>
+      cmd === "doppel_publish_answer" ? "Pushed 0123456; pull request #7." : null,
+    );
+    chat(owing(duty({ kind: "publish", state: "waiting", actions: [] })));
+    expect(screen.getByTestId("doppel-pinned").textContent).toContain("needs you");
+    await fireEvent.click(screen.getByRole("button", { name: "Allow: pushing this commit" }));
+    await waitFor(() =>
+      expect(called("doppel_publish_answer")).toEqual([
+        { projectSlug: "p", dutyId: "d1", allow: true },
+      ]),
+    );
+    await waitFor(() => expect(screen.getByText("Pushed 0123456; pull request #7.")).toBeTruthy());
+    cleanup();
+    // Settled: no buttons.
+    chat(owing(duty({ kind: "publish", state: "done", actions: [] })));
+    expect(screen.queryByRole("button", { name: "Allow: pushing this commit" })).toBeNull();
+  });
+
   it("with a failure still reported and nothing pinned, it is not all clear", () => {
     markDoppelIntroRead();
     chat(

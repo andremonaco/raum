@@ -101,6 +101,8 @@ import {
   setDoppelPermission,
   loadDoppelFixPrompt,
   copyDoppelFixBrief,
+  answerDoppelPublish,
+  doppelPublishQuestion,
   performDoppelAction,
   leaveOutDoppelCheck,
   markDoppelIntroRead,
@@ -1690,6 +1692,11 @@ export const DoppelChat: Component<{
                 // A question about a change: its answers, then what it got.
                 const asking = () =>
                   r().effects.filter((e) => e.state === "awaiting" && e.choices.length > 0);
+                // A reviewed commit waiting for the user's Allow before raum pushes it.
+                const publish = () => {
+                  const duty = doppelMessageDuty(m(), viewOf(row().slug)?.duties);
+                  return doppelPublishQuestion(duty) ? duty : undefined;
+                };
                 const outcomes = () =>
                   r().effects.flatMap((e) =>
                     e.state !== "awaiting" && e.outcome ? [e.outcome] : [],
@@ -1736,7 +1743,16 @@ export const DoppelChat: Component<{
                         tail={row().tail}
                         menu={menu()}
                         choices={
-                          asking().length > 0 ? (
+                          publish() ? (
+                            <AllowChoices
+                              what="pushing this commit"
+                              onAnswer={(allow) =>
+                                void answerDoppelPublish(row().slug, publish()!.id, allow).then(
+                                  setHint,
+                                )
+                              }
+                            />
+                          ) : asking().length > 0 ? (
                             <For each={asking()}>
                               {(e) => (
                                 <Choices
