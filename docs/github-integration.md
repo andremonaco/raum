@@ -261,6 +261,15 @@ A custom slash command only works on a harness that has it — pin the harness
 when you use one. See
 [`[pull_requests.review_gate]`](./config.md#pull_requestsreview_gate).
 
+**doppel's fixes.** A branch a fix of doppel's runs on is reviewed
+*isolated*, before its pull request and after: every reviewer runs on raum's
+own flags only (never the ones you customised), in a sandbox without network,
+MCP servers or plugins. The ship role commits its fixes and does not push;
+the review role only reads. A reviewer whose harness cannot be kept from
+pushing (today every harness but Codex) is *skipped* and says so; it neither
+passes nor blocks. When none is left the review ends as an error: "No
+reviewer could run without push access."
+
 **For agents.** raum's agent skill tells every harness: open pull requests
 with `gh pr create`; if it refuses, wait with `raum gate status --wait` and
 run it again. `raum gate status [--wait] [--json]` reports the gate from

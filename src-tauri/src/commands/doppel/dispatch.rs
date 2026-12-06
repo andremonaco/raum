@@ -63,7 +63,7 @@ const NO_ISOLATED_WORKER: &str = "no installed agent can run a fix that cannot p
 /// Unset in a fix session's environment. An extra layer only: credential
 /// files stay reachable without the sandbox, which is what keeps it from
 /// pushing.
-pub(super) const WORKER_UNSET_ENV: &[&str] = &[
+pub(crate) const WORKER_UNSET_ENV: &[&str] = &[
     "SSH_AUTH_SOCK",
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -74,7 +74,7 @@ pub(super) const WORKER_UNSET_ENV: &[&str] = &[
 
 /// Set in a fix session's environment: raum's `gh` refuses to open a pull
 /// request there, and git never prompts for a password.
-pub(super) const WORKER_SET_ENV: &[(&str, &str)] =
+pub(crate) const WORKER_SET_ENV: &[(&str, &str)] =
     &[(DOPPEL_WORKER_ENV, "1"), ("GIT_TERMINAL_PROMPT", "0")];
 
 /// Who asked for the fix.

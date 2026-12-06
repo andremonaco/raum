@@ -453,6 +453,31 @@ impl DoppelService {
         ledger
     }
 
+    /// `branch` is one a fix of doppel's runs on, in the repository whose
+    /// shared git directory is `common_dir`: an item of a project in
+    /// `projects` (slug and root) started its fix there. Only projects with
+    /// such an item are asked for their git directory.
+    pub fn is_doppel_branch(
+        &self,
+        common_dir: &str,
+        branch: &str,
+        projects: &[(String, std::path::PathBuf)],
+    ) -> bool {
+        let same = |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => a == b,
+        };
+        !branch.trim().is_empty()
+            && projects.iter().any(|(slug, root)| {
+                self.ledger(slug)
+                    .items
+                    .iter()
+                    .any(|i| i.fix_branch.as_deref() == Some(branch))
+                    && crate::commands::github::review_gate::git_common_dir(&root.to_string_lossy())
+                        .is_some_and(|dir| same(&dir, common_dir))
+            })
+    }
+
     pub fn thread(&self, slug: &str, limit: usize) -> Vec<ThreadMessage> {
         let _io = self.inner.io.lock();
         self.store.read_thread(slug, limit)

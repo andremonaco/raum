@@ -220,20 +220,36 @@ impl HeadlessHarness for Codex {
     fn worker_flags(&self, worktree: &Path, git_dirs: &[String]) -> Option<String> {
         let mut args: Vec<String> = vec!["--ask-for-approval".into(), "on-request".into()];
         args.extend(worker_profile(git_dirs));
-        let configs = [read_config(), project_config(worktree)];
-        args.extend(no_extensions(&configs));
-        Some(
-            args.iter()
-                .map(|arg| {
-                    if arg.starts_with('-') {
-                        arg.clone()
-                    } else {
-                        shell_single_quote(arg)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+        args.extend(no_extensions(&[read_config(), project_config(worktree)]));
+        Some(shell_args(&args))
+    }
+
+    /// `codex exec` has no `--ask-for-approval`: the run never asks
+    /// (`approval_policy="never"`), so what the sandbox refuses fails.
+    /// Ship: the worker's profile. Review: the read profile, its network
+    /// switched off by name like the worker's.
+    fn gate_isolated_flags(
+        &self,
+        role: GateRole,
+        worktree: &Path,
+        git_dirs: &[String],
+    ) -> Option<String> {
+        let mut args: Vec<String> = match role {
+            GateRole::Ship => worker_profile(git_dirs),
+            GateRole::Review => {
+                let mut read = read_profile();
+                read.extend([
+                    "-c".to_string(),
+                    format!("permissions.{READ_PROFILE}.network.enabled=false"),
+                    "-c".to_string(),
+                    "web_search=\"disabled\"".to_string(),
+                ]);
+                read
+            }
+        };
+        args.extend(["-c".to_string(), "approval_policy=\"never\"".to_string()]);
+        args.extend(no_extensions(&[read_config(), project_config(worktree)]));
+        Some(shell_args(&args))
     }
 
     /// Ship: a linked worktree's git dir is outside the checkout, so without
@@ -357,6 +373,20 @@ fn filesystem_table(paths: &[(String, &str)]) -> String {
         workspace.join(","),
         top.join(",")
     )
+}
+
+/// `args` as one shell string: flags as they are, every value quoted.
+fn shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.starts_with('-') {
+                arg.clone()
+            } else {
+                shell_single_quote(arg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The permission profile a fix session runs under ([`worker_profile`]).

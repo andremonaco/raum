@@ -359,6 +359,7 @@ fn is_wrapper(file: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::commands::github::review_gate::{ReviewerRun, ReviewerStatus};
+    use raum_core::review::gate::GatePosture;
 
     fn target() -> Target {
         Target {
@@ -389,6 +390,7 @@ mod tests {
                 detail: None,
                 log_path: "/logs/ship.log".to_string(),
             }],
+            posture: GatePosture::Normal,
         }
     }
 

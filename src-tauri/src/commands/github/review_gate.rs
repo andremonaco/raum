@@ -36,6 +36,11 @@
 //!
 //! The GitHub integration feeds the net from worktree PR sightings and
 //! eligible Dependabot candidates; the pre-PR path needs no GitHub at all.
+//!
+//! A branch doppel's fix runs on is reviewed [`GatePosture::Isolated`],
+//! before its pull request and after: raum's isolated flags only, never a
+//! reviewer's own, so no reviewer can push; one whose harness cannot be
+//! isolated for its role is skipped and the record says so.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,9 +51,10 @@ use std::time::Duration;
 
 use raum_core::AgentKind;
 use raum_core::config::{GateReviewer, GateRole, ReviewGateConfig};
+use raum_core::doppel::harness::worker_git_dirs;
 use raum_core::review::gate::{
-    GatePromptVars, GateVerdict, gate_harnesses, parse_verdict, render_gate_command,
-    resolve_harnesses,
+    GatePosture, GatePromptVars, GateVerdict, IsolatedRun, can_review_isolated, gate_harnesses,
+    parse_verdict, render_gate_command, render_isolated_gate_command, resolve_harnesses,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
@@ -102,6 +108,9 @@ pub enum ReviewerStatus {
     Passed,
     Failed,
     Error,
+    /// Not run: an isolated run's reviewer whose harness cannot be kept
+    /// from pushing. Neither passes nor blocks.
+    Skipped,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -147,6 +156,10 @@ pub struct ReviewGate {
     pub started_at: u64,
     pub finished_at: Option<u64>,
     pub reviewers: Vec<ReviewerRun>,
+    /// How the reviewers ran: [`GatePosture::Isolated`] on a branch doppel's
+    /// fix runs on.
+    #[serde(default)]
+    pub posture: GatePosture,
 }
 
 impl ReviewGate {
@@ -267,15 +280,62 @@ pub(super) fn worktree_merge_blocker(
 /// Fold the reviewers' results into the run's status. Anything unanswered
 /// counts as an error, never as a pass.
 pub(super) fn rollup(reviewers: &[ReviewerRun]) -> GateStatus {
-    if reviewers.iter().any(|r| r.status == ReviewerStatus::Error) {
+    // A skipped reviewer neither passes nor blocks; none that ran is no pass.
+    let ran: Vec<&ReviewerRun> = reviewers
+        .iter()
+        .filter(|r| r.status != ReviewerStatus::Skipped)
+        .collect();
+    if ran.iter().any(|r| r.status == ReviewerStatus::Error) {
         GateStatus::Error
-    } else if reviewers.iter().any(|r| r.status == ReviewerStatus::Failed) {
+    } else if ran.iter().any(|r| r.status == ReviewerStatus::Failed) {
         GateStatus::Failed
-    } else if reviewers.iter().all(|r| r.status == ReviewerStatus::Passed) {
+    } else if !ran.is_empty() && ran.iter().all(|r| r.status == ReviewerStatus::Passed) {
         GateStatus::Passed
     } else {
         GateStatus::Error
     }
+}
+
+/// What an isolated run's record says when no reviewer is left to run.
+pub(super) const NO_ISOLATED_REVIEWER: &str = "No reviewer could run without push access.";
+
+/// How each reviewer of a run starts: `None` = it runs; `Some((status,
+/// detail))` = it is recorded as that and never started. In an isolated run
+/// a reviewer whose harness cannot be isolated for its role is skipped; when
+/// that leaves none, every one is an error saying so.
+pub(super) fn reviewer_starts(
+    posture: GatePosture,
+    reviewers: &[&GateReviewer],
+    harnesses: &[Option<AgentKind>],
+) -> Vec<Option<(ReviewerStatus, String)>> {
+    if posture == GatePosture::Normal {
+        return vec![None; reviewers.len()];
+    }
+    let runs: Vec<bool> = reviewers
+        .iter()
+        .zip(harnesses)
+        .map(|(r, h)| h.is_some_and(|kind| can_review_isolated(kind, r.role)))
+        .collect();
+    if !runs.contains(&true) {
+        return vec![
+            Some((ReviewerStatus::Error, NO_ISOLATED_REVIEWER.to_string()));
+            reviewers.len()
+        ];
+    }
+    runs.iter()
+        .zip(harnesses)
+        .map(|(runs, harness)| {
+            (!runs).then(|| {
+                let name = harness.map_or("This reviewer", harness_name);
+                (
+                    ReviewerStatus::Skipped,
+                    format!(
+                        "{name} cannot be kept from pushing, so it does not review doppel's fixes."
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The worktree commit a run vouches for, from the reviewer that ran last
@@ -517,6 +577,7 @@ struct RunPlan {
     checkout: Option<tempfile::TempDir>,
     /// One per active reviewer, in order; decided once, when the run starts.
     harnesses: Vec<Option<AgentKind>>,
+    posture: GatePosture,
 }
 
 /// The agent harnesses on this machine, in the gate's order of preference.
@@ -804,6 +865,7 @@ impl ReviewGateService {
                         started_at: now_ms(),
                         finished_at: None,
                         reviewers: Vec::new(),
+                        posture: GatePosture::Normal,
                     });
                     return Ok(false);
                 }
@@ -836,12 +898,15 @@ impl ReviewGateService {
             return;
         }
         self.abort(&key);
+        let posture = self.posture_for(path, &pr.head_ref_name);
         let active: Vec<&GateReviewer> = cfg.active_reviewers().collect();
         let harnesses = resolve_harnesses(&active, &installed_harnesses());
-        let reviewers = active
+        let starts = reviewer_starts(posture, &active, &harnesses);
+        let reviewers: Vec<ReviewerRun> = active
             .iter()
             .zip(&harnesses)
-            .map(|(r, harness)| ReviewerRun {
+            .zip(&starts)
+            .map(|((r, harness), start)| ReviewerRun {
                 id: r.id.clone(),
                 // The role is the user's word for it; the harness is what
                 // actually ran, which an automatic reviewer only learns here.
@@ -857,29 +922,42 @@ impl ReviewGateService {
                     }
                 },
                 harness: *harness,
-                status: ReviewerStatus::Queued,
+                status: start.as_ref().map_or(ReviewerStatus::Queued, |(s, _)| *s),
                 started_at: None,
-                finished_at: None,
-                detail: None,
+                finished_at: start.as_ref().map(|_| now_ms()),
+                detail: start.as_ref().map(|(_, d)| d.clone()),
                 log_path: logs_dir()
                     .join(format!("{}__{}.log", slug(&key), slug(&r.id)))
                     .to_string_lossy()
                     .into_owned(),
             })
             .collect();
+        // Nothing can run: the record is finished, as an error that says why.
+        let none_left =
+            !reviewers.is_empty() && reviewers.iter().all(|r| r.status == ReviewerStatus::Error);
         self.put(ReviewGate {
             key: key.clone(),
             number: pr.number,
             path: path.to_string(),
             branch: Some(pr.head_ref_name.clone()),
-            status: GateStatus::Running,
+            status: if none_left {
+                GateStatus::Error
+            } else {
+                GateStatus::Running
+            },
             head_sha: pr.head_ref_oid.clone(),
             reviewed_sha: None,
             started_at: now_ms(),
-            finished_at: None,
+            finished_at: none_left.then(now_ms),
             reviewers,
+            posture,
         });
-        info!(key = %key, path = %path, "review_gate: run started");
+        if none_left {
+            warn!(key = %key, path = %path, "review_gate: no reviewer can run isolated");
+            self.announce(path, pr, GateStatus::Error);
+            return;
+        }
+        info!(key = %key, path = %path, ?posture, "review_gate: run started");
 
         let run = self.inner.next_run.fetch_add(1, Ordering::Relaxed) + 1;
         let plan = RunPlan {
@@ -890,6 +968,7 @@ impl ReviewGateService {
             cfg,
             harnesses,
             checkout,
+            posture,
         };
         let svc = self.clone();
         // Registered under the lock it spawns in: the run's first write waits
@@ -912,12 +991,24 @@ impl ReviewGateService {
             cfg,
             harnesses,
             checkout,
+            posture,
         } = plan;
         let cwd = checkout
             .as_ref()
             .map_or_else(|| Path::new(&path), tempfile::TempDir::path);
         let checkout_path = cwd.to_string_lossy();
         let git_dir = git_common_dir(&checkout_path).unwrap_or_default();
+        // An isolated reviewer may write only these besides its checkout.
+        let git_dirs = match posture {
+            GatePosture::Isolated => own_git_dir(&checkout_path)
+                .map(|own| worker_git_dirs(Path::new(&git_dir), Path::new(&own)))
+                .unwrap_or_default(),
+            GatePosture::Normal => Vec::new(),
+        };
+        let isolated = (posture == GatePosture::Isolated).then_some(IsolatedRun {
+            worktree: cwd,
+            git_dirs: &git_dirs,
+        });
         let vars = GatePromptVars {
             number: pr.number,
             title: &pr.title,
@@ -934,7 +1025,13 @@ impl ReviewGateService {
         // their commits can be told from anyone else's in this worktree.
         let marker = format!("raum-gate-{}", uuid::Uuid::new_v4().simple());
         let mut reviewed: Option<String> = None;
-        for (reviewer, harness) in cfg.active_reviewers().zip(harnesses) {
+        let active: Vec<&GateReviewer> = cfg.active_reviewers().collect();
+        let starts = reviewer_starts(posture, &active, &harnesses);
+        for ((reviewer, harness), start) in active.into_iter().zip(harnesses).zip(starts) {
+            // Recorded as skipped when the run started; never run.
+            if start.is_some() {
+                continue;
+            }
             if !self.update_reviewer(&key, run, &reviewer.id, |r| {
                 r.status = ReviewerStatus::Running;
                 r.started_at = Some(now_ms());
@@ -949,6 +1046,7 @@ impl ReviewGateService {
                         key: &key,
                         marker: &marker,
                         timeout,
+                        isolated,
                     };
                     run_reviewer(cwd, reviewer, kind, &vars, &ctx).await
                 }
@@ -1153,6 +1251,33 @@ impl ReviewGateService {
     /// request, no GitHub: the run is filed under [`pre_pr_key`]. Nothing
     /// happens when the gate is off, the checkout has moved on since, or a
     /// run already answers for (or is reviewing) that commit.
+    /// [`GatePosture::Isolated`] for a branch doppel's fix runs on in the
+    /// repository at `path`, else `Normal`. The same before the pull request
+    /// and after it: only the branch and the repository count.
+    fn posture_for(&self, path: &str, branch: &str) -> GatePosture {
+        use crate::commands::doppel::DoppelService;
+        let app = &self.inner.app;
+        let Some(doppel) = app.try_state::<DoppelService>() else {
+            return GatePosture::Normal;
+        };
+        let projects: Vec<(String, PathBuf)> = {
+            let state = app.state::<AppHandleState>();
+            let Ok(store) = state.config_store.lock() else {
+                return GatePosture::Normal;
+            };
+            store
+                .list_project_slugs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|slug| {
+                    let root = store.read_project(&slug).ok().flatten()?.root_path;
+                    Some((slug, root))
+                })
+                .collect()
+        };
+        gate_posture(&doppel, &projects, path, branch)
+    }
+
     pub(crate) async fn request_pre_pr(
         &self,
         path: &str,
@@ -1244,6 +1369,7 @@ impl ReviewGateService {
             started_at: now_ms(),
             finished_at: None,
             reviewers: Vec::new(),
+            posture: GatePosture::Normal,
         });
         gate.status = GateStatus::Overridden;
         gate.path = path.to_string();
@@ -1362,6 +1488,9 @@ struct ReviewerCtx<'a> {
     /// This run's `GIT_REFLOG_ACTION`.
     marker: &'a str,
     timeout: Duration,
+    /// Set on a branch doppel's fix runs on: raum's isolated flags, and the
+    /// credentials out of the environment.
+    isolated: Option<IsolatedRun<'a>>,
 }
 
 /// True when every commit in `before..after` of the worktree at `path` was
@@ -1408,9 +1537,14 @@ async fn run_reviewer(
         key,
         marker,
         timeout,
+        isolated,
     } = *ctx;
     let error = |msg: String| (ReviewerStatus::Error, Some(msg));
-    let Some(command) = render_gate_command(reviewer, harness, vars) else {
+    let command = match &isolated {
+        Some(isolated) => render_isolated_gate_command(reviewer, harness, vars, isolated),
+        None => render_gate_command(reviewer, harness, vars),
+    };
+    let Some(command) = command else {
         return error("Nothing to run for this reviewer.".to_string());
     };
     let dir = logs_dir();
@@ -1444,6 +1578,16 @@ async fn run_reviewer(
         .env("GIT_REFLOG_ACTION", marker)
         .process_group(0)
         .kill_on_drop(true);
+    if isolated.is_some() {
+        // An extra layer on top of the sandbox, as for a fix session.
+        use crate::commands::doppel::dispatch::{WORKER_SET_ENV, WORKER_UNSET_ENV};
+        for name in WORKER_UNSET_ENV {
+            cmd.env_remove(name);
+        }
+        for (name, value) in WORKER_SET_ENV {
+            cmd.env(name, value);
+        }
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return error(format!("Could not start the reviewer: {e}")),
@@ -1631,6 +1775,30 @@ pub(crate) fn on_gate_requested<R: tauri::Runtime>(
 
 /// Absolute path of the repository's shared `.git` directory — where a linked
 /// worktree's index and refs live, outside the checkout itself.
+/// The posture of a run on `branch` in the checkout at `path`, among
+/// `projects` (slug and root): isolated when a fix of doppel's runs on it.
+pub(super) fn gate_posture(
+    doppel: &crate::commands::doppel::DoppelService,
+    projects: &[(String, PathBuf)],
+    path: &str,
+    branch: &str,
+) -> GatePosture {
+    match git_common_dir(path) {
+        Some(common) if doppel.is_doppel_branch(&common, branch, projects) => GatePosture::Isolated,
+        _ => GatePosture::Normal,
+    }
+}
+
+/// This checkout's own git directory (`worktrees/<name>` for a linked one).
+fn own_git_dir(path: &str) -> Option<String> {
+    let out = git_cmd(path)
+        .args(["rev-parse", "--path-format=absolute", "--git-dir"])
+        .output()
+        .ok()?;
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !dir.is_empty()).then_some(dir)
+}
+
 pub(crate) fn git_common_dir(path: &str) -> Option<String> {
     let out = git_cmd(path)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -1649,6 +1817,201 @@ fn worktree_head(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gate_reviewer(id: &str, role: GateRole, harness: Option<AgentKind>) -> GateReviewer {
+        GateReviewer {
+            id: id.to_string(),
+            label: id.to_string(),
+            role,
+            harness,
+            prompt: String::new(),
+            flags: None,
+            enabled: true,
+        }
+    }
+
+    fn run_of(status: ReviewerStatus) -> ReviewerRun {
+        ReviewerRun {
+            id: "r".into(),
+            label: "r".into(),
+            harness: None,
+            status,
+            started_at: None,
+            finished_at: None,
+            detail: None,
+            log_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_reviewer_that_cannot_be_isolated_is_skipped_and_none_left_is_an_error() {
+        let ship = gate_reviewer("ship", GateRole::Ship, None);
+        let review = gate_reviewer("review", GateRole::Review, None);
+        let active = [&ship, &review];
+        let kinds: Vec<AgentKind> = gate_harnesses().collect();
+        let can = |kind: AgentKind, role| can_review_isolated(kind, role);
+        let isolatable = kinds
+            .iter()
+            .copied()
+            .find(|k| can(*k, GateRole::Ship) && can(*k, GateRole::Review))
+            .expect("some harness reviews isolated");
+        let other = kinds
+            .iter()
+            .copied()
+            .find(|k| !can(*k, GateRole::Ship) && !can(*k, GateRole::Review))
+            .expect("some harness does not");
+
+        // Normal: everyone runs, as configured.
+        assert_eq!(
+            reviewer_starts(GatePosture::Normal, &active, &[Some(other), Some(other)]),
+            [None, None]
+        );
+        // Isolated: the one that cannot is skipped, and says why.
+        let starts = reviewer_starts(
+            GatePosture::Isolated,
+            &active,
+            &[Some(other), Some(isolatable)],
+        );
+        assert_eq!(starts[1], None);
+        let (status, detail) = starts[0].clone().unwrap();
+        assert_eq!(status, ReviewerStatus::Skipped);
+        assert!(detail.contains("cannot be kept from pushing"), "{detail}");
+        // A skipped reviewer neither passes nor blocks.
+        let ran = |s| vec![run_of(ReviewerStatus::Skipped), run_of(s)];
+        assert_eq!(rollup(&ran(ReviewerStatus::Passed)), GateStatus::Passed);
+        assert_eq!(rollup(&ran(ReviewerStatus::Failed)), GateStatus::Failed);
+        assert_eq!(
+            rollup(&[run_of(ReviewerStatus::Skipped)]),
+            GateStatus::Error
+        );
+        // None left: every reviewer is an error saying so.
+        for harnesses in [[Some(other), Some(other)], [None, None]] {
+            let starts = reviewer_starts(GatePosture::Isolated, &active, &harnesses);
+            assert!(
+                starts
+                    .iter()
+                    .all(|s| s == &Some((ReviewerStatus::Error, NO_ISOLATED_REVIEWER.to_string()))),
+                "{starts:?}"
+            );
+        }
+        assert_eq!(
+            NO_ISOLATED_REVIEWER,
+            "No reviewer could run without push access."
+        );
+    }
+
+    /// A repository with a linked worktree on `branch`, and a doppel
+    /// service whose project `p` there started a fix on `fix_branch`.
+    fn doppel_repo(
+        branch: &str,
+        fix_branch: &str,
+    ) -> (
+        tempfile::TempDir,
+        crate::commands::doppel::DoppelService,
+        Vec<(String, PathBuf)>,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&root, &["init", "-q"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        );
+        let wt = dir.path().join("wt");
+        git(
+            &root,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", branch],
+        );
+        let doppel = crate::commands::doppel::DoppelService::with_root(&dir.path().join("state"));
+        doppel.mutate("p", |ledger, now| {
+            ledger.items.push(raum_core::doppel::DoppelItem {
+                id: "aa0001".into(),
+                title: "x".into(),
+                fix_branch: Some(fix_branch.to_string()),
+                created_at_ms: now,
+                updated_at_ms: now,
+                ..raum_core::doppel::DoppelItem::default()
+            });
+            true
+        });
+        let projects = vec![("p".to_string(), root)];
+        (dir, doppel, projects, wt.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn a_doppel_branch_is_reviewed_isolated_before_and_after_its_pr() {
+        let (_dir, doppel, projects, wt) =
+            doppel_repo("doppel/x-0001-aa0001", "doppel/x-0001-aa0001");
+        // The posture follows the branch and the repository only, so the run
+        // before the pull request (number 0) and every run after it agree.
+        assert_eq!(
+            gate_posture(&doppel, &projects, &wt, "doppel/x-0001-aa0001"),
+            GatePosture::Isolated
+        );
+        // Every run starts in `start`, which asks for the posture: the pre-PR
+        // request, a pull request's first review and a re-review after a
+        // push.
+        let source = include_str!("review_gate.rs");
+        let ask = ["self.posture_for(", "path, &pr.head_ref_name)"].concat();
+        assert_eq!(source.matches(ask.as_str()).count(), 1);
+        let starts = ["self.start(", "key"].concat();
+        assert!(source.matches(starts.as_str()).count() >= 2);
+        // The record keeps it; older records read as normal.
+        let json = r#"{"key":"k","number":0,"path":"/w","status":"passed","headSha":"a","reviewedSha":null,"startedAt":0,"finishedAt":1,"reviewers":[]}"#;
+        let old: ReviewGate = serde_json::from_str(json).unwrap();
+        assert_eq!(old.posture, GatePosture::Normal);
+        let isolated = ReviewGate {
+            posture: GatePosture::Isolated,
+            ..old
+        };
+        let back: ReviewGate =
+            serde_json::from_str(&serde_json::to_string(&isolated).unwrap()).unwrap();
+        assert_eq!(back.posture, GatePosture::Isolated);
+    }
+
+    #[test]
+    fn other_branches_keep_the_normal_posture() {
+        let (_dir, doppel, projects, wt) = doppel_repo("feat/mine", "doppel/x-0001-aa0001");
+        assert_eq!(
+            gate_posture(&doppel, &projects, &wt, "feat/mine"),
+            GatePosture::Normal
+        );
+        assert_eq!(
+            gate_posture(&doppel, &projects, &wt, ""),
+            GatePosture::Normal
+        );
+        // The same branch name in another repository is not doppel's.
+        let (_other_dir, _, other_projects, _) = doppel_repo("b", "b");
+        assert_eq!(
+            gate_posture(&doppel, &other_projects, &wt, "doppel/x-0001-aa0001"),
+            GatePosture::Normal
+        );
+        // Without a doppel project at all.
+        assert_eq!(
+            gate_posture(&doppel, &[], &wt, "doppel/x-0001-aa0001"),
+            GatePosture::Normal
+        );
+    }
 
     #[tokio::test]
     async fn dependabot_checkout_uses_the_polled_head_and_leaves_the_root_alone() {

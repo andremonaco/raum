@@ -1407,8 +1407,9 @@ project's `project.toml`.
 | Run read-only probes               | after I allow them | `auto` / `ask` / `off` |
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
 
-No fix pushes itself. A fix session runs in a sandbox without network: it
-changes the code and commits, and its commit waits in its worktree. If none
+No fix pushes itself. A fix session, and every reviewer that checks it, runs
+in a sandbox without network: it changes the code and commits, and its commit
+waits in its worktree. If none
 of your agents can run in such a sandbox, doppel does not start fixes itself;
 it gives you the brief to start in your own session.
 

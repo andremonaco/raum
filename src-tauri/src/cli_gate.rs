@@ -313,12 +313,14 @@ pub(crate) fn render(found: &Found, head: Option<&str>) -> String {
             ReviewerStatus::Passed => "passed",
             ReviewerStatus::Failed => "failed",
             ReviewerStatus::Error => "error",
+            ReviewerStatus::Skipped => "skipped",
         };
         let _ = write!(out, "\n  {:<8} {}", state, run.label);
         if let Some(detail) = &run.detail {
             let _ = write!(out, " — {detail}");
         }
-        if run.status != ReviewerStatus::Queued {
+        // A reviewer that never started wrote no log.
+        if run.started_at.is_some() || run.status == ReviewerStatus::Running {
             let _ = write!(out, "\n           log: {}", run.log_path);
         }
     }
@@ -346,6 +348,7 @@ mod tests {
     use super::*;
     use crate::commands::github::review_gate::ReviewerRun;
     use raum_core::AgentKind;
+    use raum_core::review::gate::GatePosture;
 
     fn gate(status: GateStatus) -> ReviewGate {
         ReviewGate {
@@ -368,6 +371,7 @@ mod tests {
                 detail: None,
                 log_path: "/logs/x.log".to_string(),
             }],
+            posture: GatePosture::Normal,
         }
     }
 

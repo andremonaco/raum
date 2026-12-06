@@ -148,6 +148,23 @@ pub trait HeadlessHarness: Sync {
         None
     }
 
+    /// Flags for a gate reviewer of `role` on a branch doppel's fix runs on
+    /// ([`GatePosture::Isolated`](crate::review::gate::GatePosture::Isolated)),
+    /// for [`Self::gate_command`]: **ship** gets the sandbox of
+    /// [`Self::worker_flags`] (commits, never pushes; no one to ask, so
+    /// nothing outside it runs), **review** the read-only sandbox, both
+    /// without network, MCP servers or plugins and none of the reviewer's
+    /// own flags. `None` where the harness cannot
+    /// ([`Capabilities::isolated_worker`], [`Capabilities::isolated_review`]).
+    fn gate_isolated_flags(
+        &self,
+        _role: GateRole,
+        _worktree: &Path,
+        _git_dirs: &[String],
+    ) -> Option<String> {
+        None
+    }
+
     /// Flags for a [`Self::gate_command`] line that deny the run's reading
     /// tools the [`SECRET_PATH_GLOBS`](super::secrets::SECRET_PATH_GLOBS)
     /// files, shell-quoted, ready to append. `Some` exactly when
