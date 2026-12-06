@@ -1552,6 +1552,9 @@ const brief = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   checked: watches("p", "pull_requests", "ci", "issues"),
   blind: [],
   duties: [],
+  closed: [],
+  missed: [],
+  unwatched: [],
   ...over,
 });
 /** The same watches, in one project. */
@@ -1625,6 +1628,8 @@ describe("while you were away", () => {
       blind: "Could not see CI and audits",
       cost: "14 looks · $0.03",
       quiet: null,
+      closed: [],
+      missed: [],
     });
     expect(doppelBriefingSummary(b)).toBe("While you were away (3h): handled 2 · 1 new needs you");
     expect(doppelBriefingReaction(b)).toBe("cheer");
@@ -1661,6 +1666,63 @@ describe("while you were away", () => {
     expect(doppelBriefingReaction(b)).toBeNull();
     expect(doppelBriefingReaction(brief({ raised: [briefItem()] }))).toBe("perk");
     expect(doppelBriefingLines(brief({ costMicros: 2_000 })).cost).toBe("14 looks · $<0.01");
+  });
+
+  it("doppelBriefingSummary leads with the closed span", () => {
+    const at = (h: number, m = 0) => new Date(2026, 11, 3, h, m).getTime();
+    const b = brief({
+      sinceMs: at(1),
+      untilMs: at(10),
+      handled: [briefItem({ id: "h1", title: "Bump tauri", status: "done" })],
+      closed: [{ fromMs: at(2), toMs: at(8, 30), clean: true }],
+      missed: [
+        {
+          projectSlug: "p",
+          what: "duty",
+          dueMs: at(6),
+          note: "CI on main",
+          id: "d1",
+          now: "done",
+        },
+        { projectSlug: "p", what: "routine", dueMs: at(7), note: "staging green" },
+      ],
+      unwatched: [
+        {
+          projectSlug: "p",
+          watches: ["issues", "ci"],
+          fromMs: at(2),
+          toMs: at(8, 30),
+          checkedAgainMs: at(8, 32),
+        },
+      ],
+    });
+    expect(doppelBriefingSummary(b)).toBe(
+      "While you were away (9h): raum was closed for 6h · handled 1",
+    );
+    const lines = doppelBriefingLines(b, (slug) => `name of ${slug}`);
+    expect(lines.closed).toEqual([
+      "raum was closed from 02:00 to 08:30; nothing was watched then.",
+    ]);
+    expect(lines.missed).toEqual([
+      "CI on main was due at 06:00 while raum was closed; done.",
+      "The routine “staging green” was due at 07:00 while raum was closed.",
+      "Not watched while closed in name of p: CI and issues. Checked again at 08:32.",
+    ]);
+    // Stopped without quitting: only its last sign of life is known.
+    const crash = brief({
+      sinceMs: at(1),
+      untilMs: at(10),
+      closed: [{ fromMs: at(2), toMs: at(8, 30), clean: false }],
+    });
+    expect(doppelBriefingLines(crash).closed).toEqual([
+      "raum stopped at about 02:00 and started again at 08:30; nothing was watched then.",
+    ]);
+    // Nothing else happened: still said first, before "nothing needed you".
+    expect(doppelBriefingSummary(crash)).toBe(
+      "While you were away (9h): raum was closed for 6h · nothing needed you",
+    );
+    // No gap: reads as before.
+    expect(doppelBriefingLines(brief()).closed).toEqual([]);
   });
 
   it("asks the backend with the exact command names, and survives it being absent", async () => {

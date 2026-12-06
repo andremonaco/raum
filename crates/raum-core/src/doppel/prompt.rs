@@ -371,7 +371,7 @@ fn newest<T>(items: &[T], n: usize) -> &[T] {
 }
 
 /// `Tue 2026-12-01 14:05`, local.
-fn when(ms: u64, offset_min: i32) -> String {
+pub(crate) fn when(ms: u64, offset_min: i32) -> String {
     const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     use crate::usage::time::{MS_PER_DAY, local_day_label};
     let at = i64::try_from(ms).unwrap_or(i64::MAX);

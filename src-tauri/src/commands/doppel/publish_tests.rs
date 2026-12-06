@@ -448,6 +448,60 @@ fn idempotent_after_success() {
     });
 }
 
+/// raum quit while the review of the fix ran: the gate kills the reviewers
+/// and the next start loads the record as interrupted. Published again (the
+/// first beat after the start, `runtime::resume_publishing`), the commit is
+/// reviewed again; nothing is handed over or pushed.
+#[test]
+fn a_review_cut_off_by_quitting_is_asked_for_again() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let head = f.commit("src/cache.rs", "fn key() {}\n");
+        let file = f.dir.join("review-gates.json");
+        let running = vec![record(&head, GateStatus::Running, GatePosture::Isolated)];
+        std::fs::write(&file, serde_json::to_string(&running).unwrap()).unwrap();
+        let loaded = crate::commands::github::review_gate::load_records(&file)
+            .into_values()
+            .next()
+            .unwrap();
+        assert!(loaded.interrupted(), "{loaded:?}");
+        let env = Env::with(loaded);
+        assert_eq!(
+            f.publish(&env).await,
+            PublishOutcome::Reviewing(head.clone())
+        );
+        assert_eq!(env.requested(), std::slice::from_ref(&head));
+        assert!(f.events().is_empty(), "{:?}", f.events());
+        assert!(!f.item().fix_handed_over);
+        assert_eq!(f.remote_head(&f.bare), None);
+    });
+}
+
+/// raum quit after its push reached the remote but before it opened the
+/// pull request or noted the push. Published again, nothing is pushed a
+/// second time and the pull request is opened.
+#[test]
+fn a_push_the_quit_cut_off_is_finished_without_pushing_twice() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let spec = format!("{head}:refs/heads/{BRANCH}");
+        git(
+            &f.dir.join("repo"),
+            &["push", "-q", f.bare.to_str().unwrap(), &spec],
+        );
+        assert_eq!(f.pushes(), 1);
+        assert_eq!(f.item().fix_pushed, None);
+        let env = Env::with(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
+        assert_eq!(f.pushes(), 1, "the bare remote's reflog shows one push");
+        assert_eq!(env.prs(), 1);
+        assert_eq!(f.item().fix_pushed.as_deref(), Some(head.as_str()));
+    });
+}
+
 #[test]
 fn a_reviewer_commit_means_a_new_review_of_the_new_sha() {
     let _path = path_lock();

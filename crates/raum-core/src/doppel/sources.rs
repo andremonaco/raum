@@ -779,7 +779,8 @@ impl SourceState {
                 since_ms: now_ms,
                 last_fired_ms: 0,
             });
-            if now_ms >= schedule.next_after(run.since_ms, offset_secs) {
+            let slot = schedule.next_after(run.since_ms, offset_secs);
+            if now_ms >= slot {
                 run.since_ms = now_ms;
                 run.last_fired_ms = now_ms;
                 due.push(DueRoutine {
@@ -787,6 +788,7 @@ impl SourceState {
                     name: routine.name.trim().to_string(),
                     schedule: schedule.to_string(),
                     instruction: routine.instruction.trim().to_string(),
+                    due_ms: slot,
                 });
             }
         }
@@ -811,6 +813,8 @@ pub struct DueRoutine {
     pub name: String,
     pub schedule: String,
     pub instruction: String,
+    /// The slot it came due at; earlier than now when raum was closed then.
+    pub due_ms: u64,
 }
 
 impl DueRoutine {

@@ -19,6 +19,9 @@
 //! * `duties` — what doppel owes, one row per duty (`store/duties.rs`).
 //! * `episodes` — what the developer clicked, and what doppel or an agent did
 //!   on its own, kept by age for learning (`store/learning.rs`).
+//! * `runtime_state`, `runtime_gaps` — app-wide: when doppel was last
+//!   alive, when raum quit, and the spans it did not run
+//!   (`store/runtime.rs`).
 //! * `removed_projects` — projects removed from raum, by canonical root. Their
 //!   data stays; the next registration of the same root adopts it under its
 //!   new slug, and the old slug is retired: writes to it are refused.
@@ -67,6 +70,7 @@ use crate::store::StoreError;
 mod duties;
 mod learning;
 mod logs;
+mod runtime;
 pub use duties::DutyFilter;
 pub use logs::{LOG_SIGNATURE_KEEP_MS, LOG_WINDOW_KEEP_MS};
 
@@ -321,6 +325,20 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL,
         PRIMARY KEY (project, target, id)
      ) WITHOUT ROWID;",
+    // 9: when doppel was not running, and what was cut off when it
+    // stopped (`store/runtime.rs`). App-wide, not per project.
+    "CREATE TABLE runtime_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+     ) WITHOUT ROWID;
+     CREATE TABLE runtime_gaps (
+        id INTEGER PRIMARY KEY,
+        from_ms INTEGER NOT NULL,
+        to_ms INTEGER NOT NULL,
+        clean INTEGER NOT NULL,
+        body TEXT NOT NULL
+     );
+     CREATE INDEX runtime_gaps_by_end ON runtime_gaps (to_ms);",
 ];
 
 /// The migration after which the rows already stored are upgraded once, in

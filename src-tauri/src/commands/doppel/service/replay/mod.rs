@@ -50,6 +50,8 @@
 //! the track record's new wording; no case has lessons or an acted report,
 //! so only the heading differs from `A3` (and, with the prompt bounded, one
 //! clipped line in the big journal case). The ingest prompt is unchanged.
+//! `L6` is also the merged state of both lines with lane 2 at V3 (V1 to V3
+//! change no rendered case), and `INGEST_ARM` stays `P6.3` for both.
 
 mod score;
 

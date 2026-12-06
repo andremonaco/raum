@@ -302,6 +302,9 @@ const briefing = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   checked: ["pull_requests", "ci", "issues"].map((watch) => ({ projectSlug: "p", watch })),
   blind: [],
   duties: [],
+  closed: [],
+  missed: [],
+  unwatched: [],
   ...over,
 });
 
@@ -475,6 +478,43 @@ describe("<DoppelRoot> while you were away", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(0);
     expect(doppelBriefing()).toBeNull();
+  });
+
+  it("says first that raum was closed, even when nothing else happened", async () => {
+    const at = (h: number, m = 0) => new Date(2026, 11, 3, h, m).getTime();
+    const b = briefing({
+      sinceMs: at(1),
+      untilMs: at(10),
+      looks: 0,
+      checked: [],
+      costMicros: 0,
+      closed: [{ fromMs: at(2), toMs: at(8, 30), clean: true }],
+      missed: [
+        { projectSlug: "p", what: "duty", dueMs: at(6), note: "e2e on abc", now: "waiting" },
+        { projectSlug: "p", what: "routine", dueMs: at(7), note: "staging green" },
+        { projectSlug: "p", what: "focus_expired", dueMs: at(7, 30), note: "demo by Friday" },
+      ],
+    });
+    backend({ since: b.sinceMs, briefing: b });
+    render(() => <DoppelRoot />);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() =>
+      expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(1),
+    );
+    const options = toast.mock.calls.find((c) => c[1]?.id === "doppel-briefing")![1];
+    expect(options.duration).toBeGreaterThanOrEqual(10_000);
+    cleanup();
+    render(() => <DoppelBriefingToast briefing={b} toastId="b" />);
+    const view = screen.getByTestId("doppel-briefing");
+    const closed = screen.getByTestId("doppel-briefing-closed");
+    expect(view.firstElementChild).toBe(closed);
+    // The toast keeps two of what came due.
+    expect(closed.textContent).toBe(
+      "raum was closed from 02:00 to 08:30; nothing was watched then." +
+        "e2e on abc was due at 06:00 while raum was closed; waiting." +
+        "The routine “staging green” was due at 07:00 while raum was closed." +
+        "and 1 more",
+    );
   });
 });
 

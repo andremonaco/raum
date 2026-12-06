@@ -306,6 +306,9 @@ struct Inner {
     /// id)`: taken before its run is spawned, released when it ends
     /// (`duties::work`).
     duty_step: Mutex<Option<(String, String)>>,
+    /// raum is quitting ([`DoppelService::shutdown`]): the quit is recorded
+    /// once, and the heartbeat no longer marks doppel alive.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 /// One entry on the activity board, ended when this is dropped — however
@@ -996,6 +999,22 @@ impl DoppelService {
         mut states: broadcast::Receiver<AgentStateChanged>,
         mut prompts: broadcast::Receiver<PromptUpdated>,
     ) {
+        // When doppel last ran: the span since then is stored as a gap.
+        // What came due meanwhile and what the quit cut off are caught up
+        // on before the first tick.
+        let now = now_ms();
+        let started = super::runtime::begin(&self.store, now);
+        if started.gap.is_some() || !started.interrupted.is_empty() {
+            let (svc, handle) = (self.clone(), app.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                let projects: Vec<(String, DoppelConfig)> = svc
+                    .active_projects(&handle)
+                    .into_iter()
+                    .map(|(slug, _, cfg)| (slug, cfg))
+                    .collect();
+                super::runtime::catch_up(&svc, &handle, &projects, started, now);
+            });
+        }
         // Before any turn: config writes a restart cut short, then the
         // developer's messages it cut short.
         let env = chat::AppEnv { app: app.clone() };
@@ -1045,11 +1064,66 @@ impl DoppelService {
         });
         let (svc, handle) = (self.clone(), app.clone());
         tauri::async_runtime::spawn(async move {
+            let mut resumed = false;
             loop {
                 tokio::time::sleep(HEARTBEAT_TICK).await;
+                if svc.is_closing() {
+                    break;
+                }
+                super::runtime::mark_alive(&svc.store, now_ms());
+                // By the first tick the sessions' states are known again:
+                // what the quit cut off on fixes and lines is published.
+                if !resumed {
+                    resumed = true;
+                    super::runtime::resume_publishing(&svc, &handle, now).await;
+                }
                 svc.heartbeat(&handle).await;
             }
         });
+    }
+
+    /// raum is quitting. Records when, and what doppel was doing then, and
+    /// kills every process doppel started (an investigation would outlive
+    /// raum otherwise: a quitting process does not drop its tasks). Only the
+    /// first call does anything. Called on the real exit, next to the review
+    /// gate's shutdown.
+    pub fn shutdown(&self) {
+        if self.record_quit(now_ms()) {
+            let killed = super::process::kill_all_groups();
+            if killed > 0 {
+                info!(killed, "doppel: stopped its runs for exit");
+            }
+        }
+    }
+
+    /// Record the quit at `now`: when, and everything on the activity
+    /// board. `false` when it was recorded already.
+    pub(super) fn record_quit(&self, now: u64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.inner.closing.swap(true, SeqCst) {
+            return false;
+        }
+        let running = self
+            .inner
+            .activity
+            .all()
+            .into_iter()
+            .map(
+                |(project, activity)| raum_core::doppel::runtime::Interrupted { project, activity },
+            )
+            .collect();
+        super::runtime::record_stop(&self.store, running, now);
+        true
+    }
+
+    /// The activity board, for tests that cannot make an `AppHandle`.
+    #[cfg(test)]
+    pub(super) fn board(&self) -> &ActivityBoard {
+        &self.inner.activity
+    }
+
+    fn is_closing(&self) -> bool {
+        self.inner.closing.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn on_prompt<R: Runtime>(&self, app: &AppHandle<R>, update: &PromptUpdated) {
@@ -1444,6 +1518,19 @@ impl DoppelService {
             );
             for routine in &due {
                 info!(project = %slug, routine = %routine.id, "doppel: routine due");
+                let mut text = routine.report();
+                // Its slot fell while raum was closed: the look is told it
+                // is late.
+                if now.saturating_sub(routine.due_ms) > 2 * HEARTBEAT_TICK.as_millis() as u64
+                    && let Some(line) = raum_core::doppel::runtime::late_routine_line(
+                        routine.due_ms,
+                        &self.store.gaps_between(routine.due_ms, routine.due_ms),
+                        offset,
+                    )
+                {
+                    text.push('\n');
+                    text.push_str(&line);
+                }
                 self.append_journal(
                     &slug,
                     JournalEntry {
@@ -1452,7 +1539,7 @@ impl DoppelService {
                         session: routine.id.clone(),
                         // One occurrence per firing.
                         key: Some(format!("{}:{now}", routine.id)),
-                        text: routine.report(),
+                        text,
                         ..JournalEntry::default()
                     },
                 );
@@ -6303,7 +6390,7 @@ async fn execute_in(job: &Job, timeout: Duration) -> Result<(String, Option<Stri
     Ok((stdout, last_message))
 }
 
-fn emit_changed<R: Runtime>(app: &AppHandle<R>, slug: &str) {
+pub(super) fn emit_changed<R: Runtime>(app: &AppHandle<R>, slug: &str) {
     // A decision whose card was just acted on stops waiting before the
     // frontend reads the change.
     super::duties::decision::settle_now(app, slug);

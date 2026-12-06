@@ -3,6 +3,10 @@
 //! one stops everything it started. A harness killed alone leaves the
 //! tools it launched (a search, a test run, an MCP server) running.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
@@ -12,23 +16,83 @@ pub(super) fn in_own_group(cmd: &mut Command) -> &mut Command {
     cmd.process_group(0).kill_on_drop(true)
 }
 
+/// The process groups doppel has running right now, so that quitting raum
+/// can kill them all at once ([`kill_all_groups`]) without waiting for the
+/// task that owns each one to be polled again: a quitting process does not
+/// drop its tasks, and an investigation would otherwise outlive raum.
+#[derive(Debug, Default)]
+pub(super) struct Groups {
+    live: Mutex<HashSet<i32>>,
+    /// Set once raum quits: a group started from then on is killed at once.
+    exiting: AtomicBool,
+}
+
+impl Groups {
+    fn live(&self) -> MutexGuard<'_, HashSet<i32>> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, pgid: i32) {
+        self.live().insert(pgid);
+        // Started after the quit looked: it would outlive raum.
+        if self.exiting.load(Ordering::SeqCst) {
+            kill_group(pgid);
+        }
+    }
+
+    fn remove(&self, pgid: i32) {
+        self.live().remove(&pgid);
+    }
+
+    /// Kill every live group, synchronously. They stay listed until their
+    /// own guard lets go, so nothing signals them again later.
+    pub(super) fn kill_all(&self) -> usize {
+        self.exiting.store(true, Ordering::SeqCst);
+        let pgids: Vec<i32> = self.live().iter().copied().collect();
+        for pgid in &pgids {
+            kill_group(*pgid);
+        }
+        pgids.len()
+    }
+}
+
+/// The app's one list of doppel's live groups.
+fn groups() -> &'static Groups {
+    static GROUPS: OnceLock<Groups> = OnceLock::new();
+    GROUPS.get_or_init(Groups::default)
+}
+
+/// raum is quitting: kill every process group doppel started that is still
+/// running, and any started from now on. Returns how many were killed.
+pub(super) fn kill_all_groups() -> usize {
+    groups().kill_all()
+}
+
 /// Kills a child's whole process group when dropped — a timeout, a
 /// cancelled run, an early return — unless [`GroupKill::disarm`]ed after
 /// the child was reaped. The child must have been started with
-/// [`in_own_group`], so its pid is the group id.
+/// [`in_own_group`], so its pid is the group id. Listed in [`Groups`] while
+/// armed.
 #[derive(Debug)]
 pub(super) struct GroupKill {
     pgid: Option<i32>,
+    groups: &'static Groups,
 }
 
 impl GroupKill {
     pub(super) fn new(child: &Child) -> Self {
-        Self {
-            pgid: child
-                .id()
-                .and_then(|pid| i32::try_from(pid).ok())
-                .filter(|pid| *pid > 1),
+        Self::listed_in(child, groups())
+    }
+
+    fn listed_in(child: &Child, groups: &'static Groups) -> Self {
+        let pgid = child
+            .id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 1);
+        if let Some(pgid) = pgid {
+            groups.add(pgid);
         }
+        Self { pgid, groups }
     }
 
     /// Kill the group now (output cap reached). Idempotent.
@@ -42,7 +106,9 @@ impl GroupKill {
     /// group whose members are all gone may have its id reused, so it is
     /// never signalled after that.)
     pub(super) fn disarm(&mut self) {
-        self.pgid = None;
+        if let Some(pgid) = self.pgid.take() {
+            self.groups.remove(pgid);
+        }
     }
 }
 
@@ -50,6 +116,7 @@ impl Drop for GroupKill {
     fn drop(&mut self) {
         if let Some(pgid) = self.pgid.take() {
             kill_group(pgid);
+            self.groups.remove(pgid);
         }
     }
 }
@@ -144,6 +211,60 @@ mod tests {
         drop(guard);
         drop(child);
         assert!(gone_soon(pid), "the grandchild outlived its group");
+    }
+
+    /// A child that starts a grandchild, and the grandchild's pid.
+    async fn sleeper(dir: &std::path::Path, name: &str) -> (Child, i32) {
+        let pidfile = dir.join(name);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sleep 60 & echo $! > {}; wait", pidfile.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let child = in_own_group(&mut cmd).spawn().unwrap();
+        loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                return (child, pid);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_live_groups() {
+        // A list of its own: the app's one is shared by every test here.
+        let groups: &'static Groups = Box::leak(Box::default());
+        let dir = tempfile::tempdir().unwrap();
+        let (one, first) = sleeper(dir.path(), "one").await;
+        let (two, second) = sleeper(dir.path(), "two").await;
+        let _first = GroupKill::listed_in(&one, groups);
+        let mut done = GroupKill::listed_in(&two, groups);
+        assert_eq!(groups.live().len(), 2);
+        // One finished on its own and was reaped: it is no longer listed,
+        // and quitting never signals its id.
+        done.disarm();
+        assert_eq!(groups.live().len(), 1);
+        // The guards are still held, as in a task the quitting runtime
+        // never polls again.
+        assert_eq!(groups.kill_all(), 1);
+        assert!(gone_soon(first), "the investigation outlived raum");
+        assert!(alive(second), "a group that was not listed was killed");
+        // A run started after the quit is killed at once.
+        let (three, late) = sleeper(dir.path(), "three").await;
+        let _late = GroupKill::listed_in(&three, groups);
+        assert!(
+            gone_soon(late),
+            "a run started while quitting outlived raum"
+        );
+        // Clean up the group the test left running.
+        let pgid = i32::try_from(two.id().unwrap()).unwrap();
+        drop(done);
+        drop(two);
+        kill_group(pgid);
+        assert!(gone_soon(second));
     }
 
     #[tokio::test]
