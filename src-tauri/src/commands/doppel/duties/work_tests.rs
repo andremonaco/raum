@@ -537,7 +537,7 @@ fn a_card_from_an_issue_never_starts_a_fix_by_itself() {
         ..DoppelConfig::default()
     };
     assert_eq!(
-        super::super::dispatch::auto_fix_refusal(&cfg, &ledger, &id, false, now_ms()),
+        super::super::dispatch::auto_fix_refusal(&cfg, &ledger, &id, true, false, now_ms()),
         Some("it came from text written outside the project")
     );
     // The duty remembers its card; a second click reuses it.

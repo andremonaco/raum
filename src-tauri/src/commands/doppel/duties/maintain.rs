@@ -29,7 +29,9 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, warn};
 
-use super::super::dispatch::{FixOrigin, auto_fix_refusal, dispatch_fix};
+use super::super::dispatch::{
+    FixOrigin, auto_fix_refusal, dispatch_fix, isolated_worker_installed,
+};
 use super::super::service::{DoppelService, Research, file_lines, now_ms, usage_excerpts};
 use super::super::watch::{DependabotPr, WatchReport, failing_checks, gh_json, run_bounded_raw};
 use super::work::StepEnv;
@@ -344,7 +346,8 @@ pub(super) fn after_fix_answer<E: StepEnv>(
         }
     };
     let ledger = svc.ledger(slug);
-    match auto_fix_refusal(cfg, &ledger, &id, backing_off, now_ms()) {
+    let isolatable = isolated_worker_installed();
+    match auto_fix_refusal(cfg, &ledger, &id, isolatable, backing_off, now_ms()) {
         None if svc.may_auto_fix(slug, &id) => env.auto_fix(slug, &id),
         why => {
             debug!(project = slug, item = %id, ?why, "doppel: the update's fix waits for a click");

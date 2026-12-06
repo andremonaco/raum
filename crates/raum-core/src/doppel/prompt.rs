@@ -1611,16 +1611,22 @@ pub fn build_fix_prompt(item: &DoppelItem) -> String {
             report.trim()
         );
     }
-    p.push_str(
-        "\nYou are in a fresh git worktree created for this. Before changing anything, check that \
-the problem described above is real in this code; if it is not, stop and say so. Then make the \
-change, run the project's checks, commit, push the branch and open a pull request that says what \
-you changed, why, and which checks you ran with their results. Do not merge it: the developer \
-reviews it. If the change turns out to be wrong or unnecessary, stop and say so instead of \
-forcing it.",
-    );
+    p.push('\n');
+    p.push_str(FIX_CLOSING);
     p
 }
+
+/// How every fix brief ends. The session runs in a sandbox that cannot
+/// push ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags));
+/// raum pushes the commit a review passed and opens the pull request, so
+/// the commit message is where the session says what it did and checked.
+pub const FIX_CLOSING: &str = "You are in a fresh git worktree created for this. Before changing \
+anything, check that the problem described above is real in this code; if it is not, stop and say \
+so. Then make the change, run the project's checks and commit it, with a message that says what \
+you changed, why, and which checks you ran with their results. Do not push and do not open a pull \
+request: this session cannot, and raum pushes your commit and opens the pull request once it has \
+been checked. If the change turns out to be wrong or unnecessary, stop and say so instead of \
+forcing it.";
 
 /// The ops a look may return, in the look schema's order.
 const LOOK_OPS: [&str; 15] = [
@@ -3011,12 +3017,32 @@ was said at the time shown.\n\
         assert!(p.ends_with(
             "You are in a fresh git worktree created for this. Before changing anything, check \
 that the problem described above is real in this code; if it is not, stop and say so. Then make \
-the change, run the project's checks, commit, push the branch and open a pull request that says \
-what you changed, why, and which checks you ran with their results. Do not merge it: the \
-developer reviews it. If the change turns out to be wrong or unnecessary, stop and say so \
-instead of forcing it."
+the change, run the project's checks and commit it, with a message that says what you changed, \
+why, and which checks you ran with their results. Do not push and do not open a pull request: \
+this session cannot, and raum pushes your commit and opens the pull request once it has been \
+checked. If the change turns out to be wrong or unnecessary, stop and say so instead of forcing \
+it."
         ));
         // The claim marker stays the first line (a long brief is cut at its end).
+        assert!(p.starts_with("(doppel:ab12cd)\n\n"));
+    }
+
+    #[test]
+    fn the_fix_brief_says_raum_pushes() {
+        let item = DoppelItem {
+            id: "ab12cd".into(),
+            title: "Upgrade lodash".into(),
+            ..DoppelItem::default()
+        };
+        let p = build_fix_prompt(&item);
+        assert!(p.ends_with(FIX_CLOSING));
+        assert!(p.contains("Do not push and do not open a pull request"));
+        assert!(p.contains("raum pushes your commit and opens the pull request"));
+        for gone in ["push the branch", "Do not merge it"] {
+            assert!(!p.contains(gone), "{gone}");
+        }
+        // One claim marker, first.
+        assert_eq!(p.matches("doppel:ab12cd").count(), 1);
         assert!(p.starts_with("(doppel:ab12cd)\n\n"));
     }
 

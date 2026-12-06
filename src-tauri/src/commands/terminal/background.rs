@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use raum_core::AgentKind;
+use raum_core::harness::launch::shell_single_quote;
 use raum_core::harness::{
     ModelOverride, harness_launch_command_with_prompt_and_override, parse_opencode_port_arg,
 };
@@ -91,11 +92,45 @@ pub(crate) struct BackgroundLaunch {
     pub unconfirmed: Option<String>,
 }
 
+/// The flags and environment a background session starts with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum SessionFlags {
+    /// The user's own `extra_flags` for the harness.
+    #[default]
+    Own,
+    /// Only these, never the user's own, with the environment changed as
+    /// [`env_prefix`] says: an isolated fix session doppel starts
+    /// ([`raum_core::doppel::HeadlessHarness::worker_flags`]).
+    Only {
+        flags: String,
+        unset_env: &'static [&'static str],
+        set_env: &'static [(&'static str, &'static str)],
+    },
+}
+
+/// `env -u NAME … NAME=value … ` to put before a launch command, so the
+/// harness and everything it runs start without `unset` and with `set`.
+/// Empty when there is nothing to change.
+pub(crate) fn env_prefix(unset: &[&str], set: &[(&str, &str)]) -> String {
+    if unset.is_empty() && set.is_empty() {
+        return String::new();
+    }
+    let mut prefix = "env".to_string();
+    for name in unset {
+        prefix.push_str(" -u ");
+        prefix.push_str(&shell_single_quote(name));
+    }
+    for (name, value) in set {
+        prefix.push(' ');
+        prefix.push_str(&shell_single_quote(&format!("{name}={value}")));
+    }
+    prefix.push(' ');
+    prefix
+}
+
 /// Start `kind` in `worktree_id` (or the project root) with `initial_prompt`,
-/// in the background. `added_flags` go after the user's own `extra_flags` for
-/// this one session (doppel narrows a fix session's permissions this way);
-/// `None` = the user's flags only. `prompt_author` is who wrote
-/// `initial_prompt`; it is recorded before the harness starts.
+/// in the background, with `flags` ([`SessionFlags`]). `prompt_author` is who
+/// wrote `initial_prompt`; it is recorded before the harness starts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_background<R: Runtime>(
     app: AppHandle<R>,
@@ -105,7 +140,7 @@ pub(crate) async fn spawn_background<R: Runtime>(
     initial_prompt: Option<String>,
     prompt_author: PromptAuthor,
     model_override: Option<ModelOverride>,
-    added_flags: Option<String>,
+    flags: SessionFlags,
 ) -> Result<BackgroundLaunch, String> {
     crate::native_term::ensure_library()?;
     if kind == AgentKind::Shell {
@@ -147,21 +182,30 @@ pub(crate) async fn spawn_background<R: Runtime>(
         project_dir.clone(),
     );
 
-    let extra_flags = state
-        .config_store
-        .lock()
-        .ok()
-        .and_then(|store| store.read_config().ok())
-        .and_then(|cfg| match kind {
-            AgentKind::ClaudeCode => cfg.harnesses.claude_code.extra_flags,
-            AgentKind::Codex => cfg.harnesses.codex.extra_flags,
-            AgentKind::OpenCode => cfg.harnesses.opencode.extra_flags,
-            AgentKind::Shell => None,
-        })
-        .filter(|s| !s.trim().is_empty());
-    let extra_flags = match (extra_flags, added_flags.filter(|s| !s.trim().is_empty())) {
-        (Some(own), Some(added)) => Some(format!("{} {}", own.trim(), added.trim())),
-        (own, added) => own.or(added),
+    let (extra_flags, prefix) = match flags {
+        SessionFlags::Own => (
+            state
+                .config_store
+                .lock()
+                .ok()
+                .and_then(|store| store.read_config().ok())
+                .and_then(|cfg| match kind {
+                    AgentKind::ClaudeCode => cfg.harnesses.claude_code.extra_flags,
+                    AgentKind::Codex => cfg.harnesses.codex.extra_flags,
+                    AgentKind::OpenCode => cfg.harnesses.opencode.extra_flags,
+                    AgentKind::Shell => None,
+                })
+                .filter(|s| !s.trim().is_empty()),
+            String::new(),
+        ),
+        SessionFlags::Only {
+            flags,
+            unset_env,
+            set_env,
+        } => (
+            Some(flags).filter(|s| !s.trim().is_empty()),
+            env_prefix(unset_env, set_env),
+        ),
     };
     let opencode_port: Option<u16> = if kind == AgentKind::OpenCode {
         Some(
@@ -184,6 +228,7 @@ pub(crate) async fn spawn_background<R: Runtime>(
             model_override.as_ref(),
         ),
     )
+    .map(|command| format!("{prefix}{command}"))
     .ok_or("no launch command for this harness")?;
 
     // Same environment a pane-driven spawn gets, so hooks report this

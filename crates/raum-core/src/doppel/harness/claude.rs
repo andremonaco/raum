@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use super::{
     Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
-    SHIP_DENIED, extract_object, extract_ops, first_line, has_flag, json_lines,
+    SHIP_DENIED, extract_object, extract_ops, first_line, json_lines,
 };
 use crate::agent::AgentKind;
 use crate::config::GateRole;
@@ -34,6 +34,11 @@ impl HeadlessHarness for ClaudeCode {
             ephemeral: true,
             reports_plan_use: true,
             reports_cost: true,
+            // Its sandbox is not proven to hold a fix session or a reviewer
+            // (see `worker_flags`): its permissions are tool lists, and the
+            // user's own settings can widen them.
+            isolated_worker: false,
+            isolated_review: false,
         }
     }
 
@@ -212,31 +217,10 @@ impl HeadlessHarness for ClaudeCode {
         }
     }
 
-    /// The review gate's ship role ([`Self::gate_flags`]) with git
-    /// and gh narrowed to the subcommands a fix needs: edits are accepted,
-    /// anything else (the project's checks included) asks, which shows as a
-    /// waiting chip.
-    fn fix_flags(&self, own: Option<&str>, _git_dir: Option<&str>) -> Option<String> {
-        let mut flags: Vec<String> = Vec::new();
-        // `--allowedTools` and `--disallowedTools` take any number of
-        // values: the `=` form keeps the prompt after them from being read as
-        // one more tool.
-        if !has_flag(own, &["--allowedTools", "--allowed-tools"]) {
-            flags.push(shell_single_quote(&format!("--allowedTools={FIX_ALLOWED}")));
-        }
-        if !has_flag(own, &["--disallowedTools", "--disallowed-tools"]) {
-            flags.push(shell_single_quote(&format!(
-                "--disallowedTools={FIX_DENIED}"
-            )));
-        }
-        if !has_flag(
-            own,
-            &["--permission-mode", "--dangerously-skip-permissions"],
-        ) {
-            flags.push("--permission-mode acceptEdits".to_string());
-        }
-        (!flags.is_empty()).then(|| flags.join(" "))
-    }
+    // No `worker_flags`: Claude Code's own bash sandbox is not proven to
+    // hold a fix session (network denied, no unsandboxed escape, no MCP
+    // servers, none of the user's settings widening it) by the sandbox
+    // test, so `Capabilities::isolated_worker` stays false.
 
     fn gate_flags(&self, role: GateRole) -> &'static str {
         match role {
@@ -303,13 +287,6 @@ fn secret_read_denies() -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-
-/// Tools a fix session may use without asking: commit, push and open the
-/// pull request.
-const FIX_ALLOWED: &str = "Bash(git status:*),Bash(git diff:*),Bash(git log:*),\
-Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(gh pr create:*),Bash(gh pr view:*)";
-/// Never merges: the developer reviews the pull request.
-const FIX_DENIED: &str = "Bash(gh pr merge:*)";
 
 /// The final result envelope: the `type: "result"` event of a stream-json
 /// run, or the whole output of a plain `--output-format json` run.

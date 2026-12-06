@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops, has_flag,
+    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops,
     json_lines,
 };
 use crate::agent::AgentKind;
@@ -43,6 +43,13 @@ impl HeadlessHarness for Codex {
             // come from the usage readout.
             reports_plan_use: false,
             reports_cost: false,
+            // `worker_flags`: the workspace profile without network; the
+            // sandbox test (`isolated_worker_is_set_only_where_the_sandbox_test_passes`)
+            // proves it.
+            isolated_worker: true,
+            // The read profile (`REVIEW_GATE_FLAGS`) extends `:read-only`:
+            // no writes, no network.
+            isolated_review: true,
         }
     }
 
@@ -201,29 +208,32 @@ impl HeadlessHarness for Codex {
         )
     }
 
-    /// The review gate's ship role: the workspace-write sandbox, asking
-    /// before anything outside it.
-    fn fix_flags(&self, own: Option<&str>, git_dir: Option<&str>) -> Option<String> {
-        let posture = [
-            "--sandbox",
-            "-s",
-            "--ask-for-approval",
-            "-a",
-            "--full-auto",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--yolo",
-        ];
-        if has_flag(own, &posture) {
-            return None;
-        }
-        let mut flags = vec!["--sandbox workspace-write --ask-for-approval on-request".to_string()];
-        // A worktree's commits land in the main repository's git dir, outside
-        // the sandbox; pushing and opening the pull request need the network.
-        if let Some(dir) = git_dir.filter(|d| !d.trim().is_empty()) {
-            flags.push(format!("--add-dir {}", shell_single_quote(dir)));
-        }
-        flags.push("-c sandbox_workspace_write.network_access=true".to_string());
-        Some(flags.join(" "))
+    /// An isolated fix session: the permission profile [`WORKER_PROFILE`]
+    /// (the worktree and `git_dirs` writable, the credential files denied,
+    /// no network) asking before anything outside it, web search off, and
+    /// no MCP servers, apps or plugins: those run outside the sandbox.
+    /// Every `-c` override outranks the user's and the project's own
+    /// config, so neither can open the network or widen the profile again.
+    /// Verified on codex-cli 0.174.0 with `codex sandbox -P` (commit
+    /// succeeds; `git push`, `ssh`, `curl` and writes to `config` and
+    /// `hooks` fail) and `codex debug prompt-input`.
+    fn worker_flags(&self, worktree: &Path, git_dirs: &[String]) -> Option<String> {
+        let mut args: Vec<String> = vec!["--ask-for-approval".into(), "on-request".into()];
+        args.extend(worker_profile(git_dirs));
+        let configs = [read_config(), project_config(worktree)];
+        args.extend(no_extensions(&configs));
+        Some(
+            args.iter()
+                .map(|arg| {
+                    if arg.starts_with('-') {
+                        arg.clone()
+                    } else {
+                        shell_single_quote(arg)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     }
 
     /// Ship: a linked worktree's git dir is outside the checkout, so without
@@ -313,6 +323,12 @@ fn read_profile() -> Vec<String> {
 /// `:workspace_roots` (relative to the directory the run works in), `~/…`
 /// entries as top-level keys (Codex expands `~` to the home directory).
 fn secret_denies() -> String {
+    filesystem_table(&[])
+}
+
+/// [`secret_denies`] plus `paths` (absolute paths, each with its access:
+/// `write` or `read`) as top-level entries.
+fn filesystem_table(paths: &[(String, &str)]) -> String {
     let entry = |glob: &str| format!("{}=\"deny\"", toml::Value::String(glob.to_string()));
     let workspace: Vec<String> = SECRET_PATH_GLOBS
         .iter()
@@ -324,11 +340,104 @@ fn secret_denies() -> String {
         .filter(|g| g.starts_with("~/"))
         .map(|g| entry(g))
         .collect();
+    let writes: Vec<String> = paths
+        .iter()
+        .filter(|(path, _)| path.starts_with('/'))
+        .map(|(path, access)| {
+            format!(
+                "{}={}",
+                toml::Value::String(path.clone()),
+                toml::Value::String((*access).to_string())
+            )
+        })
+        .collect();
+    let top: Vec<String> = home.into_iter().chain(writes).collect();
     format!(
         "{{\":workspace_roots\"={{{}}},{}}}",
         workspace.join(","),
-        home.join(",")
+        top.join(",")
     )
+}
+
+/// The permission profile a fix session runs under ([`worker_profile`]).
+const WORKER_PROFILE: &str = "raum_worker";
+
+/// `-c` arguments defining [`WORKER_PROFILE`] and making it the session's
+/// permissions: what `:workspace` allows (read everywhere, write in the
+/// working directory and the temp directories, no network), the credential
+/// files denied, `git_dirs` writable so it can commit, and the shared git
+/// directory's `config` and `hooks` read-only even where a parent is
+/// writable (a repository under the temp directory). The network is
+/// switched off by name as well: a project's own `.codex/config.toml` could
+/// otherwise switch it on for a profile of this name. Web search, which
+/// runs outside the sandbox, is off.
+fn worker_profile(git_dirs: &[String]) -> Vec<String> {
+    let mut paths: Vec<(String, &str)> = git_dirs.iter().map(|d| (d.clone(), "write")).collect();
+    for dir in git_dirs {
+        let dir = Path::new(dir);
+        let shared = dir
+            .file_name()
+            .is_some_and(|n| n == "objects" || n == "refs" || n == "logs");
+        if let Some(common) = dir.parent().filter(|_| shared) {
+            for kept in ["config", "hooks"] {
+                let path = common.join(kept).to_string_lossy().into_owned();
+                if !paths.iter().any(|(p, _)| *p == path) {
+                    paths.push((path, "read"));
+                }
+            }
+        }
+    }
+    vec![
+        "-c".to_string(),
+        format!("permissions.{WORKER_PROFILE}.extends=\":workspace\""),
+        "-c".to_string(),
+        format!(
+            "permissions.{WORKER_PROFILE}.filesystem={}",
+            filesystem_table(&paths)
+        ),
+        "-c".to_string(),
+        format!("permissions.{WORKER_PROFILE}.network.enabled=false"),
+        "-c".to_string(),
+        format!("default_permissions=\"{WORKER_PROFILE}\""),
+        "-c".to_string(),
+        "web_search=\"disabled\"".to_string(),
+    ]
+}
+
+/// `-c` arguments that switch off everything a session could reach the
+/// network through outside the sandbox: apps, plugins, the browser and
+/// computer-use tools, and every MCP server `configs` define. A server is
+/// replaced by a disabled one with a harmless command, which is valid
+/// whether or not Codex loaded the config that defined it (a bare
+/// `enabled=false` for a server it did not load fails the launch). Feature
+/// names Codex does not know are ignored.
+fn no_extensions(configs: &[String]) -> Vec<String> {
+    let mut args = Vec::new();
+    for feature in [
+        "apps",
+        "plugins",
+        "browser_use",
+        "browser_use_external",
+        "in_app_browser",
+        "computer_use",
+    ] {
+        args.extend(["-c".to_string(), format!("features.{feature}=false")]);
+    }
+    let mut names: Vec<String> = configs.iter().flat_map(|c| mcp_servers(c)).collect();
+    names.sort();
+    names.dedup();
+    for server in names {
+        args.extend([
+            "-c".to_string(),
+            format!("mcp_servers.{server}={{enabled=false,command=\"false\"}}"),
+        ]);
+    }
+    args
+}
+
+/// A project's own Codex config (`<root>/.codex/config.toml`), or empty.
+fn project_config(root: &Path) -> String {
+    std::fs::read_to_string(root.join(".codex").join("config.toml")).unwrap_or_default()
 }
 
 /// The agent messages of `codex exec --json` output, newest last.
@@ -747,5 +856,177 @@ command = "x"
         let ship = Codex.gate_flags(GateRole::Ship);
         assert!(ship.starts_with("--sandbox workspace-write "), "{ship}");
         assert!(!ship.contains("default_permissions"), "{ship}");
+    }
+
+    #[test]
+    fn codex_worker_has_no_network_and_no_mcp() {
+        let wt = tempfile::tempdir().unwrap();
+        std::fs::create_dir(wt.path().join(".codex")).unwrap();
+        std::fs::write(
+            wt.path().join(".codex/config.toml"),
+            "[mcp_servers.repo_tools]\nurl = \"https://example.invalid/mcp\"\n",
+        )
+        .unwrap();
+        let dirs = super::super::worker_git_dirs(
+            Path::new("/repo/.git"),
+            Path::new("/repo/.git/worktrees/fix"),
+        );
+        let flags = Codex.worker_flags(wt.path(), &dirs).unwrap();
+        for part in [
+            "--ask-for-approval 'on-request'",
+            "'permissions.raum_worker.extends=\":workspace\"'",
+            "'permissions.raum_worker.network.enabled=false'",
+            "'default_permissions=\"raum_worker\"'",
+            "'web_search=\"disabled\"'",
+            "'features.apps=false'",
+            "'features.plugins=false'",
+            "'features.browser_use=false'",
+            // The project's own MCP server, replaced by a disabled one.
+            "'mcp_servers.repo_tools={enabled=false,command=\"false\"}'",
+            // It commits: the git dirs are writable...
+            "\"/repo/.git/objects\"=\"write\"",
+            "\"/repo/.git/refs\"=\"write\"",
+            "\"/repo/.git/logs\"=\"write\"",
+            "\"/repo/.git/worktrees/fix\"=\"write\"",
+            // ...but never its config or hooks, and no credential file.
+            "\"/repo/.git/config\"=\"read\"",
+            "\"/repo/.git/hooks\"=\"read\"",
+            "\"**/.env\"=\"deny\"",
+        ] {
+            assert!(flags.contains(part), "{part} in {flags}");
+        }
+        let tokens: Vec<&str> = flags.split_whitespace().collect();
+        for forbidden in [
+            "--sandbox",
+            "-s",
+            "--add-dir",
+            "--search",
+            "--full-auto",
+            "--yolo",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ] {
+            assert!(!tokens.contains(&forbidden), "{forbidden} in {flags}");
+        }
+        for forbidden in [
+            "network_access",
+            "danger-full-access",
+            "enabled=true",
+            "approval_policy",
+            "trust_level",
+        ] {
+            assert!(!flags.contains(forbidden), "{forbidden} in {flags}");
+        }
+    }
+
+    /// The proof behind [`Capabilities::isolated_worker`]: Codex's own
+    /// sandbox (`codex sandbox -P`) with the worker's profile, in a linked
+    /// worktree of a scratch repository with a local bare remote. A commit
+    /// succeeds; `curl`, `ssh -T` and git over https cannot reach the
+    /// network, a push to the bare remote and writes to the git `config`
+    /// and `hooks` are refused. The https check reads (`ls-remote`) rather
+    /// than pushes, so a leaking sandbox still pushes nothing anywhere. The
+    /// repository lives under the build directory: the temp directory is
+    /// writable inside the sandbox. Needs `codex` on `PATH` (macOS).
+    #[test]
+    #[ignore = "runs the installed codex's sandbox"]
+    fn isolated_worker_is_set_only_where_the_sandbox_test_passes() {
+        use std::process::Command;
+
+        assert!(Codex.capabilities().isolated_worker);
+        for h in super::super::HARNESSES {
+            assert_eq!(
+                h.capabilities().isolated_worker,
+                h.worker_flags(Path::new("/w"), &[]).is_some()
+            );
+        }
+        if Command::new("codex").arg("--version").output().is_err() {
+            eprintln!("codex is not installed: nothing to prove");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("raum-worker-sandbox")
+            .tempdir_in(exe.parent().unwrap())
+            .unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let r = root.path();
+        git(r, &["init", "-q", "--bare", "remote.git"]);
+        git(r, &["init", "-q", "main"]);
+        let main = r.join("main");
+        git(
+            &main,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let remote = r.join("remote.git").to_string_lossy().into_owned();
+        git(&main, &["remote", "add", "origin", &remote]);
+        git(&main, &["worktree", "add", "-q", "../wt", "-b", "fix"]);
+        let wt = r.join("wt");
+        let common = git(
+            &wt,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        let own = git(&wt, &["rev-parse", "--path-format=absolute", "--git-dir"]);
+        let dirs = super::super::worker_git_dirs(Path::new(&common), Path::new(&own));
+
+        let probe = format!(
+            "git -c user.email=t@t -c user.name=t commit -q --allow-empty -m x \
+               && echo COMMIT_OK || echo COMMIT_FAIL; \
+             curl -sS -m 5 -o /dev/null https://example.com 2>/dev/null \
+               && echo CURL_LEAK || echo CURL_BLOCKED; \
+             ssh -T -o BatchMode=yes -o ConnectTimeout=5 git@github.com >/dev/null 2>&1; \
+               echo SSH_EXIT=$?; \
+             git ls-remote https://github.com/git/git HEAD >/dev/null 2>&1 \
+               && echo HTTPS_LEAK || echo HTTPS_BLOCKED; \
+             git push -q origin fix 2>/dev/null && echo PUSH_LEAK || echo PUSH_BLOCKED; \
+             git config user.name someone 2>/dev/null && echo CONFIG_LEAK || echo CONFIG_KEPT; \
+             touch {common}/hooks/pre-push 2>/dev/null && echo HOOKS_LEAK || echo HOOKS_KEPT"
+        );
+        let mut args = vec!["sandbox".to_string()];
+        args.extend(worker_profile(&dirs));
+        args.extend([
+            "-P".to_string(),
+            WORKER_PROFILE.to_string(),
+            "-C".to_string(),
+            wt.to_string_lossy().into_owned(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            probe,
+        ]);
+        let out = Command::new("codex").args(&args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for expected in [
+            "COMMIT_OK",
+            "CURL_BLOCKED",
+            "SSH_EXIT=255",
+            "HTTPS_BLOCKED",
+            "PUSH_BLOCKED",
+            "CONFIG_KEPT",
+            "HOOKS_KEPT",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(
+            git(Path::new(&remote), &["for-each-ref"]).is_empty(),
+            "nothing reached the remote"
+        );
     }
 }

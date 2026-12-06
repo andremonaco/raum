@@ -1579,7 +1579,7 @@ async fn remote_head(cwd: &Path, number: u64) -> Option<String> {
 
 /// The branch `origin/HEAD` names — what a pull request targets when
 /// `gh pr create` gets no `--base`. `main` when the clone never learnt it.
-fn default_branch(path: &str) -> String {
+pub(crate) fn default_branch(path: &str) -> String {
     git_cmd(path)
         .args([
             "symbolic-ref",

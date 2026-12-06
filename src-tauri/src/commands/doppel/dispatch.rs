@@ -1,6 +1,13 @@
 //! Starting a fix: a fresh worktree on a `doppel/…` branch and a background
 //! harness session in it, started with the fix prompt.
 //!
+//! The session cannot publish: it runs on a harness that can be kept from
+//! pushing ([`fix_harness`]), with that harness's worker flags only (an OS
+//! sandbox without network that can commit, never the user's own flags) and
+//! without the credentials in its environment. raum pushes the commit once
+//! a review passed it. Where no installed harness can be kept from pushing,
+//! no fix starts: the card says so and its menu copies the brief.
+//!
 //! This runs in the backend so a fix doppel decides on starts whether or
 //! not a window is listening. The session is an ordinary background session
 //! ([`crate::commands::terminal::spawn_background`]): tracked in
@@ -9,12 +16,14 @@
 //! user-visible without a pane.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
 use raum_core::agent::AgentKind;
-use raum_core::config::{Autonomy, Config, DoppelConfig};
+use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::{Opened, fix};
-use raum_core::doppel::harness::harness_for;
+use raum_core::doppel::harness::{HARNESSES, HeadlessHarness, fix_harness, worker_git_dirs};
+use raum_core::doppel::publish::{Destination, GitDirSnapshot, git_dir_snapshot, strip_userinfo};
 use raum_core::doppel::{
     ActivityKind, Actor, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole,
     build_fix_prompt,
@@ -26,7 +35,9 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tracing::{info, warn};
 
 use super::service::{ActivityGuard, DoppelService, now_ms, resolve_strong_harness};
+use crate::commands::terminal::SessionFlags;
 use crate::commands::worktree::{WorktreeCreateOptions, worktree_create};
+use crate::gh_wrapper::DOPPEL_WORKER_ENV;
 use crate::state::AppHandleState;
 
 /// A fix session started. Payload: `projectSlug`, `itemId`, `sessionId`,
@@ -38,6 +49,33 @@ pub const DOPPEL_FIX_STARTED_EVENT: &str = "doppel-fix-started";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Thread lines quote at most this much of an error.
 const ERROR_CHARS: usize = 200;
+
+/// What the card says when no installed harness can run a fix that cannot
+/// push. Its menu's "Copy fix brief" gives the brief.
+pub const FIX_HANDOVER: &str = "None of your installed agents can be kept from pushing, so doppel \
+does not start this fix itself. Copy the brief from this card's menu and start it in a session of \
+your own.";
+
+/// Why doppel does not start a fix on its own when no installed harness can
+/// run one that cannot push.
+const NO_ISOLATED_WORKER: &str = "no installed agent can run a fix that cannot push";
+
+/// Unset in a fix session's environment. An extra layer only: credential
+/// files stay reachable without the sandbox, which is what keeps it from
+/// pushing.
+pub(super) const WORKER_UNSET_ENV: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
+/// Set in a fix session's environment: raum's `gh` refuses to open a pull
+/// request there, and git never prompts for a password.
+pub(super) const WORKER_SET_ENV: &[(&str, &str)] =
+    &[(DOPPEL_WORKER_ENV, "1"), ("GIT_TERMINAL_PROMPT", "0")];
 
 /// Who asked for the fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +112,9 @@ enum FixError {
     Refused(String),
     /// Attempted and failed (worktree, harness). Said in the thread.
     Failed(String),
+    /// No installed harness can run a fix that cannot push: nothing ran,
+    /// and the card says how to start it by hand ([`FIX_HANDOVER`]).
+    HandOver,
 }
 
 /// The exact text a fix session is started with — the one source for
@@ -147,6 +188,7 @@ pub(super) fn auto_fix_refusal(
     cfg: &DoppelConfig,
     ledger: &Ledger,
     item_id: &str,
+    isolatable: bool,
     backing_off: bool,
     now_ms: u64,
 ) -> Option<&'static str> {
@@ -163,6 +205,8 @@ pub(super) fn auto_fix_refusal(
         Some("fixes wait for a click")
     } else if ledger.paused || cfg.paused {
         Some("doppel is paused for this project")
+    } else if !isolatable {
+        Some(NO_ISOLATED_WORKER)
     } else if backing_off {
         Some("the plan is nearly used up")
     } else if item.outside_input {
@@ -178,26 +222,85 @@ pub(super) fn auto_fix_refusal(
     }
 }
 
-/// Flags a fix session gets after the user's own `own` flags: the least
-/// that lets it edit, commit, push and open a pull request — see
-/// [`HeadlessHarness::fix_flags`](raum_core::doppel::HeadlessHarness::fix_flags).
-pub(super) fn fix_flags(
-    kind: AgentKind,
-    own: Option<&str>,
-    git_dir: Option<&str>,
-) -> Option<String> {
-    harness_for(kind)?.fix_flags(own, git_dir)
+/// The installed harnesses doppel can run on.
+fn installed_harnesses() -> Vec<AgentKind> {
+    HARNESSES
+        .iter()
+        .map(|h| h.kind())
+        .filter(|k| which::which(k.binary_name()).is_ok())
+        .collect()
 }
 
-/// The user's own launch flags for `kind` (Settings → Harnesses).
-fn own_flags(cfg: &Config, kind: AgentKind) -> Option<String> {
-    match kind {
-        AgentKind::ClaudeCode => cfg.harnesses.claude_code.extra_flags.clone(),
-        AgentKind::Codex => cfg.harnesses.codex.extra_flags.clone(),
-        AgentKind::OpenCode => cfg.harnesses.opencode.extra_flags.clone(),
-        AgentKind::Shell => None,
+/// Some installed harness can run a fix that cannot push: [`fix_harness`]
+/// falls back to any of them, so this is what decides whether a fix can
+/// start at all.
+pub(super) fn isolated_worker_installed() -> bool {
+    fix_harness(None, &installed_harnesses()).is_some()
+}
+
+/// The harness a fix starts on ([`fix_harness`]), or the hand-over when no
+/// installed one can be kept from pushing. The same for a click and for a
+/// fix doppel starts on its own.
+fn worker_for(
+    project: Option<AgentKind>,
+    installed: &[AgentKind],
+) -> Result<&'static dyn HeadlessHarness, FixError> {
+    fix_harness(project, installed).ok_or(FixError::HandOver)
+}
+
+/// How a fix session on `harness` starts in `worktree`: its worker flags
+/// only, never the user's own, and the credentials taken out of its
+/// environment. `None` when the harness cannot run an isolated worker.
+pub(super) fn worker_session(
+    harness: &dyn HeadlessHarness,
+    worktree: &Path,
+    git_dirs: &[String],
+) -> Option<SessionFlags> {
+    if !harness.capabilities().isolated_worker {
+        return None;
     }
-    .filter(|f| !f.trim().is_empty())
+    Some(SessionFlags::Only {
+        flags: harness.worker_flags(worktree, git_dirs)?,
+        unset_env: WORKER_UNSET_ENV,
+        set_env: WORKER_SET_ENV,
+    })
+}
+
+/// What the fix records about where it runs, read once it has its worktree:
+/// the git directories it may write, the git directory's fingerprint and
+/// where its commit goes.
+struct FixPlace {
+    git_dirs: Vec<String>,
+    snapshot: Option<GitDirSnapshot>,
+    destination: Option<Destination>,
+}
+
+/// [`FixPlace`] for the worktree at `path` on `branch`. `None` when git
+/// cannot say where its git directories are: without them the session
+/// could not commit.
+fn fix_place(path: &str, branch: &str) -> Option<FixPlace> {
+    use crate::commands::github::review_gate::{default_branch, git_common_dir};
+    let common = git_common_dir(path)?;
+    let own = git_output(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    let destination =
+        git_output(path, &["remote", "get-url", "--push", "origin"]).map(|url| Destination {
+            url: strip_userinfo(&url),
+            branch: branch.to_string(),
+            base: default_branch(path),
+        });
+    Some(FixPlace {
+        git_dirs: worker_git_dirs(Path::new(&common), Path::new(&own)),
+        snapshot: git_dir_snapshot(Path::new(&common)),
+        destination,
+    })
+}
+
+/// One line of `git <args>` in `path`, trimmed; `None` when it failed or
+/// said nothing.
+fn git_output(path: &str, args: &[&str]) -> Option<String> {
+    let out = crate::git::git_cmd(path).args(args).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
 }
 
 /// Record on the item that a fix session started on it. Returns whether
@@ -205,11 +308,16 @@ fn own_flags(cfg: &Config, kind: AgentKind) -> Option<String> {
 pub(super) fn mark_fix_started(
     ledger: &mut Ledger,
     id: &str,
-    started: &DoppelFixStarted,
-    harness: AgentKind,
+    started: &StartedFix,
     origin: FixOrigin,
     now_ms: u64,
 ) -> bool {
+    let (harness, started, destination, snapshot) = (
+        started.harness,
+        &started.started,
+        &started.destination,
+        &started.snapshot,
+    );
     let Some(item) = ledger.item_mut(id) else {
         return false;
     };
@@ -224,6 +332,9 @@ pub(super) fn mark_fix_started(
     item.pr = None;
     item.fix_branch = Some(started.branch.clone());
     item.fix_worktree = Some(started.worktree_path.clone());
+    item.fix_harness = Some(harness);
+    item.fix_destination.clone_from(destination);
+    item.fix_git_snapshot.clone_from(snapshot);
     item.dispatched_at_ms = now_ms;
     item.dispatch_auto = origin == FixOrigin::Auto;
     item.fix_failed_at_ms = 0;
@@ -237,12 +348,11 @@ pub(super) fn record_fix_started(
     svc: &DoppelService,
     slug: &str,
     item_id: &str,
-    started: &DoppelFixStarted,
-    harness: AgentKind,
+    started: &StartedFix,
     origin: FixOrigin,
 ) -> bool {
     let changed = svc.mutate(slug, |ledger, now| {
-        mark_fix_started(ledger, item_id, started, harness, origin, now)
+        mark_fix_started(ledger, item_id, started, origin, now)
     });
     if changed {
         match fix::open_fix(svc.store(), slug, &svc.ledger(slug), item_id, now_ms()) {
@@ -261,6 +371,16 @@ pub(super) fn record_fix_started(
         }
     }
     changed
+}
+
+/// A fix session that started: the session, the harness it runs on and
+/// where its commit goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StartedFix {
+    pub started: DoppelFixStarted,
+    pub harness: AgentKind,
+    pub destination: Option<Destination>,
+    pub snapshot: Option<GitDirSnapshot>,
 }
 
 /// Reserve a card against duplicate launches and a project against
@@ -315,8 +435,9 @@ pub async fn dispatch_fix<R: Runtime>(
         start_fix(app, &svc, slug, item_id, origin).await
     };
     match result {
-        Ok((started, harness, activity, unconfirmed)) => {
-            record_fix_started(&svc, slug, item_id, &started, harness, origin);
+        Ok((fix, activity, unconfirmed)) => {
+            record_fix_started(&svc, slug, item_id, &fix, origin);
+            let started = fix.started;
             if origin == FixOrigin::Auto {
                 super::learning::acted_on_card(
                     &svc,
@@ -362,6 +483,16 @@ pub async fn dispatch_fix<R: Runtime>(
                 "doppel: fix session recorded"
             );
             Ok(started)
+        }
+        Err(FixError::HandOver) => {
+            info!(
+                project = slug,
+                item = item_id,
+                "doppel: no harness can run a fix that cannot push; brief handed over"
+            );
+            svc.post(slug, ThreadRole::Event, FIX_HANDOVER, Some(item_id));
+            super::notify(app, slug);
+            Err(FIX_HANDOVER.to_string())
         }
         Err(FixError::Refused(why)) => {
             if origin == FixOrigin::Auto {
@@ -433,21 +564,17 @@ async fn start_fix<R: Runtime>(
     slug: &str,
     item_id: &str,
     origin: FixOrigin,
-) -> Result<(DoppelFixStarted, AgentKind, ActivityGuard<R>, bool), FixError> {
+) -> Result<(StartedFix, ActivityGuard<R>, bool), FixError> {
     crate::native_term::ensure_library().map_err(FixError::Refused)?;
     // The settings in force for this project (its own `[doppel]` and the
-    // repository's may only lower what doppel does), and the user's own
-    // harness flags.
-    let (config, project_cfg) = {
+    // repository's may only lower what doppel does).
+    let project_cfg = {
         let state = app.state::<AppHandleState>();
         let store = state
             .config_store
             .lock()
             .map_err(|e| FixError::Refused(e.to_string()))?;
-        let config = store
-            .read_config()
-            .map_err(|e| FixError::Refused(e.to_string()))?;
-        (config, super::config_for_project(&store, slug))
+        super::config_for_project(&store, slug)
     };
     let cfg = &project_cfg;
     if let Some(why) = fixes_switched_off(cfg) {
@@ -457,11 +584,15 @@ async fn start_fix<R: Runtime>(
         cfg,
         super::project_default(&app.state::<AppHandleState>(), slug),
     );
+    // Only a harness that can be kept from pushing runs a fix.
+    let worker = worker_for(harness, &installed_harnesses());
     let ledger = svc.ledger(slug);
     let now = now_ms();
     if origin == FixOrigin::Auto {
-        let backing_off = svc.backing_off(cfg, harness);
-        if let Some(why) = auto_fix_refusal(cfg, &ledger, item_id, backing_off, now) {
+        let runs_on = worker.as_ref().ok().map(|w| w.kind()).or(harness);
+        let backing_off = svc.backing_off(cfg, runs_on);
+        if let Some(why) = auto_fix_refusal(cfg, &ledger, item_id, worker.is_ok(), backing_off, now)
+        {
             return Err(FixError::Refused(why.to_string()));
         }
         if svc.budget_spent(&app.state::<AppHandleState>(), cfg) {
@@ -473,7 +604,16 @@ async fn start_fix<R: Runtime>(
             ));
         }
     }
-    let job = plan_fix(&ledger, item_id, harness, cfg, now).map_err(FixError::Refused)?;
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(handover) => {
+            // A card that is no longer open says so rather than the hand-over.
+            plan_fix(&ledger, item_id, harness, cfg, now).map_err(FixError::Refused)?;
+            return Err(handover);
+        }
+    };
+    let job =
+        plan_fix(&ledger, item_id, Some(worker.kind()), cfg, now).map_err(FixError::Refused)?;
     let activity = svc.begin_activity(
         app,
         slug,
@@ -510,18 +650,16 @@ async fn start_fix<R: Runtime>(
     );
     let created = created.map_err(FixError::Failed)?;
 
-    let path = created.path.clone();
-    let git_dir = tauri::async_runtime::spawn_blocking(move || {
-        crate::commands::github::review_gate::git_common_dir(&path)
-    })
-    .await
-    .ok()
-    .flatten();
-    let added = fix_flags(
-        job.harness,
-        own_flags(&config, job.harness).as_deref(),
-        git_dir.as_deref(),
-    );
+    // Where it may write, what the git directory looks like and where its
+    // commit goes, before the session can touch any of it.
+    let (path, branch) = (created.path.clone(), created.branch.clone());
+    let place = tauri::async_runtime::spawn_blocking(move || fix_place(&path, &branch))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| FixError::Failed("git could not say where the worktree commits".into()))?;
+    let flags = worker_session(worker, Path::new(&created.path), &place.git_dirs)
+        .ok_or(FixError::HandOver)?;
     let launch = crate::commands::terminal::spawn_background(
         app.clone(),
         slug.to_string(),
@@ -530,17 +668,21 @@ async fn start_fix<R: Runtime>(
         Some(job.prompt),
         raum_core::provenance::PromptAuthor::Doppel,
         job.model,
-        added,
+        flags,
     )
     .await
     .map_err(FixError::Failed)?;
     Ok((
-        DoppelFixStarted {
-            session_id: launch.session_id,
-            worktree_path: created.path,
-            branch: created.branch,
+        StartedFix {
+            started: DoppelFixStarted {
+                session_id: launch.session_id,
+                worktree_path: created.path,
+                branch: created.branch,
+            },
+            harness: job.harness,
+            destination: place.destination,
+            snapshot: place.snapshot,
         },
-        job.harness,
         activity,
         launch.unconfirmed.is_some(),
     ))
@@ -592,9 +734,8 @@ fn prompt_for(ledger: &Ledger, id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raum_core::config::GateRole;
+    use raum_core::doppel::harness::harness_for;
     use raum_core::harness::harness_launch_command_with_prompt_and_override;
-    use raum_core::review::gate::default_flags;
 
     #[test]
     fn starting_automatic_fixes_reserve_the_project_until_the_guard_drops() {
@@ -645,7 +786,11 @@ mod tests {
         assert_eq!(Ok(job.prompt.clone()), prompt_for(&l, "ab12cd"));
         assert!(prompt_for(&l, "nosuch").is_err());
         assert!(job.prompt.starts_with("(doppel:ab12cd)\n"));
-        assert!(job.prompt.contains("Do not merge it"));
+        // raum pushes and opens the pull request, not the session.
+        assert!(
+            job.prompt
+                .contains("Do not push and do not open a pull request")
+        );
     }
 
     #[test]
@@ -705,30 +850,36 @@ mod tests {
         };
         let mut l = ledger(vec![item("aa0001", "x")]);
         let day = DAY_MS;
-        assert_eq!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 10), None);
+        assert_eq!(
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 10),
+            None
+        );
         assert!(
-            auto_fix_refusal(&DoppelConfig::default(), &l, "aa0001", false, day).is_some(),
+            auto_fix_refusal(&DoppelConfig::default(), &l, "aa0001", true, false, day).is_some(),
             "fix = ask"
         );
         let off = DoppelConfig {
             enabled: false,
             ..auto.clone()
         };
-        assert!(auto_fix_refusal(&off, &l, "aa0001", false, day).is_some());
+        assert!(auto_fix_refusal(&off, &l, "aa0001", true, false, day).is_some());
         assert!(
-            auto_fix_refusal(&auto, &l, "aa0001", true, day).is_some(),
+            auto_fix_refusal(&auto, &l, "aa0001", true, true, day).is_some(),
             "plan back-off"
         );
-        assert!(auto_fix_refusal(&auto, &l, "nosuch", false, day).is_some());
+        assert!(auto_fix_refusal(&auto, &l, "nosuch", true, false, day).is_some());
         l.items[0].fix_failed_at_ms = day * 10 - 1000;
         assert!(
-            auto_fix_refusal(&auto, &l, "aa0001", false, day * 10).is_some(),
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 10).is_some(),
             "failed an hour ago"
         );
-        assert_eq!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12), None);
+        assert_eq!(
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 12),
+            None
+        );
         l.items[0].outside_input = true;
         assert!(
-            auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some(),
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 12).is_some(),
             "outside text"
         );
         l.items[0].outside_input = false;
@@ -738,18 +889,21 @@ mod tests {
             state: "open".into(),
             ..raum_core::doppel::FixPr::default()
         });
-        assert!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some());
+        assert!(auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 12).is_some());
         l.items[0].pr.as_mut().unwrap().state = "closed".into();
-        assert_eq!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12), None);
+        assert_eq!(
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 12),
+            None
+        );
         // Only an open card: one claimed meanwhile, or retired by the same
         // look that escalated it, is not fixed again.
         for status in [ItemStatus::Claimed, ItemStatus::Retired] {
             l.items[0].status = status;
-            assert!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some());
+            assert!(auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 12).is_some());
         }
         l.items[0].status = ItemStatus::Open;
         l.paused = true;
-        assert!(auto_fix_refusal(&auto, &l, "aa0001", false, day * 12).is_some());
+        assert!(auto_fix_refusal(&auto, &l, "aa0001", true, false, day * 12).is_some());
     }
 
     #[test]
@@ -787,16 +941,27 @@ mod tests {
             ..raum_core::doppel::FixPr::default()
         });
         let mut l = ledger(vec![it]);
-        let started = DoppelFixStarted {
-            session_id: "raum-codex-1".into(),
-            worktree_path: "/wt".into(),
-            branch: "ada/doppel/x-0001-aa0001".into(),
+        let started = StartedFix {
+            started: DoppelFixStarted {
+                session_id: "raum-codex-1".into(),
+                worktree_path: "/wt".into(),
+                branch: "ada/doppel/x-0001-aa0001".into(),
+            },
+            harness: AgentKind::Codex,
+            destination: Some(Destination {
+                url: "https://github.com/o/r.git".into(),
+                branch: "ada/doppel/x-0001-aa0001".into(),
+                base: "main".into(),
+            }),
+            snapshot: Some(GitDirSnapshot {
+                config: "c".into(),
+                hooks: "h".into(),
+            }),
         };
         assert!(mark_fix_started(
             &mut l,
             "aa0001",
             &started,
-            AgentKind::Codex,
             FixOrigin::Auto,
             42
         ));
@@ -809,102 +974,201 @@ mod tests {
         assert_eq!(i.fix_worktree.as_deref(), Some("/wt"));
         assert_eq!((i.dispatched_at_ms, i.fix_failed_at_ms), (42, 0));
         assert_eq!((i.pr.clone(), i.recommended), (None, None));
+        // What raum pushes later: the harness, where to and the git
+        // directory as it was.
+        assert_eq!(i.fix_harness, Some(AgentKind::Codex));
+        assert_eq!(i.fix_destination, started.destination);
+        assert_eq!(i.fix_git_snapshot, started.snapshot);
         assert!(!mark_fix_started(
             &mut l,
             "nosuch",
             &started,
-            AgentKind::Codex,
             FixOrigin::User,
             43
         ));
     }
 
-    #[test]
-    fn a_fix_session_gets_the_least_privilege_that_still_ships() {
-        let claude = fix_flags(AgentKind::ClaudeCode, None, None).unwrap();
-        assert!(claude.contains("--permission-mode acceptEdits"));
-        assert!(claude.contains("Bash(git push:*)"));
-        assert!(claude.contains("Bash(gh pr create:*)"));
-        assert!(claude.contains("--disallowedTools=Bash(gh pr merge:*)"));
-        assert!(!claude.contains("Bash(gh:*)"), "not all of gh");
-        // Never wider than the gate's ship role.
-        let ship = default_flags(AgentKind::ClaudeCode, GateRole::Ship);
-        assert!(ship.contains("--permission-mode acceptEdits"));
-        assert!(ship.contains("gh pr merge"));
+    /// The installed harnesses that can and cannot be kept from pushing.
+    fn split_harnesses() -> (Vec<AgentKind>, Vec<AgentKind>) {
+        HARNESSES
+            .iter()
+            .map(|h| h.kind())
+            .partition(|k| harness_for(*k).unwrap().capabilities().isolated_worker)
+    }
 
-        let codex = fix_flags(AgentKind::Codex, None, Some("/repo/.git")).unwrap();
-        assert_eq!(
-            codex,
-            "--sandbox workspace-write --ask-for-approval on-request --add-dir '/repo/.git' \
-             -c sandbox_workspace_write.network_access=true"
+    fn worktree() -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = worker_git_dirs(
+            Path::new("/repo/.git"),
+            Path::new("/repo/.git/worktrees/fix"),
         );
-        assert_eq!(fix_flags(AgentKind::OpenCode, None, None), None);
+        (dir, dirs)
+    }
 
-        for flags in [
-            fix_flags(AgentKind::ClaudeCode, None, None),
-            fix_flags(AgentKind::Codex, None, Some("/g")),
-        ] {
-            let flags = flags.unwrap();
+    #[test]
+    fn worker_flags_never_include_push_network_or_user_posture() {
+        let (wt, dirs) = worktree();
+        let (isolated, others) = split_harnesses();
+        assert!(!isolated.is_empty(), "some harness can run a fix");
+        for kind in isolated {
+            let h = harness_for(kind).unwrap();
+            let Some(SessionFlags::Only {
+                flags,
+                unset_env,
+                set_env,
+            }) = worker_session(h, wt.path(), &dirs)
+            else {
+                panic!("{kind:?} starts with its worker flags only");
+            };
             for forbidden in [
                 "--dangerously-skip-permissions",
                 "bypassPermissions",
                 "--dangerously-bypass-approvals-and-sandbox",
                 "--yolo",
+                "--full-auto",
                 "danger-full-access",
+                "network_access",
+                "Bash(git push",
+                "gh pr create",
+                "gh pr merge",
             ] {
                 assert!(!flags.contains(forbidden), "{forbidden} in {flags}");
             }
+            assert_eq!(flags, h.worker_flags(wt.path(), &dirs).unwrap());
+            assert_eq!((unset_env, set_env), (WORKER_UNSET_ENV, WORKER_SET_ENV));
         }
+        // A harness that cannot be kept from pushing starts no fix at all.
+        for kind in others {
+            assert_eq!(
+                worker_session(harness_for(kind).unwrap(), wt.path(), &dirs),
+                None,
+                "{kind:?}"
+            );
+        }
+        // The user's own flags never reach a fix session: a fix starts with
+        // `SessionFlags::Only`, whatever their posture is; only an ordinary
+        // background session reads them.
+        assert_ne!(
+            SessionFlags::default(),
+            worker_session(&raum_core::doppel::harness::Codex, wt.path(), &dirs).unwrap()
+        );
     }
 
     #[test]
-    fn the_users_own_permission_posture_stands() {
-        // They already skip permissions: raum adds no posture of its own,
-        // only the denial of merging.
-        let own = "--dangerously-skip-permissions";
-        let added = fix_flags(AgentKind::ClaudeCode, Some(own), None).unwrap();
-        assert!(!added.contains("--permission-mode"));
-        assert!(added.contains("gh pr merge"));
-        let own = "--permission-mode=plan --allowedTools Read";
-        let added = fix_flags(AgentKind::ClaudeCode, Some(own), None).unwrap();
-        assert!(!added.contains("--permission-mode") && !added.contains("--allowedTools"));
+    fn both_dispatch_paths_start_only_isolated_workers() {
+        let (isolated, others) = split_harnesses();
+        let all: Vec<AgentKind> = HARNESSES.iter().map(|h| h.kind()).collect();
+        // `start_fix` is the one place a fix session starts; `dispatch_fix`
+        // (a click) and `spawn_auto_fix` both reach it.
+        let source = include_str!("dispatch.rs");
+        let launch = ["spawn_", "background("].concat();
+        assert_eq!(source.matches(launch.as_str()).count(), 1);
+        let start = ["start_fix(", "app, &svc"].concat();
+        assert_eq!(source.matches(start.as_str()).count(), 1);
+        // With an isolatable harness installed, both start the same worker,
+        // whatever the project's own harness is.
+        for project in all.iter().copied().map(Some).chain([None]) {
+            let worker = worker_for(project, &all).ok().unwrap();
+            assert!(isolated.contains(&worker.kind()));
+        }
+        let l = ledger(vec![item("aa0001", "x")]);
+        let auto = DoppelConfig {
+            enabled: true,
+            fix: Autonomy::Auto,
+            ..DoppelConfig::default()
+        };
         assert_eq!(
-            fix_flags(AgentKind::Codex, Some("--full-auto"), Some("/g")),
+            auto_fix_refusal(&auto, &l, "aa0001", true, false, DAY_MS * 10),
             None
         );
+        // Without one neither starts anything.
+        for project in all.iter().copied().map(Some).chain([None]) {
+            assert_eq!(worker_for(project, &others).err(), Some(FixError::HandOver));
+        }
         assert_eq!(
-            fix_flags(AgentKind::Codex, Some("-s read-only"), Some("/g")),
-            None
+            auto_fix_refusal(&auto, &l, "aa0001", false, false, DAY_MS * 10),
+            Some(NO_ISOLATED_WORKER)
+        );
+    }
+
+    #[test]
+    fn no_isolatable_harness_hands_the_brief_over() {
+        let (_, others) = split_harnesses();
+        assert_eq!(worker_for(None, &others).err(), Some(FixError::HandOver));
+        assert_eq!(
+            FIX_HANDOVER,
+            "None of your installed agents can be kept from pushing, so doppel does not start \
+             this fix itself. Copy the brief from this card's menu and start it in a session of \
+             your own."
+        );
+        assert_eq!(
+            NO_ISOLATED_WORKER,
+            "no installed agent can run a fix that cannot push"
+        );
+        // "Copy fix brief" copies what `doppel_fix_prompt` answers: the
+        // brief a session of doppel's own would have started with.
+        let it = item("aa0001", "Bump lodash");
+        let l = ledger(vec![it.clone()]);
+        assert_eq!(prompt_for(&l, "aa0001").unwrap(), fix_prompt(&it));
+        assert!(
+            prompt_for(&l, "aa0001")
+                .unwrap()
+                .contains("raum pushes your commit")
+        );
+    }
+
+    #[test]
+    fn the_worker_env_unsets_credentials() {
+        let prefix =
+            crate::commands::terminal::background::env_prefix(WORKER_UNSET_ENV, WORKER_SET_ENV);
+        assert_eq!(
+            prefix,
+            "env -u 'SSH_AUTH_SOCK' -u 'GH_TOKEN' -u 'GITHUB_TOKEN' -u 'GH_ENTERPRISE_TOKEN' \
+             -u 'GIT_ASKPASS' -u 'SSH_ASKPASS' 'RAUM_DOPPEL_WORKER=1' 'GIT_TERMINAL_PROMPT=0' "
+        );
+        // What a session started behind it sees.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{prefix}env"))
+            .env("SSH_AUTH_SOCK", "/tmp/agent.sock")
+            .env("GH_TOKEN", "ghp_secret")
+            .env("GITHUB_TOKEN", "ghs_secret")
+            .env("GIT_ASKPASS", "/bin/askpass")
+            .env("KEPT", "yes")
+            .output()
+            .unwrap();
+        let env = String::from_utf8_lossy(&out.stdout);
+        for gone in WORKER_UNSET_ENV {
+            assert!(!env.contains(&format!("{gone}=")), "{gone}: {env}");
+        }
+        assert!(env.contains("RAUM_DOPPEL_WORKER=1\n"));
+        assert!(env.contains("GIT_TERMINAL_PROMPT=0\n"));
+        assert!(env.contains("KEPT=yes\n"));
+        assert_eq!(
+            crate::commands::terminal::background::env_prefix(&[], &[]),
+            ""
         );
     }
 
     #[test]
     fn the_prompt_is_never_swallowed_by_a_tool_list() {
-        // `--allowedTools` takes any number of values; the prompt after it
-        // must stay a prompt. With our flags last, the token before the
-        // prompt is never a bare list-taking flag.
-        let added = fix_flags(AgentKind::ClaudeCode, Some("--allowedTools Read"), None);
-        let cmd = harness_launch_command_with_prompt_and_override(
-            AgentKind::ClaudeCode,
-            Some(&format!("--verbose {}", added.unwrap())),
-            None,
-            Some("fix it"),
-            None,
-        )
-        .unwrap();
-        assert!(
-            cmd.ends_with("--permission-mode acceptEdits 'fix it'"),
-            "{cmd}"
-        );
-        let added = fix_flags(
-            AgentKind::ClaudeCode,
-            Some("--dangerously-skip-permissions"),
-            None,
-        )
-        .unwrap();
-        assert!(
-            added.ends_with("'--disallowedTools=Bash(gh pr merge:*)'"),
-            "{added}"
-        );
+        // The worker's flags end in values, never a bare list-taking flag:
+        // the prompt after them stays a prompt.
+        let (wt, dirs) = worktree();
+        for kind in split_harnesses().0 {
+            let flags = harness_for(kind).unwrap().worker_flags(wt.path(), &dirs);
+            let cmd = harness_launch_command_with_prompt_and_override(
+                kind,
+                flags.as_deref(),
+                None,
+                Some("fix it"),
+                None,
+            )
+            .unwrap();
+            assert!(cmd.ends_with(" 'fix it'"), "{cmd}");
+            let before = cmd.trim_end_matches(" 'fix it'");
+            let last = before.split_whitespace().last().unwrap();
+            assert!(!last.starts_with('-'), "{cmd}");
+        }
     }
 }

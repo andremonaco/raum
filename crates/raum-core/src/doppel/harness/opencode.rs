@@ -46,6 +46,9 @@ impl HeadlessHarness for OpenCode {
             ephemeral: true,
             reports_plan_use: false,
             reports_cost: true,
+            // No OS sandbox: tool lists in config only.
+            isolated_worker: false,
+            isolated_review: false,
         }
     }
 
@@ -158,12 +161,9 @@ impl HeadlessHarness for OpenCode {
         }
     }
 
-    /// None: a fix session is an ordinary pane started with flags only, and
-    /// OpenCode takes permissions from config, so it runs under the user's
-    /// own `opencode.json`.
-    fn fix_flags(&self, _own: Option<&str>, _git_dir: Option<&str>) -> Option<String> {
-        None
-    }
+    // No `worker_flags`: OpenCode takes permissions from config, and no
+    // raum-owned sandboxed agent exists for a fix session yet, so
+    // `Capabilities::isolated_worker` stays false.
 
     /// Permissions come from config, not flags: these select the role's
     /// raum-owned agent ([`gate_agent`]), which [`Self::gate_command`]

@@ -47,6 +47,7 @@ pub mod look;
 pub mod model;
 pub mod origin;
 pub mod prompt;
+pub mod publish;
 pub mod routines;
 pub mod secrets;
 pub mod select;
@@ -162,7 +163,8 @@ pub use activity::{ActivityBoard, ActivityToken};
 pub use duty::{Actor, Duty, DutyKind, DutyState, DutyView};
 pub use effects::{Effect, EffectState, MessageEffect, SaidVerdict};
 pub use harness::{
-    Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, harness_for,
+    Capabilities, HARNESSES, HeadlessHarness, ModelTier, ReadOnly, RunRequest, fix_harness,
+    harness_for, worker_git_dirs,
 };
 pub use headless::plan_utilization;
 pub use headless::{

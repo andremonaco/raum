@@ -58,6 +58,43 @@ pub fn harness_for(kind: AgentKind) -> Option<&'static dyn HeadlessHarness> {
     HARNESSES.iter().copied().find(|h| h.kind() == kind)
 }
 
+/// The harness a fix session starts on: the project's own if it can run an
+/// isolated worker ([`Capabilities::isolated_worker`]), else the first
+/// installed one that can, else `None` (no fix starts; the brief goes to the
+/// developer).
+pub fn fix_harness(
+    project: Option<AgentKind>,
+    installed: &[AgentKind],
+) -> Option<&'static dyn HeadlessHarness> {
+    let usable = |h: &&'static dyn HeadlessHarness| {
+        installed.contains(&h.kind()) && h.capabilities().isolated_worker
+    };
+    project
+        .and_then(harness_for)
+        .filter(usable)
+        .or_else(|| HARNESSES.iter().copied().find(usable))
+}
+
+/// The git directories a fix session in a linked worktree may write to
+/// besides its checkout, for [`HeadlessHarness::worker_flags`]: the shared
+/// git directory's `objects`, `refs` and `logs` (where its commits and its
+/// branch land) and the worktree's own git directory (`worktrees/<name>`:
+/// its `HEAD` and index). Never `config` or `hooks`: a session that could
+/// write them could add a remote, a credential helper or a hook that runs
+/// outside the sandbox. `git_dir` is left out when it is the shared
+/// directory itself (a main checkout): only linked worktrees are given.
+pub fn worker_git_dirs(common_dir: &Path, git_dir: &Path) -> Vec<String> {
+    let mut dirs: Vec<String> = ["objects", "refs", "logs"]
+        .iter()
+        .map(|d| common_dir.join(d).to_string_lossy().into_owned())
+        .collect();
+    let own = git_dir.to_string_lossy().into_owned();
+    if git_dir != common_dir && git_dir.starts_with(common_dir.join("worktrees")) {
+        dirs.push(own);
+    }
+    dirs
+}
+
 /// What doppel needs from one agent harness.
 pub trait HeadlessHarness: Sync {
     fn kind(&self) -> AgentKind;
@@ -98,14 +135,16 @@ pub trait HeadlessHarness: Sync {
     /// Hand the plan readings in a run's output to the usage readout.
     fn record_plan_readings(&self, _stdout: &str) {}
 
-    /// Flags for an interactive fix session in a fresh worktree, appended
-    /// after the user's own launch flags `own`: the least that lets it edit,
-    /// commit, push and open a pull request without stopping at every step —
-    /// never a skip-all-permissions flag, never merging. Where `own` already
-    /// picks a permission posture, theirs stands and nothing wider is added.
-    /// `git_dir` is the repository's shared git directory: a linked worktree
-    /// commits there, outside a sandboxed checkout. `None` = nothing to add.
-    fn fix_flags(&self, _own: Option<&str>, _git_dir: Option<&str>) -> Option<String> {
+    /// Flags for an isolated fix session in the fresh worktree `worktree`
+    /// ([`Capabilities::isolated_worker`]): it edits files, runs the
+    /// project's checks and commits, and nothing it runs can reach a remote.
+    /// Every command sits in an OS sandbox without network that writes only
+    /// to the worktree and `git_dirs` ([`worker_git_dirs`]: the shared git
+    /// directory's `objects`, `refs` and `logs` and this worktree's own
+    /// `worktrees/<name>`, never `config` or `hooks`), with no MCP servers
+    /// or plugins. The user's own launch flags are never added to these.
+    /// `None` when this harness cannot run one.
+    fn worker_flags(&self, _worktree: &Path, _git_dirs: &[String]) -> Option<String> {
         None
     }
 
@@ -368,6 +407,16 @@ pub struct Capabilities {
     pub reports_plan_use: bool,
     /// It prices its own runs.
     pub reports_cost: bool,
+    /// It can run a fix session that cannot publish
+    /// ([`HeadlessHarness::worker_flags`]). True only where a test proves
+    /// it: inside the session `git push` to an https remote, `ssh -T` and
+    /// `curl` fail and `git commit` succeeds. Deny lists of commands and
+    /// cleared environment variables do not count: credential files stay
+    /// reachable without a sandbox.
+    pub isolated_worker: bool,
+    /// Its read-only review-gate reviewer ([`HeadlessHarness::gate_flags`]
+    /// for `Review`) runs in such a sandbox too: no network, no writes.
+    pub isolated_review: bool,
 }
 
 impl Capabilities {
@@ -475,18 +524,6 @@ impl RunRequest<'_> {
             self.scratch
         }
     }
-}
-
-/// `flags` already holds one of `tokens` as an argument of its own (or
-/// `token=…`).
-fn has_flag(flags: Option<&str>, tokens: &[&str]) -> bool {
-    flags.is_some_and(|f| {
-        f.split_whitespace().any(|part| {
-            tokens
-                .iter()
-                .any(|t| part == *t || part.starts_with(&format!("{t}=")))
-        })
-    })
 }
 
 /// The answer contract for a harness without structured output.
@@ -910,5 +947,88 @@ mod tests {
         assert_eq!(extract_ops(text), Some(DoppelOps::default()));
         assert_eq!(extract_ops("no json here"), None);
         assert_eq!(extract_ops(r#"{"ops":"nope"}"#), None);
+    }
+
+    #[test]
+    fn worker_git_dirs_leave_out_config_and_hooks() {
+        let common = Path::new("/repo/.git");
+        let dirs = worker_git_dirs(common, Path::new("/repo/.git/worktrees/fix-1"));
+        assert_eq!(
+            dirs,
+            [
+                "/repo/.git/objects",
+                "/repo/.git/refs",
+                "/repo/.git/logs",
+                "/repo/.git/worktrees/fix-1",
+            ]
+        );
+        for dir in &dirs {
+            assert!(
+                !dir.ends_with("/config") && !dir.contains("/hooks") && dir != "/repo/.git",
+                "{dir}"
+            );
+        }
+        // A main checkout's git dir is the shared one: never given whole.
+        assert_eq!(worker_git_dirs(common, common).len(), 3);
+        // Nor a git dir that is not one of this repository's worktrees.
+        assert_eq!(
+            worker_git_dirs(common, Path::new("/elsewhere/.git")).len(),
+            3
+        );
+    }
+
+    #[test]
+    fn fix_harness_falls_back_to_another_installed_isolated_harness() {
+        let isolated: Vec<AgentKind> = HARNESSES
+            .iter()
+            .filter(|h| h.capabilities().isolated_worker)
+            .map(|h| h.kind())
+            .collect();
+        let others: Vec<AgentKind> = HARNESSES
+            .iter()
+            .filter(|h| !h.capabilities().isolated_worker)
+            .map(|h| h.kind())
+            .collect();
+        let all: Vec<AgentKind> = HARNESSES.iter().map(|h| h.kind()).collect();
+        let kind = |h: Option<&'static dyn HeadlessHarness>| h.map(|h| h.kind());
+        for &own in &isolated {
+            // The project's own harness when it can be kept from pushing.
+            assert_eq!(kind(fix_harness(Some(own), &all)), Some(own));
+            // Not when it is not installed.
+            let without: Vec<AgentKind> = all.iter().copied().filter(|k| *k != own).collect();
+            assert_ne!(kind(fix_harness(Some(own), &without)), Some(own));
+        }
+        for &own in &others {
+            // Another installed one that can, in the registry's order.
+            assert_eq!(
+                kind(fix_harness(Some(own), &all)),
+                isolated.first().copied()
+            );
+            // None at all: the brief goes to the developer.
+            assert_eq!(kind(fix_harness(Some(own), &others)), None);
+        }
+        assert_eq!(kind(fix_harness(None, &[])), None);
+        // Whatever is chosen can run a worker.
+        for project in all.iter().copied().map(Some).chain([None]) {
+            if let Some(h) = fix_harness(project, &all) {
+                assert!(h.capabilities().isolated_worker);
+                assert!(h.worker_flags(Path::new("/w"), &[]).is_some());
+            }
+        }
+    }
+
+    /// A harness that says it can run an isolated worker gives worker flags,
+    /// and only such a harness does.
+    #[test]
+    fn worker_flags_follow_the_capability() {
+        for h in HARNESSES {
+            assert_eq!(
+                h.worker_flags(Path::new("/w"), &["/repo/.git/objects".into()])
+                    .is_some(),
+                h.capabilities().isolated_worker,
+                "{:?}",
+                h.kind()
+            );
+        }
     }
 }

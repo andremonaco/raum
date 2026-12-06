@@ -475,13 +475,16 @@ session for everything else.
   written outside your team is never closed that way: doppel asks you to
   close it. The decision waits until you act on the card or answer the
   message,
-- **Fix in a worktree** (new worktree, opens a pull request) — a stronger
-  agent gets a fresh worktree on a `doppel/…` branch as a background session
-  with instructions to first check that the problem is real (and stop if it
-  is not), make the change, run the checks and open a pull request that says
-  which checks it ran and how they went, and not to merge it. raum starts it itself, so a fix doppel
-  decides on starts even when the chat is not open. The card then
-  shows the pull request and its checks,
+- **Fix in a worktree** (new worktree, a checked commit) — a stronger agent
+  gets a fresh worktree on a `doppel/…` branch as a background session, in a
+  sandbox without network, with instructions to first check that the problem
+  is real (and stop if it is not), make the change, run the checks and commit
+  it with a message that says which checks it ran and how they went. It
+  cannot push or open a pull request. raum starts it itself, so a fix doppel
+  decides on starts even when the chat is not open. If none of your agents
+  can run in such a sandbox, no fix starts: the card says so, and **Copy fix
+  brief** in its message's menu gives you the brief to start in a session of
+  your own. Once its pull request is open the card shows it and its checks,
 - mark it done, remind you tomorrow, or dismiss it. To say why, reply to the
   card ("that's wrong", "already fixed in #12", "yes, but only for the
   API"); doppel says what it did with your reply. For now a reply does not
@@ -1199,15 +1202,18 @@ for:
 - *Investigate*: headless, read-only (file reading plus the web), 15-minute
   limit, at most `daily_strong_cap` per project per day (default 6).
 - *Fix in a worktree*: an ordinary interactive session you can watch and
-  steer, with the least permissions that let it ship: with Claude Code it
-  may edit the worktree, run `git` add/commit/push/status/diff/log and
-  `gh pr create`/`gh pr view` without asking, and may never `gh pr merge`;
-  with Codex it runs in the `workspace-write` sandbox (plus the repository's
-  git directory and the network, to push) and asks before anything else.
-  Anything beyond that asks you — the session shows as waiting. raum never
-  adds a flag that skips permissions; a permission setting in your own
-  harness flags (Settings → Harnesses) is left as it is. OpenCode takes its
-  permissions from your `opencode.json`.
+  steer, which cannot publish. It runs only on a harness that can be kept
+  from pushing (today Codex): an OS sandbox without network in which it may
+  edit the worktree, run the project's checks and commit (it may write the
+  repository's `objects`, `refs` and `logs` and its worktree's own git
+  directory, never the git `config` or hooks), with no MCP servers, apps or
+  plugins and web search off. Your own harness flags (Settings → Harnesses)
+  are not used for it, and its environment has no `SSH_AUTH_SOCK`,
+  `GH_TOKEN`, `GITHUB_TOKEN` or askpass helper; raum's `gh` refuses to open a
+  pull request in it. The project's own harness is used when it qualifies,
+  else another installed one that does; with none, no fix starts and the
+  card hands the brief to you. Anything outside the sandbox asks you, and
+  the session shows as waiting.
 - *Improvement ideas*.
 
 ## Harness contract
@@ -1229,10 +1235,11 @@ impl provides:
   denied to every shape that reads the project,
 - **default models** for the cheap and the strong tier (`None` = the
   harness's own default),
-- **fix-session flags**: the least privilege a fix in a worktree needs to
-  edit, commit, push and open a pull request, never merging and never wider
-  than the user's own flags (none for OpenCode: a fix session is an ordinary
-  pane under your own `opencode.json`),
+- **worker flags** (`worker_flags`): a fix session in a worktree that can
+  edit, run checks and commit but reach no remote, in an OS sandbox without
+  network that writes only the worktree and the git directories it is given,
+  with no MCP servers or plugins and none of the user's own flags; none
+  where the harness cannot be proven to hold one (`isolated_worker`),
 - **parsing**: the ops object, the prose answer, token usage and cost, and
   plan utilization where the harness reports it,
 - **`Capabilities`**, which callers consult instead of the kind:
@@ -1247,11 +1254,18 @@ impl provides:
 | leaves no session   | yes | yes | yes |
 | reports plan use    | yes | no² | no |
 | reports cost        | yes | no² | yes |
+| runs a fix that cannot push (`isolated_worker`) | no⁴ | yes | no |
+| runs a reviewer without network (`isolated_review`) | no⁴ | yes | no |
 
 ¹ Only on OpenCode's own provider, or when you enabled Exa search for
 OpenCode yourself; a scout then fetches registry and release pages directly.
 ² Plan windows and prices come from the [usage](usage.md) readout instead.
 ³ `read` is denied them, `grep` is not; see [Secrets](#secrets).
+⁴ Its permissions are tool lists your own settings can widen, and its bash
+sandbox has not been proven to hold a fix session. Codex's has: inside the
+worker's sandbox a commit succeeds while `git push`, `ssh` and `curl` fail
+(an ignored test, `isolated_worker_is_set_only_where_the_sandbox_test_passes`,
+runs that proof against the installed Codex).
 
 Where a capability is missing doppel says so instead of guessing: no web
 tools or no known cheap model means no research scouts, and a harness that
@@ -1392,6 +1406,11 @@ project's `project.toml`.
 | Fix in a worktree and open a PR    | when I click   | `auto` / `ask` / `off` |
 | Run read-only probes               | after I allow them | `auto` / `ask` / `off` |
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
+
+No fix pushes itself. A fix session runs in a sandbox without network: it
+changes the code and commits, and its commit waits in its worktree. If none
+of your agents can run in such a sandbox, doppel does not start fixes itself;
+it gives you the brief to start in your own session.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
 per project per day. Text written outside the project (an issue, someone

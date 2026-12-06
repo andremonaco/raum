@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::origin::{Origin, PromptAuthor};
+use super::publish::{Destination, GitDirSnapshot};
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -189,6 +190,17 @@ pub struct DoppelItem {
     /// after its session is gone. Set and replaced with [`Self::fix_branch`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_worktree: Option<String>,
+    /// The harness that fix runs on: one that can be kept from pushing
+    /// ([`Capabilities::isolated_worker`](super::harness::Capabilities::isolated_worker)).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_harness: Option<AgentKind>,
+    /// Where raum sends that fix's commit once a review passed it, recorded
+    /// when the fix started, without credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_destination: Option<Destination>,
+    /// The repository's git `config` and hooks when that fix started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix_git_snapshot: Option<GitDirSnapshot>,
     /// The stage the custom watch or routine this came from declared (set
     /// by raum when the card is added). Built-in watches have theirs in
     /// [`DoppelItem::stage`].

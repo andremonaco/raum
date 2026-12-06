@@ -9,7 +9,9 @@ use raum_core::doppel::{DoppelItem, DutyFilter, DutyKind, DutyState, ItemStatus}
 use serde_json::json;
 
 use super::fix::{deployed, merge_commit_of};
-use crate::commands::doppel::dispatch::{DoppelFixStarted, FixOrigin, record_fix_started};
+use crate::commands::doppel::dispatch::{
+    DoppelFixStarted, FixOrigin, StartedFix, record_fix_started,
+};
 use crate::commands::doppel::service::DoppelService;
 use crate::commands::doppel::watch::parse_fix_prs;
 
@@ -102,17 +104,21 @@ fn a_started_fix_opens_its_duty() {
         });
         true
     });
-    let started = DoppelFixStarted {
-        session_id: "raum-claude-9".into(),
-        worktree_path: "/w/fix".into(),
-        branch: "doppel/p-a1b2c3".into(),
+    let started = StartedFix {
+        started: DoppelFixStarted {
+            session_id: "raum-codex-9".into(),
+            worktree_path: "/w/fix".into(),
+            branch: "doppel/p-a1b2c3".into(),
+        },
+        harness: AgentKind::Codex,
+        destination: None,
+        snapshot: None,
     };
     assert!(record_fix_started(
         &svc,
         "p",
         "a1b2c3",
         &started,
-        AgentKind::ClaudeCode,
         FixOrigin::User,
     ));
     let duties = svc.store().duties("p", DutyFilter::All);
@@ -134,7 +140,6 @@ fn a_started_fix_opens_its_duty() {
         "p",
         "nope",
         &started,
-        AgentKind::ClaudeCode,
         FixOrigin::Auto,
     ));
     assert_eq!(svc.store().duties("p", DutyFilter::All).len(), 1);

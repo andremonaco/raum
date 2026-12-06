@@ -14,7 +14,12 @@
 //! * still being reviewed: the same message;
 //! * failed: the reviewers' log files, as `raum gate status` prints them.
 //!
-//! It fails open. Inside a gate reviewer (`RAUM_REVIEW_GATE=1`), with the
+//! In a fix session doppel started (`RAUM_DOPPEL_WORKER=1`) it refuses to
+//! open a pull request at all: raum pushes the fix and opens its pull
+//! request once the commit has been checked. That session runs in a sandbox
+//! without network anyway; the refusal is the message it gets.
+//!
+//! Otherwise it fails open. Inside a gate reviewer (`RAUM_REVIEW_GATE=1`), with the
 //! gate switched off, raum's config unreadable, the app unreachable, outside
 //! a branch checkout, or on any other trouble, the real `gh` runs as if the
 //! wrapper were not there: it must never break `gh`.
@@ -36,6 +41,13 @@ use crate::commands::github::review_gate::{
 };
 use args::{GhCall, PrCreate, classify};
 
+/// Set in the environment of a fix session doppel started.
+pub(crate) const DOPPEL_WORKER_ENV: &str = "RAUM_DOPPEL_WORKER";
+
+/// What a fix session hears when it tries to open a pull request.
+const WORKER_REFUSAL: &str = "This session prepares a fix. raum pushes it and opens the pull \
+request once the commit has been checked; commit your work and stop.";
+
 /// `raum gate gh <args>`: decide, then either run the real `gh` (this
 /// process becomes it) or return the exit code of a refusal.
 pub(crate) fn run(args: &[OsString]) -> i32 {
@@ -54,6 +66,8 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
 struct Env {
     /// `RAUM_REVIEW_GATE=1`: this is a gate reviewer.
     reviewer: bool,
+    /// `RAUM_DOPPEL_WORKER=1`: this is a fix session doppel started.
+    worker: bool,
     /// Where raum's `config.toml` lives.
     config_root: PathBuf,
     /// `state/review-gates.json`.
@@ -66,6 +80,7 @@ impl Env {
     fn from_process() -> Self {
         Self {
             reviewer: std::env::var_os("RAUM_REVIEW_GATE").is_some_and(|v| v == "1"),
+            worker: std::env::var_os(DOPPEL_WORKER_ENV).is_some_and(|v| v == "1"),
             config_root: raum_core::paths::config_root(),
             records: records_file(),
             socket: std::env::var(raum_hooks::RAUM_EVENT_SOCK_ENV)
@@ -98,12 +113,16 @@ enum Action {
 
 /// `Some(exit code)` when the call must not go through; `None` runs `gh`.
 fn hold_back(args: &[String], env: &Env) -> Option<i32> {
-    if env.reviewer {
-        return None;
-    }
     let GhCall::CreatePr(create) = classify(args) else {
         return None;
     };
+    if env.worker {
+        eprintln!("{WORKER_REFUSAL}");
+        return Some(4);
+    }
+    if env.reviewer {
+        return None;
+    }
     // Unreadable is not "off" for `raum gate status`; here it lets gh run.
     let cfg = read_gate_config(&env.config_root).ok()?;
     if !cfg.is_active() {
@@ -498,6 +517,33 @@ mod tests {
         assert_eq!(real_gh(None, None), None);
     }
 
+    #[test]
+    fn the_wrapper_refuses_pr_create_in_a_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = |worker: bool| Env {
+            reviewer: false,
+            worker,
+            // No config, no app: everywhere else this lets gh through.
+            config_root: dir.path().join("config"),
+            records: dir.path().join("review-gates.json"),
+            socket: None,
+        };
+        let create = ["pr".to_string(), "create".to_string()];
+        assert_eq!(hold_back(&create, &env(true)), Some(4));
+        assert_eq!(
+            hold_back(&["pr".into(), "create".into(), "--fill".into()], &env(true)),
+            Some(4)
+        );
+        // Everything else still runs, reading included.
+        for other in [&["pr", "view"][..], &["pr", "list"], &["repo", "view"]] {
+            let args: Vec<String> = other.iter().map(|a| (*a).to_string()).collect();
+            assert_eq!(hold_back(&args, &env(true)), None, "{other:?}");
+        }
+        // Outside a worker, with no gate and no app: the real gh.
+        assert_eq!(hold_back(&create, &env(false)), None);
+        assert!(WORKER_REFUSAL.contains("commit your work and stop"));
+    }
+
     /// Fail-open: everything that is not "a pull request is being opened
     /// while the gate is on and raum is there to review it" runs the real gh.
     #[test]
@@ -507,6 +553,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let env = |reviewer: bool, socket: Option<&Path>| Env {
             reviewer,
+            worker: false,
             config_root: root.clone(),
             records: dir.path().join("review-gates.json"),
             socket: socket.map(|s| s.to_string_lossy().into_owned()),
