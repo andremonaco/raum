@@ -6,9 +6,13 @@
 //!
 //! * **Lazy.** Nothing is scanned until the frontend first asks for a report
 //!   (`usage_report`). The first scan reads every transcript touched in the
-//!   last week — about a second on a warm page cache for ~1.5 GB of
-//!   transcripts — on a blocking thread; later passes only read appended
-//!   bytes (tens of milliseconds).
+//!   last week — a few hundred milliseconds on a warm page cache for ~2 GB of
+//!   transcripts, spread over threads — on a blocking thread; later passes
+//!   only read appended bytes (tens of milliseconds).
+//! * **Last report first.** Each changed report is saved
+//!   (`state/usage/report.json`); at the next launch a recent one from the
+//!   same local day answers the first ask at once, and the first pass
+//!   replaces it with `usage-changed`.
 //! * **Focus-gated.** The refresh tick runs only while the main window is
 //!   focused, and only for harnesses whose binary is on `PATH`. Regaining
 //!   focus triggers one catch-up pass.
@@ -80,6 +84,8 @@ const INSTALL_PROBE_TTL: Duration = Duration::from_secs(600);
 const TURN_END_SETTLE: Duration = Duration::from_millis(1500);
 /// Plan readings older than this are forgotten (a weekly window plus slack).
 const READINGS_KEEP_MS: i64 = WEEK_MS + 24 * 60 * 60 * 1000;
+/// The saved report is shown at launch only if it is at most this old.
+const SNAPSHOT_MAX_AGE_MS: i64 = 60 * 60 * 1000;
 
 pub const USAGE_CHANGED_EVENT: &str = "usage-changed";
 
@@ -87,6 +93,8 @@ struct Inner {
     app: tauri::AppHandle,
     focused: AtomicBool,
     started: AtomicBool,
+    /// The saved report was looked at (once per launch).
+    restore_tried: AtomicBool,
     /// The frontend's local calendar (UTC offsets over time).
     clock: Mutex<LocalClock>,
     last_refresh_ms: AtomicI64,
@@ -176,6 +184,7 @@ impl UsageService {
                 app,
                 focused: AtomicBool::new(true),
                 started: AtomicBool::new(false),
+                restore_tried: AtomicBool::new(false),
                 clock: Mutex::new(LocalClock::default()),
                 last_refresh_ms: AtomicI64::new(0),
                 wake: Notify::new(),
@@ -292,6 +301,48 @@ impl UsageService {
         self.inner.last.lock().ok().and_then(|g| g.clone())
     }
 
+    /// The report the last run saved, adopted as the current one while
+    /// there is none yet, if [`snapshot_usable`]. Tried once per launch.
+    fn restore_snapshot(&self) -> Option<UsageReport> {
+        if self.inner.restore_tried.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let report: UsageReport =
+            serde_json::from_slice(&std::fs::read(report_file()).ok()?).ok()?;
+        let clock = self
+            .inner
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !snapshot_usable(&report, &clock, now_ms()) {
+            return None;
+        }
+        let mut last = self
+            .inner
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some() {
+            // A pass finished meanwhile; its report is newer.
+            return None;
+        }
+        *last = Some(report.clone());
+        Some(report)
+    }
+
+    /// Run a pass without the live readers in the background, then let the
+    /// loop run those that are due.
+    fn spawn_pass(&self) {
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = service.pass(None).await {
+                warn!(error = %e, "usage: refresh failed");
+            }
+            service.inner.wake.notify_one();
+        });
+    }
+
     /// One full pass: scan, aggregate, emit on change. Returns the report.
     async fn refresh(&self) -> Result<UsageReport, String> {
         self.refresh_with(false).await
@@ -341,10 +392,36 @@ impl UsageService {
             *last = Some(report.clone());
             changed
         };
-        if changed && let Err(e) = self.inner.app.emit(USAGE_CHANGED_EVENT, &report) {
-            warn!(error = %e, "usage: emit failed");
+        if changed {
+            if let Err(e) = self.inner.app.emit(USAGE_CHANGED_EVENT, &report) {
+                warn!(error = %e, "usage: emit failed");
+            }
+            // For the next launch's first ask; still under `refresh_gate`,
+            // so an older report never overwrites a newer one.
+            let snapshot = report.clone();
+            let _ = tokio::task::spawn_blocking(move || save_snapshot(&snapshot)).await;
         }
         Ok(report)
+    }
+}
+
+/// A saved report may stand in for a fresh one when it is recent, from the
+/// same local day (its "today" is still today) and the same UTC offset.
+fn snapshot_usable(report: &UsageReport, clock: &LocalClock, now: i64) -> bool {
+    let age = now - report.generated_at_ms;
+    (0..=SNAPSHOT_MAX_AGE_MS).contains(&age)
+        && report.utc_offset_minutes == clock.offset_at(now)
+        && clock.day_number(report.generated_at_ms) == clock.day_number(now)
+}
+
+fn save_snapshot(report: &UsageReport) {
+    let result = serde_json::to_vec(report)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            raum_core::atomic_write(&report_file(), &bytes).map_err(|e| e.to_string())
+        });
+    if let Err(error) = result {
+        debug!(%error, "usage: could not save the report");
     }
 }
 
@@ -821,6 +898,12 @@ fn log_file() -> PathBuf {
         .join("readings.json")
 }
 
+fn report_file() -> PathBuf {
+    raum_core::paths::state_dir()
+        .join("usage")
+        .join("report.json")
+}
+
 fn load_log() -> ReadingLog {
     std::fs::read(log_file())
         .ok()
@@ -1016,6 +1099,12 @@ pub async fn usage_report(
     if !offset_changed && let Some(report) = service.cached() {
         return Ok(report);
     }
+    // The last run's report, at once; the first pass follows with
+    // `usage-changed` (it reads a week of transcripts).
+    if let Some(report) = service.restore_snapshot() {
+        service.spawn_pass();
+        return Ok(report);
+    }
     // Answer from local files now; the loop runs the live readers right
     // after and pushes the exact figures with `usage-changed`.
     let report = service.pass(None).await;
@@ -1121,6 +1210,41 @@ mod tests {
         // A manual refresh still waits a minute between runs.
         assert!(!due(0, 30_000, 10 * min, true));
         assert!(due(0, min, 10 * min, true));
+    }
+
+    #[test]
+    fn a_saved_report_stands_in_only_while_recent_and_on_the_same_day() {
+        let clock = LocalClock::fixed(60);
+        let at = |raw: &str| raum_core::usage::time::parse_rfc3339_ms(raw).unwrap();
+        let report = |generated_at_ms: i64, utc_offset_minutes: i32| UsageReport {
+            generated_at_ms,
+            enabled: true,
+            warn_percent: 80,
+            utc_offset_minutes,
+            harnesses: Vec::new(),
+            chats: Vec::new(),
+        };
+        let min = 60_000;
+        // 12:00 local.
+        let noon = at("2026-12-04T11:00:00Z");
+        assert!(snapshot_usable(&report(noon - 10 * min, 60), &clock, noon));
+        assert!(!snapshot_usable(&report(noon - 61 * min, 60), &clock, noon));
+        // Saved "later" than now: the system clock moved back.
+        assert!(!snapshot_usable(&report(noon + min, 60), &clock, noon));
+        // Saved under another UTC offset.
+        assert!(!snapshot_usable(&report(noon - min, 120), &clock, noon));
+        // 00:10 local: twenty minutes old, but its "today" was yesterday.
+        let after_midnight = at("2026-12-04T23:10:00Z");
+        assert!(!snapshot_usable(
+            &report(after_midnight - 20 * min, 60),
+            &clock,
+            after_midnight
+        ));
+        assert!(snapshot_usable(
+            &report(after_midnight - 5 * min, 60),
+            &clock,
+            after_midnight
+        ));
     }
 
     #[test]
