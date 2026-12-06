@@ -41,6 +41,7 @@ import { listen } from "@tauri-apps/api/event";
 import { batch, createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js";
 import { createStore, unwrap } from "solid-js/store";
 import { toast } from "solid-sonner";
+import { notifyGridPress } from "./gridPress";
 
 import { pendingReviewPicker } from "../components/terminal-grid/review-picker-store";
 import { startReview } from "../components/terminal-grid/review-spawn";
@@ -3709,6 +3710,9 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
     if (disposed) return;
     switch (event.type) {
       case "focus":
+        // Sent by every press in a pane, which the webview never sees: what
+        // closes on a press elsewhere (the doppel chat, toasts) hears it here.
+        notifyGridPress();
         focusFromGrid(
           published?.panes.find((pane) => pane.id === event.pane)?.cellId ?? event.pane,
           event.tab,

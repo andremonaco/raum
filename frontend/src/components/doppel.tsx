@@ -12,7 +12,8 @@
  * new things, the one coloured mark doppel puts in the chrome.
  *
  * Clicking it opens the chat (`doppel-chat.tsx`), as do the `open-doppel`
- * shortcut and the toasts. Switched off, the popover says what doppel is
+ * shortcut and the toasts; a press anywhere outside it closes it, in a
+ * terminal too. Switched off, the popover says what doppel is
  * and what switching it on costs. The always-on parts (listener, shortcut,
  * toasts, briefing, first look) live in `DoppelRoot`.
  */
@@ -42,6 +43,7 @@ import {
   openDoppelInbox,
   setDoppelEnabled,
 } from "../lib/doppel";
+import { onGridPress } from "../lib/gridPress";
 import { openSettingsSection } from "../lib/settingsNav";
 import { type ProjectListItem, activeProjectSlug, projectStore } from "../stores/projectStore";
 import { DoppelFigure } from "./doppel-figure";
@@ -196,6 +198,9 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
   // The popover is about the active project; switching projects closes it.
   createEffect(on(activeProjectSlug, () => closeDoppelInbox(), { defer: true }));
   onCleanup(closeDoppelInbox);
+  // A press anywhere outside closes it. The popover sees those on web UI; a
+  // press in a terminal goes to the native grid and arrives here.
+  onCleanup(onGridPress(closeDoppelInbox));
 
   return (
     <Popover

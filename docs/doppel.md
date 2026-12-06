@@ -165,7 +165,9 @@ risk, a card in the review, ship or operate stage, a reply to something you
 wrote, or an investigation report. It carries the card itself — project,
 title and the one recommended action with its cost — not a notice that
 something exists. Ideas, research findings, learned notices and health-check
-requests only count as new on the face.
+requests only count as new on the face. Like every toast in raum it closes
+when you press anywhere else (a terminal included); only toasts that wait for
+an answer, such as an agent blocked on a permission, stay.
 
 While raum is in the **background**, a new risk or a new card in the review,
 ship or operate stage also gets one **OS banner** (the same rule as the
@@ -210,7 +212,8 @@ works, the conversation ends in its typing dots with what it is doing.
 
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
-its project, in the project's colour. What you write goes to the active
+its project, in the project's colour. It opens from the face and closes on a
+press anywhere outside it, a terminal included. What you write goes to the active
 project unless you name another one: typing **@** lists the projects, and a
 message that names one (`@my-app is the release ready?`) goes to that
 project's doppel. A project counts as seen only for what was actually on

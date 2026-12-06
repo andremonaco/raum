@@ -6,14 +6,19 @@
  * `document.documentElement` (bg-popover / text-foreground / border-border).
  * Sonner ships its own `styles.css` — imported here once so callers just
  * render `<Toaster />`.
+ *
+ * A press anywhere outside the toasts closes them (`lib/toastPress.ts`).
  */
 
-import type { Component } from "solid-js";
-import { Toaster as SonnerToaster, type ToasterProps } from "solid-sonner";
+import { onCleanup, onMount, type Component } from "solid-js";
+import { Toaster as SonnerToaster, useSonner, type ToasterProps } from "solid-sonner";
+import { installToastPressElsewhere } from "../../lib/toastPress";
 
 import "solid-sonner/styles.css";
 
 export const Toaster: Component<ToasterProps> = (props) => {
+  const sonner = useSonner();
+  onMount(() => onCleanup(installToastPressElsewhere(sonner.toasts)));
   return (
     <SonnerToaster
       theme="system"

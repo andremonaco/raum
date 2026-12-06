@@ -30,6 +30,7 @@ import {
   doppelItem as item,
   doppelViewFixture as view,
 } from "../lib/doppel.testkit";
+import { notifyGridPress } from "../lib/gridPress";
 import { sidebarHidden, toggleSidebarHidden } from "../lib/sidebarVisibility";
 import { type ProjectListItem, setActiveProjectSlug, setProjects } from "../stores/projectStore";
 
@@ -267,6 +268,30 @@ describe("<Doppel> the chat", () => {
     expect(sidebarHidden()).toBe(true);
     closeDoppelInbox();
     await waitFor(() => expect(screen.queryByTestId("doppel-panel")).toBeNull());
+  });
+
+  it("closes on a press anywhere outside it, in a terminal as on web UI", async () => {
+    __setDoppelViewForTests(view());
+    render(() => <Doppel />);
+    // Kobalte listens for presses outside one tick after it opens.
+    const listening = () => new Promise((resolve) => setTimeout(resolve, 0));
+    await fireEvent.click(trigger());
+    const panel = await screen.findByTestId("doppel-panel");
+    await listening();
+
+    // Inside the chat it stays.
+    await fireEvent.pointerDown(panel);
+    expect(doppelInbox().open).toBe(true);
+
+    // The native grid's press never reaches the document; it reports it.
+    notifyGridPress();
+    expect(doppelInbox().open).toBe(false);
+
+    await fireEvent.click(trigger());
+    await screen.findByTestId("doppel-panel");
+    await listening();
+    await fireEvent.pointerDown(document.body);
+    await waitFor(() => expect(doppelInbox().open).toBe(false));
   });
 
   it("closes when its anchor goes away or the project changes, so it never pops up unasked", async () => {

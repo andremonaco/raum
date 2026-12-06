@@ -66,7 +66,8 @@ own.
 a PR merged elsewhere all route through the notification centre, together with
 deployments leaving the pending state. The usual focus gate applies: an OS
 banner only when raum is in the background, otherwise the in-app toast and the
-attention rail.
+attention rail. A press anywhere else closes the toast and leaves the rail row;
+its × acknowledges the row.
 
 ## Review gate
 

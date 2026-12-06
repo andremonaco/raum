@@ -36,6 +36,7 @@ import {
   type GithubAttentionRow,
 } from "../lib/githubAttention";
 import { permissionSummary } from "../lib/permissionSummary";
+import { closedByPressElsewhere } from "../lib/toastPress";
 import { formatAge, stateVerb } from "./attention-rail";
 
 /** Completed / errored toasts auto-dismiss after this; waiting ones are sticky. */
@@ -235,8 +236,13 @@ export const AttentionToasts: Component = () => {
         duration: sticky ? Number.POSITIVE_INFINITY : DONE_TOAST_MS,
         classNames: { content: "min-w-0 flex-1", title: "w-full" },
         // × on a done/errored toast acknowledges it (drops it from the
-        // rail too); a waiting one can only be answered, so × just hides.
-        onDismiss: sticky ? undefined : () => markAcknowledged(item.session.session_id ?? ""),
+        // rail too); a waiting one can only be answered, so × just hides. A
+        // press elsewhere only hides it, like its timer running out.
+        onDismiss: sticky
+          ? undefined
+          : () => {
+              if (!closedByPressElsewhere(key)) markAcknowledged(item.session.session_id ?? "");
+            },
       });
     }
     for (const key of shown.keys()) {
@@ -262,8 +268,11 @@ export const AttentionToasts: Component = () => {
         duration: DONE_TOAST_MS,
         classNames: { content: "min-w-0 flex-1", title: "w-full" },
         // × acknowledges the row (sonner fires `onAutoClose`, not this, when
-        // the timer elapses, so a timed-out toast leaves the rail row alone).
-        onDismiss: () => ackGithubAttention(row.id),
+        // the timer elapses, so a timed-out toast leaves the rail row alone,
+        // and so does one a press elsewhere closed).
+        onDismiss: () => {
+          if (!closedByPressElsewhere(row.id)) ackGithubAttention(row.id);
+        },
       });
     }
     for (const id of shownGithub) {

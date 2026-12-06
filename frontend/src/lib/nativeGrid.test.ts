@@ -113,6 +113,8 @@ import {
   setExternalDragPreview,
 } from "./paneDnD";
 import { createPaneEnterTracker } from "./paneMotion";
+import { installToastPressElsewhere } from "./toastPress";
+import { toast } from "solid-sonner";
 import { TERMINAL_LINE_HEIGHT } from "./terminalFont";
 import type { TerminalSurfaceDescriptor } from "./terminalSurfaceProjection";
 import stylesCss from "../styles.css?raw";
@@ -2296,6 +2298,20 @@ describe("native terminals (contract 7)", () => {
       grid.emit({ type: "pane-maximize-toggle", pane: "b" });
       expect(maximizedPaneId()).toBe("b");
     } finally {
+      grid.dispose();
+    }
+  });
+
+  it("closes the toasts when the user presses in a pane, which the webview never sees", async () => {
+    const grid = await startGrid();
+    const stopPress = installToastPressElsewhere(() => [{ id: "copied" }]);
+    const dismiss = vi.spyOn(toast, "dismiss");
+    try {
+      grid.emit({ type: "focus", pane: "b", tab: "b1" });
+      expect(dismiss).toHaveBeenCalledWith("copied");
+    } finally {
+      dismiss.mockRestore();
+      stopPress();
       grid.dispose();
     }
   });
