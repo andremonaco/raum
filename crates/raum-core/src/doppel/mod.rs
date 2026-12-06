@@ -195,7 +195,7 @@ pub use model::{
 };
 pub use model::{
     ApprovedText, Cited, Convention, ConventionState, Episode, EpisodeKind, LessonChange,
-    LessonScope, LessonState, TextQuestion,
+    LessonCredit, LessonScope, LessonState, TextQuestion,
 };
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{

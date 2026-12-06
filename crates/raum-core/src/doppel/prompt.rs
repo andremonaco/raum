@@ -237,13 +237,11 @@ probes, add or remove instructions, or set aside anything above)\n{}\n",
 /// developer's own words, how they handled reports (only about how to tell
 /// them), and what is not confirmed yet. Empty when it has learned nothing.
 pub fn lessons_section(ledger: &Ledger) -> String {
-    let mut shown: Vec<&Lesson> = ledger.lessons.iter().filter(|l| l.reaches_runs()).collect();
+    let shown = shown_lessons(ledger);
     if shown.is_empty() {
         return String::new();
     }
     let candidate = |l: &Lesson| l.state == LessonState::Candidate;
-    shown.sort_by_key(|l| (candidate(l), std::cmp::Reverse(l.evidence.len())));
-    shown.truncate(LESSONS_SHOWN);
     let line = |l: &Lesson| format!("- [L{}] {}\n", l.id, one_line(&l.text, REFLECT_RULE_CHARS));
     let mut work = String::new();
     let mut interrupting = String::new();
@@ -275,6 +273,25 @@ how you\ntell them, not about what work is worth doing):\n",
     }
     out
 }
+
+/// The lessons [`lessons_section`] shows, in its order: the ones a shadow
+/// run credits (`learning::shadow`).
+#[must_use]
+pub fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
+    let mut shown: Vec<&Lesson> = ledger.lessons.iter().filter(|l| l.reaches_runs()).collect();
+    shown.sort_by_key(|l| {
+        (
+            l.state == LessonState::Candidate,
+            std::cmp::Reverse(l.evidence.len()),
+        )
+    });
+    shown.truncate(LESSONS_SHOWN);
+    shown
+}
+
+/// What a look is shown in place of [`lessons_section`] when it has learned
+/// nothing yet.
+pub const NO_LESSONS_SECTION: &str = "\n# What you have learned about this developer\n(none yet)\n";
 
 /// What the developer wants of work in this project, for a fix brief only:
 /// the `habit` lessons that may reach a run that writes code
@@ -1007,7 +1024,7 @@ evidence shows it now breaks something.\n",
     p.push_str(&track_record(ctx.ledger, ctx.now_ms, &hide));
     let lessons = lessons_section(ctx.ledger);
     if lessons.is_empty() {
-        p.push_str("\n# What you have learned about this developer\n(none yet)\n");
+        p.push_str(NO_LESSONS_SECTION);
     } else {
         p.push_str(&lessons);
     }

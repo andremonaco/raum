@@ -683,6 +683,15 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   looks for. If you tell doppel to stop watching your sessions, it also
   stops learning from what you type. A reflection that fails is tried
   again a few hours later.
+- **It checks whether its lessons change what it does.** Once a week at
+  most, and only while more than half of the budget is left, doppel runs
+  one of its own looks that was shown lessons a second time, with the same
+  model and the same prompt, except that the lessons are left out. raum
+  compares the two answers: the cards they add, the cards they close and
+  what they hand to a stronger agent. Every lesson that look was shown
+  counts as tested; when the answers differ, as having changed a decision.
+  The second answer is never used, and nothing is said in the chat until
+  the weekly message.
 - **It writes down what you keep telling your agents.** When you gave
   your agents the same instruction at least three times, in at least two
   sessions, and the project's instruction file does not say it yet, the
@@ -714,7 +723,10 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   days you typed what they rest on), confirmed, narrowed (with what they
   said before) or dropped because you said otherwise, and each line it
   wrote down with whether you stopped repeating it ("no sessions since, so
-  it is untested" until you worked again). The message ends with what it
+  it is untested" until you worked again; which of your prompts repeat it
+  is doppel's judgment, and the message says so), and each lesson tested
+  that week ("I ran 3 looks again without it, and 1 decided
+  differently"). The message ends with what it
   has counted here so far: lines written down, declined and taken out
   again, lessons you kept and deleted, and how many changes from the chat
   you undid. Its **⋯** menu has **Keep** and **Forget** for each lesson it

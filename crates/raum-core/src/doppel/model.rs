@@ -976,6 +976,8 @@ pub struct Ledger {
     pub last_reflect_ms: u64,
     /// A failed reflection waits until this before it is tried again.
     pub reflect_retry_at_ms: u64,
+    /// When a shadow run last started (plan 70 L8): at most one a week.
+    pub last_shadow_ms: u64,
     /// Pull requests doppel merged on its own (green Dependabot bumps),
     /// newest last. Trimmed to [`crate::doppel::ledger::MAX_MERGED_KEPT`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1042,6 +1044,30 @@ pub struct Lesson {
     /// Every change, newest last, at most `learning::MAX_HISTORY`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<LessonChange>,
+    /// How often a look decided otherwise without it (plan 70 L8,
+    /// `learning::shadow`).
+    #[serde(skip_serializing_if = "LessonCredit::is_zero")]
+    pub credit: LessonCredit,
+}
+
+/// What shadow runs found about one lesson (plan 70 L8): of `checked` looks
+/// that showed it and were run again without the lessons, `differed` came
+/// to other decisions. Counted by code; no model says whether a lesson
+/// helped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LessonCredit {
+    pub checked: u32,
+    pub differed: u32,
+    /// When it was last checked (the weekly message says it that week).
+    pub last_ms: u64,
+}
+
+impl LessonCredit {
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.checked == 0
+    }
 }
 
 impl Lesson {

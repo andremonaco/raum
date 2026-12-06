@@ -1306,10 +1306,43 @@ fn an_untested_convention_says_so() {
     assert_eq!(
         lines[2],
         "- \"Use tabs\" is in AGENTS.md since day8. Since then you typed it again 1 times in 3 \
-         sessions; in the two weeks before, 4 times."
+         sessions; in the two weeks before, 4 times. Which of your prompts repeat it is doppel's \
+         judgment."
     );
     assert_eq!(entry.convention_ids, vec!["bun", "tabs"]);
     assert!(entry.lesson_ids.is_empty());
+}
+
+/// Plan 70 L8: what a shadow run found is said in that week's message, by
+/// code, with the lesson in its menu; an older check is not repeated.
+#[test]
+fn a_lesson_tested_this_week_is_said_with_its_counts() {
+    let since = NOW + 7 * DAY_MS;
+    let tested = |id: &str, last_ms: u64| Lesson {
+        id: id.into(),
+        text: format!("Wants {id} first."),
+        state: LessonState::Confirmed,
+        created_at_ms: NOW,
+        credit: crate::doppel::LessonCredit {
+            checked: 3,
+            differed: 1,
+            last_ms,
+        },
+        ..Lesson::default()
+    };
+    let l = Ledger {
+        lessons: vec![tested("tests", since + DAY_MS), tested("docs", since - 1)],
+        ..Ledger::default()
+    };
+    let entry = weekly(&l, since, &LearningCounts::default()).expect("a lesson was tested");
+    assert_eq!(
+        entry.text.lines().nth(1),
+        Some(
+            "- Tested: Wants tests first. I ran 3 looks again without it, and 1 decided differently."
+        )
+    );
+    assert_eq!(entry.lesson_ids, vec!["tests"]);
+    assert!(!entry.text.contains("docs"));
 }
 
 #[test]

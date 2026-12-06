@@ -35,6 +35,7 @@ use raum_core::doppel::effects::{self, Effect, EffectState, MessageEffect, answe
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
+use raum_core::doppel::learning::shadow;
 use raum_core::doppel::look::{
     LookInput, check_dispositions, fill_from_inputs, followed_on_a_claim, look_schema,
 };
@@ -3437,6 +3438,74 @@ impl DoppelService {
 
     /// The look: what nobody outside the project wrote, and the cards and
     /// sessions as code shows them.
+    /// This week's shadow run (plan 70 L8): the look again without its
+    /// lessons, at full pace only, its answer compared with the look's by
+    /// code and never applied. Budgeted like a study; it says nothing in
+    /// the chat.
+    async fn run_shadow<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        shadow: ShadowJob,
+        look_ops: DoppelOps,
+    ) {
+        let ShadowJob { job, lessons, cfg } = shadow;
+        {
+            let state: tauri::State<'_, AppHandleState> = app.state();
+            if self.budget_spent(&state, &cfg) {
+                return;
+            }
+            let pace = self.pace(&state, &cfg, Some(job.harness));
+            let mut began = false;
+            self.mutate(slug, |ledger, now| {
+                began = shadow::begin_shadow(ledger, pace, now);
+                began
+            });
+            if !began {
+                return;
+            }
+        }
+        let activity = self.begin_activity(app, slug, ActivityKind::Reflecting, None, None, true);
+        let started = Instant::now();
+        let (result, usage) = match self.exec(&job, RUN_TIMEOUT).await {
+            Ok((stdout, last)) => (
+                HeadlessOutput::parse(job.harness, &stdout, last.as_deref()),
+                RunUsage::parse(job.harness, &stdout),
+            ),
+            Err(e) => (Err(e), RunUsage::default()),
+        };
+        let record = RunRecord {
+            at_ms: now_ms(),
+            kind: Some(ActivityKind::Reflecting),
+            // Background upkeep, not a look: budgeted like a study.
+            study: true,
+            harness: Some(job.harness),
+            model: job.spec.model.clone(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            cost_usd: usage.cost_usd,
+            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
+            input_tokens: usage.input_tokens + usage.cached_tokens,
+            output_tokens: usage.output_tokens,
+            outcome: if result.is_ok() {
+                RunOutcome::Nothing
+            } else {
+                RunOutcome::Failed
+            },
+            error: result.as_ref().err().cloned(),
+            id: new_run_id(now_ms()),
+            ..RunRecord::default()
+        };
+        self.mutate(slug, |ledger, now| {
+            ledger.record_run(record);
+            if let Ok(out) = &result {
+                let counted = shadow::settle(ledger, &lessons, &look_ops, &out.ops, now);
+                debug!(project = %slug, counted, "doppel: shadow run compared");
+            }
+            true
+        });
+        drop(activity);
+    }
+
     async fn run_look<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -3469,6 +3538,8 @@ impl DoppelService {
             ),
             Err(e) => (Err(e), RunUsage::default()),
         };
+        // What it decided, as answered, for a shadow run to compare with.
+        let look_ops = result.as_ref().ok().map(|out| out.ops.clone());
         let checked_root = plan.job.spec.reads_repo.then(|| plan.job.spec.cwd.clone());
         let mut verify_ops = Vec::new();
         let mut followed = Vec::new();
@@ -3495,6 +3566,8 @@ impl DoppelService {
             Ok(taken.out)
         });
         let mut plan = plan;
+        // Only a look whose answer was taken is run again.
+        let shadow = plan.shadow.take().zip(look_ops.filter(|_| result.is_ok()));
         let record = RunRecord {
             at_ms: now_ms(),
             kind: Some(kind),
@@ -3578,6 +3651,13 @@ impl DoppelService {
         // Ending the activity tells the frontend, the new items and the
         // reply included.
         drop(activity);
+
+        if let Some((shadow, look_ops)) = shadow {
+            let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
+            tauri::async_runtime::spawn(async move {
+                svc.run_shadow(&handle, &owned, shadow, look_ops).await;
+            });
+        }
 
         if let Some(escalation) = outcome.escalation {
             match escalation.mode {
@@ -4124,6 +4204,40 @@ impl DoppelService {
         )
         .ok_or(RunSkip::NoHarness)?;
         self.not_mid_turn(&state, slug, trigger)?;
+        // Once a week at full pace, a look doppel starts on its own that
+        // shows lessons is run again without them (plan 70 L8): the same
+        // harness, model and prompt but for the lessons section. Stamped
+        // when it starts.
+        let shadow = if trigger.is_background()
+            && shadow::shadow_due(&ledger, self.pace(&state, &cfg, Some(harness)), look_at)
+            && !self.budget_spent(&state, &cfg)
+        {
+            shadow::shadow_of(&request.prompt, &ledger).and_then(|shadow| {
+                let scratch = self.run_dir(slug);
+                headless_spec(
+                    harness,
+                    HeadlessMode::Triage {
+                        schema: &request.schema,
+                    },
+                    model.as_ref(),
+                    &look_system_prompt(),
+                    &shadow.prompt,
+                    &root,
+                    &scratch,
+                )
+                .map(|spec| ShadowJob {
+                    job: Job {
+                        harness,
+                        spec,
+                        scratch,
+                    },
+                    lessons: shadow.lessons,
+                    cfg: cfg.clone(),
+                })
+            })
+        } else {
+            None
+        };
         let look = RunPlan {
             job: Job {
                 harness,
@@ -4153,6 +4267,7 @@ impl DoppelService {
             fix: cfg.fix,
             observe: cfg.observe,
             source_stages: raum_core::doppel::sources::declared_stages(&cfg),
+            shadow,
         };
         Ok(LookPlan {
             look: Some(look),
@@ -4879,6 +4994,18 @@ struct RunPlan {
     observe: Autonomy,
     /// Stage each custom watch and routine declared, for the cards it adds.
     source_stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
+    /// The same look without its lessons, when this week's shadow run is
+    /// due (plan 70 L8).
+    shadow: Option<ShadowJob>,
+}
+
+/// A shadow run (plan 70 L8): the look's job without the lessons, the
+/// lessons it showed, and the settings it was planned under.
+#[derive(Debug)]
+struct ShadowJob {
+    job: Job,
+    lessons: Vec<String>,
+    cfg: DoppelConfig,
 }
 
 /// What a look is sent besides its system prompt, and what code checks its

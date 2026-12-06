@@ -1057,6 +1057,19 @@ pub fn weekly_entry(
             _ => {}
         }
     }
+    // What this week's shadow run found (plan 70 L8), counted by code.
+    for l in &ledger.lessons {
+        if l.credit.checked == 0 || l.credit.last_ms < since_ms {
+            continue;
+        }
+        lines.push(format!(
+            "- Tested: {}. I ran {} looks again without it, and {} decided differently.",
+            text(&l.text).trim_end_matches('.'),
+            l.credit.checked,
+            l.credit.differed
+        ));
+        name(&l.id);
+    }
     let mut convention_ids = Vec::new();
     let mut added_this_week = false;
     for c in &ledger.conventions {
@@ -1078,7 +1091,7 @@ pub fn weekly_entry(
         } else {
             format!(
                 "{head}. Since then you typed it again {} times in {} sessions; in the two weeks \
-                 before, {} times.",
+                 before, {} times. Which of your prompts repeat it is doppel's judgment.",
                 c.repeats_after.len(),
                 c.sessions_after,
                 c.repeats_before
@@ -1249,6 +1262,8 @@ fn about_card(ledger: &Ledger, id: &str) -> Episode {
         ..Episode::default()
     }
 }
+
+pub mod shadow;
 
 #[cfg(test)]
 mod tests;
