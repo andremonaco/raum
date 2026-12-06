@@ -106,8 +106,8 @@ a week.
 doppel understands a project before it does anything of its own there. Until
 it has shown you its first overview of the project, it picks only work that
 is due, and no look starts an investigation, a fix or a health check on its
-own: it recommends them instead. It also researches no dependencies, looks
-for no improvement ideas, makes no guess at what you are working toward and
+own: it recommends them instead. It also researches no dependencies,
+explores nothing, makes no guess at what you are working toward and
 asks you nothing about where the project stands; that question waits until a
 day after the overview, so you are not asked two things the same day. Looks
 that something new started, chat turns and your clicks work as before.
@@ -186,7 +186,7 @@ its title.
 
 | Stage   | What doppel looks at |
 | ------- | -------------------- |
-| ideate  | Improvement ideas from the stronger agent (`ideas`). |
+| ideate  | Explorations toward your focus (`ideas`). |
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
 | build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until it is run or a CI workflow that runs it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
@@ -437,11 +437,115 @@ settled:
 - **An investigation.** Every investigation ends in a decision: worth
   fixing (you start the fix), one question for you, or not a real problem
   (the card closes; restore brings it back).
+- **An issue waiting for an answer.** It opens when the last word on an
+  issue is from someone outside the project, in a repository where you may
+  close issues. A cheap run with no tools reads the issue and the code it
+  points at and suggests one step: answer (with a draft reply), fix (with
+  the place), schedule, decline or wait. You see that suggestion as one
+  message; its **⋯** menu has Investigate, Fix in a worktree, Schedule,
+  Copy draft reply, Already done and Not needed. It is done when the issue
+  is closed, when a fix it led to is merged, or when you say so. Details
+  are under [Watches](#watches).
+- **A dependency update that needs a decision.** It opens for a Dependabot
+  pull request that is red, a major update, grouped, a prerelease or not
+  mergeable for a day, together with a critical or high alert for the same
+  package. A cheap run sees only what raum counted and parsed (versions,
+  failed checks, where the project uses the package) and suggests merge,
+  fix, rerun, rebase, hold or decline. Its **⋯** menu has Investigate, Fix
+  in a worktree, Hold, Already done and Not needed. It is done when the
+  pull request is merged or closed, or when the alert is fixed or
+  dismissed.
+- **A tidy pass.** It opens every 14 days while you work on a project
+  (every 30 while it is deployed or someone relies on it, never while it
+  is parked). Code finds merged branches, old worktrees, your own old TODOs
+  and what the project's own tools report; a cheap run with no tools only
+  judges those findings and groups at most three cleanups. You see one
+  line; its **⋯** menu has Open a cleanup PR (one per cleanup), Delete
+  merged branches, Show findings and Not needed. It is done when the next
+  pass is due, or when you drop it.
+- **An exploration toward your focus.** It opens when you work toward
+  something, research allows it and it is due (at most once a week). doppel
+  offers one question, or explores and brings at most three things. You see
+  one message; its **⋯** menu has Explore and Not needed. It is done once
+  it has reported, or when you drop it. See
+  [Exploring toward your focus](#exploring-toward-your-focus).
+- **Errors in a log you allowed.** It opens when raum's counts show an
+  error that is new since the latest release, an error rate well over the
+  usual one, or errors where there usually are none. A cheap run with no
+  tools explains that one group from up to three cleaned-up examples. You
+  see the count line and its reading; its **⋯** menu has Investigate, Show
+  examples and Fix in a worktree. It is done when the logs stop showing the
+  error for 3 hours over enough lines, and until then doppel never says all
+  clear. See [Observing the running system](#observing-the-running-system).
+
+doppel never writes to GitHub and never deletes anything without your
+click: a draft reply is copied for you to post, and branches go only on
+Delete merged branches. The judging steps of these five use the budget
+(see [Budget](#budget)); plain following up does not.
+
+**Replying to one of these messages decides it.** Choose **Reply** on the
+message and say what you think:
+
+- you agree: what doppel proposed stands, as yours;
+- it is wrong: doppel looks at it again, with what you wrote as evidence;
+- it is not wanted: it is dropped, where its menu offers **Not needed**;
+- you already handled it: it is done, "Handled by you.", where its menu
+  offers **Already done**;
+- you correct it: your words replace its result.
+
+The message under yours says what changed. A reply never starts anything:
+no investigation, no fix, no spending and no permission. A duty that looks
+again waits for its turn and the budget like any other. A reply to a
+message written from outside text (an issue, log lines, an exploration you
+started) is only noted; its **⋯** menu decides. Undo does not take a reply
+back; the message's **⋯** menu decides again.
+
+### Exploring toward your focus
+
+When doppel knows what you are working toward, it now and then explores in
+that direction. You switch this on and off only in the chat: name a
+direction ("I'm working on making the first install easier") and that is
+your focus; "stop bringing ideas" switches the `ideas` source off, and a
+message never lets doppel explore on its own. How often, and how:
+
+| Your focus | Investigations on their own (`research = "auto"`) | Investigations wait for you (`"ask"`) |
+| --- | --- | --- |
+| one you set | explores, at most once a week | offers one question, at most once a week |
+| doppel's guess, backed by your own prompts or commits on two days of the last week | explores, at most every two weeks | offers one question, at most every two weeks |
+| doppel's guess, less backed | nothing | nothing |
+| none | general ideas every `ideas_days`, if you set it | nothing |
+
+Nothing happens with `research = "off"`, with the `ideas` source switched
+off, while less than half of the budget is left, or before doppel has shown
+you its first overview of the project.
+
+- **An offer** is one cheap run with no tools at all: it sees only your
+  focus and the lines of yours it came from, and suggests one question. The
+  message reads like "Toward “first install easier” (your focus since 2
+  Dec): I could look into …". **Explore** in its ⋯ menu runs the stronger
+  agent on it, with the web, as your click; **Not needed** drops it. An
+  offer nobody took up goes after a week (two for a guess).
+- **An exploration doppel starts on its own** runs the stronger agent on the
+  project and nothing else: it can read the code, never the web. It brings
+  at most three things, each with why it helps, the files it touches and a
+  rough size. raum keeps a file only when that file has that line. If
+  nothing is worth your time, that is a complete answer: one line says so,
+  and nothing is journalled.
+- **What it found** is one message, and a fact from the `ideas` watch a
+  later look may turn into cards. That watch counts as written outside your
+  team: a card made from it never starts a fix by itself.
+
+Only an exploration that worked, or one you said Not needed to, counts:
+one that failed is tried again later, and one a cap or the budget held back
+waits. Clicking Explore three times counts like asking for three
+investigations: doppel then asks once whether it may investigate on its
+own.
 
 What is owed, and who acts next, is listed in the project's settings under
 doppel ("What doppel owes": waiting on you, doppel is following, an agent is
 on it, waiting on others, settled this week). A message about one of these
-has **Already done** and **Not needed** in its ⋯ menu. Following up uses
+has its own entries in its ⋯ menu (above), with **Already done** and **Not
+needed** where they apply. Following up uses
 `git` and `gh` only and costs nothing; it runs when the budget is spent. A
 message interrupts you only when something is about to miss its date.
 
@@ -508,7 +612,7 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   responded. A new item with the same title as a remembered one is rejected.
   Items from a watch also carry the report they came from (an alert number, a
   workflow, a PR), so the same report cannot return reworded while it is still
-  open or after you turned it down. The ideas look is given the full list of
+  open or after you turned it down. An exploration is given the full list of
   what was already suggested.
 - **Its evidence is checked.** When a look that could read the repository
   points at a file, raum checks that the file exists and is that long. A
@@ -781,8 +885,9 @@ or a fact you added, goes only when you remove it.
 
 ## Observing the running system
 
-doppel watches what runs with **checks** (probes): single read-only commands
-such as `fly status -a my-app`, `kubectl get deployment web -n prod -o wide`
+doppel watches what runs in two ways: **checks** (probes) for its status,
+and **log targets** for its errors (below). Checks are single read-only
+commands such as `fly status -a my-app`, `kubectl get deployment web -n prod -o wide`
 or `curl -fsS -m 5 https://my-app.example/healthz`. An allowed check runs on
 every heartbeat. doppel is told only when the picture changes (a different
 exit code, or different output once ages, counters and timestamps are
@@ -856,8 +961,110 @@ A check is still treated as untrusted:
   reads a probe's output as it is. doppel does not propose one, and refuses
   one you type. A probe like that you allowed earlier is paused: it no
   longer runs, doppel says so once in the chat, and the project's settings
-  under doppel show it as paused.
+  under doppel show it as paused. It becomes a **log target** (below).
 - 20 seconds and 1 500 characters per run.
+
+**Log targets.** Where doppel may count errors is a log target: a
+Kubernetes workload (`kubectl logs`, with its context, namespace and
+container), a Fly app (`fly logs --no-tail`), an Application Insights
+component or a Log Analytics workspace (below). raum builds its command
+from a fixed form and the names alone; each name must fit a short
+character set, and a Kubernetes or Fly command must still pass the
+read-only test. A target comes to exist in only these ways:
+
+- You ask for it in the chat ("watch the errors of deploy/web"): doppel
+  takes only where to read from what you wrote, never other flags.
+- A log probe you allowed earlier: when the fixed form reads exactly what
+  the probe read (the same context, namespace, workload and container, or
+  the same app; never further back and never more lines), it becomes an
+  allowed target with your earlier consent, and the chat says so once. When
+  it cannot (a label selector, `--previous`, a second name), the probe
+  stays paused and doppel proposes the closest target it can build, saying
+  which command it replaces. A `journalctl` probe cannot become one: it
+  stays off for good.
+- A part of the project the files name (see
+  [Getting to know a project](#getting-to-know-a-project)): a Fly app or a
+  Kubernetes deployment with its namespace where it runs, an Application
+  Insights component or a Log Analytics workspace with its resource group
+  that watches it. Each becomes one item of the check question. A part
+  named only in a chat, or by a run that read text from outside, never
+  does.
+
+A proposed target waits for your click, whatever `observe` says: it is an
+item of the one check question ("count errors in deploy/web in namespace
+app every 15 minutes"), with a note on what leaves this computer. **Not
+these** or **Leave out** says no to the target and to the probe it
+replaces. A look never creates one, at most three are kept per project, and
+nothing doppel learns or forgets removes one: only you can. The project's
+settings under doppel list them under **Logs it reads**, each with what it
+is doing ("reading", "cannot read: …", "waiting for your answer in the
+chat", "you said no"). **stop** says no to one and keeps it, so it is not
+proposed again; **remove** forgets it and the probe it replaced. Neither
+allows one: only the check question does.
+
+What an allowed target is read for, and what each reader gets: the read
+runs as the fixed command with raum's session variables removed, a
+30-second limit and 4 MB at most, and is reduced on the spot to counts per
+kind of error, the error class (only names from a fixed list or found in
+the project's own code), an HTTP status, and a `path:line` the project
+has. Requests that failed on the caller's side (4xx) are counted apart and
+never followed. A look only gets the counted line; the cheap run that
+explains one error is the only run that ever sees examples, cleaned of
+credentials, addresses and links, three at most; a stronger agent you send
+gets the counts and the explanation marked as written outside the project,
+never examples. What doppel keeps is the counts per read for 8 days and
+each kind of error until it has not been seen for 30 days. The reads cost
+no model run, so they go on when the budget is spent.
+
+**What it could not see.** Each read covers a stretch of time. A stretch
+that was not read (raum was closed for longer than the service keeps its
+lines, or a read failed) is named in the line ("Not seen 23:10–08:02: fly
+keeps only recent lines."), and it never counts as quiet: an error does not
+close over a gap.
+
+**The rules in short:**
+
+- doppel reads errors only where you allowed it, with a command raum builds
+  from a fixed form; no model and no message writes the command or a query.
+- Log lines are counted the moment they arrive and then dropped. A look
+  gets only the counted line, never a log line.
+- Only the cheap run with no tools that explains one error sees examples:
+  three at most, cleaned of credentials, addresses and links. A stronger
+  agent you send never does.
+- **Show examples** shows those examples to you alone, in a popover; they
+  never enter the chat, so no later run reads them.
+- What it reads from a log is outside text: it starts nothing on its own,
+  and a fix of it starts only on your click.
+
+**Azure error counts.** For Application Insights and Log Analytics doppel
+reads exceptions and failed requests, counted and grouped by Azure itself:
+two fixed queries raum builds (exceptions by type and problem id, requests
+by result code, over `exceptions` and `requests`, or `AppExceptions` and
+`AppRequests` in a workspace), never a query a model or a chat wrote. A
+query you write in the chat only tells doppel which app or workspace you
+mean; the query itself is dropped. The target is read every 30 minutes, up
+to 10 minutes ago (rows reach Azure late; the next read starts where this
+one ended), through `az monitor app-insights query` or `az monitor
+log-analytics query` with your own `az` login. A workspace's id is looked
+up once from its name and resource group before the first read, and kept
+only when the answer is exactly one id. raum never installs an `az`
+extension: when one is missing, the target says which and how to add it.
+What leaves the computer is the same as for any target: up to three
+cleaned-up examples of a new error, so the model can describe it. One
+failure is counted once: an exception that failed its request is one
+error, and a status code on its own never opens a follow-up (the error
+rate covers it). After three failed reads in a row a target says why in
+the project's settings ("you are not logged in to az", "not found in your
+current az subscription"); one good read clears it.
+
+**Not watched.** For each part where it runs and how it is watched, the
+project's settings under doppel say whether doppel counts its errors:
+yes, waiting for your answer, or why not ("reading errors from Sentry is
+not supported yet", "I need its namespace, and the files do not say it",
+"it is only named in text anyone can write", "you said no"). Sentry,
+Datadog, New Relic, Grafana, Prometheus, CloudWatch, OpenTelemetry
+collectors and uptime monitors are not read yet. The cheap run that
+explains an error is told the same, so it can say what it could not see.
 
 You can type a check yourself; it is checked by the same rules and tells you
 why if it is refused.
@@ -947,7 +1154,7 @@ everyone who opens the project in raum.
 - Do not suggest frontend refactors; the UI is being rewritten.
 ```
 
-Every look, investigation and ideas run is shown the file (the first 6 000
+Every look, investigation and exploration is shown the file (the first 6 000
 characters) after its standing instructions and lessons. It cannot grant
 doppel anything: what doppel may do on its own stays in your settings. The
 file counts as outside input, like an issue or a pull request: a look that
@@ -961,7 +1168,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 | Watch             | Stage   | What it reports                                           | Source |
 | ----------------- | ------- | --------------------------------------------------------- | ------ |
-| `ideas`           | ideate  | Up to three improvements with the best value-to-effort ratio, or none | the stronger agent, every `ideas_days` after one that worked (a failed one is retried in hours) — off by default (`ideas_days = 0`) |
+| `ideas`           | ideate  | Up to three things that move the project toward your focus, or none | an exploration (see [Exploring toward your focus](#exploring-toward-your-focus)); without a focus only every `ideas_days` (off by default, `ideas_days = 0`) |
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
@@ -972,8 +1179,8 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
 | `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
-| `tidy`            | build   | A tidy pass over what the project's own tools find (not yet) | the project's tools and git, when a pass is due |
-| `logs`            | operate | New errors in the logs you let doppel read (not yet)      | the log targets you allowed |
+| `tidy`            | build   | A tidy pass: merged branches, old worktrees, your own forgotten TODOs, and what the project's dead-code tools find (see below) | git, `gh pr list`, `cargo-machete`, the project's own `tsc`, `vulture`, `staticcheck`, when a pass is due |
+| `logs`            | operate | New errors in the logs you let doppel read (see below)    | the log targets you allowed |
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
 condition as raum's GitHub integration. A watch that cannot run is skipped,
@@ -1020,6 +1227,62 @@ pull request gets a new head or is replaced by a newer one (it looks
 again), when it is merged (done, or waiting for GitHub to close the
 alert), when it is closed, and when the alert is fixed or dismissed (with
 GitHub's reason). An alert with no fixed version yet waits for one.
+
+**A tidy pass.** Every 14 days while you work on a project, every 30 days
+while it is deployed or someone relies on it, and never while it is parked,
+doppel looks at what has piled up. The first pass comes a week after it
+first saw the project, once it has studied it. Code does the finding, while
+no session of the project is working: local branches that are merged
+(also squash-merged, but only when the branch still points at the merged
+pull request's head), worktrees that are merged or gone, clean, unused by
+any raum session for a week and two weeks past their last commit, your own
+TODO, FIXME, XXX and HACK comments written 30 to 180 days ago (at most 20,
+the oldest first), and what the project's own tools report: unused Rust
+dependencies (`cargo-machete`), unused TypeScript code (the project's own
+`node_modules/.bin/tsc`), unused Python code (`vulture`) and unused Go code
+(`staticcheck`). It installs nothing, builds nothing and runs no project
+script; a tool that is not there is named in the pass's line as not
+checked ("not checked: Python (no vulture)"). A cheap run with no tools
+then judges the code findings, at most 40, from excerpts raum read
+(never a credential file): remove, keep or unsure, each one exactly once,
+and groups what can go into at most three small cleanups. Branches and
+worktrees are never shown to it. What it says to keep is not shown again
+for half a year. The pass says what it found in one line ("Tidy pass: 2
+cleanups ready: …. 4 merged branches and 1 old worktree can go. Checked
+cargo machete, tsc, git."). Its ⋯ menu offers Clean up (a card whose
+prompt lists only what was judged to go; it starts on your click), Delete
+merged branches, Show findings and Not needed. Deleting branches checks
+each one again first: a branch that is checked out, or that moved since it
+was merged, is kept and the line says why. Old worktrees are only listed;
+remove them in raum's worktree dialog. Switching the `tidy` watch off drops
+the pass.
+
+**Errors in a log you allowed.** Each allowed log target (see
+[Observing the running system](#observing-the-running-system)) is read at
+most every 15 minutes, from where the last read stopped (an hour back the
+first time, a day at most). raum counts the lines and groups the error
+lines by kind at once; the lines themselves are never stored. doppel
+follows an error when it is new since the latest release (or, with no
+release known, after its first day of reading) and showed at least 3 times
+in an hour; when the error rate is well over the usual one in two reads in
+a row (once a day of reading is behind it); or when 5 errors show where
+there are usually none. You see one line, such as "prod web logged 31
+errors in the last hour (usually 0). 31 are TypeError at
+src/api/user.ts:88, new since the release at 09:12. Not seen 23:10–09:30:
+fly keeps only recent lines." A cheap run with no tools then gets that
+group's count, class, place and up to three cleaned-up examples, and its
+reading comes as a message of its own ("My reading of the lines: …"),
+written from what the service logged, so it starts nothing. When there is
+no budget left, the line still comes and says the closer look waits. The
+⋯ menu offers Investigate, Show examples (shown to you only, never in the
+chat) and Fix in a worktree, each only on your click; Already done and Not
+needed are not offered: it closes when the logs stop showing it for 3
+hours over enough lines ("prod web: no TypeError at src/api/user.ts:88 for
+3 hours over 2400 lines since 11:40. Closed."). Too little traffic says so
+instead of closing; a read with no lines, or a part of the window that was
+not seen, never counts as quiet. If it comes back, a new one follows the
+old one. While one is open, doppel never says all clear. Removing the
+target, switching the `logs` watch or observing off ends it.
 
 Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.
@@ -1214,7 +1477,9 @@ for:
   else another installed one that does; with none, no fix starts and the
   card hands the brief to you. Anything outside the sandbox asks you, and
   the session shows as waiting.
-- *Improvement ideas*.
+- *Explore*: the exploration you click Explore on (see
+  [Exploring toward your focus](#exploring-toward-your-focus)), with the
+  same posture and limits as an investigation.
 
 ## Harness contract
 
@@ -1227,8 +1492,9 @@ impl provides:
 - **the command** for each run shape: *triage* (looks and chat), *digest*
   (studies and reflections: no tools of any kind, empty directory,
   everything in the prompt), *scout* (web only,
-  no file tools, empty directory) and *research* (investigations and ideas:
-  prose, the harness's own system prompt kept),
+  no file tools, empty directory) and *research* (investigations and the
+  explorations you click Explore on: prose, the harness's own system prompt
+  kept),
 - **read-only enforcement** by the harness itself — an OS sandbox or a tool
   allow-list raum sets for the run, never only a sentence in the prompt —
   and no session left behind; where the harness can, the credential files
@@ -1349,7 +1615,7 @@ budget is left (the tighter of the two when both are known).
 | Left of the budget | What doppel does |
 | ------------------ | ---------------- |
 | more than half     | everything |
-| half to a fifth    | goes easy: no getting to know projects, no thinking over its reports, no improvement ideas, no dependency research; the watches are polled half as often |
+| half to a fifth    | goes easy: no getting to know projects, no thinking over its reports, no exploring, no tidy pass, no dependency research; the watches are polled half as often |
 | under a fifth      | only what is urgent; the watches a quarter as often; no investigations of its own |
 | nothing            | holds back, as above |
 
@@ -1365,7 +1631,10 @@ defaults.
 
 **Steps in what it follows.** Some things doppel follows for days (an issue
 waiting for an answer, a dependency update that needs a decision, a tidy
-pass) need a model run now and then to judge the next step. Code picks such
+pass, an exploration, an error in a log) need a model run now and then to
+judge the next step. An exploration or a tidy pass needs more than half of
+the budget left, an issue or an update more than a fifth; explaining an
+error in a log runs until the budget is spent. Code picks such
 a step the way it picks a look, and the step passes the same budget: the
 dollar budget and the pace, your plan, the project's share of the day's
 runs, and nobody working in the project. Each kind also has a few runs a
@@ -1478,7 +1747,7 @@ quiet_secs            = 45
 heartbeat_minutes     = 30              # 0 = no heartbeat
 plan_ceiling_percent  = 85              # back off above this much plan use; 0 = never
 daily_budget_cents    = 0               # US cents doppel may spend per day; 0 = no limit
-ideas_days            = 0               # timed ideas look; 0 = never (default)
+ideas_days            = 0               # left over, set by hand: general ideas this often without a focus; 0 = never (default)
 daily_run_cap         = 96              # looks per day, shared by all projects
 daily_scout_cap       = 12              # research scouts per day; 0 = off
 daily_strong_cap      = 6
@@ -1502,6 +1771,10 @@ auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
 
 Pause a single project from the thread's menu; that is stored in the
 project's ledger, not in `config.toml`.
+
+`ideas_days` is a leftover you set by hand: without a focus, doppel asks for
+general ideas every that many days. With a focus it explores toward that
+instead (see [Exploring toward your focus](#exploring-toward-your-focus)).
 
 `[[doppel.watches]]` and `[[doppel.routines]]` in `config.toml` apply to
 every project (a routine there fires once per project).
@@ -1574,6 +1847,12 @@ every project, keyed by project slug:
   a look saw taking a card up), each marked with who acted. Secrets are
   removed before it is written; kept for 120 days (at most 10 000). What you
   typed to your agents is never copied here: it stays in `journal`.
+- `duties`: what doppel follows until it is settled (see "What doppel
+  follows").
+- `log_windows` and `log_signatures`: for each log target you allowed, how
+  many lines and errors each read counted, and the groups of errors it has
+  seen, with up to three cleaned-up examples of each group. Reads are kept
+  8 days, groups 30 days after they were last seen.
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for
@@ -1619,6 +1898,17 @@ ledger that no longer parses is moved to the `quarantine` table.
   `danger-full-access`. Rerun them after a Codex update.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - doppel does not run while raum is closed.
+- Errors are read from Kubernetes, Fly, Application Insights and Log
+  Analytics only. Sentry, Datadog, New Relic, Grafana, Prometheus,
+  CloudWatch, OpenTelemetry collectors and uptime monitors come later.
+- doppel does not post replies to issues: Copy draft reply puts the draft
+  on your clipboard for you to post.
+- A cleanup pull request never starts on its own: Open a cleanup PR is
+  always your click.
+- Research without the web is built only for an exploration doppel starts on
+  its own. An investigation of a card it starts on its own (with
+  `research = "auto"`) may still read the web, and a dependency update is
+  investigated only on your click.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.
 
 ## Code
@@ -1659,7 +1949,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the
   face's poses, moods and reactions as plain math).
 - `frontend/src/components/doppel.tsx` (the face and its popover),
-  `doppel-chat.tsx` (the chat), `settings-modal/doppel.tsx` and
+  `doppel-chat.tsx` (the chat), `doppel-samples.tsx` (Show examples, a
+  popover never posted to the chat), `settings-modal/doppel.tsx` and
   `settings-modal/doppel-project.tsx` (every setting), `settings-modal/doppel-owed.tsx`
   (what doppel owes), `settings-modal/doppel-situation.tsx`
   (where a project stands), `settings-modal/doppel-understanding.tsx` (how

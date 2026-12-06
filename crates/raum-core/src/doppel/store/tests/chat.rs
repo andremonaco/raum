@@ -639,6 +639,7 @@ fn every_kind() -> Vec<Effect> {
             item_id: Some("ab12cd".into()),
             correction: Some("only for the API".into()),
             certainty: ReplyCertainty::Probable,
+            duty_id: None,
         },
         Effect::Learned {
             rule_id: "r2".into(),
@@ -883,6 +884,7 @@ fn verdict(kind: VerdictKind, correction: Option<&str>, at: u64) -> MessageEffec
             item_id: Some("ab12cd".into()),
             correction: correction.map(str::to_string),
             certainty: ReplyCertainty::Explicit,
+            duty_id: None,
         },
         EffectState::Recorded,
         at,

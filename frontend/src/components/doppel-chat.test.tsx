@@ -2528,4 +2528,95 @@ describe("<DoppelChat> what doppel owes", () => {
       "Not all clear · CI build is failing on main since 3h, checked 4m ago",
     );
   });
+  // ── plan 60: the work kinds' own entries ─────────────────────────────
+  const errors = (d: DoppelDuty) =>
+    view({
+      thread: [
+        message({ seq: 7, text: "prod web logged 47 errors in the last hour.", dutyId: d.id }),
+      ],
+      duties: [d],
+    });
+  const operate = duty({
+    kind: "operate",
+    state: "open",
+    nextActor: "doppel",
+    title: "prod web: TypeError at src/api/user.ts:88",
+    actions: ["investigate", "samples", "fix"],
+    standing: true,
+    target: "t1",
+    sig: "TypeError@src/api/user.ts:88",
+  });
+
+  it("examples_open_in_a_popover_not_the_thread", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_log_samples") {
+        return ["TypeError: Cannot read properties of undefined (reading 'plan') at user.ts:88"];
+      }
+      return null;
+    });
+    chat(errors(operate));
+    const rows = screen.getAllByTestId("doppel-message").length;
+    await fireEvent.keyDown(menuOf(said("logged 47 errors"))!, { key: "Enter" });
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "Reply",
+      "Investigate",
+      "Show examples",
+      "Fix in a worktree",
+    ]);
+    await fireEvent.keyDown(screen.getByText("Show examples"), { key: "Enter" });
+    const popover = await screen.findByTestId("doppel-samples");
+    await waitFor(() => expect(popover.textContent).toContain("reading 'plan'"));
+    expect(called("doppel_log_samples")).toEqual([
+      { projectSlug: "p", target: "t1", sig: "TypeError@src/api/user.ts:88" },
+    ]);
+    // Never in the conversation, never sent, nothing started.
+    const shown = screen.getAllByTestId("doppel-message");
+    expect(shown.length).toBe(rows);
+    expect(shown.some((m) => m.textContent?.includes("reading 'plan'"))).toBe(false);
+    expect(called("doppel_send")).toEqual([]);
+    expect(called("doppel_duty_act")).toEqual([]);
+  });
+
+  it("a work duty's entries reach doppel_duty_act with their id", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_duty_act") return "Started a cleanup in a worktree.";
+      return null;
+    });
+    const tidy = duty({
+      kind: "tidy",
+      state: "waiting",
+      nextActor: "developer",
+      title: "Tidy pass",
+      actions: ["cleanup", "delete_branches", "show_findings", "drop"],
+      cleanups: ["Remove unused serde_yaml", "Delete 3 dead parse helpers"],
+    });
+    chat(errors(tidy));
+    await fireEvent.keyDown(menuOf(said("logged 47 errors"))!, { key: "Enter" });
+    await fireEvent.keyDown(
+      await screen.findByText("Open a cleanup PR: Delete 3 dead parse helpers"),
+      { key: "Enter" },
+    );
+    await waitFor(() =>
+      expect(called("doppel_duty_act")).toEqual([
+        { projectSlug: "p", dutyId: "d1", action: "cleanup", arg: "1" },
+      ]),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "Started a cleanup in a worktree.",
+      ),
+    );
+    cleanup();
+    invoke.mockClear();
+    chat(errors(operate));
+    await fireEvent.keyDown(menuOf(said("logged 47 errors"))!, { key: "Enter" });
+    await fireEvent.keyDown(await screen.findByText("Investigate"), { key: "Enter" });
+    await waitFor(() =>
+      expect(called("doppel_duty_act")).toEqual([
+        { projectSlug: "p", dutyId: "d1", action: "investigate", arg: null },
+      ]),
+    );
+  });
 });

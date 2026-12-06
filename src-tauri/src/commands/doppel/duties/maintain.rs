@@ -270,7 +270,7 @@ async fn read_run(root: &Path, id: u64) -> Option<LogDigest> {
 }
 
 /// Whether the project's tracked files name `class` as a word.
-fn class_known(root: &Path, class: &str) -> bool {
+pub(super) fn class_known(root: &Path, class: &str) -> bool {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["grep", "-q", "-I", "-F", "-w", "-e", class, "--"])
         .current_dir(root)
@@ -357,7 +357,7 @@ pub(super) fn after_fix_answer<E: StepEnv>(
 
 // ---- the developer's clicks ----------------------------------------------------
 
-fn root_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> Option<PathBuf> {
+pub(super) fn root_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> Option<PathBuf> {
     let state = app.state::<AppHandleState>();
     let store = state.config_store.lock().ok()?;
     store.read_project(slug).ok().flatten().map(|p| p.root_path)

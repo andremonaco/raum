@@ -34,7 +34,7 @@ pub mod state;
 pub mod study;
 pub mod survey;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 
 pub use checks::{
     CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, LOOKUPS, Lookup,

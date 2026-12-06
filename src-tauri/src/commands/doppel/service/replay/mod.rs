@@ -42,7 +42,9 @@
 //! A mixed case renders the look over its clean part. Snapshots from
 //! before `A3` show looks over every entry; an arm is an outside arm for a
 //! case when its schema offers only `add`. Decisions are scored for the
-//! inputs the arm's schema asked about.
+//! inputs the arm's schema asked about. `A3` is also the merged state of
+//! both lines with lane 2 at P6.8 (its P6.4 to P6.8 change no rendered
+//! case), and `INGEST_ARM` stays `P6.3` for both.
 
 mod score;
 
@@ -852,6 +854,8 @@ fn apply_answer(
         observe_auto: !outside && case.on_its_own.iter().any(|c| c == "observe"),
         outside_input: outside,
         live_sessions: &live,
+        // A look never creates a log target.
+        log_targets: raum_core::doppel::LogTargetRoute::Refuse,
     };
     let mut ledger = ledger.clone();
     let report = ledger.apply_ops(&ops, limits, case.now_ms);

@@ -1,6 +1,7 @@
 use super::*;
 
 mod chat;
+mod evolve;
 mod model;
 mod recipe;
 use crate::doppel::model::{Ledger, ThreadRole};

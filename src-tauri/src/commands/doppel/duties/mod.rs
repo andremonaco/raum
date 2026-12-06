@@ -15,7 +15,9 @@ mod fix;
 #[cfg(test)]
 mod fix_tests;
 mod maintain;
-mod operate;
+pub(super) mod operate;
+#[cfg(test)]
+mod operate_tests;
 mod respond;
 #[cfg(test)]
 mod tests;
@@ -27,37 +29,70 @@ mod work_tests;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use raum_core::config::{Autonomy, DoppelConfig};
+use raum_core::config::{Autonomy, DoppelConfig, TrackedSession};
 use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
 use raum_core::doppel::duty::{Tell, budget_frees_at};
 use raum_core::doppel::{
-    DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES,
-    WATCH_OPERATIONS, WATCH_SECURITY_ALERTS,
+    DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES, WATCH_LOGS,
+    WATCH_OPERATIONS, WATCH_SECURITY_ALERTS, WATCH_TIDY,
 };
 use raum_core::store::StoreError;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tracing::warn;
 
-use super::service::{DoppelService, now_ms, spends_since, watch_skipped};
+use super::service::{
+    DoppelService, now_ms, observer_harness, project_session_working, spends_since, watch_skipped,
+};
 use super::watch::WatchReport;
 use crate::state::AppHandleState;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Bring the project's duties up to this beat: answers → conditions →
-/// reads → step → tells. Called once per heartbeat after the probes ran.
+/// reads → step → tells, then the explorations and the tidy pass. Called
+/// once per heartbeat after the probes ran.
 /// `probes`: each probe that ran this beat and its exit code.
 pub(super) async fn after_beat<R: Runtime>(
     svc: &DoppelService,
-    _app: &AppHandle<R>,
+    app: &AppHandle<R>,
     slug: &str,
     root: &Path,
     cfg: &DoppelConfig,
     report: &WatchReport,
     probes: &[(String, Option<i32>)],
 ) {
-    follow(svc, slug, root, cfg, report, probes, now_ms()).await;
+    let now = now_ms();
+    follow(svc, slug, root, cfg, report, probes, now).await;
+    // Explorations wait for a day with plenty of the budget left.
+    let pace = svc.pace(
+        &app.state::<AppHandleState>(),
+        cfg,
+        observer_harness(app, slug, cfg),
+    );
+    evolve::sync(svc, slug, cfg, pace, now);
+    // tidy collects only while no session of the project is working.
+    let (sessions, working) = {
+        let state = app.state::<AppHandleState>();
+        let sessions: Vec<TrackedSession> = state
+            .config_store
+            .lock()
+            .ok()
+            .and_then(|store| store.read_sessions().ok())
+            .map(|s| s.sessions)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.project_slug.as_deref() == Some(slug))
+            .collect();
+        let agents = state
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let working = project_session_working(&sessions, slug, |id| agents.state_for(id));
+        (sessions, working)
+    };
+    let muted = switched_off(&svc.ledger(slug), cfg, WATCH_TIDY);
+    tidy::sync(svc, slug, root, muted, &sessions, working, now);
 }
 
 /// [`after_beat`] at `now`, without the app handle.
@@ -123,9 +158,14 @@ async fn follow(
         )
         .await,
     );
-    for sync in [operate::sync, tidy::sync, evolve::sync] {
-        tells.extend(sync(slug, report, now));
-    }
+    let logs_stopped = if muted(WATCH_LOGS) {
+        Some(operate::MUTED)
+    } else if cfg.observe == Autonomy::Off {
+        Some(operate::OBSERVE_OFF)
+    } else {
+        None
+    };
+    tells.extend(operate::sync(svc, slug, root, logs_stopped, &operate::Cli, now).await);
     decision::settle_from_items(store, slug, &ledger);
     for tell in &tells {
         svc.post_tell(slug, tell);

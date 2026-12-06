@@ -74,8 +74,14 @@ fn overview_text_is_exact_for_a_full_fixture() {
         .question
         .as_ref()
         .expect("the question opened");
-    assert_eq!(q.items.len(), 1);
+    // Its status check, and counting its errors (plan 60 P6.10).
+    assert_eq!(q.items.len(), 2);
     assert_eq!(q.items[0].command, "fly status -a shop-web");
+    assert_eq!(
+        q.items[1].label,
+        "count errors in fly app shop-web every 15 minutes"
+    );
+    assert_eq!(q.items[1].command, "fly logs --no-tail -a shop-web");
     assert!(l.understanding.ready());
     assert!(!l.understanding.overview.files_only);
 }

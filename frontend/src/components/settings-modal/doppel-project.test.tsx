@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => undefin
 
 import { DoppelProjectKnowledge, DoppelProjectsPanel } from "./doppel-project";
 import { __resetDoppelForTests, __setDoppelViewForTests } from "../../lib/doppel";
-import type { DoppelUnderstanding, DoppelView } from "../../lib/doppel";
+import type { DoppelLogTarget, DoppelUnderstanding, DoppelView } from "../../lib/doppel";
 import {
   doppelHydrationFixture as hydration,
   doppelViewFixture as view,
@@ -379,6 +379,61 @@ describe("<DoppelProjectKnowledge> setup", () => {
     expect(probes[0]!.textContent).not.toContain("last run fine");
     expect(probes[1]!.textContent).not.toContain("waiting for your answer");
     expect(screen.queryByLabelText("Allow health check: journalctl -u web")).toBeNull();
+  });
+
+  it("settings_list_log_targets_with_remove", async () => {
+    const target = (over: Partial<DoppelLogTarget>): DoppelLogTarget => ({
+      id: "t1",
+      provider: "fly",
+      label: "fly app web",
+      status: "allowed",
+      origin: "understanding",
+      createdAtMs: 1,
+      coveredUntilMs: 0,
+      ...over,
+    });
+    setup(
+      view({
+        knowledge: {
+          lastStudyMs: 5,
+          facts: [],
+          probes: [],
+          logTargets: [
+            target({}),
+            target({
+              id: "t2",
+              provider: "kubernetes",
+              label: "deploy/api in namespace app",
+              failing: "kubectl cannot reach the cluster",
+            }),
+            target({
+              id: "t3",
+              provider: "app_insights",
+              label: "Application Insights web-ai",
+              status: "proposed",
+            }),
+            target({ id: "t4", label: "fly app old", status: "denied" }),
+          ],
+        },
+      }),
+    );
+    const rows = screen.getAllByTestId("doppel-log-target");
+    expect(rows.map((r) => r.textContent)).toEqual([
+      "fly app web · readingstopremove",
+      "deploy/api in namespace app · cannot read: kubectl cannot reach the cluster" + "stopremove",
+      "Application Insights web-ai · waiting for your answer in the chat" + "remove",
+      "fly app old · you said no" + "remove",
+    ]);
+    // Never an Allow here: only the chat's check question allows one.
+    expect(
+      screen.queryByText("Allow", { selector: "[data-testid=doppel-log-target] *" }),
+    ).toBeNull();
+    await fireEvent.click(screen.getByLabelText("Stop reading: fly app web"));
+    await fireEvent.click(screen.getByLabelText("Remove: fly app old"));
+    expect(called("doppel_log_target_set")).toEqual([
+      { projectSlug: "p", id: "t1", change: "denied" },
+      { projectSlug: "p", id: "t4", change: "removed" },
+    ]);
   });
 
   it("marks a fact read in outside text as unverified, and only that one", () => {

@@ -505,6 +505,7 @@ fn effects_of(
                 item_id: card.map(|c| c.id.clone()),
                 correction,
                 certainty,
+                duty_id: None,
             });
             if !on_card {
                 e.state = EffectState::Recorded;

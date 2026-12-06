@@ -135,6 +135,12 @@ pub enum Effect {
         item_id: Option<String>,
         correction: Option<String>,
         certainty: ReplyCertainty,
+        /// The duty the answered message tells of, when the reply decided
+        /// it (`duty::work::apply_reply`, applied by the caller to the duty
+        /// store; nothing on the ledger, and no Undo: its ⋯ menu decides
+        /// again).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duty_id: Option<String>,
     },
     /// doppel muted a category by itself; attached to its own notice row.
     Learned { rule_id: String, watch: String },

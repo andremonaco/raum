@@ -77,6 +77,7 @@ impl StepEnv for TestEnv {
 
     fn material(
         &self,
+        _slug: &str,
         _root: &Path,
         duty: &Duty,
     ) -> impl Future<Output = Result<Material, String>> + Send {
@@ -102,6 +103,7 @@ impl StepEnv for TestEnv {
                     ..UpdateMaterial::default()
                 })))
             }
+            None if duty.kind == DutyKind::Evolve => Ok(Material::Explore(Box::default())),
             None => Ok(Material::None),
         };
         std::future::ready(out)
@@ -803,4 +805,170 @@ fn a_red_major_bump_on_recorded_json_opens_one_duty_and_says_it_once() {
         off[0].text,
         "Dependabot #31 (serde 1.0.210 → 2.0.0). You switched off following dependency updates."
     );
+}
+
+// ---- evolve (P6.6) --------------------------------------------------------
+
+/// The owner said what they work toward, two days ago.
+fn owner_focus(fx: &Fixture, slug: &str) {
+    let now = now_ms();
+    fx.svc.mutate(slug, |ledger, _| {
+        ledger.situation.focus = Some(raum_core::doppel::situation::Focus {
+            id: "f1".into(),
+            text: "first install easier".into(),
+            set_by: raum_core::doppel::situation::FocusSource::Owner,
+            origin: raum_core::doppel::Origin::DeveloperTyped,
+            at_ms: now - 2 * DAY_MS,
+            expires_ms: now + 30 * DAY_MS,
+            ..Default::default()
+        });
+        true
+    });
+}
+
+fn explorations(fx: &Fixture, slug: &str, filter: DutyFilter) -> Vec<Duty> {
+    fx.svc
+        .store()
+        .duties(slug, filter)
+        .into_iter()
+        .filter(|d| d.kind == DutyKind::Evolve)
+        .collect()
+}
+
+#[test]
+fn an_exploration_on_its_own_counts_as_done_only_when_it_worked() {
+    use raum_core::config::Autonomy;
+    use raum_core::doppel::{Pace, WATCH_IDEAS};
+
+    let fx = Fixture::with(&["a"]);
+    owner_focus(&fx, "a");
+    fx.svc.mutate("a", |ledger, _| {
+        ledger.last_ideas_ms = 5;
+        true
+    });
+    let root = fx
+        .env
+        .state
+        .config_store
+        .lock()
+        .unwrap()
+        .read_project("a")
+        .unwrap()
+        .unwrap()
+        .root_path;
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/install.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    let auto = DoppelConfig {
+        enabled: true,
+        research: Autonomy::Auto,
+        ..DoppelConfig::default()
+    };
+    let sync = |cfg: &DoppelConfig, pace| super::evolve::sync(&fx.svc, "a", cfg, pace, now_ms());
+
+    // Below full pace nothing opens; the old `last_ideas_ms` is read once.
+    sync(&auto, Pace::Saving);
+    assert!(explorations(&fx, "a", DutyFilter::All).is_empty());
+    assert_eq!(fx.svc.ledger("a").work.evolve_done_ms, Some(5));
+    sync(&auto, Pace::Full);
+    let live = explorations(&fx, "a", DutyFilter::Live);
+    assert_eq!(live.len(), 1);
+    let id = live[0].id.clone();
+    assert!(live[0].subject.starts_with("explore:f1:"));
+    assert_eq!(work::step_tier(&live[0]), Some(Tier::Strong));
+
+    // A failed run is a failed try, nothing more.
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err("claude timed out".into()));
+    assert!(tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &id, None)).is_err());
+    assert_eq!(fx.svc.ledger("a").work.evolve_done_ms, Some(5));
+    assert!(fx.duty("a", &id).state.is_live());
+    // It still stands: no second one opens.
+    sync(&auto, Pace::Full);
+    assert_eq!(explorations(&fx, "a", DutyFilter::All).len(), 1);
+
+    // It worked: one message, an `ideas` fact, and the date.
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({
+            "findings": [{
+                "title": "Ship a one-line installer",
+                "why": "the README needs four steps",
+                "files": ["src/install.rs:2", "src/install.rs:90"],
+                "size": "a day",
+            }],
+            "nothing": null,
+        })));
+    let before = now_ms();
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &id, None)).unwrap();
+    // It read the project, and only the project.
+    assert!(fx.env.read_repo.lock().unwrap().iter().all(|r| *r));
+    let prompt = fx.env.ran.lock().unwrap().last().cloned().unwrap();
+    assert!(prompt.contains("You can read the code; you change nothing."));
+    let done = fx.duty("a", &id);
+    assert_eq!(done.state, DutyState::Done);
+    let ledger = fx.svc.ledger("a");
+    assert!(ledger.work.evolve_done_ms.unwrap() >= before);
+    let run = ledger.runs.last().unwrap();
+    assert!(run.strong);
+    assert_eq!(run.duty.as_deref(), Some(id.as_str()));
+    let journal = fx.svc.store().read_journal("a");
+    let fact = journal
+        .iter()
+        .rev()
+        .find(|e| e.session == WATCH_IDEAS)
+        .unwrap();
+    assert!(fact.text.contains("Ship a one-line installer"));
+    assert!(fact.text.contains("(src/install.rs:2)"));
+    assert!(!fact.text.contains("src/install.rs:90"));
+    let said = fx.svc.thread("a", 10);
+    assert!(said.iter().any(|m| {
+        m.text
+            .starts_with("Toward “first install easier” (your focus since")
+            && m.text.contains("\n1. Ship a one-line installer")
+    }));
+    // Not due again for a week.
+    sync(&auto, Pace::Full);
+    assert!(explorations(&fx, "a", DutyFilter::Live).is_empty());
+}
+
+#[test]
+fn muting_ideas_ends_an_exploration_and_research_off_opens_none() {
+    use raum_core::config::Autonomy;
+    use raum_core::doppel::{Pace, WATCH_IDEAS};
+
+    let fx = Fixture::with(&["a"]);
+    owner_focus(&fx, "a");
+    let ask = DoppelConfig {
+        enabled: true,
+        research: Autonomy::Ask,
+        ..DoppelConfig::default()
+    };
+    let sync = |cfg: &DoppelConfig| super::evolve::sync(&fx.svc, "a", cfg, Pace::Full, now_ms());
+    sync(&ask);
+    let live = explorations(&fx, "a", DutyFilter::Live);
+    assert_eq!(live.len(), 1);
+    // research `ask`: a cheap offer, not an investigation.
+    assert_eq!(work::step_tier(&live[0]), Some(Tier::Cheap));
+    let muted = DoppelConfig {
+        muted: vec![WATCH_IDEAS.into()],
+        ..ask.clone()
+    };
+    sync(&muted);
+    assert!(explorations(&fx, "a", DutyFilter::Live).is_empty());
+    assert_eq!(
+        explorations(&fx, "a", DutyFilter::All)[0].result.as_deref(),
+        Some("You switched exploring off.")
+    );
+    // Research off: nothing opens.
+    let off = DoppelConfig {
+        research: Autonomy::Off,
+        ..ask.clone()
+    };
+    sync(&off);
+    assert!(explorations(&fx, "a", DutyFilter::Live).is_empty());
 }

@@ -1,8 +1,9 @@
 //! Permissions doppel learns instead of being configured: when the user
 //! keeps saying yes to the same kind of thing (starts the investigations it
-//! suggests, starts its fixes, allows its health checks), doppel offers to
-//! do that on its own in this project from then on. The offer is a question
-//! in the chat with two buttons; nothing changes until the user answers it.
+//! suggests or the explorations it offers, starts its fixes, allows its
+//! health checks), doppel offers to do that on its own in this project from
+//! then on. The offer is a question in the chat with two buttons; nothing
+//! changes until the user answers it.
 //!
 //! Everything here is counted from the user's own clicks. No model run can
 //! make an offer appear or answer one, so text an agent read somewhere can
@@ -57,7 +58,12 @@ impl Capability {
     /// they also said no to it: one refusal means "ask me".
     fn times(self, ledger: &Ledger) -> usize {
         match self {
-            Self::Research => ledger.items.iter().filter(|i| i.research_requested).count(),
+            // An investigation asked for on a card, or an exploration
+            // started from its ⋯ Explore.
+            Self::Research => {
+                ledger.items.iter().filter(|i| i.research_requested).count()
+                    + usize::try_from(ledger.work.explore_clicks).unwrap_or(usize::MAX)
+            }
             Self::Fix => ledger
                 .items
                 .iter()

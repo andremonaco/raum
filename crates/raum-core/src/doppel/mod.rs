@@ -179,7 +179,8 @@ pub use hydrate::{
 };
 pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{
-    ApplyReport, LEARN_WINDOW_MS, LedgerLimits, OpOutcome, evidence_path, verify_evidence,
+    ApplyReport, LEARN_WINDOW_MS, LedgerLimits, LogTargetRoute, OpOutcome, evidence_path,
+    verify_evidence,
 };
 pub use model::WorkKind;
 pub use model::{
@@ -196,8 +197,8 @@ pub use model::{
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
     ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
-    REFLECT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt,
-    build_look, build_prompt, build_research_prompt, look_system_prompt, ops_schema,
+    REFLECT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, build_fix_prompt, build_look, build_prompt,
+    build_research_prompt, explore_memory, look_system_prompt, ops_schema,
 };
 pub use prompt::{
     PLAYBOOK_FILE, REFLECT_CLICKS_SHOWN, REFLECT_OPS, REFLECT_PROMPTS_SHOWN, REFLECT_SAID_SHOWN,

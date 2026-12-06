@@ -16,6 +16,14 @@
 
 use serde::{Deserialize, Serialize};
 
+mod targets;
+pub use targets::{
+    AzureShape, Converted, DEFAULT_TAIL, EXCEPTION_ROWS, FAILING_AFTER, FIRST_WINDOW_MS, Fetch,
+    LogLimits, LogProvider, LogTarget, MAX_AZURE_HOURS, MAX_AZURE_WINDOW_MS, MAX_LOG_TARGETS,
+    NO_WORKSPACE_ID, REQUEST_ROWS, TargetOrigin, WORKSPACE_NOT_FOUND, check_lookup, failure_reason,
+    is_guid, log_read_argv, log_target_label, workspace_id_of, workspace_lookup,
+};
+
 use super::hydrate::Hydration;
 use super::model::Refusal;
 use super::origin::Origin;
@@ -126,6 +134,9 @@ pub struct Knowledge {
     /// before hydration existed loads as `pending`, so every project is
     /// hydrated once.
     pub hydration: Hydration,
+    /// Where doppel may count errors (plan 60 §3.5). Only the owner's
+    /// click allows or removes one; a model's `forget` never reaches them.
+    pub log_targets: Vec<LogTarget>,
 }
 
 fn key(s: &str) -> String {
@@ -326,6 +337,15 @@ pub fn log_read_paused_line(command: &str) -> String {
     )
 }
 
+/// What doppel says once when a paused log read became an allowed log
+/// target with the same consent.
+pub fn log_read_target_line(command: &str) -> String {
+    format!(
+        "I used to read `{command}` every heartbeat. I now count its errors instead of reading \
+         its lines, from the same place."
+    )
+}
+
 /// Whether an argv (one that passed [`validate_probe`]) reads log lines:
 /// `kubectl logs`, `fly logs` / `flyctl logs` (and any other CLI's `logs`
 /// or `tail` command), `docker compose logs`, `journalctl`, `gh run view
@@ -360,9 +380,16 @@ pub fn is_log_read(argv: &[String]) -> bool {
         // `gcloud app logs …`, `az monitor log-analytics …`, `az webapp log …`.
         "aws" => first == "logs",
         "gcloud" => words.iter().any(|w| matches!(*w, "logging" | "logs")),
-        "az" => words
-            .iter()
-            .any(|w| matches!(*w, "log" | "logs" | "log-analytics")),
+        // `az monitor app-insights query|events …` reads telemetry, and
+        // `az monitor activity-log …` the subscription's own log.
+        "az" => {
+            words
+                .iter()
+                .any(|w| matches!(*w, "log" | "logs" | "log-analytics" | "activity-log"))
+                || words
+                    .windows(2)
+                    .any(|w| w[0] == "app-insights" && matches!(w[1], "query" | "events"))
+        }
         _ => {
             first == "logs"
                 || first.starts_with("logs:")
@@ -814,8 +841,11 @@ pub fn validate_probe(command: &str) -> Result<Vec<String>, String> {
             .filter(|at| !writes && words.len() - at <= 2)
             .map(|at| at + 1),
         // `az <groups…> list|show`: az takes no positional arguments.
+        // `az monitor app-insights events show` prints telemetry (messages,
+        // custom dimensions): text from outside, never a probe's output.
         "az" => verb_at(&["list", "show"])
             .filter(|at| !writes && at + 1 == words.len())
+            .filter(|_| !words.windows(2).any(|w| w == ["app-insights", "events"]))
             .map(|at| at + 1),
         _ => verbs
             .iter()

@@ -22,14 +22,17 @@ use raum_core::doppel::chat_prompt::{
     offered_entries, offered_recipes, open_checks, recorded_lines, today_line, watch_choices,
 };
 use raum_core::doppel::context::gather_context;
+use raum_core::doppel::duty::work;
 use raum_core::doppel::effects::{
-    ApplyCtx, Choice, EffectView, IngestFacts, apply_all, effects_from_ingest, looks_pasted,
-    question_text, receipt_lines, writes_config,
+    ApplyCtx, Choice, EffectView, IngestFacts, VerdictKind, apply_all, effects_from_ingest,
+    looks_pasted, question_text, receipt_lines, writes_config,
 };
 use raum_core::doppel::knowledge::Probe;
 use raum_core::doppel::prompt::held_back;
 use raum_core::doppel::understanding::Understanding;
-use raum_core::doppel::{DoppelItem, DutyFilter, EscalationMode, IngestState, Rule, Situation};
+use raum_core::doppel::{
+    DoppelItem, DutyFilter, EscalationMode, IngestState, LogTargetRoute, Rule, Situation,
+};
 use serde::Deserialize;
 
 use super::{
@@ -335,6 +338,9 @@ struct IngestPrep {
     /// against. The commit applies them to the ledger loaded then.
     understanding: Understanding,
     probes: Vec<Probe>,
+    /// The duty the row they chose Reply on tells of (no card): what a
+    /// verdict on it decides (`work::apply_reply`).
+    answered_duty: Option<String>,
 }
 
 /// What the answering run was shown, kept for applying its answer.
@@ -811,7 +817,7 @@ impl DoppelService {
             .and_then(|id| ledger.items.iter().find(|i| i.id == id).cloned());
         // A promise is about the duty the row it answers tells of, only
         // when they chose Reply on that row.
-        let about = answered
+        let answered_duty = answered
             .as_ref()
             .filter(|_| message.reply_certainty == Some(ReplyCertainty::Explicit))
             .and_then(|a| a.duty_id.clone())
@@ -820,8 +826,8 @@ impl DoppelService {
                     .duties(slug, DutyFilter::All)
                     .into_iter()
                     .find(|d| d.id == id)
-            })
-            .map(|d| d.subject);
+            });
+        let about = answered_duty.as_ref().map(|d| d.subject.clone());
         let rules = match message.scope {
             MessageScope::Project => ledger.rules.clone(),
             MessageScope::All => global_rules(&global),
@@ -881,6 +887,7 @@ impl DoppelService {
             &scratch,
         )
         .ok_or_else(|| skip_text(RunSkip::NoHarness).to_string())?;
+        let card_is_none = card.is_none();
         let prep = IngestPrep {
             harness,
             model: spec.model.clone(),
@@ -895,6 +902,7 @@ impl DoppelService {
             about,
             understanding,
             probes,
+            answered_duty: answered_duty.filter(|_| card_is_none).map(|d| d.id),
         };
         Ok((
             Job {
@@ -964,6 +972,9 @@ impl DoppelService {
         };
         let result = effects_from_ingest(&ops, &facts, now);
         let mut effects = result.effects;
+        if let Some(duty_id) = &prep.answered_duty {
+            self.decide_duty(slug, duty_id, &message.text, &mut effects, now);
+        }
         env.with_state(|state| {
             owe_config(&state.config_store, slug, &prep.project_name, &mut effects);
         });
@@ -1066,6 +1077,58 @@ impl DoppelService {
                     }
                 }
                 Ingested::Stopped
+            }
+        }
+    }
+
+    /// A verdict on the duty the developer replied to decides it
+    /// (`work::apply_reply`): written to the duty first, and the effect
+    /// says so; one the duty does not take stays recorded. `wrong` carries
+    /// their message as the correction (the ingestion keeps a note only for
+    /// `corrected`). Nothing starts, nothing is spent or granted. A crash
+    /// before the turn's commit reads the message again: a settled duty
+    /// takes no second verdict.
+    fn decide_duty(
+        &self,
+        slug: &str,
+        duty_id: &str,
+        said: &str,
+        effects: &mut [MessageEffect],
+        now: u64,
+    ) {
+        for e in effects
+            .iter_mut()
+            .filter(|e| e.state == EffectState::Recorded)
+        {
+            let Effect::Verdict {
+                verdict,
+                item_id: None,
+                correction,
+                duty_id: on,
+                ..
+            } = &mut e.effect
+            else {
+                continue;
+            };
+            let text = match verdict {
+                VerdictKind::Wrong => Some(said),
+                _ => correction.as_deref(),
+            };
+            let mut taken = false;
+            let written = self.store.update_duty(slug, duty_id, now, |d| {
+                taken = work::apply_reply(d, *verdict, text, now);
+                taken
+            });
+            match written {
+                Ok(Some(_)) if taken => {
+                    *on = Some(duty_id.to_string());
+                    e.state = EffectState::Applied;
+                    e.updated_at_ms = now;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, project = slug, "doppel: a reply to a duty not saved");
+                }
             }
         }
     }
@@ -1379,6 +1442,9 @@ impl DoppelService {
                         let limits = LedgerLimits {
                             observe_auto: prep.observe_auto,
                             outside_input: prep.outside_input,
+                            // A log read the developer asked for becomes a
+                            // log target proposal (plan 60 §3.5).
+                            log_targets: LogTargetRoute::Chat,
                             ..LedgerLimits::default()
                         };
                         self.mutate(slug, |ledger, now| {

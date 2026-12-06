@@ -189,6 +189,40 @@ fn actions_by_kind() {
 }
 
 #[test]
+fn a_view_carries_what_the_chat_menu_needs() {
+    // An error a log target showed: Show examples asks for its target and
+    // signature.
+    let mut op = duty("o", DutyKind::Operate, DutyState::Open);
+    op.detail = serde_json::json!({"target": "t1", "sig": "TypeError@src/api/user.ts:88"});
+    let v = op.view(NOW, None);
+    assert_eq!(v.target.as_deref(), Some("t1"));
+    assert_eq!(v.sig.as_deref(), Some("TypeError@src/api/user.ts:88"));
+    assert_eq!(v.actions, ["investigate", "samples", "fix"]);
+    assert!(v.standing);
+    // A judged tidy pass: one cleanup per proposal, by title, in order.
+    let mut tidy = duty("t", DutyKind::Tidy, DutyState::Waiting);
+    tidy.step = tidy::STEP_JUDGED.into();
+    tidy.detail = serde_json::json!({"proposals": [
+        {"title": "Remove unused serde_yaml", "findings": ["f1"]},
+        {"title": "Delete 3 dead parse helpers", "findings": ["f2"]},
+    ]});
+    let v = tidy.view(NOW, None);
+    assert_eq!(
+        v.cleanups,
+        ["Remove unused serde_yaml", "Delete 3 dead parse helpers"]
+    );
+    assert!(v.actions.contains(&tidy::ACTION_CLEANUP));
+    // Settled, or another kind: none of it, and none in the JSON.
+    tidy.state = DutyState::Done;
+    assert!(tidy.view(NOW, None).cleanups.is_empty());
+    let json = serde_json::to_value(duty("m", DutyKind::Maintain, DutyState::Open).view(NOW, None))
+        .unwrap();
+    for key in ["target", "sig", "cleanups"] {
+        assert!(json.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
 fn covering_maps_standing_to_cover() {
     let condition = duty("c1", DutyKind::Condition, DutyState::Open);
     let other_condition = duty("c2", DutyKind::Condition, DutyState::Open);

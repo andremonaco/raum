@@ -29,6 +29,7 @@ use raum_core::doppel::deps::{
     parse_cargo_toml, parse_go_mod, parse_package_json, parse_package_lock, parse_pyproject,
     parse_requirements, resolve,
 };
+use raum_core::doppel::duty::{Tell, evolve};
 use raum_core::doppel::effects::{self, Effect, EffectState, MessageEffect, answering};
 use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
@@ -51,12 +52,11 @@ use raum_core::doppel::{
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
     ObserverContext, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome,
     RunRecord, RunUsage, ThreadMessage, ThreadRole, TurnWrite, TurnWritten, WATCH_DEPENDABOT_PRS,
-    WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt, build_look, build_research_prompt,
-    default_observer_model, headless_spec, look_system_prompt, new_run_id, ops_schema,
-    parse_research,
+    WATCH_IDEAS, WATCH_SESSIONS, build_look, build_research_prompt, default_observer_model,
+    headless_spec, look_system_prompt, new_run_id, ops_schema, parse_research,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
-use raum_core::doppel::{Actor, Episode, learning};
+use raum_core::doppel::{Actor, DutyFilter, DutyKind, Episode, learning};
 use raum_core::doppel::{
     Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share,
     build_scout_prompt,
@@ -260,8 +260,10 @@ impl Drop for BeatSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Research {
     Item(String),
-    /// The slow "how could this project be better" look.
-    Ideas,
+    /// The exploration (a `duty::evolve` duty, by id) the developer clicked
+    /// Explore on. Only ever a click: an exploration doppel starts on its
+    /// own is the duty's own step, which reads the project and not the web.
+    Explore(String),
 }
 
 #[derive(Debug, Default)]
@@ -271,7 +273,8 @@ struct Inner {
     /// Debounce generation per project: only the latest scheduled look runs.
     generation: Mutex<HashMap<String, u64>>,
     running: Mutex<HashSet<String>>,
-    /// `(project, item id)` — `""` as item id for the ideas look.
+    /// `(project, item id)`; `explore:<duty id>` for an exploration the
+    /// developer clicked, `duty:<duty id>` for a stronger duty step.
     researching: Mutex<HashSet<(String, String)>>,
     last_run_at: Mutex<HashMap<String, Instant>>,
     /// When a background hydration last started running, per project.
@@ -366,13 +369,14 @@ impl DoppelService {
         self.inner.running.lock().is_ok_and(|r| r.contains(slug))
     }
 
-    /// Item ids a stronger agent is investigating right now (`""` = ideas).
+    /// Item ids a stronger agent is investigating right now (explorations
+    /// and duty steps are not cards: left out).
     pub fn researching(&self, slug: &str) -> Vec<String> {
         self.inner.researching.lock().map_or_else(
             |_| Vec::new(),
             |r| {
                 r.iter()
-                    .filter(|(s, _)| s == slug)
+                    .filter(|(s, id)| s == slug && !id.contains(':'))
                     .map(|(_, id)| id.clone())
                     .collect()
             },
@@ -604,7 +608,7 @@ impl DoppelService {
         &self.store
     }
 
-    fn append_journal(&self, slug: &str, entry: JournalEntry) {
+    pub(super) fn append_journal(&self, slug: &str, entry: JournalEntry) {
         let _io = self.inner.io.lock();
         if let Err(e) = self.store.append_journal(slug, entry) {
             warn!(error = %e, project = slug, "doppel: journal append failed");
@@ -1816,11 +1820,6 @@ impl DoppelService {
 
         let mut fresh = Vec::new();
         let mut cleared = Vec::new();
-        let mut ideas_due = false;
-        // Ideas can wait for a day with more of the budget left.
-        let can_wait_runs = self
-            .pace(&app.state::<AppHandleState>(), cfg, observer)
-            .optional();
         self.mutate(slug, |ledger, now| {
             (fresh, cleared) = reconcile_report(ledger, &report, now);
             // A card from outside text closes when what it came from ended:
@@ -1842,18 +1841,6 @@ impl DoppelService {
                 ledger.checked_at_ms.insert(watch.clone(), now);
             }
             ledger.blind = report.blind.iter().cloned().collect();
-            ideas_due = scheduled
-                && elective(ledger, cfg, now).ideas
-                && can_wait_runs
-                && cfg.ideas_days > 0
-                && cfg.research == Autonomy::Auto
-                && generates(ledger, cfg, WATCH_IDEAS)
-                && ledger.ideas_due(now, cfg.ideas_days);
-            if ideas_due {
-                // Taken for a few hours, not done: `research` records how it
-                // went.
-                ledger.start_ideas(now);
-            }
             true
         });
         // Standing facts that are new or changed, and one-off reports. A
@@ -2087,14 +2074,6 @@ impl DoppelService {
         }
 
         emit_changed(app, slug);
-        if ideas_due {
-            let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
-            tauri::async_runtime::spawn(async move {
-                if let Err(skip) = svc.research(&handle, &owned, Research::Ideas, false).await {
-                    debug!(project = %owned, ?skip, "doppel: ideas look skipped");
-                }
-            });
-        }
         // Research the project's dependencies: a few per heartbeat, by what
         // the project has going (a supported release, a focus, a
         // commitment), again after a cooldown that follows its cadence.
@@ -3545,7 +3524,7 @@ impl DoppelService {
             slug.to_string(),
             match &what {
                 Research::Item(id) => id.clone(),
-                Research::Ideas => String::new(),
+                Research::Explore(duty_id) => format!("explore:{duty_id}"),
             },
         );
         let (svc, handle, owned, target) =
@@ -3564,7 +3543,7 @@ impl DoppelService {
         }
         let (kind, about) = match &what {
             Research::Item(id) => (ActivityKind::Researching, Some(id.as_str())),
-            Research::Ideas => (ActivityKind::Ideas, None),
+            Research::Explore(_) => (ActivityKind::Ideas, None),
         };
         let activity = self.begin_activity(app, slug, kind, about, None, !manual);
 
@@ -3593,44 +3572,23 @@ impl DoppelService {
             duration_ms: started.elapsed().as_millis() as u64,
             ..RunRecord::default()
         };
-        let item_id = match &what {
-            Research::Item(id) => Some(id.clone()),
-            Research::Ideas => None,
+        let id = match &what {
+            Research::Item(id) => id.clone(),
+            Research::Explore(duty_id) => {
+                self.finish_explore(app, slug, duty_id, result, record);
+                self.release_research(&key);
+                drop(activity);
+                return Ok(());
+            }
         };
-        // An ideas look that found nothing worth the developer's time
-        // worked: it waits its days like any other, and says nothing.
-        let nothing = item_id.is_none()
-            && result
-                .as_deref()
-                .is_ok_and(raum_core::doppel::nothing_warranted);
         let mut decided = None;
         match &result {
-            Ok(_) if nothing => record.outcome = RunOutcome::Nothing,
             Ok(report) => {
                 record.outcome = RunOutcome::Changed;
                 // The full report lives on the card; the thread gets the
                 // decision and the gist, in the one message that carries
                 // the decision duty (`duties/decision.rs`).
-                match &item_id {
-                    Some(id) => {
-                        decided = Some(self.record_decision(slug, id, report, now_ms()));
-                    }
-                    None => self.post(slug, ThreadRole::Doppel, report, None),
-                }
-                if item_id.is_none() {
-                    // Ideas become ledger items through the normal triage
-                    // path, with its cap and its memory of what was rejected.
-                    self.append_journal(
-                        slug,
-                        JournalEntry {
-                            at_ms: now_ms(),
-                            kind: JournalKind::Fact,
-                            session: WATCH_IDEAS.to_string(),
-                            text: report.clone(),
-                            ..JournalEntry::default()
-                        },
-                    );
-                }
+                decided = Some(self.record_decision(slug, &id, report, now_ms()));
             }
             Err(e) => {
                 warn!(project = slug, error = %e, "doppel: research failed");
@@ -3640,26 +3598,21 @@ impl DoppelService {
                     slug,
                     ThreadRole::Event,
                     &format!("The investigation failed: {e}"),
-                    item_id.as_deref(),
+                    Some(&id),
                 );
             }
         }
         let (svc, owned) = (self.clone(), slug.to_string());
-        let ideas_ok = item_id.is_none().then_some(result.is_ok());
-        let attach = item_id.clone().zip(result.ok());
+        let attach = result.ok();
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
-                if let Some((id, report)) = &attach {
-                    ledger.set_research(id, report, now);
+                if let Some(report) = &attach {
+                    ledger.set_research(&id, report, now);
                     // A fix it recommends is only marked: the developer
                     // starts it. "Not a real problem" closes the card.
                     if let Some(decision) = &decided {
-                        raum_core::doppel::duty::decision::apply(ledger, id, decision, now);
+                        raum_core::doppel::duty::decision::apply(ledger, &id, decision, now);
                     }
-                }
-                // Only an ideas look that worked waits its days.
-                if let Some(ok) = ideas_ok {
-                    ledger.finish_ideas(ok, now);
                 }
                 ledger.record_run(record);
                 true
@@ -3667,15 +3620,103 @@ impl DoppelService {
         })
         .await;
 
-        if let Ok(mut r) = self.inner.researching.lock() {
-            r.remove(&key);
-        }
+        self.release_research(&key);
         // Ending the activity tells the frontend, the report included.
         drop(activity);
-        if item_id.is_none() && !nothing {
+        Ok(())
+    }
+
+    /// The exploration the developer clicked Explore on came back
+    /// (`duty::evolve`): its report is one message under its direction (or
+    /// that nothing was worth their time), the duty is done, and what it
+    /// found is journalled as an `ideas` fact a later look reads, which is
+    /// outside-written: a card made from it never starts a fix by itself.
+    /// A failed run puts it back for the next click. Only a run that
+    /// worked counts as the last exploration.
+    fn finish_explore<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        slug: &str,
+        duty_id: &str,
+        result: Result<String, String>,
+        mut record: RunRecord,
+    ) {
+        let now = now_ms();
+        let offset_min = watch::local_utc_offset() / 60;
+        let cost = record
+            .cost_usd
+            .or(record.estimated_cost_usd)
+            .map_or(0, |usd| (usd.max(0.0) * 1e6).round() as u64);
+        let mut tells = Vec::new();
+        let mut journal = None;
+        let written = self.store().update_duty(slug, duty_id, now, |d| {
+            if d.kind != DutyKind::Evolve || d.step != evolve::STEP_EXPLORING {
+                return false;
+            }
+            raum_core::doppel::duty::work::count_run(d, cost);
+            match &result {
+                Ok(report) => {
+                    tells = evolve::explored(d, report, offset_min, now);
+                    if !raum_core::doppel::nothing_warranted(report) {
+                        journal = Some(report.clone());
+                    }
+                }
+                Err(why) => evolve::explore_failed(d, why, now),
+            }
+            true
+        });
+        let taken = matches!(written, Ok(Some(_)));
+        if let Err(e) = &written {
+            warn!(error = %e, project = slug, "doppel: exploration not saved");
+        }
+        record.duty = Some(duty_id.to_string());
+        match &result {
+            Ok(_) if journal.is_some() => record.outcome = RunOutcome::Changed,
+            Ok(_) => record.outcome = RunOutcome::Nothing,
+            Err(e) => {
+                warn!(project = slug, error = %e, "doppel: exploration failed");
+                record.outcome = RunOutcome::Failed;
+                record.error = Some(e.clone());
+                if taken {
+                    self.post_tell(
+                        slug,
+                        &Tell {
+                            duty_id: duty_id.to_string(),
+                            item_id: None,
+                            text: format!("The exploration did not finish: {e}"),
+                            urgent: false,
+                        },
+                    );
+                }
+            }
+        }
+        for tell in &tells {
+            self.post_tell(slug, tell);
+        }
+        if let Some(report) = taken.then_some(journal.clone()).flatten() {
+            self.append_journal(
+                slug,
+                JournalEntry {
+                    at_ms: now,
+                    kind: JournalKind::Fact,
+                    session: WATCH_IDEAS.to_string(),
+                    text: report,
+                    ..JournalEntry::default()
+                },
+            );
+        }
+        let worked = taken && result.is_ok();
+        self.mutate(slug, |ledger, now| {
+            if worked {
+                ledger.work.evolve_done_ms = Some(now);
+            }
+            ledger.record_run(record);
+            true
+        });
+        emit_changed(app, slug);
+        if taken && journal.is_some() {
             self.schedule(app, slug, Duration::from_secs(1));
         }
-        Ok(())
     }
 
     /// Everything a triage run needs, gathered on a blocking thread: gates,
@@ -4060,7 +4101,11 @@ impl DoppelService {
     /// to. Investigations still running count against it — they are
     /// recorded only when they finish, and several looks can escalate
     /// while one runs for its fifteen minutes.
-    fn reserve_research(&self, key: &(String, String), cap: Option<usize>) -> Result<(), RunSkip> {
+    pub(super) fn reserve_research(
+        &self,
+        key: &(String, String),
+        cap: Option<usize>,
+    ) -> Result<(), RunSkip> {
         let mut researching = self
             .inner
             .researching
@@ -4077,6 +4122,22 @@ impl DoppelService {
         }
         researching.insert(key.clone());
         Ok(())
+    }
+
+    /// The investigation `key` ended: it no longer counts as in flight.
+    pub(super) fn release_research(&self, key: &(String, String)) {
+        if let Ok(mut r) = self.inner.researching.lock() {
+            r.remove(key);
+        }
+    }
+
+    /// Stronger-agent runs in `slug` still running: recorded only when they
+    /// finish, they count against the day's cap meanwhile.
+    pub(super) fn research_in_flight(&self, slug: &str) -> usize {
+        self.inner
+            .researching
+            .lock()
+            .map_or(0, |r| r.iter().filter(|(s, _)| s == slug).count())
     }
 
     /// The run for an investigation, and the daily cap it keeps to (`None`:
@@ -4138,10 +4199,29 @@ impl DoppelService {
                 brief.push_str(&raum_core::doppel::playbook_section(&read_playbook(&root)));
                 brief
             }
-            Research::Ideas => {
-                let mut brief = build_ideas_prompt(&project.name, &root_str, &ledger);
-                brief.push_str(&raum_core::doppel::playbook_section(&read_playbook(&root)));
-                brief
+            Research::Explore(duty_id) => {
+                // The web is the developer's click: never on its own.
+                if !manual {
+                    return Err(RunSkip::Disabled);
+                }
+                let duty = self
+                    .store()
+                    .duties(slug, DutyFilter::Live)
+                    .into_iter()
+                    .find(|d| &d.id == duty_id && d.kind == DutyKind::Evolve)
+                    .ok_or(RunSkip::NothingNew)?;
+                let now = now_ms();
+                let offset_min = watch::local_utc_offset() / 60;
+                let material = evolve::ExploreMaterial {
+                    project: project.name.clone(),
+                    root: root_str.to_string(),
+                    commitments: evolve::commitment_lines(&ledger.situation, now, offset_min),
+                    memory: raum_core::doppel::explore_memory(&ledger),
+                    playbook: raum_core::doppel::playbook_section(&read_playbook(&root)),
+                    offset_min,
+                    files: BTreeMap::new(),
+                };
+                evolve::explore_brief(&duty, &material, now)
             }
         };
         let scratch = self.run_dir(slug);
@@ -4801,6 +4881,8 @@ impl Applying {
             observe_auto: self.observe_auto,
             outside_input: self.outside_input,
             live_sessions: &self.live_sessions,
+            // A look never creates a log target.
+            log_targets: raum_core::doppel::LogTargetRoute::Refuse,
         };
         let report = match result {
             Ok(out) => {
@@ -5288,7 +5370,7 @@ fn unlearned_notice(rule: &raum_core::doppel::Rule, now: u64) -> ThreadMessage {
 
 /// Directories searched for manifests: the root, its immediate children, and
 /// the children of the usual monorepo folders.
-fn manifest_dirs(root: &Path) -> Vec<(PathBuf, String)> {
+pub(super) fn manifest_dirs(root: &Path) -> Vec<(PathBuf, String)> {
     const SKIP: &[&str] = &[
         "node_modules",
         "target",
@@ -5483,14 +5565,14 @@ fn settle_question(
 
 /// What a heartbeat may start on its own in a project (plan 25 §3.13).
 /// Before doppel has shown its overview of the project, nothing elective:
-/// no dependency scouts, no ideas look, no focus draft and no situation
-/// question. The situation question also waits a day after the overview,
-/// so the owner is not asked two things the same day.
+/// no dependency scouts, no focus draft and no situation question (and no
+/// exploration: `duties/evolve.rs` reads the same overview). The situation
+/// question also waits a day after the overview, so the owner is not asked
+/// two things the same day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Elective {
     /// Dependencies to research ([`scout_batch`]).
     pub scouts: usize,
-    pub ideas: bool,
     pub focus_draft: bool,
     pub situation_question: bool,
 }
@@ -5500,14 +5582,12 @@ pub(super) fn elective(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> Electiv
     if !model.ready() {
         return Elective {
             scouts: 0,
-            ideas: false,
             focus_draft: false,
             situation_question: false,
         };
     }
     Elective {
         scouts: scout_batch(ledger, cfg, now),
-        ideas: true,
         focus_draft: true,
         situation_question: now.saturating_sub(model.overview.shown_ms) >= DAY_MS,
     }
@@ -5550,19 +5630,41 @@ impl DoppelService {
     /// stopped running it: log lines carry text anyone can write, and a
     /// probe's output goes into a look as it is.
     fn probes_to_run(&self, slug: &str) -> Vec<Probe> {
+        use raum_core::doppel::knowledge::{Converted, log_read_paused_line, log_read_target_line};
         let mut stopped = Vec::new();
-        self.mutate(slug, |ledger, _| {
+        let mut converted = Vec::new();
+        self.mutate(slug, |ledger, now| {
             stopped = ledger.knowledge.pause_log_reads();
-            !stopped.is_empty()
+            // A paused log read becomes a log target: allowed when the
+            // template reproduces it exactly, else a proposal for the next
+            // check question (plan 60 §3.5).
+            converted = ledger.knowledge.convert_paused_probes(now);
+            !stopped.is_empty() || !converted.is_empty()
         });
         for command in &stopped {
             info!(project = slug, probe = %command, "doppel: paused a probe that reads logs");
-            self.post(
-                slug,
-                ThreadRole::Event,
-                &raum_core::doppel::knowledge::log_read_paused_line(command),
-                None,
-            );
+            let exactly = converted
+                .iter()
+                .any(|c| matches!(c, Converted::Exactly { command: c, .. } if c == command));
+            if !exactly {
+                self.post(
+                    slug,
+                    ThreadRole::Event,
+                    &log_read_paused_line(command),
+                    None,
+                );
+            }
+        }
+        for c in &converted {
+            if let Converted::Exactly { command, .. } = c {
+                info!(project = slug, probe = %command, "doppel: a log read became a log target");
+                self.post(
+                    slug,
+                    ThreadRole::Event,
+                    &log_read_target_line(command),
+                    None,
+                );
+            }
         }
         self.ledger(slug)
             .knowledge
@@ -5694,7 +5796,7 @@ pub(super) fn file_lines(root: &Path, rel: &str) -> Option<usize> {
 
 /// The project's `DOPPEL.md` (root, then `.raum/`), or nothing. Redacted:
 /// it is committed prose, and goes into every prompt.
-fn read_playbook(root: &Path) -> String {
+pub(super) fn read_playbook(root: &Path) -> String {
     use raum_core::doppel::{PLAYBOOK_FILE, hydrate::read_project_file};
 
     [
@@ -5742,8 +5844,9 @@ fn journals(before: &Ledger, watch: &str) -> bool {
     !before.is_muted(watch) || before.switched_off(watch)
 }
 
-/// Whether doppel spends runs producing reports for `watch` (ideas,
-/// dependency scouts): not under any mute, learned or the developer's.
+/// Whether doppel spends runs producing reports for `watch` (dependency
+/// scouts; explorations check the same in `duties/evolve.rs`): not under
+/// any mute, learned or the developer's.
 fn generates(ledger: &Ledger, cfg: &DoppelConfig, watch: &str) -> bool {
     !ledger.is_muted(watch) && !cfg.is_muted(watch)
 }

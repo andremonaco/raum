@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::effects::VerdictKind;
-use super::knowledge::ProbeStatus;
+use super::knowledge::{ProbeStatus, TargetOrigin, log_read_argv};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
     FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, MergedPr, Refusal, Reported, Response, Rule,
@@ -68,6 +68,20 @@ pub struct LedgerLimits<'a> {
     /// would hold the item for two days with nobody on it. Empty (the
     /// default): the run may not claim at all.
     pub live_sessions: &'a [String],
+    /// Where a `probe` op that reads log lines goes: from a chat turn it
+    /// becomes a log target proposal; from any other run it is refused.
+    pub log_targets: LogTargetRoute,
+}
+
+/// Where a `probe` op that reads log lines ([`log_read_argv`]) goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogTargetRoute {
+    /// Refused: a background look never creates a target.
+    #[default]
+    Refuse,
+    /// A chat turn: a log target proposal, waiting for the owner's click
+    /// whatever `observe` says.
+    Chat,
 }
 
 impl Default for LedgerLimits<'_> {
@@ -77,6 +91,7 @@ impl Default for LedgerLimits<'_> {
             observe_auto: false,
             outside_input: false,
             live_sessions: &[],
+            log_targets: LogTargetRoute::Refuse,
         }
     }
 }
@@ -316,6 +331,24 @@ impl Ledger {
                 // Before the first overview no run proposes a check; after
                 // it a proposal waits for the next check question.
                 "probe" if !self.understanding.ready() => Err(Refusal::NotHere),
+                // A log read is never a probe: from a chat turn it is a
+                // log target proposal, from anything else it is refused.
+                "probe" if log_read_argv(op.prompt.as_deref().unwrap_or_default()).is_some() => {
+                    let argv =
+                        log_read_argv(op.prompt.as_deref().unwrap_or_default()).unwrap_or_default();
+                    match limits.log_targets {
+                        LogTargetRoute::Chat => {
+                            let proposed = self.knowledge.propose_log_target(
+                                &argv,
+                                TargetOrigin::Chat,
+                                now_ms,
+                            );
+                            report.knowledge += u32::from(proposed.is_ok());
+                            proposed.map_err(|_| Refusal::Invalid)
+                        }
+                        LogTargetRoute::Refuse => Err(Refusal::NotHere),
+                    }
+                }
                 "probe" => {
                     let command = op.prompt.as_deref().unwrap_or_default();
                     let id = self.fresh_id(command, now_ms);
@@ -838,28 +871,6 @@ impl Ledger {
             self.reflect_retry_at_ms = 0;
         } else {
             self.reflect_retry_at_ms = now_ms + RETRY_MS;
-        }
-    }
-
-    /// The slow ideas look is due: `ideas_days` since the last one that
-    /// succeeded, and none started in the last [`RETRY_MS`].
-    pub fn ideas_due(&self, now_ms: u64, ideas_days: u32) -> bool {
-        ideas_days > 0
-            && now_ms.saturating_sub(self.last_ideas_ms)
-                >= u64::from(ideas_days) * 24 * 60 * 60 * 1000
-            && now_ms >= self.ideas_retry_at_ms
-    }
-
-    /// An ideas run starts: no other starts for [`RETRY_MS`]. A lease, not
-    /// a success; [`Self::finish_ideas`] records how it went.
-    pub fn start_ideas(&mut self, now_ms: u64) {
-        self.ideas_retry_at_ms = now_ms + RETRY_MS;
-    }
-
-    /// An ideas run ended. Only a successful one moves the clock by days.
-    pub fn finish_ideas(&mut self, ok: bool, now_ms: u64) {
-        if ok {
-            self.last_ideas_ms = now_ms;
         }
     }
 
@@ -2727,6 +2738,7 @@ mod tests {
         observe_auto: false,
         outside_input: true,
         live_sessions: &[],
+        log_targets: LogTargetRoute::Refuse,
     };
 
     #[test]
@@ -3422,37 +3434,6 @@ mod tests {
 
     const HOUR: u64 = 60 * 60 * 1000;
     const DAY: u64 = 24 * HOUR;
-
-    #[test]
-    fn a_failed_ideas_run_does_not_count_as_done() {
-        let mut l = Ledger::default();
-        let now = 100 * DAY;
-        assert!(l.ideas_due(now, 7));
-        l.start_ideas(now);
-        l.finish_ideas(false, now + HOUR);
-        assert_eq!(l.last_ideas_ms, 0, "nothing came of it");
-        assert!(!l.ideas_due(now + 2 * HOUR, 7));
-        // Tried again in hours, not in a week.
-        assert!(l.ideas_due(now + RETRY_MS, 7));
-        // Switched off: never due.
-        assert!(!Ledger::default().ideas_due(now, 0));
-    }
-
-    #[test]
-    fn ideas_are_not_started_twice_while_one_runs() {
-        let mut l = Ledger::default();
-        let now = 100 * DAY;
-        l.start_ideas(now);
-        // Still running (or never came back): not started again.
-        assert!(!l.ideas_due(now + 1, 7));
-        assert!(!l.ideas_due(now + RETRY_MS - 1, 7));
-        l.finish_ideas(true, now + 10 * 60 * 1000);
-        assert_eq!(l.last_ideas_ms, now + 10 * 60 * 1000);
-        // Done: the next one waits its days, not the lease.
-        assert!(!l.ideas_due(now + RETRY_MS + 1, 7));
-        assert!(!l.ideas_due(now + 6 * DAY, 7));
-        assert!(l.ideas_due(now + 10 * 60 * 1000 + 7 * DAY, 7));
-    }
 
     #[test]
     fn a_failed_reflection_is_retried_in_hours_not_days() {

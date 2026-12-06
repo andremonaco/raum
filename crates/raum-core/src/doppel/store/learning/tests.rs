@@ -382,6 +382,16 @@ fn an_old_database_gains_the_episodes_table() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(now, MIGRATIONS.len() as i64);
+        // Lane 2's log tables (migration 8) are there too.
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN ('episodes', 'log_windows', 'log_signatures')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3, "{version}");
     }
 }
 

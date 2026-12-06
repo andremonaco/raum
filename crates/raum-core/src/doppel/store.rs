@@ -66,7 +66,9 @@ use crate::store::StoreError;
 
 mod duties;
 mod learning;
+mod logs;
 pub use duties::DutyFilter;
+pub use logs::{LOG_SIGNATURE_KEEP_MS, LOG_WINDOW_KEEP_MS};
 
 /// Journal entries kept. An observer run reads far fewer; the rest is
 /// headroom for a long quiet stretch between runs.
@@ -104,6 +106,8 @@ const PROJECT_TABLES: &[&str] = &[
     "message_effects",
     "duties",
     "episodes",
+    "log_windows",
+    "log_signatures",
 ];
 
 /// Tables holding a project's doppel data. The `legacy_import` marker is not
@@ -118,6 +122,8 @@ const DATA_TABLES: &[&str] = &[
     "message_effects",
     "duties",
     "episodes",
+    "log_windows",
+    "log_signatures",
 ];
 
 /// Schema migrations, in order; `PRAGMA user_version` counts those applied.
@@ -294,6 +300,27 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX episodes_by_project ON episodes (project, at_ms);
      CREATE INDEX episodes_by_subject ON episodes (project, subject);",
+    // 8: log targets' windows and signatures (plan 60 §3.5): counts, and
+    // per signature at most three redacted samples, never a raw line.
+    "CREATE TABLE log_windows (
+        project TEXT NOT NULL,
+        target TEXT NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        lines_read INTEGER NOT NULL,
+        error_lines INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (project, target, start_ms)
+     ) WITHOUT ROWID;
+     CREATE TABLE log_signatures (
+        project TEXT NOT NULL,
+        target TEXT NOT NULL,
+        id TEXT NOT NULL,
+        first_seen_ms INTEGER NOT NULL,
+        last_seen_ms INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        PRIMARY KEY (project, target, id)
+     ) WITHOUT ROWID;",
 ];
 
 /// The migration after which the rows already stored are upgraded once, in
@@ -1029,6 +1056,7 @@ impl DoppelStore {
                         item_id,
                         correction,
                         certainty,
+                        ..
                     } = e.effect
                     else {
                         return None;

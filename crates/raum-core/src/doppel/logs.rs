@@ -128,6 +128,11 @@ pub enum LogFormat {
     /// `gh run view --log` / `--log-failed`:
     /// `<job>\t<step>\t<rfc3339> <message>`, errors marked `##[error]`.
     GithubActions,
+    /// `az … query` rows of the exceptions shape (`AzureShape`): one per
+    /// type and problem id, counted by Azure. Reduced by [`reduce_rows`].
+    AzureExceptions,
+    /// `az … query` rows of the requests shape: one per result code.
+    AzureRequests,
 }
 
 /// One kind of error line and how often it came.
@@ -209,7 +214,13 @@ impl LogDigest {
 pub fn coverage(d: &LogDigest) -> (u64, u64, Option<String>) {
     let since = d.requested_since_ms;
     let until = d.until_ms.max(since);
-    if !d.truncated && !d.cut_short {
+    // An Azure read counts the whole window on Azure's side: a capped one
+    // misses its rarest errors, never part of the time.
+    let azure = matches!(
+        d.format,
+        LogFormat::AzureExceptions | LogFormat::AzureRequests
+    );
+    if azure || (!d.truncated && !d.cut_short) {
         return (since, until, None);
     }
     let from = if d.truncated {
@@ -318,7 +329,10 @@ struct Line<'a> {
 
 fn parse_line(format: LogFormat, line: &str) -> Line<'_> {
     let (at_ms, rest) = match format {
-        LogFormat::Kubernetes | LogFormat::Fly => timestamped(line),
+        LogFormat::Kubernetes
+        | LogFormat::Fly
+        | LogFormat::AzureExceptions
+        | LogFormat::AzureRequests => timestamped(line),
         LogFormat::GithubActions => {
             let mut parts = line.splitn(3, '\t');
             match (parts.next(), parts.next(), parts.next()) {
@@ -328,7 +342,9 @@ fn parse_line(format: LogFormat, line: &str) -> Line<'_> {
         }
     };
     let (error_level, body) = match format {
-        LogFormat::Kubernetes => (false, rest),
+        LogFormat::Kubernetes | LogFormat::AzureExceptions | LogFormat::AzureRequests => {
+            (false, rest)
+        }
         LogFormat::Fly => fly_level(rest),
         LogFormat::GithubActions => actions_marker(rest),
     };
@@ -1096,8 +1112,67 @@ fn clip_chars(text: &str, max: usize) -> &str {
     }
 }
 
+/// One fetch of a log target as stored (`log_windows`): the interval it
+/// covered, how many lines it read, and the counts per signature. Never a
+/// line of the log.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LogWindow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// The window the read asked for: the part of it outside
+    /// `start_ms..end_ms` was not seen (`gap` says why).
+    pub asked_from_ms: u64,
+    pub asked_to_ms: u64,
+    pub lines_read: u32,
+    pub error_lines: u32,
+    /// Why part of the requested window was not seen ([`coverage`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
+    /// Signature id and its count in this window.
+    pub sigs: Vec<(String, u32)>,
+    pub client_errors: u32,
+    pub unparsed: u32,
+    pub truncated: bool,
+}
+
+/// What doppel keeps about one signature of a target
+/// (`log_signatures`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SignatureState {
+    pub id: String,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Redacted, at most [`MAX_SAMPLES`]: only the developer (⋯ Show
+    /// examples) and a zero-tool run see them.
+    pub samples: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explained: Option<Explained>,
+}
+
+/// What the explain step said about a signature: written from outside
+/// text, so only ever shown to the developer or attached to a card marked
+/// outside input.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Explained {
+    pub what: String,
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// `bug`, `dependency`, `infrastructure`, `client` or `unknown`.
+    pub kind: String,
+    pub at_ms: u64,
+}
+
 /// Eight hex characters of `text`'s SHA-256.
-fn sha8(text: &str) -> String {
+pub(crate) fn sha8(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .take(4)
@@ -1106,6 +1181,9 @@ fn sha8(text: &str) -> String {
             s
         })
 }
+
+mod rows;
+pub use rows::reduce_rows;
 
 #[cfg(test)]
 mod tests;

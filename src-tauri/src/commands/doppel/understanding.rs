@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use raum_core::config::{Autonomy, DoppelConfig};
+use raum_core::doppel::duty::operate::operate_sight;
 use raum_core::doppel::duty::{Duty, DutyKind, Opened, tell};
 use raum_core::doppel::sources::{SourceState, SourceView, source_views};
 use raum_core::doppel::understanding::recipe::{
@@ -16,8 +17,8 @@ use raum_core::doppel::understanding::recipe::{
 };
 use raum_core::doppel::understanding::study::kept_hints;
 use raum_core::doppel::understanding::{
-    CheckAnswer, OverviewContext, SightInput, StageSight, UnderstandingView, answer_checks,
-    finish_lookup, gap_question, later_note, leave_out, lookups_due, no_log_reader,
+    CheckAnswer, OverviewContext, PartRef, SightInput, StageSight, UnderstandingView,
+    answer_checks, finish_lookup, gap_question, later_note, leave_out, lookups_due,
     open_check_question, overview_due, prepare_overview, stage_sights, understanding_view,
 };
 use raum_core::doppel::{
@@ -77,11 +78,12 @@ pub(super) fn sights_of(
     now: u64,
 ) -> Vec<StageSight> {
     let sources = sources_of(svc, slug, cfg, ledger);
+    let operate = |part: &PartRef<'_>| operate_sight(part, &ledger.knowledge);
     stage_sights(&SightInput {
         ledger,
         sources: &sources,
         observe_off: cfg.observe == Autonomy::Off,
-        operate: &no_log_reader,
+        operate: &operate,
         now_ms: now,
         offset_min: watch::local_utc_offset() / 60,
     })
@@ -448,8 +450,17 @@ mod tests {
         answer(&svc, "p", &q.id, true).unwrap();
         let ledger = svc.ledger("p");
         assert_eq!(ledger.knowledge.probes[0].status, ProbeStatus::Allowed);
+        // The status check, and counting the app's errors (plan 60 P6.10).
+        assert_eq!(
+            ledger
+                .knowledge
+                .allowed_targets()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>(),
+            ["fly app shop-web"]
+        );
         let thread = svc.thread("p", 10);
-        assert_eq!(thread.last().unwrap().text, "Allowed 1 check.");
+        assert_eq!(thread.last().unwrap().text, "Allowed 2 checks.");
         assert_eq!(thread.last().unwrap().role, ThreadRole::Event);
     }
 

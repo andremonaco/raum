@@ -40,6 +40,7 @@ import {
   forgetDoppelKnowledge,
   forgetDoppelLesson,
   refreshDoppel,
+  setDoppelLogTarget,
   setDoppelPaused,
   setDoppelProbe,
   studyWithDoppel,
@@ -254,6 +255,60 @@ const ProjectSetup: Component<{
                         {probe.lastOutput}
                       </pre>
                     </Show>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+          {/* Where it counts errors. Allowed only in the chat's check
+              question; here the owner can stop one or remove it. */}
+          <Show when={(k().logTargets ?? []).length > 0}>
+            <h4 class={`mt-2 ${SECTION_LABEL}`}>Logs it reads</h4>
+            <ul class="mt-1 space-y-1 text-[13px] text-muted-foreground">
+              <For each={k().logTargets ?? []}>
+                {(target) => (
+                  <li
+                    class="flex items-start gap-1"
+                    data-testid="doppel-log-target"
+                    data-status={target.status}
+                  >
+                    <span class="min-w-0 flex-1 break-words">
+                      <span class="text-foreground">{target.label}</span>
+                      {target.status === "proposed" && " · waiting for your answer in the chat"}
+                      {target.status === "denied" && " · you said no"}
+                      {target.status === "allowed" &&
+                        (target.failing ? ` · cannot read: ${target.failing}` : " · reading")}
+                    </span>
+                    <Show when={target.status === "allowed"}>
+                      <button
+                        type="button"
+                        class={QUIET_BUTTON}
+                        aria-label={`Stop reading: ${target.label}`}
+                        onClick={() =>
+                          doppelTry(
+                            setDoppelLogTarget(slug(), target.id, "denied"),
+                            "stop it",
+                            p.onHint,
+                          )
+                        }
+                      >
+                        stop
+                      </button>
+                    </Show>
+                    <button
+                      type="button"
+                      class={QUIET_BUTTON}
+                      aria-label={`Remove: ${target.label}`}
+                      onClick={() =>
+                        doppelTry(
+                          setDoppelLogTarget(slug(), target.id, "removed"),
+                          "remove it",
+                          p.onHint,
+                        )
+                      }
+                    >
+                      remove
+                    </button>
                   </li>
                 )}
               </For>

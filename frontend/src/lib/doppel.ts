@@ -393,9 +393,33 @@ export interface DoppelHydration {
   reason?: string;
 }
 
+/** Where a log target's errors are read: `kubectl logs`, `fly logs`, or one
+ *  of the two fixed Azure queries (Application Insights, Log Analytics). */
+export type DoppelLogProvider = "kubernetes" | "fly" | "app_insights" | "log_analytics";
+
+/** A place doppel counts errors in. Mirror of `LogTarget` in
+ *  `raum_core::doppel::knowledge`. Only the owner's click in the check
+ *  question allows one. */
+export interface DoppelLogTarget {
+  id: string;
+  provider: DoppelLogProvider;
+  /** Code-made: "deploy/web in namespace app", "Application Insights `web-ai`". */
+  label: string;
+  status: DoppelProbeStatus;
+  origin: "chat" | "commitment" | "probe" | "understanding";
+  createdAtMs: number;
+  coveredUntilMs: number;
+  /** The project model's part (entry id) it reads errors for. */
+  part?: string;
+  /** Why its reads fail, code-made; absent while they work. */
+  failing?: string;
+}
+
 export interface DoppelKnowledge {
   facts: DoppelFact[];
   probes: DoppelProbe[];
+  /** Absent from older backends. */
+  logTargets?: DoppelLogTarget[];
   lastStudyMs: number;
   /** Absent from older backends; read it through {@link doppelHydration}. */
   hydration?: DoppelHydration;
@@ -706,8 +730,9 @@ export const doppelProjectPicture = (slug: string) =>
 
 // ── What doppel owes (plan 40) ───────────────────────────────────────────
 
-/** `publish`: the learning plan's; `recipe`: plan 25's. An older or newer
- *  kind the backend does not know arrives as `other`. */
+/** `publish`: the learning plan's; `recipe`: plan 25's; `respond` to
+ *  `operate`: the work kinds (plan 60). An older or newer kind the backend
+ *  does not know arrives as `other`. */
 export type DoppelDutyKind =
   | "verify"
   | "condition"
@@ -715,6 +740,11 @@ export type DoppelDutyKind =
   | "decision"
   | "publish"
   | "recipe"
+  | "respond"
+  | "maintain"
+  | "tidy"
+  | "evolve"
+  | "operate"
   | "other";
 export type DoppelDutyState = "open" | "waiting" | "blocked" | "done" | "dropped";
 /** Who moves next. */
@@ -737,12 +767,20 @@ export interface DoppelDuty {
   closedAtMs: number | null;
   link: string | null;
   checkedAtMs: number;
-  /** What the user may do about it: `done`, `drop`. */
+  /** What the user may do about it: `done`, `drop`, and a work kind's own
+   *  (`investigate`, `fix`, `schedule`, `hold`, `copy_reply`, `cleanup`,
+   *  `delete_branches`, `show_findings`, `explore`, `samples`). */
   actions: string[];
   /** A failure still reported: while one is live, nothing is all clear. */
   standing: boolean;
   /** The live duty standing in for this one. */
   coveredBy: string | null;
+  /** An error a log target showed: the target and the error's signature,
+   *  what Show examples asks for. */
+  target?: string;
+  sig?: string;
+  /** A tidy pass's cleanup proposals, by title: one Open a cleanup PR each. */
+  cleanups?: string[];
 }
 
 /** The result a step waiting for the budget leaves (`duty::spend_gate`, written by
@@ -821,6 +859,49 @@ export function doppelOwedGroups(
     { heading: "Waiting on others", duties: by("outside") },
     { heading: "Settled this week", duties: p.settled },
   ].filter((g) => g.duties.length > 0);
+}
+
+/** One of a work duty's own ⋯ entries (plan 60): `arg` is a cleanup's index.
+ *  Resolves to the sentence the hint line shows (for `copy_reply`, the
+ *  draft); rejects with the backend's reason. */
+export async function actDoppelDuty(
+  slug: string,
+  id: string,
+  action: string,
+  arg?: string,
+): Promise<string> {
+  return (
+    (await invoke<string>("doppel_duty_act", {
+      projectSlug: slug,
+      dutyId: id,
+      action,
+      arg: arg ?? null,
+    })) ?? ""
+  );
+}
+
+/** The redacted examples of one error a log target showed, for a popover:
+ *  never posted to the thread. Empty when there are none any more. */
+export async function doppelLogSamples(
+  slug: string,
+  target: string,
+  sig: string,
+): Promise<string[]> {
+  try {
+    return (await invoke<string[]>("doppel_log_samples", { projectSlug: slug, target, sig })) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/** Stop (`denied`: kept, not proposed again) or remove a log target, from
+ *  the project's settings. Allowing one is only the check question's. */
+export async function setDoppelLogTarget(
+  slug: string,
+  id: string,
+  change: "denied" | "removed",
+): Promise<void> {
+  await invoke("doppel_log_target_set", { projectSlug: slug, id, change });
 }
 
 /** Already done (`done`) or Not needed (`drop`) on a duty. Rejects with the
@@ -1935,6 +2016,19 @@ export function doppelDestination(args: {
   return { slug: args.active, scope: "project" };
 }
 
+/** A work duty's own ⋯ entries (plan 60), by the backend's action id. */
+export type DoppelDutyActionId =
+  | "investigate"
+  | "fix"
+  | "schedule"
+  | "hold"
+  | "copy_reply"
+  | "cleanup"
+  | "delete_branches"
+  | "show_findings"
+  | "explore"
+  | "samples";
+
 /** What a message's ⋯ menu offers. Other plans add ids. */
 export type DoppelMessageActionId =
   | "reply"
@@ -1942,7 +2036,8 @@ export type DoppelMessageActionId =
   | "send_again"
   | "already_done"
   | "not_needed"
-  | "copy_fix_brief";
+  | "copy_fix_brief"
+  | DoppelDutyActionId;
 
 /** The event a card gets when no installed agent can run a fix that cannot
  *  push. Keep in sync with `FIX_HANDOVER` in
@@ -1956,12 +2051,24 @@ export interface DoppelMessageAction {
   label: string;
   /** The change an Undo takes back. */
   effect?: DoppelEffect;
-  /** The duty Already done or Not needed settles. */
+  /** The duty the entry acts on. */
   duty?: DoppelDuty;
+  /** Which cleanup proposal an Open a cleanup PR starts. */
+  index?: number;
 }
 
-/** A duty's own actions, as a message's ⋯ menu names them. */
+/** A duty's own actions, as a message's ⋯ menu names them. `cleanup` is one
+ *  entry per proposal ({@link doppelMessageActions}). */
 const DUTY_ACTIONS: Record<string, { id: DoppelMessageActionId; label: string }> = {
+  investigate: { id: "investigate", label: "Investigate" },
+  fix: { id: "fix", label: "Fix in a worktree" },
+  schedule: { id: "schedule", label: "Schedule" },
+  hold: { id: "hold", label: "Hold" },
+  copy_reply: { id: "copy_reply", label: "Copy draft reply" },
+  delete_branches: { id: "delete_branches", label: "Delete merged branches" },
+  show_findings: { id: "show_findings", label: "Show findings" },
+  explore: { id: "explore", label: "Explore" },
+  samples: { id: "samples", label: "Show examples" },
   done: { id: "already_done", label: "Already done" },
   drop: { id: "not_needed", label: "Not needed" },
 };
@@ -2003,6 +2110,14 @@ export function doppelMessageActions(
   }
   const duty = doppelMessageDuty(m, ctx.duties);
   for (const how of duty?.actions ?? []) {
+    if (how === "cleanup") {
+      (duty?.cleanups ?? []).forEach((title, index) =>
+        actions.push({ id: "cleanup", label: `Open a cleanup PR: ${title}`, duty, index }),
+      );
+      continue;
+    }
+    // Show examples needs the error it shows.
+    if (how === "samples" && !(duty?.target && duty.sig)) continue;
     const action = DUTY_ACTIONS[how];
     if (action) actions.push({ ...action, duty });
   }

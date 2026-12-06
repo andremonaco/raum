@@ -120,6 +120,8 @@ import {
   doppelMessageActions,
   doppelMessageDuty,
   doppelDutySettle,
+  actDoppelDuty,
+  doppelLogSamples,
   type DoppelDuty,
   loadDoppelThreadPage,
   retryDoppelMessage,
@@ -129,8 +131,10 @@ import {
   showDoppelSession,
   snoozeDoppelItem,
 } from "../lib/doppel";
+import { writePendingText } from "../lib/sessionReference";
 import { openSettingsSection } from "../lib/settingsNav";
 import { DoppelFigure } from "./doppel-figure";
+import { DoppelSamples, type DoppelSamplesShown } from "./doppel-samples";
 import {
   DOPPEL_SECTION_LABEL as SECTION_LABEL,
   DoppelBriefingView,
@@ -1076,6 +1080,8 @@ export const DoppelChat: Component<{
   focusComposer?: boolean;
 }> = (props) => {
   const [hint, setHint] = createSignal<string | null>(null);
+  /** ⋯ Show examples: shown in a popover by its message, never in the thread. */
+  const [samples, setSamples] = createSignal<DoppelSamplesShown | null>(null);
   // oxlint-disable-next-line solid/reactivity
   const [draft, setDraftSignal] = createSignal(doppelDraft(props.view.projectSlug));
   const [sending, setSending] = createSignal(false);
@@ -1454,6 +1460,42 @@ export const DoppelChat: Component<{
         );
         return;
       }
+      // A work duty's own entries (plan 60).
+      case "copy_reply": {
+        const duty = action.duty;
+        if (!duty) return;
+        // Started inside the click: WebKit allows the write only then.
+        void writePendingText(actDoppelDuty(s, duty.id, "copy_reply")).then(
+          () => setHint("Copied the draft reply."),
+          (e: unknown) => setHint(`Could not copy the draft: ${doppelReason(e)}`),
+        );
+        return;
+      }
+      case "samples": {
+        const duty = action.duty;
+        if (!duty?.target || !duty.sig) return;
+        setSamples({ slug: s, seq: m.seq, lines: null });
+        void doppelLogSamples(s, duty.target, duty.sig).then((lines) =>
+          setSamples((cur) => (cur?.slug === s && cur.seq === m.seq ? { ...cur, lines } : cur)),
+        );
+        return;
+      }
+      case "investigate":
+      case "fix":
+      case "schedule":
+      case "hold":
+      case "cleanup":
+      case "delete_branches":
+      case "show_findings":
+      case "explore": {
+        const duty = action.duty;
+        if (!duty) return;
+        void actDoppelDuty(s, duty.id, action.id, action.index?.toString()).then(
+          (said) => setHint(said || null),
+          (e: unknown) => setHint(`Could not do that: ${doppelReason(e)}`),
+        );
+        return;
+      }
     }
   };
   const answer = (s: string, effect: DoppelEffect, choice: DoppelEffectChoice["choice"]) => {
@@ -1689,6 +1731,23 @@ export const DoppelChat: Component<{
                         </For>
                       )
                     : undefined;
+                // ⋯ Show examples on this message: a popover by it.
+                let anchor: HTMLDivElement | undefined;
+                const examples = () => {
+                  const shown = samples();
+                  return shown?.slug === row().slug && shown.seq === m().seq ? shown : undefined;
+                };
+                const examplesPopover = () => (
+                  <Show when={examples()}>
+                    {(shown) => (
+                      <DoppelSamples
+                        lines={shown().lines}
+                        anchor={() => anchor}
+                        onClose={() => setSamples(null)}
+                      />
+                    )}
+                  </Show>
+                );
                 // A question about a change: its answers, then what it got.
                 const asking = () =>
                   r().effects.filter((e) => e.state === "awaiting" && e.choices.length > 0);
@@ -1706,6 +1765,7 @@ export const DoppelChat: Component<{
                     when={m().role !== "event"}
                     fallback={
                       <div
+                        ref={(el) => (anchor = el)}
                         class="flex items-center justify-center gap-1"
                         data-testid="doppel-message"
                         data-role="event"
@@ -1734,10 +1794,15 @@ export const DoppelChat: Component<{
                             </DropdownMenu>
                           )}
                         </Show>
+                        {examplesPopover()}
                       </div>
                     }
                   >
-                    <div data-testid="doppel-message" data-role={m().role}>
+                    <div
+                      ref={(el) => (anchor = el)}
+                      data-testid="doppel-message"
+                      data-role={m().role}
+                    >
                       <Bubble
                         side={m().role === "user" ? "user" : "doppel"}
                         tail={row().tail}
@@ -1793,6 +1858,7 @@ export const DoppelChat: Component<{
                           <Inline text={m().text} projects={projects()} />
                         </span>
                       </Bubble>
+                      {examplesPopover()}
                     </div>
                   </Show>
                 );

@@ -244,11 +244,26 @@ pub async fn doppel_duty_act<R: Runtime>(
     action: String,
     arg: Option<String>,
 ) -> Result<String, String> {
-    let _ = arg;
     let svc = app.state::<DoppelService>().inner().clone();
-    let said = super::duties::work::act(&app, &svc, &project_slug, &duty_id, &action).await;
+    let said =
+        super::duties::work::act(&app, &svc, &project_slug, &duty_id, &action, arg.as_deref())
+            .await;
     super::notify(&app, &project_slug);
     said
+}
+
+/// The redacted examples of one error a log target showed (⋯ Show
+/// examples): for a popover, never posted to the thread, so no chat turn
+/// sees them. Empty when the target is not allowed or the error is gone.
+#[tauri::command]
+pub fn doppel_log_samples<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    target: String,
+    sig: String,
+) -> Vec<String> {
+    let svc = app.state::<DoppelService>();
+    super::duties::operate::samples(&svc, &project_slug, &target, &sig)
 }
 
 /// Why `how` is not taken on `duty`: it is not among what the duty offers

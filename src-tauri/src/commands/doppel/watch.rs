@@ -777,6 +777,18 @@ pub(super) async fn run_bounded_raw(
     timeout: Duration,
     cap: usize,
 ) -> Result<(Option<i32>, String, bool), String> {
+    run_bounded_raw_env(root, argv, &[], timeout, cap).await
+}
+
+/// [`run_bounded_raw`] with variables the program needs besides
+/// [`AZ_ENV`] (`GOFLAGS` for a Go tool that must not touch the module).
+pub(super) async fn run_bounded_raw_env(
+    root: &Path,
+    argv: &[String],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Option<i32>, String, bool), String> {
     use super::process::{GroupKill, in_own_group, read_capped};
 
     let Some((program, args)) = argv.split_first() else {
@@ -784,6 +796,7 @@ pub(super) async fn run_bounded_raw(
     };
     let resolved = which::which(program).map_err(|_| format!("`{program}` is not installed"))?;
     let mut cmd = readonly_command(&resolved, program, args, root);
+    cmd.envs(env.iter().copied());
     let mut child = match in_own_group(&mut cmd).spawn() {
         Ok(child) => child,
         Err(e) => return Ok((None, format!("could not run: {e}"), false)),
@@ -854,7 +867,8 @@ fn readonly_command(
     for var in SCRUBBED_ENV {
         cmd.env_remove(var);
     }
-    if program == "az" {
+    // By its name, so an `az` named by its path gets them too.
+    if Path::new(program).file_name().and_then(|n| n.to_str()) == Some("az") {
         cmd.envs(AZ_ENV.iter().copied());
     }
     cmd
@@ -1728,6 +1742,39 @@ mod tests {
         // raum's session variables are removed for every program.
         assert!(az.contains(&(SCRUBBED_ENV[0].to_string(), None)));
         assert!(!envs("kubectl").iter().any(|(k, _)| k.starts_with("AZURE_")));
+    }
+
+    /// Log reads and the workspace lookup run through the raw runner: `az`
+    /// gets the same environment there, so it never installs an extension
+    /// on its own, and a missing one is a reason.
+    #[tokio::test]
+    async fn raw_az_runs_never_install_an_extension() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let az = dir.path().join("az");
+        std::fs::write(
+            &az,
+            "#!/bin/sh\necho \"$AZURE_EXTENSION_USE_DYNAMIC_INSTALL $AZURE_CORE_NO_COLOR \
+             $AZURE_CORE_ONLY_SHOW_ERRORS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&az, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let argv = vec![az.to_string_lossy().into_owned()];
+        let (exit, out, cut) = run_bounded_raw(dir.path(), &argv, Duration::from_secs(5), 1024)
+            .await
+            .unwrap();
+        assert_eq!((exit, out.trim(), cut), (Some(0), "no 1 1", false));
+        // What az says when the extension is not there (azure-cli 2.81.0,
+        // dynamic installs off) is a reason the owner can act on.
+        let query = ["az", "monitor", "app-insights", "query"].map(String::from);
+        let said = "ERROR: 'app-insights' is misspelled or not recognized by the system.\nIf the \
+                    command is from an extension, please make sure the corresponding extension \
+                    is installed.";
+        assert_eq!(
+            raum_core::doppel::knowledge::failure_reason(&query, Some(2), said),
+            "it needs the az extension application-insights; `az extension add -n \
+             application-insights` installs it"
+        );
     }
 
     #[tokio::test]
