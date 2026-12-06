@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use raum_core::agent::AgentKind;
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::duty::maintain;
 use raum_core::doppel::duty::work::{self, DUTY_SYSTEM_PROMPT, GateInput, Material, Tier};
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, Budget, Duty, Tell};
 use raum_core::doppel::situation::Action;
@@ -30,8 +31,8 @@ use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
 use super::super::service::{
-    ActivityGuard, DoppelService, now_ms, resolve_observer_harness, resolve_strong_harness,
-    run_prices, runs_today,
+    ActivityGuard, DoppelService, file_lines, now_ms, resolve_observer_harness,
+    resolve_strong_harness, run_prices, runs_today,
 };
 use crate::state::AppHandleState;
 
@@ -59,6 +60,8 @@ pub(in super::super) trait StepEnv: Clone + Send + Sync + 'static {
         default: Option<AgentKind>,
         tier: Tier,
     ) -> Option<AgentKind>;
+    /// A step asked for a fix that may start on its own: start it.
+    fn auto_fix(&self, slug: &str, item_id: &str);
     /// What the step is shown besides its duty, read by code first.
     fn material(
         &self,
@@ -137,6 +140,10 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
         }
     }
 
+    fn auto_fix(&self, slug: &str, item_id: &str) {
+        super::super::dispatch::spawn_auto_fix(&self.app, slug, item_id);
+    }
+
     fn material(
         &self,
         root: &Path,
@@ -177,6 +184,7 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
 async fn gather(root: PathBuf, duty: Duty) -> Result<Material, String> {
     match duty.kind {
         DutyKind::Respond => super::respond::material(&root, &duty).await,
+        DutyKind::Maintain => super::maintain::material(&root, &duty).await,
         _ => Ok(Material::None),
     }
 }
@@ -394,7 +402,7 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     };
     // Read by code before anything is paid for; a read that fails is a
     // failed try, with no run.
-    let material = match env.material(&root, &duty).await {
+    let mut material = match env.material(&root, &duty).await {
         Ok(material) => material,
         Err(why) => {
             let now = now_ms();
@@ -456,6 +464,13 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     };
 
     let now = now_ms();
+    // The files an answer names are counted by code before it is taken.
+    if let Ok(answer) = &out.answer {
+        for path in material.paths_to_confirm(answer) {
+            let lines = file_lines(&root, &path);
+            material.confirm(&path, lines);
+        }
+    }
     let estimated = out.usage.estimate(&model_id, &env.with_state(run_prices));
     let cost = out.usage.cost_usd.or(estimated).map_or(0, usd_micros);
     let mut tells: Vec<Tell> = Vec::new();
@@ -484,6 +499,7 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     if let Err(e) = &written {
         warn!(error = %e, project = slug, "doppel: duty step not saved");
     }
+    let after = written.ok().flatten();
     let record = RunRecord {
         id: new_run_id(started_at),
         at_ms: started_at,
@@ -518,6 +534,10 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     });
     for tell in &tells {
         svc.post_tell(slug, tell);
+    }
+    if let Some(after) = after.filter(|d| d.kind == DutyKind::Maintain && maintain::wants_fix(d)) {
+        let backing_off = svc.backing_off(&cfg, Some(harness));
+        super::maintain::after_fix_answer(svc, env, slug, &after, &material, &cfg, backing_off);
     }
     env.changed(slug);
     match error {
@@ -571,6 +591,7 @@ pub(in super::super) async fn act<R: Runtime>(
     let duty = check_act(svc.store(), slug, duty_id, action)?;
     match duty.kind {
         DutyKind::Respond => super::respond::act(app, svc, slug, &duty, action).await,
+        DutyKind::Maintain => super::maintain::act(app, svc, slug, &duty, action).await,
         _ => Err(duty.settle_refusal().to_string()),
     }
 }

@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 
 use super::engine::watch_of;
 use super::{
-    ACTION_DONE, ACTION_DROP, Actor, Budget, DAY_MS, Duty, DutyKind, DutyState, Evidence,
-    EvidenceSource, HOUR_MS, MAX_ATTEMPTS, NewDuty, PaceNeed, Paid, SpendGate, Tell, backoff_ms,
-    evolve, maintain, one_line, operate, respond, spend_gate, tidy, work_title,
+    ACTION_DROP, Actor, Budget, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
+    HOUR_MS, MAX_ATTEMPTS, NewDuty, PaceNeed, Paid, SpendGate, Tell, backoff_ms, evolve, maintain,
+    one_line, operate, respond, spend_gate, tidy, work_title,
 };
 use crate::doppel::model::WorkKind;
 use crate::doppel::origin::Origin;
@@ -491,6 +491,28 @@ pub enum Material {
     None,
     /// respond: the issue and the code raum found for it.
     Issue(Box<respond::IssueMaterial>),
+    /// maintain: the failing checks counted, the package's use, and after
+    /// the run the line counts of the files the answer names.
+    Update(Box<maintain::UpdateMaterial>),
+}
+
+impl Material {
+    /// The files an answer names that code must count lines of before the
+    /// answer is taken (maintain's `fix` places); empty for other kinds.
+    #[must_use]
+    pub fn paths_to_confirm(&self, answer: &Value) -> Vec<String> {
+        match self {
+            Self::Update(_) => maintain::named_paths(answer),
+            Self::None | Self::Issue(_) => Vec::new(),
+        }
+    }
+
+    /// Record a file's line count (`None`: not a file of the project).
+    pub fn confirm(&mut self, path: &str, lines: Option<usize>) {
+        if let (Self::Update(m), Some(n)) = (self, lines) {
+            m.files.insert(path.to_string(), n);
+        }
+    }
 }
 
 /// The step `duty` runs, its prompt opening with `this_run`. `None` for a
@@ -504,6 +526,10 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
             Some(respond::job(duty, this_run, issue, now_ms))
         }
         (DutyKind::Respond, _) => None,
+        (DutyKind::Maintain, Material::Update(update)) => {
+            Some(maintain::job(duty, this_run, update))
+        }
+        (DutyKind::Maintain, _) => None,
         _ => Some(general_job(duty, this_run)),
     }
 }
@@ -544,6 +570,10 @@ pub fn apply_answer(
             return respond::apply_answer(duty, answer, issue, now_ms);
         }
         (DutyKind::Respond, _) => return Err("the step was shown no issue".to_string()),
+        (DutyKind::Maintain, Material::Update(update)) => {
+            return maintain::apply_answer(duty, answer, update, now_ms);
+        }
+        (DutyKind::Maintain, _) => return Err("the step was shown no update".to_string()),
         _ => {}
     }
     let summary = answer
@@ -620,7 +650,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
     }
     match duty.kind {
         DutyKind::Respond => respond::actions(duty),
-        DutyKind::Maintain => vec![ACTION_DONE, ACTION_DROP],
+        DutyKind::Maintain => maintain::actions(duty),
         DutyKind::Tidy | DutyKind::Evolve => vec![ACTION_DROP],
         DutyKind::Operate
         | DutyKind::Verify

@@ -864,8 +864,8 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
 | `ci`              | ship    | Workflows whose newest finished run on the default branch failed | `gh run list` |
-| `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count | `gh api repos/{owner}/{repo}/dependabot/alerts` |
-| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state                 | `gh pr list --author app/dependabot` |
+| `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count; critical/high are followed (see below) | `gh api repos/{owner}/{repo}/dependabot/alerts` |
+| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; those that need a decision are followed (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
 | `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
@@ -898,6 +898,26 @@ issue gets a milestone or is assigned to you (scheduled), and it is done
 when the issue is closed (with GitHub's reason), when a fix it led to is
 merged, or when you switch the `issues` watch off. doppel never writes to
 GitHub: an issue you call not needed is yours to close.
+
+**Dependency updates that need a decision.** A Dependabot pull request
+whose checks fail, a major update (or a minor one in `0.x`), one that is
+grouped or a prerelease, or one that has not been mergeable for a day is
+followed, one per package, together with a critical or high security
+alert for the same package. Green patch and minor updates are left to
+auto-merge or to you. For a red one raum reads the failed runs' logs
+itself and counts them (how many errors, which error class, which file and
+line of the project), and finds where the project uses the package; a
+cheap run is shown only that, never a pull request's text, release notes,
+an advisory or a log line, and suggests one of merge, fix (with the
+places), rerun, rebase, hold or decline. Its ⋯ menu offers Investigate,
+Fix in a worktree, Hold, Already done and Not needed. A fix it suggests
+becomes a card whose prompt names the Dependabot branch; it starts on its
+own only where fixes may (see [What it may do on its own](#what-it-may-do-on-its-own)),
+and an investigation only on your click. It moves on by itself when the
+pull request gets a new head or is replaced by a newer one (it looks
+again), when it is merged (done, or waiting for GitHub to close the
+alert), when it is closed, and when the alert is fixed or dismissed (with
+GitHub's reason). An alert with no fixed version yet waits for one.
 
 Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.

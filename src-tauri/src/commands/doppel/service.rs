@@ -4991,7 +4991,7 @@ fn git_grep(root: &Path, needles: &[String], flags: &[&str]) -> String {
 /// A few `path:line: text` lines showing how the project uses a dependency.
 /// They go to an online scout, so committed credential files are skipped
 /// and every line is redacted before it is cut.
-fn usage_excerpts(root: &Path, needles: &[String]) -> String {
+pub(super) fn usage_excerpts(root: &Path, needles: &[String]) -> String {
     git_grep(root, needles, &["-n"])
         .lines()
         .filter(|line| {
@@ -5257,7 +5257,7 @@ async fn run_probe(root: &Path, probe: &Probe) -> Option<ProbeResult> {
 /// write. Only a relative path inside the project is followed, and only a
 /// regular file is read: `/dev/zero:1` or a FIFO would otherwise be read
 /// without end.
-fn file_lines(root: &Path, rel: &str) -> Option<usize> {
+pub(super) fn file_lines(root: &Path, rel: &str) -> Option<usize> {
     let rel = Path::new(rel);
     if !rel
         .components()

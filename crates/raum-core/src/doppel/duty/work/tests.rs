@@ -1,4 +1,5 @@
 use super::*;
+use crate::doppel::duty::ACTION_DONE;
 use crate::doppel::origin::Origin;
 use crate::doppel::select::{SelectInput, rank_work};
 use crate::doppel::situation::{Action, Commitment, CommitmentKind};

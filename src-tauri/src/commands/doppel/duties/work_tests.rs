@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use raum_core::agent::AgentKind;
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::duty::maintain::{self, Checks, UpdateMaterial, UpdatePr};
 use raum_core::doppel::duty::respond::{IssueMaterial, IssueView};
 use raum_core::doppel::duty::work::{self, Material, Tier};
 use raum_core::doppel::duty::{Actor, NewDuty, Opened};
@@ -43,6 +44,8 @@ struct TestEnv {
     answers: Arc<Mutex<VecDeque<Result<serde_json::Value, String>>>>,
     /// While set, a run waits until it is notified.
     hold: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// Fixes started on their own: `(slug, item id)`.
+    auto_fixes: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl StepEnv for TestEnv {
@@ -55,6 +58,13 @@ impl StepEnv for TestEnv {
     fn changed(&self, _slug: &str) {}
 
     fn busy(&self, _svc: &DoppelService, _slug: &str, _detail: &str, _auto: bool) {}
+
+    fn auto_fix(&self, slug: &str, item_id: &str) {
+        self.auto_fixes
+            .lock()
+            .unwrap()
+            .push((slug.to_string(), item_id.to_string()));
+    }
 
     fn harness(
         &self,
@@ -83,6 +93,13 @@ impl StepEnv for TestEnv {
                         ..IssueView::default()
                     },
                     excerpts: Vec::new(),
+                })))
+            }
+            None if duty.kind == DutyKind::Maintain => {
+                Ok(Material::Update(Box::new(UpdateMaterial {
+                    signatures: vec!["test: 12 errors; E0599 at src/config.rs:40 ×9".into()],
+                    default_branch: "main".into(),
+                    ..UpdateMaterial::default()
                 })))
             }
             None => Ok(Material::None),
@@ -165,6 +182,7 @@ impl Fixture {
             read_fails: Arc::default(),
             answers: Arc::default(),
             hold: Arc::default(),
+            auto_fixes: Arc::default(),
         };
         Self {
             _dir: dir,
@@ -642,4 +660,147 @@ fn issues_open_when_following_starts_are_one_count_line() {
         ["2 older open issues are not followed (opened before doppel started following issues)."]
     );
     assert!(fx.svc.store().duties("a", DutyFilter::All).is_empty());
+}
+
+/// A red major Dependabot update, followed, and a `fix` answer queued.
+fn red_major(fx: &Fixture, fix: raum_core::config::Autonomy) -> Duty {
+    let config = fx.env.state.config_store.lock().unwrap();
+    let mut cfg = config.read_config().unwrap();
+    cfg.doppel.fix = fix;
+    cfg.doppel.research = raum_core::config::Autonomy::Auto;
+    config.write_config(&cfg).unwrap();
+    drop(config);
+    let now = now_ms();
+    let pr = UpdatePr {
+        number: 31,
+        title: "Bump serde from 1.0.210 to 2.0.0".into(),
+        url: "https://github.com/acme/app/pull/31".into(),
+        head_sha: "a".repeat(40),
+        head_ref: "dependabot/cargo/serde-2.0.0".into(),
+        created_ms: now - HOUR_MS,
+        mergeable: true,
+        checks: Checks::Red,
+        ..UpdatePr::default()
+    };
+    let new = maintain::opens_pr(&pr, now).unwrap();
+    let Opened::New(duty) = fx.svc.store().open_duty("a", new, now).unwrap() else {
+        panic!("not opened");
+    };
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({
+            "decision": "fix",
+            "summary": "The code needs changes for serde 2.",
+            "reason": null,
+            "evidence": ["src/config.rs:40"],
+        })));
+    duty
+}
+
+#[test]
+fn a_fix_from_maintain_may_start_on_its_own_only_where_fixes_are_auto() {
+    use raum_core::config::Autonomy;
+    for (fix, starts) in [(Autonomy::Auto, true), (Autonomy::Ask, false)] {
+        let fx = Fixture::with(&["a"]);
+        let duty = red_major(&fx, fix);
+        tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &duty.id, None)).unwrap();
+        // The step was code-made input only and could read the project.
+        assert_eq!(*fx.env.read_repo.lock().unwrap(), [true]);
+        let prompt = fx.env.ran.lock().unwrap()[0].clone();
+        assert!(prompt.contains("- test: 12 errors; E0599 at src/config.rs:40 ×9\n"));
+        let ledger = fx.svc.ledger("a");
+        let card = &ledger.items[0];
+        assert!(!card.outside_input, "{fix:?}");
+        assert_eq!(card.title, "Update serde to 2.0.0");
+        assert!(
+            card.prompt
+                .contains("Fetch its branch (dependabot/cargo/serde-2.0.0) into this worktree")
+        );
+        assert!(card.prompt.contains("against main that supersedes #31"));
+        assert_eq!(
+            fx.duty("a", &duty.id).item_id.as_deref(),
+            Some(card.id.as_str())
+        );
+        let started = fx.env.auto_fixes.lock().unwrap().clone();
+        if starts {
+            assert_eq!(started, [("a".to_string(), card.id.clone())], "{fix:?}");
+        } else {
+            assert!(started.is_empty(), "{fix:?}");
+        }
+        // No investigation starts on its own, even with research on auto:
+        // the one run is the step.
+        assert_eq!(ledger.runs.len(), 1);
+    }
+}
+
+#[test]
+fn a_red_major_bump_on_recorded_json_opens_one_duty_and_says_it_once() {
+    let fx = Fixture::with(&["a"]);
+    let now = now_ms();
+    let created =
+        raum_core::usage::time::format_rfc3339_ms(i64::try_from(now - 2 * HOUR_MS).unwrap());
+    let prs = super::super::watch::parse_dependabot_prs(&serde_json::json!([
+        {
+            "number": 31,
+            "title": "Bump serde from 1.0.210 to 2.0.0",
+            "url": "https://github.com/acme/app/pull/31",
+            "headRefOid": "a".repeat(40),
+            "headRefName": "dependabot/cargo/serde-2.0.0",
+            "createdAt": created,
+            "mergeable": "MERGEABLE",
+            "isDraft": false,
+            "statusCheckRollup": [
+                { "name": "test", "conclusion": "FAILURE",
+                  "detailsUrl": "https://github.com/acme/app/actions/runs/77/job/1" },
+                { "name": "lint", "conclusion": "SUCCESS" }
+            ]
+        },
+        {
+            "number": 32,
+            "title": "Bump log from 0.4.20 to 0.4.21",
+            "url": "https://github.com/acme/app/pull/32",
+            "headRefOid": "b".repeat(40),
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [{ "name": "test", "conclusion": "SUCCESS" }]
+        }
+    ]));
+    assert_eq!(prs[0].failing[0].run_id, Some(77));
+    let report = WatchReport {
+        collected: vec!["dependabot_prs".into(), "security_alerts".into()],
+        dependabot: prs,
+        ..WatchReport::default()
+    };
+    let root = std::env::temp_dir();
+    let sync = |at: u64| {
+        tauri::async_runtime::block_on(super::maintain::sync(
+            &fx.svc, "a", &root, false, false, &report, at,
+        ))
+    };
+    let tells = sync(now);
+    assert_eq!(tells.len(), 1);
+    assert_eq!(
+        tells[0].text,
+        "Dependabot #31 (serde 1.0.210 → 2.0.0). Its checks fail."
+    );
+    // The green patch update is left to auto-merge; a replay adds nothing.
+    assert!(sync(now + 60_000).is_empty());
+    let duties = fx.svc.store().duties("a", DutyFilter::All);
+    assert_eq!(duties.len(), 1);
+    assert_eq!(duties[0].subject, "update:serde");
+    // Both watches switched off: it is dropped, with a line.
+    let off = tauri::async_runtime::block_on(super::maintain::sync(
+        &fx.svc,
+        "a",
+        &root,
+        true,
+        true,
+        &WatchReport::default(),
+        now,
+    ));
+    assert_eq!(
+        off[0].text,
+        "Dependabot #31 (serde 1.0.210 → 2.0.0). You switched off following dependency updates."
+    );
 }
