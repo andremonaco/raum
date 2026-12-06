@@ -128,6 +128,11 @@ pub enum LogFormat {
     /// `gh run view --log` / `--log-failed`:
     /// `<job>\t<step>\t<rfc3339> <message>`, errors marked `##[error]`.
     GithubActions,
+    /// `az … query` rows of the exceptions shape (`AzureShape`): one per
+    /// type and problem id, counted by Azure. Reduced by [`reduce_rows`].
+    AzureExceptions,
+    /// `az … query` rows of the requests shape: one per result code.
+    AzureRequests,
 }
 
 /// One kind of error line and how often it came.
@@ -209,7 +214,13 @@ impl LogDigest {
 pub fn coverage(d: &LogDigest) -> (u64, u64, Option<String>) {
     let since = d.requested_since_ms;
     let until = d.until_ms.max(since);
-    if !d.truncated && !d.cut_short {
+    // An Azure read counts the whole window on Azure's side: a capped one
+    // misses its rarest errors, never part of the time.
+    let azure = matches!(
+        d.format,
+        LogFormat::AzureExceptions | LogFormat::AzureRequests
+    );
+    if azure || (!d.truncated && !d.cut_short) {
         return (since, until, None);
     }
     let from = if d.truncated {
@@ -318,7 +329,10 @@ struct Line<'a> {
 
 fn parse_line(format: LogFormat, line: &str) -> Line<'_> {
     let (at_ms, rest) = match format {
-        LogFormat::Kubernetes | LogFormat::Fly => timestamped(line),
+        LogFormat::Kubernetes
+        | LogFormat::Fly
+        | LogFormat::AzureExceptions
+        | LogFormat::AzureRequests => timestamped(line),
         LogFormat::GithubActions => {
             let mut parts = line.splitn(3, '\t');
             match (parts.next(), parts.next(), parts.next()) {
@@ -328,7 +342,9 @@ fn parse_line(format: LogFormat, line: &str) -> Line<'_> {
         }
     };
     let (error_level, body) = match format {
-        LogFormat::Kubernetes => (false, rest),
+        LogFormat::Kubernetes | LogFormat::AzureExceptions | LogFormat::AzureRequests => {
+            (false, rest)
+        }
         LogFormat::Fly => fly_level(rest),
         LogFormat::GithubActions => actions_marker(rest),
     };
@@ -1165,6 +1181,9 @@ pub(crate) fn sha8(text: &str) -> String {
             s
         })
 }
+
+mod rows;
+pub use rows::reduce_rows;
 
 #[cfg(test)]
 mod tests;

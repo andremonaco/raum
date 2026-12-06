@@ -14,6 +14,9 @@
 //! proposal is allowed only from the check question
 //! ([`Knowledge::allow_target`], called by `answer_checks`), never by a
 //! model, whatever `observe` says. A model's `forget` never removes one.
+//! A target for a part of the project model (plan 60 §3.9) is proposed by
+//! code from the part ([`Knowledge::propose_target_for_part`]), and waits
+//! for the same click. Azure targets read fixed query shapes (`azure.rs`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -25,6 +28,13 @@ use super::{Knowledge, LOG_READ_PAUSED, Probe, ProbeStatus, is_log_read, validat
 use crate::doppel::logs::LogFormat;
 use crate::doppel::origin::Origin;
 use crate::doppel::understanding::scope_value_ok;
+
+mod azure;
+pub use azure::{
+    AzureShape, EXCEPTION_ROWS, MAX_AZURE_HOURS, MAX_AZURE_WINDOW_MS, NO_WORKSPACE_ID,
+    REQUEST_ROWS, WORKSPACE_NOT_FOUND, check_lookup, failure_reason, is_guid, workspace_id_of,
+    workspace_lookup,
+};
 
 /// Targets that are not denied, per project.
 pub const MAX_LOG_TARGETS: usize = 3;
@@ -46,6 +56,13 @@ pub enum LogProvider {
     Kubernetes,
     /// `fly logs --no-tail`; scope `app`.
     Fly,
+    /// `az monitor app-insights query`, two fixed shapes; scope `app`
+    /// (the component's name), `resource_group`, `role`?.
+    AppInsights,
+    /// `az monitor log-analytics query`, the same shapes over its `App*`
+    /// tables; scope `workspace_id` (looked up from `name` and
+    /// `resource_group` before the first read), `role`?.
+    LogAnalytics,
 }
 
 /// Where a target's proposal came from.
@@ -59,6 +76,8 @@ pub enum TargetOrigin {
     Commitment,
     /// A probe that read log lines.
     Probe,
+    /// A part of the project model (plan 25) code can read errors from.
+    Understanding,
 }
 
 /// Ceilings a fetch may only narrow: a target converted from a probe never
@@ -123,12 +142,60 @@ pub struct LogTarget {
     /// Who allowed it: the developer's click, never a model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_by: Option<Origin>,
+    /// The project model's part (its entry id) it reads errors for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// Why its reads fail, code-made, after [`FAILING_AFTER`] failed reads
+    /// in a row (or a workspace id that could not be found); one good read
+    /// clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing: Option<String>,
+    /// Failed reads in a row.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failures: u32,
+    /// When the workspace-id lookup last ran without finding one: tried
+    /// again a day later.
+    #[serde(skip_serializing_if = "is_zero_ms")]
+    pub lookup_tried_ms: u64,
+}
+
+/// Failed reads in a row before a target says why.
+pub const FAILING_AFTER: u32 = 3;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_ms(n: &u64) -> bool {
+    *n == 0
 }
 
 impl LogProvider {
+    /// Application Insights or Log Analytics.
+    #[must_use]
+    pub fn is_azure(self) -> bool {
+        matches!(self, Self::AppInsights | Self::LogAnalytics)
+    }
+
+    /// Whether the scope is complete enough to keep a target of this
+    /// provider, every value passing the charset.
+    pub fn check_scope(self, scope: &BTreeMap<String, String>) -> Result<(), String> {
+        if let Some((key, _)) = scope.iter().find(|(_, v)| !scope_value_ok(v)) {
+            return Err(format!("its {key} is not a value raum puts into a command"));
+        }
+        if self.is_azure() {
+            azure::check_scope(self, scope)
+        } else {
+            self.fetches(scope, &LogLimits::new_target(), 0, FIRST_WINDOW_MS)
+                .map(|_| ())
+        }
+    }
+
     /// The commands one fetch of `since_ms..until_ms` runs: one for
-    /// Kubernetes and Fly. `Err` when the scope is incomplete or a value
-    /// fails the charset.
+    /// Kubernetes and Fly, two for Azure (exceptions, then requests). `Err`
+    /// when the scope is incomplete or a value fails the charset.
     pub fn fetches(
         self,
         scope: &BTreeMap<String, String>,
@@ -176,21 +243,27 @@ impl LogProvider {
                     format: LogFormat::Fly,
                 }])
             }
+            Self::AppInsights | Self::LogAnalytics => {
+                azure::fetches(self, scope, since_ms, until_ms)
+            }
         }
     }
 
     /// The runner's last check before it spawns a fetch: the command passes
     /// [`validate_probe`] as it is, is this provider's program, and reads
-    /// logs.
+    /// logs. An Azure fetch never passes `validate_probe` (it runs a
+    /// query); it has to be byte-equal to what code builds instead.
     pub fn check_fetch(
         self,
         scope: &BTreeMap<String, String>,
         argv: &[String],
     ) -> Result<(), String> {
-        let _ = scope;
         let program = match self {
             Self::Kubernetes => "kubectl",
             Self::Fly => "fly",
+            Self::AppInsights | Self::LogAnalytics => {
+                return azure::check_fetch(self, scope, argv);
+            }
         };
         if argv.first().map(String::as_str) != Some(program) {
             return Err(format!("a {program} target runs only `{program}`"));
@@ -207,9 +280,16 @@ impl LogProvider {
 }
 
 impl LogTarget {
-    /// The command its first fetch runs, as the question shows it.
+    /// The command its first fetch runs, as the question shows it; for a
+    /// Log Analytics target without its workspace id, the lookup that runs
+    /// first.
     #[must_use]
     pub fn command(&self) -> String {
+        if self.provider == LogProvider::LogAnalytics && !self.scope.contains_key("workspace_id") {
+            return workspace_lookup(&self.scope)
+                .map(|argv| argv.join(" "))
+                .unwrap_or_default();
+        }
         self.provider
             .fetches(&self.scope, &self.limits, 0, FIRST_WINDOW_MS)
             .ok()
@@ -254,14 +334,16 @@ impl LogRead {
             } else {
                 LogLimits::new_target()
             },
-            label: label_of(self.provider, &self.scope),
+            label: log_target_label(self.provider, &self.scope),
             ..LogTarget::default()
         }
     }
 }
 
-/// "deploy/web in namespace app (context prod)", "fly app web".
-fn label_of(provider: LogProvider, scope: &BTreeMap<String, String>) -> String {
+/// "deploy/web in namespace app (context prod)", "fly app web",
+/// "Application Insights `web-ai`": a target's label, made by code.
+#[must_use]
+pub fn log_target_label(provider: LogProvider, scope: &BTreeMap<String, String>) -> String {
     let get = |k: &str| scope.get(k).map_or("", String::as_str);
     match provider {
         LogProvider::Kubernetes => {
@@ -278,6 +360,20 @@ fn label_of(provider: LogProvider, scope: &BTreeMap<String, String>) -> String {
             out
         }
         LogProvider::Fly => format!("fly app {}", get("app")),
+        LogProvider::AppInsights | LogProvider::LogAnalytics => {
+            let name = if provider == LogProvider::AppInsights {
+                format!("Application Insights `{}`", get("app"))
+            } else if get("name").is_empty() {
+                format!("Log Analytics workspace `{}`", get("workspace_id"))
+            } else {
+                format!("Log Analytics workspace `{}`", get("name"))
+            };
+            if get("role").is_empty() {
+                name
+            } else {
+                format!("{name} (role {})", get("role"))
+            }
+        }
     }
 }
 
@@ -324,6 +420,7 @@ fn read_log_command(argv: &[String]) -> Result<LogRead, String> {
         "kubectl" => read_kubectl(args),
         "fly" | "flyctl" => read_fly(args),
         "journalctl" => Err("journalctl reads only this computer".to_string()),
+        "az" => azure::read_az(args),
         other => Err(format!(
             "counting errors from `{other}` is not supported yet"
         )),
@@ -477,6 +574,20 @@ fn read_fly(args: &[String]) -> Result<LogRead, String> {
     Ok(read)
 }
 
+/// A chat turn's log read, as the argv a proposal is built from: a command
+/// that passes [`validate_probe`] and reads logs, or an Azure log query.
+/// The latter never passes `validate_probe` (it runs KQL); a proposal takes
+/// only where it reads from it, never its query. `None` for anything else.
+#[must_use]
+pub fn log_read_argv(command: &str) -> Option<Vec<String>> {
+    if let Ok(argv) = validate_probe(command) {
+        return is_log_read(&argv).then_some(argv);
+    }
+    let argv = super::split_words(command.trim()).ok()?;
+    let (program, args) = argv.split_first()?;
+    (program == "az" && is_log_read(&argv) && azure::read_az(args).is_ok()).then_some(argv)
+}
+
 /// `t` + six hex characters of `text`, not yet used by a target.
 fn target_id(k: &Knowledge, text: &str) -> String {
     let mut salt = 0u32;
@@ -524,9 +635,7 @@ impl Knowledge {
     /// a kept one (a denied one included: the owner said no), or past
     /// [`MAX_LOG_TARGETS`].
     fn add_target(&mut self, mut target: LogTarget, now: u64) -> Result<String, String> {
-        target
-            .provider
-            .fetches(&target.scope, &target.limits, 0, FIRST_WINDOW_MS)?;
+        target.provider.check_scope(&target.scope)?;
         if let Some(same) = self
             .log_targets
             .iter()
@@ -654,9 +763,42 @@ impl Knowledge {
         })
     }
 
+    /// A target for part `part_id` of the project model, built by code
+    /// from the part ([`crate::doppel::duty::operate::observe`]): always a
+    /// proposal waiting for the check question, never allowed here, whatever
+    /// `observe` says. Refused when one is kept for the part or the place
+    /// (a denied one included), or past [`MAX_LOG_TARGETS`].
+    pub fn propose_target_for_part(
+        &mut self,
+        part_id: &str,
+        p: crate::doppel::duty::operate::TargetProposal,
+        now: u64,
+    ) -> Result<String, String> {
+        if self
+            .log_targets
+            .iter()
+            .any(|t| t.part.as_deref() == Some(part_id))
+        {
+            return Err("doppel already has one for this part".to_string());
+        }
+        let target = LogTarget {
+            provider: p.provider,
+            label: log_target_label(p.provider, &p.scope),
+            scope: p.scope,
+            limits: LogLimits::new_target(),
+            status: ProbeStatus::Proposed,
+            origin: TargetOrigin::Understanding,
+            part: Some(part_id.to_string()),
+            ..LogTarget::default()
+        };
+        self.add_target(target, now)
+    }
+
     /// The owner allowed target `id` in the check question: its command is
-    /// built and checked again, then it is allowed by their click and the
-    /// probe it stands for is dropped. Called only from `answer_checks`.
+    /// built and checked again (for a Log Analytics target without its
+    /// workspace id, the lookup that runs first), then it is allowed by
+    /// their click and the probe it stands for is dropped. Called only from
+    /// `answer_checks`.
     pub fn allow_target(&mut self, id: &str, now: u64) -> Result<(), String> {
         let _ = now;
         let target = self
@@ -664,14 +806,22 @@ impl Knowledge {
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or("doppel no longer has that")?;
-        let built = target
-            .provider
-            .fetches(&target.scope, &target.limits, 0, FIRST_WINDOW_MS);
-        let checked = built.and_then(|fetches| {
-            fetches
-                .iter()
-                .try_for_each(|f| target.provider.check_fetch(&target.scope, &f.argv))
-        });
+        let checked = if target.provider == LogProvider::LogAnalytics
+            && !target.scope.contains_key("workspace_id")
+        {
+            workspace_lookup(&target.scope)
+                .ok_or_else(|| "it names no workspace".to_string())
+                .and_then(|argv| check_lookup(&target.scope, &argv))
+        } else {
+            target
+                .provider
+                .fetches(&target.scope, &target.limits, 0, FIRST_WINDOW_MS)
+                .and_then(|fetches| {
+                    fetches
+                        .iter()
+                        .try_for_each(|f| target.provider.check_fetch(&target.scope, &f.argv))
+                })
+        };
         if let Err(why) = checked {
             target.status = ProbeStatus::Denied;
             return Err(why);

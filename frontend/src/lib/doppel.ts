@@ -325,9 +325,33 @@ export interface DoppelHydration {
   reason?: string;
 }
 
+/** Where a log target's errors are read: `kubectl logs`, `fly logs`, or one
+ *  of the two fixed Azure queries (Application Insights, Log Analytics). */
+export type DoppelLogProvider = "kubernetes" | "fly" | "app_insights" | "log_analytics";
+
+/** A place doppel counts errors in. Mirror of `LogTarget` in
+ *  `raum_core::doppel::knowledge`. Only the owner's click in the check
+ *  question allows one. */
+export interface DoppelLogTarget {
+  id: string;
+  provider: DoppelLogProvider;
+  /** Code-made: "deploy/web in namespace app", "Application Insights `web-ai`". */
+  label: string;
+  status: DoppelProbeStatus;
+  origin: "chat" | "commitment" | "probe" | "understanding";
+  createdAtMs: number;
+  coveredUntilMs: number;
+  /** The project model's part (entry id) it reads errors for. */
+  part?: string;
+  /** Why its reads fail, code-made; absent while they work. */
+  failing?: string;
+}
+
 export interface DoppelKnowledge {
   facts: DoppelFact[];
   probes: DoppelProbe[];
+  /** Absent from older backends. */
+  logTargets?: DoppelLogTarget[];
   lastStudyMs: number;
   /** Absent from older backends; read it through {@link doppelHydration}. */
   hydration?: DoppelHydration;

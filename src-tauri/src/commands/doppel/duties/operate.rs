@@ -8,6 +8,14 @@
 //! there: it is never stored, logged, journalled or put into a prompt. The
 //! reads cost no model run, so they happen at any pace; only the explain
 //! step is gated.
+//!
+//! An Azure target (plan 60 §3.9) is read every 30 minutes up to 10 minutes
+//! ago, with two fixed queries (`AzureShape`) reduced by
+//! `logs::reduce_rows`; a Log Analytics target first looks its workspace id
+//! up once (again a day later when that found nothing). After
+//! `FAILING_AFTER` failed reads in a row a target says why
+//! (`LogTarget.failing`), in words code makes from the exit and the error
+//! output; one good read clears it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -15,15 +23,20 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::operate::{
     self, ACTION_FIX, ACTION_INVESTIGATE, ACTION_SAMPLES, JudgeInput, LogMaterial, LogVerdict,
-    OperateDetail, READ_EVERY_MS,
+    OperateDetail,
 };
 use raum_core::doppel::duty::work::Material;
 use raum_core::doppel::duty::{Opened, Tell};
-use raum_core::doppel::knowledge::{DEFAULT_TAIL, LogTarget};
+use raum_core::doppel::knowledge::{
+    DEFAULT_TAIL, FAILING_AFTER, LogProvider, LogTarget, WORKSPACE_NOT_FOUND, check_lookup,
+    failure_reason, workspace_id_of, workspace_lookup,
+};
 use raum_core::doppel::logs::{self, LogDigest, LogFormat};
 use raum_core::doppel::store::LOG_WINDOW_KEEP_MS;
+use raum_core::doppel::understanding::not_watched_lines;
 use raum_core::doppel::{
     DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, JournalEntry, JournalKind, LedgerLimits,
     WATCH_LOGS,
@@ -43,6 +56,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes read from one read's output.
 const READ_CAP: usize = 4 * 1024 * 1024;
 const HOUR_MS: u64 = 60 * 60 * 1000;
+const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// Targets being read now (`root\tslug\ttarget`).
 static READING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -166,12 +180,12 @@ fn key_of(root: &Path, slug: &str, target: &str) -> String {
     format!("{}\t{slug}\t{target}", root.display())
 }
 
-fn failed_recently(key: &str, now: u64) -> bool {
+fn failed_recently(key: &str, every: u64, now: u64) -> bool {
     FAILED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(key)
-        .is_some_and(|at| now.saturating_sub(*at) < READ_EVERY_MS)
+        .is_some_and(|at| now.saturating_sub(*at) < every)
 }
 
 fn note_failure(key: &str, now: Option<u64>) {
@@ -203,19 +217,50 @@ async fn read_target<L: LogReader>(
     let fetches = target
         .provider
         .fetches(&target.scope, &target.limits, since, until)?;
+    let azure = target.provider.is_azure();
     let mut digests = Vec::new();
     for fetch in fetches {
-        target.provider.check_fetch(&target.scope, &fetch.argv)?;
+        if let Err(why) = target.provider.check_fetch(&target.scope, &fetch.argv) {
+            warn!(%why, "doppel: a log read code did not build was refused");
+            return Err(why);
+        }
         let program = fetch.argv.first().cloned().unwrap_or_default();
-        let (exit, text, cut) = reader.read(root, &fetch.argv).await?;
+        let (exit, text, cut) = match reader.read(root, &fetch.argv).await {
+            Ok(read) => read,
+            Err(why) if azure => return Err(failure_reason(&fetch.argv, None, &why)),
+            Err(why) => return Err(why),
+        };
+        if azure && (exit != Some(0) || cut) {
+            return Err(if cut {
+                "its answer was too long".to_string()
+            } else {
+                failure_reason(&fetch.argv, exit, &text)
+            });
+        }
         if exit != Some(0) && !cut {
             return Err(match exit {
                 Some(code) => format!("`{program}` ended with exit code {code}"),
                 None => format!("`{program}` did not finish in time"),
             });
         }
-        let tail = tail_of(&fetch.argv).map(|t| t.min(DEFAULT_TAIL));
         let (root, format) = (root.to_path_buf(), fetch.format);
+        if azure {
+            let digest = tokio::task::spawn_blocking(move || {
+                logs::reduce_rows(
+                    format,
+                    &text,
+                    since,
+                    until,
+                    |class| class_known(&root, class),
+                    |path, line| in_repo(&root, path, line),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            digests.push(digest);
+            continue;
+        }
+        let tail = tail_of(&fetch.argv).map(|t| t.min(DEFAULT_TAIL));
         let mut digest = tokio::task::spawn_blocking(move || {
             logs::reduce(
                 format,
@@ -282,22 +327,26 @@ pub(super) async fn sync<L: LogReader>(
         return tells;
     }
     let offset_min = watch::local_utc_offset() / 60;
-    for target in targets {
+    for mut target in targets {
         let Some((since, until)) = operate::next_window(&target, now) else {
             continue;
         };
         let key = key_of(root, slug, &target.id);
-        if failed_recently(&key, now) {
+        if failed_recently(&key, operate::read_every(&target), now) {
             continue;
         }
         let Some(_reading) = Reading::take(&key) else {
             continue;
         };
+        if !find_workspace(svc, slug, root, &mut target, reader, now).await {
+            continue;
+        }
         let digest = match read_target(reader, root, &target, since, until).await {
             Ok(digest) => digest,
             Err(why) => {
                 debug!(project = slug, target = %target.id, %why, "doppel: log read failed");
                 note_failure(&key, Some(now));
+                read_went_wrong(svc, slug, &target.id, &why);
                 for duty in live_of(svc, slug, &target.id) {
                     let _ = store
                         .update_duty(slug, &duty.id, now, |d| operate::read_failed(d, &why, now));
@@ -314,6 +363,89 @@ pub(super) async fn sync<L: LogReader>(
         ));
     }
     tells
+}
+
+/// A Log Analytics target without its workspace id looks it up first, once
+/// (again a day after a lookup that found nothing): the lookup is built by
+/// code and checked like a fetch, and its output is kept only when it is
+/// exactly one GUID. It runs through the raw runner, since the probe
+/// redaction would blank the id; no model ever sees it. Returns whether the
+/// target can be read now.
+async fn find_workspace<L: LogReader>(
+    svc: &DoppelService,
+    slug: &str,
+    root: &Path,
+    target: &mut LogTarget,
+    reader: &L,
+    now: u64,
+) -> bool {
+    if target.provider != LogProvider::LogAnalytics || target.scope.contains_key("workspace_id") {
+        return true;
+    }
+    if target.lookup_tried_ms > 0 && now.saturating_sub(target.lookup_tried_ms) < DAY_MS {
+        return false;
+    }
+    let Some(argv) = workspace_lookup(&target.scope) else {
+        return false;
+    };
+    let found = match check_lookup(&target.scope, &argv) {
+        Ok(()) => match reader.read(root, &argv).await {
+            Ok((Some(0), text, false)) => workspace_id_of(&text),
+            _ => None,
+        },
+        Err(why) => {
+            warn!(%why, project = slug, "doppel: a lookup code did not build was refused");
+            None
+        }
+    };
+    let id = target.id.clone();
+    svc.mutate(slug, |ledger, _| {
+        let Some(t) = ledger.knowledge.log_targets.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        match &found {
+            Some(workspace) => {
+                t.scope
+                    .insert("workspace_id".to_string(), workspace.clone());
+                t.lookup_tried_ms = 0;
+                if t.failing.as_deref() == Some(WORKSPACE_NOT_FOUND) {
+                    t.failing = None;
+                }
+            }
+            None => {
+                t.lookup_tried_ms = now;
+                t.failing = Some(WORKSPACE_NOT_FOUND.to_string());
+            }
+        }
+        true
+    });
+    match found {
+        Some(workspace) => {
+            target.scope.insert("workspace_id".to_string(), workspace);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A read of `target` failed: counted, and after [`FAILING_AFTER`] in a
+/// row the target says why.
+fn read_went_wrong(svc: &DoppelService, slug: &str, target: &str, why: &str) {
+    svc.mutate(slug, |ledger, _| {
+        let Some(t) = ledger
+            .knowledge
+            .log_targets
+            .iter_mut()
+            .find(|t| t.id == target)
+        else {
+            return false;
+        };
+        t.failures = t.failures.saturating_add(1);
+        if t.failures >= FAILING_AFTER {
+            t.failing = Some(why.to_string());
+        }
+        true
+    });
 }
 
 /// The live operate duties of `target`.
@@ -373,6 +505,8 @@ fn take_read(
         };
         t.covered_until_ms = target.covered_until_ms;
         t.last_deploy_ms = target.last_deploy_ms;
+        t.failures = 0;
+        t.failing = None;
         true
     });
     let windows = store.log_windows(slug, &target.id, now.saturating_sub(LOG_WINDOW_KEEP_MS));
@@ -453,7 +587,12 @@ fn journal(svc: &DoppelService, slug: &str, kind: JournalKind, key: &str, text: 
 
 /// What the explain step of `duty` is shown: its signature as counted,
 /// with the redacted samples. The rate has no step.
-pub(super) fn material(svc: &DoppelService, slug: &str, duty: &Duty) -> Result<Material, String> {
+pub(super) fn material(
+    svc: &DoppelService,
+    slug: &str,
+    duty: &Duty,
+    cfg: &DoppelConfig,
+) -> Result<Material, String> {
     let d = OperateDetail::of(duty);
     let sig = d.sig.ok_or("the rate has nothing to explain")?;
     let ledger = svc.ledger(slug);
@@ -486,6 +625,18 @@ pub(super) fn material(svc: &DoppelService, slug: &str, duty: &Duty) -> Result<M
         location: state.location,
         samples: state.samples,
         offset_min: watch::local_utc_offset() / 60,
+        azure: target.provider.is_azure(),
+        part: target
+            .part
+            .as_deref()
+            .and_then(|part| ledger.understanding.part_line(part)),
+        not_watched: not_watched_lines(&super::super::understanding::sights_of(
+            svc,
+            slug,
+            cfg,
+            &ledger,
+            now_ms(),
+        )),
     })))
 }
 

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, json, scope_ok, scope_value_ok};
-use crate::doppel::knowledge::{ProbeStatus, validate_probe};
+use crate::doppel::duty::operate::{OperateWay, observe, target_item};
+use crate::doppel::knowledge::{LogTarget, MAX_LOG_TARGETS, ProbeStatus, validate_probe};
 use crate::doppel::model::{Ledger, Refusal};
 use crate::doppel::origin::Origin;
 use crate::doppel::situation::Change;
@@ -405,7 +406,7 @@ pub fn wanted_checks(ledger: &Ledger, _now: u64) -> Vec<CheckItem> {
     // (plan 60 §3.5), and the paused probes no target can be built from.
     for target in &ledger.knowledge.log_targets {
         if target.status == ProbeStatus::Proposed && target.set.is_none() {
-            let (label, note) = crate::doppel::duty::operate::target_item(target);
+            let (label, note) = target_item(target);
             items.push(CheckItem {
                 key: target.id.clone(),
                 kind: CheckKind::Errors,
@@ -415,6 +416,40 @@ pub fn wanted_checks(ledger: &Ledger, _now: u64) -> Vec<CheckItem> {
                 ..CheckItem::default()
             });
         }
+    }
+    // Parts of the operate stage code can count errors in (plan 60 §3.9):
+    // a target is proposed for each when the question opens, while there is
+    // room for one.
+    let mut room = MAX_LOG_TARGETS.saturating_sub(ledger.knowledge.live_targets().count());
+    for part in ledger.understanding.parts() {
+        if room == 0 {
+            break;
+        }
+        let Some(OperateWay::Target(p)) = observe(&part) else {
+            continue;
+        };
+        let kept = ledger.knowledge.log_targets.iter().any(|t| {
+            t.part.as_deref() == Some(part.id) || (t.provider == p.provider && t.scope == p.scope)
+        });
+        if kept {
+            continue;
+        }
+        let target = LogTarget {
+            provider: p.provider,
+            scope: p.scope,
+            label: p.label,
+            ..LogTarget::default()
+        };
+        let (label, note) = target_item(&target);
+        items.push(CheckItem {
+            kind: CheckKind::Errors,
+            part: part.id.to_string(),
+            label,
+            command: target.command(),
+            note: Some(note),
+            ..CheckItem::default()
+        });
+        room -= 1;
     }
     for probe in ledger.knowledge.unconvertible_probes() {
         let (label, note) = crate::doppel::duty::operate::unconvertible_item(probe);
@@ -504,6 +539,31 @@ pub fn open_check_question(
                     question: qid.clone(),
                     ..Lookup::default()
                 });
+                item.key = id;
+            }
+            // A target for a part: proposed now, never allowed here.
+            CheckKind::Errors if item.key.is_empty() => {
+                let proposal = ledger
+                    .understanding
+                    .parts()
+                    .iter()
+                    .filter(|p| p.id == item.part)
+                    .find_map(|p| match observe(p) {
+                        Some(OperateWay::Target(proposal)) => Some(proposal),
+                        _ => None,
+                    });
+                let Some(proposal) = proposal else {
+                    continue;
+                };
+                let Ok(id) = ledger
+                    .knowledge
+                    .propose_target_for_part(&item.part, proposal, now)
+                else {
+                    continue;
+                };
+                if let Some(target) = ledger.knowledge.log_targets.iter_mut().find(|t| t.id == id) {
+                    target.set = Some(qid.clone());
+                }
                 item.key = id;
             }
             CheckKind::Errors => {

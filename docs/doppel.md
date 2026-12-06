@@ -761,10 +761,11 @@ A check is still treated as untrusted:
 
 **Log targets.** Where doppel may count errors is a log target: a
 Kubernetes workload (`kubectl logs`, with its context, namespace and
-container) or a Fly app (`fly logs --no-tail`). raum builds its command
+container), a Fly app (`fly logs --no-tail`), an Application Insights
+component or a Log Analytics workspace (below). raum builds its command
 from a fixed form and the names alone; each name must fit a short
-character set, and the command must still pass the read-only test. A
-target comes to exist in only these ways:
+character set, and a Kubernetes or Fly command must still pass the
+read-only test. A target comes to exist in only these ways:
 
 - You ask for it in the chat ("watch the errors of deploy/web"): doppel
   takes only where to read from what you wrote, never other flags.
@@ -776,6 +777,13 @@ target comes to exist in only these ways:
   stays paused and doppel proposes the closest target it can build, saying
   which command it replaces. A `journalctl` probe cannot become one: it
   stays off for good.
+- A part of the project the files name (see
+  [Getting to know a project](#getting-to-know-a-project)): a Fly app or a
+  Kubernetes deployment with its namespace where it runs, an Application
+  Insights component or a Log Analytics workspace with its resource group
+  that watches it. Each becomes one item of the check question. A part
+  named only in a chat, or by a run that read text from outside, never
+  does.
 
 A proposed target waits for your click, whatever `observe` says: it is an
 item of the one check question ("count errors in deploy/web in namespace
@@ -797,6 +805,36 @@ gets the counts and the explanation marked as written outside the project,
 never examples. What doppel keeps is the counts per read for 8 days and
 each kind of error until it has not been seen for 30 days. The reads cost
 no model run, so they go on when the budget is spent.
+
+**Azure error counts.** For Application Insights and Log Analytics doppel
+reads exceptions and failed requests, counted and grouped by Azure itself:
+two fixed queries raum builds (exceptions by type and problem id, requests
+by result code, over `exceptions` and `requests`, or `AppExceptions` and
+`AppRequests` in a workspace), never a query a model or a chat wrote. A
+query you write in the chat only tells doppel which app or workspace you
+mean; the query itself is dropped. The target is read every 30 minutes, up
+to 10 minutes ago (rows reach Azure late; the next read starts where this
+one ended), through `az monitor app-insights query` or `az monitor
+log-analytics query` with your own `az` login. A workspace's id is looked
+up once from its name and resource group before the first read, and kept
+only when the answer is exactly one id. raum never installs an `az`
+extension: when one is missing, the target says which and how to add it.
+What leaves the computer is the same as for any target: up to three
+cleaned-up examples of a new error, so the model can describe it. One
+failure is counted once: an exception that failed its request is one
+error, and a status code on its own never opens a follow-up (the error
+rate covers it). After three failed reads in a row a target says why in
+the project's settings ("you are not logged in to az", "not found in your
+current az subscription"); one good read clears it.
+
+**Not watched.** For each part where it runs and how it is watched, the
+project's settings under doppel say whether doppel counts its errors:
+yes, waiting for your answer, or why not ("reading errors from Sentry is
+not supported yet", "I need its namespace, and the files do not say it",
+"it is only named in text anyone can write", "you said no"). Sentry,
+Datadog, New Relic, Grafana, Prometheus, CloudWatch, OpenTelemetry
+collectors and uptime monitors are not read yet. The cheap run that
+explains an error is told the same, so it can say what it could not see.
 
 You can type a check yourself; it is checked by the same rules and tells you
 why if it is refused.

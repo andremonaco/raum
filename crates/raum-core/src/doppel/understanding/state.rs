@@ -128,7 +128,8 @@ pub struct SightInput<'a> {
     pub sources: &'a [SourceView],
     /// `observe = "off"` for the project.
     pub observe_off: bool,
-    /// What a log reader sees of a part; [`no_log_reader`] until P6.10.
+    /// What a log reader sees of a part: plan 60's
+    /// `duty::operate::operate_sight` (P6.10); [`no_log_reader`] in tests.
     pub operate: &'a dyn Fn(&PartRef<'_>) -> Option<OperateSight>,
     pub now_ms: u64,
     pub offset_min: i32,

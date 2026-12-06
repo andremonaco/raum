@@ -249,9 +249,15 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
         vec![Cite::Message { seq: 4 }],
     );
     let wanted = wanted_checks(&l, NOW);
-    assert_eq!(wanted.len(), 1);
-    assert_eq!(wanted[0].part, id);
+    // Its status check, and counting its errors (plan 60 P6.10); none for
+    // the three parts above.
+    assert_eq!(wanted.len(), 2);
+    assert!(wanted.iter().all(|w| w.part == id));
     assert_eq!(wanted[0].command, "fly status -a shop-web");
+    assert_eq!(
+        (wanted[1].kind, wanted[1].command.as_str()),
+        (CheckKind::Errors, "fly logs --no-tail -a shop-web")
+    );
 }
 
 fn ledger_with_question() -> (Ledger, CheckQuestion) {
@@ -356,10 +362,13 @@ fn allowing_the_set_checks_each_command_again() {
     assert_eq!(out.refused, 1);
     let edited = l.knowledge.probes.iter().find(|p| p.id == key).unwrap();
     assert_eq!(edited.status, ProbeStatus::Denied);
-    assert_eq!(out.allowed, 2);
+    // Two checks, and error counts for the two parts code reads errors
+    // from (plan 60 P6.10), each built and checked again.
+    assert_eq!(out.allowed, 4);
+    assert_eq!(l.knowledge.allowed_targets().count(), 2);
     assert_eq!(
         out.line,
-        "Allowed 2 checks. 1 no longer passed the read-only test."
+        "Allowed 4 checks. 1 no longer passed the read-only test."
     );
     assert!(l.understanding.question.is_none());
     assert_eq!(l.understanding.last_question_ms, NOW);
@@ -374,8 +383,10 @@ fn left_out_items_are_denied_and_the_rest_allowed() {
     assert!(change.before.unwrap()["leftOut"] == false);
     assert!(change.after.unwrap()["leftOut"] == true);
     let out = answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
-    assert_eq!((out.allowed, out.left_out, out.refused), (2, 1, 0));
-    assert_eq!(out.line, "Allowed 2 checks and left out 1.");
+    // Two checks and the two parts' error counts (plan 60 P6.10).
+    assert_eq!((out.allowed, out.left_out, out.refused), (4, 1, 0));
+    assert_eq!(out.line, "Allowed 4 checks and left out 1.");
+    assert_eq!(l.knowledge.allowed_targets().count(), 2);
     let left = l.knowledge.probes.iter().find(|p| p.id == out_key).unwrap();
     assert_eq!(left.status, ProbeStatus::Denied);
     assert_eq!(l.knowledge.allowed_probes().count(), 1);
@@ -708,8 +719,12 @@ fn unnote_after_a_merge_restores_the_entry_and_pauses_only_checks_built_from_the
         ScopeFrom::Message { seq: 11 }
     );
     let q = open_check_question(&mut l, false, NOW).unwrap();
+    // Status checks, and error counts where a part has them (plan 60
+    // P6.10).
     assert!(
-        q.items.iter().all(|i| i.kind == CheckKind::Status),
+        q.items
+            .iter()
+            .all(|i| matches!(i.kind, CheckKind::Status | CheckKind::Errors)),
         "no lookup needed"
     );
     answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();

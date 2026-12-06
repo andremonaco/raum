@@ -8,12 +8,13 @@
 
 use serde::Serialize;
 
-use super::state::{NowLine, OperateSight, SightInput, StageSight, no_log_reader, stage_sights};
+use super::state::{NowLine, OperateSight, SightInput, StageSight, stage_sights};
 use super::{
     CheckQuestion, Cite, Entry, FAILED_STUDIES_BEFORE_FALLBACK, GAP_QUESTION_GAP_MS, Hints,
     LifeStage, PartRef, SAME_GAP_QUESTION_MS, SlotState, Understanding, open_check_question,
     parse_slot,
 };
+use crate::doppel::duty::operate::operate_sight;
 use crate::doppel::hydrate::HydrationRead;
 use crate::doppel::knowledge::ProbeStatus;
 use crate::doppel::model::Ledger;
@@ -246,7 +247,8 @@ pub fn prepare_overview(
     let files_only = due == OverviewDue::FilesOnly;
     ledger.understanding.overview.files_only = files_only;
     open_check_question(ledger, ctx.observe_off, now);
-    let operate = |part: &PartRef<'_>| -> Option<OperateSight> { no_log_reader(part) };
+    let knowledge = &ledger.knowledge;
+    let operate = |part: &PartRef<'_>| -> Option<OperateSight> { operate_sight(part, knowledge) };
     let sights = stage_sights(&SightInput {
         ledger,
         sources: ctx.sources,

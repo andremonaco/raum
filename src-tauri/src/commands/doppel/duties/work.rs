@@ -152,7 +152,8 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
         duty: &Duty,
     ) -> impl Future<Output = Result<Material, String>> + Send {
         let svc = self.app.state::<DoppelService>().inner().clone();
-        gather(svc, slug.to_string(), root.to_path_buf(), duty.clone())
+        let cfg = super::super::understanding::config_of(&self.app, slug);
+        gather(svc, slug.to_string(), root.to_path_buf(), duty.clone(), cfg)
     }
 
     fn run(
@@ -189,9 +190,10 @@ async fn gather(
     slug: String,
     root: PathBuf,
     duty: Duty,
+    cfg: DoppelConfig,
 ) -> Result<Material, String> {
     match duty.kind {
-        DutyKind::Operate => super::operate::material(&svc, &slug, &duty),
+        DutyKind::Operate => super::operate::material(&svc, &slug, &duty, &cfg),
         DutyKind::Respond => super::respond::material(&root, &duty).await,
         DutyKind::Maintain => super::maintain::material(&root, &duty).await,
         DutyKind::Tidy => tokio::task::spawn_blocking(move || super::tidy::material(&root, &duty))

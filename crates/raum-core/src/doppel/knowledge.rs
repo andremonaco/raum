@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 
 mod targets;
 pub use targets::{
-    Converted, DEFAULT_TAIL, FIRST_WINDOW_MS, Fetch, LogLimits, LogProvider, LogTarget,
-    MAX_LOG_TARGETS, TargetOrigin,
+    AzureShape, Converted, DEFAULT_TAIL, EXCEPTION_ROWS, FAILING_AFTER, FIRST_WINDOW_MS, Fetch,
+    LogLimits, LogProvider, LogTarget, MAX_AZURE_HOURS, MAX_AZURE_WINDOW_MS, MAX_LOG_TARGETS,
+    NO_WORKSPACE_ID, REQUEST_ROWS, TargetOrigin, WORKSPACE_NOT_FOUND, check_lookup, failure_reason,
+    is_guid, log_read_argv, log_target_label, workspace_id_of, workspace_lookup,
 };
 
 use super::hydrate::Hydration;
@@ -378,9 +380,16 @@ pub fn is_log_read(argv: &[String]) -> bool {
         // `gcloud app logs …`, `az monitor log-analytics …`, `az webapp log …`.
         "aws" => first == "logs",
         "gcloud" => words.iter().any(|w| matches!(*w, "logging" | "logs")),
-        "az" => words
-            .iter()
-            .any(|w| matches!(*w, "log" | "logs" | "log-analytics")),
+        // `az monitor app-insights query|events …` reads telemetry, and
+        // `az monitor activity-log …` the subscription's own log.
+        "az" => {
+            words
+                .iter()
+                .any(|w| matches!(*w, "log" | "logs" | "log-analytics" | "activity-log"))
+                || words
+                    .windows(2)
+                    .any(|w| w[0] == "app-insights" && matches!(w[1], "query" | "events"))
+        }
         _ => {
             first == "logs"
                 || first.starts_with("logs:")
@@ -832,8 +841,11 @@ pub fn validate_probe(command: &str) -> Result<Vec<String>, String> {
             .filter(|at| !writes && words.len() - at <= 2)
             .map(|at| at + 1),
         // `az <groups…> list|show`: az takes no positional arguments.
+        // `az monitor app-insights events show` prints telemetry (messages,
+        // custom dimensions): text from outside, never a probe's output.
         "az" => verb_at(&["list", "show"])
             .filter(|at| !writes && at + 1 == words.len())
+            .filter(|_| !words.windows(2).any(|w| w == ["app-insights", "events"]))
             .map(|at| at + 1),
         _ => verbs
             .iter()

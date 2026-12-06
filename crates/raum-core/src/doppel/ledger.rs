@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::effects::VerdictKind;
-use super::knowledge::{ProbeStatus, TargetOrigin, is_log_read, validate_probe};
+use super::knowledge::{ProbeStatus, TargetOrigin, log_read_argv};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
     FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Refusal, Reported, Response,
@@ -66,7 +66,7 @@ pub struct LedgerLimits<'a> {
     pub log_targets: LogTargetRoute,
 }
 
-/// Where a `probe` op that reads log lines ([`is_log_read`]) goes.
+/// Where a `probe` op that reads log lines ([`log_read_argv`]) goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogTargetRoute {
     /// Refused: a background look never creates a target.
@@ -358,12 +358,9 @@ impl Ledger {
                 "probe" if !self.understanding.ready() => Err(Refusal::NotHere),
                 // A log read is never a probe: from a chat turn it is a
                 // log target proposal, from anything else it is refused.
-                "probe"
-                    if validate_probe(op.prompt.as_deref().unwrap_or_default())
-                        .is_ok_and(|argv| is_log_read(&argv)) =>
-                {
-                    let argv = validate_probe(op.prompt.as_deref().unwrap_or_default())
-                        .unwrap_or_default();
+                "probe" if log_read_argv(op.prompt.as_deref().unwrap_or_default()).is_some() => {
+                    let argv =
+                        log_read_argv(op.prompt.as_deref().unwrap_or_default()).unwrap_or_default();
                     match limits.log_targets {
                         LogTargetRoute::Chat => {
                             let proposed = self.knowledge.propose_log_target(
