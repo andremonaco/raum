@@ -76,8 +76,13 @@ final class ChromeAccessibilityTests: XCTestCase {
         )
         for (name, button) in controls {
             XCTAssertEqual(button.accessibilityRole(), .button, name)
-            XCTAssertEqual(button.toolTip, name, "every header control has its tooltip")
+            if button.tipPalette != nil {
+                XCTAssertNil(button.toolTip, "\(name): the grid's own tip instead")
+            } else {
+                XCTAssertEqual(button.toolTip, name, "every header control has its tooltip")
+            }
         }
+        XCTAssertNotNil(try XCTUnwrap(controls["Copy session reference"]).tipPalette)
         // A pane that is not reviewable has no review or link button for VoiceOver.
         XCTAssertNil(try buttons("a")["Review this session"])
         XCTAssertNil(try buttons("a")["Copy session reference"])

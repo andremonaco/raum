@@ -300,8 +300,10 @@ public func raum_grid_search(_ sessionId: UnsafePointer<CChar>?, _ query: Unsafe
 /// "select-all", "clear", "scroll-to-bottom" or "scroll-to-top"; and the
 /// keyboard hand-off "focus" (that terminal takes the keyboard, if shown) and
 /// "blur" (a grid terminal gives it to the webview); and "rename" (the tab
-/// showing the session edits its label in place, contract 9). Anything else,
-/// or a session without a terminal, does nothing. Any thread.
+/// showing the session edits its label in place, contract 9); and
+/// "reference-copied" (a tip flashes under the link button of the pane
+/// showing the session). Anything else, or a session without a
+/// terminal, does nothing. Any thread.
 @_cdecl("raum_grid_perform")
 public func raum_grid_perform(_ sessionId: UnsafePointer<CChar>?, _ action: UnsafePointer<CChar>?) {
     guard let sessionId, let action else { return }

@@ -3456,6 +3456,7 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         return match ? doppelAttribution(match.item) : undefined;
       },
       sessionUsage: (sessionId) => paneUsage(usageReport(), sessionId),
+      suggestedCommands: (sessionId, kind) => gridCommands(sessionId, kind),
       // The entrance only where the web plays one (not under reduced motion).
       entering: theme().motion.enter ? enteringPaneIds() : undefined,
     });

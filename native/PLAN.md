@@ -603,8 +603,22 @@ Clarifications (native-drag), additive:
   `pane-reference`'s.
 - Link button glyph: a chain link in the same 12 × 12 box, stroke 1.6, round
   caps and joins: `M4.5 8.5H3.5A2.5 2.5 0 0 1 3.5 3.5H4.5`, its mirror
-  `M7.5 3.5H8.5A2.5 2.5 0 0 1 8.5 8.5H7.5` and `M4 6H8`. Tooltip: "Copy
-  session reference".
+  `M7.5 3.5H8.5A2.5 2.5 0 0 1 8.5 8.5H7.5` and `M4 6H8`. Hovering it
+  shows "Copy session reference" in the grid's own tip after the readouts'
+  0.3 s delay (no system tooltip); a press puts that tip away.
+- A copy confirms on the button, not with a toast: once the backend has
+  written the clipboard the web calls `raum_grid_perform(sessionId,
+  "reference-copied")` (from the button and from the web menus alike), and
+  a tip flashes under the link button of a pane whose active tab shows
+  that session for 1.5 s: the grid's own tooltip chip (as the usage
+  indicators'), a copied-clipboard glyph 11 px before the text "Session
+  link": a board `M7.8 2.6H8.8…9.8 3.6V10.2…8.8 11.2H3.2…2.2 10.2V3.6…3.2
+  2.6H4.2` (r1 corners, open at the top), a check `M4.3 7.2L5.6 8.5L7.8 6.1`
+  (same stroke) and a filled clip `4.2,0.8 3.6×2.8` r0.8 standing above the
+  board. A stroked clip ran into the board's top and read as a notepad. The button itself does not change.
+  VoiceOver hears "Session link copied". Another copy meanwhile starts the
+  time over; the button hiding or another tab becoming active ends it at
+  once. A hidden button shows nothing.
 - Keep-alive: while a landing stays engaged (the user holds the pane still on
   it), the grid sends the identical `drag-hover` again every 2 s, so the
   web's 5 s idle clear never drops a preview that is still held. The web
@@ -1147,7 +1161,8 @@ C ABI (Rust → Swift), added to `libRaumTerm.dylib`:
 // -1 = previous (newer). Results come back as a `search-result` event.
 void raum_grid_search(const char *session_id, const char *query, int direction);
 // Run an action on one terminal: "copy", "paste", "select-all", "clear",
-// "scroll-to-bottom", "scroll-to-top".
+// "scroll-to-bottom", "scroll-to-top". (Later waves add "focus", "blur",
+// "rename" and "reference-copied".)
 void raum_grid_perform(const char *session_id, const char *action);
 ```
 

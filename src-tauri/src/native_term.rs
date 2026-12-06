@@ -2343,9 +2343,11 @@ pub fn native_grid_destroy() {
 /// What [`native_grid_perform`] accepts: contract 7's six, the keyboard
 /// hand-off shell-native added to it (`focus`: that terminal becomes first
 /// responder if shown; `blur`: a grid terminal that is first responder gives
-/// it back to the webview), and `rename`: the tab showing the session opens
-/// the native in-place label editor (contract 9, Swift).
-const PERFORM_ACTIONS: [&str; 9] = [
+/// it back to the webview), `rename`: the tab showing the session opens
+/// the native in-place label editor (contract 9, Swift), and
+/// `reference-copied`: a tip flashes under the link button of the pane
+/// showing the session, confirming its copied session reference.
+const PERFORM_ACTIONS: [&str; 10] = [
     "copy",
     "paste",
     "select-all",
@@ -2355,6 +2357,7 @@ const PERFORM_ACTIONS: [&str; 9] = [
     "focus",
     "blur",
     "rename",
+    "reference-copied",
 ];
 
 /// `direction` of [`native_grid_search`] as the C ABI takes it.
@@ -2427,7 +2430,7 @@ pub fn native_grid_search(
 
 /// Run `action` on one native terminal (contract 7, `raum_grid_perform`):
 /// `copy`, `paste`, `select-all`, `clear`, `scroll-to-bottom`,
-/// `scroll-to-top`, `focus`, `blur` or `rename`. Errors as
+/// `scroll-to-top`, `focus`, `blur`, `rename` or `reference-copied`. Errors as
 /// [`native_grid_search`]'s.
 #[tauri::command]
 pub fn native_grid_perform(session_id: String, action: String) -> Result<(), String> {

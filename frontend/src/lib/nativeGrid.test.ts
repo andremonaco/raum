@@ -2328,6 +2328,17 @@ describe("native terminals (contract 7)", () => {
         ["session_reference_copy", { sessionId: AGENT }],
         ["session_reference_copy", { sessionId: AGENT }],
       ]);
+      // Each copy is confirmed on the button itself.
+      expect(
+        grid.calls.filter(
+          ([command, args]) =>
+            command === "native_grid_perform" &&
+            (args as { action?: string }).action === "reference-copied",
+        ),
+      ).toEqual([
+        ["native_grid_perform", { sessionId: AGENT, action: "reference-copied" }],
+        ["native_grid_perform", { sessionId: AGENT, action: "reference-copied" }],
+      ]);
     } finally {
       grid.dispose();
     }

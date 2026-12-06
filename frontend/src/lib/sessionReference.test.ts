@@ -21,13 +21,27 @@ describe("copySessionReference", () => {
     toastError.mockReset();
   });
 
-  it("has the backend put the reference on the clipboard", async () => {
+  it("has the backend put the reference on the clipboard, confirmed on the link button", async () => {
     invoke.mockResolvedValue(undefined);
 
     await expect(copySessionReference("raum-codex-1")).resolves.toBe(true);
 
-    expect(invoke).toHaveBeenCalledWith("session_reference_copy", { sessionId: "raum-codex-1" });
-    expect(toastSuccess).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls).toEqual([
+      ["session_reference_copy", { sessionId: "raum-codex-1" }],
+      ["native_grid_perform", { sessionId: "raum-codex-1", action: "reference-copied" }],
+    ]);
+    // The button's check is the confirmation, not a toast.
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("still reports the copy when the grid does not draw the session", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "native_grid_perform") throw "not-native: session raum-codex-1";
+    });
+
+    await expect(copySessionReference("raum-codex-1")).resolves.toBe(true);
+
     expect(toastError).not.toHaveBeenCalled();
   });
 
@@ -38,7 +52,7 @@ describe("copySessionReference", () => {
 
     await expect(copySessionReference("raum-codex-1")).resolves.toBe(false);
 
-    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalledWith("native_grid_perform", expect.anything());
     expect(toastError).toHaveBeenCalledWith(
       "Could not copy session reference",
       expect.objectContaining({ description: expect.stringContaining("turn to finish") }),

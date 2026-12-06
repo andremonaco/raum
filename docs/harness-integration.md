@@ -278,10 +278,11 @@ conversation — across harnesses.
 
 **Copy.** Click the link button in a harness pane's header, next to the
 review button, or right-click the pane (or its tab) → **Copy Session
-Reference**. The clipboard gets one line:
+Reference**. A "Session link" tip flashes under the link button when the
+copy went through. The clipboard gets the bare reference:
 
 ```
-raum://codex/01a230b6-… (Codex session in raum — read it with `raum session show raum://codex/01a230b6-…`, message it with `raum session send raum://codex/01a230b6-… "<text>"`)
+raum://codex/01a230b6-…
 ```
 
 The reference is built on the harness's own session id (`<harness>` is
@@ -292,7 +293,7 @@ id when the first turn finishes.
 
 **Paste.** Paste the line into any other harness pane. The agent resolves it
 with the headless `raum session` CLI (the `raum` skill installed into each
-harness teaches it; the line itself spells the commands out as a fallback):
+harness teaches it):
 
 | Command | What it does |
 | --- | --- |

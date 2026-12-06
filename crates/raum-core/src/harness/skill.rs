@@ -49,9 +49,8 @@ raum://<harness>/<session-id>      # harness: claude-code | codex | opencode
 ```
 
 The user copies one with the link button in a pane's header (or "Copy Session
-Reference" in its menu) and pastes it into your prompt, usually as a whole line
-that also spells out the commands below. Treat it as "this is the other chat I
-mean".
+Reference" in its menu) and pastes it into your prompt, the bare reference and
+nothing else. Treat it as "this is the other chat I mean".
 
 References work the same whatever harness either side runs on: from Claude
 Code, Codex or OpenCode you read and message a session of any of the three with
