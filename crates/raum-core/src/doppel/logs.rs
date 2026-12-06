@@ -1097,7 +1097,7 @@ fn clip_chars(text: &str, max: usize) -> &str {
 }
 
 /// Eight hex characters of `text`'s SHA-256.
-fn sha8(text: &str) -> String {
+pub(crate) fn sha8(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .take(4)

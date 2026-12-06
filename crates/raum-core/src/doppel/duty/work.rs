@@ -494,6 +494,8 @@ pub enum Material {
     /// maintain: the failing checks counted, the package's use, and after
     /// the run the line counts of the files the answer names.
     Update(Box<maintain::UpdateMaterial>),
+    /// tidy: raum's excerpt of each finding, and which findings are listed.
+    Tidy(Box<tidy::TidyMaterial>),
 }
 
 impl Material {
@@ -503,7 +505,7 @@ impl Material {
     pub fn paths_to_confirm(&self, answer: &Value) -> Vec<String> {
         match self {
             Self::Update(_) => maintain::named_paths(answer),
-            Self::None | Self::Issue(_) => Vec::new(),
+            Self::None | Self::Issue(_) | Self::Tidy(_) => Vec::new(),
         }
     }
 
@@ -530,6 +532,8 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
             Some(maintain::job(duty, this_run, update))
         }
         (DutyKind::Maintain, _) => None,
+        (DutyKind::Tidy, Material::Tidy(tidy)) => Some(tidy::job(duty, this_run, tidy)),
+        (DutyKind::Tidy, _) => None,
         _ => Some(general_job(duty, this_run)),
     }
 }
@@ -574,6 +578,10 @@ pub fn apply_answer(
             return maintain::apply_answer(duty, answer, update, now_ms);
         }
         (DutyKind::Maintain, _) => return Err("the step was shown no update".to_string()),
+        (DutyKind::Tidy, Material::Tidy(tidy)) => {
+            return tidy::apply_answer(duty, answer, tidy, now_ms);
+        }
+        (DutyKind::Tidy, _) => return Err("the step was shown no findings".to_string()),
         _ => {}
     }
     let summary = answer
@@ -651,7 +659,8 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
     match duty.kind {
         DutyKind::Respond => respond::actions(duty),
         DutyKind::Maintain => maintain::actions(duty),
-        DutyKind::Tidy | DutyKind::Evolve => vec![ACTION_DROP],
+        DutyKind::Tidy => tidy::actions(duty),
+        DutyKind::Evolve => vec![ACTION_DROP],
         DutyKind::Operate
         | DutyKind::Verify
         | DutyKind::Condition
@@ -789,6 +798,8 @@ pub struct WorkMemory {
     pub tidy_kept: BTreeMap<String, u64>,
     /// When doppel first saw the project, for the first tidy pass.
     pub tidy_first_seen_ms: u64,
+    /// When the last tidy pass was due; the next is counted from it.
+    pub tidy_last_ms: u64,
     /// When an exploration was last offered.
     pub evolve_last_offer_ms: u64,
 }

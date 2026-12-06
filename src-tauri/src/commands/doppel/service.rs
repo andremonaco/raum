@@ -4878,7 +4878,7 @@ fn unlearned_notice(rule: &raum_core::doppel::Rule, now: u64) -> ThreadMessage {
 
 /// Directories searched for manifests: the root, its immediate children, and
 /// the children of the usual monorepo folders.
-fn manifest_dirs(root: &Path) -> Vec<(PathBuf, String)> {
+pub(super) fn manifest_dirs(root: &Path) -> Vec<(PathBuf, String)> {
     const SKIP: &[&str] = &[
         "node_modules",
         "target",

@@ -354,7 +354,7 @@ pub(super) fn after_fix_answer<E: StepEnv>(
 
 // ---- the developer's clicks ----------------------------------------------------
 
-fn root_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> Option<PathBuf> {
+pub(super) fn root_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> Option<PathBuf> {
     let state = app.state::<AppHandleState>();
     let store = state.config_store.lock().ok()?;
     store.read_project(slug).ok().flatten().map(|p| p.root_path)

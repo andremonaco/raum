@@ -27,19 +27,19 @@ mod work_tests;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use raum_core::config::{Autonomy, DoppelConfig};
+use raum_core::config::{Autonomy, DoppelConfig, TrackedSession};
 use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
 use raum_core::doppel::duty::{Tell, budget_frees_at};
 use raum_core::doppel::{
     DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES,
-    WATCH_OPERATIONS, WATCH_SECURITY_ALERTS,
+    WATCH_OPERATIONS, WATCH_SECURITY_ALERTS, WATCH_TIDY,
 };
 use raum_core::store::StoreError;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tracing::warn;
 
-use super::service::{DoppelService, now_ms, spends_since, watch_skipped};
+use super::service::{DoppelService, now_ms, project_session_working, spends_since, watch_skipped};
 use super::watch::WatchReport;
 use crate::state::AppHandleState;
 
@@ -50,14 +50,37 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// `probes`: each probe that ran this beat and its exit code.
 pub(super) async fn after_beat<R: Runtime>(
     svc: &DoppelService,
-    _app: &AppHandle<R>,
+    app: &AppHandle<R>,
     slug: &str,
     root: &Path,
     cfg: &DoppelConfig,
     report: &WatchReport,
     probes: &[(String, Option<i32>)],
 ) {
-    follow(svc, slug, root, cfg, report, probes, now_ms()).await;
+    let now = now_ms();
+    follow(svc, slug, root, cfg, report, probes, now).await;
+    // tidy collects only while no session of the project is working.
+    let (sessions, working) = {
+        let state = app.state::<AppHandleState>();
+        let sessions: Vec<TrackedSession> = state
+            .config_store
+            .lock()
+            .ok()
+            .and_then(|store| store.read_sessions().ok())
+            .map(|s| s.sessions)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.project_slug.as_deref() == Some(slug))
+            .collect();
+        let agents = state
+            .agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let working = project_session_working(&sessions, slug, |id| agents.state_for(id));
+        (sessions, working)
+    };
+    let muted = switched_off(&svc.ledger(slug), cfg, WATCH_TIDY);
+    tidy::sync(svc, slug, root, muted, &sessions, working, now);
 }
 
 /// [`after_beat`] at `now`, without the app handle.
@@ -123,7 +146,7 @@ async fn follow(
         )
         .await,
     );
-    for sync in [operate::sync, tidy::sync, evolve::sync] {
+    for sync in [operate::sync, evolve::sync] {
         tells.extend(sync(slug, report, now));
     }
     decision::settle_from_items(store, slug, &ledger);

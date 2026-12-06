@@ -185,6 +185,9 @@ async fn gather(root: PathBuf, duty: Duty) -> Result<Material, String> {
     match duty.kind {
         DutyKind::Respond => super::respond::material(&root, &duty).await,
         DutyKind::Maintain => super::maintain::material(&root, &duty).await,
+        DutyKind::Tidy => tokio::task::spawn_blocking(move || super::tidy::material(&root, &duty))
+            .await
+            .map_err(|e| e.to_string()),
         _ => Ok(Material::None),
     }
 }
@@ -535,6 +538,9 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     for tell in &tells {
         svc.post_tell(slug, tell);
     }
+    if let Some(after) = after.as_ref().filter(|d| d.kind == DutyKind::Tidy) {
+        super::tidy::after_answer(svc, slug, after);
+    }
     if let Some(after) = after.filter(|d| d.kind == DutyKind::Maintain && maintain::wants_fix(d)) {
         let backing_off = svc.backing_off(&cfg, Some(harness));
         super::maintain::after_fix_answer(svc, env, slug, &after, &material, &cfg, backing_off);
@@ -587,11 +593,13 @@ pub(in super::super) async fn act<R: Runtime>(
     slug: &str,
     duty_id: &str,
     action: &str,
+    arg: Option<&str>,
 ) -> Result<String, String> {
     let duty = check_act(svc.store(), slug, duty_id, action)?;
     match duty.kind {
         DutyKind::Respond => super::respond::act(app, svc, slug, &duty, action).await,
         DutyKind::Maintain => super::maintain::act(app, svc, slug, &duty, action).await,
+        DutyKind::Tidy => super::tidy::act(app, svc, slug, &duty, action, arg).await,
         _ => Err(duty.settle_refusal().to_string()),
     }
 }

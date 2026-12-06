@@ -777,6 +777,18 @@ pub(super) async fn run_bounded_raw(
     timeout: Duration,
     cap: usize,
 ) -> Result<(Option<i32>, String, bool), String> {
+    run_bounded_raw_env(root, argv, &[], timeout, cap).await
+}
+
+/// [`run_bounded_raw`] with variables the program needs besides
+/// [`AZ_ENV`] (`GOFLAGS` for a Go tool that must not touch the module).
+pub(super) async fn run_bounded_raw_env(
+    root: &Path,
+    argv: &[String],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Option<i32>, String, bool), String> {
     use super::process::{GroupKill, in_own_group, read_capped};
 
     let Some((program, args)) = argv.split_first() else {
@@ -784,6 +796,7 @@ pub(super) async fn run_bounded_raw(
     };
     let resolved = which::which(program).map_err(|_| format!("`{program}` is not installed"))?;
     let mut cmd = readonly_command(&resolved, program, args, root);
+    cmd.envs(env.iter().copied());
     let mut child = match in_own_group(&mut cmd).spawn() {
         Ok(child) => child,
         Err(e) => return Ok((None, format!("could not run: {e}"), false)),

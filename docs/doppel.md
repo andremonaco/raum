@@ -870,7 +870,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
 | `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
-| `tidy`            | build   | A tidy pass over what the project's own tools find (not yet) | the project's tools and git, when a pass is due |
+| `tidy`            | build   | A tidy pass: merged branches, old worktrees, your own forgotten TODOs, and what the project's dead-code tools find (see below) | git, `gh pr list`, `cargo-machete`, the project's own `tsc`, `vulture`, `staticcheck`, when a pass is due |
 | `logs`            | operate | New errors in the logs you let doppel read (not yet)      | the log targets you allowed |
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
@@ -918,6 +918,35 @@ pull request gets a new head or is replaced by a newer one (it looks
 again), when it is merged (done, or waiting for GitHub to close the
 alert), when it is closed, and when the alert is fixed or dismissed (with
 GitHub's reason). An alert with no fixed version yet waits for one.
+
+**A tidy pass.** Every 14 days while you work on a project, every 30 days
+while it is deployed or someone relies on it, and never while it is parked,
+doppel looks at what has piled up. The first pass comes a week after it
+first saw the project, once it has studied it. Code does the finding, while
+no session of the project is working: local branches that are merged
+(also squash-merged, but only when the branch still points at the merged
+pull request's head), worktrees that are merged or gone, clean, unused by
+any raum session for a week and two weeks past their last commit, your own
+TODO, FIXME, XXX and HACK comments written 30 to 180 days ago (at most 20,
+the oldest first), and what the project's own tools report: unused Rust
+dependencies (`cargo-machete`), unused TypeScript code (the project's own
+`node_modules/.bin/tsc`), unused Python code (`vulture`) and unused Go code
+(`staticcheck`). It installs nothing, builds nothing and runs no project
+script; a tool that is not there is named in the pass's line as not
+checked ("not checked: Python (no vulture)"). A cheap run with no tools
+then judges the code findings, at most 40, from excerpts raum read
+(never a credential file): remove, keep or unsure, each one exactly once,
+and groups what can go into at most three small cleanups. Branches and
+worktrees are never shown to it. What it says to keep is not shown again
+for half a year. The pass says what it found in one line ("Tidy pass: 2
+cleanups ready: …. 4 merged branches and 1 old worktree can go. Checked
+cargo machete, tsc, git."). Its ⋯ menu offers Clean up (a card whose
+prompt lists only what was judged to go; it starts on your click), Delete
+merged branches, Show findings and Not needed. Deleting branches checks
+each one again first: a branch that is checked out, or that moved since it
+was merged, is kept and the line says why. Old worktrees are only listed;
+remove them in raum's worktree dialog. Switching the `tidy` watch off drops
+the pass.
 
 Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.

@@ -256,7 +256,7 @@ pub(super) async fn material(root: &Path, duty: &Duty) -> Result<Material, Strin
 
 /// A file of the project as text: inside the root, not a credential file,
 /// not too big.
-fn read_file(root: &Path, rel: &str) -> Option<String> {
+pub(super) fn read_file(root: &Path, rel: &str) -> Option<String> {
     let rel_path = Path::new(rel);
     if is_secret_path(rel_path)
         || !rel_path

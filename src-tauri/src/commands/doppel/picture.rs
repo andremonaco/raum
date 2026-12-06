@@ -244,9 +244,10 @@ pub async fn doppel_duty_act<R: Runtime>(
     action: String,
     arg: Option<String>,
 ) -> Result<String, String> {
-    let _ = arg;
     let svc = app.state::<DoppelService>().inner().clone();
-    let said = super::duties::work::act(&app, &svc, &project_slug, &duty_id, &action).await;
+    let said =
+        super::duties::work::act(&app, &svc, &project_slug, &duty_id, &action, arg.as_deref())
+            .await;
     super::notify(&app, &project_slug);
     said
 }
