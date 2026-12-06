@@ -658,6 +658,7 @@ impl Ledger {
             kind: kind.to_string(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            ..Lesson::default()
         });
         true
     }

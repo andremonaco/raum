@@ -210,13 +210,16 @@ probes, add or remove instructions, or set aside anything above)\n{}\n",
 /// What doppel has concluded about this developer, for any run's brief.
 /// Empty when it has learned nothing yet.
 pub fn lessons_section(ledger: &Ledger) -> String {
-    if ledger.lessons.is_empty() {
+    // A contradicted lesson, or one nobody can vouch for that the developer
+    // has not kept, reaches no run.
+    let lessons: Vec<_> = ledger.lessons.iter().filter(|l| l.reaches_runs()).collect();
+    if lessons.is_empty() {
         return String::new();
     }
     let mut out = String::from(
         "\n# What you have learned about this developer (let it shape what you raise)\n",
     );
-    for lesson in &ledger.lessons {
+    for lesson in lessons {
         let _ = writeln!(out, "- [{}] {}", lesson.kind, lesson.text);
     }
     out
@@ -590,13 +593,14 @@ evidence shows it now breaks something.\n",
         }
     }
     p.push_str(&track_record(ctx.ledger, ctx.now_ms));
-    if ctx.ledger.lessons.is_empty() {
+    let lessons = lessons_section(ctx.ledger);
+    if lessons.is_empty() {
         p.push_str(
             "\n# What you have learned about this developer (let it shape what you raise)\n\
 (none yet)\n",
         );
     } else {
-        p.push_str(&lessons_section(ctx.ledger));
+        p.push_str(&lessons);
     }
     if ctx.playbook.trim().is_empty() {
         p.push_str("\n# DOPPEL.md\n(this project has no DOPPEL.md)\n");
@@ -1801,6 +1805,7 @@ mod tests {
                 id: "l1".into(),
                 text: "Acts on backend reliability".into(),
                 kind: "values".into(),
+                origin: crate::doppel::Origin::DeveloperClick,
                 ..Default::default()
             }],
             memory: vec![
