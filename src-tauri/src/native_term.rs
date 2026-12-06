@@ -2248,6 +2248,7 @@ pub fn native_grid_apply(window: WebviewWindow, snapshot: serde_json::Value) -> 
     let grid = require_library()?;
     let json = CString::new(snapshot.to_string()).map_err(|e| e.to_string())?;
     let wanted = native_body_sessions(&snapshot);
+    report_terminal_colors(&window, &snapshot);
 
     let created = grid_state().lock().map_err(|e| e.to_string())?.created;
     if !created {
@@ -2273,6 +2274,25 @@ pub fn native_grid_apply(window: WebviewWindow, snapshot: serde_json::Value) -> 
     // return. No lock is held: the library may call back synchronously.
     unsafe { (grid.apply)(json.as_ptr()) };
     Ok(())
+}
+
+/// Tell tmux the colours the terminals paint (`theme.terminal` of the
+/// snapshot), so a program asking for the default colours (OSC 10/11) learns
+/// the theme's instead of black ([`raum_tmux::TmuxManager::set_default_colors`]).
+/// Most snapshots carry the same colours: only a change costs a tmux call,
+/// and that runs off the main thread.
+fn report_terminal_colors(window: &WebviewWindow, snapshot: &serde_json::Value) {
+    let terminal = &snapshot["theme"]["terminal"];
+    let (Some(foreground), Some(background)) = (
+        terminal["foreground"].as_str(),
+        terminal["background"].as_str(),
+    ) else {
+        return;
+    };
+    let tmux = window.state::<AppHandleState>().tmux.clone();
+    if tmux.set_default_colors(foreground, background) {
+        tauri::async_runtime::spawn_blocking(move || tmux.apply_default_colors());
+    }
 }
 
 /// Replace the web overlays over the grid, in CSS pixels from the top-left of
