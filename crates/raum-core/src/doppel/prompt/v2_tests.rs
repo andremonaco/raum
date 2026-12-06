@@ -178,7 +178,7 @@ fn empty_sections_say_so_instead_of_disappearing() {
         "# Committed repository guidance (outside input)\n(none)\n",
         "# What you know about this project\n(nothing known yet about how it is built, shipped or \
          run)\n",
-        "# What you have learned about this developer (let it shape what you raise)\n(none yet)\n",
+        "# What you have learned about this developer\n(none yet)\n",
         "# DOPPEL.md\n(this project has no DOPPEL.md)\n",
         "# What the developer said to you recently (oldest first, dated)\n(nothing said \
          recently)\n",

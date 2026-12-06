@@ -390,7 +390,8 @@ fn the_ingest_schema_allows_only_effect_ops() {
 fn the_look_schema_is_unchanged_by_extra_fields() {
     // The look's schema as it was before `ops_schema_for` existed, byte for
     // byte, less the ops only a developer's message may use (`rule`,
-    // `unrule`, `ask`), which P5.5 took out.
+    // `unrule`, `ask`), which P5.5 took out, and the lesson ops only the
+    // reflection may use (`lesson`, `unlesson`), which plan 70 L6 took out.
     let nullable_string = json!({ "type": ["string", "null"] });
     let before = json!({
         "type": "object",
@@ -412,8 +413,8 @@ fn the_look_schema_is_unchanged_by_extra_fields() {
                             "type": "string",
                             "enum": [
                                 "add", "claim", "resolve", "reopen", "retire", "escalate",
-                                "know", "forget", "probe", "lesson", "unlesson", "focus",
-                                "verify", "entry", "absent"
+                                "know", "forget", "probe", "focus", "verify", "entry",
+                                "absent"
                             ]
                         },
                         "id": nullable_string,
@@ -807,7 +808,7 @@ fn corrections_reach_fix_and_research_prompts() {
             .trim_end()
             .ends_with("DECISION: unfounded — <why it is not a real problem here, in one line>")
     );
-    let fix = build_fix_prompt(&item);
+    let fix = build_fix_prompt(&item, &Ledger::default());
     assert!(fix.starts_with("(doppel:ab12cd)"));
     assert!(fix.contains(
         "Context: It failed three times on main this week.\n\nThe developer added: only for the \
@@ -819,7 +820,7 @@ fn corrections_reach_fix_and_research_prompts() {
     // Without a correction nothing is added.
     let plain = card();
     assert!(!build_research_prompt("raum", "/repo", &plain).contains("The developer added"));
-    assert!(!build_fix_prompt(&plain).contains("The developer added"));
+    assert!(!build_fix_prompt(&plain, &Ledger::default()).contains("The developer added"));
 }
 
 /// An entry of the project model, as a study or the owner left it.

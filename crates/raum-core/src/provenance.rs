@@ -335,11 +335,14 @@ mod tests {
     }
 
     fn launch() -> String {
-        build_fix_prompt(&DoppelItem {
-            id: "ab12cd".into(),
-            title: "Add a test for the parser".into(),
-            ..DoppelItem::default()
-        })
+        build_fix_prompt(
+            &DoppelItem {
+                id: "ab12cd".into(),
+                title: "Add a test for the parser".into(),
+                ..DoppelItem::default()
+            },
+            &crate::doppel::Ledger::default(),
+        )
     }
 
     #[test]

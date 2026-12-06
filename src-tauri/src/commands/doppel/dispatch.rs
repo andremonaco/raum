@@ -119,8 +119,8 @@ enum FixError {
 
 /// The exact text a fix session is started with — the one source for
 /// `doppel_fix_prompt` and [`dispatch_fix`].
-pub fn fix_prompt(item: &DoppelItem) -> String {
-    build_fix_prompt(item)
+pub fn fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
+    build_fix_prompt(item, ledger)
 }
 
 /// Everything needed to start a fix for one item, decided before anything
@@ -160,7 +160,7 @@ pub(super) fn plan_fix(
         .ok_or("item is not open")?;
     Ok(FixJob {
         branch: attempt_branch(item, now_ms),
-        prompt: fix_prompt(item),
+        prompt: fix_prompt(item, ledger),
         harness: harness.ok_or("no harness installed")?,
         model: cfg.strong.model_override(),
     })
@@ -739,7 +739,7 @@ fn prompt_for(ledger: &Ledger, id: &str) -> Result<String, String> {
         .items
         .iter()
         .find(|i| i.id == id)
-        .map(fix_prompt)
+        .map(|item| fix_prompt(item, ledger))
         .ok_or_else(|| "no such item".to_string())
 }
 
@@ -1121,7 +1121,7 @@ mod tests {
         // brief a session of doppel's own would have started with.
         let it = item("aa0001", "Bump lodash");
         let l = ledger(vec![it.clone()]);
-        assert_eq!(prompt_for(&l, "aa0001").unwrap(), fix_prompt(&it));
+        assert_eq!(prompt_for(&l, "aa0001").unwrap(), fix_prompt(&it, &l));
         assert!(
             prompt_for(&l, "aa0001")
                 .unwrap()

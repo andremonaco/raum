@@ -45,6 +45,11 @@
 //! inputs the arm's schema asked about. `A3` is also the merged state of
 //! both lines with lane 2 at P6.8 (its P6.4 to P6.8 change no rendered
 //! case), and `INGEST_ARM` stays `P6.3` for both.
+//!
+//! `L6` (plan 70) renders the lessons section's new heading, grouping and
+//! the track record's new wording; no case has lessons or an acted report,
+//! so only the heading differs from `A3` (and, with the prompt bounded, one
+//! clipped line in the big journal case). The ingest prompt is unchanged.
 
 mod score;
 

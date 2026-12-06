@@ -668,10 +668,13 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   them was shown to that run; until three of them agree, in at least two
   sessions, it is not confirmed yet. Lessons about how you want work done
   come only from your own words. How you handle cards only changes what
-  doppel interrupts you for. Lessons are shown to later runs (looks,
-  research scouts, ideas, investigations) and to you under *What it has
-  learned about you*, where each can be forgotten; a reflection says
-  nothing in the chat. A lesson switches nothing off; it shifts what doppel
+  doppel interrupts you for. At most ten lessons are shown to later runs
+  (looks, research scouts, ideas, investigations), confirmed ones first,
+  grouped by where they come from, with the ones not confirmed yet marked
+  as such. A session that fixes something gets only the lessons about how
+  you want work done that come from what you typed, or that you kept. You
+  see them under *What it has learned about you*, where each can be
+  forgotten; a reflection says nothing in the chat. A lesson switches nothing off; it shifts what doppel
   looks for. If you tell doppel to stop watching your sessions, it also
   stops learning from what you type. A reflection that fails is tried
   again a few hours later.
