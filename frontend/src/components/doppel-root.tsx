@@ -476,14 +476,16 @@ export const DoppelRoot: Component = () => {
       shownFor = since;
       const b = await fetchDoppelBriefing(null, since);
       // doppel did nothing at all (off, or nothing to watch): it has nothing
-      // to report, not even that all was quiet.
-      if (!b || (doppelBriefingQuiet(b) && b.looks === 0 && b.checked.length === 0)) return;
+      // to report, not even that all was quiet. That raum was closed is
+      // news, though: nothing was watched then.
+      const idle = b && doppelBriefingQuiet(b) && b.looks === 0 && b.checked.length === 0;
+      if (!b || (idle && b.closed.length === 0)) return;
       setDoppelBriefing(b);
       const reaction = doppelBriefingReaction(b);
       if (reaction) doppelReact(reaction);
       toast(() => <DoppelBriefingToast briefing={b} toastId={BRIEFING_TOAST_ID} />, {
         id: BRIEFING_TOAST_ID,
-        duration: doppelBriefingQuiet(b) ? QUIET_BRIEFING_MS : BRIEFING_MS,
+        duration: doppelBriefingQuiet(b) && b.closed.length === 0 ? QUIET_BRIEFING_MS : BRIEFING_MS,
         classNames: TOAST_CLASSES,
       });
     } finally {

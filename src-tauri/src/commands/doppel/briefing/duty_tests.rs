@@ -83,6 +83,7 @@ fn briefing_lists_settled_blocked_and_standing_duties() {
                 green, dropped, long_ago, blocked, failing, cleared, following,
             ],
         )],
+        &[],
         since,
         until,
     );
@@ -142,6 +143,7 @@ fn briefing_lists_developer_owned_since_window() {
             Ledger::default(),
             vec![new_question, old_question, agent],
         )],
+        &[],
         since,
         until,
     );
@@ -298,7 +300,7 @@ fn five_projects_one_afternoon() {
             )
         })
         .collect();
-    let b = briefing(&projects, start, NOW);
+    let b = briefing(&projects, &[], start, NOW);
     assert_eq!(b.duties.len(), 5, "{:?}", b.duties);
     for slug in slugs {
         let lines: Vec<&BriefDuty> = b.duties.iter().filter(|d| d.project_slug == slug).collect();

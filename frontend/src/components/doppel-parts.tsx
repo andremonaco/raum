@@ -256,6 +256,23 @@ export const DoppelBriefingView: Component<{
       class="space-y-1 text-[12px] leading-snug text-muted-foreground"
       data-testid="doppel-briefing"
     >
+      <Show when={lines().closed.length > 0}>
+        <div data-testid="doppel-briefing-closed">
+          <For each={lines().closed}>{(line) => <p class="text-foreground">{line}</p>}</For>
+          <ul>
+            <For each={p.compact ? lines().missed.slice(0, 2) : lines().missed}>
+              {(line) => (
+                <li class="truncate" title={line}>
+                  {line}
+                </li>
+              )}
+            </For>
+            <Show when={p.compact && lines().missed.length > 2}>
+              <li>and {lines().missed.length - 2} more</li>
+            </Show>
+          </ul>
+        </div>
+      </Show>
       <Show when={lines().handled}>
         {(line) => (
           <div data-testid="doppel-briefing-handled">

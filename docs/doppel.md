@@ -1717,6 +1717,21 @@ anything else:
   to its message for your next click. Anything else that was running is
   only noted.
 
+The next briefing starts with it, in projects where doppel is on:
+
+- "raum was closed from 22:10 to 08:05; nothing was watched then." When
+  raum stopped without quitting: "raum stopped at about 22:10 and started
+  again at 08:05; nothing was watched then."
+- What came due meanwhile, one line each, with where a check it owed you
+  stands now: "e2e on abc was due at 06:00 while raum was closed; done."
+  (or started, or waiting). Routines and a focus that ran out are listed
+  the same way.
+- "Not watched while closed in shop: CI and issues. Checked again at
+  08:06."
+
+Its one-line summary in the chat starts with how long raum was closed. A
+briefing is shown for this even when nothing else happened.
+
 ## Configuration
 
 **Settings → doppel** has the global switch, desktop notifications, the
