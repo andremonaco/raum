@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     Actor, Duty, DutyKind, DutyState, Evidence, EvidenceSource, GIVE_UP_MS,
     MAX_DUTY_STEPS_PER_BEAT, POLL_MS, Revision, Step, Tell, backoff_ms, decision, fix, tell,
-    verify,
+    verify, work,
 };
 use crate::doppel::model::Ledger;
 use crate::doppel::store::{DoppelStore, DutyFilter};
@@ -196,13 +196,14 @@ pub struct Seen {
 
 /// Whether the engine steps duties of this kind. Conditions are synced on
 /// their own (`condition::sync_conditions`), release recipes by their own
-/// read (`understanding::recipe::step_duty`); a kind this build does not
-/// know is never touched.
+/// read (`understanding::recipe::step_duty`), and the work kinds, whose syncs
+/// run after the engine and whose model step only the picker starts
+/// ([`super::work`]); a kind this build does not know is never touched.
 fn stepped(kind: DutyKind) -> bool {
     !matches!(
         kind,
         DutyKind::Condition | DutyKind::Recipe | DutyKind::Other
-    )
+    ) && work::spec(kind).is_none()
 }
 
 /// The live duties this beat steps, at most [`MAX_DUTY_STEPS_PER_BEAT`]:
@@ -257,7 +258,15 @@ pub fn reads(
         match duty.kind {
             DutyKind::Verify => verify::reads(&duty, &mut reads),
             DutyKind::Fix => fix::reads(&duty, ledger, &mut reads),
-            DutyKind::Decision | DutyKind::Condition | DutyKind::Recipe | DutyKind::Other => {}
+            DutyKind::Decision
+            | DutyKind::Condition
+            | DutyKind::Recipe
+            | DutyKind::Respond
+            | DutyKind::Maintain
+            | DutyKind::Tidy
+            | DutyKind::Evolve
+            | DutyKind::Operate
+            | DutyKind::Other => {}
         }
     }
     reads
@@ -275,9 +284,15 @@ pub fn pairs_to_check(store: &DoppelStore, slug: &str, seen: &Seen) -> Vec<(Stri
         .flat_map(|d| match d.kind {
             DutyKind::Verify => verify::pairs(d, &seen.ci, &receipts),
             DutyKind::Fix => fix::pairs(d, seen),
-            DutyKind::Condition | DutyKind::Decision | DutyKind::Recipe | DutyKind::Other => {
-                Vec::new()
-            }
+            DutyKind::Condition
+            | DutyKind::Decision
+            | DutyKind::Recipe
+            | DutyKind::Respond
+            | DutyKind::Maintain
+            | DutyKind::Tidy
+            | DutyKind::Evolve
+            | DutyKind::Operate
+            | DutyKind::Other => Vec::new(),
         })
         .collect();
     pairs.sort();
@@ -324,7 +339,14 @@ fn step_kind(
         DutyKind::Verify => verify::step(duty, ledger, seen, receipts),
         DutyKind::Fix => fix::step(duty, ledger, seen, held),
         DutyKind::Decision => decision::step(duty, ledger, seen),
-        DutyKind::Condition | DutyKind::Recipe | DutyKind::Other => Step::Stay,
+        DutyKind::Condition
+        | DutyKind::Recipe
+        | DutyKind::Respond
+        | DutyKind::Maintain
+        | DutyKind::Tidy
+        | DutyKind::Evolve
+        | DutyKind::Operate
+        | DutyKind::Other => Step::Stay,
     }
 }
 

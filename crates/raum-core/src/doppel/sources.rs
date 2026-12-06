@@ -37,8 +37,8 @@ use super::model::{Fact, Stage};
 use super::routines::Schedule;
 use super::{
     WATCH_AUDIT, WATCH_CI, WATCH_DEPENDABOT_PRS, WATCH_DEPENDENCIES, WATCH_DEPLOYMENTS,
-    WATCH_IDEAS, WATCH_ISSUES, WATCH_OPERATIONS, WATCH_PULL_REQUESTS, WATCH_SECURITY_ALERTS,
-    WATCH_SESSIONS,
+    WATCH_IDEAS, WATCH_ISSUES, WATCH_LOGS, WATCH_OPERATIONS, WATCH_PULL_REQUESTS,
+    WATCH_SECURITY_ALERTS, WATCH_SESSIONS, WATCH_TIDY,
 };
 use crate::config::{Autonomy, CustomWatch, DoppelConfig, DoppelRoutine, SourceOrigin};
 
@@ -185,6 +185,24 @@ pub const BUILTIN_SOURCES: &[BuiltinSource] = &[
     builtin(
         WATCH_OPERATIONS,
         "health checks",
+        Stage::Operate,
+        Feed::Internal,
+        false,
+        true,
+    ),
+    // Not polled on the heartbeat: the tidy pass collects its findings
+    // itself (`duty::tidy`), so it has no poller.
+    builtin(
+        WATCH_TIDY,
+        "tidying up",
+        Stage::Build,
+        Feed::Internal,
+        false,
+        false,
+    ),
+    builtin(
+        WATCH_LOGS,
+        "error counts from logs",
         Stage::Operate,
         Feed::Internal,
         false,

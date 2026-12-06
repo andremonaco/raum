@@ -37,6 +37,11 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use raum_core::config::{DependabotMerge, DoppelConfig, REVIEW_GATE_STATUS_CONTEXT};
+pub use raum_core::doppel::duty::maintain::Checks;
+use raum_core::doppel::duty::maintain::{
+    self, AlertRow, Bump, FailingCheck, UpdatePr, bump_of, parse_alerts,
+};
+use raum_core::doppel::duty::respond::{self, IssueRow};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::knowledge::redact_output;
 use raum_core::doppel::routines::parse_utc_offset;
@@ -60,23 +65,15 @@ const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// Individual facts per watch; the rest is folded into one summary line.
 const MAX_FACTS_PER_WATCH: usize = 8;
-/// Open issues asked for per beat.
-const ISSUES_LISTED: usize = 20;
+/// Open issues asked for per beat: the aggregate fact's page, and what
+/// respond's sync follows from (plan 60 §3.1).
+const ISSUES_LISTED: usize = 50;
 /// Open Dependabot alerts asked for per beat (GitHub's largest page).
 const ALERTS_LISTED: usize = 100;
 /// Runs on the default branch asked for per beat. A workflow whose newest
 /// finished run falls outside them is not seen, and its failure would read
 /// as cleared — so the window is GitHub's largest page, not a few pushes.
 const CI_RUNS_LISTED: &str = "100";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Checks {
-    Green,
-    Pending,
-    Red,
-    /// The PR has no checks at all — never treated as green.
-    None,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependabotPr {
@@ -88,6 +85,30 @@ pub struct DependabotPr {
     pub draft: bool,
     pub checks: Checks,
     checks_before_gate: Checks,
+    /// What maintain also reads (plan 60 §3.2).
+    pub head_ref: String,
+    pub created_ms: u64,
+    pub conflicting: bool,
+    pub failing: Vec<FailingCheck>,
+}
+
+impl DependabotPr {
+    /// The pull request as maintain sees it.
+    pub fn update(&self) -> UpdatePr {
+        UpdatePr {
+            number: self.number,
+            title: self.title.clone(),
+            url: self.url.clone(),
+            head_sha: self.head_sha.clone(),
+            head_ref: self.head_ref.clone(),
+            created_ms: self.created_ms,
+            mergeable: self.mergeable,
+            conflicting: self.conflicting,
+            draft: self.draft,
+            checks: self.checks,
+            failing: self.failing.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -112,6 +133,12 @@ pub struct WatchReport {
     /// nothing they left out reads as gone.
     pub capped: Vec<String>,
     pub dependabot: Vec<DependabotPr>,
+    /// The open Dependabot alerts read, every severity: what maintain's
+    /// sync reads (`duties::maintain`).
+    pub alerts: Vec<AlertRow>,
+    /// The open issues, one row each, when the issues watch ran: what
+    /// respond's sync reads (`duties::respond`).
+    pub issues: Vec<IssueRow>,
 }
 
 impl WatchReport {
@@ -139,6 +166,8 @@ impl WatchReport {
         }
         self.facts.extend(polled.facts);
         self.dependabot.extend(polled.dependabot);
+        self.alerts.extend(polled.alerts);
+        self.issues.extend(polled.issues);
     }
 }
 
@@ -147,6 +176,8 @@ impl WatchReport {
 struct Polled {
     facts: Vec<Fact>,
     dependabot: Vec<DependabotPr>,
+    alerts: Vec<AlertRow>,
+    issues: Vec<IssueRow>,
     /// Keep facts already reported, but don't clear absent ones.
     incomplete: Option<String>,
     /// The poll ran, but saw only part of what the watch covers: these are
@@ -381,7 +412,8 @@ async fn poll_dependabot_prs(root: &Path) -> Result<Option<Polled>, String> {
             "--limit",
             "30",
             "--json",
-            "number,title,url,headRefOid,mergeable,isDraft,statusCheckRollup",
+            "number,title,url,headRefOid,headRefName,createdAt,mergeable,isDraft,\
+             statusCheckRollup",
         ],
     )
     .await;
@@ -408,6 +440,7 @@ async fn poll_security_alerts(root: &Path) -> Result<Option<Polled>, String> {
 /// alert pushed to the second page by newer ones is not "cleared".
 fn security_alerts_polled(json: &Value) -> Polled {
     let mut polled = Polled::facts(parse_security_alerts(json));
+    polled.alerts = parse_alerts(json);
     polled.capped = severe_alerts(json) > MAX_FACTS_PER_WATCH;
     if json.as_array().is_some_and(|a| a.len() >= ALERTS_LISTED) {
         polled.incomplete = Some(format!(
@@ -572,11 +605,15 @@ async fn poll_issues(root: &Path) -> Result<Option<Polled>, String> {
             "--limit",
             &ISSUES_LISTED.to_string(),
             "--json",
-            "number,title,url,author,labels",
+            "number,title,url,author,labels,createdAt,updatedAt,assignees,milestone",
         ],
     )
     .await;
-    Ok(Some(Polled::facts(parse_issues(&gh_json(out)?))))
+    let json = gh_json(out)?;
+    Ok(Some(Polled {
+        issues: respond::parse_list(&json),
+        ..Polled::facts(parse_issues(&json))
+    }))
 }
 
 /// Run each audit with a lockfile. A partial result can raise findings,
@@ -727,6 +764,19 @@ async fn run_bounded(
     timeout: Duration,
     cap: usize,
 ) -> Result<(Option<i32>, String), String> {
+    let (exit, text, cut) = run_bounded_raw(root, argv, timeout, cap).await?;
+    Ok((exit, clip_output(&text, cut)))
+}
+
+/// [`run_bounded`] without clipping what it read: the exit code (none when
+/// it was stopped), stdout (and stderr when it failed), and whether the
+/// read stopped at `cap`. For callers that reduce the text themselves.
+pub(super) async fn run_bounded_raw(
+    root: &Path,
+    argv: &[String],
+    timeout: Duration,
+    cap: usize,
+) -> Result<(Option<i32>, String, bool), String> {
     use super::process::{GroupKill, in_own_group, read_capped};
 
     let Some((program, args)) = argv.split_first() else {
@@ -736,7 +786,7 @@ async fn run_bounded(
     let mut cmd = readonly_command(&resolved, program, args, root);
     let mut child = match in_own_group(&mut cmd).spawn() {
         Ok(child) => child,
-        Err(e) => return Ok((None, clip_output(&format!("could not run: {e}"), false))),
+        Err(e) => return Ok((None, format!("could not run: {e}"), false)),
     };
     let mut group = GroupKill::new(&child);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -774,7 +824,7 @@ async fn run_bounded(
             false,
         ),
     };
-    Ok((exit, clip_output(&text, cut)))
+    Ok((exit, text, cut))
 }
 
 /// What `az` needs to run a read-only command and nothing more (plan 25
@@ -917,6 +967,12 @@ pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {
                     check_items(checks)
                         .filter(|item| str_at(item, &["context"]) != REVIEW_GATE_STATUS_CONTEXT),
                 ),
+                head_ref: str_at(pr, &["headRefName"]).to_string(),
+                created_ms: raum_core::usage::time::parse_rfc3339_ms(str_at(pr, &["createdAt"]))
+                    .and_then(|ms| u64::try_from(ms).ok())
+                    .unwrap_or(0),
+                conflicting: str_at(pr, &["mergeable"]) == "CONFLICTING",
+                failing: failing_checks(checks),
             })
         })
         .collect()
@@ -928,6 +984,36 @@ fn rollup(rollup: Option<&Value>) -> Checks {
 
 fn check_items(rollup: Option<&Value>) -> impl Iterator<Item = &Value> {
     rollup.and_then(Value::as_array).into_iter().flatten()
+}
+
+/// The checks of a `statusCheckRollup` that failed, with the Actions run
+/// each ran in.
+pub(super) fn failing_checks(rollup: Option<&Value>) -> Vec<FailingCheck> {
+    check_items(rollup)
+        .filter(|item| check_failed(item))
+        .map(|item| FailingCheck {
+            name: match str_at(item, &["name"]) {
+                "" => str_at(item, &["context"]).to_string(),
+                name => name.to_string(),
+            },
+            run_id: maintain::run_id(match str_at(item, &["detailsUrl"]) {
+                "" => str_at(item, &["targetUrl"]),
+                url => url,
+            }),
+        })
+        .collect()
+}
+
+/// A check that ended badly (the same verdicts as [`rollup_checks`]'s red).
+fn check_failed(item: &Value) -> bool {
+    let verdict = match str_at(item, &["conclusion"]) {
+        "" => str_at(item, &["state"]),
+        c => c,
+    };
+    matches!(
+        verdict,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+    )
 }
 
 fn rollup_checks<'a>(items: impl Iterator<Item = &'a Value>) -> Checks {
@@ -1326,52 +1412,6 @@ pub fn parse_issues(json: &Value) -> Option<Fact> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Bump {
-    Patch,
-    Minor,
-    Major,
-}
-
-/// Classify a Dependabot title ("Bump serde from 1.0.1 to 1.0.2"). Grouped
-/// updates and anything unparsable return `None` and are never auto-merged.
-fn bump_of(title: &str) -> Option<Bump> {
-    let lower = title.to_ascii_lowercase();
-    let from = lower.split(" from ").nth(1)?;
-    let (old, rest) = from.split_once(" to ")?;
-    let new = rest.split_whitespace().next()?;
-    // A prerelease or build-tagged version (`2.0.0-rc.1`) is not a plain
-    // bump: its three numbers say nothing about what changed.
-    let parse = |v: &str| -> Option<[u64; 3]> {
-        let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
-        let mut next = || {
-            let part = parts.next()?;
-            if !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            part.parse().ok()
-        };
-        let version = [next()?, next()?, next()?];
-        parts.next().is_none().then_some(version)
-    };
-    let (old, new) = (parse(old.trim())?, parse(new)?);
-    if new <= old {
-        return None;
-    }
-    Some(if old[0] != new[0] {
-        Bump::Major
-    } else if old[1] != new[1] {
-        // In 0.x a minor bump may break, by semver's own rules.
-        if old[0] == 0 {
-            Bump::Major
-        } else {
-            Bump::Minor
-        }
-    } else {
-        Bump::Patch
-    })
-}
-
 /// A Dependabot PR doppel may merge under `policy`: not a draft, mergeable,
 /// every check green, and a version bump within the allowed range.
 pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
@@ -1410,6 +1450,10 @@ mod tests {
             draft: false,
             checks,
             checks_before_gate: checks,
+            head_ref: String::new(),
+            created_ms: 0,
+            conflicting: false,
+            failing: Vec::new(),
         }
     }
 
@@ -1619,23 +1663,6 @@ mod tests {
         }]));
         assert!(can_enter_merge_gate(&prs[0], DependabotMerge::Patch));
         assert!(!can_auto_merge(&prs[0], DependabotMerge::Patch));
-    }
-
-    #[test]
-    fn bump_classification_handles_prefixes_and_zero_major() {
-        assert_eq!(bump_of("Bump x from v2.1.0 to v2.1.5"), Some(Bump::Patch));
-        assert_eq!(bump_of("Bump x from 2.0.0-beta.1 to 2.0.0-rc.1"), None);
-        assert_eq!(bump_of("Bump x from 2.0.0 to 2.0.1-rc.1"), None);
-        assert_eq!(bump_of("Bump x from 1.2.3.Final to 1.2.4.CR1"), None);
-        assert_eq!(bump_of("Bump x from 1.2.3 to 1.2.4.0"), None);
-        assert_eq!(bump_of("Bump x from 1.2.4 to 1.2.3"), None);
-        assert_eq!(
-            bump_of("build(deps): bump x from 2.1.0 to 2.2.0 in /web"),
-            Some(Bump::Minor)
-        );
-        assert_eq!(bump_of("Bump x from 0.3.9 to 0.4.0"), Some(Bump::Major));
-        assert_eq!(bump_of("Bump x from 1.2 to 1.3"), None);
-        assert_eq!(bump_of("Update lockfile"), None);
     }
 
     #[test]
@@ -1918,7 +1945,7 @@ mod tests {
                 .starts_with("#12 Crash on resize [bug, p1] — u12\n#11 Typo — u11")
         );
         assert!(parse_issues(&json!([])).is_none());
-        // A full page (tauri-apps/tauri had 1304 open) is not "20 issues".
+        // A full page (tauri-apps/tauri had 1304 open) is not "50 issues".
         let page: Vec<Value> = (0..ISSUES_LISTED)
             .map(|n| json!({ "number": 100 - n, "title": "t", "url": "u" }))
             .collect();
@@ -1926,7 +1953,7 @@ mod tests {
             parse_issues(&Value::Array(page))
                 .unwrap()
                 .summary
-                .starts_with("20 or more open issues; newest: #100")
+                .starts_with("50 or more open issues; newest: #100")
         );
     }
 

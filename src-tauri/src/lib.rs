@@ -342,6 +342,7 @@ pub fn run() {
             commands::doppel::briefing::doppel_week,
             commands::doppel::picture::doppel_project_picture,
             commands::doppel::picture::doppel_duty_settle,
+            commands::doppel::picture::doppel_duty_act,
             commands::doppel::reach::doppel_presence,
             commands::doppel::reach::doppel_briefing_since,
             commands::git_log,

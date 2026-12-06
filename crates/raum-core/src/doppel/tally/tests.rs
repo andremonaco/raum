@@ -44,7 +44,8 @@ fn a_run_is_booked_into_its_day() {
             ..run(NOW)
         },
     );
-    // A study, a scout and an answer to the developer: no looks.
+    // A study, a scout, an answer to the developer and a step inside a
+    // duty: no looks.
     for r in [
         RunRecord {
             study: true,
@@ -57,6 +58,11 @@ fn a_run_is_booked_into_its_day() {
         RunRecord {
             kind: Some(ActivityKind::Answering),
             manual: true,
+            ..run(NOW)
+        },
+        RunRecord {
+            kind: Some(ActivityKind::Duty),
+            duty: Some("d1".into()),
             ..run(NOW)
         },
     ] {
@@ -83,6 +89,7 @@ fn a_run_is_booked_into_its_day() {
             empty_looks: 1,
             failed: 1,
             investigations: 1,
+            duty_steps: 1,
             studies: 2,
             scouts: 1,
             answers: 1,
@@ -90,7 +97,7 @@ fn a_run_is_booked_into_its_day() {
             closed: 1,
             cost_micros: 12_345 + 1_000,
             estimated_micros: 2_000,
-            unpriced: 4,
+            unpriced: 5,
             input_tokens: 9_000,
             output_tokens: 300,
         }

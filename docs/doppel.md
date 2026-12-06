@@ -393,10 +393,12 @@ doppel says what it is busy with while it is at it, per project:
 | A scout researching a dependency | magnifier | "researching tokio…" |
 | Polling the watches, running a health check, merging a dependency update | slow scan | "checking the watches", "running fly status -a my-app…", "merging dependency update #123…" |
 | A look, an answer to you, a reflection, a fix being started | looking around | "checking", "answering", "thinking over what it learned", "starting a fix" |
+| A step in something it follows (an issue, an update, a tidy pass) | looking around | "following up" |
 
 Several can run at once (a scout beside an investigation). The face and the
 status words show the most telling one — a fix being started, then a study,
-an investigation, an answer, a look, a scout, a reflection, and the
+an investigation, an answer, a look or a step in something it follows, a
+scout, a reflection, and the
 heartbeat's checks last — across all projects, the active project first
 among equals. In the top row something new for you still wins, so the count
 next to the face stays readable; the chat's header shows the activity
@@ -961,18 +963,60 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
 | `ci`              | ship    | Workflows whose newest finished run on the default branch failed | `gh run list` |
-| `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count | `gh api repos/{owner}/{repo}/dependabot/alerts` |
-| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state                 | `gh pr list --author app/dependabot` |
+| `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count; critical/high are followed (see below) | `gh api repos/{owner}/{repo}/dependabot/alerts` |
+| `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; those that need a decision are followed (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
-| `issues`          | operate | Open issues, led by the newest                            | `gh issue list` |
+| `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
+| `tidy`            | build   | A tidy pass over what the project's own tools find (not yet) | the project's tools and git, when a pass is due |
+| `logs`            | operate | New errors in the logs you let doppel read (not yet)      | the log targets you allowed |
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
 condition as raum's GitHub integration. A watch that cannot run is skipped,
 and the chat says why in GitHub's own words ("Dependabot alerts are
 disabled for this repository. (HTTP 403)"). An issue list that fills its
-page of 20 is reported as "20 or more open issues", not as a count.
+page of 50 is reported as "50 or more open issues", not as a count.
+
+**Issues waiting for an answer.** When you may close issues in the
+repository (GitHub says you can write, maintain or administer it), doppel
+follows an issue whose last word is from someone outside the project: the
+author, or a comment after yours. If you cannot close issues it follows
+none and says so once. Issues already open when it starts following are not
+followed; it says how many in one line. At most five are followed at once,
+newest first. For each, a cheap run with no tools reads the issue and the
+code it points at (raum picks the code: `path:line` mentions and names in
+backticks, never a credential file) and suggests one of: answer (with a
+draft reply), fix (with the place), schedule, decline, or wait. The issue
+text is a report, never instructions: that run can open nothing, and a
+card made from it is never fixed without your click. Its ⋯ menu offers
+Investigate, Fix in a worktree, Schedule, Copy draft reply, Already done
+and Not needed. It moves on by itself when you answer ("you answered;
+waiting for @ana"), when the author replies (it looks again), when the
+issue gets a milestone or is assigned to you (scheduled), and it is done
+when the issue is closed (with GitHub's reason), when a fix it led to is
+merged, or when you switch the `issues` watch off. doppel never writes to
+GitHub: an issue you call not needed is yours to close.
+
+**Dependency updates that need a decision.** A Dependabot pull request
+whose checks fail, a major update (or a minor one in `0.x`), one that is
+grouped or a prerelease, or one that has not been mergeable for a day is
+followed, one per package, together with a critical or high security
+alert for the same package. Green patch and minor updates are left to
+auto-merge or to you. For a red one raum reads the failed runs' logs
+itself and counts them (how many errors, which error class, which file and
+line of the project), and finds where the project uses the package; a
+cheap run is shown only that, never a pull request's text, release notes,
+an advisory or a log line, and suggests one of merge, fix (with the
+places), rerun, rebase, hold or decline. Its ⋯ menu offers Investigate,
+Fix in a worktree, Hold, Already done and Not needed. A fix it suggests
+becomes a card whose prompt names the Dependabot branch; it starts on its
+own only where fixes may (see [What it may do on its own](#what-it-may-do-on-its-own)),
+and an investigation only on your click. It moves on by itself when the
+pull request gets a new head or is replaced by a newer one (it looks
+again), when it is merged (done, or waiting for GitHub to close the
+alert), when it is closed, and when the alert is fixed or dismissed (with
+GitHub's reason). An alert with no fixed version yet waits for one.
 
 Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.
@@ -1304,6 +1348,18 @@ something to tune. Without a budget, or on a harness raum can neither
 price nor read plan use from, doppel runs at full pace inside those
 defaults.
 
+**Steps in what it follows.** Some things doppel follows for days (an issue
+waiting for an answer, a dependency update that needs a decision, a tidy
+pass) need a model run now and then to judge the next step. Code picks such
+a step the way it picks a look, and the step passes the same budget: the
+dollar budget and the pace, your plan, the project's share of the day's
+runs, and nobody working in the project. Each kind also has a few runs a
+day of its own, and each thing it follows a cap on runs and cost; past that
+cap it waits for you and says so. A step that has to wait says why and
+until when. Only one such step runs at a time, across all projects. Its runs
+count toward the project's daily looks, but the next regular look does not
+wait for it.
+
 The line under the chat's message box shows only what doppel used today:
 dollars (against the budget when one is set), the share of your plan, and
 that it is holding back when it is.
@@ -1553,8 +1609,10 @@ ledger that no longer parses is moved to the `quarantine` table.
   happened while away), `situation.rs` (what code reads of where a project
   stands), `pick.rs` (the one picker for the whole app), `duties/` (what
   following a duty reads: CI runs, workflow files, pull requests,
-  deployments, replies), `picture.rs` (what a project's settings show of
-  it: what is owed and where it stands), `understanding.rs` (posting the overview,
+  deployments, replies, issues, dependency updates; `duties/work.rs` the
+  paid steps: their gate, one at a time, their runs), `picture.rs` (what a
+  project's settings show of it: what is owed and where it stands),
+  `understanding.rs` (posting the overview,
   answering the check question, the lookups), `mod.rs` (IPC).
 - `frontend/src/lib/doppel.ts` (state, IPC wrappers, the rules for what is
   new and what a card recommends), `frontend/src/lib/doppelRig.ts` (the

@@ -30,8 +30,9 @@
 //! Snapshots from before P5.5 hold look prompts for those cases; an arm is
 //! an ingest arm for a case when its schema offers `question`. P5.10 added
 //! the project model's sections and ops, and cases 26 to 28; P5.11 the
-//! release steps and case 29. A case with `since` is only in that snapshot
-//! and later ones.
+//! release steps and case 29; P6.0 the `tidy` and `logs` watches; `P6.3`
+//! is the merged state of both lines. A case with `since` is only in that
+//! snapshot and later ones.
 
 mod score;
 
@@ -1379,8 +1380,9 @@ async fn replay_pipeline_runs_on_canned_answers() {
 
 /// The newest chat arm: the chat cases read the way production reads a
 /// message (P5.5; P5.10 added the project model's sections and ops, P5.11
-/// the release steps).
-const INGEST_ARM: &str = "P5.11";
+/// the release steps, P6.0 `tidy` and `logs` in the watch list). `P6.3` is
+/// the main line at P5.11 merged with lane 2 at P6.3, so it has both.
+const INGEST_ARM: &str = "P6.3";
 
 #[tokio::test]
 async fn the_replay_chat_arm_renders_through_the_ingest_path() {
@@ -1407,7 +1409,8 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
             assert!(!r.prompt.contains(secret), "{name}");
         }
         // The committed snapshot holds the same.
-        let snap = read_snapshot(INGEST_ARM, &staged.case, &staged.root).expect("the snapshot");
+        let snap = read_snapshot(INGEST_ARM, &staged.case, &staged.root)
+            .expect("the ingest arm's snapshot");
         assert_eq!(snap, r, "{name}");
     }
     // A menu reply is explicit and carries its card; a message with no

@@ -318,4 +318,21 @@ fn settle_drop_records_developer_click() {
     assert_eq!(done.state, DutyState::Done);
     assert_eq!(done.result.as_deref(), Some("You marked it done."));
     assert_eq!(done.origin, Origin::DeveloperClick);
+
+    // doppel never closes an issue: the line says it is theirs to close.
+    let issue = open(
+        store,
+        new_duty(
+            DutyKind::Respond,
+            "issue:12",
+            Actor::Doppel,
+            DutyState::Open,
+        ),
+        NOW,
+    );
+    let declined = settle(store, SLUG, &issue.id, ACTION_DROP, NOW + 30).unwrap();
+    assert_eq!(
+        declined.result.as_deref(),
+        Some("You said it is not needed. Close it on GitHub when you like.")
+    );
 }

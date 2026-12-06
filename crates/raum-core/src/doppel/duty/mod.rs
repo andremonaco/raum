@@ -13,7 +13,10 @@
 //! worktree, check keys, when a duty tells the developer, and the spending
 //! gate for paid steps. [`engine`] steps the live duties once a beat;
 //! [`condition`] keeps the standing failures (gap 1); [`verify`], [`fix`]
-//! and [`decision`] are the per-kind steps.
+//! and [`decision`] are the per-kind steps. [`work`] holds what the five
+//! kinds beyond them share (an issue, a hard dependency update, a tidy
+//! pass, exploring toward a focus, errors in a log): their specs, the gate
+//! of their paid step and the candidates the picker ranks.
 //!
 //! [`DoppelStore::open_duty`]: super::store::DoppelStore::open_duty
 //! [`DoppelStore::update_duty`]: super::store::DoppelStore::update_duty
@@ -33,8 +36,14 @@ use super::tempo::Pace;
 pub mod condition;
 pub mod decision;
 pub mod engine;
+pub mod evolve;
 pub mod fix;
+pub mod maintain;
+pub mod operate;
+pub mod respond;
+pub mod tidy;
 pub mod verify;
+pub mod work;
 
 #[cfg(test)]
 mod tests;
@@ -92,6 +101,17 @@ pub enum DutyKind {
     /// A release followed against the steps the owner approved (plan 25
     /// §3.18): code only, no model step, free.
     Recipe,
+    /// A GitHub issue waiting for an answer, followed to a decision.
+    Respond,
+    /// A dependency update that is not a plain merge, followed to a
+    /// decision.
+    Maintain,
+    /// A pass over what has piled up in the code and in git.
+    Tidy,
+    /// Exploring toward the project's focus.
+    Evolve,
+    /// An error a log the developer allowed keeps showing.
+    Operate,
     /// Written by a newer raum. Also the default, which the store refuses
     /// to open: every duty names its kind.
     #[default]
@@ -100,12 +120,17 @@ pub enum DutyKind {
 }
 
 impl DutyKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 10] = [
         Self::Verify,
         Self::Condition,
         Self::Fix,
         Self::Decision,
         Self::Recipe,
+        Self::Respond,
+        Self::Maintain,
+        Self::Tidy,
+        Self::Evolve,
+        Self::Operate,
     ];
 
     #[must_use]
@@ -116,6 +141,11 @@ impl DutyKind {
             Self::Fix => "fix",
             Self::Decision => "decision",
             Self::Recipe => "recipe",
+            Self::Respond => "respond",
+            Self::Maintain => "maintain",
+            Self::Tidy => "tidy",
+            Self::Evolve => "evolve",
+            Self::Operate => "operate",
             Self::Other => "other",
         }
     }
@@ -124,21 +154,24 @@ impl DutyKind {
     /// new row that `follows` the last one.
     #[must_use]
     pub fn recurs(self) -> bool {
-        matches!(self, Self::Condition)
+        matches!(
+            self,
+            Self::Condition | Self::Respond | Self::Maintain | Self::Operate
+        )
     }
 
     /// A failure that keeps "all clear" from being said while it is live.
     #[must_use]
     pub fn standing(self) -> bool {
-        matches!(self, Self::Condition)
+        matches!(self, Self::Condition | Self::Operate)
     }
 
     /// May stand in for a standing duty whose subject is in its
     /// `anchor.keys`, in the receipt and the briefing (still counted as not
-    /// all clear). None of the kinds here.
+    /// all clear): a dependency update stands in for the alert it fixes.
     #[must_use]
     pub fn covers_standing(self) -> bool {
-        false
+        matches!(self, Self::Maintain)
     }
 
     /// Whether a subject is owed once only: any row with it, settled or
@@ -368,12 +401,15 @@ pub struct Duty {
 /// What a message or line about a duty may offer in its ⋯ menu.
 pub const ACTION_DONE: &str = "done";
 pub const ACTION_DROP: &str = "drop";
+/// Why an action a duty does not offer is refused, unless its kind says
+/// more.
+const NOT_OFFERED: &str = "That is not offered here.";
 
 impl Duty {
     /// The ⋯ entries a message or line about this duty offers: `done`
     /// (Already done) and `drop` (Not needed) for a live verify, fix or
     /// decision duty; nothing for a condition, which closes on evidence
-    /// only, or for a settled duty.
+    /// only, or for a settled duty; the work kinds' own ([`work::actions`]).
     #[must_use]
     pub fn actions(&self) -> Vec<&'static str> {
         if !self.state.is_live() {
@@ -383,6 +419,11 @@ impl Duty {
             DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => {
                 vec![ACTION_DONE, ACTION_DROP]
             }
+            DutyKind::Respond
+            | DutyKind::Maintain
+            | DutyKind::Tidy
+            | DutyKind::Evolve
+            | DutyKind::Operate => work::actions(self),
             DutyKind::Condition | DutyKind::Other => Vec::new(),
         }
     }
@@ -396,9 +437,12 @@ impl Duty {
         match self.kind {
             DutyKind::Condition => "A failure closes when it is no longer reported.",
             DutyKind::Other => "This version of raum cannot settle it.",
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => {
-                "That is not offered here."
-            }
+            DutyKind::Respond
+            | DutyKind::Maintain
+            | DutyKind::Tidy
+            | DutyKind::Evolve
+            | DutyKind::Operate => work::settle_refusal(self).unwrap_or(NOT_OFFERED),
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => NOT_OFFERED,
         }
     }
 
@@ -741,13 +785,15 @@ pub fn check_key(note: &str) -> String {
 /// became blocked on them, or when a live duty came within
 /// [`DUE_HORIZON_MS`] of its date and they were not told yet (`urgent`).
 /// Never for a condition or a decision: their card, receipt and briefing
-/// say it.
+/// say it. Never for the work kinds either: their syncs and steps say what
+/// they owe themselves ([`work`]).
 #[must_use]
 pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
     if matches!(
         after.kind,
         DutyKind::Condition | DutyKind::Decision | DutyKind::Other
-    ) {
+    ) || work::spec(after.kind).is_some()
+    {
         return None;
     }
     let on_developer = |d: &Duty| d.state == DutyState::Blocked && d.next_actor == Actor::Developer;
@@ -857,15 +903,10 @@ pub fn spend_gate(duty: &Duty, paid: Option<Paid>, budget: Budget, _now_ms: u64)
     if duty.attempts >= MAX_ATTEMPTS {
         return refuse("Tried three times.");
     }
-    let allowed = match paid.need {
-        PaceNeed::Urgent => budget.pace != Pace::Spent,
-        PaceNeed::Routine => budget.pace.routine(),
-        PaceNeed::Optional => budget.pace.optional(),
-    };
-    if budget.spent || !allowed {
+    if budget.spent || !work::pace_allows(paid.need, budget.pace) {
         return SpendGate::Defer {
             retry_at_ms: budget.frees_at_ms,
-            why: "Waiting for the budget".to_string(),
+            why: work::BUDGET_WAIT.to_string(),
         };
     }
     SpendGate::Go
@@ -989,6 +1030,12 @@ pub fn owed_lines(duties: &[Duty], now_ms: u64) -> Vec<String> {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A duty's title on one line, without a closing full stop: what a reason
+/// or a line starts with.
+fn work_title(duty: &Duty) -> String {
+    one_line(&duty.title).trim_end_matches('.').to_string()
 }
 
 /// A span as a short age: `5m`, `3h`, `2d`.

@@ -296,6 +296,10 @@ struct Inner {
     /// One chat turn at a time per project ([`chat`]); a look does not
     /// wait for it, nor it for a look.
     chats: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The one paid duty step in flight across the app, `(project, duty
+    /// id)`: taken before its run is spawned, released when it ends
+    /// (`duties::work`).
+    duty_step: Mutex<Option<(String, String)>>,
 }
 
 /// One entry on the activity board, ended when this is dropped — however
@@ -451,15 +455,12 @@ impl DoppelService {
         self.store.read_thread(slug, limit)
     }
 
-    /// The subject of every live duty (`issue:12`): a promise about one of
-    /// them leaves its date to that duty.
-    pub(super) fn live_duty_subjects(&self, slug: &str) -> Vec<String> {
+    /// Every live duty of the project: what the picker ranks their steps
+    /// from, and whose subjects (`issue:12`) leave a promise's date to the
+    /// duty.
+    pub(super) fn live_duties(&self, slug: &str) -> Vec<raum_core::doppel::Duty> {
         let _io = self.inner.io.lock();
-        self.store
-            .duties(slug, raum_core::doppel::DutyFilter::Live)
-            .into_iter()
-            .map(|d| d.subject)
-            .collect()
+        self.store.duties(slug, raum_core::doppel::DutyFilter::Live)
     }
 
     /// What the developer wrote to doppel lately, oldest first: at most
@@ -1231,6 +1232,31 @@ impl DoppelService {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Take the one paid duty step for `duty_id` in `slug`. `false` when a
+    /// step runs already, anywhere in the app.
+    pub(super) fn begin_duty_step(&self, slug: &str, duty_id: &str) -> bool {
+        let Ok(mut step) = self.inner.duty_step.lock() else {
+            return false;
+        };
+        if step.is_some() {
+            return false;
+        }
+        *step = Some((slug.to_string(), duty_id.to_string()));
+        true
+    }
+
+    /// The paid duty step ended, whatever came of it.
+    pub(super) fn end_duty_step(&self) {
+        if let Ok(mut step) = self.inner.duty_step.lock() {
+            *step = None;
+        }
+    }
+
+    /// A paid duty step runs somewhere in the app.
+    pub(super) fn duty_step_in_flight(&self) -> bool {
+        self.inner.duty_step.lock().map_or(true, |s| s.is_some())
+    }
+
     /// The selection an elective look in `slug` is for, taken once.
     fn take_elective(&self, slug: &str) -> Option<Selection> {
         self.inner.elective.lock().ok()?.remove(slug)
@@ -1446,6 +1472,22 @@ impl DoppelService {
         out
     }
 
+    /// [`Self::exec`] for a run built outside this file (a duty step).
+    pub(super) async fn exec_spec(
+        &self,
+        harness: AgentKind,
+        spec: HeadlessSpec,
+        scratch: PathBuf,
+        timeout: Duration,
+    ) -> Result<(String, Option<String>), String> {
+        let job = Job {
+            harness,
+            spec,
+            scratch,
+        };
+        self.exec(&job, timeout).await
+    }
+
     /// Remember what a harness run said about the user's plan.
     fn note_plan_use(&self, harness: AgentKind, stdout: &str) {
         if let Some(used) = plan_utilization(harness, stdout) {
@@ -1549,6 +1591,13 @@ impl DoppelService {
         app: &AppHandle<R>,
     ) -> Vec<(String, PathBuf, DoppelConfig)> {
         let state: tauri::State<'_, AppHandleState> = app.state();
+        Self::active_projects_in(&state)
+    }
+
+    /// [`Self::active_projects`] from the app's state.
+    pub(super) fn active_projects_in(
+        state: &AppHandleState,
+    ) -> Vec<(String, PathBuf, DoppelConfig)> {
         let Ok(store) = state.config_store.lock() else {
             return Vec::new();
         };
@@ -4872,7 +4921,7 @@ fn git_grep(root: &Path, needles: &[String], flags: &[&str]) -> String {
 /// A few `path:line: text` lines showing how the project uses a dependency.
 /// They go to an online scout, so committed credential files are skipped
 /// and every line is redacted before it is cut.
-fn usage_excerpts(root: &Path, needles: &[String]) -> String {
+pub(super) fn usage_excerpts(root: &Path, needles: &[String]) -> String {
     git_grep(root, needles, &["-n"])
         .lines()
         .filter(|line| {
@@ -5140,7 +5189,7 @@ async fn run_probe(root: &Path, probe: &Probe) -> Option<ProbeResult> {
 /// write. Only a relative path inside the project is followed, and only a
 /// regular file is read: `/dev/zero:1` or a FIFO would otherwise be read
 /// without end.
-fn file_lines(root: &Path, rel: &str) -> Option<usize> {
+pub(super) fn file_lines(root: &Path, rel: &str) -> Option<usize> {
     let rel = Path::new(rel);
     if !rel
         .components()
@@ -5236,6 +5285,15 @@ pub(super) fn observer_harness<R: Runtime>(
     cfg: &DoppelConfig,
 ) -> Option<AgentKind> {
     let state: tauri::State<'_, AppHandleState> = app.state();
+    observer_harness_in(&state, slug, cfg)
+}
+
+/// [`observer_harness`] from the app's state.
+pub(super) fn observer_harness_in(
+    state: &AppHandleState,
+    slug: &str,
+    cfg: &DoppelConfig,
+) -> Option<AgentKind> {
     let default = state
         .config_store
         .lock()
@@ -5404,10 +5462,16 @@ fn run_by_doppel(ledger: &Ledger, session: &str) -> bool {
     })
 }
 
-/// A background triage look — what the look gap and the look budget are
-/// about. Studies, research scouts, stronger-agent runs and looks the user
-/// asked for are not.
+/// A background triage look — what the gap before the next look is about.
+/// Studies, research scouts, stronger-agent runs, looks the user asked for
+/// and steps inside a duty are not.
 pub(super) fn is_look(run: &RunRecord) -> bool {
+    counts_as_look(run) && run.duty.is_none()
+}
+
+/// A run that uses up the project's daily looks ([`runs_today`]): a
+/// background look, or a cheap step inside a duty.
+pub(super) fn counts_as_look(run: &RunRecord) -> bool {
     !run.strong && !run.scout && !run.study && !run.manual
 }
 
@@ -5469,7 +5533,7 @@ pub(super) fn runs_today(ledger: &Ledger, strong: bool) -> usize {
     ledger
         .runs
         .iter()
-        .filter(|r| r.at_ms >= since && if strong { r.strong } else { is_look(r) })
+        .filter(|r| r.at_ms >= since && if strong { r.strong } else { counts_as_look(r) })
         .count()
 }
 
@@ -8541,6 +8605,39 @@ mod tests {
         assert_eq!(runs_today(&ledger, false), 1);
         assert_eq!(runs_today(&ledger, true), 1);
         assert!(!is_look(&ledger.runs[1]) && !is_look(&ledger.runs[3]));
+    }
+
+    /// A cheap step inside a duty uses up one of the day's looks, but the
+    /// next look does not wait for it: the gap is measured from the last
+    /// look. A stronger step counts as a stronger run.
+    #[test]
+    fn duty_runs_count_against_the_look_budget_but_not_the_gap() {
+        let now = now_ms();
+        let look = RunRecord {
+            at_ms: now - 3 * 60 * 60 * 1000,
+            ..RunRecord::default()
+        };
+        let step = RunRecord {
+            at_ms: now - 60 * 1000,
+            kind: Some(ActivityKind::Duty),
+            duty: Some("d1".into()),
+            ..RunRecord::default()
+        };
+        let strong_step = RunRecord {
+            strong: true,
+            ..step.clone()
+        };
+        let ledger = Ledger {
+            runs: vec![look.clone(), step.clone(), strong_step.clone()],
+            ..Ledger::default()
+        };
+        assert_eq!(runs_today(&ledger, false), 2);
+        assert_eq!(runs_today(&ledger, true), 1);
+        assert!(counts_as_look(&step) && !is_look(&step));
+        assert!(!counts_as_look(&strong_step));
+        // What the look gap reads: the last look, not the step after it.
+        let last_look = ledger.runs.iter().rev().find(|r| is_look(r));
+        assert_eq!(last_look.map(|r| r.at_ms), Some(look.at_ms));
     }
 
     #[test]

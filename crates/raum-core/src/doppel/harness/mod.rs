@@ -81,6 +81,14 @@ pub trait HeadlessHarness: Sync {
     /// The prose answer of a `Research` run (may be empty).
     fn prose(&self, stdout: &str, last_message: Option<&str>) -> Result<String, String>;
 
+    /// The JSON object a run with a schema of its own answered (a duty
+    /// step's), whatever its shape: the last object in its final message.
+    /// Its caller checks every field.
+    fn answer(&self, stdout: &str, last_message: Option<&str>) -> Result<Value, String> {
+        let text = self.prose(stdout, last_message)?;
+        extract_object(&text).ok_or_else(|| "the run returned no JSON object".to_string())
+    }
+
     /// How much of the user's plan is used (0.29 = 29 %), the fullest window
     /// the run reported. `None` when it reported none.
     fn plan_utilization(&self, _stdout: &str) -> Option<f64> {
@@ -495,6 +503,25 @@ fn json_lines(stdout: &str) -> impl Iterator<Item = Value> + '_ {
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
 }
 
+/// The last JSON object in `text` that is not inside another one.
+/// Tolerates prose and code fences around it.
+fn extract_object(text: &str) -> Option<Value> {
+    let mut found = None;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find('{') {
+        let start = from + rel;
+        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(value)) if value.is_object() => {
+                found = Some(value);
+                from = start + stream.byte_offset().max(1);
+            }
+            _ => from = start + 1,
+        }
+    }
+    found
+}
+
 /// Find the last JSON object carrying an `ops` array anywhere in `text`.
 /// Tolerates prose and code fences around it — cheap models add both.
 fn extract_ops(text: &str) -> Option<DoppelOps> {
@@ -858,6 +885,23 @@ mod tests {
         assert!(Codex.default_model(ModelTier::Cheap).is_some());
         // Provider-qualified and user-specific: nothing to guess.
         assert!(OpenCode.default_model(ModelTier::Cheap).is_none());
+    }
+
+    #[test]
+    fn extract_object_takes_the_last_whole_object() {
+        let text = r#"Here: {"a":{"b":1}} and then ```json
+{"decision":"wait","summary":"s"}
+``` done {"#;
+        assert_eq!(
+            extract_object(text),
+            Some(serde_json::json!({"decision": "wait", "summary": "s"}))
+        );
+        // An object inside another is part of it, not an answer of its own.
+        assert_eq!(
+            extract_object(r#"{"outer":{"inner":true}}"#),
+            Some(serde_json::json!({"outer": {"inner": true}}))
+        );
+        assert_eq!(extract_object("no json [1, 2]"), None);
     }
 
     #[test]

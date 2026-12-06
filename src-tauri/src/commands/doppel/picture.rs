@@ -7,14 +7,15 @@
 use std::collections::BTreeMap;
 
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::duty::respond;
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, covering};
 use raum_core::doppel::duty::{Evidence, EvidenceSource};
 use raum_core::doppel::situation::{Commitment, Focus, OutsideAuthors, Selection, WorkState};
 use raum_core::doppel::{
-    Actor, DoppelStore, Duty, DutyFilter, DutyState, DutyView, Ledger, Origin,
+    Actor, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, DutyView, Ledger, Origin,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tracing::warn;
 
 use super::service::{DoppelService, now_ms};
@@ -80,7 +81,7 @@ pub struct LastSelection {
 pub(super) fn situation_view(
     ledger: &Ledger,
     cfg: &DoppelConfig,
-    live_duties: &[String],
+    duties: &[Duty],
     now_ms: u64,
     offset_min: i32,
 ) -> SituationView {
@@ -92,7 +93,7 @@ pub(super) fn situation_view(
         outside: situation.inventory.outside.filter(|o| o.people > 0),
         blind: situation.inventory.blind.clone(),
         next: pick::understood_only(
-            pick::rank(ledger, cfg, live_duties, now_ms, offset_min),
+            pick::rank(ledger, cfg, duties, now_ms, offset_min),
             ledger.understanding.ready(),
         )
         .into_iter()
@@ -137,11 +138,6 @@ fn picture(
     now: u64,
     offset_min: i32,
 ) -> ProjectPicture {
-    let live_subjects: Vec<String> = duties
-        .iter()
-        .filter(|d| d.state.is_live())
-        .map(|d| d.subject.clone())
-        .collect();
     let mut owed: Vec<&Duty> = duties.iter().filter(|d| d.state.is_live()).collect();
     owed.sort_by(|a, b| {
         (a.next_actor != Actor::Developer)
@@ -182,7 +178,7 @@ fn picture(
         settled: settled.into_iter().map(view_of).collect(),
         checked_at_ms: ledger.checked_at_ms.clone(),
         blind: ledger.blind.clone(),
-        situation: situation_view(ledger, cfg, &live_subjects, now, offset_min),
+        situation: situation_view(ledger, cfg, duties, now, offset_min),
     }
 }
 
@@ -235,6 +231,26 @@ pub fn doppel_duty_settle<R: Runtime>(
     Ok(())
 }
 
+/// The developer picked one of a duty's own ⋯ entries (plan 60), beyond
+/// `done` and `drop`. Returns the sentence the hint line shows; an error
+/// sentence when the duty is gone or the entry is not offered. `arg`: what
+/// the entry needs, if anything. A click bypasses the duty's run and money
+/// caps, never a switch the developer turned off.
+#[tauri::command]
+pub async fn doppel_duty_act<R: Runtime>(
+    app: AppHandle<R>,
+    project_slug: String,
+    duty_id: String,
+    action: String,
+    arg: Option<String>,
+) -> Result<String, String> {
+    let _ = arg;
+    let svc = app.state::<DoppelService>().inner().clone();
+    let said = super::duties::work::act(&app, &svc, &project_slug, &duty_id, &action).await;
+    super::notify(&app, &project_slug);
+    said
+}
+
 /// Why `how` is not taken on `duty`: it is not among what the duty offers
 /// (and settling covers only `done` and `drop`; other kinds' own actions go
 /// through their own commands).
@@ -273,6 +289,8 @@ fn settle(
         }
         let (state, result) = if how == ACTION_DONE {
             (DutyState::Done, "You marked it done.")
+        } else if d.kind == DutyKind::Respond {
+            (DutyState::Dropped, respond::NOT_NEEDED)
         } else {
             (DutyState::Dropped, "You said it is not needed.")
         };

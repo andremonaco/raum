@@ -80,6 +80,8 @@ export const DOPPEL_WATCHES = [
     short: "health checks",
     stage: "operate",
   },
+  { id: "tidy", label: "Tidying up", short: "tidying up", stage: "build" },
+  { id: "logs", label: "Error counts from logs", short: "logs", stage: "operate" },
 ] as const;
 
 export const doppelWatchLabel = (id: string): string =>
@@ -225,7 +227,9 @@ export type DoppelActivityKind =
   /** A cheap scout researching a dependency online. */
   | "scouting"
   /** Creating a worktree and starting an agent on a fix. */
-  | "starting_fix";
+  | "starting_fix"
+  /** One step of something doppel follows (an issue, an update, a tidy pass). */
+  | "duty";
 
 /** One thing doppel is doing right now. Mirror of
  *  `raum_core::doppel::DoppelActivity`. */
@@ -741,7 +745,9 @@ export interface DoppelDuty {
   coveredBy: string | null;
 }
 
-/** The result a step waiting for the budget leaves (`duty::spend_gate`). */
+/** The result a step waiting for the budget leaves (`duty::spend_gate`, written by
+ * `duty::work::apply_deferral`). The same text as `raum_core::doppel::duty::work::BUDGET_WAIT`;
+ * a Rust test (`the_budget_wait_is_the_text_the_frontend_reads`) checks that they match. */
 export const DOPPEL_BUDGET_WAIT = "Waiting for the budget";
 
 export const doppelDutyLive = (d: Pick<DoppelDuty, "state">): boolean =>
@@ -1110,6 +1116,7 @@ const ACTIVITY_RANK: Record<DoppelActivityKind, number> = {
   ideas: 2,
   answering: 3,
   looking: 4,
+  duty: 4,
   scouting: 5,
   reflecting: 6,
   probing: 7,
@@ -1132,6 +1139,7 @@ const ACTIVITY_PHRASE: Record<DoppelActivityKind, string> = {
   ideas: "looking for ideas",
   scouting: "researching dependencies",
   starting_fix: "starting a fix",
+  duty: "following up",
 };
 
 /** Everything doppel is doing for a project right now. An older backend only

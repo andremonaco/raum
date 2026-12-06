@@ -208,6 +208,17 @@ pub fn parse_research(
     Ok((text.to_string(), harness.usage(stdout)))
 }
 
+/// The JSON object a run with its own schema answered (a duty step's),
+/// plus its usage. The caller checks every field of it.
+pub fn parse_answer(
+    kind: AgentKind,
+    stdout: &str,
+    last_message: Option<&str>,
+) -> Result<(serde_json::Value, RunUsage), String> {
+    let harness = harness_for(kind).ok_or_else(|| "shell is not a harness".to_string())?;
+    Ok((harness.answer(stdout, last_message)?, harness.usage(stdout)))
+}
+
 /// How a harness process ended, for the user: `exited with 1`, or, for a
 /// process the system killed (SIGKILL, or the 137 a shell reports for it:
 /// memory pressure, or macOS refusing a binary whose code signature is
@@ -519,6 +530,45 @@ mod tests {
         let err = HeadlessOutput::parse(AgentKind::ClaudeCode, out, None).unwrap_err();
         assert!(err.contains("Credit balance is too low"));
         assert!(!err.contains("more"));
+    }
+
+    #[test]
+    fn an_answer_of_its_own_shape_is_read_on_every_harness() {
+        let want = serde_json::json!({"decision": "wait", "summary": "s"});
+        // Claude Code: `structured_output`, else the result text.
+        let claude = r#"{"is_error":false,"result":"","total_cost_usd":0.001,
+            "structured_output":{"decision":"wait","summary":"s"}}"#;
+        let (answer, usage) = parse_answer(AgentKind::ClaudeCode, claude, None).unwrap();
+        assert_eq!((answer, usage.cost_usd), (want.clone(), Some(0.001)));
+        let text =
+            r#"{"is_error":false,"result":"Here:\n{\"decision\":\"wait\",\"summary\":\"s\"}"}"#;
+        assert_eq!(
+            parse_answer(AgentKind::ClaudeCode, text, None).unwrap().0,
+            want
+        );
+        let failed = r#"{"is_error":true,"result":"Credit balance is too low"}"#;
+        assert!(parse_answer(AgentKind::ClaudeCode, failed, None).is_err());
+        // Codex: the last-message file.
+        let last = r#"{"decision":"wait","summary":"s"}"#;
+        assert_eq!(
+            parse_answer(AgentKind::Codex, "noise", Some(last))
+                .unwrap()
+                .0,
+            want
+        );
+        assert!(parse_answer(AgentKind::Codex, "noise", None).is_err());
+        // OpenCode: its text parts.
+        let opencode = concat!(
+            r#"{"type":"text","part":{"type":"text","text":"{\"decision\":\"wait\","}}"#,
+            "\n",
+            r#"{"type":"text","part":{"type":"text","text":"\"summary\":\"s\"}"}}"#,
+            "\n",
+        );
+        assert_eq!(
+            parse_answer(AgentKind::OpenCode, opencode, None).unwrap().0,
+            want
+        );
+        assert!(parse_answer(AgentKind::Shell, "", None).is_err());
     }
 
     #[test]

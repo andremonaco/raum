@@ -1,18 +1,28 @@
 //! What doppel follows, after each heartbeat (`raum_core::doppel::duty`):
 //! the beat's watch report and the probes that ran become one answer per
 //! subject, standing failures are kept current, the live duties due now
-//! are stepped with what `git` and `gh` show, and what the developer must
-//! hear is posted. Free: no model and no budget check.
+//! are stepped with what `git` and `gh` show, the work kinds' syncs run,
+//! and what the developer must hear is posted. Free: no model and no
+//! budget check. The work kinds' paid step is [`work`]'s, started by the
+//! picker.
 
 mod ci;
 pub(super) mod decision;
 #[cfg(test)]
 mod decision_tests;
+mod evolve;
 mod fix;
 #[cfg(test)]
 mod fix_tests;
+mod maintain;
+mod operate;
+mod respond;
 #[cfg(test)]
 mod tests;
+mod tidy;
+pub(super) mod work;
+#[cfg(test)]
+mod work_tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,7 +31,10 @@ use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
 use raum_core::doppel::duty::{Tell, budget_frees_at};
-use raum_core::doppel::{DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_OPERATIONS};
+use raum_core::doppel::{
+    DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES,
+    WATCH_OPERATIONS, WATCH_SECURITY_ALERTS,
+};
 use raum_core::store::StoreError;
 use tauri::{AppHandle, Runtime};
 use tracing::warn;
@@ -89,13 +102,30 @@ async fn follow(
     if !pairs.is_empty() {
         ci::gather_pairs(root, &pairs, &mut seen).await;
     }
-    let tells = match engine::advance(store, slug, &ledger, &seen) {
+    let mut tells = match engine::advance(store, slug, &ledger, &seen) {
         Ok(tells) => tells,
         Err(e) => {
             warn!(error = %e, project = slug, "doppel: duties not stepped");
             Vec::new()
         }
     };
+    // The work kinds' own syncs (plan 60): code only, at any pace.
+    tells.extend(respond::sync(svc, slug, root, muted(WATCH_ISSUES), report, now).await);
+    tells.extend(
+        maintain::sync(
+            svc,
+            slug,
+            root,
+            muted(WATCH_DEPENDABOT_PRS),
+            muted(WATCH_SECURITY_ALERTS),
+            report,
+            now,
+        )
+        .await,
+    );
+    for sync in [operate::sync, tidy::sync, evolve::sync] {
+        tells.extend(sync(slug, report, now));
+    }
     decision::settle_from_items(store, slug, &ledger);
     for tell in &tells {
         svc.post_tell(slug, tell);
@@ -188,7 +218,6 @@ impl DoppelService {
     /// When the day's dollar budget has room again: the oldest spends of
     /// the last 24 hours, across projects, age out. `None` when it is not
     /// spent, or the budget is a share of the plan (or there is none).
-    #[allow(dead_code)] // first caller: the paid steps (P4.4 on)
     pub(super) fn budget_frees_at(
         &self,
         state: &AppHandleState,
