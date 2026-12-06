@@ -122,3 +122,256 @@ fn a_crash_is_an_unclean_gap_from_the_last_tick() {
     assert!(short.gap.is_none());
     assert_eq!(short.interrupted, [cut]);
 }
+
+mod catch_up {
+    use super::*;
+    use raum_core::config::{DoppelConfig, DoppelRoutine};
+    use raum_core::doppel::duty::evolve::{STEP_EXPLORING, STEP_OFFERED};
+    use raum_core::doppel::duty::{Actor, DutyState, NewDuty, Opened};
+    use raum_core::doppel::sources::{RoutineRun, SourceState};
+    use raum_core::doppel::{DoppelActivity, DoppelItem, DutyKind, ItemStatus};
+
+    const DAY: u64 = 24 * HOUR;
+
+    fn activity(kind: ActivityKind, item: Option<&str>, auto: bool) -> DoppelActivity {
+        DoppelActivity {
+            kind,
+            item_id: item.map(str::to_string),
+            detail: None,
+            auto,
+            started_at_ms: NOW - 4 * HOUR,
+        }
+    }
+
+    fn cut(project: &str, kind: ActivityKind, item: Option<&str>, auto: bool) -> Interrupted {
+        Interrupted {
+            project: project.into(),
+            activity: activity(kind, item, auto),
+        }
+    }
+
+    fn card(id: &str, requested: bool, research: Option<&str>) -> DoppelItem {
+        DoppelItem {
+            id: id.into(),
+            title: format!("card {id}"),
+            status: ItemStatus::Open,
+            research_requested: requested,
+            research: research.map(str::to_string),
+            ..DoppelItem::default()
+        }
+    }
+
+    fn ledger_with(items: Vec<DoppelItem>) -> Ledger {
+        Ledger {
+            items,
+            ..Ledger::default()
+        }
+    }
+
+    #[test]
+    fn user_requested_research_cut_off_is_started_again_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        begin(&store, NOW - 10 * HOUR);
+        mark_alive(&store, NOW - 5 * HOUR);
+        let research = cut("app", ActivityKind::Researching, Some("c1"), false);
+        // Listed twice (two entries on the board): one rerun.
+        record_stop(&store, vec![research.clone(), research], NOW - 5 * HOUR);
+        let ledger = ledger_with(vec![card("c1", true, None)]);
+        let started = begin(&store, NOW);
+        assert_eq!(
+            cut_offs(&started.interrupted, |_| ledger.clone()),
+            [CutOff::Rerun {
+                project: "app".into(),
+                item_id: "c1".into(),
+                title: "card c1".into(),
+            }]
+        );
+        // The next start has nothing left to start again.
+        let again = begin(&store, NOW + HOUR);
+        assert!(cut_offs(&again.interrupted, |_| ledger.clone()).is_empty());
+        // One that already has its report, or was closed meanwhile, is not
+        // started again.
+        let interrupted = [cut("app", ActivityKind::Researching, Some("c1"), false)];
+        let done = ledger_with(vec![card("c1", true, Some("It is fine."))]);
+        assert!(cut_offs(&interrupted, |_| done.clone()).is_empty());
+        let mut closed = card("c1", true, None);
+        closed.status = ItemStatus::Dismissed;
+        assert!(cut_offs(&interrupted, |_| ledger_with(vec![closed.clone()])).is_empty());
+    }
+
+    #[test]
+    fn an_automatic_run_cut_off_is_only_listed() {
+        let ledger = ledger_with(vec![card("c2", false, None)]);
+        let interrupted = [
+            // doppel's own investigation of a card nobody asked about.
+            cut("app", ActivityKind::Researching, Some("c2"), true),
+            cut("app", ActivityKind::Looking, None, true),
+            cut("app", ActivityKind::Studying, None, true),
+            cut("app", ActivityKind::Scouting, None, true),
+            cut("app", ActivityKind::Reflecting, None, true),
+            // A card that is gone.
+            cut("app", ActivityKind::Researching, Some("gone"), false),
+        ];
+        assert!(cut_offs(&interrupted, |_| ledger.clone()).is_empty());
+        // They stay listed on the gap.
+        let dir = tempfile::tempdir().unwrap();
+        let store = DoppelStore::new(dir.path());
+        begin(&store, NOW - 10 * HOUR);
+        record_stop(&store, interrupted.to_vec(), NOW - 5 * HOUR);
+        let gap = begin(&store, NOW).gap.unwrap();
+        assert_eq!(gap.interrupted, interrupted);
+    }
+
+    #[test]
+    fn a_fix_cut_off_is_said_and_never_retried() {
+        let ledger = ledger_with(vec![card("c3", false, None)]);
+        let found = cut_offs(
+            &[cut("app", ActivityKind::StartingFix, Some("c3"), true)],
+            |_| ledger.clone(),
+        );
+        assert_eq!(
+            found,
+            [CutOff::Fix {
+                project: "app".into(),
+                item_id: "c3".into(),
+                title: "card c3".into(),
+            }]
+        );
+        assert_eq!(found[0].caught_up(5).what, CaughtUpKind::Fix);
+    }
+
+    fn open(svc: &DoppelService, subject: &str, due: Option<u64>) -> String {
+        let new = NewDuty {
+            kind: DutyKind::Verify,
+            subject: subject.into(),
+            title: format!("check {subject}"),
+            state: DutyState::Waiting,
+            next_actor: Actor::Outside,
+            due_ms: due,
+            ..NewDuty::default()
+        };
+        match svc.store().open_duty("app", new, NOW - 2 * DAY).unwrap() {
+            Opened::New(d) => d.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Every duty of `app` as stored, serialised.
+    fn rows(svc: &DoppelService) -> Vec<String> {
+        svc.store()
+            .duties("app", DutyFilter::All)
+            .iter()
+            .map(|d| serde_json::to_string(d).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn duties_due_inside_the_gap_are_listed_and_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let late = open(&svc, "e2e@abc", Some(NOW - 3 * HOUR));
+        open(&svc, "lint@abc", Some(NOW + DAY));
+        open(&svc, "undated", None);
+        let gap = RuntimeGap {
+            id: 1,
+            from_ms: NOW - 6 * HOUR,
+            to_ms: NOW,
+            clean: true,
+            interrupted: Vec::new(),
+            caught_up: Vec::new(),
+        };
+        let before = rows(&svc);
+        let cfg = DoppelConfig::default();
+        let found = gather(&svc, &[("app".to_string(), cfg)], &gap, 0);
+        assert_eq!(
+            found,
+            [raum_core::doppel::runtime::CaughtUp {
+                project: "app".into(),
+                what: CaughtUpKind::Duty,
+                due_ms: NOW - 3 * HOUR,
+                note: "check e2e@abc".into(),
+                id: Some(late),
+            }]
+        );
+        assert_eq!(rows(&svc), before, "the duty rows are untouched");
+    }
+
+    #[test]
+    fn a_routine_that_fell_into_the_gap_is_gathered() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let routine = DoppelRoutine {
+            name: "staging green".into(),
+            schedule: "every 2 hours".into(),
+            instruction: "check staging".into(),
+            ..DoppelRoutine::default()
+        };
+        let id = routine.id();
+        SourceState::update(&svc.sources_path("app"), |s| {
+            s.routines.insert(
+                id,
+                RoutineRun {
+                    since_ms: NOW - 7 * HOUR,
+                    last_fired_ms: NOW - 7 * HOUR,
+                },
+            );
+        });
+        let cfg = DoppelConfig {
+            routines: vec![routine],
+            ..DoppelConfig::default()
+        };
+        let gap = RuntimeGap {
+            id: 1,
+            from_ms: NOW - 6 * HOUR,
+            to_ms: NOW,
+            clean: true,
+            interrupted: Vec::new(),
+            caught_up: Vec::new(),
+        };
+        let found = gather(&svc, &[("app".to_string(), cfg.clone())], &gap, 0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].what, found[0].due_ms, found[0].note.as_str()),
+            (CaughtUpKind::Routine, NOW - 5 * HOUR, "staging green")
+        );
+        // Muted, it does not fire, so it is not listed either.
+        let muted = DoppelConfig {
+            muted: vec![cfg.routines[0].id()],
+            ..cfg
+        };
+        assert!(gather(&svc, &[("app".to_string(), muted)], &gap, 0).is_empty());
+    }
+
+    #[test]
+    fn an_exploration_cut_off_goes_back_for_a_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = DoppelService::with_root(dir.path());
+        let new = NewDuty {
+            kind: DutyKind::Evolve,
+            subject: "explore:general:2026-12-01".into(),
+            title: "Ideas for this project".into(),
+            state: DutyState::Waiting,
+            next_actor: Actor::Doppel,
+            step: STEP_EXPLORING.into(),
+            ..NewDuty::default()
+        };
+        let Opened::New(duty) = svc.store().open_duty("app", new, NOW - HOUR).unwrap() else {
+            panic!("not opened");
+        };
+        // One changed after this start began is left alone: a click now.
+        assert_eq!(release_explorations(&svc, "app", NOW - 2 * HOUR), 0);
+        assert_eq!(release_explorations(&svc, "app", NOW), 1);
+        let after = svc
+            .store()
+            .duties("app", DutyFilter::Live)
+            .into_iter()
+            .find(|d| d.id == duty.id)
+            .unwrap();
+        assert_eq!(after.step, STEP_OFFERED);
+        assert_eq!(after.next_actor, Actor::Developer);
+        assert!(after.result.unwrap().contains("raum quit while it ran"));
+        // Nothing is left to release.
+        assert_eq!(release_explorations(&svc, "app", NOW), 0);
+    }
+}

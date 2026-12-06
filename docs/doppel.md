@@ -1695,6 +1695,28 @@ require a merge queue, grouped updates, `0.x` minor bumps and anything
 doppel cannot classify are left for you. At most three merges per heartbeat,
 each logged in the thread.
 
+## When raum is closed
+
+doppel runs inside raum. When raum is closed, nothing is watched. Quitting
+raum stops what doppel runs in the background, and raum notes when it quit
+and what was cut off. If raum stopped without quitting (a crash, the
+machine turned off), it counts from the last minute doppel was running.
+
+When raum starts again after ten minutes or more, doppel catches up before
+anything else:
+
+- What came due while raum was closed is noted: checks it owed you,
+  routines, and a focus that expired. Nothing it owes you is marked late in
+  its record; the next round of checks takes them up first, within your
+  budget.
+- A routine that was due while raum was closed fires once, and the look is
+  told it is late.
+- An investigation you asked for that quitting cut off is started again,
+  once, and its card says so. A fix that was being started is not started
+  again; its card says it was cut off. An exploration you clicked goes back
+  to its message for your next click. Anything else that was running is
+  only noted.
+
 ## Configuration
 
 **Settings → doppel** has the global switch, desktop notifications, the
@@ -1865,7 +1887,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   look's session read-only with the deny list over a config that asks for
   `danger-full-access`. Rerun them after a Codex update.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
-- doppel does not run while raum is closed.
+- doppel does not run while raum is closed. A CI run that failed and
+  recovered while raum was closed is not seen.
 - Errors are read from Kubernetes, Fly, Application Insights and Log
   Analytics only. Sentry, Datadog, New Relic, Grafana, Prometheus,
   CloudWatch, OpenTelemetry collectors and uptime monitors come later.
