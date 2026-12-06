@@ -1056,6 +1056,7 @@ impl DoppelStore {
                         item_id,
                         correction,
                         certainty,
+                        ..
                     } = e.effect
                     else {
                         return None;

@@ -440,6 +440,23 @@ settled:
 - **An exploration toward your focus.** See
   [Exploring toward your focus](#exploring-toward-your-focus).
 
+**Replying to one of these messages decides it.** Choose **Reply** on the
+message and say what you think:
+
+- you agree: what doppel proposed stands, as yours;
+- it is wrong: doppel looks at it again, with what you wrote as evidence;
+- it is not wanted: it is dropped, where its menu offers **Not needed**;
+- you already handled it: it is done, "Handled by you.", where its menu
+  offers **Already done**;
+- you correct it: your words replace its result.
+
+The message under yours says what changed. A reply never starts anything:
+no investigation, no fix, no spending and no permission. A duty that looks
+again waits for its turn and the budget like any other. A reply to a
+message written from outside text (an issue, log lines, an exploration you
+started) is only noted; its **⋯** menu decides. Undo does not take a reply
+back; the message's **⋯** menu decides again.
+
 ### Exploring toward your focus
 
 When doppel knows what you are working toward, it now and then explores in

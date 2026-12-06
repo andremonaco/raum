@@ -113,6 +113,17 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
             }
         }
         Effect::Verdict {
+            verdict,
+            duty_id: Some(_),
+            ..
+        } => match verdict {
+            VerdictKind::Agreed => "Noted: it stands as you agreed.".to_string(),
+            VerdictKind::Wrong => "doppel looks at it again, with what you said.".to_string(),
+            VerdictKind::NotWanted => "Dropped, as you said.".to_string(),
+            VerdictKind::AlreadyHandled => "Marked done: handled by you.".to_string(),
+            VerdictKind::Corrected => "Noted your words in its place.".to_string(),
+        },
+        Effect::Verdict {
             verdict, item_id, ..
         } => {
             let title = w.title(item_id.as_deref());

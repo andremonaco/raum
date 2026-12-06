@@ -29,6 +29,7 @@ use super::{
     MAX_ATTEMPTS, NewDuty, PaceNeed, Paid, SpendGate, Tell, backoff_ms, evolve, maintain, one_line,
     operate, respond, spend_gate, tidy, work_title,
 };
+use crate::doppel::effects::VerdictKind;
 use crate::doppel::model::WorkKind;
 use crate::doppel::origin::Origin;
 use crate::doppel::prompt::identity;
@@ -644,6 +645,98 @@ pub fn step_failed(duty: &mut Duty, why: &str, now_ms: u64) {
         text: format!("the closer look failed: {why}"),
         ..Evidence::default()
     });
+}
+
+// ---- replies -------------------------------------------------------------
+
+/// The duty's message carries text a model wrote from outside the project
+/// (an issue, log lines, the web): a run that read that reply changes
+/// nothing (merge notes, ruling 3), so what the developer said is only
+/// recorded, and they decide with the message's ⋯ menu.
+#[must_use]
+pub fn reply_reads_outside(duty: &Duty) -> bool {
+    spec(duty.kind).is_none_or(|s| s.outside_text)
+        || duty.origin == Origin::ModelFromOutsideText
+        || (duty.kind == DutyKind::Evolve && evolve::EvolveDetail::of(duty).clicked)
+}
+
+/// What the developer's reply to a duty's message decides (plan 60 P6.9),
+/// on a live duty of the five kinds whose message read no outside text:
+/// - agreed: what doppel proposed stands, as the developer's;
+/// - wrong: open again, doppel looking next, with their correction as
+///   evidence;
+/// - not wanted: dropped, where the duty offers Not needed;
+/// - already handled: done, "Handled by you.", where it offers Already done;
+/// - corrected: its result becomes their words.
+///
+/// Returns whether it changed the duty. A reply never starts anything,
+/// never spends and never grants: no run, no fix, no permission, and the
+/// duty's origin, caps and runs stay as they were. A duty opened again
+/// waits for the picker and the gate like any other.
+pub fn apply_reply(duty: &mut Duty, verdict: VerdictKind, text: Option<&str>, now_ms: u64) -> bool {
+    if !duty.state.is_live() || reply_reads_outside(duty) {
+        return false;
+    }
+    let words = text
+        .map(|t| clip(&redact_text(&one_line(t)), MAX_SUMMARY_CHARS))
+        .filter(|t| !t.is_empty());
+    let said = |duty: &mut Duty, line: String| {
+        duty.evidence.push(Evidence {
+            source: EvidenceSource::Developer,
+            at_ms: now_ms,
+            text: line,
+            ..Evidence::default()
+        });
+    };
+    match verdict {
+        VerdictKind::Agreed => {
+            if duty.next_actor != Actor::Developer {
+                return false;
+            }
+            let what = duty.result.clone().unwrap_or_else(|| work_title(duty));
+            said(duty, format!("You agreed: {}", one_line(&what)));
+        }
+        VerdictKind::Wrong => {
+            duty.state = DutyState::Open;
+            duty.next_actor = Actor::Doppel;
+            duty.step = ASK_STEP.to_string();
+            duty.retry_at_ms = None;
+            duty.result = Some("You said this is wrong; doppel looks again.".to_string());
+            said(
+                duty,
+                words.map_or_else(
+                    || "You said this is wrong.".to_string(),
+                    |w| format!("You said this is wrong: {w}"),
+                ),
+            );
+        }
+        VerdictKind::NotWanted => {
+            if !actions(duty).contains(&super::ACTION_DROP) {
+                return false;
+            }
+            duty.state = DutyState::Dropped;
+            duty.retry_at_ms = None;
+            duty.result = Some("You said it is not wanted.".to_string());
+            said(duty, "You said it is not wanted.".to_string());
+        }
+        VerdictKind::AlreadyHandled => {
+            if !actions(duty).contains(&super::ACTION_DONE) {
+                return false;
+            }
+            duty.state = DutyState::Done;
+            duty.retry_at_ms = None;
+            duty.result = Some("Handled by you.".to_string());
+            said(duty, "You said you handled it.".to_string());
+        }
+        VerdictKind::Corrected => {
+            let Some(words) = words else {
+                return false;
+            };
+            duty.result = Some(words.clone());
+            said(duty, format!("You corrected it: {words}"));
+        }
+    }
+    true
 }
 
 // ---- what the developer sees ---------------------------------------------

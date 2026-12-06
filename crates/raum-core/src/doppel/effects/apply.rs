@@ -218,6 +218,10 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 refuse(e, CHANGED_SINCE, now_ms);
             }
         }
+        // Decided on its duty by the caller: nothing on the ledger.
+        Effect::Verdict {
+            duty_id: Some(_), ..
+        } => {}
         Effect::Verdict {
             verdict,
             item_id,
@@ -547,7 +551,15 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
         Effect::Start { .. } | Effect::Ask { .. } => false,
     };
     if !done {
-        return Err(if matches!(e.effect, Effect::Start { .. }) {
+        let nothing = matches!(
+            e.effect,
+            Effect::Start { .. }
+                | Effect::Verdict {
+                    duty_id: Some(_),
+                    ..
+                }
+        );
+        return Err(if nothing {
             NOTHING_TO_UNDO
         } else {
             UNDO_CHANGED

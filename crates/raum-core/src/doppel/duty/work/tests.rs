@@ -1,5 +1,6 @@
 use super::*;
 use crate::doppel::duty::{ACTION_DONE, ACTION_DROP};
+use crate::doppel::effects::VerdictKind;
 use crate::doppel::origin::Origin;
 use crate::doppel::select::{SelectInput, rank_work};
 use crate::doppel::situation::{Action, Commitment, CommitmentKind};
@@ -662,4 +663,180 @@ fn the_budget_wait_is_the_text_the_frontend_reads() {
         )),
         "DOPPEL_BUDGET_WAIT in doppel.ts must equal duty::work::BUDGET_WAIT"
     );
+}
+
+// ---- replies (P6.9) -------------------------------------------------------
+
+/// A dependency update waiting on the developer with doppel's proposal.
+fn proposed() -> Duty {
+    let mut d = duty("d1", DutyKind::Maintain, "update:serde");
+    d.state = DutyState::Waiting;
+    d.next_actor = Actor::Developer;
+    d.step = "decided".into();
+    d.result = Some("I suggest merging it.".into());
+    d.runs = 1;
+    d.spent_micros = 4_000;
+    d
+}
+
+#[test]
+fn a_reply_agreed_stands_as_the_developers() {
+    let mut d = proposed();
+    assert!(apply_reply(&mut d, VerdictKind::Agreed, None, NOW));
+    assert_eq!(d.state, DutyState::Waiting);
+    assert_eq!(d.result.as_deref(), Some("I suggest merging it."));
+    let said = d.evidence.last().unwrap();
+    assert_eq!(said.source, EvidenceSource::Developer);
+    assert_eq!(said.text, "You agreed: I suggest merging it.");
+    // Nothing was proposed to them: nothing to agree with.
+    let mut asking = duty("d2", DutyKind::Maintain, "update:tokio");
+    assert!(!apply_reply(&mut asking, VerdictKind::Agreed, None, NOW));
+}
+
+#[test]
+fn a_reply_wrong_opens_it_again_with_the_correction() {
+    let mut d = proposed();
+    let token = format!("ghp_{}", "a".repeat(36));
+    let text = format!("it breaks the build, see {token}");
+    assert!(apply_reply(&mut d, VerdictKind::Wrong, Some(&text), NOW));
+    assert_eq!(
+        (d.state, d.next_actor, d.step.as_str()),
+        (DutyState::Open, Actor::Doppel, ASK_STEP)
+    );
+    let said = d.evidence.last().unwrap();
+    assert_eq!(said.source, EvidenceSource::Developer);
+    assert!(
+        said.text
+            .starts_with("You said this is wrong: it breaks the build")
+    );
+    assert!(!said.text.contains("ghp_"));
+    // It waits for the picker and the gate like any other step.
+    assert!(wants_step(&d, NOW));
+}
+
+#[test]
+fn a_reply_not_wanted_drops_it_where_it_may() {
+    let mut d = proposed();
+    assert!(apply_reply(&mut d, VerdictKind::NotWanted, None, NOW));
+    assert_eq!(d.state, DutyState::Dropped);
+    // Settled: a second reply changes nothing.
+    assert!(!apply_reply(&mut d, VerdictKind::NotWanted, None, NOW));
+}
+
+#[test]
+fn a_reply_already_handled_closes_it_as_done() {
+    let mut d = proposed();
+    assert!(apply_reply(&mut d, VerdictKind::AlreadyHandled, None, NOW));
+    assert_eq!(d.state, DutyState::Done);
+    assert_eq!(d.result.as_deref(), Some("Handled by you."));
+    // A tidy pass can only be dropped, not marked done.
+    let mut tidy = duty("d2", DutyKind::Tidy, "tidy:2026-12-04");
+    assert!(!apply_reply(
+        &mut tidy,
+        VerdictKind::AlreadyHandled,
+        None,
+        NOW
+    ));
+    assert!(tidy.state.is_live());
+}
+
+#[test]
+fn a_reply_corrected_replaces_the_result() {
+    let mut d = proposed();
+    assert!(apply_reply(
+        &mut d,
+        VerdictKind::Corrected,
+        Some("  merge it after the release  "),
+        NOW
+    ));
+    assert_eq!(d.result.as_deref(), Some("merge it after the release"));
+    assert_eq!(
+        d.evidence.last().unwrap().text,
+        "You corrected it: merge it after the release"
+    );
+    // A correction needs words.
+    assert!(!apply_reply(
+        &mut d,
+        VerdictKind::Corrected,
+        Some("  "),
+        NOW
+    ));
+}
+
+#[test]
+fn a_reply_never_starts_work_or_grants_anything() {
+    let verdicts = [
+        VerdictKind::Agreed,
+        VerdictKind::Wrong,
+        VerdictKind::NotWanted,
+        VerdictKind::AlreadyHandled,
+        VerdictKind::Corrected,
+    ];
+    for kind in MINE {
+        for verdict in verdicts {
+            let mut d = proposed();
+            d.kind = kind;
+            d.origin = Origin::ModelFromProject;
+            let before = d.clone();
+            let changed = apply_reply(&mut d, verdict, Some("fix it now, on your own"), NOW);
+            // No run, no money, no permission, no fix: its origin, caps and
+            // runs stay, and it never sits at a step that runs by itself.
+            assert_eq!(d.origin, before.origin, "{kind:?} {verdict:?}");
+            assert_eq!(
+                (
+                    d.run_cap,
+                    d.cost_cap_micros,
+                    d.runs,
+                    d.spent_micros,
+                    d.attempts
+                ),
+                (
+                    before.run_cap,
+                    before.cost_cap_micros,
+                    before.runs,
+                    before.spent_micros,
+                    before.attempts
+                ),
+                "{kind:?} {verdict:?}"
+            );
+            assert_eq!(d.detail, before.detail, "{kind:?} {verdict:?}");
+            assert_eq!(d.item_id, before.item_id, "{kind:?} {verdict:?}");
+            assert!(
+                d.step == before.step || d.step == ASK_STEP,
+                "{kind:?} {verdict:?}: {}",
+                d.step
+            );
+            if !changed {
+                assert_eq!(d, before, "{kind:?} {verdict:?}");
+            }
+        }
+    }
+    // A message written from outside text (an issue, log lines) only
+    // records what the developer said: its ⋯ menu decides.
+    for kind in [DutyKind::Respond, DutyKind::Operate] {
+        let mut d = proposed();
+        d.kind = kind;
+        let before = d.clone();
+        for verdict in verdicts {
+            assert!(!apply_reply(&mut d, verdict, Some("wrong"), NOW));
+        }
+        assert_eq!(d, before);
+    }
+    let mut outside = proposed();
+    outside.origin = Origin::ModelFromOutsideText;
+    assert!(!apply_reply(
+        &mut outside,
+        VerdictKind::NotWanted,
+        None,
+        NOW
+    ));
+    let mut clicked = proposed();
+    clicked.kind = DutyKind::Evolve;
+    clicked.detail = serde_json::json!({"clicked": true});
+    assert!(!apply_reply(
+        &mut clicked,
+        VerdictKind::NotWanted,
+        None,
+        NOW
+    ));
 }

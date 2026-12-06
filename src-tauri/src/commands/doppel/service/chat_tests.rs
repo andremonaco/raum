@@ -2173,3 +2173,191 @@ async fn the_owner_corrects_the_model_through_the_chat() {
     assert!(l.understanding.rejected.contains_key(&fly));
     untouched(&f);
 }
+
+/// A dependency update waiting on the developer, and the row that tells of
+/// it in the chat.
+fn duty_row(f: &Fixture, kind: raum_core::doppel::DutyKind) -> (String, u64) {
+    use raum_core::doppel::duty::{Actor, DutyState, NewDuty, Opened};
+    let opened = f
+        .svc
+        .store()
+        .open_duty(
+            SLUG,
+            NewDuty {
+                kind,
+                subject: "update:serde".into(),
+                title: "Update serde".into(),
+                state: DutyState::Waiting,
+                next_actor: Actor::Developer,
+                step: "decided".into(),
+                result: Some("I suggest merging it.".into()),
+                origin: Origin::ModelFromProject,
+                run_cap: 3,
+                cost_cap_micros: 100_000,
+                ..NewDuty::default()
+            },
+            now_ms(),
+        )
+        .unwrap();
+    let Opened::New(duty) = opened else {
+        panic!("{opened:?}");
+    };
+    let row = f
+        .svc
+        .append(
+            SLUG,
+            ThreadMessage {
+                role: ThreadRole::Doppel,
+                text: "Update serde: I suggest merging it.".into(),
+                duty_id: Some(duty.id.clone()),
+                ..ThreadMessage::default()
+            },
+        )
+        .unwrap();
+    (duty.id, row.seq)
+}
+
+fn verdict_op(kind: &str, note: Option<&str>) -> DoppelOp {
+    DoppelOp {
+        kind: Some(kind.into()),
+        note: note.map(str::to_string),
+        ..op("verdict")
+    }
+}
+
+#[tokio::test]
+async fn a_reply_on_a_duty_row_decides_the_duty_and_starts_nothing() {
+    use raum_core::doppel::duty::DutyState;
+    use raum_core::doppel::{DutyFilter, DutyKind};
+    let f = Fixture::new();
+    let (id, row) = duty_row(&f, DutyKind::Maintain);
+    let on_row = || {
+        Some(ReplyTarget {
+            seq: Some(row),
+            item_id: None,
+        })
+    };
+    let duty = |f: &Fixture| {
+        f.svc
+            .store()
+            .duties(SLUG, DutyFilter::All)
+            .into_iter()
+            .find(|d| d.id == id)
+            .unwrap()
+    };
+    let before = duty(&f);
+
+    // Corrected: their words become its result.
+    let m = f.send(
+        "merge it after the release",
+        MessageScope::Project,
+        on_row(),
+    );
+    f.answer(
+        RunKind::Ingest,
+        vec![verdict_op("corrected", Some("merge it after the release"))],
+        None,
+    );
+    f.turn(m.seq).await;
+    let d = duty(&f);
+    assert_eq!(d.result.as_deref(), Some("merge it after the release"));
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(effects.len(), 1);
+    assert_eq!(effects[0].state, EffectState::Applied);
+    assert!(matches!(
+        &effects[0].effect,
+        Effect::Verdict { duty_id: Some(on), .. } if *on == id
+    ));
+
+    // Wrong: open again, doppel looking next, their message as evidence.
+    let m = f.send(
+        "that is wrong, the build breaks with it",
+        MessageScope::Project,
+        on_row(),
+    );
+    f.answer(RunKind::Ingest, vec![verdict_op("wrong", None)], None);
+    f.turn(m.seq).await;
+    let d = duty(&f);
+    assert_eq!(d.state, DutyState::Open);
+    assert_eq!(
+        d.evidence.last().map(|e| e.text.as_str()),
+        Some("You said this is wrong: that is wrong, the build breaks with it")
+    );
+
+    // Already handled: done, by them.
+    let m = f.send("I merged it this morning", MessageScope::Project, on_row());
+    f.answer(
+        RunKind::Ingest,
+        vec![verdict_op("already_handled", None)],
+        None,
+    );
+    f.turn(m.seq).await;
+    let d = duty(&f);
+    assert_eq!(d.state, DutyState::Done);
+    assert_eq!(d.result.as_deref(), Some("Handled by you."));
+
+    // Settled: a later verdict only records what they said.
+    let m = f.send("no wait, that was wrong", MessageScope::Project, on_row());
+    f.answer(RunKind::Ingest, vec![verdict_op("wrong", None)], None);
+    f.answer(RunKind::Reply, Vec::new(), Some("Noted."));
+    f.turn(m.seq).await;
+    assert_eq!(duty(&f).state, DutyState::Done);
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(effects[0].state, EffectState::Recorded);
+
+    // Only chat runs ran: no step, no research, no fix; nothing was
+    // started, and its caps, runs and origin are as they were.
+    assert!(
+        f.kinds()
+            .iter()
+            .all(|k| matches!(k, RunKind::Ingest | RunKind::Reply)),
+        "{:?}",
+        f.kinds()
+    );
+    assert!(f.env.started.lock().unwrap().is_empty());
+    let d = duty(&f);
+    assert_eq!(
+        (
+            d.origin,
+            d.run_cap,
+            d.cost_cap_micros,
+            d.runs,
+            d.spent_micros
+        ),
+        (
+            before.origin,
+            before.run_cap,
+            before.cost_cap_micros,
+            before.runs,
+            before.spent_micros
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_reply_on_an_issue_duty_row_is_only_recorded() {
+    use raum_core::doppel::{DutyFilter, DutyKind};
+    let f = Fixture::new();
+    let (id, row) = duty_row(&f, DutyKind::Respond);
+    let m = f.send(
+        "not wanted",
+        MessageScope::Project,
+        Some(ReplyTarget {
+            seq: Some(row),
+            item_id: None,
+        }),
+    );
+    f.answer(RunKind::Ingest, vec![verdict_op("not_wanted", None)], None);
+    f.answer(RunKind::Reply, Vec::new(), Some("Noted."));
+    f.turn(m.seq).await;
+    let d = f
+        .svc
+        .store()
+        .duties(SLUG, DutyFilter::All)
+        .into_iter()
+        .find(|d| d.id == id)
+        .unwrap();
+    assert!(d.state.is_live());
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(effects[0].state, EffectState::Recorded);
+}

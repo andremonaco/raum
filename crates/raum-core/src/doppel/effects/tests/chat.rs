@@ -1526,6 +1526,7 @@ fn every_applied_effect_has_an_undo_label() {
                 item_id: Some("c1".into()),
                 correction: None,
                 certainty: ReplyCertainty::Explicit,
+                duty_id: None,
             },
             EffectState::Recorded,
             now(),
@@ -1567,4 +1568,61 @@ fn answered_questions_say_what_the_click_did() {
     );
     // Awaiting effects have their own row: the receipt leaves them out.
     assert!(receipt_lines(&r.effects, "shop", |_| None, 0).is_empty());
+}
+
+#[test]
+fn a_reply_that_decided_a_duty_says_so_and_has_no_undo() {
+    let lines = [
+        (VerdictKind::Agreed, "Noted: it stands as you agreed."),
+        (
+            VerdictKind::Wrong,
+            "doppel looks at it again, with what you said.",
+        ),
+        (VerdictKind::NotWanted, "Dropped, as you said."),
+        (VerdictKind::AlreadyHandled, "Marked done: handled by you."),
+        (VerdictKind::Corrected, "Noted your words in its place."),
+    ];
+    let mut l = Ledger::default();
+    for (verdict, line) in lines {
+        let mut e = MessageEffect::new(
+            SEQ,
+            Effect::Verdict {
+                verdict,
+                item_id: None,
+                correction: None,
+                certainty: ReplyCertainty::Explicit,
+                duty_id: Some("d1".into()),
+            },
+            EffectState::Applied,
+            now(),
+        );
+        assert_eq!(
+            receipt_lines(std::slice::from_ref(&e), "shop", |_| None, 0),
+            [line.to_string()]
+        );
+        assert_eq!(view(&e, "shop", |_| None, 0).undo_label, None);
+        // Applying it again changes nothing on the ledger and keeps it
+        // applied; Undo has nothing to take back.
+        let before = l.clone();
+        let m = ThreadMessage {
+            seq: SEQ,
+            role: ThreadRole::User,
+            ..ThreadMessage::default()
+        };
+        let ctx = ApplyCtx {
+            message: &m,
+            clicked: false,
+            offset_min: 0,
+        };
+        apply(&mut e, &mut l, &ctx, now());
+        assert_eq!(e.state, EffectState::Applied);
+        assert_eq!(l, before);
+        assert_eq!(
+            undo(&mut e, &mut l, now()),
+            Err(NOTHING_TO_UNDO.to_string())
+        );
+        // It reads back as written.
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(serde_json::from_value::<MessageEffect>(json).unwrap(), e);
+    }
 }
