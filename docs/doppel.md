@@ -150,8 +150,9 @@ focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
 with the face cheering), what is new and needs you (the most pressing with
 its one action), what it checked and could not see, and how many looks it
-took and what they cost. When nothing needed you it says so in one line and
-goes away by itself. The last briefing stays in the chat as a message.
+took and what they cost. When nothing was raised or handled while you were
+away there is no briefing at all: nothing happened, so nothing is said. The
+last briefing stays in the chat as a message.
 
 **The first look.** When a project doppel has never looked at becomes the
 active one, doppel takes a first look at once instead of waiting for a

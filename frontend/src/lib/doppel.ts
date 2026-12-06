@@ -1409,7 +1409,8 @@ export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
 export const doppelBriefingOpen = (b: DoppelBriefing): DoppelBriefItem[] =>
   b.raised.filter((i) => i.status === "open");
 
-/** Nothing raised, handled or merged while the user was away. */
+/** Nothing raised, handled or merged while the user was away: a return
+ *  that gets no briefing at all. */
 export const doppelBriefingQuiet = (b: DoppelBriefing): boolean =>
   b.raised.length + doppelBriefingWins(b).count === 0;
 
@@ -1439,10 +1440,9 @@ export function doppelBriefingWins(b: DoppelBriefing): {
 /** The briefing in one line: how long, what it handled, what needs you. */
 export function doppelBriefingSummary(b: DoppelBriefing): string {
   const lines = doppelBriefingLines(b);
-  const what = lines.quiet
-    ? "nothing needed you"
-    : [lines.handled?.toLowerCase(), lines.needs].filter(Boolean).join(" · ") ||
-      `${b.raised.length} raised, already taken up`;
+  const what =
+    [lines.handled?.toLowerCase(), lines.needs].filter(Boolean).join(" · ") ||
+    `${b.raised.length} raised, already taken up`;
   return `While you were away (${lines.away}): ${what}`;
 }
 
@@ -1461,8 +1461,7 @@ function usd(micros: number): string {
 }
 
 /** The briefing in words, reward first. Every field is `null` when there is
- *  nothing to say about it; `quiet` is the one line for an absence where
- *  nothing needed the user. */
+ *  nothing to say about it. */
 export function doppelBriefingLines(b: DoppelBriefing): {
   away: string;
   handled: string | null;
@@ -1470,7 +1469,6 @@ export function doppelBriefingLines(b: DoppelBriefing): {
   checked: string | null;
   blind: string | null;
   cost: string | null;
-  quiet: string | null;
 } {
   const away = doppelAge(b.sinceMs, b.untilMs);
   const done = doppelBriefingWins(b).count;
@@ -1490,7 +1488,6 @@ export function doppelBriefingLines(b: DoppelBriefing): {
         ? `Could not see ${listWords(inWatchOrder(b.blind).map(doppelWatchShort))}`
         : null,
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
-    quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
   };
 }
 

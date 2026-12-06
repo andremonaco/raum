@@ -49,6 +49,7 @@ import {
   doppelActionTitle,
   doppelBriefingDue,
   doppelBriefingLines,
+  doppelBriefingQuiet,
   doppelBriefingReaction,
   doppelBriefingSince,
   doppelBriefingSummary,
@@ -1281,7 +1282,7 @@ describe("while you were away", () => {
     // What the user dismissed is not a reward, and alone it is not news either.
     const dismissedOnly = brief({ handled: [briefItem({ status: "dismissed" })] });
     expect(doppelBriefingReaction(dismissedOnly)).toBeNull();
-    expect(doppelBriefingLines(dismissedOnly).quiet).toBe("Nothing needed you.");
+    expect(doppelBriefingQuiet(dismissedOnly)).toBe(true);
   });
 
   it("leads with what it handled, then what needs you, what it checked and what it cost", () => {
@@ -1300,18 +1301,16 @@ describe("while you were away", () => {
       checked: "Checked pull requests and issues",
       blind: "Could not see CI and audits",
       cost: "14 looks · $0.03",
-      quiet: null,
     });
     expect(doppelBriefingSummary(b)).toBe("While you were away (3h): handled 2 · 1 new needs you");
     expect(doppelBriefingReaction(b)).toBe("cheer");
   });
 
-  it("says in one quiet line when nothing needed you", () => {
+  it("calls an absence where nothing was raised or handled quiet", () => {
     const b = brief({ costMicros: 0, looks: 1 });
-    const lines = doppelBriefingLines(b);
-    expect(lines.quiet).toBe("Nothing needed you.");
-    expect(lines.cost).toBe("1 look");
-    expect(doppelBriefingSummary(b)).toBe("While you were away (3h): nothing needed you");
+    expect(doppelBriefingQuiet(b)).toBe(true);
+    expect(doppelBriefingQuiet(brief({ raised: [briefItem()] }))).toBe(false);
+    expect(doppelBriefingLines(b).cost).toBe("1 look");
     expect(doppelBriefingReaction(b)).toBeNull();
     expect(doppelBriefingReaction(brief({ raised: [briefItem()] }))).toBe("perk");
     expect(doppelBriefingLines(brief({ costMicros: 2_000 })).cost).toBe("14 looks · $<0.01");

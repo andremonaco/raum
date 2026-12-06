@@ -392,37 +392,33 @@ describe("<DoppelRoot> while you were away", () => {
     expect(doppelInbox()).toEqual({ open: true, focusComposer: false });
   });
 
-  it("says in one quiet line when nothing needed you, and nothing at all for a short absence", async () => {
+  it("says nothing for a short absence", async () => {
     backend({ since: NOW_MS - 60_000, briefing: briefing() });
     render(() => <DoppelRoot />);
     window.dispatchEvent(new Event("focus"));
     await new Promise((r) => setTimeout(r, 0));
     expect(called("doppel_briefing")).toHaveLength(0);
-    cleanup();
-
-    const quiet = briefing();
-    backend({ since: quiet.sinceMs, briefing: quiet });
-    render(() => <DoppelRoot />);
-    window.dispatchEvent(new Event("focus"));
-    await waitFor(() =>
-      expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(1),
-    );
-    const options = toast.mock.calls.find((c) => c[1]?.id === "doppel-briefing")![1];
-    expect(options.duration).toBeLessThan(10_000);
-    cleanup();
-    render(() => <DoppelBriefingToast briefing={quiet} toastId="b" />);
-    expect(screen.getByTestId("doppel-briefing-quiet").textContent).toBe("Nothing needed you.");
-    expect(screen.queryByTestId("doppel-briefing-open")).toBeNull();
   });
 
-  it("stays silent when doppel did nothing at all while you were away", async () => {
-    const idle = briefing({ looks: 0, checked: [], costMicros: 0 });
-    backend({ since: idle.sinceMs, briefing: idle });
+  it.each([
+    ["it looked and nothing needed you", briefing()],
+    ["it did nothing at all", briefing({ looks: 0, checked: [], costMicros: 0 })],
+    [
+      "all it handled was what you dismissed",
+      briefing({
+        handled: [
+          { projectSlug: "p", id: "h1", title: "Noise", kind: "risk", status: "dismissed" },
+        ],
+      }),
+    ],
+  ])("stays silent when %s while you were away", async (_name, quiet) => {
+    backend({ since: quiet.sinceMs, briefing: quiet });
     render(() => <DoppelRoot />);
     window.dispatchEvent(new Event("focus"));
     await waitFor(() => expect(called("doppel_briefing")).toHaveLength(1));
     await new Promise((r) => setTimeout(r, 0));
     expect(toast.mock.calls.filter((c) => c[1]?.id === "doppel-briefing")).toHaveLength(0);
+    // Not in the chat either.
     expect(doppelBriefing()).toBeNull();
   });
 });

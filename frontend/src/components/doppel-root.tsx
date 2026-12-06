@@ -16,7 +16,8 @@
  *     user (a reply, an investigation's report) gets a toast too,
  *   • "while you were away": the window's focus is reported to the backend,
  *     and coming back after half an hour or more shows a short briefing,
- *     once per return. It stays in the chat,
+ *     once per return, when something was raised or handled meanwhile; a
+ *     return to nothing new says nothing. It stays in the chat,
  *   • the first look: a project doppel has never looked at gets one as soon
  *     as it is the active project, and its result arrives as a toast with
  *     the face reacting, instead of a list appearing in silence.
@@ -82,8 +83,6 @@ const BRIEFING_TOAST_ID = "doppel-briefing";
 const FIX_TOAST_ID = "doppel-fix";
 const TOAST_MS = 10_000;
 const BRIEFING_MS = 15_000;
-/** A briefing that only says "nothing needed you" goes quickly. */
-const QUIET_BRIEFING_MS = 6_000;
 const TOAST_CLASSES = { content: "min-w-0 flex-1", title: "w-full" };
 /** How long a first look may still be running before its toast gives up. */
 const FIRST_LOOK_WAIT_MS = 5 * 60_000;
@@ -203,7 +202,6 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
   props,
 ) => {
   const away = () => doppelBriefingLines(props.briefing).away;
-  const quiet = () => doppelBriefingQuiet(props.briefing);
   const open = () => {
     openDoppelInbox();
     toast.dismiss(props.toastId);
@@ -229,18 +227,16 @@ export const DoppelBriefingToast: Component<{ briefing: DoppelBriefing; toastId:
           compact
           onAction={(error) => afterToastAction(props.toastId, error)}
         />
-        <Show when={!quiet()}>
-          <div>
-            <button
-              type="button"
-              class={OPEN_BUTTON}
-              data-testid="doppel-briefing-open"
-              onClick={open}
-            >
-              Open chat
-            </button>
-          </div>
-        </Show>
+        <div>
+          <button
+            type="button"
+            class={OPEN_BUTTON}
+            data-testid="doppel-briefing-open"
+            onClick={open}
+          >
+            Open chat
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -472,15 +468,16 @@ export const DoppelRoot: Component = () => {
       if (since == null || !doppelBriefingDue(since, Date.now(), shownFor)) return;
       shownFor = since;
       const b = await fetchDoppelBriefing(null, since);
-      // doppel did nothing at all (off, or nothing to watch): it has nothing
-      // to report, not even that all was quiet.
-      if (!b || (doppelBriefingQuiet(b) && b.looks === 0 && b.checked.length === 0)) return;
+      // Nothing raised, handled or merged while the user was away: nothing
+      // happened, so nothing is said, not even that all was quiet (the
+      // chat's receipt says what was checked).
+      if (!b || doppelBriefingQuiet(b)) return;
       setDoppelBriefing(b);
       const reaction = doppelBriefingReaction(b);
       if (reaction) doppelReact(reaction);
       toast(() => <DoppelBriefingToast briefing={b} toastId={BRIEFING_TOAST_ID} />, {
         id: BRIEFING_TOAST_ID,
-        duration: doppelBriefingQuiet(b) ? QUIET_BRIEFING_MS : BRIEFING_MS,
+        duration: BRIEFING_MS,
         classNames: TOAST_CLASSES,
       });
     } finally {

@@ -317,13 +317,6 @@ export const DoppelBriefingView: Component<{
           </div>
         )}
       </Show>
-      <Show when={lines().quiet}>
-        {(line) => (
-          <p class="text-foreground" data-testid="doppel-briefing-quiet">
-            {line()}
-          </p>
-        )}
-      </Show>
       <Show when={lines().checked || lines().blind}>
         <p data-testid="doppel-briefing-checked">
           {[lines().checked, lines().blind].filter(Boolean).join(". ")}.
