@@ -700,6 +700,28 @@ a note takes it out again, and only while it is still as you left it. A
 message never allows a check: a part you name gets checks only through the
 next question, answered with a click.
 
+**How a release went, checked next time.** After the overview, when a
+release on GitHub went well (published, not a draft or a prerelease, at
+least one workflow ran on its tag, every one of them passed, all of it
+within a day), code writes down the steps it saw and asks in the chat, with
+**Allow** and **Not this one** under it: "I saw how v1.2.0 was released:
+tagged v1.2.0; Release passed in 14 min (run 812); published with 4 assets,
+32 min after the tag. Shall I check the next release against these steps
+and tell you which one does not happen?" Only that click approves the
+steps; no model writes or changes them, and a message can only decline
+them. Approved, they become your own note under how it is released, and
+the next release of the same tag shape is followed against them in order
+(two `gh` calls, at most every 20 minutes, no model, nothing spent): each
+step may take twice as long after the tag as it did then, at least 15
+minutes and at most a day. When every step held, one quiet line says so
+("v1.3.0 was released the usual way."); when one failed or did not happen
+in time, you are told once which one ("v1.3.0: Release did not pass. Last
+time (v1.2.0) it passed in 14 min."), and that release is yours to look at.
+It is never called done on a timeout. A release that held every step but
+one renamed workflow proposes updated steps the same way; the old ones stay
+until you allow the new. After **Not this one** no steps are proposed for
+90 days. The settings view lists the approved steps under Releases.
+
 **Staying current.** Once a day code compares the files the notes cite with
 what is there now. A quote that moved is followed (within 20 lines), one
 that is gone marks its note stale, and a note whose files are all gone is

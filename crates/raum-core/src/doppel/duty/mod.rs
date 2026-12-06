@@ -89,6 +89,9 @@ pub enum DutyKind {
     Fix,
     /// What an investigation decided, and who acts on it.
     Decision,
+    /// A release followed against the steps the owner approved (plan 25
+    /// §3.18): code only, no model step, free.
+    Recipe,
     /// Written by a newer raum. Also the default, which the store refuses
     /// to open: every duty names its kind.
     #[default]
@@ -97,7 +100,13 @@ pub enum DutyKind {
 }
 
 impl DutyKind {
-    pub const ALL: [Self; 4] = [Self::Verify, Self::Condition, Self::Fix, Self::Decision];
+    pub const ALL: [Self; 5] = [
+        Self::Verify,
+        Self::Condition,
+        Self::Fix,
+        Self::Decision,
+        Self::Recipe,
+    ];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -106,6 +115,7 @@ impl DutyKind {
             Self::Condition => "condition",
             Self::Fix => "fix",
             Self::Decision => "decision",
+            Self::Recipe => "recipe",
             Self::Other => "other",
         }
     }
@@ -370,7 +380,7 @@ impl Duty {
             return Vec::new();
         }
         match self.kind {
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => {
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => {
                 vec![ACTION_DONE, ACTION_DROP]
             }
             DutyKind::Condition | DutyKind::Other => Vec::new(),
@@ -386,7 +396,9 @@ impl Duty {
         match self.kind {
             DutyKind::Condition => "A failure closes when it is no longer reported.",
             DutyKind::Other => "This version of raum cannot settle it.",
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => "That is not offered here.",
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => {
+                "That is not offered here."
+            }
         }
     }
 
@@ -750,6 +762,8 @@ pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
     }
     let title = after.title.trim().trim_end_matches('.');
     let text = match after.result.as_deref().map(str::trim) {
+        // A release that broke a recipe: its line says it all (exact).
+        Some(result) if after.kind == DutyKind::Recipe && !result.is_empty() => result.to_string(),
         Some(result) if !result.is_empty() => format!("{title}. {result}"),
         _ => format!("{title}."),
     };

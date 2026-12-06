@@ -185,6 +185,20 @@ pub struct DoppelView {
     /// in the chat with Allow and Not these).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_question: Option<raum_core::doppel::understanding::CheckQuestion>,
+    /// The release steps doppel proposes to check later releases against
+    /// (shown in the chat with Allow and Not this one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe_question: Option<RecipeQuestion>,
+}
+
+/// doppel's question under release steps it saw (plan 25 §3.18).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeQuestion {
+    pub id: String,
+    /// Code-made, exact.
+    pub text: String,
+    pub asked_ms: u64,
 }
 
 /// The settings in force for one project after its overlays.
@@ -395,6 +409,14 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         duties: picture::duty_views(&live_duties),
         situation_question: ledger.situation.question.clone(),
         check_question: ledger.understanding.question.clone(),
+        recipe_question: ledger
+            .understanding
+            .proposed_recipe()
+            .map(|r| RecipeQuestion {
+                id: r.id.clone(),
+                text: r.question(),
+                asked_ms: r.at_ms,
+            }),
     }
 }
 
@@ -1029,6 +1051,22 @@ pub fn doppel_checks_answer<R: Runtime>(
     allow: bool,
 ) -> Result<(), String> {
     let answered = understanding::answer(&svc, &project_slug, &question_id, allow);
+    notify(&app, &project_slug);
+    answered
+}
+
+/// The owner's click under the release steps doppel proposed: `allow`
+/// checks later releases against them, otherwise they are declined. Only
+/// ever called from a click; no model output reaches it.
+#[tauri::command(async)]
+pub fn doppel_recipe_answer<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    recipe_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    let answered = understanding::answer_recipe(&svc, &project_slug, &recipe_id, allow);
     notify(&app, &project_slug);
     answered
 }

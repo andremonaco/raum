@@ -9,7 +9,11 @@
 use std::path::Path;
 
 use raum_core::config::{Autonomy, DoppelConfig};
+use raum_core::doppel::duty::{Duty, DutyKind, Opened, tell};
 use raum_core::doppel::sources::{SourceState, SourceView, source_views};
+use raum_core::doppel::understanding::recipe::{
+    self, Follow, ReleaseObservation, follow, propose_recipe, step_duty, tag_to_read,
+};
 use raum_core::doppel::understanding::study::kept_hints;
 use raum_core::doppel::understanding::{
     CheckAnswer, OverviewContext, SightInput, StageSight, UnderstandingView, answer_checks,
@@ -17,7 +21,7 @@ use raum_core::doppel::understanding::{
     open_check_question, overview_due, prepare_overview, stage_sights, understanding_view,
 };
 use raum_core::doppel::{
-    ActivityKind, Ledger, ProbeStatus, ThreadMessage, ThreadRole, validate_probe,
+    ActivityKind, DutyFilter, Ledger, ProbeStatus, ThreadMessage, ThreadRole, validate_probe,
 };
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
@@ -552,4 +556,152 @@ mod tests {
             )
         );
     }
+}
+
+// ---- Release recipes (plan 25 §3.18) ---------------------------------------
+
+#[cfg(test)]
+mod recipe_tests;
+
+/// The tag a live recipe duty follows.
+fn followed_tag(duty: &Duty) -> Option<&str> {
+    duty.detail.get("tag").and_then(serde_json::Value::as_str)
+}
+
+/// On a scheduled beat, after the inventory: read the newest release when
+/// a recipe wants it (one to follow against the approved steps, or one to
+/// learn from after the overview), at most every 20 minutes. Code only and
+/// free: two `gh` calls through the shared limit, no model.
+pub(super) async fn recipes_on_beat(svc: &DoppelService, slug: &str, root: &Path) {
+    let now = now_ms();
+    let ledger = svc.ledger(slug);
+    let live = svc.store().duties(slug, DutyFilter::Live);
+    let following = live
+        .iter()
+        .filter(|d| d.kind == DutyKind::Recipe)
+        .find_map(followed_tag);
+    let Some(tag) = tag_to_read(
+        &ledger.understanding,
+        &ledger.situation.inventory.newest_tag,
+        following,
+        now,
+    ) else {
+        return;
+    };
+    let read = super::situation::release_of_tag(root, &tag).await;
+    svc.mutate(slug, |ledger, _| {
+        ledger.understanding.recipe_read_ms = now;
+        true
+    });
+    match read {
+        Ok(obs) => settle_recipes(svc, slug, &obs, now),
+        Err(why) => debug!(project = %slug, %tag, %why, "doppel: release not read for its recipe"),
+    }
+}
+
+/// What one release read changes: the release is followed against the
+/// approved steps (its duty opened, stepped, and what broke told once; a
+/// release that held gets a quiet line), and a release that went well
+/// proposes a recipe (or an update for a renamed workflow) for the owner's
+/// click. The tag is done with once it held, broke, or will not change.
+pub(super) fn settle_recipes(svc: &DoppelService, slug: &str, obs: &ReleaseObservation, now: u64) {
+    let ledger = svc.ledger(slug);
+    let u = &ledger.understanding;
+    let mut done = false;
+    if let Some(recipe) = u.approved_recipe().filter(|r| r.fits(&obs.tag)).cloned() {
+        let store = svc.store();
+        let duty = match store.open_duty(slug, recipe::new_duty(&recipe, &obs.tag, now), now) {
+            Ok(Opened::New(d) | Opened::Existing(d)) => d,
+            Ok(Opened::Refused(why)) => {
+                warn!(project = %slug, why, "doppel: release not followed");
+                return;
+            }
+            Err(e) => {
+                warn!(error = %e, project = %slug, "doppel: release not followed");
+                return;
+            }
+        };
+        if duty.state.is_live() {
+            let how = follow(&recipe, obs, now);
+            if let Some(next) = step_duty(&duty, &how, obs, now) {
+                match store.update_duty(slug, &duty.id, now, |d| {
+                    *d = next.clone();
+                    true
+                }) {
+                    Ok(Some(after)) => {
+                        if let Some(told) = tell(Some(&duty), &after, now) {
+                            svc.post_tell(slug, &told);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(error = %e, project = %slug, "doppel: release duty not saved"),
+                }
+            }
+            match how {
+                Follow::Held => {
+                    svc.mutate(slug, |ledger, _| {
+                        recipe::held(&mut ledger.understanding, &recipe.id, obs);
+                        true
+                    });
+                    let line = format!("{} was released the usual way.", obs.tag);
+                    svc.post(slug, ThreadRole::Event, &line, None);
+                    done = true;
+                }
+                Follow::Broke { .. } => done = true,
+                Follow::Holding { .. } => {}
+            }
+        } else {
+            done = true;
+        }
+    }
+    let proposed = if u.ready() {
+        propose_recipe(obs, &u.recipes, now)
+    } else {
+        None
+    };
+    let settled = done || proposed.is_some() || obs.settled(now);
+    if proposed.is_none() && !settled {
+        return;
+    }
+    let tag = obs.tag.clone();
+    svc.mutate(slug, |ledger, _| {
+        let u = &mut ledger.understanding;
+        if let Some(recipe) = proposed {
+            info!(project = %slug, %tag, "doppel: release steps proposed");
+            recipe::keep(u, recipe);
+        }
+        u.recipe_tag.clone_from(&tag);
+        true
+    });
+}
+
+/// The owner's click under the release steps doppel proposed: Allow (later
+/// releases are checked against them) or Not this one. Posts the
+/// code-made line. The only way a recipe is approved.
+pub(super) fn answer_recipe(
+    svc: &DoppelService,
+    slug: &str,
+    recipe_id: &str,
+    allow: bool,
+) -> Result<(), String> {
+    let mut line = None;
+    svc.mutate(slug, |ledger, now| {
+        line = recipe::answer(&mut ledger.understanding, recipe_id, allow, now)
+            .ok()
+            .map(|a| a.change.line);
+        line.is_some()
+    });
+    let Some(line) = line else {
+        return Err(NOT_OPEN.to_string());
+    };
+    if svc
+        .ledger(slug)
+        .understanding
+        .proposed_recipe()
+        .is_some_and(|r| r.id == recipe_id)
+    {
+        return Err(NOT_SAVED.to_string());
+    }
+    svc.post(slug, ThreadRole::Event, &line, None);
+    Ok(())
 }

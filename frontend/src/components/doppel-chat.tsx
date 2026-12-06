@@ -96,6 +96,8 @@ import {
   type DoppelPermissionOffer,
   type DoppelSituationQuestion,
   doppelSituationAnswer,
+  type DoppelRecipeQuestion,
+  doppelRecipeAnswer,
   setDoppelPermission,
   loadDoppelFixPrompt,
   performDoppelAction,
@@ -870,6 +872,57 @@ const SituationQuestionBubble: Component<{
   );
 };
 
+/**
+ * Release steps doppel saw once (plan 25 §3.18): Allow checks the next
+ * release against them, Not this one declines them. Only this click
+ * approves them.
+ */
+const RecipeQuestionBubble: Component<{
+  question: DoppelRecipeQuestion;
+  view: DoppelView;
+  tail: boolean;
+  projects: readonly ProjectListItem[];
+  onHint: (hint: string | null) => void;
+}> = (p) => {
+  const answer = (allow: boolean) =>
+    doppelTry(
+      doppelRecipeAnswer(p.view.projectSlug, p.question.id, allow),
+      "record your answer",
+      p.onHint,
+    );
+  return (
+    <Bubble
+      side="doppel"
+      tail={p.tail}
+      wide
+      choices={
+        <>
+          <button
+            type="button"
+            class="doppel-chip focus-ring"
+            aria-label={`Allow: ${p.question.text}`}
+            onClick={() => answer(true)}
+          >
+            Allow
+          </button>
+          <button
+            type="button"
+            class="doppel-chip focus-ring"
+            aria-label={`Not this one: ${p.question.text}`}
+            onClick={() => answer(false)}
+          >
+            Not this one
+          </button>
+        </>
+      }
+    >
+      <p class="whitespace-pre-wrap break-words">
+        <Inline text={p.question.text} projects={p.projects} />
+      </p>
+    </Bubble>
+  );
+};
+
 /** What the user did often enough for doppel to ask about. */
 const OFFER_DID: Record<DoppelCapability, string> = {
   research: "started the investigations I suggested",
@@ -1161,6 +1214,7 @@ export const DoppelChat: Component<{
         r.kind === "consent" ||
         r.kind === "offer" ||
         r.kind === "situation_question" ||
+        r.kind === "recipe_question" ||
         owedDuty(r) !== undefined,
     ),
   );
@@ -1175,7 +1229,7 @@ export const DoppelChat: Component<{
             ? `The repository asks to run “${r.source.label}”`
             : r.kind === "offer"
               ? `May I ${DOPPEL_CAPABILITY_LABEL[r.offer.capability].replace(" it proposes", " I propose")} on my own?`
-              : r.kind === "situation_question"
+              : r.kind === "situation_question" || r.kind === "recipe_question"
                 ? r.question.text
                 : "";
   const itemTitle = (view: DoppelView, id: string | undefined) =>
@@ -1292,6 +1346,7 @@ export const DoppelChat: Component<{
       case "consent":
       case "offer":
       case "situation_question":
+      case "recipe_question":
         return { card: true };
       case "message":
         return owedDuty(row) ? { card: true } : {};
@@ -1821,6 +1876,23 @@ export const DoppelChat: Component<{
                   {(s) => (
                     <div data-testid="doppel-situation-question" data-question={r().question.id}>
                       <SituationQuestionBubble
+                        question={r().question}
+                        view={s().view}
+                        tail={row().tail}
+                        projects={projects()}
+                        onHint={setHint}
+                      />
+                    </div>
+                  )}
+                </Show>
+              )}
+            </Match>
+            <Match when={as("recipe_question")}>
+              {(r) => (
+                <Show when={src()}>
+                  {(s) => (
+                    <div data-testid="doppel-recipe-question" data-recipe={r().question.id}>
+                      <RecipeQuestionBubble
                         question={r().question}
                         view={s().view}
                         tail={row().tail}

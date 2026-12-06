@@ -1864,6 +1864,7 @@ impl DoppelService {
         // toward, from what they typed and committed.
         if scheduled {
             self.take_inventory(slug, root).await;
+            super::understanding::recipes_on_beat(self, slug, root).await;
             let offset_min = watch::local_utc_offset() / 60;
             self.mutate(slug, |ledger, now| {
                 let files = ledger.files_say_deployed();

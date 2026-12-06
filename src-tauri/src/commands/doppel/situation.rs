@@ -19,6 +19,9 @@ use raum_core::doppel::situation::{
     Situation, is_doppel_branch, parse_deployment_observation, parse_outside_authors,
     parse_own_commits, parse_releases,
 };
+use raum_core::doppel::understanding::recipe::{
+    ReleaseObservation, parse_tag_release, parse_tag_runs,
+};
 use raum_core::review::transcript::newest_session_ms;
 use raum_core::usage::time::format_rfc3339_ms;
 use tracing::debug;
@@ -260,6 +263,47 @@ async fn releases(root: &Path) -> Result<Vec<ObservedRelease>, String> {
     )
     .await;
     Ok(parse_releases(&gh_json(out)?))
+}
+
+/// The `gh` calls that read one tag's release for the release recipes
+/// (plan 25 §3.18): the release with its assets, and the workflow runs on
+/// the tag. Both go through [`gh::run`], the shared `gh` process limit.
+pub(super) fn tag_reads(tag: &str) -> [Vec<String>; 2] {
+    let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+    [
+        args(&[
+            "release",
+            "view",
+            tag,
+            "--json",
+            "tagName,publishedAt,isDraft,isPrerelease,assets",
+        ]),
+        args(&[
+            "run",
+            "list",
+            "--branch",
+            tag,
+            "--limit",
+            "20",
+            "--json",
+            "workflowName,status,conclusion,headSha,number,createdAt,updatedAt",
+        ]),
+    ]
+}
+
+/// One tag's release and the workflow runs on it, read only when the
+/// release recipes want it (`recipe::tag_to_read`). `Err` says why.
+pub(super) async fn release_of_tag(root: &Path, tag: &str) -> Result<ReleaseObservation, String> {
+    let [view, runs] = tag_reads(tag);
+    let view: Vec<&str> = view.iter().map(String::as_str).collect();
+    let runs: Vec<&str> = runs.iter().map(String::as_str).collect();
+    let release = gh_json(gh::run(root, &view).await)?;
+    let runs = gh_json(gh::run(root, &runs).await)?;
+    Ok(ReleaseObservation {
+        tag: tag.to_string(),
+        release: parse_tag_release(&release),
+        runs: parse_tag_runs(&runs),
+    })
 }
 
 /// The newest status of each environment's newest deployment, as the

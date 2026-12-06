@@ -376,6 +376,19 @@ pub struct StageView {
     pub sights: Vec<SightView>,
     /// The owner's words for each gap of the stage.
     pub gaps: Vec<String>,
+    /// Releases: the steps the owner approved (plan 25 §3.18).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<RecipeView>,
+}
+
+/// The release steps later releases are checked against, for the settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeView {
+    pub learned_from: String,
+    /// Each step as code saw it hold last ("Release passed in 14 min (run
+    /// 812)").
+    pub steps: Vec<String>,
 }
 
 /// One entry of [`StageView`].
@@ -454,6 +467,13 @@ pub fn understanding_view(
                     .filter(|g| g.stage == stage)
                     .map(|g| g.line.clone())
                     .collect(),
+                recipe: u
+                    .approved_recipe()
+                    .filter(|r| r.stage == stage)
+                    .map(|r| RecipeView {
+                        learned_from: r.learned_from.clone(),
+                        steps: r.steps.iter().map(|s| s.evidence.clone()).collect(),
+                    }),
             }
         })
         .collect();
