@@ -33,6 +33,7 @@ fn ctx<'a>(
         selection: None,
         situation: &[],
         understanding: &[],
+        cfg: None,
         follows: Follows::default(),
     }
 }

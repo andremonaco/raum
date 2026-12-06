@@ -30,6 +30,7 @@
 //! (triggers, debounce, process spawn) lives in `src-tauri`.
 
 pub mod activity;
+pub mod authority;
 pub mod chat_prompt;
 pub mod context;
 pub mod deps;
@@ -194,7 +195,7 @@ pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
     ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
     REFLECT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, build_fix_prompt, build_ideas_prompt,
-    build_prompt, build_research_prompt, look_system_prompt, ops_schema,
+    build_look, build_prompt, build_research_prompt, look_system_prompt, ops_schema,
 };
 pub use prompt::{
     PLAYBOOK_FILE, REFLECT_CLICKS_SHOWN, REFLECT_OPS, REFLECT_PROMPTS_SHOWN, REFLECT_SAID_SHOWN,

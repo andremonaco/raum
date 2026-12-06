@@ -17,7 +17,7 @@
 //! `understood_only`, the beat's `elective`, and the look's prompt.
 
 use raum_core::doppel::model::Fact;
-use raum_core::doppel::prompt::Follows;
+use raum_core::doppel::prompt::{Follows, build_prompt};
 use raum_core::doppel::select::{ProjectRanking, basis, may_start_on_its_own, pick_order, what};
 use raum_core::doppel::situation::{
     Action, DraftStored, OwnCommit, QuestionAbout, RELEASE_ID, Support, WorkState,
@@ -306,6 +306,7 @@ fn look_prompt(project: &Project, selection: Option<&Selection>) -> String {
         selection,
         situation: &stands,
         understanding: &[],
+        cfg: None,
         follows: Follows::default(),
     })
 }

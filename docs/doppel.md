@@ -1400,7 +1400,9 @@ must not become a coding agent's instructions without you. raum decides this
 from what the look was shown, not from how the model labelled the card, and
 it carries over to cards added while such a card is still open. Probes
 proposed by such a look wait for your click too, even with probes set to *on
-its own*.
+its own*. A later look sees such a card only as its id and where it came
+from, never its text. Facts doppel learned from outside text, or kept
+before it recorded where a fact came from, are not shown to a look either.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes

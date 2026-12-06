@@ -16,8 +16,8 @@ use super::effects::{EffectState, MessageEffect, question_text, receipt_lines};
 use super::model::{DoppelItem, MessageScope, ReplyCertainty, Rule};
 use super::prompt::identity;
 use super::prompt::{
-    KNOW_OP, MAX_HELD_BACK, MAX_PROMPT_CHARS, ObserverContext, PROBE_OP, clip_chars, clip_within,
-    one_line, ops_schema_for, render_shared, render_situation, render_understanding,
+    KNOW_OP, MAX_HELD_BACK, MAX_PROMPT_CHARS, ObserverContext, OutsideText, PROBE_OP, clip_chars,
+    clip_within, one_line, ops_schema_for, render_shared, render_situation, render_understanding,
 };
 use super::secrets::redact_text;
 use super::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation, Support};
@@ -567,7 +567,10 @@ pub fn build_chat_prompt(
         "# Project\n{} — {}\n",
         base.project_name, base.project_root
     );
-    render_shared(&mut head, base);
+    // A chat answer may keep only `know` and `probe`, weighed by its
+    // service from what it was shown: it sees cards from outside text as
+    // they are.
+    let _ = render_shared(&mut head, base, OutsideText::Shown);
 
     let mut middle = String::new();
     let _ = writeln!(

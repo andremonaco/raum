@@ -470,6 +470,7 @@ fn base(ledger: &Ledger) -> ObserverContext<'_> {
         selection: None,
         situation: &[],
         understanding: &[],
+        cfg: None,
         follows: Follows::default(),
     }
 }

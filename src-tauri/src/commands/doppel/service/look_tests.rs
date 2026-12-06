@@ -177,6 +177,7 @@ fn ctx<'a>(
         selection: None,
         situation: &[],
         understanding: &[],
+        cfg: None,
         follows: raum_core::doppel::prompt::Follows::default(),
     }
 }

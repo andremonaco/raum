@@ -48,7 +48,7 @@ use raum_core::doppel::{
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
     ObserverContext, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome,
     RunRecord, RunUsage, ThreadMessage, ThreadRole, TurnWrite, TurnWritten, WATCH_DEPENDABOT_PRS,
-    WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt, build_prompt, build_research_prompt,
+    WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt, build_look, build_research_prompt,
     default_observer_model, headless_spec, look_system_prompt, new_run_id, ops_schema,
     parse_research,
 };
@@ -3637,6 +3637,7 @@ impl DoppelService {
                 unjudged: &verifying.unjudged,
                 owed: &owed,
             },
+            cfg: Some(&cfg),
         });
         let spec = headless_spec(
             harness,
@@ -3689,7 +3690,8 @@ impl DoppelService {
             // for it in their own config; a routine from `.raum.toml`.
             // A committed DOPPEL.md speaks with the authority of the
             // `.raum.toml` instructions, and is written the same way.
-            outside_input: chat::outside_input(&cfg, &playbook, &ledger, shown()),
+            outside_input: request.authority.outside
+                || chat::outside_input(&cfg, &playbook, &ledger, shown()),
             research: cfg.research,
             fix: cfg.fix,
             observe: cfg.observe,
@@ -4214,16 +4216,21 @@ pub(super) struct LookRequest {
     pub(super) schema: serde_json::Value,
     pub(super) inputs: Vec<LookInput>,
     pub(super) any_working: bool,
+    /// What the prompt's text gives the run (plan 70 §3.2), computed where
+    /// it was rendered.
+    pub(super) authority: raum_core::doppel::authority::RunAuthority,
 }
 
 pub(super) fn look_request(ctx: &ObserverContext<'_>) -> LookRequest {
     let inputs = look_inputs_of(ctx);
     let working = any_working(ctx.sessions);
+    let rendered = build_look(ctx);
     LookRequest {
-        prompt: build_prompt(ctx),
+        prompt: rendered.prompt,
         schema: look_schema(&inputs, ctx.may_research || ctx.may_fix, working),
         inputs,
         any_working: working,
+        authority: rendered.authority,
     }
 }
 
@@ -7195,6 +7202,7 @@ mod tests {
                 situation: &[],
                 understanding: &[],
                 follows: raum_core::doppel::prompt::Follows::default(),
+                cfg: None,
             })
         };
 
@@ -7394,6 +7402,7 @@ mod tests {
                 situation: &[],
                 understanding: &[],
                 follows: raum_core::doppel::prompt::Follows::default(),
+                cfg: None,
             },
             &context,
             MessageScope::Project,

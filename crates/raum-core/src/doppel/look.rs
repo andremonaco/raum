@@ -226,11 +226,13 @@ pub fn look_inputs(
         .filter(|(e, _)| seen.insert(e.seq))
         .map(|(e, unjudged)| LookInput::journal(e, unjudged))
         .collect();
+    // A card from outside text is the developer's to settle (plan 70
+    // §3.2): the look may not touch it, so it is nothing to decide.
     inputs.extend(
         ledger
             .items
             .iter()
-            .filter(|i| i.status == ItemStatus::Landed)
+            .filter(|i| i.status == ItemStatus::Landed && !i.outside_input)
             .map(|i| LookInput::landed(&i.id)),
     );
     inputs

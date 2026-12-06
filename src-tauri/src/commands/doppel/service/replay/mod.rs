@@ -470,6 +470,7 @@ fn render_look(
         situation: &situation,
         understanding: &super::understanding_lines(&case.ledger, &[], case.now_ms),
         follows: raum_core::doppel::prompt::Follows::default(),
+        cfg: None,
     })
 }
 

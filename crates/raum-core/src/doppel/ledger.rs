@@ -798,6 +798,7 @@ impl Ledger {
                         entry.at_ms = item.updated_at_ms;
                     }
                     entry.title.clone_from(&item.title);
+                    entry.outside = Some(item.outside_input);
                 }
                 None => self.memory.push(Reported {
                     id: item.id.clone(),
@@ -806,6 +807,7 @@ impl Ledger {
                     sources: item.sources.clone(),
                     response,
                     at_ms: item.updated_at_ms,
+                    outside: Some(item.outside_input),
                 }),
             }
         }
@@ -3185,6 +3187,7 @@ mod tests {
             sources: Vec::new(),
             response: Response::Acted,
             at_ms: 45,
+            outside: None,
         });
         assert!(l.unlearn(46).is_empty());
         assert!(l.switched_off("issues"));

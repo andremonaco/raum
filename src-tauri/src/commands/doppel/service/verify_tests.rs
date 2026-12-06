@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 
 use raum_core::doppel::duty::Revision;
-use raum_core::doppel::{DoppelOp, DutyFilter, DutyKind, DutyState, HeadlessOutput, RunUsage};
+use raum_core::doppel::{
+    DoppelOp, DutyFilter, DutyKind, DutyState, HeadlessOutput, RunUsage, build_prompt,
+};
 
 use super::verify::Verifying;
 use super::*;
@@ -168,6 +170,7 @@ fn unjudged_turns_survive_cursor_skip() {
         situation: &[],
         understanding: &[],
         follows,
+        cfg: None,
     });
     assert!(
         prompt.contains(&format!(

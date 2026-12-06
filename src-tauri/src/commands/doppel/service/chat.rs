@@ -1253,6 +1253,7 @@ impl DoppelService {
                 unjudged: &[],
                 owed: &owed,
             },
+            cfg: Some(&cfg),
         };
         let (context, effects) = {
             let _io = self.inner.io.lock();

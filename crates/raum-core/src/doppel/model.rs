@@ -418,6 +418,11 @@ pub struct Reported {
     pub sources: Vec<String>,
     pub response: Response,
     pub at_ms: u64,
+    /// The card was made from outside text ([`DoppelItem::outside_input`]).
+    /// `None` on lines kept before this was recorded: their source decides
+    /// (`authority::reported_is_outside`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<bool>,
 }
 
 /// A standing instruction from the user ("stop flagging Dependabot PRs").
@@ -807,6 +812,10 @@ pub struct RunRecord {
     /// toward the gap before the next look.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duty: Option<String>,
+    /// The run read only text written outside the project (plan 70 §3.2):
+    /// it could add cards that wait for the developer, nothing else.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 /// A new run id: the time in hex and a counter, unique within this process
@@ -826,6 +835,9 @@ pub struct Ledger {
     pub paused: bool,
     /// Sequence number of the last journal entry an observer run consumed.
     pub journal_cursor: u64,
+    /// The same for the run that reads outside text (plan 70 §3.2); 0 until
+    /// it first runs, when it starts from [`Self::journal_cursor`].
+    pub outside_cursor: u64,
     /// Finished turns (journal seq → when kept) a look read but never
     /// judged, because three looks in a row failed on them: shown again to
     /// the next look until one judges them, for a week at most
@@ -1113,6 +1125,11 @@ pub struct JournalEntry {
     /// journalled before it was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<crate::doppel::duty::Revision>,
+    /// A session's text while it worked on a card from outside text (its
+    /// launch brief carried that text): set by raum when it was journalled
+    /// (`authority::session_is_outside`), never from the text.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 impl JournalEntry {

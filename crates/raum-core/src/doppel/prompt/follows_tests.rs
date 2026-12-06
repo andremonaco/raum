@@ -28,6 +28,7 @@ fn ctx<'a>(ledger: &'a Ledger, journal: &'a [JournalEntry]) -> ObserverContext<'
         selection: None,
         situation: &[],
         understanding: &[],
+        cfg: None,
         follows: Follows::default(),
     }
 }
