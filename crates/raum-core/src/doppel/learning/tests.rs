@@ -102,6 +102,7 @@ fn shown() -> Shown {
         ],
         said: vec![said(4, 1)],
         episodes: vec![clicked(5, 0), clicked(6, 2)],
+        target: None,
     }
 }
 
@@ -645,6 +646,7 @@ fn input<'a>(
         prompts,
         said,
         episodes,
+        target: None,
         now_ms: NOW + 10 * DAY_MS,
         offset_min: 0,
     }
@@ -814,4 +816,256 @@ fn reflect_prompt_shows_the_correction_a_verdict_carries() {
     );
     assert!(p.contains(": actually that one was wrong\n"), "{p}");
     assert!(!p.contains("said it was wrong"), "{p}");
+}
+
+// Lines for the instruction file (L4a).
+
+use crate::agent::AgentKind;
+use crate::doppel::instructions::InstructionTarget;
+use crate::doppel::{Convention, ConventionState};
+
+fn target(text: &str) -> InstructionTarget {
+    InstructionTarget {
+        path: "AGENTS.md".into(),
+        exists: !text.is_empty(),
+        readers: vec![AgentKind::Codex],
+        unseen_by: vec![AgentKind::ClaudeCode],
+        text: text.into(),
+    }
+}
+
+fn propose(
+    ledger: &mut Ledger,
+    file: &str,
+    line: &str,
+    evidence: &[&str],
+    now: u64,
+) -> LearningReport {
+    let shown = Shown {
+        target: Some(target(file)),
+        ..shown()
+    };
+    apply_learning_ops(
+        ledger,
+        &DoppelOps {
+            ops: vec![op("convention", None, line, "", evidence)],
+            ..DoppelOps::default()
+        },
+        &shown,
+        now,
+    )
+}
+
+fn refused(r: &LearningReport) -> Refusal {
+    match &r.outcomes[0].result {
+        Err(refusal) => *refusal,
+        Ok(id) => panic!("proposed {id}"),
+    }
+}
+
+#[test]
+fn a_convention_needs_three_typed_episodes_in_two_sessions() {
+    let now = NOW + 10 * DAY_MS;
+    let mut l = Ledger::default();
+    // Two only.
+    let r = propose(&mut l, "", "Run task fmt first.", &["P1", "P3"], now);
+    assert_eq!(refused(&r), Refusal::NoEvidence);
+    // Three, all in one session.
+    let r = propose(&mut l, "", "Run task fmt first.", &["P1", "P2", "P7"], now);
+    assert_eq!(refused(&r), Refusal::NoEvidence);
+    // A click is not the developer's words.
+    let r = propose(&mut l, "", "Run task fmt first.", &["P1", "P3", "E5"], now);
+    assert_eq!(refused(&r), Refusal::NoEvidence);
+    // An id the run was not shown.
+    let r = propose(&mut l, "", "Run task fmt first.", &["P1", "P3", "P99"], now);
+    assert_eq!(refused(&r), Refusal::NotFound);
+    // No instruction file to write to: no line.
+    let r = apply_learning_ops(
+        &mut l,
+        &DoppelOps {
+            ops: vec![op(
+                "convention",
+                None,
+                "Run task fmt first.",
+                "",
+                &["P1", "P3", "S4"],
+            )],
+            ..DoppelOps::default()
+        },
+        &shown(),
+        now,
+    );
+    assert_eq!(refused(&r), Refusal::NotHere);
+    // Already in the file.
+    let r = propose(
+        &mut l,
+        "- run `task fmt` first\n",
+        "Run task fmt first.",
+        &["P1", "P3", "S4"],
+        now,
+    );
+    assert_eq!(refused(&r), Refusal::Duplicate);
+    assert!(l.conventions.is_empty());
+
+    // Three typed things from two sessions: proposed, redacted, one line.
+    let r = propose(
+        &mut l,
+        "# Agents\n",
+        &format!("- Run task fmt first\n  (token {KEY})."),
+        &["P9", "P1", "S4"],
+        now,
+    );
+    let id = r.proposed.clone().expect("proposed");
+    assert!(r.changed.is_empty() && r.dropped.is_empty() && r.rejected == 0);
+    let c = &l.conventions[0];
+    assert_eq!(c.id, id);
+    assert_eq!(c.state, ConventionState::Proposed);
+    assert!(!c.line.contains(KEY) && !c.line.contains('\n') && c.line.starts_with("Run task fmt"));
+    assert_eq!(c.target, "AGENTS.md");
+    // Oldest first, with when each was said.
+    assert_eq!(
+        c.evidence,
+        vec![Cited::Prompt(1), Cited::Said(4), Cited::Prompt(9)]
+    );
+    assert_eq!(c.evidence_at_ms, vec![NOW, NOW + DAY_MS, NOW + 3 * DAY_MS]);
+    assert_eq!(c.repeats_before, 3);
+    assert_eq!(c.unseen_by, vec![AgentKind::ClaudeCode]);
+    assert_eq!(learning_proposed(&l), Some(id));
+    // No lesson came of it.
+    assert!(l.lessons.is_empty());
+}
+
+fn learning_proposed(l: &Ledger) -> Option<String> {
+    proposed_convention(l).map(|c| c.id.clone())
+}
+
+#[test]
+fn a_declined_line_is_never_proposed_again() {
+    let now = NOW + 10 * DAY_MS;
+    let mut l = Ledger::default();
+    let r = propose(&mut l, "", "Use bun, not npm.", &["P1", "P3", "S4"], now);
+    let id = r.proposed.unwrap();
+    let declined = answer_convention(&mut l, &format!("C{id}"), false, now + 1).unwrap();
+    assert_eq!(declined.state, ConventionState::Declined);
+    assert_eq!(declined.answered_at_ms, now + 1);
+    // Answered once only.
+    assert_eq!(
+        answer_convention(&mut l, &id, true, now + 2).unwrap_err(),
+        Refusal::WrongState
+    );
+    assert_eq!(
+        answer_convention(&mut l, "zzzzzz", true, now).unwrap_err(),
+        Refusal::NotFound
+    );
+    // Months later, worded a little differently: still no.
+    let later = now + 90 * DAY_MS;
+    let r = propose(&mut l, "", "use BUN not npm", &["P1", "P3", "S4"], later);
+    assert_eq!(refused(&r), Refusal::TurnedDown);
+    assert_eq!(l.conventions.len(), 1);
+    assert!(proposed_convention(&l).is_none());
+    // An allowed one is accepted, and the same line is not proposed twice.
+    let r = propose(&mut l, "", "Write tests first.", &["P1", "P3", "S4"], later);
+    let id = r.proposed.unwrap();
+    assert_eq!(
+        answer_convention(&mut l, &id, true, later).unwrap().state,
+        ConventionState::Accepted
+    );
+    let r = propose(
+        &mut l,
+        "",
+        "Write tests first!",
+        &["P1", "P3", "S4"],
+        later + 30 * DAY_MS,
+    );
+    assert_eq!(refused(&r), Refusal::Duplicate);
+}
+
+#[test]
+fn one_proposal_a_week() {
+    let now = NOW + 10 * DAY_MS;
+    let mut l = Ledger::default();
+    let first = propose(&mut l, "", "Use bun.", &["P1", "P3", "S4"], now)
+        .proposed
+        .unwrap();
+    // While it waits for an answer, nothing else is proposed, even later.
+    let r = propose(
+        &mut l,
+        "",
+        "Write tests first.",
+        &["P1", "P3", "S4"],
+        now + 8 * DAY_MS,
+    );
+    assert_eq!(refused(&r), Refusal::Full);
+    answer_convention(&mut l, &first, false, now + DAY_MS).unwrap();
+    // Answered, but still within the week.
+    let r = propose(
+        &mut l,
+        "",
+        "Write tests first.",
+        &["P1", "P3", "S4"],
+        now + 6 * DAY_MS,
+    );
+    assert_eq!(refused(&r), Refusal::Full);
+    // A week on: the next one.
+    let r = propose(
+        &mut l,
+        "",
+        "Write tests first.",
+        &["P1", "P3", "S4"],
+        now + 7 * DAY_MS,
+    );
+    assert!(r.proposed.is_some());
+    // Two in one run: the second waits.
+    let mut l = Ledger::default();
+    let shown = Shown {
+        target: Some(target("")),
+        ..shown()
+    };
+    let r = apply_learning_ops(
+        &mut l,
+        &DoppelOps {
+            ops: vec![
+                op("convention", None, "Use bun.", "", &["P1", "P3", "S4"]),
+                op(
+                    "convention",
+                    None,
+                    "Write tests first.",
+                    "",
+                    &["P1", "P3", "S4"],
+                ),
+            ],
+            ..DoppelOps::default()
+        },
+        &shown,
+        now,
+    );
+    assert_eq!(l.conventions.len(), 1);
+    assert_eq!(r.rejected, 1);
+}
+
+#[test]
+fn the_convention_question_is_exact() {
+    let c = Convention {
+        id: "a1b2c3".into(),
+        line: "Run task fmt before committing.".into(),
+        target: "AGENTS.md".into(),
+        evidence: vec![Cited::Prompt(1), Cited::Prompt(2), Cited::Said(4)],
+        evidence_at_ms: vec![NOW, NOW + 60_000, NOW + 2 * DAY_MS],
+        unseen_by: vec![AgentKind::ClaudeCode, AgentKind::OpenCode],
+        ..Convention::default()
+    };
+    let q = convention_question(&c, NOW + 3 * DAY_MS, 0);
+    let day =
+        |ms: u64| crate::usage::time::short_day_label(ms as i64, (NOW + 3 * DAY_MS) as i64, 0);
+    assert_eq!(
+        q,
+        format!(
+            "Write this down for your agents? You told them this 3 times ({}, {}): \"Run task fmt \
+             before committing\". I'd add it to AGENTS.md with a pull request that changes only \
+             that line. Claude Code and OpenCode won't read it there.",
+            day(NOW),
+            day(NOW + 2 * DAY_MS)
+        )
+    );
+    assert!(!q.contains('—'));
 }

@@ -552,6 +552,9 @@ export interface DoppelView {
   /** Release steps doppel saw, asking whether to check later releases
    *  against them (Allow / Not this one). */
   recipeQuestion?: DoppelRecipeQuestion;
+  /** A line the developer keeps telling their agents, proposed for the
+   *  project's instruction file (Allow / Not this one). */
+  conventionQuestion?: DoppelConventionQuestion;
   /** What the shown messages changed, for their receipts and questions. */
   effects: DoppelEffect[];
   /** What doppel follows here, live (plan 40). */
@@ -704,6 +707,38 @@ export async function doppelRecipeAnswer(
   allow: boolean,
 ): Promise<void> {
   await invoke("doppel_recipe_answer", { projectSlug, recipeId, allow });
+}
+
+/** One thing a line or a lesson rests on: the developer's own words,
+ *  redacted. `atMs` is 0 and `text` says so when it is no longer kept. */
+export interface DoppelCitedView {
+  /** `P12` (a typed prompt), `S3` (a message to doppel), `E40` (a click). */
+  id: string;
+  atMs: number;
+  kind: "prompt" | "message" | "click";
+  harness?: AgentKind;
+  text: string;
+}
+
+/** A line the developer keeps telling their agents, which doppel asks to
+ *  write down in the project's instruction file (plan 70 §3.1). The text
+ *  is code-made; `cited` is what "Show what you typed" lists. */
+export interface DoppelConventionQuestion {
+  id: string;
+  text: string;
+  askedMs: number;
+  cited: DoppelCitedView[];
+}
+
+/** The user's Allow or Not this one under a proposed line. Only a click
+ *  calls it. Resolves to the sentence to show; rejects with why it could
+ *  not be taken. */
+export async function answerDoppelConvention(
+  projectSlug: string,
+  conventionId: string,
+  allow: boolean,
+): Promise<string> {
+  return invoke<string>("doppel_convention_answer", { projectSlug, conventionId, allow });
 }
 
 /** doppel's one open question about a project (Yes or No in the chat). */
@@ -2811,6 +2846,7 @@ function onlyCard(view: DoppelView): DoppelItem | undefined {
   const asks =
     (view.checkQuestion ? 1 : 0) +
     (view.recipeQuestion ? 1 : 0) +
+    (view.conventionQuestion ? 1 : 0) +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
   return open.length === 1 && asks === 0 ? open[0] : undefined;
@@ -3223,6 +3259,7 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | { kind: "closed"; item: DoppelItem }
   | { kind: "checks"; question: DoppelCheckQuestion }
   | { kind: "recipe_question"; question: DoppelRecipeQuestion }
+  | { kind: "convention"; question: DoppelConventionQuestion }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
   | { kind: "situation_question"; question: DoppelSituationQuestion }
@@ -3321,6 +3358,16 @@ export function doppelTimeline(
         atMs: recipe.askedMs,
         slug,
         question: recipe,
+      });
+    }
+    const convention = view.conventionQuestion;
+    if (convention) {
+      entries.push({
+        kind: "convention",
+        key: `${slug}:c:${convention.id}`,
+        atMs: convention.askedMs,
+        slug,
+        question: convention,
       });
     }
     const checks = view.checkQuestion;

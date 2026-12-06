@@ -1094,9 +1094,17 @@ pub struct Convention {
     pub scope: LessonScope,
     /// The instruction file, relative to the project root.
     pub target: String,
-    /// The typed prompts and messages where the developer said it.
+    /// The typed prompts and messages where the developer said it, oldest
+    /// first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<Cited>,
+    /// When each of `evidence` was said, in the same order (the question
+    /// names the days; the rows age out).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence_at_ms: Vec<u64>,
+    /// The harnesses in use that do not read `target`, when it was proposed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unseen_by: Vec<AgentKind>,
     pub state: ConventionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,

@@ -98,6 +98,8 @@ import {
   doppelSituationAnswer,
   type DoppelRecipeQuestion,
   doppelRecipeAnswer,
+  type DoppelConventionQuestion,
+  answerDoppelConvention,
   setDoppelPermission,
   loadDoppelFixPrompt,
   copyDoppelFixBrief,
@@ -930,6 +932,80 @@ const RecipeQuestionBubble: Component<{
   );
 };
 
+/**
+ * A line the developer keeps telling their agents, which doppel asks to
+ * write down in the project's instruction file (plan 70 §3.1). Allow is the
+ * only way it is written; Not this one declines it for good. The ⋯ menu
+ * shows what they typed that it rests on.
+ */
+const ConventionBubble: Component<{
+  question: DoppelConventionQuestion;
+  view: DoppelView;
+  tail: boolean;
+  projects: readonly ProjectListItem[];
+  now: number;
+  onHint: (hint: string | null) => void;
+}> = (p) => {
+  const [typed, setTyped] = createSignal(false);
+  const [pending, setPending] = createSignal(false);
+  const answer = (allow: boolean) => {
+    setPending(true);
+    void answerDoppelConvention(p.view.projectSlug, p.question.id, allow)
+      .then((said) => p.onHint(said))
+      .catch((e: unknown) => p.onHint(`Could not record your answer: ${doppelReason(e)}`))
+      .finally(() => setPending(false));
+  };
+  return (
+    <Bubble
+      side="doppel"
+      tail={p.tail}
+      wide
+      menuLabel={`Actions for: ${p.question.text}`}
+      menu={() => (
+        <DropdownMenuItem class="text-[13px]" onSelect={() => setTyped((v) => !v)}>
+          {typed() ? "Hide what you typed" : "Show what you typed"}
+        </DropdownMenuItem>
+      )}
+      choices={
+        <Choices
+          what={p.question.text}
+          disabled={pending()}
+          choices={[
+            { label: "Allow", run: () => answer(true) },
+            { label: "Not this one", run: () => answer(false) },
+          ]}
+        />
+      }
+    >
+      <p class="whitespace-pre-wrap break-words">
+        <Inline text={p.question.text} projects={p.projects} />
+      </p>
+      <Show when={typed()}>
+        <ul class="mt-1.5 space-y-1 text-[12px] text-muted-foreground" data-testid="doppel-typed">
+          <For each={p.question.cited}>
+            {(c) => (
+              <li class="break-words">
+                {[
+                  c.atMs > 0 ? doppelDay(c.atMs, p.now) : null,
+                  c.harness
+                    ? kindDisplayLabel(c.harness)
+                    : c.kind === "message"
+                      ? "to doppel"
+                      : null,
+                ]
+                  .filter(Boolean)
+                  .join(", ")}
+                {c.atMs > 0 || c.harness ? ": " : ""}
+                {c.text}
+              </li>
+            )}
+          </For>
+        </ul>
+      </Show>
+    </Bubble>
+  );
+};
+
 /** What the user did often enough for doppel to ask about. */
 const OFFER_DID: Record<DoppelCapability, string> = {
   research: "started the investigations I suggested",
@@ -1224,6 +1300,7 @@ export const DoppelChat: Component<{
         r.kind === "offer" ||
         r.kind === "situation_question" ||
         r.kind === "recipe_question" ||
+        r.kind === "convention" ||
         owedDuty(r) !== undefined,
     ),
   );
@@ -1238,7 +1315,9 @@ export const DoppelChat: Component<{
             ? `The repository asks to run “${r.source.label}”`
             : r.kind === "offer"
               ? `May I ${DOPPEL_CAPABILITY_LABEL[r.offer.capability].replace(" it proposes", " I propose")} on my own?`
-              : r.kind === "situation_question" || r.kind === "recipe_question"
+              : r.kind === "situation_question" ||
+                  r.kind === "recipe_question" ||
+                  r.kind === "convention"
                 ? r.question.text
                 : "";
   const itemTitle = (view: DoppelView, id: string | undefined) =>
@@ -1356,6 +1435,7 @@ export const DoppelChat: Component<{
       case "offer":
       case "situation_question":
       case "recipe_question":
+      case "convention":
         return { card: true };
       case "message":
         return owedDuty(row) ? { card: true } : {};
@@ -1986,6 +2066,24 @@ export const DoppelChat: Component<{
                         view={s().view}
                         tail={row().tail}
                         projects={projects()}
+                        onHint={setHint}
+                      />
+                    </div>
+                  )}
+                </Show>
+              )}
+            </Match>
+            <Match when={as("convention")}>
+              {(r) => (
+                <Show when={src()}>
+                  {(s) => (
+                    <div data-testid="doppel-convention" data-convention={r().question.id}>
+                      <ConventionBubble
+                        question={r().question}
+                        view={s().view}
+                        tail={row().tail}
+                        projects={projects()}
+                        now={now()}
                         onHint={setHint}
                       />
                     </div>

@@ -10,7 +10,10 @@
 use std::path::Path;
 
 use raum_core::agent::AgentKind;
+use raum_core::config::TrackedSession;
 use raum_core::doppel::effects::VerdictKind;
+use raum_core::doppel::harness::{HeadlessHarness, harness_for};
+use raum_core::doppel::instructions::{InstructionTarget, instruction_target};
 use raum_core::doppel::learning::{self, Shown};
 use raum_core::doppel::{
     Actor, DoppelStore, Episode, EpisodeKind, HeadlessMode, HeadlessOutput, HeadlessSpec, Ledger,
@@ -18,7 +21,9 @@ use raum_core::doppel::{
     ReflectInput, RunOutcome, RunRecord, SaidLine, ThreadRole, build_reflect_prompt,
     default_observer_model, headless_spec, reflect_ops_schema,
 };
+use raum_core::doppel::{Cited, redact_text};
 use raum_core::harness::ModelOverride;
+use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
 
@@ -32,12 +37,134 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// agents, and their clicks.
 const REFLECT_PROMPTS_MS: u64 = 30 * DAY_MS;
 const REFLECT_CLICKS_MS: u64 = 60 * DAY_MS;
+/// How far back typed prompts say which agents the developer uses here.
+const IN_USE_MS: u64 = 60 * DAY_MS;
+/// Typed prompts read for that, at most.
+const IN_USE_PROMPTS: usize = 500;
 /// Rows counted per kind to tell whether a reflection is due: more than
 /// the most the rule asks for.
 const DUE_COUNTED: usize = 16;
 
 #[cfg(test)]
 mod tests;
+
+/// A quote shown for one cited thing, at most.
+const CITED_TEXT_CHARS: usize = 120;
+
+/// One thing a line or a lesson rests on, as "Show what you typed" lists
+/// it: the developer's own words, redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CitedView {
+    /// `P12`, `S3`, `E40`.
+    pub id: String,
+    /// 0 when the row is no longer kept.
+    pub at_ms: u64,
+    /// `prompt`, `message` or `click`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<AgentKind>,
+    /// "(no longer kept)" when the row aged out.
+    pub text: String,
+}
+
+/// What `cited` rests on, read back from the journal, the thread and the
+/// episodes of `slug`.
+pub(super) fn cited_views(store: &DoppelStore, slug: &str, cited: &[Cited]) -> Vec<CitedView> {
+    let seqs: Vec<u64> = cited
+        .iter()
+        .filter_map(|c| match c {
+            Cited::Prompt(seq) => Some(*seq),
+            _ => None,
+        })
+        .collect();
+    let prompts = store.journal_by_seq(slug, &seqs);
+    let ids: Vec<i64> = cited
+        .iter()
+        .filter_map(|c| match c {
+            Cited::Episode(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let episodes = store.episodes_by_id(slug, &ids);
+    let quote = |text: &str| {
+        let text = redact_text(text.split_whitespace().collect::<Vec<_>>().join(" ").trim());
+        if text.chars().count() <= CITED_TEXT_CHARS {
+            text
+        } else {
+            let mut out: String = text.chars().take(CITED_TEXT_CHARS - 1).collect();
+            out.push('…');
+            out
+        }
+    };
+    let gone = || "(no longer kept)".to_string();
+    cited
+        .iter()
+        .map(|c| {
+            let (at_ms, kind, harness, text) = match c {
+                Cited::Prompt(seq) => match prompts.iter().find(|p| p.seq == *seq) {
+                    Some(p) => (p.at_ms, "prompt", p.harness, quote(&p.text)),
+                    None => (0, "prompt", None, gone()),
+                },
+                Cited::Said(seq) => match store.thread_message(slug, *seq) {
+                    Some(m) if m.role == ThreadRole::User => {
+                        (m.at_ms, "message", None, quote(&m.text))
+                    }
+                    _ => (0, "message", None, gone()),
+                },
+                Cited::Episode(id) => match episodes.iter().find(|e| e.id == *id) {
+                    Some(e) => (e.at_ms, "click", None, quote(&e.text)),
+                    None => (0, "click", None, gone()),
+                },
+            };
+            CitedView {
+                id: c.to_string(),
+                at_ms,
+                kind,
+                harness,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// The developer's answer to the proposed line `id`, from its question's
+/// Allow or Not this one (never from a model): kept as a click, and the
+/// sentence the chat shows.
+pub(super) fn answer_convention(
+    svc: &DoppelService,
+    slug: &str,
+    id: &str,
+    allow: bool,
+) -> Result<(String, raum_core::doppel::Convention), String> {
+    let mut answered = None;
+    svc.mutate(slug, |ledger, now| {
+        answered = Some(learning::answer_convention(ledger, id, allow, now));
+        matches!(answered, Some(Ok(_)))
+    });
+    let convention = match answered {
+        Some(Ok(c)) => c,
+        Some(Err(_)) | None => {
+            return Err("That line is no longer waiting for an answer.".to_string());
+        }
+    };
+    clicked(
+        svc,
+        slug,
+        &format!("C{}", convention.id),
+        &convention.line,
+        if allow { "allow" } else { "deny" },
+    );
+    let said = if allow {
+        format!(
+            "I'll add it to {} and open a pull request once it is checked.",
+            convention.target
+        )
+    } else {
+        "I won't ask about this line again.".to_string()
+    };
+    Ok((said, convention))
+}
 
 /// Keep `episode`. A failure is logged and never stands in the way of what
 /// the click or the act did.
@@ -152,8 +279,49 @@ pub(super) fn reflect_input(
         prompts,
         said: messages,
         episodes,
+        target: None,
     };
     (shown, said)
+}
+
+/// The agents the developer uses in `slug`: the harness of every session of
+/// the project raum keeps, and of every prompt they typed in the last 60
+/// days; the project's default harness when there is neither.
+pub(super) fn harnesses_in_use(
+    store: &DoppelStore,
+    slug: &str,
+    sessions: &[TrackedSession],
+    default: Option<AgentKind>,
+    now: u64,
+) -> Vec<&'static dyn HeadlessHarness> {
+    let mut kinds: Vec<AgentKind> = Vec::new();
+    let typed = store.typed_prompts_since(slug, now.saturating_sub(IN_USE_MS), IN_USE_PROMPTS);
+    let from_sessions = sessions
+        .iter()
+        .filter(|s| s.project_slug.as_deref() == Some(slug))
+        .map(|s| s.kind);
+    for kind in from_sessions.chain(typed.iter().filter_map(|p| p.harness)) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    if kinds.is_empty() {
+        kinds.extend(default);
+    }
+    kinds.into_iter().filter_map(harness_for).collect()
+}
+
+/// Where a line the developer keeps telling their agents in `slug` would be
+/// written down (`instructions::instruction_target`).
+pub(super) fn target_for(
+    store: &DoppelStore,
+    slug: &str,
+    root: &Path,
+    sessions: &[TrackedSession],
+    default: Option<AgentKind>,
+    now: u64,
+) -> InstructionTarget {
+    instruction_target(root, &harnesses_in_use(store, slug, sessions, default, now))
 }
 
 /// Whether a reflection on `slug` is due (`learning::reflection_due`):
@@ -235,13 +403,29 @@ pub(super) fn plan_reflect<R: Runtime>(
         .or_else(|| default_observer_model(harness));
     let now = now_ms();
     let ledger = svc.ledger(slug);
-    let (shown, said) = reflect_input(svc.store(), slug, &ledger, now);
+    let (mut shown, said) = reflect_input(svc.store(), slug, &ledger, now);
+    let sessions: Vec<TrackedSession> = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|store| store.read_sessions().ok())
+        .map(|s| s.sessions)
+        .unwrap_or_default();
+    shown.target = Some(target_for(
+        svc.store(),
+        slug,
+        &project.root_path,
+        &sessions,
+        project.agent_defaults.default,
+        now,
+    ));
     let prompt = build_reflect_prompt(&ReflectInput {
         project: &project.name,
         ledger: &ledger,
         prompts: &shown.prompts,
         said: &said,
         episodes: &shown.episodes,
+        target: shown.target.as_ref(),
         now_ms: now,
         offset_min: local_utc_offset() / 60,
     });

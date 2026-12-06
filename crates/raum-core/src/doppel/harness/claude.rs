@@ -1,5 +1,7 @@
 //! Claude Code: `claude -p`, prompt on stdin, streamed JSON events.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 
 use super::{
@@ -241,6 +243,27 @@ impl HeadlessHarness for ClaudeCode {
             shell_single_quote(run.contract),
             run.flags_for(self)
         )
+    }
+
+    /// `CLAUDE.md` and `.claude/CLAUDE.md`; by default `AGENTS.md` (and
+    /// `.claude/AGENTS.md`) only where a project has no `CLAUDE.md` (its
+    /// `instructionFiles` setting, "claude-md-or-agents-md", as Claude Code
+    /// 2.1.337 describes it). `CLAUDE.local.md` is the developer's private
+    /// file and never a place to write to.
+    fn project_instruction_files(&self) -> &'static [&'static [&'static str]] {
+        &[
+            &["CLAUDE.md", ".claude/CLAUDE.md"],
+            &["AGENTS.md", ".claude/AGENTS.md"],
+        ]
+    }
+
+    fn user_instruction_file(&self, home: &Path) -> Option<PathBuf> {
+        Some(home.join(".claude").join("CLAUDE.md"))
+    }
+
+    /// `@path` anywhere in a `CLAUDE.md` pulls that file in.
+    fn instruction_import(&self) -> Option<&'static str> {
+        Some("@")
     }
 }
 

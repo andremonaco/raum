@@ -2140,6 +2140,58 @@ describe("<DoppelChat> where a project stands", () => {
     ]);
   });
 
+  it("a proposed convention is a question with Allow and Not this one", async () => {
+    markDoppelIntroRead();
+    invoke.mockImplementation(async (cmd: unknown) =>
+      cmd === "doppel_convention_answer" ? "I won't ask about this line again." : null,
+    );
+    const convention = {
+      id: "c1d2e3",
+      text: 'Write this down for your agents? You told them this 3 times (2 Dec, 4 Dec): "Use bun, not npm". I\'d add it to AGENTS.md with a pull request that changes only that line.',
+      askedMs: 50,
+      cited: [
+        {
+          id: "P12",
+          atMs: 20,
+          kind: "prompt" as const,
+          harness: "claude-code" as const,
+          text: "use bun, not npm",
+        },
+        { id: "S3", atMs: 30, kind: "message" as const, text: "again: bun" },
+        { id: "P40", atMs: 0, kind: "prompt" as const, text: "(no longer kept)" },
+      ],
+    };
+    chat(
+      view({
+        thread: [message({ seq: 1, atMs: 10 }), message({ seq: 2, atMs: 90 })],
+        conventionQuestion: convention,
+      }),
+    );
+    expect(rowKinds()).toEqual(["message", "convention", "message"]);
+    const asked = screen.getByTestId("doppel-convention");
+    expect(asked.textContent).toContain(convention.text);
+    const buttons = within(within(asked).getByTestId("doppel-choices")).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual(["Allow", "Not this one"]);
+    // What it rests on is behind the ⋯ menu, never a feedback button.
+    expect(within(asked).queryByTestId("doppel-typed")).toBeNull();
+    await choose(screen.getByLabelText(`Actions for: ${convention.text}`), "Show what you typed");
+    const typed = within(asked).getByTestId("doppel-typed");
+    const lines = [...typed.querySelectorAll("li")].map((li) => li.textContent);
+    expect(lines[0]).toMatch(/, Claude: use bun, not npm$/);
+    expect(lines[1]).toMatch(/to doppel: again: bun$/);
+    expect(lines[2]).toBe("(no longer kept)");
+    expect(called("doppel_convention_answer")).toEqual([]);
+    await fireEvent.click(buttons[1]!);
+    expect(called("doppel_convention_answer")).toEqual([
+      { projectSlug: "p", conventionId: "c1d2e3", allow: false },
+    ]);
+    await waitFor(() =>
+      expect(screen.getByTestId("doppel-hint").textContent).toContain(
+        "I won't ask about this line again.",
+      ),
+    );
+  });
+
   it("Why this shows item.because", async () => {
     chat(
       view({

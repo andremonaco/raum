@@ -8608,6 +8608,7 @@ mod tests {
             prompts: &prompts,
             said: &said,
             episodes: &episodes,
+            target: None,
             now_ms: now,
             offset_min: 0,
         });
@@ -8631,6 +8632,7 @@ mod tests {
             prompts: prompts.to_vec(),
             said: said.iter().map(|l| l.message.clone()).collect(),
             episodes: episodes.to_vec(),
+            target: None,
         };
         let report = apply_learning_ops(&mut ledger, &out.ops, &shown, now);
         eprintln!(

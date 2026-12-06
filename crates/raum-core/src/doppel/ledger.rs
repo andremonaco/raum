@@ -1714,6 +1714,7 @@ impl Ledger {
             if !self.items.iter().any(|i| i.id == id)
                 && !self.memory.iter().any(|m| m.id == id)
                 && !self.lessons.iter().any(|l| l.id == id)
+                && !self.conventions.iter().any(|c| c.id == id)
                 && !self.rules.iter().any(|r| r.id == id)
                 && !self.knowledge.facts.iter().any(|f| f.id == id)
                 && !self.knowledge.probes.iter().any(|p| p.id == id)

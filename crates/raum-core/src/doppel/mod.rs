@@ -39,6 +39,7 @@ pub mod effects;
 pub mod harness;
 pub mod headless;
 pub mod hydrate;
+pub mod instructions;
 pub mod knowledge;
 pub mod learning;
 pub mod ledger;

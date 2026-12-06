@@ -492,3 +492,133 @@ fn reflect_input_reads_only_what_the_developer_did() {
     assert_eq!(said.len(), 1);
     assert_eq!(said[0].message.text, "only production matters to me");
 }
+
+fn tracked(id: &str, kind: AgentKind, project: &str) -> TrackedSession {
+    TrackedSession {
+        session_id: id.into(),
+        project_slug: Some(project.into()),
+        worktree_id: None,
+        opencode_port: None,
+        kind,
+        created_at_unix_ms: 1,
+        last_state: None,
+        last_state_at_unix_ms: None,
+        last_state_acked: false,
+        last_prompt_text: None,
+        last_prompt_at_unix_ms: None,
+        last_prompt_author: None,
+        harness_session_id: None,
+    }
+}
+
+#[test]
+fn a_repeated_instruction_becomes_one_question_and_the_answer_is_a_click() {
+    let (_dir, svc) = service();
+    let now = now_ms();
+    typed_prompt(&svc, "raum-claude-1", now - 3 * DAY, "use bun, not npm");
+    typed_prompt(
+        &svc,
+        "raum-claude-1",
+        now - 3 * DAY + 1,
+        "bun please, not npm",
+    );
+    typed_prompt(&svc, "raum-claude-2", now - DAY, "again: use bun, not npm");
+
+    // The agents in use: the project's sessions and what typed prompts ran on.
+    let sessions = vec![
+        tracked("raum-codex-1", AgentKind::Codex, SLUG),
+        tracked("raum-oc-1", AgentKind::OpenCode, "another-project"),
+    ];
+    let in_use: Vec<AgentKind> = harnesses_in_use(svc.store(), SLUG, &sessions, None, now)
+        .iter()
+        .map(|h| h.kind())
+        .collect();
+    assert_eq!(in_use, vec![AgentKind::Codex, AgentKind::ClaudeCode]);
+    // Nothing yet: the project's default.
+    let fresh = harnesses_in_use(
+        svc.store(),
+        "nothing-here",
+        &[],
+        Some(AgentKind::OpenCode),
+        now,
+    );
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].kind(), AgentKind::OpenCode);
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+    std::fs::write(root.path().join("AGENTS.md"), "# Agents\n").unwrap();
+    let target = target_for(svc.store(), SLUG, root.path(), &sessions, None, now);
+    assert_eq!(target.path, "AGENTS.md");
+    assert!(target.unseen_by.is_empty(), "{target:?}");
+
+    let ledger = svc.ledger(SLUG);
+    let (mut shown, said) = reflect_input(svc.store(), SLUG, &ledger, now);
+    shown.target = Some(target.clone());
+    let prompt = build_reflect_prompt(&ReflectInput {
+        project: "p",
+        ledger: &ledger,
+        prompts: &shown.prompts,
+        said: &said,
+        episodes: &shown.episodes,
+        target: shown.target.as_ref(),
+        now_ms: now,
+        offset_min: 0,
+    });
+    assert!(prompt.contains("# The project's instruction file (AGENTS.md)\n# Agents\n"));
+    assert!(prompt.contains("- `convention`:"));
+    let seqs: Vec<u64> = shown.prompts.iter().map(|p| p.seq).collect();
+    let convention = DoppelOp {
+        op: "convention".into(),
+        note: Some("Use bun, never npm.".into()),
+        mode: Some("project".into()),
+        evidence: Some(seqs.iter().map(|s| format!("P{s}")).collect()),
+        ..DoppelOp::default()
+    };
+    settle_reflection(
+        &svc,
+        SLUG,
+        Ok(output(vec![convention])),
+        &shown,
+        reflecting(),
+    );
+
+    let ledger = svc.ledger(SLUG);
+    assert!(ledger.lessons.is_empty());
+    let proposed = learning::proposed_convention(&ledger)
+        .expect("a question")
+        .clone();
+    assert_eq!(proposed.target, "AGENTS.md");
+    assert_eq!(ledger.runs.last().unwrap().outcome, RunOutcome::Changed);
+    // "Show what you typed": each with its harness and a short quote.
+    let cited = cited_views(svc.store(), SLUG, &proposed.evidence);
+    assert_eq!(cited.len(), 3);
+    assert!(
+        cited
+            .iter()
+            .all(|c| c.kind == "prompt" && c.harness == Some(AgentKind::ClaudeCode) && c.at_ms > 0)
+    );
+    assert_eq!(cited[0].text, "use bun, not npm");
+    let gone = cited_views(
+        svc.store(),
+        SLUG,
+        &[Cited::Prompt(9999), Cited::Episode(77)],
+    );
+    assert!(
+        gone.iter()
+            .all(|c| c.text == "(no longer kept)" && c.at_ms == 0)
+    );
+
+    // Not this one: declined for good, kept as the developer's click.
+    let (said, declined) = answer_convention(&svc, SLUG, &proposed.id, false).unwrap();
+    assert_eq!(said, "I won't ask about this line again.");
+    assert_eq!(declined.state, raum_core::doppel::ConventionState::Declined);
+    assert!(learning::proposed_convention(&svc.ledger(SLUG)).is_none());
+    assert_eq!(
+        clicks(&svc),
+        pairs(&[("deny", &format!("C{}", proposed.id))])
+    );
+    // A second answer finds nothing waiting.
+    assert!(answer_convention(&svc, SLUG, &proposed.id, true).is_err());
+    assert_eq!(clicks(&svc).len(), 1);
+}

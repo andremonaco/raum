@@ -675,6 +675,20 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   looks for. If you tell doppel to stop watching your sessions, it also
   stops learning from what you type. A reflection that fails is tried
   again a few hours later.
+- **It writes down what you keep telling your agents.** When you gave
+  your agents the same instruction at least three times, in at least two
+  sessions, and the project's instruction file does not say it yet, the
+  reflection may propose it as one line, and doppel asks in the chat:
+  "Write this down for your agents? You told them this 3 times (…): "…".
+  I'd add it to AGENTS.md with a pull request that changes only that
+  line." **Show what you typed** in its **⋯** menu lists what it rests on.
+  The file is the one most of the agents you use in that project read,
+  directly or through an `@` import (Claude Code reads `CLAUDE.md`, or
+  `AGENTS.md` where there is none; Codex `AGENTS.override.md`, else
+  `AGENTS.md`; OpenCode `AGENTS.md`, else `CLAUDE.md`), a new `AGENTS.md`
+  when there is none, and the question names the agents that would not
+  read it there. **Not this one** declines the line for good; doppel never
+  asks about it again. It asks at most once a week, one line at a time.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what

@@ -191,6 +191,24 @@ pub struct DoppelView {
     /// (shown in the chat with Allow and Not this one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe_question: Option<RecipeQuestion>,
+    /// A line the developer keeps telling their agents, proposed for the
+    /// project's instruction file (shown in the chat with Allow and Not
+    /// this one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub convention_question: Option<ConventionQuestion>,
+}
+
+/// doppel's question under a line it proposes for the instruction file
+/// (plan 70 §3.1).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConventionQuestion {
+    pub id: String,
+    /// Code-made, exact.
+    pub text: String,
+    pub asked_ms: u64,
+    /// What the developer typed that it rests on ("Show what you typed").
+    pub cited: Vec<learning::CitedView>,
 }
 
 /// doppel's question under release steps it saw (plan 25 §3.18).
@@ -419,6 +437,18 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
                 text: r.question(),
                 asked_ms: r.at_ms,
             }),
+        convention_question: raum_core::doppel::learning::proposed_convention(&ledger).map(|c| {
+            ConventionQuestion {
+                id: c.id.clone(),
+                text: raum_core::doppel::learning::convention_question(
+                    c,
+                    now,
+                    watch::local_utc_offset() / 60,
+                ),
+                asked_ms: c.created_at_ms,
+                cited: learning::cited_views(svc.store(), slug, &c.evidence),
+            }
+        }),
     }
 }
 
@@ -451,7 +481,9 @@ fn unseen(ledger: &raum_core::doppel::Ledger, thread: &[ThreadMessage]) -> usize
         .question
         .as_ref()
         .is_some_and(|q| q.asked_ms > since);
-    ledger.unseen_count() + said + usize::from(asked)
+    let proposed = raum_core::doppel::learning::proposed_convention(ledger)
+        .is_some_and(|c| c.created_at_ms > since);
+    ledger.unseen_count() + said + usize::from(asked) + usize::from(proposed)
 }
 
 /// Away for at least this long before a return brief is worth showing.
@@ -1177,6 +1209,22 @@ pub fn doppel_recipe_answer<R: Runtime>(
     let answered = understanding::answer_recipe(&svc, &project_slug, &recipe_id, allow);
     notify(&app, &project_slug);
     answered
+}
+
+/// The developer's Allow or Not this one under a line doppel proposes for
+/// the project's instruction file. Only ever called from a click; no model
+/// output reaches it. Returns the sentence the chat shows.
+#[tauri::command(async)]
+pub fn doppel_convention_answer<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    convention_id: String,
+    allow: bool,
+) -> Result<String, String> {
+    let answered = learning::answer_convention(&svc, &project_slug, &convention_id, allow);
+    notify(&app, &project_slug);
+    answered.map(|(said, _)| said)
 }
 
 /// How doppel understands a project, for the project's settings

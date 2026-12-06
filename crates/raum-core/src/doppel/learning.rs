@@ -10,13 +10,16 @@
 //! `sessions` watch also stops doppel learning from prompts.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use super::duty::Actor;
 use super::effects::{EffectState, SaidVerdict};
+use super::instructions::{self, InstructionTarget};
 use super::ledger::{OpOutcome, clip, title_key};
 use super::model::{
-    Cited, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind, JournalEntry, Ledger, Lesson,
-    LessonChange, LessonScope, LessonState, Refusal, ThreadMessage, ThreadRole,
+    Cited, Convention, ConventionState, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind,
+    JournalEntry, Ledger, Lesson, LessonChange, LessonScope, LessonState, Refusal, ThreadMessage,
+    ThreadRole,
 };
 use super::origin::{Origin, PromptAuthor};
 use super::prompt::{REFLECT_SAID_SHOWN, SaidLine};
@@ -52,6 +55,8 @@ pub const CONVENTION_GAP_MS: u64 = 7 * DAY_MS;
 pub const RECURRENCE_WINDOW_MS: u64 = 14 * DAY_MS;
 /// How often doppel says what it picked up.
 pub const WEEKLY_MS: u64 = 7 * DAY_MS;
+/// A line for the instruction file, at most.
+pub const MAX_CONVENTION_CHARS: usize = 200;
 
 /// What a new lesson cites, at least, and what makes one confirmed.
 const LESSON_MIN_CITED: usize = 2;
@@ -77,6 +82,9 @@ pub struct Shown {
     pub said: Vec<ThreadMessage>,
     /// How the developer handled doppel's reports (`E<id>`).
     pub episodes: Vec<Episode>,
+    /// The instruction file a line would be written to, as the run saw it.
+    /// `None`: no line may be proposed.
+    pub target: Option<InstructionTarget>,
 }
 
 /// One cited thing, as code checked it against what was shown.
@@ -86,6 +94,7 @@ struct Checked {
     /// The session it came from, or for what has none the day (`d<n>`).
     session: String,
     day: u64,
+    at_ms: u64,
     /// The developer's own words (a typed prompt or a message to doppel).
     typed: bool,
 }
@@ -103,6 +112,7 @@ impl Shown {
                     cited,
                     session: format!("s:{}", p.session),
                     day: p.at_ms / DAY_MS,
+                    at_ms: p.at_ms,
                     typed: true,
                 }),
             Cited::Said(seq) => self
@@ -113,6 +123,7 @@ impl Shown {
                     cited,
                     session: day_key(m.at_ms),
                     day: m.at_ms / DAY_MS,
+                    at_ms: m.at_ms,
                     typed: true,
                 }),
             Cited::Episode(id) => self
@@ -126,6 +137,7 @@ impl Shown {
                         .as_ref()
                         .map_or_else(|| day_key(e.at_ms), |s| format!("s:{s}")),
                     day: e.at_ms / DAY_MS,
+                    at_ms: e.at_ms,
                     typed: false,
                 }),
         }
@@ -190,13 +202,16 @@ pub fn apply_learning_ops(
                         narrow(ledger, id.as_deref(), op.note.as_deref(), &evidence, now_ms)
                     }
                     "unlesson" => unlesson(ledger, id.as_deref()),
-                    // Lines for the instruction file come with their own
-                    // package (L4a, L7); every other op is a look's.
+                    "convention" => {
+                        propose_convention(ledger, op, &evidence, shown.target.as_ref(), now_ms)
+                    }
+                    // `recur` comes with L7; every other op is a look's.
                     _ => Err(Refusal::NotHere),
                 },
             }
         };
         match &result {
+            Ok(id) if kind == "convention" => report.proposed = Some(id.clone()),
             Ok(id) => {
                 touched.insert(id.clone());
                 match ledger.lessons.iter().find(|l| &l.id == id) {
@@ -484,6 +499,180 @@ fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
     let id = lesson.id.clone();
     ledger.lessons.retain(|l| l.id != id);
     Ok(id)
+}
+
+/// `convention`: a line for the project's instruction file, proposed in the
+/// chat (code asks; nothing is written before the developer's Allow). Only
+/// on the developer's own words: at least [`CONVENTION_MIN_EPISODES`] typed
+/// prompts or messages from [`CONVENTION_MIN_SESSIONS`] sessions, a line the
+/// file does not say yet, never one they said no to, one open proposal at a
+/// time and at most one a week.
+fn propose_convention(
+    ledger: &mut Ledger,
+    op: &DoppelOp,
+    evidence: &[Checked],
+    target: Option<&InstructionTarget>,
+    now_ms: u64,
+) -> Result<String, Refusal> {
+    let target = target.ok_or(Refusal::NotHere)?;
+    let line = convention_line(op.note.as_deref());
+    if line.is_empty() {
+        return Err(Refusal::Invalid);
+    }
+    let scope = match op.mode.as_deref().map(str::trim) {
+        Some("project") => LessonScope::Project,
+        Some("developer") => LessonScope::Developer,
+        _ => return Err(Refusal::Invalid),
+    };
+    let sessions: HashSet<&str> = evidence.iter().map(|c| c.session.as_str()).collect();
+    if evidence.len() < CONVENTION_MIN_EPISODES
+        || sessions.len() < CONVENTION_MIN_SESSIONS
+        || !evidence.iter().all(|c| c.typed)
+    {
+        return Err(Refusal::NoEvidence);
+    }
+    if instructions::already_written(&target.text, &line) {
+        return Err(Refusal::Duplicate);
+    }
+    let key = instructions::normalized(&line);
+    if let Some(same) = ledger
+        .conventions
+        .iter()
+        .find(|c| instructions::normalized(&c.line) == key)
+    {
+        return Err(if same.state == ConventionState::Declined {
+            Refusal::TurnedDown
+        } else {
+            Refusal::Duplicate
+        });
+    }
+    let open = ledger.conventions.iter().any(|c| {
+        matches!(
+            c.state,
+            ConventionState::Proposed | ConventionState::Accepted
+        ) || now_ms.saturating_sub(c.created_at_ms) < CONVENTION_GAP_MS
+    });
+    if open {
+        return Err(Refusal::Full);
+    }
+    let mut cited: Vec<&Checked> = evidence.iter().collect();
+    cited.sort_by_key(|c| c.at_ms);
+    let since = now_ms.saturating_sub(RECURRENCE_WINDOW_MS);
+    let convention = Convention {
+        id: ledger.fresh_id(&line, now_ms),
+        line,
+        scope,
+        target: target.path.clone(),
+        evidence: cited.iter().map(|c| c.cited).collect(),
+        evidence_at_ms: cited.iter().map(|c| c.at_ms).collect(),
+        unseen_by: target.unseen_by.clone(),
+        state: ConventionState::Proposed,
+        repeats_before: u32::try_from(cited.iter().filter(|c| c.at_ms >= since).count())
+            .unwrap_or(u32::MAX),
+        created_at_ms: now_ms,
+        ..Convention::default()
+    };
+    let id = convention.id.clone();
+    ledger.conventions.push(convention);
+    trim_conventions(ledger);
+    Ok(id)
+}
+
+/// A proposed line as it is kept: one line, redacted, no leading bullet, at
+/// most [`MAX_CONVENTION_CHARS`].
+fn convention_line(note: Option<&str>) -> String {
+    clip(
+        &instructions::one_line(&redact_text(note.unwrap_or_default())),
+        MAX_CONVENTION_CHARS,
+    )
+}
+
+/// At most [`MAX_CONVENTIONS`]: the closed ones go first, oldest first
+/// (failed, then taken out, then declined, so a line the developer said no
+/// to is remembered longest).
+fn trim_conventions(ledger: &mut Ledger) {
+    for state in [
+        ConventionState::Failed,
+        ConventionState::Reverted,
+        ConventionState::Declined,
+    ] {
+        while ledger.conventions.len() > MAX_CONVENTIONS {
+            let Some(at) = ledger.conventions.iter().position(|c| c.state == state) else {
+                break;
+            };
+            ledger.conventions.remove(at);
+        }
+    }
+}
+
+/// The question under a proposed line (plan 70 §3.1), exact.
+#[must_use]
+pub fn convention_question(c: &Convention, now_ms: u64, offset_min: i32) -> String {
+    use crate::usage::time::short_day_label;
+    let mut days: Vec<String> = Vec::new();
+    for at in &c.evidence_at_ms {
+        let day = short_day_label(
+            i64::try_from(*at).unwrap_or(i64::MAX),
+            i64::try_from(now_ms).unwrap_or(i64::MAX),
+            offset_min,
+        );
+        if !days.contains(&day) {
+            days.push(day);
+        }
+    }
+    let line = c.line.trim();
+    let line = line.strip_suffix('.').unwrap_or(line);
+    let mut q = format!(
+        "Write this down for your agents? You told them this {} times ({}): \"{line}\". I'd add \
+         it to {} with a pull request that changes only that line.",
+        c.evidence.len(),
+        days.join(", "),
+        c.target
+    );
+    if !c.unseen_by.is_empty() {
+        let names: Vec<&str> = c
+            .unseen_by
+            .iter()
+            .map(|k| crate::session_ref::kind_label(*k))
+            .collect();
+        let _ = write!(q, " {} won't read it there.", names.join(" and "));
+    }
+    q
+}
+
+/// The proposed line waiting for the developer's answer, if any.
+#[must_use]
+pub fn proposed_convention(ledger: &Ledger) -> Option<&Convention> {
+    ledger
+        .conventions
+        .iter()
+        .find(|c| c.state == ConventionState::Proposed)
+}
+
+/// The developer's answer to the proposed line `id`: Allow accepts it (the
+/// commit is made next), Not this one declines it for good. `Err` when
+/// there is no such proposal waiting.
+pub fn answer_convention(
+    ledger: &mut Ledger,
+    id: &str,
+    allow: bool,
+    now_ms: u64,
+) -> Result<Convention, Refusal> {
+    let c = ledger
+        .conventions
+        .iter_mut()
+        .find(|c| c.id == id.trim_start_matches(['C', 'c']))
+        .ok_or(Refusal::NotFound)?;
+    if c.state != ConventionState::Proposed {
+        return Err(Refusal::WrongState);
+    }
+    c.state = if allow {
+        ConventionState::Accepted
+    } else {
+        ConventionState::Declined
+    };
+    c.answered_at_ms = now_ms;
+    Ok(c.clone())
 }
 
 /// The developer's messages to doppel as a reflection sees them, the
