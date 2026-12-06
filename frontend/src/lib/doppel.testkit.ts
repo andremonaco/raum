@@ -51,6 +51,8 @@ export const doppelViewFixture = (over: Partial<DoppelView> = {}): DoppelView =>
   dailyBudgetCents: 0,
   spentTodayUsd: 0,
   budgetSpent: false,
+  planCeilingPercent: 85,
+  planShare: null,
   pace: "full",
   permissionOffers: [],
   brief: null,

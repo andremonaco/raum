@@ -220,8 +220,10 @@ pull requests, CI and issues 4m ago", and below it what doppel **could not
 see** and why (gh not signed in, a missing permission, a rate limit). A watch
 it cannot read never counts as checked.
 
-Under the message box one line says what doppel used today; a click opens
-its budget in Settings.
+Under the message box a meter says what doppel used, the same for every
+project: "3% of your 5h plan" on a subscription, "$0.42 of $5.00 today"
+against a dollar budget. Hovering it says what that stands for and how
+doppel paces itself; a click opens its budget in Settings.
 
 ## What it is doing
 
@@ -787,6 +789,10 @@ impl provides:
   pane under your own `opencode.json`),
 - **parsing**: the ops object, the prose answer, token usage and cost, and
   plan utilization where the harness reports it,
+- **its own model** (`own_model`): the model a run uses when it is given
+  none, read from your own config of the harness (Codex: the selected
+  profile's `model`, else the top-level one), so a run whose harness reports
+  no cost can still be priced,
 - **`Capabilities`**, which callers consult instead of the kind:
 
 | Capability          | Claude Code | Codex | OpenCode |
@@ -798,11 +804,10 @@ impl provides:
 | denies a look the credential files (`denies_secret_paths`) | yes | yes | no³ |
 | leaves no session   | yes | yes | yes |
 | reports plan use    | yes | no² | no |
-| reports cost        | yes | no² | yes |
 
 ¹ Only on OpenCode's own provider, or when you enabled Exa search for
 OpenCode yourself; a scout then fetches registry and release pages directly.
-² Plan windows and prices come from the [usage](usage.md) readout instead.
+² Plan windows come from the [usage](usage.md) readout instead.
 ³ `read` is denied them, `grep` is not; see [Secrets](#secrets).
 
 Where a capability is missing doppel says so instead of guessing: no web
@@ -818,16 +823,22 @@ doppel shows what it consumes itself under the chat's message box, as a bar
 of how much of its budget is used (the day's dollars, or the plan) next to the
 figure; a click opens Settings → doppel. It counts
 looks and investigations against their daily caps, the tokens those runs used,
-and their cost where the harness reports one (Claude Code and OpenCode do;
-Codex reports tokens only). The numbers come from each harness's own run
-report, not from an estimate.
+and their cost. Tokens come from each harness's own run report, and so does
+the cost where the harness reports one (Claude Code and OpenCode do). A run
+whose harness reports none (Codex) is priced from its tokens at the API
+prices of the model it ran, the same way and with the same price table (and
+your overrides) as the [usage](usage.md) readout prices calls: the model it
+was given, else the one your config of the harness runs, else the one your
+own sessions on it used last. Only a model without a known price leaves a
+run unpriced.
 
 Sessions started from doppel — a card's ▶, "Fix in a worktree", or a fix it
 dispatched on its own — are doppel's spending too. At the end of each of their
 turns raum reads the tokens the session has used off its transcript and shows
 the total as "in sessions it started". This works for Claude Code and Codex;
 it needs the harness's session id, which raum learns from the session's first
-prompt. These are token counts only, without a price.
+prompt. Their cost is priced from the transcript like any call in the usage
+readout.
 
 ## Staying out of your way
 
@@ -867,13 +878,14 @@ same way the usage meters do. That decides what the budget is counted in
   when your plan is nearly used" above); urgent findings and what you ask
   for still run.
 - **An API key**: dollars per day (`daily_budget_cents`, default `0` = no
-  limit). doppel adds up the cost the harness reports for its own runs and
-  for the sessions it started, across all projects, over the last 24 hours.
+  limit). doppel adds up what its own runs and the sessions it started cost
+  (reported by the harness, or priced from their tokens; see "Usage"),
+  across all projects, over the last 24 hours.
   Once that reaches the budget, nothing doppel starts on its own runs
   (looks, studies, research, reflections, fixes it would start by itself),
   urgent or not, until old spend drops out of the window; what you ask for
-  in the chat or with a click still runs. Codex reports no cost, so a
-  dollar budget cannot be counted on it; Settings says so when you pick it.
+  in the chat or with a click still runs. This works the same on every
+  harness.
 
 There is nothing else to set: doppel **paces itself** by how much of the
 budget is left (the tighter of the two when both are known).
@@ -885,16 +897,30 @@ budget is left (the tighter of the two when both are known).
 | under a fifth      | only what is urgent; the watches a quarter as often; no investigations of its own |
 | nothing            | holds back, as above |
 
-Inside that, effort still follows each project's tempo. The line under the
-message box says when doppel is going easy. The run counts that bound a day
+Inside that, effort still follows each project's tempo. Hovering the meter
+under the message box says which of these doppel is at. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
 something to tune. Without a budget, or on a harness that reports neither
 cost nor plan use, doppel runs at full pace inside those defaults.
 
-The line under the chat's message box shows only what doppel used today:
-dollars (against the budget when one is set), the share of your plan, and
-that it is holding back when it is.
+The meter under the chat's message box is said once for all projects, in
+the terms of how you pay:
+
+- **A dollar budget**: the bar fills with what doppel and the sessions it
+  started cost in the last 24 hours, against the budget.
+- **A subscription**: the bar is the plan window doppel paces itself against
+  (the fullest one the usage readout measured, `5h` or `7d`). It fills with
+  everyone's use, doppel's part is drawn on top, and a tick marks where
+  doppel steps aside. doppel's part is what it spent since the window began
+  in API-equivalent dollars, divided by what 1 % of that window is worth
+  (the usage readout's calibration from your own readings), on every
+  harness. Until the window is calibrated, only how full it is is shown.
+- **Otherwise**: what it cost today, tokens when no run could be priced,
+  and no bar.
+
+A project whose own settings hold doppel to less counts with its tighter
+pace.
 
 ## What it may do on its own
 

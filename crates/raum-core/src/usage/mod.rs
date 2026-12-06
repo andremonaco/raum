@@ -40,7 +40,8 @@ mod types;
 
 pub use config::{DEFAULT_WARN_PERCENT, HarnessBudgets, UsageConfig};
 pub use live::{
-    drain_recorded_claude_readings, latest_plan_use, publish_plan_use, record_claude_rate_limit,
+    drain_recorded_claude_readings, latest_model, latest_plan_use, latest_plan_window,
+    publish_latest_model, publish_plan_use, record_claude_rate_limit,
 };
 pub use plan::{Calibration, Calibrations};
 pub use pricing::{ModelPrice, PriceTable, normalize_model};

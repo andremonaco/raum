@@ -376,11 +376,20 @@ impl UsageService {
                 .plan_windows
                 .iter()
                 .filter(|w| {
-                    report.enabled && w.source != raum_core::usage::ReadingSource::Estimated
+                    report.enabled
+                        && w.source != raum_core::usage::ReadingSource::Estimated
+                        && w.observed_at_ms.is_some()
                 })
-                .filter_map(|w| Some((w.used_percent, w.observed_at_ms?)))
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            raum_core::usage::publish_plan_use(harness.kind, fullest);
+                .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+            raum_core::usage::publish_plan_use(harness.kind, fullest.cloned());
+            let newest = harness
+                .models
+                .iter()
+                .filter_map(|m| Some((m.totals.last_ms?, &m.model)))
+                .max_by_key(|(at, _)| *at)
+                .filter(|_| report.enabled)
+                .map(|(_, model)| model.clone());
+            raum_core::usage::publish_latest_model(harness.kind, newest);
         }
         let changed = {
             let mut last = self
@@ -1202,17 +1211,6 @@ mod tests {
     }
 
     #[test]
-    fn live_reader_scheduling() {
-        let min = 60_000;
-        // Interval respected unless asked for explicitly.
-        assert!(!due(0, 9 * min, 10 * min, false));
-        assert!(due(0, 10 * min, 10 * min, false));
-        // A manual refresh still waits a minute between runs.
-        assert!(!due(0, 30_000, 10 * min, true));
-        assert!(due(0, min, 10 * min, true));
-    }
-
-    #[test]
     fn a_saved_report_stands_in_only_while_recent_and_on_the_same_day() {
         let clock = LocalClock::fixed(60);
         let at = |raw: &str| raum_core::usage::time::parse_rfc3339_ms(raw).unwrap();
@@ -1245,6 +1243,17 @@ mod tests {
             &clock,
             after_midnight
         ));
+    }
+
+    #[test]
+    fn live_reader_scheduling() {
+        let min = 60_000;
+        // Interval respected unless asked for explicitly.
+        assert!(!due(0, 9 * min, 10 * min, false));
+        assert!(due(0, 10 * min, 10 * min, false));
+        // A manual refresh still waits a minute between runs.
+        assert!(!due(0, 30_000, 10 * min, true));
+        assert!(due(0, min, 10 * min, true));
     }
 
     #[test]

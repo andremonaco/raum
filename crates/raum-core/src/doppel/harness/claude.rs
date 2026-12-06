@@ -33,7 +33,6 @@ impl HeadlessHarness for ClaudeCode {
             denies_secret_paths: true,
             ephemeral: true,
             reports_plan_use: true,
-            reports_cost: true,
         }
     }
 
@@ -154,6 +153,7 @@ impl HeadlessHarness for ClaudeCode {
             input_tokens: n(&usage, "input_tokens"),
             cached_tokens: n(&usage, "cache_read_input_tokens")
                 + n(&usage, "cache_creation_input_tokens"),
+            cache_write_tokens: n(&usage, "cache_creation_input_tokens"),
             output_tokens: n(&usage, "output_tokens"),
             cost_usd: envelope.get("total_cost_usd").and_then(Value::as_f64),
         }

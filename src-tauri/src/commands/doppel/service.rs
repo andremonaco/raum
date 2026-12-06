@@ -57,6 +57,7 @@ use raum_core::review::transcript::{
     SessionDigest, SessionLimits, project_sessions, read_last_assistant_message,
 };
 use raum_core::store::ConfigStore;
+use raum_core::usage::{PlanWindow, PriceTable};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::AsyncWriteExt;
@@ -971,10 +972,15 @@ impl DoppelService {
                 .is_some_and(|used| used * 100.0 >= f64::from(cfg.plan_ceiling_percent))
     }
 
-    /// What doppel's own runs and the sessions it started reported as cost
-    /// in the last 24 h, across every project, in millionths of a dollar.
-    /// Runs on a harness that does not price itself count as nothing.
+    /// What doppel's own runs and the sessions it started cost in the last
+    /// 24 h, across every project, in millionths of a dollar: reported by
+    /// the harness, or their tokens at API prices (see [`run_usage`]).
     pub(crate) fn spent_today_micros(&self, state: &AppHandleState, now: u64) -> u64 {
+        self.spent_since_micros(state, now.saturating_sub(DAY_MS))
+    }
+
+    /// The same since `since` (ms), across every project.
+    pub(crate) fn spent_since_micros(&self, state: &AppHandleState, since: u64) -> u64 {
         let slugs = state
             .config_store
             .lock()
@@ -983,8 +989,16 @@ impl DoppelService {
             .unwrap_or_default();
         slugs
             .iter()
-            .map(|slug| spent_since(&self.ledger(slug), now.saturating_sub(DAY_MS)))
+            .map(|slug| spent_since(&self.ledger(slug), since))
             .sum()
+    }
+
+    /// The fullest plan window of `harness` the usage readout measured
+    /// recently, the one doppel paces itself against.
+    pub fn plan_window(&self, harness: Option<AgentKind>) -> Option<PlanWindow> {
+        let fresh_ms = i64::try_from(PLAN_USE_FRESH.as_millis()).unwrap_or(i64::MAX);
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        raum_core::usage::latest_plan_window(harness?, now, fresh_ms)
     }
 
     /// The day's dollar budget (`daily_budget_cents`) is spent: nothing
@@ -1663,7 +1677,7 @@ impl DoppelService {
             let (result, usage) = match self.exec(&job, SCOUT_TIMEOUT).await {
                 Ok((stdout, last)) => (
                     HeadlessOutput::parse(harness, &stdout, last.as_deref()),
-                    RunUsage::parse(harness, &stdout),
+                    run_usage(app, &job, &stdout),
                 ),
                 Err(e) => (Err(e), RunUsage::default()),
             };
@@ -1996,7 +2010,7 @@ impl DoppelService {
             let (result, usage) = match self.exec(&job, RUN_TIMEOUT).await {
                 Ok((stdout, last)) => (
                     HeadlessOutput::parse(job.harness, &stdout, last.as_deref()),
-                    RunUsage::parse(job.harness, &stdout),
+                    run_usage(app, &job, &stdout),
                 ),
                 Err(e) => (Err(e), RunUsage::default()),
             };
@@ -2375,7 +2389,7 @@ impl DoppelService {
         let (result, usage) = match self.exec(&job, RUN_TIMEOUT).await {
             Ok((stdout, last)) => (
                 HeadlessOutput::parse(job.harness, &stdout, last.as_deref()),
-                RunUsage::parse(job.harness, &stdout),
+                run_usage(app, &job, &stdout),
             ),
             Err(e) => (Err(e), RunUsage::default()),
         };
@@ -2600,7 +2614,7 @@ impl DoppelService {
             Ok((stdout, last)) => (
                 HeadlessOutput::parse(plan.job.harness, &stdout, last.as_deref()),
                 // Counted even when the answer was unusable: it was still spent.
-                RunUsage::parse(plan.job.harness, &stdout),
+                run_usage(app, &plan.job, &stdout),
             ),
             Err(e) => (Err(e), RunUsage::default()),
         };
@@ -2844,7 +2858,7 @@ impl DoppelService {
                 // card, the journal and from there a fix session's prompt.
                 parse_research(job.harness, &stdout, last.as_deref())
                     .map(|(report, _)| redact_text(&report)),
-                RunUsage::parse(job.harness, &stdout),
+                run_usage(app, &job, &stdout),
             ),
             Err(e) => (Err(e), RunUsage::default()),
         };
@@ -3954,24 +3968,49 @@ struct DispatchUse {
 
 /// Usage of the harness session behind `session`, priced with the user's
 /// own price overrides — the same numbers the usage readout shows for it.
+/// The prices the usage readout uses: built in, with the user's overrides.
+fn price_table<R: Runtime>(app: &AppHandle<R>) -> PriceTable {
+    let state: tauri::State<'_, AppHandleState> = app.state();
+    let cfg = state
+        .config_store
+        .lock()
+        .ok()
+        .and_then(|store| store.read_config().ok())
+        .unwrap_or_default();
+    PriceTable::with_overrides(&cfg.usage.prices)
+}
+
+/// What a run consumed, with a cost on every harness: what the harness
+/// reported, otherwise its tokens at the API prices of the model it ran —
+/// the one it was given, else the default in the user's own config of the
+/// harness, else the one the user's own sessions on it ran last.
+fn run_usage<R: Runtime>(app: &AppHandle<R>, job: &Job, stdout: &str) -> RunUsage {
+    let usage = RunUsage::parse(job.harness, stdout);
+    if usage.cost_usd.is_some() {
+        return usage;
+    }
+    let model = Some(job.spec.model.trim())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| harness_for(job.harness)?.own_model())
+        .or_else(|| raum_core::usage::latest_model(job.harness));
+    usage.priced(model.as_deref(), &price_table(app))
+}
+
 fn session_tokens<R: Runtime>(
     app: &AppHandle<R>,
     slug: &str,
     session: &TrackedSession,
 ) -> Option<DispatchUse> {
     let state: tauri::State<'_, AppHandleState> = app.state();
-    let (cwd, prices) = {
+    let cwd = {
         let store = state.config_store.lock().ok()?;
-        let cwd = match &session.worktree_id {
+        match &session.worktree_id {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => store.read_project(slug).ok()??.root_path,
-        };
-        let cfg = store.read_config().unwrap_or_default();
-        (
-            cwd,
-            raum_core::usage::PriceTable::with_overrides(&cfg.usage.prices),
-        )
+        }
     };
+    let prices = price_table(app);
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let totals = raum_core::usage::session_usage_priced(
         session.kind,

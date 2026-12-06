@@ -63,13 +63,13 @@ import {
   doppelDraft,
   doppelEntrySide,
   doppelEvidenceUrl,
-  doppelFooter,
   doppelGettingToKnow,
   doppelHydration,
   doppelInline,
   doppelIntroRead,
   doppelLaunchPrompt,
   doppelMood,
+  doppelMeter,
   doppelPrStatus,
   doppelPresence,
   doppelReceipt,
@@ -77,10 +77,7 @@ import {
   doppelSkipLabel,
   doppelStage,
   doppelStatusLine,
-  doppelTempoLabel,
   doppelTimeline,
-  doppelUsage,
-  doppelUsageMeter,
   DOPPEL_ACTION_COST,
   DOPPEL_ACTION_LABEL,
   doppelActionNote,
@@ -136,7 +133,7 @@ const NEAR_END_PX = 64;
 
 /** The usage bar's fill, in the tones of the sidebar's usage meters. */
 const USAGE_FILL: Record<DoppelUsageMeter["level"], string> = {
-  ok: "bg-foreground-subtle",
+  ok: "bg-foreground",
   warn: "bg-warning",
   over: "bg-destructive",
 };
@@ -905,6 +902,7 @@ export const DoppelChat: Component<{
     return null;
   });
   const busy = () => busyAt()?.activity ?? null;
+  const meter = createMemo(() => doppelMeter(sources().map((s) => s.view)));
   const gettingToKnow = createMemo(() => doppelGettingToKnow(v()));
   const receipt = createMemo(() =>
     doppelReceipt(
@@ -1770,32 +1768,57 @@ export const DoppelChat: Component<{
             <SendGlyph />
           </button>
         </div>
-        {/* What it used of its budget, a click away from where that is set. */}
-        <button
-          type="button"
-          class="mt-1.5 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:text-foreground focus-ring"
-          title={`${doppelFooter(v(), now())} · ${doppelTempoLabel(v().tempo)}${v().lastRun?.error ? ` Last error: ${v().lastRun!.error}` : ""} Click to set a budget.`}
-          onClick={openDoppelSettings}
-        >
-          <Show when={doppelUsageMeter(v())}>
-            {(meter) => (
-              <span
-                class="h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
-                data-testid="doppel-usage-meter"
-                data-level={meter().level}
-                aria-hidden="true"
-              >
-                <span
-                  class={`block h-full rounded-full ${USAGE_FILL[meter().level]}`}
-                  style={{ width: `${meter().percent}%` }}
-                />
+        {/* What doppel used, once for every project, a click away from where
+            its budget is set. */}
+        <Show when={meter()}>
+          {(m) => (
+            <button
+              type="button"
+              class="mt-1.5 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:text-foreground focus-ring"
+              title={m().detail}
+              data-testid="doppel-meter"
+              onClick={openDoppelSettings}
+            >
+              <Show when={m().bar}>
+                {(bar) => (
+                  <span
+                    class="relative h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
+                    data-testid="doppel-usage-meter"
+                    data-level={bar().level}
+                    aria-hidden="true"
+                  >
+                    <Show when={bar().window != null}>
+                      <span
+                        class="absolute inset-y-0 left-0 bg-foreground-dim"
+                        data-testid="doppel-usage-window"
+                        style={{ width: `${bar().window}%` }}
+                      />
+                    </Show>
+                    <span
+                      class={`absolute inset-y-0 left-0 rounded-full ${USAGE_FILL[bar().level]}`}
+                      data-testid="doppel-usage-fill"
+                      style={{
+                        width: `${bar().percent}%`,
+                        // A sliver still shows that doppel used some.
+                        "min-width": bar().percent > 0 ? "2px" : undefined,
+                      }}
+                    />
+                    <Show when={bar().ceiling != null}>
+                      <span
+                        class="absolute inset-y-0 w-px bg-foreground-subtle"
+                        data-testid="doppel-usage-ceiling"
+                        style={{ left: `${bar().ceiling}%` }}
+                      />
+                    </Show>
+                  </span>
+                )}
+              </Show>
+              <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
+                {m().text}
               </span>
-            )}
-          </Show>
-          <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
-            {doppelUsage(v())}
-          </span>
-        </button>
+            </button>
+          )}
+        </Show>
       </footer>
     </div>
   );

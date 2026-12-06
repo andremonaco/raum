@@ -42,7 +42,6 @@ impl HeadlessHarness for Codex {
             // `exec --json` reports tokens only; plan windows and prices
             // come from the usage readout.
             reports_plan_use: false,
-            reports_cost: false,
         }
     }
 
@@ -150,6 +149,12 @@ impl HeadlessHarness for Codex {
         }
     }
 
+    /// `codex exec` says neither the model nor the cost of a run, so a run
+    /// given no model is priced at the one the user's config picks.
+    fn own_model(&self) -> Option<String> {
+        config_model(&read_config())
+    }
+
     /// Every `turn.completed` carries that turn's usage; cached input is a
     /// subset of input.
     fn usage(&self, stdout: &str) -> RunUsage {
@@ -159,8 +164,10 @@ impl HeadlessHarness for Codex {
             .filter_map(|e| e.get("usage").cloned())
             .fold(RunUsage::default(), |mut acc, usage| {
                 let cached = n(&usage, "cached_input_tokens");
+                let written = n(&usage, "cache_write_input_tokens");
                 acc.input_tokens += n(&usage, "input_tokens").saturating_sub(cached);
-                acc.cached_tokens += cached + n(&usage, "cache_write_input_tokens");
+                acc.cached_tokens += cached + written;
+                acc.cache_write_tokens += written;
                 acc.output_tokens += n(&usage, "output_tokens");
                 acc
             })
@@ -352,6 +359,20 @@ fn read_config() -> String {
         .unwrap_or_default()
 }
 
+/// The model a Codex config runs: its selected profile's, else the
+/// top-level `model`.
+fn config_model(config: &str) -> Option<String> {
+    let table = config.parse::<toml::Table>().ok()?;
+    let model = |t: &toml::Table| t.get("model")?.as_str().map(str::trim).map(str::to_string);
+    table
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| table.get("profiles")?.get(name)?.as_table())
+        .and_then(model)
+        .or_else(|| model(&table))
+        .filter(|m| !m.is_empty())
+}
+
 /// Names of the MCP servers a Codex config defines. Codex itself only
 /// accepts `[A-Za-z0-9_-]` names, so each is safe in a dotted `-c` path.
 fn mcp_servers(config: &str) -> Vec<String> {
@@ -381,6 +402,23 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn own_model_is_the_one_the_config_runs() {
+        assert_eq!(config_model(""), None);
+        assert_eq!(
+            config_model("model = \"gpt-6.2-sol\""),
+            Some("gpt-6.2-sol".into())
+        );
+        // The selected profile's model wins.
+        let profiled = "model = \"gpt-6.2-sol\"\nprofile = \"fast\"\n[profiles.fast]\nmodel = \"gpt-6-luna\"\n";
+        assert_eq!(config_model(profiled), Some("gpt-6-luna".into()));
+        // A profile without a model falls back to the top level.
+        let bare = "model = \"gpt-6.2-sol\"\nprofile = \"x\"\n[profiles.x]\neffort = \"high\"\n";
+        assert_eq!(config_model(bare), Some("gpt-6.2-sol".into()));
+        assert_eq!(config_model("model = \" \""), None);
+        assert_eq!(config_model("not toml ["), None);
+    }
     use crate::doppel::headless::HeadlessMode;
     use crate::doppel::prompt::ops_schema;
 

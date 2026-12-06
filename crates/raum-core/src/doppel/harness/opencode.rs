@@ -45,7 +45,6 @@ impl HeadlessHarness for OpenCode {
             // `OPENCODE_DB=:memory:`.
             ephemeral: true,
             reports_plan_use: false,
-            reports_cost: true,
         }
     }
 
@@ -133,6 +132,7 @@ impl HeadlessHarness for OpenCode {
                 acc.output_tokens += n(tokens, "output") + n(tokens, "reasoning");
                 if let Some(cache) = tokens.get("cache") {
                     acc.cached_tokens += n(cache, "read") + n(cache, "write");
+                    acc.cache_write_tokens += n(cache, "write");
                 }
                 if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
                     acc.cost_usd = Some(acc.cost_usd.unwrap_or(0.0) + cost);

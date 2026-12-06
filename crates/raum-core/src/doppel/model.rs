@@ -575,7 +575,9 @@ pub struct RunRecord {
     pub harness: Option<AgentKind>,
     pub model: String,
     pub duration_ms: u64,
-    /// Reported by the harness when it knows (Claude Code does).
+    /// Reported by the harness (Claude Code and OpenCode do), otherwise the
+    /// run's tokens at API prices. `None` when neither could be told: the
+    /// model is unknown or has no price.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     /// Prompt tokens (cached and uncached) and output tokens of the run.

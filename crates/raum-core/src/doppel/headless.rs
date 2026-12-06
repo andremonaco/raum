@@ -34,6 +34,7 @@ use super::harness::{ModelTier, RunRequest, harness_for};
 use super::model::DoppelOps;
 use crate::agent::AgentKind;
 use crate::harness::ModelOverride;
+use crate::usage::{PriceTable, Usage};
 
 /// Env vars that must not leak into a doppel run: they would make the
 /// harness's raum hooks report the run as activity of a real pane.
@@ -115,14 +116,17 @@ pub fn headless_spec(
 }
 
 /// What one headless run consumed, as the harness itself reported it.
-/// Tokens are always known; cost only when the harness prices its own run
-/// ([`Capabilities::reports_cost`](super::harness::Capabilities::reports_cost)).
+/// Tokens are always known; cost when the harness prices its own run
+/// (Claude Code and OpenCode do), otherwise from [`RunUsage::priced`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RunUsage {
     /// Uncached prompt tokens.
     pub input_tokens: u64,
     /// Prompt tokens served from or written to the provider's cache.
     pub cached_tokens: u64,
+    /// The part of `cached_tokens` written to the cache (billed above an
+    /// input token on some providers); the rest were read from it.
+    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
 }
@@ -133,6 +137,33 @@ impl RunUsage {
         harness_for(kind)
             .map(|h| h.usage(stdout))
             .unwrap_or_default()
+    }
+
+    /// With a cost on every harness: what the harness reported, otherwise
+    /// the run's tokens at `model`'s API prices — the way the usage readout
+    /// prices a call it was not told the cost of, so doppel's dollars and
+    /// the readout's plan calibration are the same unit. Stays `None` when
+    /// the model is unknown or has no price.
+    #[must_use]
+    pub fn priced(mut self, model: Option<&str>, prices: &PriceTable) -> Self {
+        if self.cost_usd.is_none()
+            && let Some(model) = model.map(str::trim).filter(|m| !m.is_empty())
+            && let Some(price) = prices.lookup(model)
+        {
+            let write = self.cache_write_tokens.min(self.cached_tokens);
+            self.cost_usd = Some(price.cost(&Usage {
+                timestamp_ms: 0,
+                model: None,
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cached_tokens - write,
+                cache_write_tokens: write,
+                cache_write_1h_tokens: 0,
+                cost_usd: None,
+                dedupe_key: None,
+            }));
+        }
+        self
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -475,6 +506,39 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_reported_cost_is_priced_at_api_prices() {
+        let prices = PriceTable::builtin();
+        let price = prices.lookup("claude-haiku-5-5").unwrap();
+        let usage = RunUsage {
+            input_tokens: 1_000,
+            cached_tokens: 10_000,
+            cache_write_tokens: 2_000,
+            output_tokens: 500,
+            cost_usd: None,
+        };
+        let expected = (1_000.0 * price.input
+            + 500.0 * price.output
+            + 8_000.0 * price.cache_read_rate()
+            + 2_000.0 * price.cache_write_rate())
+            / 1e6;
+        let priced = usage.priced(Some("claude-haiku-5-5"), &prices);
+        assert!((priced.cost_usd.unwrap() - expected).abs() < 1e-12);
+        // What the harness reported stays.
+        let reported = RunUsage {
+            cost_usd: Some(0.5),
+            ..usage
+        };
+        assert_eq!(
+            reported.priced(Some("claude-haiku-5-5"), &prices).cost_usd,
+            Some(0.5)
+        );
+        // No model, or one without a price: still unknown.
+        assert_eq!(usage.priced(None, &prices).cost_usd, None);
+        assert_eq!(usage.priced(Some(" "), &prices).cost_usd, None);
+        assert_eq!(usage.priced(Some("no-such-model"), &prices).cost_usd, None);
+    }
+
+    #[test]
     fn usage_is_read_from_each_harness_own_report() {
         let claude = r#"{"result":"x","total_cost_usd":0.0131,"usage":{"input_tokens":12,
             "cache_creation_input_tokens":5556,"cache_read_input_tokens":100,"output_tokens":67}}"#;
@@ -483,6 +547,7 @@ mod tests {
             RunUsage {
                 input_tokens: 12,
                 cached_tokens: 5656,
+                cache_write_tokens: 5556,
                 output_tokens: 67,
                 cost_usd: Some(0.0131)
             }
@@ -525,6 +590,7 @@ mod tests {
             (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
             (1000, 350, 55)
         );
+        assert_eq!(usage.cache_write_tokens, 50);
         assert!((usage.cost_usd.unwrap() - 0.003).abs() < 1e-9);
 
         assert_eq!(

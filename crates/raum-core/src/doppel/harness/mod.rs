@@ -74,6 +74,14 @@ pub trait HeadlessHarness: Sync {
     /// What the run consumed, as the harness itself reported it.
     fn usage(&self, stdout: &str) -> RunUsage;
 
+    /// The model a run uses when it is given none: the default in the
+    /// user's own config of the harness. What prices a run whose harness
+    /// reports no cost (see [`RunUsage::priced`]); `None` when it cannot be
+    /// read.
+    fn own_model(&self) -> Option<String> {
+        None
+    }
+
     /// The ops object of a `Triage` or `Scout` run. `last_message` is the
     /// content of [`HeadlessSpec::last_message_file`] when there is one.
     fn ops(&self, stdout: &str, last_message: Option<&str>) -> Result<DoppelOps, String>;
@@ -358,8 +366,6 @@ pub struct Capabilities {
     pub ephemeral: bool,
     /// Its output carries the utilization of the user's plan windows.
     pub reports_plan_use: bool,
-    /// It prices its own runs.
-    pub reports_cost: bool,
 }
 
 impl Capabilities {

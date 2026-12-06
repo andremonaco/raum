@@ -206,13 +206,6 @@ export const DoppelSection: Component = () => {
                       disabled={saving()}
                       onChange={(daily_budget_cents) => void save({ daily_budget_cents })}
                     />
-                    <Show when={(cfg().harness ?? runningOn()) === "codex"}>
-                      <div class="settings-row">
-                        <p class="settings-description text-foreground" role="note">
-                          Codex does not report costs, so a daily budget cannot be counted on it.
-                        </p>
-                      </div>
-                    </Show>
                   </Show>
                 </div>
               </SettingsPanel>
