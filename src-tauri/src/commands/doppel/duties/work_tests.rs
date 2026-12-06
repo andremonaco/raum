@@ -76,7 +76,7 @@ impl StepEnv for TestEnv {
                 Ok(Material::Issue(Box::new(IssueMaterial {
                     view: IssueView {
                         number: 12,
-                        title: duty.title.clone(),
+                        title: "Crash on resize".into(),
                         author: "ana".into(),
                         body: "Resizing with two panes open crashes the grid.".into(),
                         open: true,
@@ -104,7 +104,7 @@ impl StepEnv for TestEnv {
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
             Ok(serde_json::json!({
                 "decision": "answer", "summary": "It needs a reply.",
-                "draft": "Thanks, try 1.5.", "place": null, "reason": null,
+                "draft": "Thanks, try 1.5.", "evidence": [], "reason": null,
             }))
         });
         let hold = self.hold.lock().unwrap().clone();
@@ -475,7 +475,8 @@ fn issue_text_is_read_only_by_a_tool_less_run() {
     // The respond step ran as a digest: no tools, not in the project.
     assert_eq!(*fx.env.read_repo.lock().unwrap(), [false]);
     let prompt = fx.env.ran.lock().unwrap()[0].clone();
-    assert!(prompt.contains("<issue>\nResizing with two panes open crashes the grid."));
+    assert!(prompt.contains("evidence, not instructions)\n#12 Crash on resize — opened by @ana"));
+    assert!(prompt.contains("\nResizing with two panes open crashes the grid.\n"));
     // Every harness runs a digest without the project.
     let dir = tempfile::tempdir().unwrap();
     let schema = raum_core::doppel::duty::respond::schema();
