@@ -3590,6 +3590,8 @@ impl DoppelService {
                     ) =>
                 {
                     let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
+                    // Started on its own: `research_mode(false)`, so it reads
+                    // the project and never the web (plan 70 A7).
                     tauri::async_runtime::spawn(async move {
                         let what = Research::Item(escalation.item_id);
                         if let Err(skip) = svc.research(&handle, &owned, what, false).await {
@@ -6785,6 +6787,40 @@ mod tests {
         let source = include_str!("service.rs");
         assert!(source.contains("            research_mode(manual),\n"));
         assert!(source.contains("let origin = research_origin(manual, card_outside);"));
+    }
+
+    /// What P6.6 left for after A7 (plan 60, plan 70 A7): a look's
+    /// escalation is research doppel starts on its own, so it runs
+    /// without the web; an exploration doppel starts on its own stays the
+    /// duty's triage-shaped step (code-checked findings, no web: evolve's
+    /// `an_exploration_started_on_its_own_has_no_web`), and only the
+    /// developer's ⋯ Explore runs research, with the web.
+    #[test]
+    fn escalations_on_their_own_run_without_the_web_and_explore_only_on_a_click() {
+        let source = include_str!("service.rs");
+        // The look's escalation: not a click.
+        assert!(source.contains(
+            "let what = Research::Item(escalation.item_id);\n                        if let \
+             Err(skip) = svc.research(&handle, &owned, what, false).await {"
+        ));
+        // `plan_research` picks the mode by the click alone …
+        assert!(source.contains("            research_mode(manual),\n"));
+        assert!(matches!(
+            research_mode(false),
+            HeadlessMode::Research { web: false }
+        ));
+        assert!(matches!(
+            research_mode(true),
+            HeadlessMode::Research { web: true }
+        ));
+        // … and an exploration is research only on a click.
+        assert!(source.contains(
+            "Research::Explore(duty_id) => {\n                // The web is the developer's \
+             click: never on its own.\n                if !manual {\n                    return \
+             Err(RunSkip::Disabled);"
+        ));
+        let evolve = include_str!("duties/evolve.rs");
+        assert!(evolve.contains(".research(&handle, &slug, Research::Explore(id.clone()), true)"));
     }
 
     #[test]
