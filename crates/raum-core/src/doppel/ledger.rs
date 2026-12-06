@@ -4,10 +4,14 @@
 //!
 //! 1. **The observer** — [`Ledger::apply_ops`], heavily guarded: capped,
 //!    de-duplicated against everything the user has already seen, and unable
-//!    to touch items the user closed.
+//!    to touch items the user closed or cards made from outside text. A run
+//!    that read outside text goes through [`Ledger::apply_outside_ops`],
+//!    which can only add.
 //! 2. **Session facts** — [`Ledger::note_prompt`] / [`Ledger::note_session_completed`].
 //!    Deterministic self-checkmarking that needs no model.
 //! 3. **The user** — dismiss / snooze / done / reopen.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,6 +39,11 @@ pub const RUN_HISTORY_MS: u64 = 48 * 60 * 60 * 1000;
 pub const MAX_RUN_HISTORY: usize = 2000;
 /// The observer may add at most this many items per run, whatever the cap.
 pub const MAX_ADDS_PER_RUN: usize = 2;
+/// Ops that change or close a card that exists: refused on a card made from
+/// outside text ([`Ledger::apply_ops`]).
+const TOUCHES_CARD: &[&str] = &["claim", "resolve", "retire", "reopen", "escalate", "snooze"];
+/// The note on a card from outside text retired because its source ended.
+pub const SOURCE_CLOSED: &str = "Its source is closed.";
 
 pub(crate) const MAX_TITLE_CHARS: usize = 90;
 pub(crate) const MAX_WHY_CHARS: usize = 320;
@@ -191,7 +200,10 @@ impl Ledger {
 
     /// Apply the observer's ops. Unknown or disallowed ops are counted as
     /// rejected and otherwise ignored — a cheap model's mistakes must never
-    /// corrupt the ledger or resurrect something the user closed.
+    /// corrupt the ledger or resurrect something the user closed. No op of
+    /// any run changes or closes a card made from outside text (plan 70
+    /// §3.2): it closes by code, by age, when its fix merges, or by the
+    /// developer.
     pub fn apply_ops(&mut self, ops: &DoppelOps, limits: LedgerLimits, now_ms: u64) -> ApplyReport {
         let mut report = ApplyReport::default();
         for (index, op) in ops.ops.iter().enumerate() {
@@ -204,7 +216,14 @@ impl Ledger {
                     .map(str::to_string)
                     .ok_or(Refusal::Invalid)
             };
+            let on_outside_card = TOUCHES_CARD.contains(&kind.as_str())
+                && target().is_ok_and(|id| {
+                    self.items
+                        .iter()
+                        .any(|i| i.id == id && super::authority::item_is_outside(i))
+                });
             let result: Result<String, Refusal> = match kind.as_str() {
+                _ if on_outside_card => Err(Refusal::OutsideText),
                 "add" => {
                     let id = if (report.added as usize) < MAX_ADDS_PER_RUN {
                         self.apply_add(op, limits, now_ms)
@@ -357,6 +376,117 @@ impl Ledger {
         });
         self.prune();
         report
+    }
+
+    /// The only way a run that read outside text changes the ledger (plan 70
+    /// §3.2): it adds at most [`MAX_ADDS_PER_RUN`] cards, each tied to
+    /// sources that run was `shown`, marked [`DoppelItem::outside_input`],
+    /// with its `mode` kept as a recommendation that starts nothing. A card
+    /// whose source is already on the ledger or was turned down is dropped,
+    /// never merged into the one there. Every other op is refused and
+    /// counted; nothing that exists changes.
+    pub fn apply_outside_ops(
+        &mut self,
+        ops: &DoppelOps,
+        shown: &BTreeSet<String>,
+        limits: LedgerLimits,
+        now_ms: u64,
+    ) -> ApplyReport {
+        let limits = LedgerLimits {
+            outside_input: true,
+            live_sessions: &[],
+            ..limits
+        };
+        let mut report = ApplyReport::default();
+        for (index, op) in ops.ops.iter().enumerate() {
+            let kind = op.op.trim().to_ascii_lowercase();
+            let result = if kind != "add" {
+                Err(Refusal::NotHere)
+            } else if report.added as usize >= MAX_ADDS_PER_RUN {
+                Err(Refusal::Full)
+            } else {
+                self.apply_outside_add(op, shown, limits, now_ms)
+            };
+            match &result {
+                Ok(id) => {
+                    report.added += 1;
+                    report.added_ids.push(id.clone());
+                }
+                Err(_) => report.rejected += 1,
+            }
+            report.outcomes.push(OpOutcome {
+                index,
+                op: kind,
+                result,
+            });
+        }
+        self.prune();
+        report
+    }
+
+    /// One `add` of an outside run: its sources checked against what it was
+    /// shown, its watch taken from the first of them (not from the model),
+    /// its mode only a recommendation.
+    fn apply_outside_add(
+        &mut self,
+        op: &DoppelOp,
+        shown: &BTreeSet<String>,
+        limits: LedgerLimits,
+        now_ms: u64,
+    ) -> Result<String, Refusal> {
+        let sources: Vec<String> = op
+            .sources
+            .iter()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some(first) = sources.first() else {
+            return Err(Refusal::Invalid);
+        };
+        if sources.iter().any(|s| !shown.contains(s)) {
+            return Err(Refusal::NotFound);
+        }
+        let watch = match first.split_once(':') {
+            Some(("session", _)) => Some(super::WATCH_SESSIONS.to_string()),
+            Some(("journal", _)) | None => non_empty(op.watch.as_deref()),
+            Some((watch, _)) => Some(watch.to_string()),
+        };
+        let recommended = op.mode.as_deref().and_then(EscalationMode::parse);
+        let add = DoppelOp {
+            watch,
+            sources: Some(sources),
+            mode: None,
+            ..op.clone()
+        };
+        let id = self.apply_add(&add, limits, now_ms)?;
+        if let Some(item) = self.item_mut(&id) {
+            item.recommended = recommended;
+        }
+        Ok(id)
+    }
+
+    /// Cards from outside text whose every source the beat saw end (the
+    /// issue was closed, the pull request merged): retired, "Its source is
+    /// closed." A card a session is working on stays with that session.
+    /// Returns the ids retired.
+    pub fn close_outside_cleared(&mut self, cleared: &[String], now_ms: u64) -> Vec<String> {
+        let mut closed = Vec::new();
+        for item in &mut self.items {
+            let ended = matches!(
+                item.status,
+                ItemStatus::Open | ItemStatus::Snoozed | ItemStatus::Landed
+            ) && super::authority::item_is_outside(item)
+                && !item.sources.is_empty()
+                && item.sources.iter().all(|s| cleared.contains(s));
+            if ended {
+                item.status = ItemStatus::Retired;
+                item.note = Some(SOURCE_CLOSED.to_string());
+                item.updated_at_ms = now_ms;
+                closed.push(item.id.clone());
+            }
+        }
+        closed
     }
 
     /// Returns the new item's id, or why it was not added.
@@ -1696,6 +1826,9 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
     out.push('…');
     out
 }
+
+#[cfg(test)]
+mod outside_tests;
 
 #[cfg(test)]
 mod tests {

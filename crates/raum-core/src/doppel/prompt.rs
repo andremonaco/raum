@@ -1892,6 +1892,12 @@ fn entry_text(e: &JournalEntry) -> String {
     }
 }
 
+pub mod outside;
+pub use outside::{
+    OUTSIDE_SYSTEM_PROMPT, OutsideContext, build_outside_prompt, outside_entries,
+    outside_ops_schema, outside_spec,
+};
+
 #[cfg(test)]
 mod follows_tests;
 #[cfg(test)]

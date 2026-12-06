@@ -615,7 +615,9 @@ pub fn probable_reply_to(thread: &[ThreadMessage], now_ms: u64) -> Option<u64> {
 pub enum Refusal {
     /// This kind of run may not do that (a rule outside a chat turn).
     NotHere,
-    /// The run read text from outside the developer's team.
+    /// The run read text from outside the developer's team, or the card the
+    /// op names was made from such text (only code or the developer closes
+    /// that).
     OutsideText,
     /// An add without evidence that holds up.
     NoEvidence,

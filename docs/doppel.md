@@ -1401,8 +1401,10 @@ from what the look was shown, not from how the model labelled the card, and
 it carries over to cards added while such a card is still open. Probes
 proposed by such a look wait for your click too, even with probes set to *on
 its own*. A later look sees such a card only as its id and where it came
-from, never its text. Facts doppel learned from outside text, or kept
-before it recorded where a fact came from, are not shown to a look either.
+from, never its text, and cannot take it, close it or start anything from
+it: only you, its age, or its fix merging close it. Facts doppel learned from
+outside text, or kept before it recorded where a fact came from, are not shown
+to a look either.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
