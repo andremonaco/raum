@@ -109,7 +109,15 @@ Once a project is selected in the top row:
 - `⌘⇧X` — Codex.
 - `⌘⇧O` — OpenCode.
 
-The new pane drops into the project root. If the harness binary is missing,
+Point at the pane and the half where you’d like the new terminal to open.
+raum chooses a side-by-side or stacked split using the visible pane sizes and
+your terminal font size. It aims to keep both halves at least 80 columns wide
+and 24 rows tall. If the pane under the pointer is too small, raum can split
+a roomier neighbor. With the pointer outside the grid, it prefers the focused
+pane. For an explicit split of the focused pane, use `⌘D` for right or `⌘⇧D`
+for down.
+
+The new pane opens in the selected worktree, or the project root in All Worktrees. If the harness binary is missing,
 raum shows a non-blocking toast pointing at the install instructions and
 skips the spawn.
 

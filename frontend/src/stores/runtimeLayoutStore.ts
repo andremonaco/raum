@@ -1052,17 +1052,19 @@ export function splitPane(
   scheduleActiveSave();
 }
 
-/** Split the focused pane (if any) along its longer axis, or at the root
- *  otherwise. Returns nothing; this is the "new terminal" gesture. When
- *  `directionHint` is given (keyboard split-right / split-down), it forces the
- *  split orientation instead of the aspect-ratio heuristic. */
-export function splitFocusedOrRoot(newPane: PaneContent, directionHint?: Direction): void {
+/** Insert a new pane and record the split for undo. The grid supplies a target
+ *  and direction from its projected geometry. Other callers default to focus. */
+export function splitFocusedOrRoot(
+  newPane: PaneContent,
+  directionHint?: Direction,
+  targetPaneId = focusedPaneId(),
+): void {
   // Snapshot the pre-split tree so `undoLayout()` can reverse this spawn.
   // Registering pane *content* below doesn't touch the tree, so capturing
   // here still records the layout exactly as it was before the new leaf lands.
   pushLayoutHistory();
   setRuntimeLayoutStore("panes", newPane.id, newPane);
-  insertExistingPaneFocused(newPane.id, directionHint);
+  insertExistingPaneFocused(newPane.id, directionHint, targetPaneId);
 }
 
 /** Insert an already-registered pane (must already exist in
@@ -1071,19 +1073,18 @@ export function splitFocusedOrRoot(newPane: PaneContent, directionHint?: Directi
  *  (`splitFocusedOrRoot`) and `restorePane`. `directionHint`, when supplied,
  *  forces the split orientation (keyboard directional splits) instead of the
  *  aspect-ratio heuristic. */
-function insertExistingPaneFocused(paneId: string, directionHint?: Direction): void {
-  const focus = focusedPaneId();
+function insertExistingPaneFocused(
+  paneId: string,
+  directionHint?: Direction,
+  focus = focusedPaneId(),
+): void {
   const tree = currentTree();
   const newLeaf = leaf(paneId);
   let nextTree: LayoutNode;
   if (!tree) {
     nextTree = newLeaf;
   } else if (focus && focus !== paneId && treeContains(tree, focus)) {
-    // Honor an explicit direction (keyboard split-right/down); otherwise bias
-    // toward bottom splits so the grid grows row-first: only split right when
-    // the focused pane is substantially wider than tall. On a typical 16:9
-    // viewport this still produces a first 2-column split (w/h ≈ 1.78), but
-    // once columns exist further splits stack rows.
+    // Restores and other callers without viewport measurements use the legacy fallback.
     const cell = runtimeLayoutStore.cells.find((c) => c.id === focus);
     const direction: Direction =
       directionHint ?? (cell && cell.w > cell.h * 1.6 ? "right" : "bottom");

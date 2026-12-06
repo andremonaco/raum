@@ -82,7 +82,7 @@ export function resetTerminalFontSize(): number {
  * Per-cell pixel metrics for a monospace font at `fontSize`. Used to convert
  * a pixel viewport into cols/rows without measuring the DOM.
  */
-function terminalMetrics(fontSize: number): { cellWidth: number; cellHeight: number } {
+export function terminalMetrics(fontSize: number): { cellWidth: number; cellHeight: number } {
   return {
     cellWidth: Math.max(6, Math.floor(fontSize * 0.6)),
     cellHeight: Math.max(10, Math.floor(fontSize * TERMINAL_LINE_HEIGHT)),
