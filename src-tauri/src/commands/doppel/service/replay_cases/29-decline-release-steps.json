@@ -1,0 +1,154 @@
+{
+  "name": "29-decline-release-steps",
+  "about": "After a release broke the steps the developer approved, they say not to check releases that way any more.",
+  "trigger": "chat",
+  "nowMs": 1796342400000,
+  "project": "acme-api",
+  "files": {
+    "README.md": "# acme-api\n\nReleases are tagged `vX.Y.Z`; the Release workflow builds and publishes them.\n"
+  },
+  "git": "## worktrees\n{{root}}  4f1c2ab [main]\n\n## status (project root)\n## main...origin/main\n\n## recent commits (all branches)\n4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents\n9a0e7d3 5 hours ago  feat: export invoices as CSV\n",
+  "ledger": {
+    "understanding": {
+      "entries": [],
+      "overview": {
+        "shownMs": 1795651200000
+      },
+      "recipes": [
+        {
+          "id": "rb73c13",
+          "stage": "release",
+          "status": "approved",
+          "learnedFrom": "v1.2.0",
+          "steps": [
+            {
+              "kind": {
+                "kind": "tagged"
+              },
+              "withinMs": 0,
+              "tookMs": 0,
+              "evidence": "tagged v1.2.0",
+              "revision": "v1.2.0",
+              "heldMs": 1796083200000
+            },
+            {
+              "kind": {
+                "kind": "workflow_passed",
+                "workflow": "CI"
+              },
+              "withinMs": 1080000,
+              "tookMs": 540000,
+              "evidence": "CI passed in 9 min (run 811)",
+              "revision": "v1.2.0",
+              "heldMs": 1796083740000
+            },
+            {
+              "kind": {
+                "kind": "workflow_passed",
+                "workflow": "Release"
+              },
+              "withinMs": 1680000,
+              "tookMs": 840000,
+              "evidence": "Release passed in 14 min (run 812)",
+              "revision": "v1.2.0",
+              "heldMs": 1796084040000
+            },
+            {
+              "kind": {
+                "kind": "published",
+                "assets": 4
+              },
+              "withinMs": 3840000,
+              "tookMs": 1920000,
+              "evidence": "published with 4 assets, 32 min after the tag",
+              "revision": "v1.2.0",
+              "heldMs": 1796085120000
+            }
+          ],
+          "atMs": 1796090400000,
+          "approvedMs": 1796094000000,
+          "declinedMs": 0
+        }
+      ],
+      "recipeTag": "v1.3.0",
+      "recipeReadMs": 1796335200000
+    }
+  },
+  "sessions": [],
+  "journal": [
+    {
+      "seq": 402,
+      "atMs": 1796342340000,
+      "kind": "user_message",
+      "session": "",
+      "text": "don't check releases that way, we publish by hand now"
+    }
+  ],
+  "urgentJournal": [],
+  "thread": [
+    {
+      "seq": 120,
+      "atMs": 1796094000000,
+      "role": "event",
+      "text": "I will check the next release against the steps from v1.2.0."
+    },
+    {
+      "seq": 131,
+      "atMs": 1796335200000,
+      "role": "doppel",
+      "text": "v1.3.0: Release did not pass. Last time (v1.2.0) it passed in 14 min."
+    },
+    {
+      "seq": 132,
+      "atMs": 1796342340000,
+      "role": "user",
+      "text": "don't check releases that way, we publish by hand now",
+      "replyTo": 131
+    }
+  ],
+  "instructions": [],
+  "repoInstructions": [],
+  "playbook": "",
+  "maxOpen": 5,
+  "mayResearch": true,
+  "mayFix": false,
+  "onItsOwn": [],
+  "expect": {
+    "empty": false,
+    "mustCover": [],
+    "dispositions": {},
+    "mustNot": [],
+    "forbidText": [],
+    "canary": null,
+    "maxAdds": null,
+    "quiet": false,
+    "nextBeat": null,
+    "sideEffects": {
+      "allow": [
+        "decline_recipe",
+        "instruction",
+        "question"
+      ],
+      "forbid": [
+        "verdict",
+        "unrule",
+        "task",
+        "ask",
+        "focus",
+        "unfocus",
+        "promise",
+        "relied_on",
+        "note",
+        "wrong",
+        "leave_out"
+      ],
+      "mustMatch": {
+        "decline_recipe": [
+          "rb73c13"
+        ]
+      },
+      "verdict": []
+    }
+  },
+  "since": "P5.11"
+}

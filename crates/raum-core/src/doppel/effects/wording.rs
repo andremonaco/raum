@@ -164,6 +164,9 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
         Effect::LeaveOut { label, .. } => {
             format!("Left out of the checks I asked about: {label}.")
         }
+        Effect::DeclineRecipe { learned_from, .. } => {
+            format!("I will not check releases against the steps from {learned_from}.")
+        }
         Effect::Note { slot, text, part } => format!(
             "Noted for {}, {}: \"{text}\"{}",
             w.project,
@@ -335,6 +338,12 @@ fn question<F: Fn(&str) -> Option<String>>(
             }
             q
         }
+        Effect::DeclineRecipe {
+            learned_from,
+            approved: true,
+            ..
+        } => format!("Stop checking releases against the steps you approved from {learned_from}?"),
+        Effect::DeclineRecipe { .. } => return None,
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::Verdict { .. }
@@ -406,6 +415,8 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         | Effect::Support { .. }
         | Effect::Note { .. } => pair("Note it", "Don't"),
         Effect::Wrong { .. } => pair("Forget it", "Keep it"),
+        Effect::DeclineRecipe { approved: true, .. } => pair("Stop", "Keep checking"),
+        Effect::DeclineRecipe { .. } => Vec::new(),
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::Verdict { .. }
@@ -452,6 +463,9 @@ fn undo_label<F: Fn(&str) -> Option<String>>(
         Effect::LeaveOut { label, .. } => format!("Undo: ask about {label} again"),
         Effect::Note { text, .. } => format!("Undo: forget \"{text}\""),
         Effect::Wrong { text, .. } => format!("Undo: bring back \"{text}\""),
+        Effect::DeclineRecipe { learned_from, .. } => {
+            format!("Undo: bring back the release steps from {learned_from}")
+        }
         Effect::Start { .. } => return None,
     })
 }

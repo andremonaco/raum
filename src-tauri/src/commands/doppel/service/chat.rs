@@ -19,7 +19,7 @@ use std::future::Future;
 use raum_core::doppel::chat_prompt::{
     CHAT_OPS, CHAT_SYSTEM_PROMPT, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt,
     build_ingest_prompt, chat_schema, ingest_focus, ingest_schema, offered_commitments,
-    offered_entries, open_checks, recorded_lines, today_line, watch_choices,
+    offered_entries, offered_recipes, open_checks, recorded_lines, today_line, watch_choices,
 };
 use raum_core::doppel::context::gather_context;
 use raum_core::doppel::effects::{
@@ -845,6 +845,7 @@ impl DoppelService {
         };
         let entries = offered_entries(&understanding, &message.text);
         let checks = open_checks(&understanding);
+        let recipes = offered_recipes(&understanding);
         let today = today_line(now, offset_min);
         let prompt = build_ingest_prompt(&IngestInput {
             project_name: &project.name,
@@ -864,6 +865,7 @@ impl DoppelService {
             offered: &offered,
             entries: &entries,
             checks: &checks,
+            recipes: &recipes,
         });
         let scratch = self.run_dir(slug);
         // No tools, in its own empty directory: it sees only the prompt.

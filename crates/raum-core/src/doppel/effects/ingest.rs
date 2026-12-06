@@ -18,6 +18,7 @@ use crate::doppel::model::{
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation};
 use crate::doppel::trust::Capability;
+use crate::doppel::understanding::recipe::RecipeStatus;
 use crate::doppel::understanding::{Part, ScopeFrom, ScopeValue, Understanding, parse_slot};
 use crate::usage::time::{MS_PER_DAY, local_day_label, parse_rfc3339_ms};
 
@@ -50,7 +51,7 @@ pub fn not_in_message(value: &str) -> String {
 }
 
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 12] = [
+const RECOGNISED: [&str; 13] = [
     "instruction",
     "unrule",
     "task",
@@ -63,6 +64,7 @@ const RECOGNISED: [&str; 12] = [
     "note",
     "wrong",
     "leave_out",
+    "decline_recipe",
 ];
 
 /// Over [`PASTED_CHARS`] characters, over [`PASTED_LINES`] lines, or a code
@@ -698,6 +700,29 @@ fn effects_of(
                 label: item.label.clone(),
             })]
         }
+        "decline_recipe" => {
+            let id = op.id.as_deref().map(str::trim).unwrap_or_default();
+            if project_only {
+                return Some(vec![refused(
+                    Effect::DeclineRecipe {
+                        recipe_id: id.to_string(),
+                        learned_from: String::new(),
+                        approved: false,
+                    },
+                    ONE_PROJECT,
+                )]);
+            }
+            let recipe = f
+                .understanding
+                .recipes
+                .iter()
+                .find(|r| r.id == id && r.live())?;
+            vec![new(Effect::DeclineRecipe {
+                recipe_id: recipe.id.clone(),
+                learned_from: recipe.learned_from.clone(),
+                approved: recipe.status == RecipeStatus::Approved,
+            })]
+        }
         _ => Vec::new(),
     })
 }
@@ -712,12 +737,16 @@ fn effects_of(
 /// and asking again only lowers. Of the project model, saying a note is
 /// wrong always waits (it removes what doppel knows, and the model may name
 /// the wrong one), a note waits like a focus, and leaving a check out never
-/// does (it only takes from a question nobody answered yet).
+/// does (it only takes from a question nobody answered yet). Declining
+/// release steps waits when the developer had allowed them (it stops a
+/// check they chose, like stopping a focus) and applies at once while they
+/// were only proposed (it answers the open question).
 #[must_use]
 pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     let unsure = f.pasted || f.answered_outside;
     match e {
         Effect::Wrong { .. } => true,
+        Effect::DeclineRecipe { approved, .. } => *approved,
         Effect::Note { .. } => unsure,
         Effect::LeaveOut { .. } => false,
         Effect::Instruction {

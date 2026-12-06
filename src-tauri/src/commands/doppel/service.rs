@@ -7306,6 +7306,7 @@ mod tests {
             offered: &[],
             entries: &[],
             checks: &[],
+            recipes: &[],
         });
         let schema = ingest_schema();
         let spec = headless_spec(
