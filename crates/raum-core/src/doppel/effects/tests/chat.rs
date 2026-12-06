@@ -56,6 +56,10 @@ struct Given {
     rules: Vec<(String, String, Option<String>)>,
     situation: Situation,
     about: Option<String>,
+    /// The message as stored; a note keeps only words found in it.
+    message: String,
+    understanding: crate::doppel::understanding::Understanding,
+    probes: Vec<crate::doppel::knowledge::Probe>,
 }
 
 fn ingest_at(ops: Vec<DoppelOp>, g: &Given, card_verdicts: bool) -> IngestResult {
@@ -73,6 +77,9 @@ fn ingest_at(ops: Vec<DoppelOp>, g: &Given, card_verdicts: bool) -> IngestResult
         situation: &g.situation,
         offset_min: 0,
         about: g.about.clone(),
+        message: &g.message,
+        understanding: &g.understanding,
+        probes: &g.probes,
     };
     ingest_with(
         &DoppelOps {
@@ -1124,16 +1131,43 @@ fn a_promise_about_a_duty_uses_its_subject() {
 }
 
 #[test]
-fn direction_needs_a_project() {
+fn direction_and_model_effects_need_a_project() {
     let g = Given {
         scope: MessageScope::All,
         situation: focused(),
+        message: "it's monitored in Sentry, project web; that is wrong; not the az one".into(),
         ..Given::default()
     };
     let mut ops = direction_ops();
     ops.insert(1, op("unfocus"));
+    let model = vec![
+        DoppelOp {
+            kind: Some("observe.monitoring".into()),
+            ..with("note", "monitored in Sentry, project web")
+        },
+        DoppelOp {
+            id: Some("u1a2b3c".into()),
+            ..op("wrong")
+        },
+        DoppelOp {
+            id: Some("c1".into()),
+            ..op("leave_out")
+        },
+        DoppelOp {
+            id: Some("r1a2b3c".into()),
+            ..op("decline_recipe")
+        },
+    ];
+    // Four effects a message at most: the model kinds in a second one.
     let r = ingest(ops, &g);
     assert_eq!(states(&r), vec![EffectState::Refused; 4]);
+    let m = ingest(model, &g);
+    assert_eq!(states(&m), vec![EffectState::Refused; 4]);
+    assert!(
+        m.effects
+            .iter()
+            .all(|e| e.note.as_deref() == Some(ONE_PROJECT))
+    );
     assert!(
         r.effects
             .iter()

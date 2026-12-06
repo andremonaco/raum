@@ -19,14 +19,16 @@ use std::future::Future;
 use raum_core::doppel::chat_prompt::{
     CHAT_OPS, CHAT_SYSTEM_PROMPT, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt,
     build_ingest_prompt, chat_schema, ingest_focus, ingest_schema, offered_commitments,
-    recorded_lines, today_line, watch_choices,
+    offered_entries, offered_recipes, open_checks, recorded_lines, today_line, watch_choices,
 };
 use raum_core::doppel::context::gather_context;
 use raum_core::doppel::effects::{
     ApplyCtx, Choice, EffectView, IngestFacts, apply_all, effects_from_ingest, looks_pasted,
     question_text, receipt_lines, writes_config,
 };
+use raum_core::doppel::knowledge::Probe;
 use raum_core::doppel::prompt::held_back;
+use raum_core::doppel::understanding::Understanding;
 use raum_core::doppel::{
     DoppelItem, DutyFilter, EscalationMode, IngestState, LogTargetRoute, Rule, Situation,
 };
@@ -330,6 +332,11 @@ struct IngestPrep {
     situation: Situation,
     offset_min: i32,
     about: Option<String>,
+    /// The project's model and checks, read with the situation (empty under
+    /// all projects): what a note, `wrong` and `leave_out` are checked
+    /// against. The commit applies them to the ledger loaded then.
+    understanding: Understanding,
+    probes: Vec<Probe>,
 }
 
 /// What the answering run was shown, kept for applying its answer.
@@ -829,6 +836,18 @@ impl DoppelService {
             ),
             MessageScope::All => (None, Vec::new()),
         };
+        // How the project works: only a message to the project may note or
+        // correct it.
+        let (understanding, probes) = match message.scope {
+            MessageScope::Project => (
+                ledger.understanding.clone(),
+                ledger.knowledge.probes.clone(),
+            ),
+            MessageScope::All => (Understanding::default(), Vec::new()),
+        };
+        let entries = offered_entries(&understanding, &message.text);
+        let checks = open_checks(&understanding);
+        let recipes = offered_recipes(&understanding);
         let today = today_line(now, offset_min);
         let prompt = build_ingest_prompt(&IngestInput {
             project_name: &project.name,
@@ -846,6 +865,9 @@ impl DoppelService {
             watches: &watches,
             focus,
             offered: &offered,
+            entries: &entries,
+            checks: &checks,
+            recipes: &recipes,
         });
         let scratch = self.run_dir(slug);
         // No tools, in its own empty directory: it sees only the prompt.
@@ -873,6 +895,8 @@ impl DoppelService {
             situation: ledger.situation,
             offset_min,
             about,
+            understanding,
+            probes,
         };
         Ok((
             Job {
@@ -936,6 +960,9 @@ impl DoppelService {
             situation: &prep.situation,
             offset_min: prep.offset_min,
             about: prep.about.clone(),
+            message: &message.text,
+            understanding: &prep.understanding,
+            probes: &prep.probes,
         };
         let result = effects_from_ingest(&ops, &facts, now);
         let mut effects = result.effects;

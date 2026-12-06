@@ -16,7 +16,8 @@ use raum_core::config::{Autonomy, Config, DoppelConfig};
 use raum_core::doppel::duty::{Opened, fix};
 use raum_core::doppel::harness::harness_for;
 use raum_core::doppel::{
-    ActivityKind, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole, build_fix_prompt,
+    ActivityKind, Actor, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole,
+    build_fix_prompt,
 };
 use raum_core::harness::ModelOverride;
 use serde::Serialize;
@@ -316,6 +317,16 @@ pub async fn dispatch_fix<R: Runtime>(
     match result {
         Ok((started, harness, activity, unconfirmed)) => {
             record_fix_started(&svc, slug, item_id, &started, harness, origin);
+            if origin == FixOrigin::Auto {
+                super::learning::acted_on_card(
+                    &svc,
+                    slug,
+                    item_id,
+                    Actor::Doppel,
+                    "fix",
+                    Some(&started.session_id),
+                );
+            }
             let line = match (origin, unconfirmed) {
                 (_, true) => format!(
                     "tmux has yet to confirm the fix on `{}`. Its session is in the dock.",
@@ -553,6 +564,8 @@ pub async fn doppel_fix<R: Runtime>(
     project_slug: String,
     id: String,
 ) -> Result<DoppelFixStarted, String> {
+    let svc = app.state::<DoppelService>().inner().clone();
+    super::learning::clicked_on_card(&svc, &project_slug, &id, "fix");
     dispatch_fix(&app, &project_slug, &id, FixOrigin::User).await
 }
 

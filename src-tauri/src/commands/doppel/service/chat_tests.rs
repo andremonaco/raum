@@ -1953,3 +1953,223 @@ async fn a_page_returns_older_messages_with_their_effects() {
         vec![sent[2]]
     );
 }
+
+/// Plan 50, P5.10: a note, a check left out and an entry called wrong, each
+/// from a message the ingestion read; none of them allows a check or opens
+/// a question.
+#[tokio::test]
+async fn the_owner_corrects_the_model_through_the_chat() {
+    use raum_core::doppel::knowledge::ProbeStatus;
+    use raum_core::doppel::understanding::checks::open_check_question;
+    use raum_core::doppel::understanding::{
+        Cite, EntryDraft, Part, ScopeFrom, ScopeValue, parse_slot,
+    };
+
+    let f = Fixture::new();
+    let part = |provider: &str, name: &str, scope: &[(&str, &str)], line: u32| EntryDraft {
+        slot: parse_slot("deploy.targets").unwrap(),
+        text: format!("It runs as {name}"),
+        absent: false,
+        cites: vec![Cite::File {
+            path: "infra/deploy.toml".into(),
+            line,
+            quote: format!("name = \"{name}\""),
+            blob: "b1".into(),
+        }],
+        part: Some(Part {
+            provider: provider.into(),
+            name: name.into(),
+            scope: scope
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        (*k).to_string(),
+                        ScopeValue {
+                            value: (*v).to_string(),
+                            from: ScopeFrom::File {
+                                path: "infra/deploy.toml".into(),
+                                line,
+                            },
+                        },
+                    )
+                })
+                .collect(),
+            deployed: Some(true),
+        }),
+    };
+    let (mut fly, mut az, mut question) = (String::new(), String::new(), None);
+    f.svc.mutate(SLUG, |ledger, now| {
+        let u = &mut ledger.understanding;
+        fly = u
+            .add(
+                part("fly", "shop-web", &[], 1),
+                Origin::ModelFromProject,
+                now,
+            )
+            .unwrap();
+        az = u
+            .add(
+                part(
+                    "azure_web_app",
+                    "shop-ai",
+                    &[("resource_group", "rg-shop")],
+                    2,
+                ),
+                Origin::ModelFromProject,
+                now,
+            )
+            .unwrap();
+        u.round.converged_ms = now;
+        question = open_check_question(ledger, false, now);
+        true
+    });
+    let question = question.expect("the check question is open");
+    let az_item = question
+        .items
+        .iter()
+        .find(|i| i.part == az)
+        .expect("an item for the Azure app")
+        .clone();
+    let asked_ms = f.svc.ledger(SLUG).understanding.last_question_ms;
+    let untouched = |f: &Fixture| {
+        let l = f.svc.ledger(SLUG);
+        assert!(
+            l.knowledge
+                .probes
+                .iter()
+                .all(|p| p.status != ProbeStatus::Allowed),
+            "no check allowed"
+        );
+        assert_eq!(l.understanding.last_question_ms, asked_ms, "no question");
+        assert!(
+            l.understanding
+                .question
+                .as_ref()
+                .is_none_or(|q| q.id == question.id)
+        );
+    };
+
+    // A note, in their own words, with the part they named.
+    let m = f.send(
+        "it's monitored in Sentry, project web",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(
+        RunKind::Ingest,
+        vec![DoppelOp {
+            kind: Some("observe.monitoring".into()),
+            title: Some("sentry:web".into()),
+            ..noted("note", "monitored in Sentry, project web")
+        }],
+        None,
+    );
+    f.turn(m.seq).await;
+    let shown = &f.ran()[0].text;
+    assert!(
+        shown.contains("# What doppel has noted about how this project works\n"),
+        "{shown}"
+    );
+    assert!(shown.contains(&format!("- [{fly}] Where it runs: It runs as shop-web")));
+    assert!(shown.contains(&format!("- [{}] {}", az_item.key, az_item.label)));
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(
+        effects
+            .iter()
+            .map(|e| (e.kind(), e.state))
+            .collect::<Vec<_>>(),
+        vec![("note".to_string(), EffectState::Applied)]
+    );
+    let l = f.svc.ledger(SLUG);
+    let noted_entry = l
+        .understanding
+        .entries
+        .iter()
+        .find(|e| e.text == "monitored in Sentry, project web")
+        .expect("noted");
+    assert_eq!(noted_entry.origin, Origin::DeveloperTyped);
+    assert_eq!(noted_entry.cites, [Cite::Message { seq: m.seq }]);
+    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert!(
+        receipt.text.starts_with(
+            "Noted for Shop, how it is monitored: \"monitored in Sentry, project web\""
+        ),
+        "{}",
+        receipt.text
+    );
+    assert!(receipt.text.contains("(Sentry `web`)"), "{}", receipt.text);
+    untouched(&f);
+
+    // "not the az one": struck from the open question at once.
+    let m = f.send("not the az one", MessageScope::Project, None);
+    f.answer(
+        RunKind::Ingest,
+        vec![DoppelOp {
+            id: Some(az_item.key.clone()),
+            ..op("leave_out")
+        }],
+        None,
+    );
+    f.turn(m.seq).await;
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(
+        effects
+            .iter()
+            .map(|e| (e.kind(), e.state))
+            .collect::<Vec<_>>(),
+        vec![("leave_out".to_string(), EffectState::Applied)]
+    );
+    let q = f.svc.ledger(SLUG).understanding.question.unwrap();
+    assert!(
+        q.items
+            .iter()
+            .find(|i| i.key == az_item.key)
+            .unwrap()
+            .left_out
+    );
+    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert_eq!(
+        receipt.text,
+        format!("Left out of the checks I asked about: {}.", az_item.label)
+    );
+    untouched(&f);
+
+    // "that is wrong": asks first; confirming forgets it.
+    let m = f.send("that is wrong, we left Fly", MessageScope::Project, None);
+    f.answer(
+        RunKind::Ingest,
+        vec![DoppelOp {
+            id: Some(fly.clone()),
+            ..op("wrong")
+        }],
+        None,
+    );
+    f.turn(m.seq).await;
+    let effects = f.svc.store().effects_for(SLUG, m.seq);
+    assert_eq!(
+        effects
+            .iter()
+            .map(|e| (e.kind(), e.state))
+            .collect::<Vec<_>>(),
+        vec![("wrong".to_string(), EffectState::Awaiting)]
+    );
+    assert!(f.svc.ledger(SLUG).understanding.entry(&fly).is_some());
+    let asking = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert!(
+        asking
+            .text
+            .starts_with("Forget this from how I understand Shop? \"It runs as shop-web\""),
+        "{}",
+        asking.text
+    );
+    let view = f
+        .svc
+        .confirm(&f.env, SLUG, effects[0].id, Choice::Accept)
+        .await
+        .unwrap();
+    assert_eq!(view.state, EffectState::Applied);
+    let l = f.svc.ledger(SLUG);
+    assert!(l.understanding.entry(&fly).is_none());
+    assert!(l.understanding.rejected.contains_key(&fly));
+    untouched(&f);
+}

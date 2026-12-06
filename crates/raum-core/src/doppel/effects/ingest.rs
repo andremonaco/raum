@@ -3,12 +3,14 @@
 //! (a rule's id, a commitment, the duty a promise is about) is checked or
 //! filled here, and what narrows what doppel watches waits for a click.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
     CARD_VERDICTS, Effect, EffectState, Lean, MAX_EFFECTS, MessageEffect, PASTED_CHARS,
     PASTED_LINES, VerdictKind, rule_text, watch_of,
 };
+use crate::doppel::knowledge::{Probe, ProbeStatus};
 use crate::doppel::ledger::{MAX_PROMPT_CHARS, MAX_WHY_CHARS, clip, title_key};
 use crate::doppel::model::{
     DoppelItem, DoppelOp, DoppelOps, EscalationMode, MessageScope, ReplyCertainty, WorkKind,
@@ -16,6 +18,8 @@ use crate::doppel::model::{
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation};
 use crate::doppel::trust::Capability;
+use crate::doppel::understanding::recipe::RecipeStatus;
+use crate::doppel::understanding::{Part, ScopeFrom, ScopeValue, Understanding, parse_slot};
 use crate::usage::time::{MS_PER_DAY, local_day_label, parse_rfc3339_ms};
 
 /// A task's title in the chat, at most.
@@ -33,9 +37,21 @@ pub const TASKS_NEED_A_PROJECT: &str =
     "Tasks need a project: start the message with @ and its name.";
 pub const ONE_PROJECT: &str = "This is about one project: start the message with @ and its name.";
 pub const NO_DATE: &str = "Not saved: I could not tell the date. Say it again with the date.";
+/// A note whose words code could not find in the message.
+pub const NOT_OWN_WORDS: &str = "Not noted: I keep only your own words, and I could not find them \
+     in your message. Say it again in one sentence.";
+/// A quote [`own_words`] takes, in characters (whitespace collapsed).
+pub const OWN_WORDS_MIN: usize = 3;
+pub const OWN_WORDS_MAX: usize = 240;
+
+/// A note naming `value`, which is not in the message.
+#[must_use]
+pub fn not_in_message(value: &str) -> String {
+    format!("Not noted: `{value}` is not in your message, and I do not guess names.")
+}
 
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 9] = [
+const RECOGNISED: [&str; 13] = [
     "instruction",
     "unrule",
     "task",
@@ -45,6 +61,10 @@ const RECOGNISED: [&str; 9] = [
     "unfocus",
     "promise",
     "relied_on",
+    "note",
+    "wrong",
+    "leave_out",
+    "decline_recipe",
 ];
 
 /// Over [`PASTED_CHARS`] characters, over [`PASTED_LINES`] lines, or a code
@@ -83,6 +103,14 @@ pub struct IngestFacts<'a> {
     /// carries a duty. A promise is about it, and only when the message is
     /// an explicit reply (`certainty`).
     pub about: Option<String>,
+    /// The developer's message as stored (so already redacted): a note
+    /// keeps only words found in it.
+    pub message: &'a str,
+    /// The project's model (an empty one under `scope == All`): what
+    /// `wrong` and `leave_out` may name.
+    pub understanding: &'a Understanding,
+    /// The project's checks: whether a `wrong` pauses any.
+    pub probes: &'a [Probe],
 }
 
 impl fmt::Debug for IngestFacts<'_> {
@@ -98,6 +126,9 @@ impl fmt::Debug for IngestFacts<'_> {
             .field("rules", &self.rules.len())
             .field("offset_min", &self.offset_min)
             .field("about", &self.about)
+            .field("message", &self.message.len())
+            .field("entries", &self.understanding.entries.len())
+            .field("probes", &self.probes.len())
             .finish_non_exhaustive()
     }
 }
@@ -149,6 +180,149 @@ fn word(value: Option<&String>) -> String {
     value
         .map(|v| v.trim().to_ascii_lowercase())
         .unwrap_or_default()
+}
+
+/// `text` with every run of whitespace one space, trimmed, as characters.
+fn collapsed(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if out.last().is_some_and(|l| *l != ' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if out.last() == Some(&' ') {
+        out.pop();
+    }
+    out
+}
+
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+/// The developer's own words for `quote`: found in `message` with
+/// whitespace collapsed in both and letter case ignored, and returned as the
+/// message spells them. `None` when the quote is under [`OWN_WORDS_MIN`] or
+/// over [`OWN_WORDS_MAX`] characters, or not in the message. Quote marks
+/// around the whole quote are not part of it.
+#[must_use]
+pub fn own_words(message: &str, quote: &str) -> Option<String> {
+    let quote = quote
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\'' | '`'));
+    let q = collapsed(quote);
+    if q.len() < OWN_WORDS_MIN || q.len() > OWN_WORDS_MAX {
+        return None;
+    }
+    let m = collapsed(message);
+    if q.len() > m.len() {
+        return None;
+    }
+    (0..=m.len() - q.len())
+        .find(|&at| q.iter().zip(&m[at..]).all(|(a, b)| same_letter(*a, *b)))
+        .map(|at| m[at..at + q.len()].iter().collect())
+}
+
+/// A character that makes a word go on (`web` in `webapp`, `rg-web`).
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Characters that join two words into one name (`web.app`, `a/b`, `x:y`).
+fn joiner(c: char) -> bool {
+    matches!(c, '.' | '/' | ':')
+}
+
+/// `value` is in `message` exactly (letter case too), as a name of its own:
+/// no word character right before or after it, and no `.`, `/` or `:`
+/// joining it to one. `web` is in "Sentry, project web" and `rg-web` in "it
+/// is in rg-web.", but `web` is not in "webapp" or "web.app".
+#[must_use]
+pub fn said_in(message: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = message.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    if v.len() > chars.len() {
+        return false;
+    }
+    let free_before = |at: usize| match at.checked_sub(1).map(|i| chars[i]) {
+        None => true,
+        Some(c) if word_char(c) => false,
+        Some(c) if joiner(c) => !at.checked_sub(2).is_some_and(|i| word_char(chars[i])),
+        Some(_) => true,
+    };
+    let free_after = |end: usize| match chars.get(end) {
+        None => true,
+        Some(c) if word_char(*c) => false,
+        Some(c) if joiner(*c) => !chars.get(end + 1).is_some_and(|n| word_char(*n)),
+        Some(_) => true,
+    };
+    (0..=chars.len() - v.len())
+        .any(|at| chars[at..at + v.len()] == v[..] && free_before(at) && free_after(at + v.len()))
+}
+
+/// The part a note names: `title` as `provider:name`, `sources` as
+/// `key=value` (entries without `=` ignored), scope values from message
+/// `seq`. `Ok(None)` when no part is named; `Err(value)` for the first name
+/// or value that is not in the message.
+fn noted_part(op: &DoppelOp, message: &str, seq: u64) -> Result<Option<Part>, String> {
+    let Some((provider, name)) = op
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .and_then(|t| t.split_once(':'))
+    else {
+        return Ok(None);
+    };
+    let (provider, name) = (provider.trim().to_ascii_lowercase(), name.trim());
+    if provider.is_empty() || name.is_empty() {
+        return Ok(None);
+    }
+    if !said_in(message, name) {
+        return Err(name.to_string());
+    }
+    let mut scope = BTreeMap::new();
+    for entry in op.sources.iter().flatten() {
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            continue;
+        }
+        if !said_in(message, value) {
+            return Err(value.to_string());
+        }
+        scope.insert(
+            key.to_string(),
+            ScopeValue {
+                value: value.to_string(),
+                from: ScopeFrom::Message { seq },
+            },
+        );
+    }
+    Ok(Some(Part {
+        provider,
+        name: name.to_string(),
+        scope,
+        deployed: None,
+    }))
+}
+
+/// Allowed checks, still running, built from entry `id`'s part: what
+/// calling it wrong pauses.
+#[must_use]
+pub(crate) fn pauses_checks(probes: &[Probe], id: &str) -> bool {
+    probes.iter().any(|p| {
+        p.part.as_deref() == Some(id) && p.status == ProbeStatus::Allowed && p.paused.is_none()
+    })
 }
 
 fn verdict_kind(op: &DoppelOp) -> Option<VerdictKind> {
@@ -437,6 +611,118 @@ fn effects_of(
                 relied_on,
             })]
         }
+        "note" => {
+            let kind = op.kind.as_deref().map(str::trim).unwrap_or_default();
+            if project_only {
+                return Some(vec![refused(
+                    Effect::Note {
+                        slot: kind.to_string(),
+                        text: String::new(),
+                        part: None,
+                    },
+                    ONE_PROJECT,
+                )]);
+            }
+            let slot = parse_slot(kind)?;
+            let Some(text) = own_words(f.message, op.note.as_deref().unwrap_or_default()) else {
+                return Some(vec![refused(
+                    Effect::Note {
+                        slot: slot.kind(),
+                        text: String::new(),
+                        part: None,
+                    },
+                    NOT_OWN_WORDS,
+                )]);
+            };
+            // A part only on a slot that takes one; elsewhere the words stay.
+            let part = if slot.part {
+                match noted_part(op, f.message, seq) {
+                    Ok(part) => part,
+                    Err(value) => {
+                        return Some(vec![refused(
+                            Effect::Note {
+                                slot: slot.kind(),
+                                text,
+                                part: None,
+                            },
+                            &not_in_message(&value),
+                        )]);
+                    }
+                }
+            } else {
+                None
+            };
+            vec![new(Effect::Note {
+                slot: slot.kind(),
+                text,
+                part,
+            })]
+        }
+        "wrong" => {
+            let id = op.id.as_deref().map(str::trim).unwrap_or_default();
+            if project_only {
+                return Some(vec![refused(
+                    Effect::Wrong {
+                        entry_id: id.to_string(),
+                        text: String::new(),
+                        pauses: false,
+                    },
+                    ONE_PROJECT,
+                )]);
+            }
+            let entry = f.understanding.entry(id)?;
+            vec![new(Effect::Wrong {
+                entry_id: entry.id.clone(),
+                text: entry.text.clone(),
+                pauses: pauses_checks(f.probes, &entry.id),
+            })]
+        }
+        "leave_out" => {
+            let key = op.id.as_deref().map(str::trim).unwrap_or_default();
+            if project_only {
+                return Some(vec![refused(
+                    Effect::LeaveOut {
+                        question_id: String::new(),
+                        key: key.to_string(),
+                        label: String::new(),
+                    },
+                    ONE_PROJECT,
+                )]);
+            }
+            let question = f.understanding.question.as_ref()?;
+            let item = question
+                .items
+                .iter()
+                .find(|i| i.key == key && !i.left_out)?;
+            vec![new(Effect::LeaveOut {
+                question_id: question.id.clone(),
+                key: item.key.clone(),
+                label: item.label.clone(),
+            })]
+        }
+        "decline_recipe" => {
+            let id = op.id.as_deref().map(str::trim).unwrap_or_default();
+            if project_only {
+                return Some(vec![refused(
+                    Effect::DeclineRecipe {
+                        recipe_id: id.to_string(),
+                        learned_from: String::new(),
+                        approved: false,
+                    },
+                    ONE_PROJECT,
+                )]);
+            }
+            let recipe = f
+                .understanding
+                .recipes
+                .iter()
+                .find(|r| r.id == id && r.live())?;
+            vec![new(Effect::DeclineRecipe {
+                recipe_id: recipe.id.clone(),
+                learned_from: recipe.learned_from.clone(),
+                approved: recipe.status == RecipeStatus::Approved,
+            })]
+        }
         _ => Vec::new(),
     })
 }
@@ -448,11 +734,21 @@ fn effects_of(
 /// fix) or a scope only a click may widen. What comes from pasted text, or
 /// answers text written outside the team, waits too. Tasks, asking again
 /// and verdicts never wait: they show themselves and Undo takes them back,
-/// and asking again only lowers.
+/// and asking again only lowers. Of the project model, saying a note is
+/// wrong always waits (it removes what doppel knows, and the model may name
+/// the wrong one), a note waits like a focus, and leaving a check out never
+/// does (it only takes from a question nobody answered yet). Declining
+/// release steps waits when the developer had allowed them (it stops a
+/// check they chose, like stopping a focus) and applies at once while they
+/// were only proposed (it answers the open question).
 #[must_use]
 pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     let unsure = f.pasted || f.answered_outside;
     match e {
+        Effect::Wrong { .. } => true,
+        Effect::DeclineRecipe { approved, .. } => *approved,
+        Effect::Note { .. } => unsure,
+        Effect::LeaveOut { .. } => false,
         Effect::Instruction {
             lean,
             watch,

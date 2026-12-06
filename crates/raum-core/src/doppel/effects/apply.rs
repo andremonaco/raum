@@ -17,6 +17,9 @@ use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{
     Change, Commitment, EvidenceKind, FOCUS_ID, Focus, FocusEvidence, PromiseRefusal,
 };
+use crate::doppel::understanding::checks::{CheckItem, leave_out};
+use crate::doppel::understanding::recipe::{Recipe, decline, restore};
+use crate::doppel::understanding::{Entry, MAX_PER_SLOT, Slot, parse_slot};
 use crate::usage::time::local_day_label;
 
 /// A confirmed or undone effect found its target changed since.
@@ -31,6 +34,56 @@ pub const TOO_MANY_COMMITMENTS: &str =
     "Not saved: this project has too many commitments. Remove one in its doppel settings.";
 /// A focus's evidence keeps this much of the message.
 pub const EXCERPT_CHARS: usize = 160;
+/// Leaving a check out of a question answered since.
+pub const QUESTION_ANSWERED: &str = "That question was answered since; nothing was left out.";
+/// Saying a note is wrong that is gone already.
+pub const NOTE_GONE: &str = "That note is gone already; nothing was forgotten.";
+/// A declined recipe that was answered, declined or replaced since.
+pub const RECIPE_CHANGED: &str = "Those release steps changed since; nothing was declined.";
+
+/// How the owner names what slot `kind` asks about ("how it is monitored").
+#[must_use]
+pub fn slot_missing(kind: &str) -> String {
+    parse_slot(kind).map_or_else(|| kind.to_string(), missing_of)
+}
+
+fn missing_of(slot: &Slot) -> String {
+    if slot.missing.is_empty() {
+        slot.asks
+    } else {
+        slot.missing
+    }
+    .to_string()
+}
+
+/// What the receipt says about a note `note_from_owner` refused.
+fn note_refused(refusal: Refusal, slot: &str) -> String {
+    let missing = slot_missing(slot);
+    match refusal {
+        Refusal::Empty => {
+            "Not noted: nothing was left of that once secrets were removed.".to_string()
+        }
+        Refusal::Invalid => {
+            format!(
+                "Not noted: I could not match that to {missing}. Say it again with the service's name."
+            )
+        }
+        Refusal::Full => format!(
+            "Not noted: I already keep {MAX_PER_SLOT} notes on {missing}. Tell me which one is wrong first."
+        ),
+        _ => "Not noted: I could not save that.".to_string(),
+    }
+}
+
+/// An entry as Undo compares it: without what the freshness check changes
+/// on its own.
+fn settled(entry: &Entry) -> Entry {
+    Entry {
+        seen_ms: 0,
+        stale: false,
+        ..entry.clone()
+    }
+}
 
 /// What [`apply`] needs besides the effect and the ledger.
 #[derive(Debug, Clone, Copy)]
@@ -252,6 +305,40 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 now_ms,
             ),
         },
+        Effect::LeaveOut {
+            question_id, key, ..
+        } => match leave_out(ledger, &question_id, &key) {
+            Ok(change) => take_change(e, change, now_ms),
+            Err(_) => refuse(e, QUESTION_ANSWERED, now_ms),
+        },
+        Effect::Note { slot, text, part } => {
+            match ledger
+                .understanding
+                .note_from_owner(&slot, &text, part, e.message_seq, now_ms)
+            {
+                Ok(change) => take_change(e, change, now_ms),
+                Err(refusal) => refuse(e, &note_refused(refusal, &slot), now_ms),
+            }
+        }
+        Effect::Wrong { entry_id, .. } => {
+            let pauses = super::ingest::pauses_checks(&ledger.knowledge.probes, &entry_id);
+            if let Effect::Wrong { pauses: p, .. } = &mut e.effect {
+                *p = pauses;
+            }
+            // Always the developer's click: it only ever waits for one.
+            match ledger.wrong_entry(&entry_id, Origin::DeveloperClick, now_ms) {
+                Ok(change) => take_change(e, change, now_ms),
+                Err(Refusal::NotFound) => refuse(e, NOTE_GONE, now_ms),
+                Err(_) => refuse(e, CHANGED_SINCE, now_ms),
+            }
+        }
+        // Only ever a take-back: `recipe::decline`, never an approval.
+        Effect::DeclineRecipe { recipe_id, .. } => {
+            match decline(&mut ledger.understanding, &recipe_id, now_ms) {
+                Ok(change) => take_change(e, change, now_ms),
+                Err(_) => refuse(e, RECIPE_CHANGED, now_ms),
+            }
+        }
         Effect::Ask { .. } | Effect::Learned { .. } => {}
     }
 }
@@ -397,6 +484,62 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
                 (Some(at), None) if e.before.is_none() && still_after(e, current) => {
                     ledger.situation.commitments.remove(at);
                     true
+                }
+                _ => false,
+            }
+        }
+        Effect::LeaveOut {
+            question_id, key, ..
+        } => {
+            let before: Option<CheckItem> = parse(e.before.as_ref());
+            let after = e.after.clone();
+            let item = ledger
+                .understanding
+                .question
+                .as_mut()
+                .filter(|q| q.id == *question_id)
+                .and_then(|q| q.items.iter_mut().find(|i| i.key == *key));
+            match (item, before) {
+                (Some(item), Some(before)) if json(&*item) == after => {
+                    *item = before;
+                    true
+                }
+                _ => false,
+            }
+        }
+        Effect::Note { .. } => {
+            let noted: Option<Entry> = parse(e.after.as_ref());
+            let before: Option<Entry> = parse(e.before.as_ref());
+            let current = noted
+                .as_ref()
+                .and_then(|n| ledger.understanding.entry(&n.id))
+                .filter(|c| noted.as_ref().is_some_and(|n| settled(c) == settled(n)))
+                .cloned();
+            match current {
+                Some(current) if e.before.is_none() || before.is_some() => {
+                    ledger.unnote_entry(&current, before, now_ms).is_ok()
+                }
+                _ => false,
+            }
+        }
+        Effect::Wrong { entry_id, .. } => {
+            let before: Option<Entry> = parse(e.before.as_ref());
+            match before {
+                Some(before) if ledger.understanding.entry(entry_id).is_none() => {
+                    ledger.restore_entry(before, now_ms).is_ok()
+                }
+                _ => false,
+            }
+        }
+        // The developer's own Undo click puts back the steps as they were:
+        // an approval only as their earlier Allow click left it, a proposal
+        // as a proposal (`recipe::restore`).
+        Effect::DeclineRecipe { .. } => {
+            let before: Option<Recipe> = parse(e.before.as_ref());
+            let after: Option<Recipe> = parse(e.after.as_ref());
+            match (before, after) {
+                (Some(before), Some(after)) => {
+                    restore(&mut ledger.understanding, &before, &after).is_ok()
                 }
                 _ => false,
             }

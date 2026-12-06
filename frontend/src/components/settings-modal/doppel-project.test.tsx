@@ -22,6 +22,7 @@ import type { DoppelUnderstanding, DoppelView } from "../../lib/doppel";
 import {
   doppelHydrationFixture as hydration,
   doppelViewFixture as view,
+  doppelWeekFixture,
 } from "../../lib/doppel.testkit";
 import {
   type ProjectListItem,
@@ -185,6 +186,33 @@ describe("<DoppelProjectKnowledge> which project", () => {
       view({ projectSlug: "q", lessons: [lesson("l2l2l2", "There lesson")] }),
     );
     await waitFor(() => expect(lessons()).toContain("There lesson"));
+  });
+});
+
+describe("<DoppelProjectKnowledge> the last 7 days", () => {
+  it("shows the project's last 7 days right after what doppel owes", async () => {
+    invoke.mockImplementation(async (cmd: unknown) => {
+      if (cmd === "doppel_week") return doppelWeekFixture({ costMicros: 500_000, looks: 3 });
+      if (cmd === "doppel_project_picture") {
+        return {
+          projectSlug: "p",
+          owed: [],
+          settled: [],
+          checkedAtMs: {},
+          blind: {},
+          situation: { commitments: [], state: { state: "unknown" }, blind: {} },
+        };
+      }
+      return null;
+    });
+    knowledge("p", view());
+    const line = await screen.findByTestId("doppel-week");
+    expect(line.textContent).toBe("Last 7 days: $0.50 · 3 looks");
+    expect(called("doppel_week")).toEqual([{ projectSlug: "p" }]);
+    const owed = await screen.findByTestId("doppel-owed");
+    const headings = screen.getAllByRole("heading").map((h) => h.textContent);
+    expect(headings.slice(0, 2)).toEqual(["What doppel owes", "Last 7 days"]);
+    expect(owed.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
@@ -656,6 +684,22 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
     expect(within(panel).queryAllByRole("switch")).toEqual([]);
     expect(within(panel).queryAllByRole("button")).toEqual([]);
     expect(within(panel).queryAllByRole("checkbox")).toEqual([]);
+  });
+
+  it("lists the release steps the owner approved under Releases", async () => {
+    const u = understanding();
+    u.stages[1]!.recipe = {
+      learnedFrom: "v1.2.0",
+      steps: ["tagged v1.2.0", "Release passed in 14 min (run 812)"],
+    };
+    withModel(u);
+    const panel = await screen.findByTestId("doppel-understanding");
+    const [deploy, release] = within(panel).getAllByTestId("doppel-understanding-stage");
+    expect(within(deploy!).queryByTestId("doppel-understanding-recipe")).toBeNull();
+    expect(within(release!).getByTestId("doppel-understanding-recipe").textContent).toBe(
+      "Releases are checked against the steps you approved from v1.2.0: tagged v1.2.0; Release passed in 14 min (run 812)",
+    );
+    expect(within(panel).queryAllByRole("button")).toEqual([]);
   });
 
   it("sits above what else it noted, which keeps only facts outside the model", async () => {

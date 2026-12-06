@@ -39,6 +39,7 @@ pub mod harness;
 pub mod headless;
 pub mod hydrate;
 pub mod knowledge;
+pub mod learning;
 pub mod ledger;
 pub mod logs;
 pub mod look;
@@ -186,6 +187,10 @@ pub use model::{
     ReplyCertainty, Reported, Response, Rule, RunOutcome, RunRecord, Stage, ThreadMessage,
     ThreadRole, answerable, new_run_id, probable_reply_to,
 };
+pub use model::{
+    Cited, Convention, ConventionState, Episode, EpisodeKind, LessonChange, LessonScope,
+    LessonState,
+};
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{
     ActiveSession, IDENTITY, MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ObserverContext,
@@ -193,8 +198,9 @@ pub use prompt::{
     build_prompt, build_research_prompt, look_system_prompt, ops_schema,
 };
 pub use prompt::{
-    PLAYBOOK_FILE, SCOUT_SYSTEM_PROMPT, build_reflect_prompt, build_scout_prompt, lessons_section,
-    nothing_warranted, playbook_section,
+    PLAYBOOK_FILE, REFLECT_CLICKS_SHOWN, REFLECT_OPS, REFLECT_PROMPTS_SHOWN, REFLECT_SAID_SHOWN,
+    ReflectInput, SCOUT_SYSTEM_PROMPT, SaidLine, build_reflect_prompt, build_scout_prompt,
+    lessons_section, nothing_warranted, playbook_section, reflect_ops_schema,
 };
 pub use secrets::{REDACTED, is_secret_path, redact_text};
 pub use situation::{

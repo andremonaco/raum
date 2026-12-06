@@ -639,3 +639,21 @@ fn facts_a_duty_follows_are_matched_by_subject() {
     assert_eq!(followed_by(&all, "ci:main", "CI failing on main"), None);
     assert_eq!(followed_by(&all, "issues:open", "#7 Docs typo"), None);
 }
+
+/// The frontend reads a budget wait from the duty's result by exact text
+/// (`DOPPEL_BUDGET_WAIT` in `frontend/src/lib/doppel.ts`); both must say the
+/// same, or the duty's line stops saying until when it waits.
+#[test]
+fn the_budget_wait_is_the_text_the_frontend_reads() {
+    let ts = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../frontend/src/lib/doppel.ts"
+    ))
+    .expect("frontend/src/lib/doppel.ts");
+    assert!(
+        ts.contains(&format!(
+            "export const DOPPEL_BUDGET_WAIT = \"{BUDGET_WAIT}\";"
+        )),
+        "DOPPEL_BUDGET_WAIT in doppel.ts must equal duty::work::BUDGET_WAIT"
+    );
+}

@@ -34,6 +34,23 @@ const SEARCH_WORDS: usize = 8;
 mod stop_words;
 use stop_words::STOP_WORDS;
 
+/// The words of `text` that say what it is about: lowercase, three or more
+/// characters, not stop words, each once, in the order written.
+#[must_use]
+pub fn content_words(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut words: Vec<String> = Vec::new();
+    for word in lower.split(|c: char| !c.is_alphanumeric()) {
+        if word.chars().count() >= 3
+            && !STOP_WORDS.contains(&word)
+            && !words.iter().any(|w| w == word)
+        {
+            words.push(word.to_string());
+        }
+    }
+    words
+}
+
 /// The words of `text` worth searching earlier messages for, as an FTS5
 /// query: lowercase words of three or more characters that are not stop
 /// words, at most eight distinct ones, longest first, each a quoted prefix
@@ -41,13 +58,7 @@ use stop_words::STOP_WORDS;
 /// whatever the developer typed from being read as FTS5 syntax.
 #[must_use]
 pub fn search_terms(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    let mut words: Vec<&str> = Vec::new();
-    for word in lower.split(|c: char| !c.is_alphanumeric()) {
-        if word.chars().count() >= 3 && !STOP_WORDS.contains(&word) && !words.contains(&word) {
-            words.push(word);
-        }
-    }
+    let mut words = content_words(text);
     // Stable: words of one length keep the order they were written in.
     words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
     words.truncate(SEARCH_WORDS);

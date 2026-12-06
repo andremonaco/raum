@@ -16,8 +16,8 @@ use super::effects::VerdictKind;
 use super::knowledge::{ProbeStatus, TargetOrigin, log_read_argv};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
-    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Refusal, Reported, Response,
-    Rule, RunRecord,
+    FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, MergedPr, Refusal, Reported, Response, Rule,
+    RunRecord,
 };
 use super::origin::Origin;
 use super::secrets::redact_text;
@@ -50,9 +50,6 @@ pub struct LedgerLimits<'a> {
     /// Whether a probe doppel proposes starts out allowed (the user set
     /// "observe" to "on its own") instead of waiting for a click.
     pub observe_auto: bool,
-    /// Whether this run may write or drop lessons: only the reflection
-    /// run, which is shown the outcomes a lesson has to rest on.
-    pub allow_lessons: bool,
     /// The run read text written outside the project; what it adds is
     /// marked [`DoppelItem::outside_input`].
     pub outside_input: bool,
@@ -82,7 +79,6 @@ impl Default for LedgerLimits<'_> {
         Self {
             max_open: 5,
             observe_auto: false,
-            allow_lessons: false,
             outside_input: false,
             live_sessions: &[],
             log_targets: LogTargetRoute::Refuse,
@@ -114,13 +110,6 @@ pub const LEARNED_MUTE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Risks a full ledger of risks may still take on top of its cap.
 pub const MAX_RISK_OVERFLOW: usize = 5;
 pub const MAX_RULES: usize = 30;
-/// Lessons kept per project: few enough to read, and to stay true.
-pub const MAX_LESSONS: usize = 10;
-const MAX_LESSON_CHARS: usize = 200;
-/// New verdicts and quiet time before doppel thinks its reports over again.
-pub const REFLECT_MIN_VERDICTS: usize = 3;
-pub const REFLECT_GAP_MS: u64 = 3 * 24 * 60 * 60 * 1000;
-pub const REFLECT_MAX_GAP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// A reflection or ideas run that failed (or never finished) is tried again
 /// after this, not after the days a successful one waits.
 pub const RETRY_MS: u64 = 6 * 60 * 60 * 1000;
@@ -173,10 +162,6 @@ pub struct ApplyReport {
     pub rules: u32,
     /// Facts learned or forgotten, probes proposed.
     pub knowledge: u32,
-    /// Lessons written, reworded or dropped.
-    pub lessons: u32,
-    /// The lessons written or reworded by this run, to tell the user.
-    pub learned: Vec<String>,
     /// Ops dropped by a guard (cap, duplicate, unknown id, …).
     pub rejected: u32,
     /// Ids of the items added by this run, in order.
@@ -206,7 +191,6 @@ impl ApplyReport {
             + self.retired
             + self.rules
             + self.knowledge
-            + self.lessons
             > 0
     }
 }
@@ -309,41 +293,12 @@ impl Ledger {
                         Refusal::Duplicate
                     })
                 }
-                "lesson" | "unlesson" if !limits.allow_lessons => Err(Refusal::NotHere),
-                "lesson" => {
-                    let text = clip(
-                        &redact_text(op.note.as_deref().unwrap_or_default()),
-                        MAX_LESSON_CHARS,
-                    );
-                    let ok = self.write_lesson(
-                        op.id.as_deref(),
-                        op.kind.as_deref().unwrap_or_default(),
-                        &text,
-                        now_ms,
-                    );
-                    if ok {
-                        report.lessons += 1;
-                        report.learned.push(text);
-                        let id = op.id.as_deref().map(str::trim).unwrap_or_default();
-                        Ok(self
-                            .lessons
-                            .iter()
-                            .find(|l| l.id == id)
-                            .or(self.lessons.last())
-                            .map(|l| l.id.clone())
-                            .unwrap_or_default())
-                    } else {
-                        Err(Refusal::Invalid)
-                    }
+                // Only a reflection writes lessons, through
+                // `learning::apply_learning_ops`, which checks what each
+                // cites against what that run was shown.
+                "lesson" | "unlesson" | "confirm" | "contradict" | "narrow" => {
+                    Err(Refusal::NotHere)
                 }
-                "unlesson" => target().and_then(|id| {
-                    if self.forget_lesson(&id) {
-                        report.lessons += 1;
-                        Ok(id)
-                    } else {
-                        Err(Refusal::NotFound)
-                    }
-                }),
                 // Facts only, and never the developer's: a probe, or a fact
                 // they added, goes only when they remove it.
                 "forget" => {
@@ -650,51 +605,6 @@ impl Ledger {
         Ok(id)
     }
 
-    /// Write a lesson, or reword the one with `id`. Refused when empty, a
-    /// duplicate, or the list is full — the reflection run is told to
-    /// reword or drop one first, so the list stays a short, current picture
-    /// instead of an ever-growing log.
-    fn write_lesson(&mut self, id: Option<&str>, kind: &str, text: &str, now_ms: u64) -> bool {
-        let text = redact_text(text.trim());
-        let text = text.as_str();
-        if text.is_empty() {
-            return false;
-        }
-        let kind = match kind.trim() {
-            k @ ("values" | "avoids" | "habit") => k,
-            _ => "habit",
-        };
-        let id = id.map(str::trim).filter(|id| !id.is_empty());
-        if self
-            .lessons
-            .iter()
-            .any(|l| Some(l.id.as_str()) != id && title_key(&l.text) == title_key(text))
-        {
-            return false;
-        }
-        if let Some(lesson) = id.and_then(|id| self.lessons.iter_mut().find(|l| l.id == id)) {
-            if lesson.text == text && lesson.kind == kind {
-                return false;
-            }
-            lesson.text = text.to_string();
-            lesson.kind = kind.to_string();
-            lesson.updated_at_ms = now_ms;
-            return true;
-        }
-        if self.lessons.len() >= MAX_LESSONS {
-            return false;
-        }
-        let id = self.fresh_id(text, now_ms);
-        self.lessons.push(Lesson {
-            id,
-            text: text.to_string(),
-            kind: kind.to_string(),
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        });
-        true
-    }
-
     /// Items whose fix may have a pull request worth looking up: started
     /// from doppel, and not yet seen merged or closed.
     pub fn awaits_fix_pr(&self) -> bool {
@@ -820,23 +730,6 @@ impl Ledger {
         let before = self.lessons.len();
         self.lessons.retain(|l| l.id != id);
         self.lessons.len() != before
-    }
-
-    /// Enough has happened since doppel last thought its reports over:
-    /// several new verdicts and a few days, or anything at all in a month.
-    /// Not while a failed reflection waits to be retried.
-    pub fn reflection_due(&self, now_ms: u64) -> bool {
-        if now_ms < self.reflect_retry_at_ms {
-            return false;
-        }
-        let verdicts = self
-            .memory
-            .iter()
-            .filter(|m| m.at_ms > self.last_reflect_ms && m.response != Response::None)
-            .count();
-        let since = now_ms.saturating_sub(self.last_reflect_ms);
-        (verdicts >= REFLECT_MIN_VERDICTS && since > REFLECT_GAP_MS)
-            || (verdicts > 0 && since > REFLECT_MAX_GAP_MS)
     }
 
     /// A reflection run ended. Only a successful one counts as having
@@ -2705,7 +2598,6 @@ mod tests {
     const OUTSIDE: LedgerLimits<'static> = LedgerLimits {
         max_open: 5,
         observe_auto: false,
-        allow_lessons: false,
         outside_input: true,
         live_sessions: &[],
         log_targets: LogTargetRoute::Refuse,
@@ -2796,27 +2688,14 @@ mod tests {
     }
 
     #[test]
-    fn rules_carry_their_origin_and_rules_and_lessons_are_redacted() {
+    fn rules_carry_their_origin_and_are_redacted() {
         let key = "sk-ant-api03-abcdefghijklmnop1234";
         let mut l = Ledger::default();
         l.try_add_rule(&format!("Never print the key {key}"), None, 1)
             .unwrap();
         assert!(!l.rules[0].text.contains(key), "{}", l.rules[0].text);
         assert_eq!(l.rules[0].origin, Origin::DeveloperTyped);
-
-        let lesson = DoppelOp {
-            op: "lesson".into(),
-            kind: Some("habit".into()),
-            note: Some(format!("Pastes keys like {key} into prompts")),
-            ..DoppelOp::default()
-        };
-        let reflecting = LedgerLimits {
-            allow_lessons: true,
-            ..LedgerLimits::default()
-        };
-        let r = l.apply_ops(&one(lesson), reflecting, 2);
-        assert!(!l.lessons[0].text.contains(key), "{}", l.lessons[0].text);
-        assert!(r.learned.iter().all(|t| !t.contains(key)));
+        // Lessons: `learning::tests::stored_lesson_text_is_redacted`.
 
         // What doppel learned itself is raum's own observation.
         let mut quiet = Ledger::default();
@@ -2832,89 +2711,6 @@ mod tests {
         let learned = quiet.learn(20);
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].origin, Origin::ObservedByCode);
-    }
-
-    #[test]
-    fn lessons_are_written_only_by_a_run_allowed_to_and_stay_few() {
-        let lesson = |id: Option<&str>, text: &str| DoppelOp {
-            op: "lesson".into(),
-            id: id.map(str::to_string),
-            kind: Some("values".into()),
-            note: Some(text.into()),
-            ..DoppelOp::default()
-        };
-        let reflecting = LedgerLimits {
-            allow_lessons: true,
-            ..LedgerLimits::default()
-        };
-        let mut l = Ledger::default();
-        // A triage look cannot write lessons, whatever it emits.
-        let r = l.apply_ops(&one(lesson(None, "Acts on CI")), LedgerLimits::default(), 1);
-        assert!(l.lessons.is_empty() && r.rejected == 1);
-
-        let r = l.apply_ops(&one(lesson(None, "Acts on CI failures")), reflecting, 2);
-        assert_eq!(r.learned, vec!["Acts on CI failures"]);
-        let id = l.lessons[0].id.clone();
-        // The same thing again is not a second lesson.
-        let r = l.apply_ops(&one(lesson(None, "acts on ci failures!")), reflecting, 3);
-        assert_eq!((l.lessons.len(), r.lessons), (1, 0));
-        // Rewording by id replaces it.
-        l.apply_ops(
-            &one(lesson(Some(&id), "Acts on backend CI failures")),
-            reflecting,
-            4,
-        );
-        assert_eq!(l.lessons[0].text, "Acts on backend CI failures");
-        assert_eq!(l.lessons[0].updated_at_ms, 4);
-        // The list is capped; a full list refuses instead of growing.
-        for n in 0..MAX_LESSONS + 3 {
-            l.apply_ops(
-                &one(lesson(None, &format!("lesson number {n}"))),
-                reflecting,
-                10,
-            );
-        }
-        assert_eq!(l.lessons.len(), MAX_LESSONS);
-        let drop = DoppelOp {
-            op: "unlesson".into(),
-            id: Some(id.clone()),
-            ..DoppelOp::default()
-        };
-        l.apply_ops(&one(drop), reflecting, 11);
-        assert!(l.lessons.iter().all(|x| x.id != id));
-    }
-
-    #[test]
-    fn reflection_waits_for_verdicts_and_a_few_days() {
-        let mut l = Ledger::default();
-        let verdict = |n: u64, response| Reported {
-            id: format!("m{n}"),
-            at_ms: 1000 + n,
-            response,
-            ..Reported::default()
-        };
-        assert!(
-            !l.reflection_due(REFLECT_MAX_GAP_MS * 2),
-            "nothing to think over"
-        );
-        l.memory = vec![verdict(1, Response::Acted), verdict(2, Response::None)];
-        assert!(
-            !l.reflection_due(2000 + REFLECT_GAP_MS),
-            "one verdict is no pattern"
-        );
-        assert!(
-            l.reflection_due(2000 + REFLECT_MAX_GAP_MS),
-            "but not left forever"
-        );
-        l.memory.push(verdict(3, Response::Rejected));
-        l.memory.push(verdict(4, Response::Wrong));
-        assert!(!l.reflection_due(2000), "too soon");
-        assert!(l.reflection_due(2000 + REFLECT_GAP_MS));
-        l.last_reflect_ms = 5000;
-        assert!(
-            !l.reflection_due(5000 + REFLECT_MAX_GAP_MS * 2),
-            "all thought over"
-        );
     }
 
     #[test]
@@ -3531,52 +3327,34 @@ mod tests {
         assert!(l.ideas_due(now + 10 * 60 * 1000 + 7 * DAY, 7));
     }
 
-    /// Four verdicts at `at_ms`, enough to reflect on after a few days.
-    fn verdicts(at_ms: u64) -> Vec<Reported> {
-        (0..4)
-            .map(|n| Reported {
-                id: format!("v{at_ms}-{n}"),
-                title: format!("Report {n}"),
-                category: "ideas".into(),
-                sources: Vec::new(),
-                response: Response::Rejected,
-                at_ms,
-            })
-            .collect()
-    }
-
     #[test]
     fn a_failed_reflection_is_retried_in_hours_not_days() {
-        let mut l = Ledger {
-            memory: verdicts(DAY),
-            ..Ledger::default()
-        };
-        let now = DAY + REFLECT_GAP_MS + 1;
-        assert!(l.reflection_due(now));
+        use crate::doppel::learning::reflection_due;
+        let mut l = Ledger::default();
+        // Five things the developer did, a day after the last reflection.
+        let now = 2 * DAY + 1;
+        assert!(reflection_due(&l, 5, false, now));
         l.finish_reflection(false, now);
         assert_eq!(l.last_reflect_ms, 0, "not thought over");
-        assert!(!l.reflection_due(now + HOUR));
-        assert!(!l.reflection_due(now + RETRY_MS - 1));
-        assert!(l.reflection_due(now + RETRY_MS));
+        assert!(!reflection_due(&l, 5, false, now + HOUR));
+        assert!(!reflection_due(&l, 5, true, now + RETRY_MS - 1));
+        assert!(reflection_due(&l, 5, false, now + RETRY_MS));
     }
 
     #[test]
     fn a_successful_reflection_moves_the_clock() {
-        let mut l = Ledger {
-            memory: verdicts(DAY),
-            ..Ledger::default()
-        };
-        let now = DAY + REFLECT_GAP_MS + 1;
+        use crate::doppel::learning::reflection_due;
+        let mut l = Ledger::default();
+        let now = 2 * DAY + 1;
         l.finish_reflection(false, now);
         l.finish_reflection(true, now + RETRY_MS);
         assert_eq!(l.last_reflect_ms, now + RETRY_MS);
         assert_eq!(l.reflect_retry_at_ms, 0);
-        // The verdicts it thought over do not make it due again.
-        assert!(!l.reflection_due(now + RETRY_MS + REFLECT_GAP_MS + 1));
-        // New ones do, after the usual gap.
-        l.memory.extend(verdicts(now + RETRY_MS + 1));
-        assert!(!l.reflection_due(now + RETRY_MS + 2 * HOUR));
-        assert!(l.reflection_due(now + RETRY_MS + REFLECT_GAP_MS + 1));
+        // What it thought over is behind it: nothing new, not due again.
+        assert!(!reflection_due(&l, 0, false, now + RETRY_MS + 30 * DAY));
+        // New things are, after the usual gap.
+        assert!(!reflection_due(&l, 5, false, now + RETRY_MS + 2 * HOUR));
+        assert!(reflection_due(&l, 5, false, now + RETRY_MS + DAY + 1));
     }
 
     #[test]

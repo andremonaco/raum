@@ -879,6 +879,12 @@ pub struct Ledger {
     /// What doppel has concluded about this developer and project from how
     /// its reports were taken — shown to every run, and to the user.
     pub lessons: Vec<Lesson>,
+    /// Lines proposed for the project's instruction file, at most
+    /// `learning::MAX_CONVENTIONS`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conventions: Vec<Convention>,
+    /// When the weekly message on what doppel picked up was last posted.
+    pub last_weekly_ms: u64,
     /// When doppel last thought over how its reports were taken,
     /// successfully.
     pub last_reflect_ms: u64,
@@ -919,11 +925,146 @@ pub struct MergedPr {
 pub struct Lesson {
     pub id: String,
     pub text: String,
-    /// `values` (raise more of this), `avoids` (hold this to a higher bar),
-    /// or `habit` (how they work — conventions, corrections they repeat).
+    /// `values` (reports they act on), `avoids` (reports they turn down),
+    /// or `habit` (how they want work done).
     pub kind: String,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// True of the developer anywhere, or of this project.
+    pub scope: LessonScope,
+    /// Set by code from what it cites (`learning::apply_learning_ops`).
+    pub state: LessonState,
+    /// Who it rests on: the developer's typed words, or their clicks. A
+    /// lesson from before origins were recorded is `Unknown` and reaches
+    /// no run until the developer keeps it.
+    pub origin: Origin,
+    /// What it rests on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Cited>,
+    /// What went against it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub against: Vec<Cited>,
+    /// The sessions (or, for what has none, the days) its evidence came
+    /// from, kept so a later confirmation can count them without the rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+    /// When the developer clicked Keep; 0 = never.
+    pub kept_at_ms: u64,
+    /// Rests only on how reports were handled (`values` / `avoids`): it may
+    /// change what doppel interrupts them for, never what work is done.
+    pub delivery_only: bool,
+    /// Every change, newest last, at most `learning::MAX_HISTORY`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<LessonChange>,
+}
+
+impl Lesson {
+    /// May be shown to a run at all: not contradicted, and resting on the
+    /// developer (an unknown or outside origin only once they kept it).
+    #[must_use]
+    pub fn reaches_runs(&self) -> bool {
+        self.state != LessonState::Contradicted
+            && (self.kept_at_ms > 0 || self.origin > Origin::Unknown)
+    }
+
+    /// May go into a run that writes code: a `habit` whose evidence is the
+    /// developer's own typed words, or one the developer kept.
+    #[must_use]
+    pub fn may_reach_writing_run(&self) -> bool {
+        self.reaches_runs()
+            && self.kind == "habit"
+            && (self.origin == Origin::DeveloperTyped || self.kept_at_ms > 0)
+    }
+}
+
+/// Whom a lesson is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonScope {
+    /// True in this project.
+    #[default]
+    Project,
+    /// True of the developer anywhere.
+    Developer,
+}
+
+/// How far a lesson is borne out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonState {
+    /// One or two signs: not to be relied on alone.
+    #[default]
+    Candidate,
+    /// Three or more cited things across two sessions, or kept.
+    Confirmed,
+    /// Something the developer did went against it: it reaches no run.
+    Contradicted,
+    /// Only true in part: reworded, the old text kept in its history.
+    Narrowed,
+}
+
+/// One change to a lesson.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LessonChange {
+    pub at_ms: u64,
+    pub state: LessonState,
+    pub text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Cited>,
+}
+
+/// Where a line proposed for the project's instruction file stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConventionState {
+    /// Asked in the chat; not answered yet.
+    #[default]
+    Proposed,
+    /// The developer allowed it; the commit is being made.
+    Accepted,
+    /// Its pull request is open.
+    Opened,
+    Merged,
+    /// The developer said no, or closed its pull request.
+    Declined,
+    /// Merged, then taken out of the file again.
+    Reverted,
+    Failed,
+}
+
+/// A line the developer keeps telling their agents, proposed for the
+/// project's instruction file (plan 70 §3.1; proposed from L4a on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Convention {
+    /// 6 hex, rendered `C<id>`.
+    pub id: String,
+    /// One imperative sentence, at most 200 chars, redacted.
+    pub line: String,
+    pub scope: LessonScope,
+    /// The instruction file, relative to the project root.
+    pub target: String,
+    /// The typed prompts and messages where the developer said it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Cited>,
+    pub state: ConventionState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<FixPr>,
+    /// Times it was said in the 14 days before it was proposed.
+    pub repeats_before: u32,
+    /// Later typed prompts that repeated it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub repeats_after: Vec<Cited>,
+    /// Sessions with a typed prompt in the 14 days after the merge.
+    pub sessions_after: u32,
+    pub created_at_ms: u64,
+    pub answered_at_ms: u64,
+    pub merged_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -980,6 +1121,123 @@ impl JournalEntry {
     #[must_use]
     pub fn prompt_author(&self) -> Option<PromptAuthor> {
         (self.kind == JournalKind::Prompt).then(|| self.author.unwrap_or_default())
+    }
+}
+
+/// Which sort of thing an [`Episode`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeKind {
+    /// The developer clicked something doppel showed.
+    #[default]
+    Click,
+    /// doppel or an agent acted on its own: a fix, an investigation or a
+    /// merge it started, a session a look saw taking a card up.
+    Act,
+}
+
+impl EpisodeKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Act => "act",
+        }
+    }
+}
+
+/// Something that happened, kept for learning (table `episodes`, kept by
+/// age: `learning::EPISODE_KEEP_MS`). What the developer typed to their
+/// agents is never one: typed prompts stay in the journal, and messages to
+/// doppel in the thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Episode {
+    /// The row id, assigned by the store; `0` before it is written.
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub id: i64,
+    pub at_ms: u64,
+    pub kind: EpisodeKind,
+    pub actor: super::duty::Actor,
+    /// The raum session involved, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// What it was about: a card id, a capability, a check or a pull request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// The card's category (`DoppelItem::category`), when it was about one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// What it was about in words (a card's title). Redacted and clipped by
+    /// the store before the write.
+    pub text: String,
+    /// What was clicked or done: `dismiss`, `dismiss_wrong`, `already_done`,
+    /// `snooze`, `restore`, `started`, `fix`, `research`, `allow`, `deny`,
+    /// `forget`, `merge`, `claim`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
+/// What a lesson or a convention rests on, written `P<seq>` (a typed prompt
+/// in the journal), `S<seq>` (the developer's message to doppel in the
+/// thread) or `E<id>` (an [`Episode`]): the ids the reflection run is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Cited {
+    Prompt(u64),
+    Said(u64),
+    Episode(i64),
+}
+
+impl std::fmt::Display for Cited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prompt(seq) => write!(f, "P{seq}"),
+            Self::Said(seq) => write!(f, "S{seq}"),
+            Self::Episode(id) => write!(f, "E{id}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Cited {
+    type Err = String;
+
+    /// `P12`, `S3`, `E40`; surrounding space and a lowercase letter are
+    /// accepted, anything else is not an id.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let mut chars = s.chars();
+        let (Some(letter), digits) = (chars.next(), chars.as_str()) else {
+            return Err(format!("not an id: {s:?}"));
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("not an id: {s:?}"));
+        }
+        let bad = |_| format!("not an id: {s:?}");
+        match letter.to_ascii_uppercase() {
+            'P' => digits.parse().map(Self::Prompt).map_err(bad),
+            'S' => digits.parse().map(Self::Said).map_err(bad),
+            'E' => digits.parse().map(Self::Episode).map_err(bad),
+            _ => Err(format!("not an id: {s:?}")),
+        }
+    }
+}
+
+impl TryFrom<String> for Cited {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<Cited> for String {
+    fn from(c: Cited) -> Self {
+        c.to_string()
     }
 }
 

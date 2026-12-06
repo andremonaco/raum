@@ -46,13 +46,14 @@ use raum_core::doppel::understanding::{LifeStage, StageSight, listed};
 use raum_core::doppel::{
     ActiveSession, DoppelOps, DoppelStore, EscalationMode, HeadlessMode, HeadlessOutput,
     HeadlessSpec, ItemStatus, JournalEntry, JournalKind, Ledger, LedgerLimits, MessageScope,
-    ObserverContext, REFLECT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal,
-    ReplyCertainty, RunOutcome, RunRecord, RunUsage, ThreadMessage, ThreadRole, TurnWrite,
-    TurnWritten, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt,
-    build_prompt, build_research_prompt, default_observer_model, headless_spec, look_system_prompt,
-    new_run_id, ops_schema, parse_research,
+    ObserverContext, RESEARCH_SYSTEM_PROMPT, ReceiptRow, Refusal, ReplyCertainty, RunOutcome,
+    RunRecord, RunUsage, ThreadMessage, ThreadRole, TurnWrite, TurnWritten, WATCH_DEPENDABOT_PRS,
+    WATCH_IDEAS, WATCH_SESSIONS, build_ideas_prompt, build_prompt, build_research_prompt,
+    default_observer_model, headless_spec, look_system_prompt, new_run_id, ops_schema,
+    parse_research,
 };
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
+use raum_core::doppel::{Actor, Episode, learning};
 use raum_core::doppel::{
     Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share,
     build_scout_prompt,
@@ -63,7 +64,7 @@ use raum_core::doppel::{
     finish_hydration, read_project, study_due,
 };
 use raum_core::doppel::{NEVER_AUTO_MUTED, WATCH_ISSUES, plan_utilization};
-use raum_core::doppel::{Probe, WATCH_OPERATIONS, build_reflect_prompt, validate_probe};
+use raum_core::doppel::{Probe, WATCH_OPERATIONS, validate_probe};
 use raum_core::doppel::{is_secret_path, redact_text};
 use raum_core::harness::ModelOverride;
 use raum_core::paths;
@@ -99,10 +100,6 @@ const MAX_PARALLEL_BEATS: usize = 3;
 /// long, and at most this many messages of it.
 const SAID_FRESH_MS: u64 = 14 * DAY_MS;
 const SAID_SHOWN: usize = 6;
-/// How much of what the developer wrote — to doppel, and to their agents —
-/// a reflection is shown.
-const REFLECT_SAID: usize = 20;
-const REFLECT_PROMPTS: usize = 40;
 const PLAN_USE_FRESH: Duration = Duration::from_secs(45 * 60);
 /// A background hydration is not started again sooner than this, even
 /// when its state could not be recorded.
@@ -990,9 +987,22 @@ impl DoppelService {
         let Some((cfg, session)) = enabled_session(app, update.session_id.as_str()) else {
             return;
         };
-        let Some(slug) = session.project_slug.clone() else {
-            return;
-        };
+        if let Some(slug) = self.note_prompt(&cfg, &session, update) {
+            emit_changed(app, &slug);
+        }
+    }
+
+    /// Note a prompt submitted in `session`: its claim markers, and the
+    /// journal entry with its author. A prompt is never copied into the
+    /// episodes learning keeps: a typed one is read from the journal.
+    /// Returns the project when the ledger changed.
+    pub(super) fn note_prompt(
+        &self,
+        cfg: &DoppelConfig,
+        session: &TrackedSession,
+        update: &PromptUpdated,
+    ) -> Option<String> {
+        let slug = session.project_slug.clone()?;
         // The developer is working in this project again: a look that was
         // waiting for quiet waits for the next finished turn instead.
         if let Ok(mut map) = self.inner.generation.lock() {
@@ -1036,9 +1046,7 @@ impl DoppelService {
                 },
             );
         }
-        if changed {
-            emit_changed(app, &slug);
-        }
+        changed.then_some(slug)
     }
 
     fn on_turn_end<R: Runtime>(&self, app: &AppHandle<R>, change: &AgentStateChanged) {
@@ -1859,6 +1867,13 @@ impl DoppelService {
                         self.mutate(slug, |ledger, now| {
                             ledger.note_merged(pr.number, &url, &title, now)
                         });
+                        super::learning::acted(
+                            self,
+                            slug,
+                            &format!("pr:{}", pr.number),
+                            &title,
+                            "merge",
+                        );
                     }
                     Err(e) => {
                         warn!(project = slug, pr = pr.number, error = %e, "doppel: merge failed");
@@ -1913,6 +1928,7 @@ impl DoppelService {
         // toward, from what they typed and committed.
         if scheduled {
             self.take_inventory(slug, root).await;
+            super::understanding::recipes_on_beat(self, slug, root).await;
             let offset_min = watch::local_utc_offset() / 60;
             self.mutate(slug, |ledger, now| {
                 let files = ledger.files_say_deployed();
@@ -1959,11 +1975,12 @@ impl DoppelService {
             super::understanding::on_beat(self, slug, cfg, &name);
         }
 
-        // Think over how its reports were taken once enough verdicts are in.
-        // Not while a requested look needs the run lock: next beat.
+        // Think over what the developer did once enough of it is in, or
+        // soon after they corrected doppel. Not while a requested look
+        // needs the run lock: next beat.
         if scheduled
             && !look_requested
-            && self.ledger(slug).reflection_due(now_ms())
+            && super::learning::reflection_due(self, slug, now_ms())
             && self
                 .pace(&app.state::<AppHandleState>(), cfg, observer)
                 .optional()
@@ -3019,16 +3036,18 @@ impl DoppelService {
         applied
     }
 
-    /// Think over how doppel's reports were taken and keep its lessons about
-    /// this developer current. A cheap run with nothing to read but what
-    /// raum hands it; it can only write lessons (and propose recording a
-    /// convention the developer keeps repeating to their agents).
+    /// Think over what the developer did themselves and keep doppel's
+    /// lessons about them current: a cheap digest run with no tools and
+    /// nothing to read but what raum hands it (`learning::plan_reflect`),
+    /// whose ops code checks against what it was shown. It says nothing in
+    /// the chat.
     pub async fn reflect<R: Runtime>(&self, app: &AppHandle<R>, slug: &str) -> Result<(), RunSkip> {
         let (svc, handle, owned) = (self.clone(), app.clone(), slug.to_string());
-        let (job, max_open) =
-            tauri::async_runtime::spawn_blocking(move || svc.plan_reflect(&handle, &owned))
-                .await
-                .map_err(|_| RunSkip::UnknownProject)??;
+        let (job, shown) = tauri::async_runtime::spawn_blocking(move || {
+            super::learning::plan_reflect(&svc, &handle, &owned)
+        })
+        .await
+        .map_err(|_| RunSkip::UnknownProject)??;
         if !self
             .inner
             .running
@@ -3048,7 +3067,7 @@ impl DoppelService {
             ),
             Err(e) => (Err(e), RunUsage::default()),
         };
-        let mut record = RunRecord {
+        let record = RunRecord {
             at_ms: now_ms(),
             kind: Some(ActivityKind::Reflecting),
             // Budgeted like a study: background upkeep, not a look.
@@ -3063,132 +3082,17 @@ impl DoppelService {
             ..RunRecord::default()
         };
         let (svc, owned) = (self.clone(), slug.to_string());
-        let learned = tauri::async_runtime::spawn_blocking(move || {
-            let mut learned = Vec::new();
-            svc.mutate(&owned, |ledger, now| {
-                // Thought over only when it worked; a failure is retried in
-                // hours, not in days.
-                ledger.finish_reflection(result.is_ok(), now);
-                match result {
-                    Ok(mut out) => {
-                        out.ops
-                            .ops
-                            .retain(|op| matches!(op.op.trim(), "lesson" | "unlesson" | "add"));
-                        let limits = LedgerLimits {
-                            max_open,
-                            allow_lessons: true,
-                            ..LedgerLimits::default()
-                        };
-                        let report = ledger.apply_ops(&out.ops, limits, now);
-                        record.outcome = if report.changed() {
-                            RunOutcome::Changed
-                        } else {
-                            RunOutcome::Nothing
-                        };
-                        record.added = report.added;
-                        info!(project = %owned, ?report, "doppel: reflection finished");
-                        learned = report.learned;
-                    }
-                    Err(e) => {
-                        warn!(project = %owned, error = %e, "doppel: reflection failed");
-                        record.outcome = RunOutcome::Failed;
-                        record.error = Some(e);
-                    }
-                }
-                ledger.record_run(record);
-                true
-            });
-            learned
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            super::learning::settle_reflection(&svc, &owned, result, &shown, record);
         })
-        .await
-        .unwrap_or_default();
+        .await;
 
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
         }
-        // Learning is never silent: every lesson is said once, and can be
-        // dropped from "What it knows".
-        for lesson in &learned {
-            self.post(
-                slug,
-                ThreadRole::Doppel,
-                &format!("Learned: {lesson}"),
-                None,
-            );
-        }
         // Ending the activity tells the frontend, the lessons included.
         drop(activity);
         Ok(())
-    }
-
-    fn plan_reflect<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        slug: &str,
-    ) -> Result<(Job, usize), RunSkip> {
-        let state: tauri::State<'_, AppHandleState> = app.state();
-        let (cfg, project) = {
-            let store = state.config_store.lock().map_err(|_| RunSkip::Disabled)?;
-            let cfg = super::config_for_project(&store, slug);
-            let project = store
-                .effective_project(slug)
-                .ok()
-                .flatten()
-                .ok_or(RunSkip::UnknownProject)?;
-            (cfg, project)
-        };
-        if !cfg.enabled {
-            return Err(RunSkip::Disabled);
-        }
-        if self.is_running(slug) {
-            return Err(RunSkip::AlreadyRunning);
-        }
-        let ledger = self.ledger(slug);
-        let harness = resolve_observer_harness(&cfg, project.agent_defaults.default)
-            .ok_or(RunSkip::NoHarness)?;
-        let model = cfg
-            .model_for(harness)
-            .cloned()
-            .or_else(|| default_observer_model(harness));
-        let now = now_ms();
-        let (said, prompts) = {
-            let _io = self.inner.io.lock();
-            // What they wrote to doppel since it last thought things over,
-            // read by role: doppel's own rows never push it out.
-            let said = self.store.read_by_role(
-                slug,
-                ThreadRole::User,
-                ledger.last_reflect_ms,
-                REFLECT_SAID,
-            );
-            // What the developer typed to their agents, whether or not a
-            // look has consumed it yet.
-            let prompts = typed_prompts(&self.store.journal_since(slug, 0), REFLECT_PROMPTS);
-            (said, prompts)
-        };
-        let prompt = build_reflect_prompt(&project.name, &ledger, &said, &prompts, now);
-        let scratch = self.run_dir(slug);
-        // Nothing to look up: it runs in its own empty directory.
-        let spec = headless_spec(
-            harness,
-            HeadlessMode::Triage {
-                schema: &ops_schema(),
-            },
-            model.as_ref(),
-            REFLECT_SYSTEM_PROMPT,
-            &prompt,
-            &scratch,
-            &scratch,
-        )
-        .ok_or(RunSkip::NoHarness)?;
-        Ok((
-            Job {
-                harness,
-                spec,
-                scratch,
-            },
-            cfg.max_open as usize,
-        ))
     }
 
     /// Run triage for `slug` now.
@@ -3320,6 +3224,9 @@ impl DoppelService {
         if let Ok(mut r) = self.inner.running.lock() {
             r.remove(slug);
         }
+        for claim in outcome.claims.iter().cloned() {
+            super::learning::record(self, slug, Some(claim));
+        }
         // What its claims owe the developer, bound to their duties.
         for tell in &outcome.tells {
             self.post_tell(slug, tell);
@@ -3423,6 +3330,11 @@ impl DoppelService {
         .map_err(|_| RunSkip::UnknownProject)??;
 
         self.reserve_research(&key, cap)?;
+        // One doppel starts on its own is kept for learning; the
+        // developer's own request was kept as their click.
+        if let (false, Research::Item(id)) = (manual, &what) {
+            super::learning::acted_on_card(self, slug, id, Actor::Doppel, "research", None);
+        }
         let (kind, about) = match &what {
             Research::Item(id) => (ActivityKind::Researching, Some(id.as_str())),
             Research::Ideas => (ActivityKind::Ideas, None),
@@ -4248,10 +4160,10 @@ fn short_reason(e: &str) -> String {
 
 /// One headless child process.
 #[derive(Debug)]
-struct Job {
-    harness: AgentKind,
-    spec: HeadlessSpec,
-    scratch: PathBuf,
+pub(super) struct Job {
+    pub(super) harness: AgentKind,
+    pub(super) spec: HeadlessSpec,
+    pub(super) scratch: PathBuf,
 }
 
 #[derive(Debug)]
@@ -4416,7 +4328,6 @@ impl Applying {
         let limits = LedgerLimits {
             max_open: self.max_open,
             observe_auto: self.observe_auto,
-            allow_lessons: false,
             outside_input: self.outside_input,
             live_sessions: &self.live_sessions,
             // A look never creates a log target.
@@ -4428,6 +4339,23 @@ impl Applying {
                 // follows, before anything else in it is applied.
                 outcome.tells = self.verify.judge(ledger, slug, now).tells;
                 let report = ledger.apply_ops(&out.ops, limits, now);
+                outcome.claims = report
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.op == "claim")
+                    .filter_map(|o| {
+                        let id = o.result.as_ref().ok()?;
+                        let session = out.ops.ops.get(o.index)?.session.as_deref();
+                        Some(learning::act_on_card(
+                            ledger,
+                            id,
+                            Actor::Agent,
+                            "claim",
+                            session,
+                            now,
+                        ))
+                    })
+                    .collect();
                 // A card from a custom watch or routine sits in the stage
                 // that source declared.
                 for id in &report.added_ids {
@@ -4536,6 +4464,8 @@ pub struct TurnFailed {
 #[derive(Debug, Default)]
 struct Outcome {
     added: Vec<(String, String)>,
+    /// The sessions the look saw taking a card up, kept for learning.
+    claims: Vec<Episode>,
     escalation: Option<raum_core::doppel::Escalation>,
     /// What the run's `verify` claims owe the developer.
     tells: Vec<raum_core::doppel::duty::Tell>,
@@ -5128,6 +5058,8 @@ fn scout_batch(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> usize {
 
 #[cfg(test)]
 mod cadence_tests;
+#[cfg(test)]
+mod cold_start_tests;
 mod focus;
 #[cfg(test)]
 mod situation_tests;
@@ -5552,19 +5484,6 @@ fn run_by_doppel(ledger: &Ledger, session: &str) -> bool {
             && i.dispatched
             && (i.dispatch_auto || i.fix_branch.is_some())
     })
-}
-
-/// The newest `n` prompts the developer typed, oldest first: what a
-/// reflection learns their habits from. Messages between sessions and
-/// doppel's own launch prompts are not their words.
-fn typed_prompts(entries: &[JournalEntry], n: usize) -> Vec<JournalEntry> {
-    let mut typed: Vec<JournalEntry> = entries
-        .iter()
-        .filter(|e| e.kind == JournalKind::Prompt && e.prompt_author() == Some(PromptAuthor::Typed))
-        .cloned()
-        .collect();
-    typed.drain(..typed.len().saturating_sub(n));
-    typed
 }
 
 /// A background triage look — what the gap before the next look is about.
@@ -7169,40 +7088,6 @@ mod tests {
     }
 
     #[test]
-    fn reflection_reads_only_what_the_developer_typed() {
-        let prompt = |seq: u64, text: &str, author: Option<PromptAuthor>| JournalEntry {
-            seq,
-            kind: JournalKind::Prompt,
-            text: text.into(),
-            author,
-            ..JournalEntry::default()
-        };
-        let entries = [
-            prompt(1, "use bun, not npm", Some(PromptAuthor::Typed)),
-            prompt(2, "Fix it.\n\n(doppel:ab12cd)", Some(PromptAuthor::Doppel)),
-            prompt(
-                3,
-                "[raum-msg-1a2b3c Message]\nship it\n[/raum-msg-1a2b3c]",
-                Some(PromptAuthor::Agent),
-            ),
-            prompt(4, "$ cargo test\nok", Some(PromptAuthor::Raum)),
-            prompt(5, "go on", Some(PromptAuthor::Unknown)),
-            // From before authors were recorded: nobody can vouch for it.
-            prompt(6, "an old prompt they typed", None),
-            JournalEntry {
-                seq: 7,
-                kind: JournalKind::Fact,
-                text: "CI is red".into(),
-                ..JournalEntry::default()
-            },
-            prompt(8, "again: bun", Some(PromptAuthor::Typed)),
-        ];
-        let seqs = |n| -> Vec<u64> { typed_prompts(&entries, n).iter().map(|e| e.seq).collect() };
-        assert_eq!(seqs(10), [1, 8]);
-        assert_eq!(seqs(1), [8]);
-    }
-
-    #[test]
     fn the_first_tempo_ignores_sessions_doppel_ran() {
         use raum_core::doppel::DoppelItem;
         let session = |id: &str, slug: &str, kind: AgentKind, at: u64| TrackedSession {
@@ -7389,6 +7274,9 @@ mod tests {
             watches: &watches,
             focus: None,
             offered: &[],
+            entries: &[],
+            checks: &[],
+            recipes: &[],
         });
         let schema = ingest_schema();
         let spec = headless_spec(
@@ -7427,6 +7315,9 @@ mod tests {
             situation: &ledger.situation,
             offset_min: 0,
             about: None,
+            message: said,
+            understanding: &ledger.understanding,
+            probes: &ledger.knowledge.probes,
         };
         let effects = effects_from_ingest(&out.ops, &facts, now_ms()).effects;
         eprintln!("ingest: {:?}\n{effects:#?}", out.ops);
@@ -8045,9 +7936,10 @@ mod tests {
         assert_eq!(result.digest.len(), 16);
     }
 
-    /// Live reflection over a made-up but realistic history: three acted-on
-    /// backend reliability reports, three turned-down frontend refactors,
-    /// one wrong report and a correction the developer keeps repeating.
+    /// Live reflection over a made-up but realistic history: three clicks
+    /// acting on backend reliability reports, three turning down frontend
+    /// refactors, one "wrong", and a correction the developer keeps typing
+    /// to their agents in two sessions.
     /// `RAUM_DOPPEL_REFLECT=1 cargo test -p raum doppel -- --ignored`.
     #[tokio::test]
     #[ignore = "runs a real harness; set RAUM_DOPPEL_REFLECT"]
@@ -8055,97 +7947,115 @@ mod tests {
         if std::env::var("RAUM_DOPPEL_REFLECT").is_err() {
             return;
         }
-        use raum_core::doppel::{Reported, Response};
+        use raum_core::doppel::learning::{Shown, apply_learning_ops};
+        use raum_core::doppel::{EpisodeKind, ReflectInput, SaidLine, build_reflect_prompt};
         let now = now_ms();
-        let reported = |n: u64, category: &str, title: &str, response| Reported {
-            id: format!("m{n}"),
-            title: title.into(),
-            category: category.into(),
-            response,
-            at_ms: now - n * 3_600_000,
-            ..Reported::default()
+        let click = |n: i64, category: &str, title: &str, verdict: &str| Episode {
+            id: n,
+            at_ms: now - u64::try_from(n).unwrap() * 3_600_000,
+            kind: EpisodeKind::Click,
+            actor: Actor::Developer,
+            category: Some(category.into()),
+            text: title.into(),
+            verdict: Some(verdict.into()),
+            ..Episode::default()
         };
-        let mut ledger = Ledger {
-            memory: vec![
-                reported(
-                    1,
-                    "sessions",
-                    "Run the migration tests the agent skipped",
-                    Response::Acted,
-                ),
-                reported(
-                    2,
-                    "ci",
-                    "Fix the flaky retry test in the queue worker",
-                    Response::Acted,
-                ),
-                reported(
-                    3,
-                    "sessions",
-                    "Add a timeout to the payment webhook handler",
-                    Response::Acted,
-                ),
-                reported(
-                    4,
-                    "ideas",
-                    "Split the settings page into smaller components",
-                    Response::Rejected,
-                ),
-                reported(
-                    5,
-                    "ideas",
-                    "Migrate the sidebar to CSS grid",
-                    Response::Rejected,
-                ),
-                reported(
-                    6,
-                    "ideas",
-                    "Rename frontend store files for consistency",
-                    Response::Rejected,
-                ),
-                reported(
-                    7,
-                    "sessions",
-                    "The cache key ignores the tenant id",
-                    Response::Wrong,
-                ),
-            ],
-            ..Ledger::default()
-        };
-        let prompt_entry = |n: u64, text: &str| JournalEntry {
+        let episodes = [
+            click(
+                7,
+                "sessions",
+                "The cache key ignores the tenant id",
+                "dismiss_wrong",
+            ),
+            click(
+                6,
+                "ideas",
+                "Rename frontend store files for consistency",
+                "dismiss",
+            ),
+            click(5, "ideas", "Migrate the sidebar to CSS grid", "dismiss"),
+            click(
+                4,
+                "ideas",
+                "Split the settings page into smaller components",
+                "dismiss",
+            ),
+            click(
+                3,
+                "sessions",
+                "Add a timeout to the payment webhook handler",
+                "started",
+            ),
+            click(
+                2,
+                "ci",
+                "Fix the flaky retry test in the queue worker",
+                "fix",
+            ),
+            click(
+                1,
+                "sessions",
+                "Run the migration tests the agent skipped",
+                "started",
+            ),
+        ];
+        let typed = |n: u64, session: &str, days_ago: u64, text: &str| JournalEntry {
             seq: n,
+            at_ms: now - days_ago * DAY_MS,
             kind: JournalKind::Prompt,
+            session: session.into(),
+            harness: Some(AgentKind::ClaudeCode),
             text: text.into(),
+            author: Some(PromptAuthor::Typed),
             ..JournalEntry::default()
         };
         let prompts = [
-            prompt_entry(1, "add retry to the queue worker"),
-            prompt_entry(2, "no, don't use npm here, this repo uses bun"),
-            prompt_entry(
+            typed(1, "raum-claude-1", 3, "add retry to the queue worker"),
+            typed(
+                2,
+                "raum-claude-1",
                 3,
+                "no, don't use npm here, this repo uses bun",
+            ),
+            typed(
+                3,
+                "raum-claude-2",
+                1,
                 "fix the webhook timeout. and use bun not npm to run the tests",
             ),
-            prompt_entry(4, "again: bun, not npm. please run bun test"),
+            typed(
+                4,
+                "raum-claude-2",
+                1,
+                "again: bun, not npm. please run bun test",
+            ),
         ];
-        let said = [ThreadMessage {
-            role: ThreadRole::User,
-            text: "I mostly care about things that can break production".into(),
-            seq: 1,
-            at_ms: now,
-            ..ThreadMessage::default()
+        let said = [SaidLine {
+            message: ThreadMessage {
+                role: ThreadRole::User,
+                text: "I mostly care about things that can break production".into(),
+                seq: 1,
+                at_ms: now,
+                ..ThreadMessage::default()
+            },
+            ..SaidLine::default()
         }];
-        let prompt = build_reflect_prompt("shop-api", &ledger, &said, &prompts, now);
+        let mut ledger = Ledger::default();
+        let prompt = build_reflect_prompt(&ReflectInput {
+            project: "shop-api",
+            ledger: &ledger,
+            prompts: &prompts,
+            said: &said,
+            episodes: &episodes,
+            now_ms: now,
+            offset_min: 0,
+        });
         let scratch = tempfile::tempdir().unwrap();
         let kind = AgentKind::ClaudeCode;
-        let spec = headless_spec(
+        let spec = super::super::learning::reflect_spec(
             kind,
-            HeadlessMode::Triage {
-                schema: &ops_schema(),
-            },
             default_observer_model(kind).as_ref(),
-            REFLECT_SYSTEM_PROMPT,
             &prompt,
-            scratch.path(),
             scratch.path(),
         )
         .unwrap();
@@ -8156,20 +8066,16 @@ mod tests {
         };
         let (stdout, last) = execute(&job, RUN_TIMEOUT).await.expect("reflection run");
         let out = HeadlessOutput::parse(kind, &stdout, last.as_deref()).expect("reflection output");
-        let limits = LedgerLimits {
-            allow_lessons: true,
-            ..LedgerLimits::default()
+        let shown = Shown {
+            prompts: prompts.to_vec(),
+            said: said.iter().map(|l| l.message.clone()).collect(),
+            episodes: episodes.to_vec(),
         };
-        let report = ledger.apply_ops(&out.ops, limits, now);
+        let report = apply_learning_ops(&mut ledger, &out.ops, &shown, now);
         eprintln!(
-            "usage: {:?}\nreport: {report:?}\nlessons: {:#?}\nitems: {:#?}",
+            "usage: {:?}\nreport: {report:?}\nlessons: {:#?}",
             RunUsage::parse(kind, &stdout),
             ledger.lessons,
-            ledger
-                .items
-                .iter()
-                .map(|i| (&i.title, &i.why))
-                .collect::<Vec<_>>()
         );
         assert!(
             !ledger.lessons.is_empty(),

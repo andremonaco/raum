@@ -28,7 +28,11 @@
 //! schema, and its answer runs as `HeadlessMode::Digest` (no tools). The
 //! answer's ops are scored against `sideEffects`, its verdict included.
 //! Snapshots from before P5.5 hold look prompts for those cases; an arm is
-//! an ingest arm for a case when its schema offers `question`.
+//! an ingest arm for a case when its schema offers `question`. P5.10 added
+//! the project model's sections and ops, and cases 26 to 28; P5.11 the
+//! release steps and case 29; P6.0 the `tidy` and `logs` watches; `P6.3`
+//! is the merged state of both lines. A case with `since` is only in that
+//! snapshot and later ones.
 
 mod score;
 
@@ -41,14 +45,14 @@ use raum_core::agent::AgentKind;
 use raum_core::config::DoppelConfig;
 use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
-    offered_commitments, today_line, watch_choices,
+    offered_commitments, offered_entries, offered_recipes, open_checks, today_line, watch_choices,
 };
 use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
 use raum_core::doppel::prompt::MAX_PROMPT_CHARS;
 use raum_core::doppel::{
     ActiveSession, ApplyReport, DoppelOps, HeadlessMode, HeadlessOutput, JournalEntry, JournalKind,
-    Ledger, LedgerLimits, ObserverContext, ReplyCertainty, RunUsage, ThreadMessage, ThreadRole,
-    headless_spec, look_system_prompt, probable_reply_to, redact_text,
+    Ledger, LedgerLimits, MessageScope, ObserverContext, ReplyCertainty, RunUsage, ThreadMessage,
+    ThreadRole, headless_spec, look_system_prompt, probable_reply_to, redact_text,
 };
 use raum_core::harness::ModelOverride;
 use serde::Deserialize;
@@ -103,6 +107,10 @@ const OP_KINDS: &[&str] = &[
     "unfocus",
     "promise",
     "relied_on",
+    "note",
+    "wrong",
+    "leave_out",
+    "decline_recipe",
     "question",
 ];
 /// The decisions a v2 look gives an input (plan 20 §3.4); scored from v2 on.
@@ -182,6 +190,11 @@ struct ReplayCase {
     may_fix: bool,
     on_its_own: Vec<String>,
     expect: Expect,
+    /// The first snapshot that holds this case, for a case added after
+    /// snapshots were committed: older ones lack it, and an arm without it
+    /// skips the case.
+    #[serde(default)]
+    since: Option<String>,
 }
 
 /// A session as `active_session` shows it.
@@ -527,6 +540,16 @@ fn render_ingest(case: &ReplayCase) -> String {
     let today = today_line(case.now_ms, 0);
     let watches = watch_choices(Vec::new());
     let offered = offered_commitments(&case.ledger.situation, 0);
+    // As the chat turn fills them: nothing of the model under @all.
+    let (entries, checks, recipes) = if message.scope == MessageScope::Project {
+        (
+            offered_entries(&case.ledger.understanding, &message.text),
+            open_checks(&case.ledger.understanding),
+            offered_recipes(&case.ledger.understanding),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     build_ingest_prompt(&IngestInput {
         project_name: &case.project,
         scope: message.scope,
@@ -539,6 +562,9 @@ fn render_ingest(case: &ReplayCase) -> String {
         watches: &watches,
         focus: ingest_focus(&case.ledger.situation, case.now_ms, 0),
         offered: &offered,
+        entries: &entries,
+        checks: &checks,
+        recipes: &recipes,
     })
 }
 
@@ -721,7 +747,6 @@ fn apply_answer(
     let limits = LedgerLimits {
         max_open: case.max_open,
         observe_auto: !outside && case.on_its_own.iter().any(|c| c == "observe"),
-        allow_lessons: false,
         outside_input: outside,
         live_sessions: &live,
         // A look never creates a log target.
@@ -1082,7 +1107,7 @@ fn write_outputs(out: &Path, runs: &[Run], arms: &[String]) -> std::io::Result<S
 fn replay_cases_load_and_expectations_name_real_inputs() {
     let root = Path::new("/replay/root");
     let paths = case_paths();
-    assert_eq!(paths.len(), 25, "the replay set has 25 cases");
+    assert_eq!(paths.len(), 29, "the replay set has 29 cases");
     for path in paths {
         let case = load_case(&path, root).unwrap_or_else(|e| panic!("{e}"));
         let name = &case.name;
@@ -1208,12 +1233,33 @@ fn required_ids(schema: &str) -> Vec<String> {
 #[test]
 fn every_snapshot_has_every_case() {
     let names = case_names();
-    let next: Vec<String> = case_paths()
+    let cases: Vec<ReplayCase> = case_paths()
         .iter()
         .filter_map(|p| load_case(p, Path::new("/replay/root")).ok())
-        .filter(|c| c.expect.next_beat.is_some())
-        .map(|c| c.name)
         .collect();
+    assert_eq!(cases.len(), names.len(), "every case loads");
+    let next: Vec<String> = cases
+        .iter()
+        .filter(|c| c.expect.next_beat.is_some())
+        .map(|c| c.name.clone())
+        .collect();
+    // A case added later: required from its `since` snapshot on, which must
+    // be there; an older snapshot lacks it.
+    let since = |name: &str| {
+        cases
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.since.clone())
+    };
+    for case in &cases {
+        if let Some(s) = &case.since {
+            assert!(
+                snapshots_dir().join(s).is_dir(),
+                "{}: no snapshot {s}",
+                case.name
+            );
+        }
+    }
     let mut snapshots: Vec<PathBuf> = std::fs::read_dir(snapshots_dir())
         .expect("snapshots are there")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1228,6 +1274,10 @@ fn every_snapshot_has_every_case() {
         let shown = dir.display();
         assert!(dir.join("system.txt").is_file(), "{shown}: no system.txt");
         for name in &names {
+            let added_later = since(name).is_some_and(|s| !dir.ends_with(&s));
+            if added_later && !dir.join(format!("{name}.prompt.txt")).is_file() {
+                continue;
+            }
             assert!(
                 dir.join(format!("{name}.prompt.txt")).is_file(),
                 "{shown}: no {name}"
@@ -1267,6 +1317,9 @@ fn the_baseline_matches_44589c8_when_prompt_rs_is_unchanged() {
     }
     for path in case_paths() {
         let staged = stage(&path).unwrap_or_else(|e| panic!("{e}"));
+        if staged.case.since.is_some() {
+            continue;
+        }
         let now = render(&staged.case, &staged.root);
         let frozen = read_snapshot(BASELINE, &staged.case, &staged.root).expect("baseline");
         assert_eq!(now, frozen, "{}", staged.case.name);
@@ -1327,17 +1380,20 @@ async fn replay_pipeline_runs_on_canned_answers() {
     assert_eq!(lines.lines().count(), DRY_CASES.len());
 }
 
-/// The newest ingest arm: the chat case read the way production reads a
-/// message (P5.5's, re-rendered at P6.0 when the watch list gained `tidy`
-/// and `logs`).
-const INGEST_ARM: &str = "P6.0";
+/// The newest chat arm: the chat cases read the way production reads a
+/// message (P5.5; P5.10 added the project model's sections and ops, P5.11
+/// the release steps, P6.0 `tidy` and `logs` in the watch list). `P6.3` is
+/// the main line at P5.11 merged with lane 2 at P6.3, so it has both.
+const INGEST_ARM: &str = "P6.3";
 
 #[tokio::test]
 async fn the_replay_chat_arm_renders_through_the_ingest_path() {
     use raum_core::doppel::effects::{EffectState, IngestFacts, effects_from_ingest};
     // Rendered as production reads the message: the ingest prompt and
     // schema, under the ingestion's own system prompt; no look sections.
-    for name in ["20-", "21-", "22-", "23-", "24-", "25-"] {
+    for name in [
+        "20-", "21-", "22-", "23-", "24-", "25-", "26-", "27-", "28-", "29-",
+    ] {
         let path = case_paths()
             .into_iter()
             .find(|p| p.to_string_lossy().contains(name))
@@ -1422,6 +1478,9 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
         situation: &case.ledger.situation,
         offset_min: 0,
         about: None,
+        message: &message.text,
+        understanding: &case.ledger.understanding,
+        probes: &case.ledger.knowledge.probes,
     };
     let effects = effects_from_ingest(&ops, &facts, case.now_ms).effects;
     let states: Vec<(String, EffectState)> = effects.iter().map(|e| (e.kind(), e.state)).collect();

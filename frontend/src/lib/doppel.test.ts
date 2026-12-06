@@ -93,6 +93,23 @@ import {
   doppelSituationAnswer,
   doppelSituationForget,
   doppelWorkStateLabel,
+  type DoppelEffect,
+  type DoppelMessage,
+  confirmDoppelEffect,
+  doppelDestination,
+  doppelMessageActions,
+  loadDoppelThreadPage,
+  retryDoppelMessage,
+  undoDoppelEffect,
+  type DoppelDuty,
+  DOPPEL_BUDGET_WAIT,
+  doppelBriefingQuiet,
+  doppelDutyLine,
+  doppelDutySettle,
+  doppelOwedGroups,
+  doppelWeekLine,
+  doppelWeekTotalLine,
+  fetchDoppelWeek,
 } from "./doppel";
 import {
   NOW,
@@ -100,6 +117,7 @@ import {
   doppelHydrationFixture as hydration,
   doppelItem as item,
   doppelViewFixture as view,
+  doppelWeekFixture as week,
 } from "./doppel.testkit";
 
 const spawns = (): { detail: Record<string, unknown>[]; stop: () => void } => {
@@ -127,6 +145,172 @@ describe("doppelLaunchPrompt", () => {
   it("falls back to the title when there is no prompt", () => {
     expect(doppelLaunchPrompt(item({ prompt: "  ", why: "" }))).toBe(
       "(doppel:ab12cd)\n\nCover the retry path with a test",
+    );
+  });
+
+  it("doppelLaunchPrompt: carries the developer's correction", () => {
+    const prompt = doppelLaunchPrompt(
+      item({ correction: "The retry path is in src/backoff.rs, not src/retry.rs." }),
+    );
+    expect(
+      prompt.endsWith(
+        "Context: The agent said it did not run the e2e suite.\n\nThe developer added: The retry path is in src/backoff.rs, not src/retry.rs.",
+      ),
+    ).toBe(true);
+    expect(doppelLaunchPrompt(item({ correction: "  " }))).not.toContain("The developer added");
+  });
+});
+
+const effect = (over: Partial<DoppelEffect> = {}): DoppelEffect => ({
+  id: 1,
+  messageSeq: 10,
+  ord: 0,
+  kind: "task",
+  state: "applied",
+  receiptSeq: 11,
+  itemId: null,
+  line: "Added a card: Cover the retry path",
+  choices: [],
+  undoLabel: "Undo: remove the card",
+  outcome: null,
+  ...over,
+});
+
+const PROJECTS = [
+  { slug: "shop", name: "Shop" },
+  { slug: "api", name: "Acme API" },
+];
+
+describe("doppelDestination", () => {
+  it("doppelDestination: a reply's project wins over a mention", () => {
+    expect(
+      doppelDestination({
+        text: "@api not this one",
+        reply: { slug: "shop" },
+        active: "api",
+        projects: PROJECTS,
+      }),
+    ).toEqual({ slug: "shop", scope: "project" });
+  });
+
+  it("doppelDestination: only a leading @ names a project; a pasted one does not", () => {
+    const to = (text: string) => doppelDestination({ text, active: "shop", projects: PROJECTS });
+    expect(to("@api is CI red?")).toEqual({ slug: "api", scope: "project" });
+    expect(to("  @acme-api is CI red?")).toEqual({ slug: "api", scope: "project" });
+    expect(to("@api")).toEqual({ slug: "api", scope: "project" });
+    // Later in the text, pasted or typed: the active project.
+    expect(to("the log says @api failed")).toEqual({ slug: "shop", scope: "project" });
+    expect(to("see @all of it")).toEqual({ slug: "shop", scope: "project" });
+    // Not a whole name, or no project of that name.
+    expect(to("@apis are slow")).toEqual({ slug: "shop", scope: "project" });
+    expect(to("@api.v2 is down")).toEqual({ slug: "shop", scope: "project" });
+  });
+
+  it("doppelDestination: @all sends to all projects", () => {
+    expect(
+      doppelDestination({ text: "@all stop flagging lint", active: "shop", projects: PROJECTS }),
+    ).toEqual({ slug: "shop", scope: "all" });
+    expect(
+      doppelDestination({ text: "@ALL\nno CI please", active: "api", projects: PROJECTS }),
+    ).toEqual({ slug: "api", scope: "all" });
+    // A reply goes to its project even then.
+    expect(
+      doppelDestination({
+        text: "@all yes",
+        reply: { slug: "api" },
+        active: "shop",
+        projects: PROJECTS,
+      }),
+    ).toEqual({ slug: "api", scope: "project" });
+  });
+});
+
+describe("doppelMessageActions", () => {
+  const msg = (over: Partial<DoppelMessage>): DoppelMessage => ({
+    seq: 11,
+    atMs: NOW,
+    role: "doppel",
+    text: "Added a card: Cover the retry path",
+    ...over,
+  });
+  it("doppelMessageActions: reply on doppel rows, one undo per undoable effect, send again on failed messages", () => {
+    const ids = (m: DoppelMessage, effects: DoppelEffect[] = []) =>
+      doppelMessageActions(m, effects, { project: "shop" }).map((a) => [a.id, a.label]);
+    // A receipt reporting two changes: one Undo each, while each can be
+    // undone; not for another row's effect, a waiting one or one undone.
+    const effects = [
+      effect({ id: 1, undoLabel: "Undo: remove the card" }),
+      effect({ id: 2, ord: 1, kind: "instruction", undoLabel: "Undo: forget this instruction" }),
+      effect({ id: 3, receiptSeq: 12, undoLabel: "Undo: elsewhere" }),
+      effect({
+        id: 4,
+        state: "awaiting",
+        undoLabel: null,
+        choices: [{ choice: "accept", label: "Stop watching" }],
+      }),
+      effect({ id: 5, state: "undone", undoLabel: "Undo: again" }),
+      effect({ id: 6, undoLabel: null }),
+    ];
+    expect(ids(msg({}), effects)).toEqual([
+      ["reply", "Reply"],
+      ["undo", "Undo: remove the card"],
+      ["undo", "Undo: forget this instruction"],
+    ]);
+    expect(doppelMessageActions(msg({}), effects, { project: "shop" })[1]!.effect?.id).toBe(1);
+    // An event about a card can be answered; one about nothing cannot.
+    expect(ids(msg({ role: "event", itemId: "ab12cd" }))).toEqual([["reply", "Reply"]]);
+    expect(ids(msg({ role: "event" }))).toEqual([]);
+    // The user's own message: Send again only when doppel could not read it.
+    expect(ids(msg({ role: "user", ingest: "failed" }))).toEqual([["send_again", "Send again"]]);
+    for (const ingest of ["pending", "answering", "done", undefined] as const) {
+      expect(ids(msg({ role: "user", ingest }))).toEqual([]);
+    }
+  });
+});
+
+describe("chat commands", () => {
+  it("confirm, undo, page and send again call the backend and say why not", async () => {
+    invoke.mockResolvedValueOnce(effect({ state: "applied", outcome: "Saved." }));
+    expect(await confirmDoppelEffect("p", 4, "accept_all")).toEqual({
+      effect: effect({ state: "applied", outcome: "Saved." }),
+    });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_effect_confirm", {
+      projectSlug: "p",
+      effectId: 4,
+      choice: "accept_all",
+    });
+    invoke.mockRejectedValueOnce("That question was answered already.");
+    expect(await confirmDoppelEffect("p", 4, "decline")).toEqual({
+      error: "That question was answered already.",
+    });
+
+    invoke.mockResolvedValueOnce(effect({ state: "undone", undoLabel: null }));
+    expect(await undoDoppelEffect("p", 1)).toEqual({
+      effect: effect({ state: "undone", undoLabel: null }),
+    });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_effect_undo", {
+      projectSlug: "p",
+      effectId: 1,
+    });
+    invoke.mockRejectedValueOnce("It changed since; nothing was undone.");
+    expect(await undoDoppelEffect("p", 1)).toEqual({
+      error: "It changed since; nothing was undone.",
+    });
+
+    const page = { messages: [], effects: [], atStart: true };
+    invoke.mockResolvedValueOnce(page);
+    expect(await loadDoppelThreadPage("p", 30)).toEqual(page);
+    expect(invoke).toHaveBeenLastCalledWith("doppel_thread_page", {
+      projectSlug: "p",
+      beforeSeq: 30,
+      limit: 40,
+    });
+
+    expect(await retryDoppelMessage("p", 9)).toBeNull();
+    expect(invoke).toHaveBeenLastCalledWith("doppel_message_retry", { projectSlug: "p", seq: 9 });
+    invoke.mockRejectedValueOnce("Only a message doppel could not read can be sent again.");
+    expect(await retryDoppelMessage("p", 9)).toBe(
+      "Only a message doppel could not read can be sent again.",
     );
   });
 });
@@ -270,18 +454,40 @@ describe("backend skips", () => {
     expect(await runDoppelNow("p")).toBe("already_running");
     expect(await runDoppelNow("p")).toBeNull();
     invoke.mockRejectedValueOnce("daily_cap");
-    expect(await sendToDoppel("p", "hi")).toBe("daily_cap");
+    expect(await sendToDoppel({ slug: "p", scope: "project", text: "hi" })).toEqual({
+      skip: "daily_cap",
+    });
     expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
       projectSlug: "p",
       text: "hi",
+      scope: "project",
       replyTo: null,
     });
     invoke.mockRejectedValueOnce("not_saved");
-    expect(await sendToDoppel("p", "yes", 7)).toBe("not_saved");
+    expect(
+      await sendToDoppel({ slug: "p", scope: "project", text: "yes", replyTo: { seq: 7 } }),
+    ).toEqual({ skip: "not_saved" });
     expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
       projectSlug: "p",
       text: "yes",
-      replyTo: 7,
+      scope: "project",
+      replyTo: { seq: 7 },
+    });
+    // Stored: its seq, at once.
+    invoke.mockResolvedValueOnce({ seq: 12 });
+    expect(
+      await sendToDoppel({
+        slug: "p",
+        scope: "all",
+        text: "@all stop",
+        replyTo: { itemId: "ab12cd" },
+      }),
+    ).toEqual({ seq: 12 });
+    expect(invoke).toHaveBeenLastCalledWith("doppel_send", {
+      projectSlug: "p",
+      text: "@all stop",
+      scope: "all",
+      replyTo: { itemId: "ab12cd" },
     });
     expect(doppelSkipLabel("not_saved")).toBe(
       "your message could not be saved, so nothing was sent",
@@ -329,7 +535,7 @@ describe("presence and status", () => {
     );
     expect(busy(activity("scouting", { detail: "tokio" }))).toBe("researching tokio…");
     expect(busy(activity("starting_fix", { itemId: "ab12cd" }))).toBe("starting a fix…");
-    expect(busy(activity("reflecting"))).toBe("thinking over how its reports landed…");
+    expect(busy(activity("reflecting"))).toBe("thinking over what it learned…");
     expect(busy(activity("probing"))).toBe("running health checks…");
     expect(busy(activity("probing", { detail: "fly status" }))).toBe("running fly status…");
     expect(busy(activity("merging", { detail: "#123" }))).toBe("merging dependency update #123…");
@@ -1292,6 +1498,7 @@ const brief = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   merged: [],
   checked: watches("p", "pull_requests", "ci", "issues"),
   blind: [],
+  duties: [],
   ...over,
 });
 /** The same watches, in one project. */
@@ -1358,6 +1565,8 @@ describe("while you were away", () => {
       away: "3h",
       handled: "Handled 2",
       needs: "1 new needs you",
+      followed: null,
+      byProject: [],
       // A watch it could not read is not counted as checked.
       checked: "Checked pull requests and issues",
       blind: "Could not see CI and audits",
@@ -1577,6 +1786,48 @@ describe("the conversation", () => {
     expect(t.map((e) => e.kind)).toEqual(["message", "message", "card", "closed", "message"]);
     // Cards are doppel speaking; a closed item is a note between the bubbles.
     expect(t.map(doppelEntrySide)).toEqual(["user", "doppel", "doppel", "event", "doppel"]);
+  });
+
+  it("doppelTimeline: older pages merge in order without duplicates", () => {
+    const v = view({
+      thread: [
+        { seq: 41, atMs: NOW - 2000, role: "user", text: "stop flagging lint" },
+        { seq: 42, atMs: NOW - 1000, role: "doppel", text: "Noted for p: Stop flagging lint" },
+      ],
+      effects: [effect({ id: 9, messageSeq: 41, receiptSeq: 42, kind: "instruction" })],
+    });
+    const older = {
+      p: [
+        // The second page loaded: older still.
+        {
+          messages: [{ seq: 2, atMs: NOW - 9000, role: "user" as const, text: "hi" }],
+          effects: [],
+          atStart: true,
+        },
+        {
+          messages: [
+            { seq: 3, atMs: NOW - 8000, role: "user" as const, text: "add a card" },
+            { seq: 4, atMs: NOW - 7000, role: "doppel" as const, text: "Added a card: X" },
+            // Also in the view, which is newer: the view's copy is shown.
+            { seq: 41, atMs: NOW - 2000, role: "user" as const, text: "old copy" },
+          ],
+          effects: [
+            effect({ id: 5, messageSeq: 3, receiptSeq: 4 }),
+            effect({ id: 9, messageSeq: 41, receiptSeq: 42, state: "awaiting" }),
+          ],
+          atStart: false,
+        },
+      ],
+    };
+    const t = doppelTimeline([v], older);
+    expect(t.map((e) => e.key)).toEqual(["p:m:2", "p:m:3", "p:m:4", "p:m:41", "p:m:42"]);
+    const rows = t.flatMap((e) => (e.kind === "message" ? [e] : []));
+    expect(rows[3]!.message.text).toBe("stop flagging lint");
+    // Effects hang on the row that reports them, once.
+    expect(rows.map((r) => r.effects.map((e) => e.id))).toEqual([[], [], [5], [], [9]]);
+    expect(rows[4]!.effects[0]!.state).toBe("applied");
+    // Another project's pages stay with it.
+    expect(doppelTimeline([v], { q: older.p }).length).toBe(2);
   });
 
   it("keeps the thread's order among messages sent at the same moment", () => {
@@ -1826,5 +2077,339 @@ describe("where a project stands", () => {
     await expect(doppelSituationAnswer("p", "q1", false)).rejects.toBe(
       "That question was already answered.",
     );
+  });
+});
+
+describe("duties (plan 40)", () => {
+  const duty = (over: Partial<DoppelDuty> = {}): DoppelDuty => ({
+    id: "d1",
+    kind: "verify",
+    state: "open",
+    nextActor: "doppel",
+    title: "cargo test on main",
+    result: null,
+    dueMs: null,
+    retryAtMs: null,
+    itemId: null,
+    createdAtMs: NOW - 3 * 3600_000,
+    updatedAtMs: NOW - 3600_000,
+    closedAtMs: null,
+    link: null,
+    checkedAtMs: NOW - 4 * 60_000,
+    actions: ["done", "drop"],
+    standing: false,
+    coveredBy: null,
+    ...over,
+  });
+  const failing = (over: Partial<DoppelDuty> = {}) =>
+    duty({
+      id: "c1",
+      kind: "condition",
+      title: "CI build is failing on main",
+      actions: [],
+      standing: true,
+      ...over,
+    });
+
+  it("doppelReceipt never says All clear while a standing duty is open", () => {
+    const checked = { checkedAtMs: { ci: NOW - 60_000 } };
+    expect(doppelReceipt([view(checked)], NOW).line).toMatch(/^All clear/);
+    const one = doppelReceipt([view({ ...checked, duties: [failing()] })], NOW);
+    expect(one.line).toBe("Not all clear · CI build is failing on main since 3h, checked 4m ago");
+    // Covered by a fix: named by the fix, and it still counts.
+    const fix = duty({ id: "f1", kind: "fix", title: "Fix: CI build", nextActor: "agent" });
+    const covered = doppelReceipt(
+      [view({ ...checked, duties: [failing({ coveredBy: "f1" }), fix] })],
+      NOW,
+    );
+    expect(covered.line).toBe("Not all clear · Fix: CI build since 3h, checked 4m ago");
+    // Nothing checked yet is still not all clear.
+    expect(doppelReceipt([view({ duties: [failing()] })], NOW).line).toMatch(/^Not all clear/);
+    const two = doppelReceipt(
+      [
+        view({ ...checked, duties: [failing()] }),
+        view({ ...checked, projectSlug: "q", duties: [failing({ id: "c2" })] }),
+      ],
+      NOW,
+    );
+    expect(two.line).toBe("Not all clear · 2 failures open");
+    // A failure that is no longer live does not count.
+    expect(
+      doppelReceipt([view({ ...checked, duties: [failing({ state: "done" })] })], NOW).line,
+    ).toMatch(/^All clear/);
+  });
+
+  it("statusLine names the one open failure", () => {
+    expect(doppelStatusLine(view({ duties: [failing()] }))).toBe("CI build is failing on main");
+    expect(doppelStatusLine(view({ items: [item()], duties: [failing()] }))).toBe(
+      "CI build is failing on main",
+    );
+    expect(
+      doppelStatusLine(view({ duties: [failing(), failing({ id: "c2", title: "Audit" })] })),
+    ).toBe("2 failing");
+    // A duty that is not a failure says nothing here.
+    expect(doppelStatusLine(view({ duties: [duty()] }))).toBe("all quiet");
+    // New things still lead.
+    expect(doppelStatusLine(view({ unseen: 2, duties: [failing()] }))).toBe("2 new");
+  });
+
+  it("doppelArrivals toasts a duty message only when urgent", () => {
+    const before = doppelSnapshot(view());
+    const at = (seq: number, over: Partial<DoppelMessage>): DoppelMessage => ({
+      seq,
+      atMs: NOW,
+      role: "doppel",
+      text: "x",
+      ...over,
+    });
+    const after = view({
+      thread: [
+        at(1, { role: "user", text: "how is it going?" }),
+        at(2, { dutyId: "d1", text: "cargo test was not run on main." }),
+        at(3, { dutyId: "d2", urgent: true, text: "The release is due in an hour." }),
+        at(4, { dutyId: "d3", itemId: "ab12cd", text: "The fix is merged." }),
+      ],
+    });
+    expect(doppelArrivals(before, after).messages.map((m) => m.seq)).toEqual([3]);
+  });
+
+  it("doppelMessageActions offers a duty's actions only", () => {
+    const m: DoppelMessage = { seq: 5, atMs: NOW, role: "doppel", text: "x", dutyId: "d1" };
+    const ids = (duties: DoppelDuty[]) =>
+      doppelMessageActions(m, [], { project: "p", duties }).map((a) => `${a.id}:${a.label}`);
+    expect(ids([duty()])).toEqual([
+      "reply:Reply",
+      "already_done:Already done",
+      "not_needed:Not needed",
+    ]);
+    // A publish duty has none: its message is a question with buttons.
+    expect(ids([duty({ kind: "publish", actions: [] })])).toEqual(["reply:Reply"]);
+    // Settled, or gone: nothing to settle.
+    expect(ids([duty({ state: "done", actions: [] })])).toEqual(["reply:Reply"]);
+    expect(ids([])).toEqual(["reply:Reply"]);
+    // Another message never gets a duty's actions.
+    const other: DoppelMessage = { seq: 6, atMs: NOW, role: "doppel", text: "y" };
+    expect(doppelMessageActions(other, [], { project: "p", duties: [duty()] })).toHaveLength(1);
+    const done = doppelMessageActions(m, [], { project: "p", duties: [duty()] })[1]!;
+    expect(done.duty?.id).toBe("d1");
+  });
+
+  it("doppelBriefingLines puts each result under its project", () => {
+    const b = brief({
+      duties: [
+        {
+          projectSlug: "p",
+          id: "d1",
+          kind: "verify",
+          state: "done",
+          title: "cargo test on main",
+          result: "CI ran it and passed.",
+          sinceMs: NOW - 5 * 3600_000,
+          standing: false,
+        },
+        {
+          projectSlug: "p",
+          id: "c1",
+          kind: "condition",
+          state: "open",
+          title: "CI build is failing on main",
+          result: null,
+          sinceMs: NOW - 2 * 3600_000,
+          standing: true,
+        },
+        {
+          projectSlug: "q",
+          id: "d2",
+          kind: "decision",
+          state: "blocked",
+          title: "Retry storm in the worker",
+          result: "Fix it or close it?",
+          sinceMs: NOW - 3600_000,
+          standing: false,
+        },
+      ],
+    });
+    const lines = doppelBriefingLines(b);
+    expect(lines.byProject).toEqual([
+      {
+        projectSlug: "p",
+        lines: [
+          "cargo test on main: CI ran it and passed.",
+          "CI build is failing on main, since 2h",
+        ],
+      },
+      { projectSlug: "q", lines: ["Retry storm in the worker: Fix it or close it?"] },
+    ]);
+    expect(lines.followed).toBe("1 settled · 1 waits on you · 1 still failing");
+    expect(lines.quiet).toBeNull();
+    expect(doppelBriefingQuiet(b)).toBe(false);
+    expect(doppelBriefingQuiet(brief())).toBe(true);
+    expect(doppelBriefingSummary(b)).toContain("1 settled · 1 waits on you · 1 still failing");
+  });
+
+  it("doppelDutyLine shows a deferral and its retry time", () => {
+    const at = new Date(NOW);
+    at.setHours(16, 30, 0, 0);
+    const today = at.getTime();
+    const noon = new Date(NOW);
+    noon.setHours(12, 0, 0, 0);
+    const now = noon.getTime();
+    expect(doppelDutyLine(duty({ result: DOPPEL_BUDGET_WAIT, retryAtMs: today }), now)).toBe(
+      "cargo test on main — waiting for the budget until 16:30",
+    );
+    expect(doppelDutyLine(duty({ retryAtMs: today }), now)).toBe(
+      "cargo test on main — doppel is following it · next try 16:30",
+    );
+    expect(doppelDutyLine(duty({ retryAtMs: now - 60_000 }), now)).toBe(
+      "cargo test on main — doppel is following it",
+    );
+    const tomorrow = today + 86_400_000;
+    expect(doppelDutyLine(duty({ nextActor: "developer", dueMs: tomorrow }), now)).toBe(
+      "cargo test on main — waiting on you · due tomorrow 16:30",
+    );
+    expect(
+      doppelDutyLine(duty({ nextActor: "developer", result: "No CI workflow runs it." }), now),
+    ).toBe("cargo test on main — No CI workflow runs it.");
+    expect(doppelDutyLine(duty({ nextActor: "agent" }), now)).toBe(
+      "cargo test on main — an agent is on it",
+    );
+    expect(doppelDutyLine(duty({ nextActor: "outside" }), now)).toBe(
+      "cargo test on main — waiting on CI",
+    );
+    expect(doppelDutyLine(duty({ kind: "fix", nextActor: "outside" }), now)).toBe(
+      "cargo test on main — waiting on others",
+    );
+    expect(
+      doppelDutyLine(failing({ createdAtMs: now - 3 * 3600_000, checkedAtMs: now - 240_000 }), now),
+    ).toBe("CI build is failing on main — since 3h · checked 4m ago");
+    expect(
+      doppelDutyLine(duty({ state: "done", result: "You marked it done.", dueMs: tomorrow }), now),
+    ).toBe("cargo test on main — You marked it done.");
+  });
+
+  it("doppelOwedGroups orders the groups", () => {
+    const groups = doppelOwedGroups({
+      owed: [
+        duty({ id: "a", nextActor: "outside" }),
+        duty({ id: "b", nextActor: "agent" }),
+        duty({ id: "c", nextActor: "doppel" }),
+        duty({ id: "d", nextActor: "developer" }),
+      ],
+      settled: [duty({ id: "e", state: "done" })],
+    });
+    expect(groups.map((g) => `${g.heading}:${g.duties.map((d) => d.id).join("")}`)).toEqual([
+      "Waiting on you:d",
+      "doppel is following:c",
+      "An agent is on it:b",
+      "Waiting on others:a",
+      "Settled this week:e",
+    ]);
+    expect(doppelOwedGroups({ owed: [duty({ nextActor: "agent" })], settled: [] })).toHaveLength(1);
+    expect(doppelOwedGroups({ owed: [], settled: [] })).toEqual([]);
+  });
+
+  it("doppelDutySettle sends the action and rejects with the reason", async () => {
+    invoke.mockResolvedValueOnce(null);
+    await doppelDutySettle("p", "d1", "drop");
+    expect(invoke).toHaveBeenLastCalledWith("doppel_duty_settle", {
+      projectSlug: "p",
+      dutyId: "d1",
+      how: "drop",
+    });
+    invoke.mockRejectedValueOnce("doppel no longer has that.");
+    await expect(doppelDutySettle("p", "d1", "done")).rejects.toBe("doppel no longer has that.");
+  });
+});
+
+describe("the last 7 days (plan 20)", () => {
+  /** Wednesday 2 Dec 2026, midnight UTC. */
+  const WEDNESDAY = Date.UTC(2026, 11, 2);
+
+  it("doppelWeekLine says cost, estimate, looks and what came of them", () => {
+    const w = week({
+      costMicros: 1_240_000,
+      estimatedMicros: 300_000,
+      looks: 61,
+      emptyLooks: 48,
+      cards: 4,
+      acted: 2,
+      turnedDown: 1,
+      investigations: 1,
+      fixesStarted: 1,
+      prsMerged: 1,
+    });
+    expect(doppelWeekLine(w)).toBe(
+      "Last 7 days: $1.24 (about $0.30 of it estimated) · 61 looks, 48 found nothing · " +
+        "4 cards: 2 acted on, 1 turned down · 1 investigation · 1 fix started, 1 merged",
+    );
+    // Everything estimated, a run that could not be priced, plurals.
+    expect(
+      doppelWeekLine(
+        week({
+          costMicros: 500_000,
+          estimatedMicros: 500_000,
+          unpricedRuns: 2,
+          looks: 1,
+          cards: 2,
+          wrong: 1,
+          investigations: 2,
+          fixesStarted: 2,
+        }),
+      ),
+    ).toBe(
+      "Last 7 days: $0.50 (estimated, 2 runs not priced) · 1 look · 2 cards: 1 marked wrong · " +
+        "2 investigations · 2 fixes started",
+    );
+  });
+
+  it("doppelWeekLine leaves out parts that are zero but keeps looks", () => {
+    expect(doppelWeekLine(week({ costMicros: 20_000, investigations: 1 }))).toBe(
+      "Last 7 days: $0.02 · 0 looks · 1 investigation",
+    );
+    // How cards were taken without a card added in those days; a merge alone.
+    expect(doppelWeekLine(week({ costMicros: 10_000, looks: 3, acted: 1, prsMerged: 1 }))).toBe(
+      "Last 7 days: $0.01 · 3 looks · 1 acted on · 1 fix merged",
+    );
+  });
+
+  it("doppelWeekLine says Since <day> when fewer than 7 days are known", () => {
+    expect(
+      doppelWeekLine(week({ sinceMs: WEDNESDAY, days: 3, costMicros: 90_000, looks: 5 })),
+    ).toBe("Since Wednesday: $0.09 · 5 looks");
+    expect(
+      doppelWeekLine(week({ sinceMs: WEDNESDAY, days: 1, costMicros: 90_000, looks: 5 })),
+    ).toBe("Today: $0.09 · 5 looks");
+  });
+
+  it("doppelWeekLine says cost not reported when nothing was priced", () => {
+    expect(doppelWeekLine(week({ unpricedRuns: 4, looks: 4, emptyLooks: 4 }))).toBe(
+      "Last 7 days: cost not reported · 4 looks, 4 found nothing",
+    );
+  });
+
+  it("doppelWeekLine says nothing ran", () => {
+    expect(doppelWeekLine(week())).toBe("Nothing ran in the last 7 days.");
+    // A tally that knows no day: nothing ran, whatever else is counted.
+    expect(doppelWeekLine(week({ days: 0, acted: 2 }))).toBe("Nothing ran in the last 7 days.");
+    expect(doppelWeekTotalLine(week({ days: 0 }))).toBe("Nothing ran in the last 7 days.");
+  });
+
+  it("doppelWeekTotalLine says what all projects cost and how their cards were taken", () => {
+    expect(
+      doppelWeekTotalLine(week({ costMicros: 3_100_000, looks: 90, cards: 9, acted: 5 })),
+    ).toBe("Last 7 days, all projects: $3.10 · 9 cards: 5 acted on");
+    expect(
+      doppelWeekTotalLine(week({ sinceMs: WEDNESDAY, days: 2, unpricedRuns: 1, looks: 1 })),
+    ).toBe("Since Wednesday, all projects: cost not reported");
+  });
+
+  it("fetchDoppelWeek asks for one project or all, and is null when it cannot be read", async () => {
+    invoke.mockImplementation(async () => week({ looks: 2 }));
+    expect((await fetchDoppelWeek("p"))?.looks).toBe(2);
+    expect(invoke).toHaveBeenLastCalledWith("doppel_week", { projectSlug: "p" });
+    await fetchDoppelWeek(null);
+    expect(invoke).toHaveBeenLastCalledWith("doppel_week", { projectSlug: null });
+    invoke.mockRejectedValueOnce("no service");
+    expect(await fetchDoppelWeek("p")).toBeNull();
   });
 });

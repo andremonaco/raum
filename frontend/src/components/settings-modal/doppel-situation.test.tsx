@@ -64,7 +64,14 @@ const situation = (over: Partial<DoppelSituation> = {}): DoppelSituation => ({
   blind: {},
   ...over,
 });
-const picture = (s: DoppelSituation): DoppelProjectPicture => ({ projectSlug: "p", situation: s });
+const picture = (s: DoppelSituation): DoppelProjectPicture => ({
+  projectSlug: "p",
+  owed: [],
+  settled: [],
+  checkedAtMs: {},
+  blind: {},
+  situation: s,
+});
 
 /** The panel for project `p`, reading `s` as its picture. */
 async function panel(s: DoppelSituation) {

@@ -113,7 +113,8 @@ fn log_windows_and_signatures_load_trim_and_move_with_a_readded_project() {
 
 #[test]
 fn an_old_database_upgrades_with_the_new_tables() {
-    for version in [5, 6] {
+    // 7 is the episodes table (the main line's); the log tables are 8.
+    for version in [5, 6, 7] {
         let dir = tempfile::tempdir().unwrap();
         {
             let conn = raw(dir.path());
@@ -140,6 +141,15 @@ fn an_old_database_upgrades_with_the_new_tables() {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(applied, i64::try_from(MIGRATIONS.len()).unwrap());
-        assert_eq!(MIGRATIONS.len(), 7);
+        assert_eq!(MIGRATIONS.len(), 8);
+        let tables: i64 = raw(dir.path())
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+                 AND name IN ('episodes', 'log_windows', 'log_signatures')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3, "{version}");
     }
 }

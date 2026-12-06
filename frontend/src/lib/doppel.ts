@@ -140,6 +140,11 @@ export interface DoppelItem {
   /** Why the look that raised this was started, when doppel picked the work
    *  on its own: what the card's "Why this?" shows. */
   because?: string;
+  /** What the developer said is wrong with it, from a reply: an agent
+   *  started on it is told. */
+  correction?: string;
+  /** The chat message the developer asked for it in. */
+  requestedSeq?: number;
 }
 
 /** Mirror of `raum_core::doppel::FixPr`. */
@@ -264,6 +269,69 @@ export interface DoppelMessage {
   replyCertainty?: "explicit" | "probable";
   /** The run that posted it. */
   runId?: string;
+  /** A message the user wrote to every project. Absent: one project. */
+  scope?: DoppelScope;
+  /** How far doppel got reading the user's message for changes; absent on
+   *  doppel's own rows and on messages from before. */
+  ingest?: DoppelIngestState;
+  /** The duty a row is about (plan 40). */
+  dutyId?: string;
+  /** A row that interrupts (plan 40). */
+  urgent?: boolean;
+}
+
+/** Who a message to doppel is for. */
+export type DoppelScope = "project" | "all";
+
+/** `pending`: stored, not read yet; `answering`: its changes are saved and
+ *  the answer is being written; `failed`: it could not be read. */
+export type DoppelIngestState = "pending" | "answering" | "done" | "failed";
+
+/** What became of one change a message asked for. */
+export type DoppelEffectState =
+  | "applied"
+  | "awaiting"
+  | "declined"
+  | "refused"
+  | "undone"
+  | "failed"
+  | "recorded";
+
+/** One answer under a question about a change. */
+export interface DoppelEffectChoice {
+  choice: "accept" | "accept_all" | "decline";
+  label: string;
+}
+
+/** One change a message asked for, as the backend words it: the UI shows
+ *  `line`, `choices`, `outcome` and `undoLabel` and never branches on
+ *  `kind`. */
+export interface DoppelEffect {
+  id: number;
+  /** The user's message it came from. */
+  messageSeq: number;
+  ord: number;
+  /** `instruction`, `task`, `note`, … */
+  kind: string;
+  state: DoppelEffectState;
+  /** The row that reports it: the receipt, or the question it waits under. */
+  receiptSeq?: number | null;
+  itemId?: string | null;
+  line: string;
+  /** Buttons while it waits for an answer. */
+  choices: DoppelEffectChoice[];
+  /** "Undo: remove the card", while it can be undone. */
+  undoLabel?: string | null;
+  /** The answer it got ("Saved."), once answered. */
+  outcome?: string | null;
+}
+
+/** Older messages of one project's chat, with their effects. */
+export interface DoppelThreadPage {
+  messages: DoppelMessage[];
+  effects: DoppelEffect[];
+  /** Nothing older is left. */
+  atStart: boolean;
 }
 
 export interface DoppelFact {
@@ -481,6 +549,13 @@ export interface DoppelView {
   situationQuestion?: DoppelSituationQuestion;
   /** doppel's one open question which read-only checks it may run. */
   checkQuestion?: DoppelCheckQuestion;
+  /** Release steps doppel saw, asking whether to check later releases
+   *  against them (Allow / Not this one). */
+  recipeQuestion?: DoppelRecipeQuestion;
+  /** What the shown messages changed, for their receipts and questions. */
+  effects: DoppelEffect[];
+  /** What doppel follows here, live (plan 40). */
+  duties: DoppelDuty[];
 }
 
 /** Where a custom source, or a project setting, was declared. */
@@ -613,6 +688,24 @@ export interface DoppelSituation {
   last?: DoppelSelection & { atMs: number };
 }
 
+/** Release steps doppel saw once and proposes to check later releases
+ *  against (plan 25 §3.18). The text is code-made. */
+export interface DoppelRecipeQuestion {
+  id: string;
+  text: string;
+  askedMs: number;
+}
+
+/** The user's Allow or Not this one under proposed release steps. Only a
+ *  click calls it. Rejects with why it could not be taken. */
+export async function doppelRecipeAnswer(
+  projectSlug: string,
+  recipeId: string,
+  allow: boolean,
+): Promise<void> {
+  await invoke("doppel_recipe_answer", { projectSlug, recipeId, allow });
+}
+
 /** doppel's one open question about a project (Yes or No in the chat). */
 export interface DoppelSituationQuestion {
   id: string;
@@ -623,11 +716,146 @@ export interface DoppelSituationQuestion {
 /** What doppel holds about one project, for its settings. */
 export interface DoppelProjectPicture {
   projectSlug: string;
+  /** Live, the user's first, then by date, then the oldest. */
+  owed: DoppelDuty[];
+  /** Settled in the last seven days, newest first. */
+  settled: DoppelDuty[];
+  checkedAtMs: Record<string, number>;
+  blind: Record<string, string>;
   situation: DoppelSituation;
 }
 
 export const doppelProjectPicture = (slug: string) =>
   invoke<DoppelProjectPicture>("doppel_project_picture", { projectSlug: slug });
+
+// ── What doppel owes (plan 40) ───────────────────────────────────────────
+
+/** `publish`: the learning plan's; `recipe`: plan 25's. An older or newer
+ *  kind the backend does not know arrives as `other`. */
+export type DoppelDutyKind =
+  | "verify"
+  | "condition"
+  | "fix"
+  | "decision"
+  | "publish"
+  | "recipe"
+  | "other";
+export type DoppelDutyState = "open" | "waiting" | "blocked" | "done" | "dropped";
+/** Who moves next. */
+export type DoppelActor = "doppel" | "developer" | "agent" | "outside";
+
+/** Mirror of `raum_core::doppel::duty::DutyView`: something doppel follows
+ *  until it is settled. */
+export interface DoppelDuty {
+  id: string;
+  kind: DoppelDutyKind;
+  state: DoppelDutyState;
+  nextActor: DoppelActor;
+  title: string;
+  result: string | null;
+  dueMs: number | null;
+  retryAtMs: number | null;
+  itemId: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  closedAtMs: number | null;
+  link: string | null;
+  checkedAtMs: number;
+  /** What the user may do about it: `done`, `drop`. */
+  actions: string[];
+  /** A failure still reported: while one is live, nothing is all clear. */
+  standing: boolean;
+  /** The live duty standing in for this one. */
+  coveredBy: string | null;
+}
+
+/** The result a step waiting for the budget leaves (`duty::spend_gate`, written by
+ * `duty::work::apply_deferral`). The same text as `raum_core::doppel::duty::work::BUDGET_WAIT`;
+ * a Rust test (`the_budget_wait_is_the_text_the_frontend_reads`) checks that they match. */
+export const DOPPEL_BUDGET_WAIT = "Waiting for the budget";
+
+export const doppelDutyLive = (d: Pick<DoppelDuty, "state">): boolean =>
+  d.state === "open" || d.state === "waiting" || d.state === "blocked";
+
+/** Failures still reported, each by the title of what stands in for it
+ *  (its cover, when it has a live one), with since when it fails and when
+ *  it was last checked. */
+function standingDuties(
+  duties: readonly DoppelDuty[] | undefined,
+): { title: string; sinceMs: number; checkedAtMs: number }[] {
+  const all = duties ?? [];
+  return all
+    .filter((d) => d.standing && doppelDutyLive(d))
+    .map((d) => {
+      const cover = d.coveredBy ? all.find((c) => c.id === d.coveredBy) : undefined;
+      return { title: cover?.title ?? d.title, sinceMs: d.createdAtMs, checkedAtMs: d.checkedAtMs };
+    });
+}
+
+/** "14:30" today, "tomorrow 09:00", else "2 Dec 14:30". */
+export function doppelWhen(atMs: number, now: number): string {
+  const time = doppelClock(atMs);
+  if (sameDay(atMs, now)) return time;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  if (sameDay(atMs, tomorrow.getTime())) return `tomorrow ${time}`;
+  return `${doppelDate(atMs, now)} ${time}`;
+}
+
+/** One duty in a line, as the project's settings list it. */
+export function doppelDutyLine(d: DoppelDuty, now: number): string {
+  const due = d.dueMs != null && doppelDutyLive(d) ? ` · due ${doppelWhen(d.dueMs, now)}` : "";
+  if (!doppelDutyLive(d)) {
+    return `${d.title} — ${d.result ?? (d.state === "done" ? "done" : "no longer needed")}`;
+  }
+  if (d.standing) {
+    return `${d.title} — since ${doppelAge(d.createdAtMs, now)} · checked ${doppelAge(d.checkedAtMs, now)} ago${due}`;
+  }
+  switch (d.nextActor) {
+    case "developer":
+      return `${d.title} — ${d.result ?? "waiting on you"}${due}`;
+    case "doppel": {
+      if (d.result === DOPPEL_BUDGET_WAIT) {
+        const until = d.retryAtMs != null ? ` until ${doppelWhen(d.retryAtMs, now)}` : "";
+        return `${d.title} — waiting for the budget${until}${due}`;
+      }
+      const next =
+        d.retryAtMs != null && d.retryAtMs > now
+          ? ` · next try ${doppelWhen(d.retryAtMs, now)}`
+          : "";
+      return `${d.title} — doppel is following it${next}${due}`;
+    }
+    case "agent":
+      return `${d.title} — an agent is on it${due}`;
+    case "outside":
+      return `${d.title} — ${d.kind === "verify" ? "waiting on CI" : "waiting on others"}${due}`;
+  }
+}
+
+/** What a project owes, in the groups its settings show, in this order;
+ *  empty groups left out. */
+export function doppelOwedGroups(
+  p: Pick<DoppelProjectPicture, "owed" | "settled">,
+): { heading: string; duties: DoppelDuty[] }[] {
+  const by = (actor: DoppelActor) => p.owed.filter((d) => d.nextActor === actor);
+  return [
+    { heading: "Waiting on you", duties: by("developer") },
+    { heading: "doppel is following", duties: by("doppel") },
+    { heading: "An agent is on it", duties: by("agent") },
+    { heading: "Waiting on others", duties: by("outside") },
+    { heading: "Settled this week", duties: p.settled },
+  ].filter((g) => g.duties.length > 0);
+}
+
+/** Already done (`done`) or Not needed (`drop`) on a duty. Rejects with the
+ *  backend's reason when the duty no longer offers it. */
+export async function doppelDutySettle(
+  slug: string,
+  id: string,
+  how: "done" | "drop",
+): Promise<void> {
+  await invoke("doppel_duty_settle", { projectSlug: slug, dutyId: id, how });
+}
 
 // ── How doppel understands a project (plan 25) ──────────────────────────
 
@@ -676,6 +904,8 @@ export interface DoppelStageView {
   now: string[];
   sights: DoppelSight[];
   gaps: string[];
+  /** Releases: the steps the owner approved, as code last saw them hold. */
+  recipe?: { learnedFrom: string; steps: string[] };
 }
 
 /** One check of doppel's question, built by code from the project's files. */
@@ -928,7 +1158,7 @@ const ACTIVITY_PHRASE: Record<DoppelActivityKind, string> = {
   looking: "checking",
   answering: "answering",
   studying: "studying the project",
-  reflecting: "thinking over how its reports landed",
+  reflecting: "thinking over what it learned",
   researching: "investigating",
   ideas: "looking for ideas",
   scouting: "researching dependencies",
@@ -1443,8 +1673,9 @@ export function doppelSnapshot(view: DoppelView): DoppelSnapshot {
 /** What arrived since `before`: new open cards that pass
  *  {@link doppelToastworthy}, doppel answering the user (a reply to something
  *  they wrote, or an investigation's report), and cards that were handled
- *  (closed as done since). Study summaries, learned notices and health-check
- *  requests only count as unseen. */
+ *  (closed as done since). A message about something doppel follows (a
+ *  duty) arrives only when it is urgent. Study summaries, learned notices
+ *  and health-check requests only count as unseen. */
 export function doppelArrivals(
   before: DoppelSnapshot,
   view: DoppelView,
@@ -1458,7 +1689,8 @@ export function doppelArrivals(
   const messages: DoppelMessage[] = [];
   let lastSpeaker: DoppelMessage["role"] | undefined;
   for (const m of view.thread) {
-    if (m.seq > before.seq && m.role === "doppel" && (m.itemId || lastSpeaker === "user")) {
+    const news = m.dutyId ? m.urgent === true : m.itemId || lastSpeaker === "user";
+    if (m.seq > before.seq && m.role === "doppel" && news) {
       messages.push(m);
     }
     if (m.role !== "event") lastSpeaker = m.role;
@@ -1580,20 +1812,187 @@ export async function runDoppelNow(
   }
 }
 
-/** Write to doppel. Resolves once it has answered (or could not). */
-/** Send the user's message. `replyTo`: the seq of the message they replied
- *  to from its menu. */
-export async function sendToDoppel(
-  slug: string,
-  text: string,
-  replyTo?: number,
-): Promise<DoppelRunSkip | null> {
+/** Send the user's message to `slug` (or, with scope `all`, to every
+ *  project, kept in `slug`'s chat). `replyTo`: the message or card they
+ *  answered from its menu. Resolves once the message is stored, with its
+ *  seq; what doppel made of it arrives with the next `doppel-changed`.
+ *  `skip`: it was not stored; `null`: there was nothing to send. */
+export async function sendToDoppel(args: {
+  slug: string;
+  scope: DoppelScope;
+  text: string;
+  replyTo?: { seq?: number; itemId?: string };
+}): Promise<{ seq: number } | { skip: DoppelRunSkip } | null> {
   try {
-    await invoke("doppel_send", { projectSlug: slug, text, replyTo: replyTo ?? null });
+    const sent = await invoke<{ seq: number } | null>("doppel_send", {
+      projectSlug: args.slug,
+      text: args.text,
+      scope: args.scope,
+      replyTo: args.replyTo ?? null,
+    });
+    return sent ?? null;
+  } catch (e) {
+    return { skip: asSkip(e) };
+  }
+}
+
+/** The plain sentence a chat command rejected with. */
+const sentence = (e: unknown, fallback: string): string =>
+  typeof e === "string" && e.trim() ? e : e instanceof Error && e.message ? e.message : fallback;
+
+/** An answer to a question about a change ("Stop watching", "Don't"). */
+export async function confirmDoppelEffect(
+  slug: string,
+  effectId: number,
+  choice: DoppelEffectChoice["choice"],
+): Promise<{ effect: DoppelEffect } | { error: string }> {
+  try {
+    const effect = await invoke<DoppelEffect>("doppel_effect_confirm", {
+      projectSlug: slug,
+      effectId,
+      choice,
+    });
+    return { effect };
+  } catch (e) {
+    return { error: sentence(e, "That answer could not be saved.") };
+  }
+}
+
+/** Undo in a receipt's ⋯ menu. */
+export async function undoDoppelEffect(
+  slug: string,
+  effectId: number,
+): Promise<{ effect: DoppelEffect } | { error: string }> {
+  try {
+    const effect = await invoke<DoppelEffect>("doppel_effect_undo", {
+      projectSlug: slug,
+      effectId,
+    });
+    return { effect };
+  } catch (e) {
+    return { error: sentence(e, "That could not be undone.") };
+  }
+}
+
+/** The page of `slug`'s chat before `beforeSeq`, oldest first. */
+export async function loadDoppelThreadPage(
+  slug: string,
+  beforeSeq: number,
+  limit = 40,
+): Promise<DoppelThreadPage | null> {
+  try {
+    return await invoke<DoppelThreadPage>("doppel_thread_page", {
+      projectSlug: slug,
+      beforeSeq,
+      limit,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Send again, on a message doppel could not read. Resolves with why not,
+ *  else `null`. */
+export async function retryDoppelMessage(slug: string, seq: number): Promise<string | null> {
+  try {
+    await invoke("doppel_message_retry", { projectSlug: slug, seq });
     return null;
   } catch (e) {
-    return asSkip(e);
+    return sentence(e, "It could not be sent again.");
   }
+}
+
+/** What a leading `@` names: a project by slug or by name written without
+ *  spaces. */
+export function doppelMentionedProject<P extends { slug: string; name: string }>(
+  token: string,
+  projects: readonly P[],
+): P | undefined {
+  const want = token.toLowerCase();
+  return projects.find(
+    (p) => p.slug.toLowerCase() === want || p.name.toLowerCase().replace(/\s+/g, "-") === want,
+  );
+}
+
+/** `@name` (or `@all`) at the very start of a message, before a space or
+ *  the end. */
+const LEADING_AT = /^\s*@(\w+(?:[.-]\w+)*)(?=\s|$)/;
+
+/** Where a message goes: the project of the message it replies to; else
+ *  every project for a leading `@all`; else the project a leading `@`
+ *  names; else the active one. A name later in the text, typed or pasted,
+ *  does not move it. */
+export function doppelDestination(args: {
+  text: string;
+  reply?: { slug: string } | null;
+  active: string;
+  projects: readonly { slug: string; name: string }[];
+}): { slug: string; scope: DoppelScope } {
+  if (args.reply) return { slug: args.reply.slug, scope: "project" };
+  const lead = LEADING_AT.exec(args.text)?.[1];
+  if (lead) {
+    const named = doppelMentionedProject(lead, args.projects);
+    if (named) return { slug: named.slug, scope: "project" };
+    if (lead.toLowerCase() === "all") return { slug: args.active, scope: "all" };
+  }
+  return { slug: args.active, scope: "project" };
+}
+
+/** What a message's ⋯ menu offers. Other plans add ids. */
+export type DoppelMessageActionId = "reply" | "undo" | "send_again" | "already_done" | "not_needed";
+
+export interface DoppelMessageAction {
+  id: DoppelMessageActionId;
+  label: string;
+  /** The change an Undo takes back. */
+  effect?: DoppelEffect;
+  /** The duty Already done or Not needed settles. */
+  duty?: DoppelDuty;
+}
+
+/** A duty's own actions, as a message's ⋯ menu names them. */
+const DUTY_ACTIONS: Record<string, { id: DoppelMessageActionId; label: string }> = {
+  done: { id: "already_done", label: "Already done" },
+  drop: { id: "not_needed", label: "Not needed" },
+};
+
+/** The live duty a message is about, if it still is one. */
+export function doppelMessageDuty(
+  m: Pick<DoppelMessage, "dutyId">,
+  duties: readonly DoppelDuty[] | undefined,
+): DoppelDuty | undefined {
+  if (!m.dutyId) return undefined;
+  const duty = duties?.find((d) => d.id === m.dutyId);
+  return duty && doppelDutyLive(duty) ? duty : undefined;
+}
+
+/** The ⋯ menu of one message: Reply on what doppel wrote (and on an event
+ *  about a card), one Undo per change its line reports that can still be
+ *  undone, Send again on a message doppel could not read, and on a message
+ *  about a live duty the actions that duty offers (none for some kinds). */
+export function doppelMessageActions(
+  m: DoppelMessage,
+  effects: readonly DoppelEffect[],
+  ctx: { project: string; duties?: readonly DoppelDuty[] },
+): DoppelMessageAction[] {
+  const actions: DoppelMessageAction[] = [];
+  if (m.role === "doppel" || (m.role === "event" && m.itemId != null)) {
+    actions.push({ id: "reply", label: "Reply" });
+  }
+  for (const effect of effects) {
+    if (effect.receiptSeq === m.seq && effect.state === "applied" && effect.undoLabel) {
+      actions.push({ id: "undo", label: effect.undoLabel, effect });
+    }
+  }
+  if (m.role === "user" && m.ingest === "failed") {
+    actions.push({ id: "send_again", label: "Send again" });
+  }
+  const duty = doppelMessageDuty(m, ctx.duties);
+  for (const how of duty?.actions ?? []) {
+    const action = DUTY_ACTIONS[how];
+    if (action) actions.push({ ...action, duty });
+  }
+  return actions;
 }
 
 /** Ask the stronger agent to investigate an item (read-only). */
@@ -1611,11 +2010,19 @@ export async function researchDoppelItem(slug: string, id: string): Promise<Dopp
  *  first because raum keeps only the first 4 KB of a submitted prompt. Keep
  *  the `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
 export function doppelLaunchPrompt(
-  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why">,
+  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why" | "correction">,
 ): string {
   const body = item.prompt.trim() || item.title.trim();
   const why = item.why.trim();
-  return [`(doppel:${item.id})\n`, body, why ? `\nContext: ${why}` : ""].join("\n").trim();
+  const correction = item.correction?.trim();
+  return [
+    `(doppel:${item.id})\n`,
+    body,
+    why ? `\nContext: ${why}` : "",
+    correction ? `\nThe developer added: ${correction}` : "",
+  ]
+    .join("\n")
+    .trim();
 }
 
 /** Launch `harness` on `item` where it is (its worktree, or the project
@@ -1728,6 +2135,23 @@ export interface DoppelBriefing {
   checked: DoppelBriefWatch[];
   /** Watches that could not be read, each in its project. */
   blind: DoppelBriefWatch[];
+  /** What doppel follows, project by project: what waits on the user, then
+   *  failures still reported, then what was settled. */
+  duties: DoppelBriefDuty[];
+}
+
+/** One duty in the briefing. */
+export interface DoppelBriefDuty {
+  projectSlug: string;
+  id: string;
+  kind: DoppelDutyKind;
+  state: DoppelDutyState;
+  title: string;
+  result: string | null;
+  /** When it began; for a failure, since when it fails. */
+  sinceMs: number;
+  /** A failure still reported, itself or through the duty listed for it. */
+  standing: boolean;
 }
 
 /** How long the user has to be gone for a briefing to be worth showing. */
@@ -1778,9 +2202,9 @@ export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
 export const doppelBriefingOpen = (b: DoppelBriefing): DoppelBriefItem[] =>
   b.raised.filter((i) => i.status === "open");
 
-/** Nothing raised, handled or merged while the user was away. */
+/** Nothing raised, handled, merged or followed while the user was away. */
 export const doppelBriefingQuiet = (b: DoppelBriefing): boolean =>
-  b.raised.length + doppelBriefingWins(b).count === 0;
+  b.raised.length + doppelBriefingWins(b).count + b.duties.length === 0;
 
 /**
  * What got handled: cards closed as done (`handled` also lists cards the
@@ -1810,7 +2234,7 @@ export function doppelBriefingSummary(b: DoppelBriefing): string {
   const lines = doppelBriefingLines(b);
   const what = lines.quiet
     ? "nothing needed you"
-    : [lines.handled?.toLowerCase(), lines.needs].filter(Boolean).join(" · ") ||
+    : [lines.handled?.toLowerCase(), lines.needs, lines.followed].filter(Boolean).join(" · ") ||
       `${b.raised.length} raised, already taken up`;
   return `While you were away (${lines.away}): ${what}`;
 }
@@ -1833,7 +2257,9 @@ function usd(micros: number): string {
  *  nothing to say about it; `quiet` is the one line for an absence where
  *  nothing needed the user. A watch counts as checked when it answered in a
  *  project where it was not blind; what could not be seen is said per
- *  project ("CI on shop"), unless only one project is involved. */
+ *  project ("CI on shop"), unless only one project is involved. What doppel
+ *  follows is one line per duty under its project (`byProject`), counted in
+ *  `followed`. */
 export function doppelBriefingLines(
   b: DoppelBriefing,
   projectName: (slug: string) => string = (slug) => slug,
@@ -1841,6 +2267,8 @@ export function doppelBriefingLines(
   away: string;
   handled: string | null;
   needs: string | null;
+  followed: string | null;
+  byProject: { projectSlug: string; lines: string[] }[];
   checked: string | null;
   blind: string | null;
   cost: string | null;
@@ -1857,10 +2285,29 @@ export function doppelBriefingLines(
   const projects = new Set([...b.checked, ...b.blind].map((w) => w.projectSlug));
   const looks = b.looks > 0 ? `${b.looks} ${b.looks === 1 ? "look" : "looks"}` : null;
   const cost = b.costMicros > 0 ? usd(b.costMicros) : null;
+  const byProject: { projectSlug: string; lines: string[] }[] = [];
+  for (const d of b.duties) {
+    let group = byProject.find((g) => g.projectSlug === d.projectSlug);
+    if (!group) {
+      group = { projectSlug: d.projectSlug, lines: [] };
+      byProject.push(group);
+    }
+    group.lines.push(briefDutyLine(d, b.untilMs));
+  }
+  const settled = b.duties.filter((d) => d.state === "done").length;
+  const failing = b.duties.filter((d) => d.standing).length;
+  const waiting = b.duties.length - settled - failing;
+  const followed = [
+    settled > 0 ? `${settled} settled` : null,
+    waiting > 0 ? `${waiting} ${waiting === 1 ? "waits" : "wait"} on you` : null,
+    failing > 0 ? `${failing} still failing` : null,
+  ].filter(Boolean);
   return {
     away: away === "now" ? "a moment" : away,
     handled: done > 0 ? `Handled ${done}` : null,
     needs: open > 0 ? `${open} new ${open === 1 ? "needs" : "need"} you` : null,
+    followed: followed.length > 0 ? followed.join(" · ") : null,
+    byProject,
     checked: checkedLine,
     blind:
       b.blind.length > 0
@@ -1869,6 +2316,14 @@ export function doppelBriefingLines(
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
     quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
   };
+}
+
+/** A duty in the briefing: a failure with since when ("CI on main is
+ *  failing, since 3h"), anything else with what became of it. */
+function briefDutyLine(d: DoppelBriefDuty, until: number): string {
+  if (d.standing) return `${d.title}, since ${doppelAge(d.sinceMs, until)}`;
+  const result = d.result ?? (d.state === "done" ? "done" : "waiting on you");
+  return `${d.title}: ${result}`;
 }
 
 /**
@@ -1969,9 +2424,14 @@ function inWatchOrder(ids: string[]): string[] {
  * there is not counted as checked there, however recently it last answered,
  * and it says nothing about the same watch in another project. With more
  * than one project, each watch that could not be seen names its project.
+ * While a failure doppel follows is still reported (a standing duty, also
+ * one another duty stands in for), the line is "Not all clear", never "All
+ * clear".
  */
 export function doppelReceipt(
-  views: Pick<DoppelView, "projectSlug" | "checkedAtMs" | "blind">[],
+  views: (Pick<DoppelView, "projectSlug" | "checkedAtMs" | "blind"> & {
+    duties?: readonly DoppelDuty[];
+  })[],
   now: number,
   projectName: (slug: string) => string = (slug) => slug,
 ): { line: string; blind: string | null } {
@@ -2001,6 +2461,18 @@ export function doppelReceipt(
     byReason.size > 0
       ? `Could not see: ${[...byReason].map(([reason, w]) => `${listWords(w)} (${reason})`).join("; ")}`
       : null;
+  const failing = views.flatMap((v) => standingDuties(v.duties));
+  if (failing.length === 1) {
+    const f = failing[0]!;
+    const checkedAgo = doppelAge(f.checkedAtMs, now);
+    return {
+      line: `Not all clear · ${f.title} since ${doppelAge(f.sinceMs, now)}, checked ${checkedAgo === "now" ? "just now" : `${checkedAgo} ago`}`,
+      blind: blindLine,
+    };
+  }
+  if (failing.length > 1) {
+    return { line: `Not all clear · ${failing.length} failures open`, blind: blindLine };
+  }
   if (checked.size === 0) {
     return {
       line: blindLine
@@ -2194,6 +2666,7 @@ function onlyCard(view: DoppelView): DoppelItem | undefined {
   const open = view.items.filter((i) => i.status === "open");
   const asks =
     (view.checkQuestion ? 1 : 0) +
+    (view.recipeQuestion ? 1 : 0) +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
   return open.length === 1 && asks === 0 ? open[0] : undefined;
@@ -2219,6 +2692,9 @@ function statusLine(
   }
   if (view.paused) return { text: "paused here", titled: false };
   if (title) return { text: title, titled: true };
+  const failing = standingDuties(view.duties);
+  if (failing.length === 1) return { text: failing[0]!.title, titled: true };
+  if (failing.length > 1) return { text: `${failing.length} failing`, titled: false };
   if (view.items.length > 0) return { text: `${view.items.length} open`, titled: false };
   return { text: "all quiet", titled: false };
 }
@@ -2384,6 +2860,144 @@ export function doppelUsageMeter(view: DoppelView): DoppelUsageMeter | null {
   return { percent: Math.round(Math.min(100, Math.max(0, used))), level };
 }
 
+/** What doppel cost and what came of it over the last 7 days, for one
+ *  project or summed over every visible one (backend `DoppelWeek`,
+ *  `doppel_week`). Counted by code from each project's day tally. */
+export interface DoppelWeek {
+  /** Midnight UTC of the first day counted. */
+  sinceMs: number;
+  /** Days counted: 7, fewer when doppel has not run that long, 0 never. */
+  days: number;
+  /** Reported and estimated runs, and the sessions it started, in
+   *  millionths of a dollar. */
+  costMicros: number;
+  /** How much of `costMicros` is estimated from tokens and list prices. */
+  estimatedMicros: number;
+  /** Runs neither reported nor estimated (not in `costMicros`). */
+  unpricedRuns: number;
+  looks: number;
+  /** Looks that changed nothing. */
+  emptyLooks: number;
+  failedRuns: number;
+  cards: number;
+  closedByDoppel: number;
+  investigations: number;
+  fixesStarted: number;
+  prsMerged: number;
+  /** What doppel reported, by how the developer took it in those days. */
+  acted: number;
+  turnedDown: number;
+  wrong: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** The last 7 days of one project (`projectSlug`), or of every visible one
+ *  (`null`). `null` when it cannot be read. */
+export async function fetchDoppelWeek(projectSlug: string | null): Promise<DoppelWeek | null> {
+  try {
+    return (await invoke<DoppelWeek | null>("doppel_week", { projectSlug })) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const WEEKDAY_NAMES = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+];
+
+const counted = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/** Whether anything at all ran in the week. */
+function weekRan(w: DoppelWeek): boolean {
+  return (
+    w.days > 0 &&
+    (w.looks > 0 ||
+      w.investigations > 0 ||
+      w.failedRuns > 0 ||
+      w.costMicros > 0 ||
+      w.unpricedRuns > 0 ||
+      w.inputTokens + w.outputTokens > 0)
+  );
+}
+
+/** "Last 7 days", "Since Wednesday" or "Today": the days the tally knows
+ *  (UTC days, like the tally). */
+function weekSpan(w: DoppelWeek): string {
+  if (w.days >= 7) return "Last 7 days";
+  if (w.days <= 1) return "Today";
+  return `Since ${WEEKDAY_NAMES[new Date(w.sinceMs).getUTCDay()]}`;
+}
+
+/** "$1.24 (about $0.30 of it estimated)"; "cost not reported" when no run
+ *  was priced at all. */
+function weekCost(w: DoppelWeek): string {
+  if (w.costMicros === 0 && w.unpricedRuns > 0) return "cost not reported";
+  const usd = w.costMicros / 1e6;
+  const notes: string[] = [];
+  if (w.estimatedMicros > 0 && w.estimatedMicros >= w.costMicros) notes.push("estimated");
+  else if (w.estimatedMicros > 0)
+    notes.push(`about ${dollars(w.estimatedMicros / 1e6)} of it estimated`);
+  if (w.unpricedRuns > 0) notes.push(`${counted(w.unpricedRuns, "run", "runs")} not priced`);
+  return notes.length > 0 ? `${dollars(usd)} (${notes.join(", ")})` : dollars(usd);
+}
+
+/** "4 cards: 2 acted on, 1 turned down"; how they were taken alone when no
+ *  card was added in those days; `null` when there is neither. */
+function weekCards(w: DoppelWeek): string | null {
+  const taken = [
+    w.acted > 0 ? `${w.acted} acted on` : null,
+    w.turnedDown > 0 ? `${w.turnedDown} turned down` : null,
+    w.wrong > 0 ? `${w.wrong} marked wrong` : null,
+  ].filter((p): p is string => p !== null);
+  if (w.cards === 0) return taken.length > 0 ? taken.join(", ") : null;
+  const cards = counted(w.cards, "card", "cards");
+  return taken.length > 0 ? `${cards}: ${taken.join(", ")}` : cards;
+}
+
+/** "1 fix started, 1 merged"; "1 fix merged" when none was started in
+ *  those days. */
+function weekFixes(w: DoppelWeek): string | null {
+  if (w.fixesStarted > 0) {
+    const started = `${counted(w.fixesStarted, "fix", "fixes")} started`;
+    return w.prsMerged > 0 ? `${started}, ${w.prsMerged} merged` : started;
+  }
+  return w.prsMerged > 0 ? `${counted(w.prsMerged, "fix", "fixes")} merged` : null;
+}
+
+/**
+ * One project's last 7 days in one line: what doppel cost and what came of
+ * it. `Last 7 days: $1.24 (about $0.30 of it estimated) · 61 looks, 48 found
+ * nothing · 4 cards: 2 acted on, 1 turned down · 1 investigation · 1 fix
+ * started, 1 merged`. Parts that are zero are left out, except the looks.
+ */
+export function doppelWeekLine(w: DoppelWeek): string {
+  if (!weekRan(w)) return "Nothing ran in the last 7 days.";
+  const looks = counted(w.looks, "look", "looks");
+  const parts = [
+    weekCost(w),
+    w.emptyLooks > 0 ? `${looks}, ${w.emptyLooks} found nothing` : looks,
+    weekCards(w),
+    w.investigations > 0 ? counted(w.investigations, "investigation", "investigations") : null,
+    weekFixes(w),
+  ].filter((p): p is string => p !== null);
+  return `${weekSpan(w)}: ${parts.join(" · ")}`;
+}
+
+/** Every project's last 7 days in one short line, under the budget:
+ *  `Last 7 days, all projects: $3.10 · 9 cards: 5 acted on`. */
+export function doppelWeekTotalLine(w: DoppelWeek): string {
+  if (!weekRan(w)) return "Nothing ran in the last 7 days.";
+  const parts = [weekCost(w), weekCards(w)].filter((p): p is string => p !== null);
+  return `${weekSpan(w)}, all projects: ${parts.join(" · ")}`;
+}
+
 /** One-line transparency footer: when it last looked and on what. */
 export function doppelFooter(view: DoppelView, now: number): string {
   if (!view.harness) return "no harness installed";
@@ -2455,10 +3069,16 @@ export function doppelClosedLabel(item: DoppelItem): string {
 /** One thing in the conversation. Everything doppel has to say is a message:
  *  what it wrote, a card it raised, a question it asks. */
 export type DoppelEntry = { key: string; atMs: number; slug: string } & (
-  | { kind: "message"; message: DoppelMessage }
+  | {
+      kind: "message";
+      message: DoppelMessage;
+      /** The changes this row reports or asks about (`receiptSeq`). */
+      effects: DoppelEffect[];
+    }
   | { kind: "card"; item: DoppelItem }
   | { kind: "closed"; item: DoppelItem }
   | { kind: "checks"; question: DoppelCheckQuestion }
+  | { kind: "recipe_question"; question: DoppelRecipeQuestion }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
   | { kind: "situation_question"; question: DoppelSituationQuestion }
@@ -2477,14 +3097,34 @@ export const doppelEntrySide = (e: DoppelEntry): "user" | "doppel" | "event" =>
  * a watch from the repository) at the end. The thread's "New: …" line for a
  * card that is shown is left out: the card says it. A check doppel
  * proposes is no row of its own: it is an item of the check question.
+ * `older`: pages loaded by scrolling up, per project; they merge in before
+ * the view's own messages, each message and effect once.
  */
-export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
+export function doppelTimeline(
+  views: DoppelView[],
+  older: Record<string, readonly DoppelThreadPage[]> = {},
+): DoppelEntry[] {
   const entries: DoppelEntry[] = [];
   const asks: DoppelEntry[] = [];
   for (const view of views) {
     const slug = view.projectSlug;
     const shown = new Set([...view.items, ...view.closed].map((i) => i.id));
-    for (const message of view.thread) {
+    const pages = older[slug] ?? [];
+    // The view's copy wins: it is the newer one.
+    const bySeq = new Map<number, DoppelMessage>();
+    for (const m of [...pages.flatMap((p) => p.messages), ...view.thread]) bySeq.set(m.seq, m);
+    const byId = new Map<number, DoppelEffect>();
+    for (const e of [...pages.flatMap((p) => p.effects), ...(view.effects ?? [])])
+      byId.set(e.id, e);
+    const reported = new Map<number, DoppelEffect[]>();
+    for (const e of [...byId.values()].sort(
+      (a, b) => a.messageSeq - b.messageSeq || a.ord - b.ord,
+    )) {
+      if (e.receiptSeq == null) continue;
+      reported.set(e.receiptSeq, [...(reported.get(e.receiptSeq) ?? []), e]);
+    }
+    const thread = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    for (const message of thread) {
       const announces =
         message.role === "event" &&
         message.itemId != null &&
@@ -2497,6 +3137,7 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
         atMs: message.atMs,
         slug,
         message,
+        effects: reported.get(message.seq) ?? [],
       });
     }
     for (const item of view.items) {
@@ -2526,6 +3167,16 @@ export function doppelTimeline(views: DoppelView[]): DoppelEntry[] {
         atMs: question.askedMs,
         slug,
         question,
+      });
+    }
+    const recipe = view.recipeQuestion;
+    if (recipe) {
+      entries.push({
+        kind: "recipe_question",
+        key: `${slug}:r:${recipe.id}`,
+        atMs: recipe.askedMs,
+        slug,
+        question: recipe,
       });
     }
     const checks = view.checkQuestion;

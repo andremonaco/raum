@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::context::{ChatContext, inside_tag, render_context};
+use super::context::{ChatContext, content_words, inside_tag, render_context};
 use super::effects::{EffectState, MessageEffect, question_text, receipt_lines};
 use super::model::{DoppelItem, MessageScope, ReplyCertainty, Rule};
 use super::prompt::identity;
@@ -22,11 +22,13 @@ use super::prompt::{
 use super::secrets::redact_text;
 use super::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation, Support};
 use super::sources::{BUILTIN_SOURCES, source_label};
+use super::understanding::recipe::{MAX_RECIPES, RecipeStatus};
+use super::understanding::{Entry, LifeStage, PROVIDERS, SLOTS, Understanding, find_provider};
 use crate::usage::time::{MS_PER_DAY, local_day_label};
 
 /// The ops a message's ingest may return: the changes code knows how to
 /// make, and `question` for everything that wants words.
-pub const INGEST_OPS: [&str; 10] = [
+pub const INGEST_OPS: [&str; 14] = [
     "instruction",
     "unrule",
     "task",
@@ -36,6 +38,10 @@ pub const INGEST_OPS: [&str; 10] = [
     "unfocus",
     "promise",
     "relied_on",
+    "note",
+    "wrong",
+    "leave_out",
+    "decline_recipe",
     "question",
 ];
 /// The ops a chat answer may return.
@@ -46,6 +52,12 @@ pub const INGEST_MESSAGE_CHARS: usize = 4_000;
 pub const INGEST_ANSWERED_CHARS: usize = 1_500;
 /// A standing instruction, at most, in the ingest prompt.
 const INGEST_RULE_CHARS: usize = 240;
+/// Notes on how the project works the ingest run is shown, at most.
+pub const OFFERED_ENTRIES: usize = 24;
+/// Of those, the notes naming a running thing, at most.
+const OFFERED_PARTS: usize = 12;
+/// A note's text, at most, in the ingest prompt.
+const OFFERED_ENTRY_CHARS: usize = 120;
 
 pub const INGEST_SYSTEM_PROMPT: &str = "You are the part of doppel, a developer's assistant, \
 that reads one message the developer wrote and lists what it asks doppel to change or tells \
@@ -90,6 +102,15 @@ pub struct IngestInput<'a> {
     /// What the project releases or runs: commitment id, line
     /// ([`offered_commitments`]).
     pub offered: &'a [(String, String)],
+    /// What doppel noted about how the project works: entry id, line
+    /// ([`offered_entries`]). Empty under `scope == All`.
+    pub entries: &'a [(String, String)],
+    /// The open check question's items not left out: key, label
+    /// ([`open_checks`]). Empty under `scope == All`.
+    pub checks: &'a [(String, String)],
+    /// The release steps doppel checks releases against or asks about: id,
+    /// line ([`offered_recipes`]). Empty under `scope == All`.
+    pub recipes: &'a [(String, String)],
 }
 
 /// "Friday, 2026-12-04": today, local, as the ingest run reads it so it can
@@ -158,6 +179,136 @@ pub fn offered_commitments(situation: &Situation, offset_min: i32) -> Vec<(Strin
             CommitmentKind::Service | CommitmentKind::Promise => None,
         })
         .collect()
+}
+
+/// How a note reads in the ingest prompt: "{stage}: {text}", its part, and
+/// whether it does not apply.
+fn entry_line(e: &Entry) -> String {
+    let mut line = format!(
+        "{}: {}",
+        e.stage.label(),
+        one_line(&redact_text(&e.text), OFFERED_ENTRY_CHARS)
+    );
+    if let Some(p) = &e.part {
+        let label = find_provider(&p.provider).map_or(p.provider.as_str(), |pr| pr.label);
+        let _ = write!(line, " ({label} `{}`)", p.name);
+    }
+    if e.absent {
+        line.push_str(" (does not apply)");
+    }
+    line
+}
+
+/// The notes on how the project works a message may correct, for the
+/// ingest run (at most [`OFFERED_ENTRIES`]): first those naming a running
+/// thing (where it runs, how it is watched and releases first; at most
+/// twelve), then those sharing words with the message, most shared first.
+#[must_use]
+pub fn offered_entries(u: &Understanding, message: &str) -> Vec<(String, String)> {
+    let first = |stage: LifeStage| match stage {
+        LifeStage::Deploy => 0,
+        LifeStage::Observe => 1,
+        LifeStage::Release => 2,
+        _ => 3,
+    };
+    let mut parts: Vec<&Entry> = u.entries.iter().filter(|e| e.part.is_some()).collect();
+    parts.sort_by_key(|e| (first(e.stage), e.stage));
+    parts.truncate(OFFERED_PARTS);
+    let said = content_words(message);
+    let mut sharing: Vec<(usize, &Entry)> = u
+        .entries
+        .iter()
+        .filter(|e| !parts.iter().any(|p| p.id == e.id))
+        .map(|e| {
+            let mut about = e.text.clone();
+            if let Some(p) = &e.part {
+                let _ = write!(about, " {}", p.name);
+            }
+            let words = content_words(&about);
+            (said.iter().filter(|w| words.contains(w)).count(), e)
+        })
+        .filter(|(shared, _)| *shared > 0)
+        .collect();
+    sharing.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+    parts
+        .into_iter()
+        .chain(sharing.into_iter().map(|(_, e)| e))
+        .take(OFFERED_ENTRIES)
+        .map(|e| (e.id.clone(), entry_line(e)))
+        .collect()
+}
+
+/// The open check question's items a message may leave out: key, label.
+#[must_use]
+pub fn open_checks(u: &Understanding) -> Vec<(String, String)> {
+    u.question
+        .iter()
+        .flat_map(|q| &q.items)
+        .filter(|i| !i.left_out)
+        .map(|i| (i.key.clone(), i.label.clone()))
+        .collect()
+}
+
+/// The release steps a message may decline: the proposed and approved
+/// recipes, at most [`MAX_RECIPES`]: id, line.
+#[must_use]
+pub fn offered_recipes(u: &Understanding) -> Vec<(String, String)> {
+    u.recipes
+        .iter()
+        .filter(|r| r.live())
+        .take(MAX_RECIPES)
+        .map(|r| {
+            let how = if r.status == RecipeStatus::Approved {
+                "checked against them since you approved them"
+            } else {
+                "asked about them"
+            };
+            let steps: Vec<&str> = r.steps.iter().map(|s| s.evidence.as_str()).collect();
+            let steps = one_line(&steps.join("; "), 200);
+            (
+                r.id.clone(),
+                format!("{how}, learned from {}: {steps}", r.learned_from),
+            )
+        })
+        .collect()
+}
+
+/// The project-model sections of the ingest prompt (project scope only).
+fn render_model_sections(i: &IngestInput<'_>, p: &mut String) {
+    p.push_str("\n# What doppel has noted about how this project works\n");
+    if i.entries.is_empty() {
+        p.push_str("(nothing yet)\n");
+    }
+    for (id, line) in i.entries {
+        let _ = writeln!(p, "- [{id}] {line}");
+    }
+    if !i.checks.is_empty() {
+        p.push_str("\n# The checks doppel is asking to run (the question is still open)\n");
+        for (key, label) in i.checks {
+            let _ = writeln!(p, "- [{key}] {}", one_line(label, 200));
+        }
+    }
+    if !i.recipes.is_empty() {
+        p.push_str("\n# Release steps doppel checks releases against or asks about\n");
+        for (id, line) in i.recipes {
+            let _ = writeln!(p, "- [{id}] {line}");
+        }
+    }
+    p.push_str("\n# Where a note can go\n");
+    for slot in SLOTS {
+        let part = if slot.part { " (part)" } else { "" };
+        let says = if slot.missing.is_empty() {
+            slot.asks
+        } else {
+            slot.missing
+        };
+        let _ = writeln!(p, "- `{}`{part}: {says}", slot.kind());
+    }
+    let providers: Vec<String> = PROVIDERS
+        .iter()
+        .map(|pr| format!("`{}` ({})", pr.key, pr.label))
+        .collect();
+    let _ = writeln!(p, "Providers for a part: {}", providers.join(", "));
 }
 
 /// The watches an instruction can switch off, with what they are called:
@@ -279,9 +430,29 @@ pub fn build_ingest_prompt(i: &IngestInput<'_>) -> String {
         "- [{FILES_SERVICE_ID}] It runs somewhere people use it, though doppel saw no deployment"
     );
 
-    p.push_str(INGEST_JOB);
+    if i.scope == MessageScope::Project {
+        render_model_sections(i, &mut p);
+    }
+
+    if i.scope == MessageScope::Project && !i.recipes.is_empty() {
+        p.push_str(&INGEST_JOB.replacen(
+            QUESTION_OP,
+            &format!("{DECLINE_RECIPE_OP}{QUESTION_OP}"),
+            1,
+        ));
+    } else {
+        p.push_str(INGEST_JOB);
+    }
     p
 }
+
+/// The `question` op's line in [`INGEST_JOB`]; the recipe op goes right
+/// before it.
+const QUESTION_OP: &str = "- `question` —";
+/// The `decline_recipe` op, only when release steps are listed.
+const DECLINE_RECIPE_OP: &str = "- `decline_recipe` — they do not want releases checked against \
+steps listed under \"Release steps\" (\"don't check releases that way\"). `id`: its id. When they \
+agree to the steps, return `question`: only their click on the question's button can agree.\n";
 
 /// The ingest run's job (plan 50 §3.3), last so it is read right before the
 /// answer.
@@ -318,6 +489,18 @@ YYYY-MM-DD, worked out from today's date above. Without a date in the message, u
 nothing; never guess a date.\n\
 - `relied_on` — they say whether people use or rely on what this project releases or runs. \
 `id`: one id from the list above. `kind`: `yes` or `no`.\n\
+- `note` — they tell doppel how this project is built, released, deployed or watched (\"it's \
+monitored in Sentry, project web\"). `kind`: one slot from \"Where a note can go\". `note`: the \
+words of their message that say it, copied exactly. raum keeps only words it finds in the \
+message. For a slot marked (part) only: `title` as `provider:name`, with a provider from the list \
+and the name exactly as they wrote it, and in `sources` each value they wrote as `key=value` \
+(`resource_group=rg-web`); else both null. Never guess a name or a value.\n\
+- `wrong` — they say something doppel has noted about how this project works is wrong (\"we left \
+Fly\"). `id`: its id from \"What doppel has noted\". When they answer doppel's overview of the \
+project and say part of it is wrong, use this for that part, not `verdict`. If they also say \
+what is true instead, add a `note`.\n\
+- `leave_out` — they do not want one of the checks doppel is asking to run (\"not the az one\"). \
+`id`: its id from \"The checks doppel is asking to run\". One op per check.\n\
 - `question` — they ask something or expect an answer in words. No other field.\n\
 Set every field you do not use to null.\n\n\
 Rules:\n\

@@ -5,7 +5,9 @@
  *     for whether doppel watches it. A name and a switch, nothing else: how
  *     hard doppel works on a project is its own business, not shown here.
  *   • `DoppelProjectKnowledge` — the project's own settings, under doppel:
- *     where the project stands (`DoppelProjectSituation`), how doppel
+ *     what doppel owes there (`DoppelOwed`), what it cost and what came
+ *     of it in the last 7 days (`DoppelWeekPanel`), where the project stands
+ *     (`DoppelProjectSituation`), how doppel
  *     understands it (`DoppelProjectUnderstanding`, read-only), what else it
  *     noted (to read, add to and take back) and what it learned about the
  *     user there.
@@ -51,8 +53,10 @@ import {
   doppelReason,
   doppelTry,
 } from "../doppel-parts";
+import { DoppelOwed } from "./doppel-owed";
 import { DoppelProjectSituation } from "./doppel-situation";
 import { DoppelProjectUnderstanding, createDoppelUnderstanding } from "./doppel-understanding";
+import { DoppelWeekPanel } from "./doppel-week";
 import { SettingsPanel } from "./shared";
 
 /** Facts a topic shows in "What it knows" before "show N more". */
@@ -423,6 +427,8 @@ export const DoppelProjectKnowledge: Component<{ slug: string }> = (props) => {
 
   return (
     <div class="flex flex-col gap-5" data-testid="doppel-project-section">
+      <DoppelOwed slug={props.slug} />
+      <DoppelWeekPanel slug={props.slug} />
       <DoppelProjectSituation slug={props.slug} />
       <Show when={understanding()}>
         {(u) => <DoppelProjectUnderstanding understanding={u()} />}

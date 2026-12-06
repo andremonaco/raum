@@ -17,6 +17,8 @@
 //!   ([`DoppelStore::commit_turn`]). Kept apart from the thread, so trimming
 //!   thread rows never loses one.
 //! * `duties` — what doppel owes, one row per duty (`store/duties.rs`).
+//! * `episodes` — what the developer clicked, and what doppel or an agent did
+//!   on its own, kept by age for learning (`store/learning.rs`).
 //! * `removed_projects` — projects removed from raum, by canonical root. Their
 //!   data stays; the next registration of the same root adopts it under its
 //!   new slug, and the old slug is retired: writes to it are refused.
@@ -63,6 +65,7 @@ use super::model::{
 use crate::store::StoreError;
 
 mod duties;
+mod learning;
 mod logs;
 pub use duties::DutyFilter;
 pub use logs::{LOG_SIGNATURE_KEEP_MS, LOG_WINDOW_KEEP_MS};
@@ -102,6 +105,7 @@ const PROJECT_TABLES: &[&str] = &[
     "quarantine",
     "message_effects",
     "duties",
+    "episodes",
     "log_windows",
     "log_signatures",
 ];
@@ -117,6 +121,7 @@ const DATA_TABLES: &[&str] = &[
     "quarantine",
     "message_effects",
     "duties",
+    "episodes",
     "log_windows",
     "log_signatures",
 ];
@@ -279,8 +284,24 @@ const MIGRATIONS: &[&str] = &[
               AND (CASE WHEN typeof(new.body) = 'text' AND json_valid(new.body)
                         THEN json_extract(new.body, '$.text') END) <> '';
         END;",
-    // 7: log targets' windows and signatures (plan 60 §3.5): counts only,
-    // never a line of a log.
+    // 7: what the developer clicked, and what doppel or an agent did on its
+    // own (`store/learning.rs`). Kept by age. Lessons and conventions cite
+    // these rows by id; typed prompts are cited by journal seq, messages to
+    // doppel by thread seq.
+    "CREATE TABLE episodes (
+        id INTEGER PRIMARY KEY,
+        project TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        session TEXT,
+        subject TEXT,
+        body TEXT NOT NULL
+     );
+     CREATE INDEX episodes_by_project ON episodes (project, at_ms);
+     CREATE INDEX episodes_by_subject ON episodes (project, subject);",
+    // 8: log targets' windows and signatures (plan 60 §3.5): counts, and
+    // per signature at most three redacted samples, never a raw line.
     "CREATE TABLE log_windows (
         project TEXT NOT NULL,
         target TEXT NOT NULL,
@@ -2615,7 +2636,8 @@ mod tests {
     use crate::doppel::duty::{DutyKind, NewDuty, Opened};
     use crate::doppel::effects::{Effect, Lean};
     use crate::doppel::model::{
-        DoppelItem, ItemStatus, JournalKind, MessageScope, ReplyCertainty, RunRecord, ThreadRole,
+        DoppelItem, Episode, ItemStatus, JournalKind, MessageScope, ReplyCertainty, RunRecord,
+        ThreadRole,
     };
     use crate::doppel::origin::PromptAuthor;
 
@@ -4084,6 +4106,7 @@ mod tests {
             store.append_journal(slug, entry("e")).unwrap();
             store.append_thread(slug, message("m")).unwrap();
             store.open_duty(slug, duty_row("ci:build"), 1).unwrap();
+            store.append_episode(slug, &episode("dismiss")).unwrap();
         }
         fs::create_dir_all(store.project_dir("p").join("runs").join("1")).unwrap();
 
@@ -4102,6 +4125,17 @@ mod tests {
         assert_eq!(store.read_journal("q").len(), 1);
         assert_eq!(store.read_thread("q", 10).len(), 1);
         assert_eq!(store.duties("q", DutyFilter::All).len(), 1);
+        assert_eq!(store.episodes_since("q", 0, &[], 10).len(), 1);
+    }
+
+    fn episode(verdict: &str) -> Episode {
+        Episode {
+            at_ms: 5,
+            subject: Some("a".into()),
+            text: "Fix the flaky parser test".into(),
+            verdict: Some(verdict.into()),
+            ..Episode::default()
+        }
     }
 
     fn full_ledger() -> Ledger {
@@ -4120,6 +4154,7 @@ mod tests {
         store.append_journal(slug, entry(slug)).unwrap();
         store.append_thread(slug, message(slug)).unwrap();
         store.open_duty(slug, duty_row("ci:build"), 1).unwrap();
+        store.append_episode(slug, &episode(slug)).unwrap();
         fs::create_dir_all(store.project_dir(slug).join("runs")).unwrap();
         fs::write(store.project_dir(slug).join("sources.json"), "{}").unwrap();
         store.note_removed(slug, Path::new(root), at).unwrap();
@@ -4141,6 +4176,9 @@ mod tests {
         assert_eq!(store.load_ledger("new"), ledger);
         assert_eq!(store.read_journal("new")[0].text, "old");
         assert_eq!(store.read_thread("new", 10)[0].text, "old");
+        let episodes = store.episodes_since("new", 0, &[], 10);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].verdict.as_deref(), Some("old"));
         // Its directory moved along, without the run scratch space.
         assert!(!store.project_dir("old").exists());
         assert_eq!(
