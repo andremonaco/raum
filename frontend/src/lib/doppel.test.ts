@@ -535,7 +535,7 @@ describe("presence and status", () => {
     );
     expect(busy(activity("scouting", { detail: "tokio" }))).toBe("researching tokio…");
     expect(busy(activity("starting_fix", { itemId: "ab12cd" }))).toBe("starting a fix…");
-    expect(busy(activity("reflecting"))).toBe("thinking over how its reports landed…");
+    expect(busy(activity("reflecting"))).toBe("thinking over what it learned…");
     expect(busy(activity("probing"))).toBe("running health checks…");
     expect(busy(activity("probing", { detail: "fly status" }))).toBe("running fly status…");
     expect(busy(activity("merging", { detail: "#123" }))).toBe("merging dependency update #123…");

@@ -1,11 +1,14 @@
-//! Episodes captured where they happen (plan 70, L1).
+//! Episodes captured where they happen (plan 70, L1), and the reflection
+//! that learns from them (L3).
 
 use raum_core::agent::{AgentKind, SessionId};
 use raum_core::agent_state::PromptUpdated;
 use raum_core::config::{DoppelConfig, TrackedSession};
+use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::ledger::claim_marker;
 use raum_core::doppel::{
-    DismissReason, DoppelItem, EpisodeKind, ItemKind, ItemStatus, Lesson, PromptAuthor,
+    ActivityKind, Cited, DismissReason, DoppelItem, DoppelOp, DoppelOps, EpisodeKind, ItemKind,
+    ItemStatus, Lesson, LessonState, PromptAuthor, REFLECT_OPS, Refusal, RunUsage,
 };
 
 use super::*;
@@ -206,4 +209,286 @@ fn acts_are_doppels_or_an_agents_own() {
             .episodes_since(SLUG, 0, &[EpisodeKind::Click], 10)
             .is_empty()
     );
+}
+
+// The reflection (L3).
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// The developer typed `text` into session `id` at `at_ms`.
+fn typed_prompt(svc: &DoppelService, id: &str, at_ms: u64, text: &str) {
+    let session = TrackedSession {
+        session_id: id.into(),
+        project_slug: Some(SLUG.into()),
+        worktree_id: None,
+        opencode_port: None,
+        kind: AgentKind::ClaudeCode,
+        created_at_unix_ms: 1,
+        last_state: None,
+        last_state_at_unix_ms: None,
+        last_state_acked: false,
+        last_prompt_text: None,
+        last_prompt_at_unix_ms: None,
+        last_prompt_author: None,
+        harness_session_id: None,
+    };
+    let update = PromptUpdated {
+        session_id: SessionId(id.into()),
+        harness: AgentKind::ClaudeCode,
+        text: text.into(),
+        submitted_at_ms: at_ms,
+        author: PromptAuthor::Typed,
+    };
+    assert!(
+        svc.note_prompt(&DoppelConfig::default(), &session, &update)
+            .is_some()
+    );
+}
+
+fn output(ops: Vec<DoppelOp>) -> HeadlessOutput {
+    HeadlessOutput {
+        ops: DoppelOps {
+            ops,
+            ..DoppelOps::default()
+        },
+        usage: RunUsage::default(),
+    }
+}
+
+fn reflecting() -> RunRecord {
+    RunRecord {
+        kind: Some(ActivityKind::Reflecting),
+        study: true,
+        ..RunRecord::default()
+    }
+}
+
+#[test]
+fn reflect_runs_as_digest() {
+    let scratch = tempfile::tempdir().unwrap();
+    for h in HARNESSES {
+        let kind = h.kind();
+        let model = default_observer_model(kind);
+        let Some(spec) = reflect_spec(kind, model.as_ref(), "PROMPT", scratch.path()) else {
+            // A harness with no safe default model runs no reflection.
+            assert!(model.is_none(), "{kind:?}");
+            continue;
+        };
+        let digest = headless_spec(
+            kind,
+            HeadlessMode::Digest {
+                schema: &reflect_ops_schema(),
+            },
+            model.as_ref(),
+            REFLECT_SYSTEM_PROMPT,
+            "PROMPT",
+            scratch.path(),
+            scratch.path(),
+        )
+        .unwrap();
+        // The same shape every_harness_runs_every_shape_read_only checks
+        // for each harness: no tools, nothing online, no project root.
+        assert_eq!(spec, digest, "{kind:?}");
+        assert_eq!(spec.cwd, scratch.path(), "{kind:?}");
+        assert!(!spec.reads_repo, "{kind:?}");
+    }
+    // It may answer only with lesson ops.
+    let schema = reflect_ops_schema();
+    assert_eq!(
+        schema["properties"]["ops"]["items"]["properties"]["op"]["enum"],
+        serde_json::json!(REFLECT_OPS)
+    );
+}
+
+#[test]
+fn two_sessions_on_two_days_make_one_candidate_lesson_without_a_card_verdict() {
+    let (_dir, svc) = service();
+    let now = now_ms();
+    typed_prompt(
+        &svc,
+        "raum-claude-1",
+        now - 3 * DAY,
+        "add retry to the queue worker",
+    );
+    typed_prompt(
+        &svc,
+        "raum-claude-1",
+        now - 3 * DAY + 1,
+        "no, use bun here, not npm",
+    );
+    typed_prompt(&svc, "raum-claude-2", now - DAY, "again: bun, not npm");
+    // Due without any card verdict: what the developer typed is enough.
+    assert!(svc.store().verdicts_since(SLUG, 0).is_empty());
+    assert!(reflection_due(&svc, SLUG, now));
+
+    let ledger = svc.ledger(SLUG);
+    let (shown, said) = reflect_input(svc.store(), SLUG, &ledger, now);
+    assert!(said.is_empty());
+    let seqs: Vec<u64> = shown.prompts.iter().map(|p| p.seq).collect();
+    assert_eq!(seqs.len(), 3);
+    let cites = [seqs[1], seqs[2]];
+    let lesson = DoppelOp {
+        op: "lesson".into(),
+        note: Some("Runs the project with bun, never npm".into()),
+        kind: Some("habit".into()),
+        mode: Some("project".into()),
+        evidence: Some(cites.iter().map(|s| format!("P{s}")).collect()),
+        ..DoppelOp::default()
+    };
+    settle_reflection(&svc, SLUG, Ok(output(vec![lesson])), &shown, reflecting());
+
+    let ledger = svc.ledger(SLUG);
+    assert_eq!(ledger.lessons.len(), 1);
+    let learned = &ledger.lessons[0];
+    assert_eq!(learned.state, LessonState::Candidate);
+    assert_eq!(
+        learned.evidence,
+        cites.iter().map(|&s| Cited::Prompt(s)).collect::<Vec<_>>()
+    );
+    assert_eq!(ledger.runs.last().unwrap().outcome, RunOutcome::Changed);
+    // Thought over: not due again until the developer does more.
+    assert!(ledger.last_reflect_ms > 0);
+    assert!(!reflection_due(&svc, SLUG, now_ms()));
+}
+
+#[test]
+fn no_learned_bubble_is_posted() {
+    let (_dir, svc) = service();
+    let now = now_ms();
+    typed_prompt(&svc, "raum-claude-1", now - 2 * DAY, "use bun, not npm");
+    typed_prompt(&svc, "raum-claude-2", now - DAY, "bun, please, not npm");
+    let ledger = svc.ledger(SLUG);
+    let (shown, _) = reflect_input(svc.store(), SLUG, &ledger, now);
+    let evidence = shown
+        .prompts
+        .iter()
+        .map(|p| format!("P{}", p.seq))
+        .collect();
+    let lesson = DoppelOp {
+        op: "lesson".into(),
+        note: Some("Uses bun, never npm".into()),
+        kind: Some("habit".into()),
+        mode: Some("developer".into()),
+        evidence: Some(evidence),
+        ..DoppelOp::default()
+    };
+    settle_reflection(&svc, SLUG, Ok(output(vec![lesson])), &shown, reflecting());
+    assert_eq!(svc.ledger(SLUG).lessons.len(), 1);
+    assert!(
+        svc.store().read_thread(SLUG, 100).is_empty(),
+        "a reflection says nothing in the chat"
+    );
+}
+
+#[test]
+fn the_old_add_op_from_reflection_is_rejected() {
+    let (_dir, svc) = service();
+    let add = DoppelOp {
+        op: "add".into(),
+        title: Some("Split the settings page".into()),
+        why: Some("It is long".into()),
+        kind: Some("gap".into()),
+        watch: Some("ideas".into()),
+        ..DoppelOp::default()
+    };
+    let shown = Shown::default();
+    let mut probe = Ledger::default();
+    let report = learning::apply_learning_ops(
+        &mut probe,
+        &DoppelOps {
+            ops: vec![add.clone()],
+            ..DoppelOps::default()
+        },
+        &shown,
+        now_ms(),
+    );
+    assert_eq!(report.outcomes[0].result, Err(Refusal::NotHere));
+
+    settle_reflection(&svc, SLUG, Ok(output(vec![add])), &shown, reflecting());
+    let ledger = svc.ledger(SLUG);
+    assert!(ledger.items.is_empty(), "a reflection adds no cards");
+    assert_eq!(ledger.runs.last().unwrap().outcome, RunOutcome::Nothing);
+}
+
+#[test]
+fn a_failed_reflection_changes_nothing_and_is_retried_later() {
+    let (_dir, svc) = service();
+    let now = now_ms();
+    typed_prompt(&svc, "raum-claude-1", now - DAY, "use bun");
+    settle_reflection(
+        &svc,
+        SLUG,
+        Err("timed out".into()),
+        &Shown::default(),
+        reflecting(),
+    );
+    let ledger = svc.ledger(SLUG);
+    assert_eq!(ledger.last_reflect_ms, 0);
+    assert!(ledger.reflect_retry_at_ms > now);
+    assert_eq!(ledger.runs.last().unwrap().outcome, RunOutcome::Failed);
+    assert!(!reflection_due(&svc, SLUG, now_ms()));
+}
+
+#[test]
+fn reflect_input_reads_only_what_the_developer_did() {
+    let (_dir, svc) = service();
+    with_cards(&svc, &["c1"]);
+    let now = now_ms();
+    typed_prompt(&svc, "raum-claude-1", now - DAY, "keep the old parser");
+    // Typed long ago: past the 30 days a reflection reads.
+    typed_prompt(&svc, "raum-claude-1", now - 40 * DAY, "an old habit");
+    // Another session's message, and doppel's own launch prompt.
+    let session = TrackedSession {
+        session_id: "raum-codex-2".into(),
+        project_slug: Some(SLUG.into()),
+        worktree_id: None,
+        opencode_port: None,
+        kind: AgentKind::Codex,
+        created_at_unix_ms: 1,
+        last_state: None,
+        last_state_at_unix_ms: None,
+        last_state_acked: false,
+        last_prompt_text: None,
+        last_prompt_at_unix_ms: None,
+        last_prompt_author: None,
+        harness_session_id: None,
+    };
+    for author in [
+        PromptAuthor::Agent,
+        PromptAuthor::Doppel,
+        PromptAuthor::Unknown,
+    ] {
+        let update = PromptUpdated {
+            session_id: SessionId("raum-codex-2".into()),
+            harness: AgentKind::Codex,
+            text: format!("not typed ({author:?})"),
+            submitted_at_ms: now - DAY,
+            author,
+        };
+        svc.note_prompt(&DoppelConfig::default(), &session, &update);
+    }
+    assert!(dismiss_item(&svc, SLUG, "c1", DismissReason::NotWanted));
+    // doppel acting on its own is not the developer's.
+    acted(&svc, SLUG, "pr:7", "Bump serde", "merge");
+    svc.post(
+        SLUG,
+        ThreadRole::User,
+        "only production matters to me",
+        None,
+    );
+    svc.post(SLUG, ThreadRole::Doppel, "Noted.", None);
+
+    let ledger = svc.ledger(SLUG);
+    let (shown, said) = reflect_input(svc.store(), SLUG, &ledger, now_ms());
+    let texts: Vec<&str> = shown.prompts.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["keep the old parser"]);
+    let clicks: Vec<_> = shown
+        .episodes
+        .iter()
+        .map(|e| e.verdict.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(clicks, ["dismiss"]);
+    assert_eq!(shown.said.len(), 1);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].message.text, "only production matters to me");
 }

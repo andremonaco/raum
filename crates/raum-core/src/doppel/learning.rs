@@ -12,12 +12,14 @@
 use std::collections::HashSet;
 
 use super::duty::Actor;
+use super::effects::{EffectState, SaidVerdict};
 use super::ledger::{OpOutcome, clip, title_key};
 use super::model::{
     Cited, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind, JournalEntry, Ledger, Lesson,
     LessonChange, LessonScope, LessonState, Refusal, ThreadMessage, ThreadRole,
 };
 use super::origin::{Origin, PromptAuthor};
+use super::prompt::{REFLECT_SAID_SHOWN, SaidLine};
 use super::secrets::redact_text;
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -482,6 +484,31 @@ fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
     let id = lesson.id.clone();
     ledger.lessons.retain(|l| l.id != id);
     Ok(id)
+}
+
+/// The developer's messages to doppel as a reflection sees them, the
+/// newest [`REFLECT_SAID_SHOWN`]: each with the doppel message it answers
+/// (`answered`, by seq) and the verdict the chat made of it. A verdict the
+/// developer undid is not theirs any more and is left out.
+pub fn said_lines(
+    messages: &[ThreadMessage],
+    verdicts: &[SaidVerdict],
+    answered: impl Fn(u64) -> Option<String>,
+) -> Vec<SaidLine> {
+    let start = messages.len().saturating_sub(REFLECT_SAID_SHOWN);
+    messages[start..]
+        .iter()
+        .filter(|m| m.role == ThreadRole::User)
+        .map(|m| SaidLine {
+            message: m.clone(),
+            answering: m.reply_to.and_then(&answered),
+            verdict: verdicts
+                .iter()
+                .filter(|v| v.message_seq == m.seq && v.state != EffectState::Undone)
+                .max_by_key(|v| v.at_ms)
+                .cloned(),
+        })
+        .collect()
 }
 
 /// Whether doppel should think over what the developer did:

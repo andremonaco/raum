@@ -594,3 +594,224 @@ fn look_runs_still_cannot_write_lessons() {
     assert_eq!(r.rejected, 5);
     assert_eq!(l.lessons, before);
 }
+
+#[test]
+fn the_lessons_stay_few() {
+    let mut l = Ledger::default();
+    for n in 0..MAX_LESSONS {
+        l.lessons.push(Lesson {
+            id: format!("{n:06x}"),
+            text: format!("lesson number {n}"),
+            kind: "values".into(),
+            ..Lesson::default()
+        });
+    }
+    let r = run(
+        &mut l,
+        vec![lesson("One more lesson", "habit", &["P1", "P3"])],
+    );
+    assert_eq!(r.outcomes[0].result, Err(Refusal::Full));
+    assert_eq!(l.lessons.len(), MAX_LESSONS);
+    // The same thing again is not a second lesson.
+    let mut l = Ledger::default();
+    run(
+        &mut l,
+        vec![lesson("Acts on CI failures", "values", &["E5", "E6"])],
+    );
+    let r = run(
+        &mut l,
+        vec![lesson("acts on ci failures!", "values", &["P1", "P3"])],
+    );
+    assert_eq!(r.outcomes[0].result, Err(Refusal::Duplicate));
+}
+
+// The reflection's prompt (L3).
+
+use crate::doppel::effects::{EffectState, SaidVerdict, VerdictKind};
+use crate::doppel::model::{ReplyCertainty, Rule};
+use crate::doppel::prompt::{
+    REFLECT_CLICKS_SHOWN, REFLECT_PROMPTS_SHOWN, ReflectInput, build_reflect_prompt,
+};
+
+fn input<'a>(
+    ledger: &'a Ledger,
+    prompts: &'a [JournalEntry],
+    said: &'a [SaidLine],
+    episodes: &'a [Episode],
+) -> ReflectInput<'a> {
+    ReflectInput {
+        project: "shop-api",
+        ledger,
+        prompts,
+        said,
+        episodes,
+        now_ms: NOW + 10 * DAY_MS,
+        offset_min: 0,
+    }
+}
+
+fn verdict(
+    message_seq: u64,
+    kind: VerdictKind,
+    note: Option<&str>,
+    state: EffectState,
+) -> SaidVerdict {
+    SaidVerdict {
+        message_seq,
+        answered_seq: Some(2),
+        item_id: Some("c1".into()),
+        at_ms: NOW,
+        verdict: kind,
+        note: note.map(str::to_string),
+        certainty: ReplyCertainty::Explicit,
+        state,
+    }
+}
+
+#[test]
+fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
+    let mut l = Ledger::default();
+    run(
+        &mut l,
+        vec![lesson("Run the tests first", "habit", &["P1", "P3"])],
+    );
+    let id = l.lessons[0].id.clone();
+    l.rules = vec![
+        Rule {
+            id: "r00001".into(),
+            text: "Answer in German".into(),
+            ..Rule::default()
+        },
+        Rule {
+            id: "r00002".into(),
+            text: "Stopped raising Dependabot pull requests".into(),
+            watch: Some("dependabot_prs".into()),
+            learned: true,
+            ..Rule::default()
+        },
+    ];
+    let shown = shown();
+    let mut card = clicked(5, 0);
+    card.text = "CI is red on main".into();
+    card.category = Some("ci".into());
+    let episodes = [card];
+    let said = said_lines(&shown.said, &[], |_| None);
+    let p = build_reflect_prompt(&input(&l, &shown.prompts, &said, &episodes));
+    assert!(
+        p.starts_with("# Project\nshop-api\n\n# What this run is for\n"),
+        "{p}"
+    );
+    assert!(
+        p.contains(&format!(
+            "- L{id} [habit, this project, unconfirmed] Run the tests first (from P1, P3)\n"
+        )),
+        "{p}"
+    );
+    assert!(
+        p.contains("- P1 Mon 2026-11-30 00:53 (agent, session s1): prompt 1\n"),
+        "{p}"
+    );
+    assert!(p.contains("(agent, session s1): prompt 1\n"), "{p}");
+    assert!(p.contains("- S4 Tue 2026-12-01 00:53: message 4\n"), "{p}");
+    assert!(p.contains(": message 4\n"), "{p}");
+    assert!(
+        p.contains("- E5 [ci] CI is red on main → turned it down\n"),
+        "{p}"
+    );
+    // The developer's own instruction, never doppel's learned mute.
+    assert!(p.contains(
+        "# Standing instructions they gave you (never restate one as a lesson)\n- Answer in German\n"
+    ));
+    assert!(!p.contains("Dependabot"), "{p}");
+    assert!(p.ends_with("At\nmost one op per lesson.\n"), "{p}");
+}
+
+#[test]
+fn reflect_prompt_is_bounded() {
+    let mut l = Ledger::default();
+    for n in 0..MAX_LESSONS + 10 {
+        l.lessons.push(Lesson {
+            id: format!("{n:06x}"),
+            text: "y".repeat(5000),
+            kind: "values".into(),
+            evidence: (0..30).map(Cited::Prompt).collect(),
+            ..Lesson::default()
+        });
+    }
+    let prompts: Vec<JournalEntry> = (0..500)
+        .map(|n| JournalEntry {
+            text: "p".repeat(5000),
+            session: "s".repeat(500),
+            ..typed(n, "s1", 0)
+        })
+        .collect();
+    let messages: Vec<ThreadMessage> = (0..200)
+        .map(|n| ThreadMessage {
+            text: "m".repeat(5000),
+            reply_to: Some(1),
+            ..said(n, 1)
+        })
+        .collect();
+    let said = said_lines(&messages, &[], |_| Some("a".repeat(5000)));
+    assert_eq!(said.len(), REFLECT_SAID_SHOWN);
+    let episodes: Vec<Episode> = (0..300)
+        .map(|n| Episode {
+            text: "e".repeat(5000),
+            category: Some("c".repeat(500)),
+            ..clicked(n, 0)
+        })
+        .collect();
+    let p = build_reflect_prompt(&input(&l, &prompts, &said, &episodes));
+    let lines = |prefix: &str| p.lines().filter(|l| l.starts_with(prefix)).count();
+    assert_eq!(lines("- P"), REFLECT_PROMPTS_SHOWN);
+    assert_eq!(lines("- S"), REFLECT_SAID_SHOWN);
+    assert_eq!(lines("- E"), REFLECT_CLICKS_SHOWN);
+    assert_eq!(lines("- L"), MAX_LESSONS);
+    // The newest are the ones shown.
+    assert!(p.contains("- P499 ") && !p.contains("- P379 "));
+    assert!(p.contains("- E299 ") && !p.contains("- E239 "));
+    let longest = p.lines().map(|l| l.chars().count()).max().unwrap();
+    assert!(longest < 1000, "{longest}");
+    assert!(p.chars().count() < 140_000, "{}", p.chars().count());
+    assert!(p.contains("# Your job"));
+}
+
+#[test]
+fn reflect_prompt_shows_the_correction_a_verdict_carries() {
+    let l = Ledger::default();
+    let messages = [
+        ThreadMessage {
+            reply_to: Some(2),
+            text: "no, the timeout belongs in the client".into(),
+            ..said(10, 1)
+        },
+        ThreadMessage {
+            reply_to: Some(2),
+            text: "actually that one was wrong".into(),
+            ..said(11, 1)
+        },
+    ];
+    let verdicts = [
+        verdict(
+            10,
+            VerdictKind::Corrected,
+            Some("the timeout belongs in the client"),
+            EffectState::Applied,
+        ),
+        // Undone: not their verdict any more.
+        verdict(11, VerdictKind::Wrong, None, EffectState::Undone),
+    ];
+    let said = said_lines(&messages, &verdicts, |seq| {
+        (seq == 2).then(|| "Add a timeout to the payment webhook".to_string())
+    });
+    let p = build_reflect_prompt(&input(&l, &[], &said, &[]));
+    assert!(
+        p.contains(
+            ", answering \"Add a timeout to the payment webhook\": no, the timeout belongs in \
+             the client (corrected you; their correction: the timeout belongs in the client)\n"
+        ),
+        "{p}"
+    );
+    assert!(p.contains(": actually that one was wrong\n"), "{p}");
+    assert!(!p.contains("said it was wrong"), "{p}");
+}

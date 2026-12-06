@@ -1127,7 +1127,7 @@ const ACTIVITY_PHRASE: Record<DoppelActivityKind, string> = {
   looking: "checking",
   answering: "answering",
   studying: "studying the project",
-  reflecting: "thinking over how its reports landed",
+  reflecting: "thinking over what it learned",
   researching: "investigating",
   ideas: "looking for ideas",
   scouting: "researching dependencies",

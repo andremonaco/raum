@@ -477,14 +477,7 @@ fn no_model_op_allows_a_check() {
                 .collect(),
             ..DoppelOps::default()
         };
-        l.apply_ops(
-            &ops,
-            LedgerLimits {
-                allow_lessons: true,
-                ..LedgerLimits::default()
-            },
-            NOW,
-        );
+        l.apply_ops(&ops, LedgerLimits::default(), NOW);
         // The effect functions of the chat take back, never allow.
         let _ = leave_out(&mut l, &q.id, &q.items[1].key);
         let part = q.items[0].part.clone();

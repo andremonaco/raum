@@ -392,7 +392,7 @@ doppel says what it is busy with while it is at it, per project:
 | Investigating a card, looking for ideas | magnifier | "investigating", "looking for ideas" |
 | A scout researching a dependency | magnifier | "researching tokio…" |
 | Polling the watches, running a health check, merging a dependency update | slow scan | "checking the watches", "running fly status -a my-app…", "merging dependency update #123…" |
-| A look, an answer to you, a reflection, a fix being started | looking around | "checking", "answering", "thinking over how its reports landed", "starting a fix" |
+| A look, an answer to you, a reflection, a fix being started | looking around | "checking", "answering", "thinking over what it learned", "starting a fix" |
 
 Several can run at once (a scout beside an investigation). The face and the
 status words show the most telling one — a fix being started, then a study,
@@ -544,23 +544,28 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 - **It learns what you value, not only what to drop.** Every look is shown
   its own track record with you per category, and the things you acted on
   most recently, as the kind of thing to look for more of.
-- **It keeps lessons about you.** Once a few reports have a verdict, a cheap
-  reflection run looks back at what you acted on, turned down and called
-  wrong, at what you wrote to doppel, and at what you typed to your coding
-  agents. raum knows what it sent itself (messages between agents, command
+- **It learns from what you do yourself.** What you type to your agents and
+  how you handle its cards are kept for four months, each marked with who
+  acted: you, doppel, or another agent; what you write to doppel stays in
+  the chat. raum knows what it sent itself (messages between agents, command
   output, commit and review briefs, doppel's own launch prompts), and only a
   prompt you submitted with your own Enter counts as yours; anything it
-  cannot tell is left out. What you typed is kept for 120 days for this. It
-  keeps at most ten
-  one-sentence lessons current ("acts on
-  backend reliability; ignores frontend refactors"). Lessons are shown to
-  every later run — looks, research scouts, ideas, investigations — and to
-  you under *What it has learned about you*, where each can be forgotten. A
-  lesson switches nothing off; it shifts what doppel looks for. When you
-  give your agents the same correction three or more times and it is not
-  written down in the project, the reflection proposes recording it. A
-  reflection that fails is tried again a few hours later; only one that
-  worked waits for new verdicts.
+  cannot tell is left out. When the budget allows, a cheap reflection run
+  with no tools reads only that, each thing with an id, and keeps its
+  lessons current ("acts on backend reliability; ignores frontend
+  refactors"): a day after the last one once you did five things, soon
+  after you corrected doppel, and after a week if you did anything at all.
+  A lesson names the things behind it, and code keeps it only when each of
+  them was shown to that run; until three of them agree, in at least two
+  sessions, it is not confirmed yet. Lessons about how you want work done
+  come only from your own words. How you handle cards only changes what
+  doppel interrupts you for. Lessons are shown to later runs (looks,
+  research scouts, ideas, investigations) and to you under *What it has
+  learned about you*, where each can be forgotten; a reflection says
+  nothing in the chat. A lesson switches nothing off; it shifts what doppel
+  looks for. If you tell doppel to stop watching your sessions, it also
+  stops learning from what you type. A reflection that fails is tried
+  again a few hours later.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what
@@ -885,9 +890,9 @@ state, kubeconfigs, `credentials` and `secrets` data files, Docker's
 study or a scout. Configuration variables are read as names only.
 
 **Runs that read the project are denied them where the harness allows.** A
-study has no tools and a scout no file tools, so neither can open anything.
-Looks, chat, reflection and investigations keep their read tools, and there
-the harness has to enforce it:
+study and a reflection have no tools and a scout no file tools, so none of
+them can open anything. Looks, chat and investigations keep their read
+tools, and there the harness has to enforce it:
 
 | Harness     | What a look's tools are denied |
 | ----------- | ------------------------------ |
@@ -1168,9 +1173,9 @@ it needs from one is the `HeadlessHarness` trait
 with `harness_for(kind)`; nothing else in doppel matches on the harness. An
 impl provides:
 
-- **the command** for each run shape: *triage* (looks and chat; reflect
-  runs the same shape in an empty directory), *digest* (studies: no tools of
-  any kind, empty directory, everything in the prompt), *scout* (web only,
+- **the command** for each run shape: *triage* (looks and chat), *digest*
+  (studies and reflections: no tools of any kind, empty directory,
+  everything in the prompt), *scout* (web only,
   no file tools, empty directory) and *research* (investigations and ideas:
   prose, the harness's own system prompt kept),
 - **read-only enforcement** by the harness itself — an OS sandbox or a tool

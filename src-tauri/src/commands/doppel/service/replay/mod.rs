@@ -746,7 +746,6 @@ fn apply_answer(
     let limits = LedgerLimits {
         max_open: case.max_open,
         observe_auto: !outside && case.on_its_own.iter().any(|c| c == "observe"),
-        allow_lessons: false,
         outside_input: outside,
         live_sessions: &live,
     };
