@@ -31,7 +31,9 @@ use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
 use raum_core::doppel::duty::{Tell, budget_frees_at};
-use raum_core::doppel::{DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_OPERATIONS};
+use raum_core::doppel::{
+    DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_ISSUES, WATCH_OPERATIONS,
+};
 use raum_core::store::StoreError;
 use tauri::{AppHandle, Runtime};
 use tracing::warn;
@@ -107,13 +109,8 @@ async fn follow(
         }
     };
     // The work kinds' own syncs (plan 60): code only, at any pace.
-    for sync in [
-        respond::sync,
-        maintain::sync,
-        operate::sync,
-        tidy::sync,
-        evolve::sync,
-    ] {
+    tells.extend(respond::sync(svc, slug, root, muted(WATCH_ISSUES), report, now).await);
+    for sync in [maintain::sync, operate::sync, tidy::sync, evolve::sync] {
         tells.extend(sync(slug, report, now));
     }
     decision::settle_from_items(store, slug, &ledger);

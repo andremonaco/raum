@@ -7,14 +7,15 @@
 use std::collections::BTreeMap;
 
 use raum_core::config::DoppelConfig;
+use raum_core::doppel::duty::respond;
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, covering};
 use raum_core::doppel::duty::{Evidence, EvidenceSource};
 use raum_core::doppel::situation::{Commitment, Focus, OutsideAuthors, Selection, WorkState};
 use raum_core::doppel::{
-    Actor, DoppelStore, Duty, DutyFilter, DutyState, DutyView, Ledger, Origin,
+    Actor, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, DutyView, Ledger, Origin,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 use tracing::warn;
 
 use super::service::{DoppelService, now_ms};
@@ -235,19 +236,19 @@ pub fn doppel_duty_settle<R: Runtime>(
 /// sentence when the duty is gone or the entry is not offered. `arg`: what
 /// the entry needs, if anything. A click bypasses the duty's run and money
 /// caps, never a switch the developer turned off.
-#[tauri::command(async)]
-pub fn doppel_duty_act<R: Runtime>(
+#[tauri::command]
+pub async fn doppel_duty_act<R: Runtime>(
     app: AppHandle<R>,
-    svc: State<'_, DoppelService>,
     project_slug: String,
     duty_id: String,
     action: String,
     arg: Option<String>,
 ) -> Result<String, String> {
     let _ = arg;
-    let said = super::duties::work::act(svc.store(), &project_slug, &duty_id, &action)?;
+    let svc = app.state::<DoppelService>().inner().clone();
+    let said = super::duties::work::act(&app, &svc, &project_slug, &duty_id, &action).await;
     super::notify(&app, &project_slug);
-    Ok(said)
+    said
 }
 
 /// Why `how` is not taken on `duty`: it is not among what the duty offers
@@ -288,6 +289,8 @@ fn settle(
         }
         let (state, result) = if how == ACTION_DONE {
             (DutyState::Done, "You marked it done.")
+        } else if d.kind == DutyKind::Respond {
+            (DutyState::Dropped, respond::NOT_NEEDED)
         } else {
             (DutyState::Dropped, "You said it is not needed.")
         };

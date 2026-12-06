@@ -37,6 +37,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use raum_core::config::{DependabotMerge, DoppelConfig, REVIEW_GATE_STATUS_CONTEXT};
+use raum_core::doppel::duty::respond::{self, IssueRow};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::knowledge::redact_output;
 use raum_core::doppel::routines::parse_utc_offset;
@@ -60,8 +61,9 @@ const AUDIT_TIMEOUT: Duration = Duration::from_secs(90);
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// Individual facts per watch; the rest is folded into one summary line.
 const MAX_FACTS_PER_WATCH: usize = 8;
-/// Open issues asked for per beat.
-const ISSUES_LISTED: usize = 20;
+/// Open issues asked for per beat: the aggregate fact's page, and what
+/// respond's sync follows from (plan 60 §3.1).
+const ISSUES_LISTED: usize = 50;
 /// Open Dependabot alerts asked for per beat (GitHub's largest page).
 const ALERTS_LISTED: usize = 100;
 /// Runs on the default branch asked for per beat. A workflow whose newest
@@ -112,6 +114,9 @@ pub struct WatchReport {
     /// nothing they left out reads as gone.
     pub capped: Vec<String>,
     pub dependabot: Vec<DependabotPr>,
+    /// The open issues, one row each, when the issues watch ran: what
+    /// respond's sync reads (`duties::respond`).
+    pub issues: Vec<IssueRow>,
 }
 
 impl WatchReport {
@@ -139,6 +144,7 @@ impl WatchReport {
         }
         self.facts.extend(polled.facts);
         self.dependabot.extend(polled.dependabot);
+        self.issues.extend(polled.issues);
     }
 }
 
@@ -147,6 +153,7 @@ impl WatchReport {
 struct Polled {
     facts: Vec<Fact>,
     dependabot: Vec<DependabotPr>,
+    issues: Vec<IssueRow>,
     /// Keep facts already reported, but don't clear absent ones.
     incomplete: Option<String>,
     /// The poll ran, but saw only part of what the watch covers: these are
@@ -572,11 +579,15 @@ async fn poll_issues(root: &Path) -> Result<Option<Polled>, String> {
             "--limit",
             &ISSUES_LISTED.to_string(),
             "--json",
-            "number,title,url,author,labels",
+            "number,title,url,author,labels,createdAt,updatedAt,assignees,milestone",
         ],
     )
     .await;
-    Ok(Some(Polled::facts(parse_issues(&gh_json(out)?))))
+    let json = gh_json(out)?;
+    Ok(Some(Polled {
+        issues: respond::parse_list(&json),
+        ..Polled::facts(parse_issues(&json))
+    }))
 }
 
 /// Run each audit with a lockfile. A partial result can raise findings,
@@ -1918,7 +1929,7 @@ mod tests {
                 .starts_with("#12 Crash on resize [bug, p1] — u12\n#11 Typo — u11")
         );
         assert!(parse_issues(&json!([])).is_none());
-        // A full page (tauri-apps/tauri had 1304 open) is not "20 issues".
+        // A full page (tauri-apps/tauri had 1304 open) is not "50 issues".
         let page: Vec<Value> = (0..ISSUES_LISTED)
             .map(|n| json!({ "number": 100 - n, "title": "t", "url": "u" }))
             .collect();
@@ -1926,7 +1937,7 @@ mod tests {
             parse_issues(&Value::Array(page))
                 .unwrap()
                 .summary
-                .starts_with("20 or more open issues; newest: #100")
+                .starts_with("50 or more open issues; newest: #100")
         );
     }
 

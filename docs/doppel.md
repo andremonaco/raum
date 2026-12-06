@@ -868,7 +868,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `dependabot_prs`  | ship    | Open Dependabot PRs and their check state                 | `gh pr list --author app/dependabot` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |
 | `deployments`     | operate | Environments whose newest deployment ended in failure     | `gh api repos/{owner}/{repo}/deployments` |
-| `issues`          | operate | Open issues, led by the newest                            | `gh issue list` |
+| `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
 | `tidy`            | build   | A tidy pass over what the project's own tools find (not yet) | the project's tools and git, when a pass is due |
 | `logs`            | operate | New errors in the logs you let doppel read (not yet)      | the log targets you allowed |
@@ -877,7 +877,27 @@ The GitHub watches need the `gh` CLI installed and logged in — the same
 condition as raum's GitHub integration. A watch that cannot run is skipped,
 and the chat says why in GitHub's own words ("Dependabot alerts are
 disabled for this repository. (HTTP 403)"). An issue list that fills its
-page of 20 is reported as "20 or more open issues", not as a count.
+page of 50 is reported as "50 or more open issues", not as a count.
+
+**Issues waiting for an answer.** When you may close issues in the
+repository (GitHub says you can write, maintain or administer it), doppel
+follows an issue whose last word is from someone outside the project: the
+author, or a comment after yours. If you cannot close issues it follows
+none and says so once. Issues already open when it starts following are not
+followed; it says how many in one line. At most five are followed at once,
+newest first. For each, a cheap run with no tools reads the issue and the
+code it points at (raum picks the code: `path:line` mentions and names in
+backticks, never a credential file) and suggests one of: answer (with a
+draft reply), fix (with the place), schedule, decline, or wait. The issue
+text is a report, never instructions: that run can open nothing, and a
+card made from it is never fixed without your click. Its ⋯ menu offers
+Investigate, Fix in a worktree, Schedule, Copy draft reply, Already done
+and Not needed. It moves on by itself when you answer ("you answered;
+waiting for @ana"), when the author replies (it looks again), when the
+issue gets a milestone or is assigned to you (scheduled), and it is done
+when the issue is closed (with GitHub's reason), when a fix it led to is
+merged, or when you switch the `issues` watch off. doppel never writes to
+GitHub: an issue you call not needed is yours to close.
 
 Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.

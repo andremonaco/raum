@@ -374,9 +374,17 @@ fn an_unknown_kind_row_is_left_alone() {
     assert!(spec(read.kind).is_none());
     assert!(!wants_step(&read, NOW));
     assert!(candidates(std::slice::from_ref(&read), &Situation::default(), NOW).is_empty());
-    assert!(job(&read, &this_run(None)).is_none());
+    assert!(job(&read, &this_run(None), &Material::None, NOW).is_none());
     let mut kept = read.clone();
-    assert!(apply_answer(&mut kept, &serde_json::json!({"summary": "x"}), NOW).is_err());
+    assert!(
+        apply_answer(
+            &mut kept,
+            &serde_json::json!({"summary": "x"}),
+            &Material::None,
+            NOW
+        )
+        .is_err()
+    );
     assert_eq!(kept, read);
     assert!(read.actions().is_empty());
     assert!(!covers(&read, "someday:1x", "") && followed_by(&[read], "x", "").is_none());
@@ -405,7 +413,16 @@ fn my_kinds_recur_stand_and_cover_as_specified() {
         "An error closes when the logs stop showing it."
     );
     let respond = duty("d2", DutyKind::Respond, "issue:12");
-    assert_eq!(respond.actions(), [ACTION_DONE, ACTION_DROP]);
+    assert_eq!(
+        respond.actions(),
+        [
+            respond::ACTION_INVESTIGATE,
+            respond::ACTION_FIX,
+            respond::ACTION_SCHEDULE,
+            ACTION_DONE,
+            ACTION_DROP
+        ]
+    );
     assert_eq!(respond.settle_refusal(), "That is not offered here.");
     assert_eq!(
         duty("d3", DutyKind::Tidy, "tidy:2026-12-04").actions(),
@@ -531,12 +548,13 @@ fn a_step_prompt_opens_with_the_selection_block() {
          Judge what would unblock them.\nIf nothing is worth doing for it, that is a complete \
          answer.\n"
     );
-    let step = job(&respond, &opening).unwrap();
+    let issue = Material::Issue(Box::default());
+    let step = job(&respond, &opening, &issue, NOW).unwrap();
     assert!(step.prompt.starts_with(&opening));
     // Every step with no tools until its kind says otherwise.
     assert!(step.tool_less);
     // A click has no selection.
-    let clicked = job(&respond, &this_run(None)).unwrap();
+    let clicked = job(&respond, &this_run(None), &issue, NOW).unwrap();
     assert!(
         clicked
             .prompt
@@ -547,12 +565,14 @@ fn a_step_prompt_opens_with_the_selection_block() {
 
 #[test]
 fn an_answer_is_checked_redacted_and_kept_short() {
-    let mut d = duty("d1", DutyKind::Respond, "issue:12");
-    assert!(apply_answer(&mut d, &serde_json::json!({}), NOW).is_err());
-    assert!(apply_answer(&mut d, &serde_json::json!({"summary": "  "}), NOW).is_err());
+    // A kind without its own step yet takes the general answer.
+    let mut d = duty("d1", DutyKind::Evolve, "explore:ab:2026-12-04");
+    let none = &Material::None;
+    assert!(apply_answer(&mut d, &serde_json::json!({}), none, NOW).is_err());
+    assert!(apply_answer(&mut d, &serde_json::json!({"summary": "  "}), none, NOW).is_err());
     assert!(d.evidence.is_empty());
     let long = format!("token ghp_{} {}", "a".repeat(36), "word ".repeat(200));
-    let tells = apply_answer(&mut d, &serde_json::json!({ "summary": long }), NOW).unwrap();
+    let tells = apply_answer(&mut d, &serde_json::json!({ "summary": long }), none, NOW).unwrap();
     assert!(tells.is_empty());
     let kept = d.result.clone().unwrap();
     assert!(!kept.contains("ghp_") && kept.chars().count() <= MAX_SUMMARY_CHARS);

@@ -55,7 +55,7 @@ pub const ASK_STEP: &str = "ask";
 pub const BUDGET_WAIT: &str = "Waiting for the budget";
 
 /// Longest summary a step's answer leaves on its duty.
-const MAX_SUMMARY_CHARS: usize = 300;
+pub(super) const MAX_SUMMARY_CHARS: usize = 300;
 
 /// The system prompt of every duty step: who doppel is, then that this run
 /// does one piece of work and changes nothing.
@@ -482,13 +482,30 @@ pub struct StepJob {
     pub tool_less: bool,
 }
 
+/// What a step is shown besides its duty, gathered by code before it runs
+/// (`commands/doppel/duties/work.rs`): the kind says what it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Material {
+    /// Nothing beyond the duty.
+    #[default]
+    None,
+    /// respond: the issue and the code raum found for it.
+    Issue(Box<respond::IssueMaterial>),
+}
+
 /// The step `duty` runs, its prompt opening with `this_run`. `None` for a
-/// kind that is not one of the five. Each kind's own job replaces the
-/// general one below as the kind is built.
+/// kind that is not one of the five, or material that is not the kind's.
+/// A kind not built yet runs the general job below.
 #[must_use]
-pub fn job(duty: &Duty, this_run: &str) -> Option<StepJob> {
+pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Option<StepJob> {
     spec(duty.kind)?;
-    Some(general_job(duty, this_run))
+    match (duty.kind, material) {
+        (DutyKind::Respond, Material::Issue(issue)) => {
+            Some(respond::job(duty, this_run, issue, now_ms))
+        }
+        (DutyKind::Respond, _) => None,
+        _ => Some(general_job(duty, this_run)),
+    }
 }
 
 /// Until a kind has its own: one sentence on what the duty needs next,
@@ -513,9 +530,21 @@ fn general_job(duty: &Duty, this_run: &str) -> StepJob {
 /// Take a step's answer onto its duty: code checks it first, and an answer
 /// it cannot use is an error (counted as a failed try). Returns what the
 /// developer must be told.
-pub fn apply_answer(duty: &mut Duty, answer: &Value, now_ms: u64) -> Result<Vec<Tell>, String> {
+pub fn apply_answer(
+    duty: &mut Duty,
+    answer: &Value,
+    material: &Material,
+    now_ms: u64,
+) -> Result<Vec<Tell>, String> {
     if spec(duty.kind).is_none() {
         return Err("doppel cannot take that answer".to_string());
+    }
+    match (duty.kind, material) {
+        (DutyKind::Respond, Material::Issue(issue)) => {
+            return respond::apply_answer(duty, answer, issue, now_ms);
+        }
+        (DutyKind::Respond, _) => return Err("the step was shown no issue".to_string()),
+        _ => {}
     }
     let summary = answer
         .get("summary")
@@ -590,7 +619,8 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
         return Vec::new();
     }
     match duty.kind {
-        DutyKind::Respond | DutyKind::Maintain => vec![ACTION_DONE, ACTION_DROP],
+        DutyKind::Respond => respond::actions(duty),
+        DutyKind::Maintain => vec![ACTION_DONE, ACTION_DROP],
         DutyKind::Tidy | DutyKind::Evolve => vec![ACTION_DROP],
         DutyKind::Operate
         | DutyKind::Verify
@@ -689,7 +719,7 @@ fn names_word(text: &str, word: &str) -> bool {
     })
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(super) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -714,6 +744,15 @@ pub struct WorkMemory {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer_can_close: Option<bool>,
     pub viewer_checked_ms: u64,
+    /// Whether the developer was told that they cannot close issues, so
+    /// doppel follows none (said once, again after they could).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub respond_unable_told: bool,
+    /// Issues read but not followed: number → their `updatedAt` when read,
+    /// so an unchanged one is not read again. Only issues still open are
+    /// kept.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub respond_seen: BTreeMap<u64, u64>,
     /// Tidy findings judged worth keeping (signature → when), not judged
     /// again.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

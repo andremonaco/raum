@@ -12,13 +12,13 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use raum_core::agent::AgentKind;
 use raum_core::config::DoppelConfig;
-use raum_core::doppel::duty::work::{self, DUTY_SYSTEM_PROMPT, GateInput, Tier};
-use raum_core::doppel::duty::{Budget, Duty, Tell};
+use raum_core::doppel::duty::work::{self, DUTY_SYSTEM_PROMPT, GateInput, Material, Tier};
+use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, Budget, Duty, Tell};
 use raum_core::doppel::situation::Action;
 use raum_core::doppel::{
     ActivityKind, DoppelStore, DutyFilter, DutyKind, HeadlessMode, HeadlessSpec, Ledger, ModelTier,
@@ -59,6 +59,12 @@ pub(in super::super) trait StepEnv: Clone + Send + Sync + 'static {
         default: Option<AgentKind>,
         tier: Tier,
     ) -> Option<AgentKind>;
+    /// What the step is shown besides its duty, read by code first.
+    fn material(
+        &self,
+        root: &Path,
+        duty: &Duty,
+    ) -> impl Future<Output = Result<Material, String>> + Send;
     fn run(
         &self,
         svc: &DoppelService,
@@ -131,6 +137,14 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
         }
     }
 
+    fn material(
+        &self,
+        root: &Path,
+        duty: &Duty,
+    ) -> impl Future<Output = Result<Material, String>> + Send {
+        gather(root.to_path_buf(), duty.clone())
+    }
+
     fn run(
         &self,
         svc: &DoppelService,
@@ -156,6 +170,14 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
                 ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             }
         }
+    }
+}
+
+/// What each kind's step is shown, read by its own module.
+async fn gather(root: PathBuf, duty: Duty) -> Result<Material, String> {
+    match duty.kind {
+        DutyKind::Respond => super::respond::material(&root, &duty).await,
+        _ => Ok(Material::None),
     }
 }
 
@@ -370,8 +392,29 @@ pub(in super::super) async fn run_step<E: StepEnv>(
             .model_override()
             .or_else(|| harness_for(harness)?.default_model(ModelTier::Strong)),
     };
-    let job = work::job(&duty, &work::this_run(selection.as_ref()))
-        .ok_or("This version of raum cannot do that.")?;
+    // Read by code before anything is paid for; a read that fails is a
+    // failed try, with no run.
+    let material = match env.material(&root, &duty).await {
+        Ok(material) => material,
+        Err(why) => {
+            let now = now_ms();
+            let _ = svc.store().update_duty(slug, duty_id, now, |d| {
+                work::still_asking(d) && {
+                    work::step_failed(d, &why, now);
+                    true
+                }
+            });
+            env.changed(slug);
+            return Err(why);
+        }
+    };
+    let job = work::job(
+        &duty,
+        &work::this_run(selection.as_ref()),
+        &material,
+        started_at,
+    )
+    .ok_or("This version of raum cannot do that.")?;
     let scratch = svc.run_dir(slug);
     let mode = if job.tool_less {
         HeadlessMode::Digest {
@@ -424,7 +467,11 @@ pub(in super::super) async fn run_step<E: StepEnv>(
         if moved_on {
             return true;
         }
-        match out.answer.as_ref().map(|a| work::apply_answer(d, a, now)) {
+        match out
+            .answer
+            .as_ref()
+            .map(|a| work::apply_answer(d, a, &material, now))
+        {
             Ok(Ok(told)) => tells = told,
             Ok(Err(why)) => {
                 work::step_failed(d, &why, now);
@@ -484,26 +531,46 @@ pub(in super::super) async fn run_step<E: StepEnv>(
 
 // ---- clicks --------------------------------------------------------------
 
-/// The developer picked one of a duty's own ⋯ entries (not `done` or
-/// `drop`: those go through `doppel_duty_settle`). Returns the sentence the
-/// hint line shows, or why nothing happened. Each kind adds its entries as
-/// it is built; until then every one is refused with the duty's reason.
-pub(in super::super) fn act(
+/// The duty a click on its own ⋯ entry `action` acts on (not `done` or
+/// `drop`: those go through `doppel_duty_settle`), or why nothing happens.
+pub(in super::super) fn check_act(
     store: &DoppelStore,
     slug: &str,
     duty_id: &str,
     action: &str,
-) -> Result<String, String> {
+) -> Result<Duty, String> {
     let duty = store
         .duties(slug, DutyFilter::All)
         .into_iter()
         .find(|d| d.id == duty_id)
         .ok_or(GONE)?;
-    debug!(
-        project = slug,
-        duty = duty_id,
-        action,
-        "doppel: duty action refused"
-    );
-    Err(duty.settle_refusal().to_string())
+    let own = !matches!(action, ACTION_DONE | ACTION_DROP);
+    if !own || !duty.actions().contains(&action) {
+        debug!(
+            project = slug,
+            duty = duty_id,
+            action,
+            "doppel: duty action refused"
+        );
+        return Err(duty.settle_refusal().to_string());
+    }
+    Ok(duty)
+}
+
+/// The developer picked one of a duty's own ⋯ entries. Returns the sentence
+/// the hint line shows, or why nothing happened. A click is the developer
+/// acting: it bypasses the duty's run and money caps, never a switch they
+/// turned off.
+pub(in super::super) async fn act<R: Runtime>(
+    app: &AppHandle<R>,
+    svc: &DoppelService,
+    slug: &str,
+    duty_id: &str,
+    action: &str,
+) -> Result<String, String> {
+    let duty = check_act(svc.store(), slug, duty_id, action)?;
+    match duty.kind {
+        DutyKind::Respond => super::respond::act(app, svc, slug, &duty, action).await,
+        _ => Err(duty.settle_refusal().to_string()),
+    }
 }
