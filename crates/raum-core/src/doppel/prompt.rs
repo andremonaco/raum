@@ -912,11 +912,22 @@ or run)\n\n",
             .as_deref()
             .filter(|r| item.status == ItemStatus::Open && !r.trim().is_empty())
         {
-            let _ = writeln!(
-                p,
-                "  investigated: {}",
-                one_line(&redact_text(research), MAX_RESEARCH_SHOWN)
-            );
+            // A report that read web pages is outside text (plan 70 A7):
+            // the look knows it exists, never what it says.
+            if item.research_is_outside() && refs {
+                p.push_str(
+                    "  investigated with web pages; the report is for the developer, not you\n",
+                );
+            } else {
+                if item.research_is_outside() {
+                    authority.taint(authority::REASON_CARD);
+                }
+                let _ = writeln!(
+                    p,
+                    "  investigated: {}",
+                    one_line(&redact_text(research), MAX_RESEARCH_SHOWN)
+                );
+            }
         }
         if !item.evidence.is_empty() {
             let _ = writeln!(p, "  evidence: {}", item.evidence.join("; "));

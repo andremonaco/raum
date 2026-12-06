@@ -3729,7 +3729,9 @@ impl DoppelService {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
                 if let Some(report) = &attach {
-                    ledger.set_research(&id, report, now);
+                    let card_outside = ledger.items.iter().any(|i| i.id == id && i.outside_input);
+                    let origin = research_origin(manual, card_outside);
+                    ledger.set_research(&id, report, origin, now);
                     // A fix it recommends is only marked: the developer
                     // starts it. "Not a real problem" closes the card.
                     if let Some(decision) = &decided {
@@ -4355,7 +4357,7 @@ impl DoppelService {
         let scratch = self.run_dir(slug);
         let spec = headless_spec(
             harness,
-            HeadlessMode::Research,
+            research_mode(manual),
             cfg.strong
                 .model_override()
                 .or_else(|| harness_for(harness)?.default_model(ModelTier::Strong))
@@ -5922,6 +5924,19 @@ pub(super) fn file_lines(root: &Path, rel: &str) -> Option<usize> {
     Some(String::from_utf8_lossy(&text).lines().count().max(1))
 }
 
+/// The run an investigation is (plan 70 A7): with the web only on the
+/// developer's click (`manual`); one doppel starts on its own reads the
+/// project and nothing else, on every harness.
+pub(super) fn research_mode(manual: bool) -> HeadlessMode<'static> {
+    HeadlessMode::Research { web: manual }
+}
+
+/// Who stands behind an investigation's report: outside text when it read
+/// web pages or the card it was given was outside text, else the project.
+pub(super) fn research_origin(web: bool, card_outside: bool) -> raum_core::doppel::Origin {
+    raum_core::doppel::Origin::of_run(web || card_outside)
+}
+
 /// The project's `DOPPEL.md` (root, then `.raum/`) as read now, with the
 /// path it was found at, or nothing. Its text is redacted (it is committed
 /// prose); its blob is over the bytes as read (plan 70 A6).
@@ -6720,6 +6735,56 @@ mod tests {
         assert_eq!(found.path, ".raum/DOPPEL.md");
         assert_eq!(found.text, "project notes");
         assert_eq!(found.blob, approval::blob_of(b"project notes"));
+    }
+
+    /// Plan 70 A7: an investigation the developer clicked keeps the web on
+    /// every harness and its report counts as outside text; one doppel
+    /// starts on its own has no web tool and its report is the project's
+    /// (unless the card was outside text already).
+    #[test]
+    fn clicked_research_keeps_the_web_and_records_outside_origin() {
+        use raum_core::doppel::Origin;
+        const WEB: [&str; 5] = ["WebSearch", "WebFetch", "--search", "websearch", "webfetch"];
+        let scratch = tempfile::tempdir().unwrap();
+        for h in HARNESSES {
+            let spec = |manual| {
+                let mut spec = headless_spec(
+                    h.kind(),
+                    research_mode(manual),
+                    None,
+                    RESEARCH_SYSTEM_PROMPT,
+                    "QUESTION",
+                    Path::new("/repo"),
+                    scratch.path(),
+                )
+                .unwrap();
+                // A deny list names the web tools it refuses.
+                if let Some(i) = spec.args.iter().position(|a| a == "--disallowedTools") {
+                    spec.args.remove(i + 1);
+                }
+                format!("{spec:?}")
+            };
+            let clicked = spec(true);
+            assert!(WEB.iter().any(|w| clicked.contains(w)), "{:?}", h.kind());
+            let automatic = spec(false);
+            assert!(!WEB.iter().any(|w| automatic.contains(w)), "{:?}", h.kind());
+        }
+        assert_eq!(research_origin(true, false), Origin::ModelFromOutsideText);
+        assert_eq!(research_origin(false, true), Origin::ModelFromOutsideText);
+        assert_eq!(research_origin(false, false), Origin::ModelFromProject);
+        let mut ledger = Ledger::default();
+        ledger.items.push(raum_core::doppel::DoppelItem {
+            id: "aa0001".into(),
+            ..raum_core::doppel::DoppelItem::default()
+        });
+        ledger.set_research("aa0001", "report", research_origin(true, false), 1);
+        assert!(ledger.items[0].research_is_outside());
+        ledger.set_research("aa0001", "report", research_origin(false, false), 2);
+        assert!(!ledger.items[0].research_is_outside());
+        // `plan_research` and `research` use exactly these.
+        let source = include_str!("service.rs");
+        assert!(source.contains("            research_mode(manual),\n"));
+        assert!(source.contains("let origin = research_origin(manual, card_outside);"));
     }
 
     #[test]

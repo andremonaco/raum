@@ -452,7 +452,7 @@ mod tests {
         let scout = spec(HeadlessMode::Scout { schema: &schema });
         assert_eq!(allowed(&scout), ["webfetch", "websearch"]);
 
-        let research = spec(HeadlessMode::Research);
+        let research = spec(HeadlessMode::Research { web: true });
         assert_eq!(
             allowed(&research),
             ["read", "grep", "glob", "list", "webfetch", "websearch"]
@@ -489,7 +489,7 @@ mod tests {
         let schema = ops_schema();
         for s in [
             spec(HeadlessMode::Triage { schema: &schema }),
-            spec(HeadlessMode::Research),
+            spec(HeadlessMode::Research { web: true }),
         ] {
             let read = tool_rules(&s, "read");
             assert_eq!(read[0], ("*".to_string(), "allow".to_string()));
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn runs_leave_nothing_behind_and_skip_plugins_and_sharing() {
-        let s = spec(HeadlessMode::Research);
+        let s = spec(HeadlessMode::Research { web: true });
         let env = |key: &str| {
             s.env
                 .iter()
@@ -566,7 +566,7 @@ mod tests {
         let message = look.stdin.unwrap();
         assert!(message.starts_with("PROMPT\n\n") && message.contains("JSON Schema"));
 
-        let research = spec(HeadlessMode::Research);
+        let research = spec(HeadlessMode::Research { web: true });
         let config: Value = serde_json::from_str(&research.env[0].1).unwrap();
         assert!(config["agent"][AGENT].get("prompt").is_none());
         assert_eq!(research.stdin.as_deref(), Some("SYS\n\nPROMPT"));

@@ -1139,11 +1139,12 @@ impl Ledger {
     }
 
     /// Attach a stronger agent's report to an item.
-    pub fn set_research(&mut self, id: &str, report: &str, now_ms: u64) -> bool {
+    pub fn set_research(&mut self, id: &str, report: &str, origin: Origin, now_ms: u64) -> bool {
         let Some(item) = self.item_mut(id) else {
             return false;
         };
         item.research = Some(clip(report, MAX_RESEARCH_CHARS));
+        item.research_origin = origin;
         item.updated_at_ms = now_ms;
         true
     }
@@ -3471,7 +3472,7 @@ mod tests {
         let mut l = ledger_with(&["a", "b", "c"]);
         let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
         l.dismiss(&ids[0], DismissReason::AlreadyDone, 2000);
-        l.set_research(&ids[1], "report", 2000);
+        l.set_research(&ids[1], "report", Origin::ModelFromProject, 2000);
         l.item_mut(&ids[1]).unwrap().research_requested = true;
         l.learn(2001);
         assert_eq!(l.responses("sessions", 2001), (2, 0));
@@ -3784,8 +3785,8 @@ mod tests {
         let mut l = ledger_with(&["a", "b"]);
         let ids: Vec<String> = l.items.iter().map(|i| i.id.clone()).collect();
         // doppel investigated "a" on its own; the user asked for "b".
-        l.set_research(&ids[0], "report", 2000);
-        l.set_research(&ids[1], "report", 2000);
+        l.set_research(&ids[0], "report", Origin::ModelFromProject, 2000);
+        l.set_research(&ids[1], "report", Origin::ModelFromProject, 2000);
         l.item_mut(&ids[1]).unwrap().research_requested = true;
         l.learn(2001);
         assert_eq!(l.responses("sessions", 2001), (1, 0));

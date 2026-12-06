@@ -78,9 +78,11 @@ pub enum HeadlessMode<'a> {
     /// to look things up.
     Scout { schema: &'a Value },
     /// A stronger agent investigating one question: answer is prose, the
-    /// harness keeps its own system prompt (ours is added) and may also
-    /// search the web. Still read-only.
-    Research,
+    /// harness keeps its own system prompt (ours is added). Still
+    /// read-only. `web`: it may also search and read the web. Only research
+    /// the developer clicked has it; one doppel starts on its own never
+    /// does, on any harness (plan 70 A7).
+    Research { web: bool },
     /// Getting to know a project (hydration): like triage (JSON answer, our
     /// system prompt) but with no tools of any kind — no files, no shell, no
     /// web, no MCP — in an empty directory. raum reads the docs, chats and
@@ -390,7 +392,7 @@ mod tests {
         assert!(
             headless_spec(
                 AgentKind::Shell,
-                HeadlessMode::Research,
+                HeadlessMode::Research { web: true },
                 None,
                 "",
                 "",
@@ -406,7 +408,7 @@ mod tests {
     fn research(kind: AgentKind, model: Option<&ModelOverride>) -> HeadlessSpec {
         headless_spec(
             kind,
-            HeadlessMode::Research,
+            HeadlessMode::Research { web: true },
             model,
             "SYS",
             "QUESTION",

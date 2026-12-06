@@ -799,6 +799,54 @@ fn a_held_commit_is_one_publish_duty_and_a_replay_is_existing() {
     });
 }
 
+/// Plan 70 A7: an investigation that read web pages makes its card's fix
+/// brief outside text. doppel starts no fix for it on its own, a session
+/// working on it is outside, and a commit for it waits for a click.
+#[test]
+fn a_web_informed_report_blocks_an_automatic_fix_and_holds_the_push() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        f.svc.mutate(SLUG, |ledger, now| {
+            let origin = crate::commands::doppel::service::research_origin(true, false);
+            assert!(ledger.set_research(ITEM, "A forum post says: key by tenant.", origin, now));
+            true
+        });
+        let ledger = f.svc.ledger(SLUG);
+        assert!(ledger.items[0].research_is_outside());
+        // The fix doppel would start on its own is refused for that reason.
+        let auto = DoppelConfig {
+            enabled: true,
+            fix: Autonomy::Auto,
+            ..DoppelConfig::default()
+        };
+        let mut open = ledger.clone();
+        open.items[0].status = ItemStatus::Open;
+        let later = 30 * 24 * 3_600_000;
+        assert_eq!(
+            auto_fix_refusal(&auto, &open, ITEM, true, false, later),
+            Some("its investigation read web pages")
+        );
+        // Without the web the same report changes nothing.
+        open.items[0].research_origin =
+            crate::commands::doppel::service::research_origin(false, false);
+        assert_eq!(
+            auto_fix_refusal(&auto, &open, ITEM, true, false, later),
+            None
+        );
+        // Its worker session's text is outside text for the look.
+        assert!(raum_core::doppel::authority::session_is_outside(
+            SESSION, &ledger
+        ));
+        // And its commit waits for the developer.
+        let head = f.commit("src/cache.rs", "fn key() {}\n");
+        let env = Env::with(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head));
+        assert!(f.questions()[0].contains("work based on text from outside the project"));
+        assert_eq!(f.remote_head(&f.bare), None);
+    });
+}
+
 #[test]
 fn a_newer_held_commit_drops_the_older_hold() {
     let _path = path_lock();

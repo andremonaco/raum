@@ -602,7 +602,7 @@ mod tests {
         for mode in [
             HeadlessMode::Triage { schema: &schema },
             HeadlessMode::Scout { schema: &schema },
-            HeadlessMode::Research,
+            HeadlessMode::Research { web: true },
             HeadlessMode::Digest { schema: &schema },
         ] {
             let s = Codex.spec(&RunRequest {

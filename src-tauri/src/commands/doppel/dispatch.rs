@@ -211,6 +211,8 @@ pub(super) fn auto_fix_refusal(
         Some("the plan is nearly used up")
     } else if item.outside_input {
         Some("it came from text written outside the project")
+    } else if item.research_is_outside() {
+        Some("its investigation read web pages")
     } else if item.fix_declined {
         Some("you said no to pushing its last fix")
     } else if item.pr.as_ref().is_some_and(|pr| pr.state == "open") {

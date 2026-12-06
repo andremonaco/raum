@@ -1517,8 +1517,13 @@ OpenCode.
 you normally work with — unless `[doppel.strong]` says otherwise. It is used
 for:
 
-- *Investigate*: headless, read-only (file reading plus the web), 15-minute
-  limit, at most `daily_strong_cap` per project per day (default 6).
+- *Investigate*: headless, read-only, 15-minute limit, at most
+  `daily_strong_cap` per project per day (default 6). One you click reads
+  the project and the web; one doppel starts on its own reads only the
+  project, with no web tool on any harness. A report that read web pages
+  counts as outside text: a look sees only that the card was investigated,
+  doppel starts no fix for that card on its own, and a fix's commit for it
+  waits for your Allow.
 - *Fix in a worktree*: an ordinary interactive session you can watch and
   steer, which cannot publish. It runs only on a harness that can be kept
   from pushing (today Codex): an OS sandbox without network in which it may
@@ -1766,7 +1771,7 @@ outside text, or kept before it recorded where a fact came from, are not
 shown to a look either. A `DOPPEL.md` and instructions committed in
 `.raum.toml` reach the look only as you approved them (see
 [DOPPEL.md](#doppelmd)); until then only the run that reads outside text
-sees them.
+sees them. Investigations doppel starts on its own do not use the web.
 
 A fix doppel started is followed to its pull request: the card shows the
 pull request and its checks, the thread says when it opens, fails or goes
@@ -2012,10 +2017,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   on your clipboard for you to post.
 - A cleanup pull request never starts on its own: Open a cleanup PR is
   always your click.
-- Research without the web is built only for an exploration doppel starts on
-  its own. An investigation of a card it starts on its own (with
-  `research = "auto"`) may still read the web, and a dependency update is
-  investigated only on your click.
+- A dependency update is investigated only on your click.
 - The stronger agent's harness and model are set in `config.toml` (`[doppel.strong]`); Settings picks only the harness doppel itself runs on, which the stronger agent follows unless pinned.
 
 ## Code

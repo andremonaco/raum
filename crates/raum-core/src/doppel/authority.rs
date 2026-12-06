@@ -81,15 +81,17 @@ pub fn item_is_outside(item: &DoppelItem) -> bool {
 }
 
 /// A session working on a card from outside text: doppel started it on
-/// such a card (its launch brief carries that text). Decided from the
-/// ledger only, never from what the session's prompts say.
+/// such a card, or on one whose investigation read web pages (its launch
+/// brief carries that text, plan 70 A7). Decided from the ledger only,
+/// never from what the session's prompts say.
 #[must_use]
 pub fn session_is_outside(session: &str, ledger: &Ledger) -> bool {
     !session.is_empty()
-        && ledger
-            .items
-            .iter()
-            .any(|i| i.outside_input && i.dispatched && i.claimed_by.as_deref() == Some(session))
+        && ledger.items.iter().any(|i| {
+            (i.outside_input || i.research_is_outside())
+                && i.dispatched
+                && i.claimed_by.as_deref() == Some(session)
+        })
 }
 
 /// Outside-written: a report from a source that may carry outside text, or

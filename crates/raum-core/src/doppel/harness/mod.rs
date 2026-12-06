@@ -516,19 +516,19 @@ impl RunRequest<'_> {
             HeadlessMode::Triage { schema }
             | HeadlessMode::Scout { schema }
             | HeadlessMode::Digest { schema } => Some(schema.to_string()),
-            HeadlessMode::Research => None,
+            HeadlessMode::Research { .. } => None,
         }
     }
 
     pub fn research(&self) -> bool {
-        matches!(self.mode, HeadlessMode::Research)
+        matches!(self.mode, HeadlessMode::Research { .. })
     }
 
-    /// May use the web.
+    /// May use the web: a scout, and research the developer clicked.
     pub fn online(&self) -> bool {
         matches!(
             self.mode,
-            HeadlessMode::Scout { .. } | HeadlessMode::Research
+            HeadlessMode::Scout { .. } | HeadlessMode::Research { web: true }
         )
     }
 
@@ -885,7 +885,8 @@ mod tests {
             for mode in [
                 HeadlessMode::Triage { schema: &schema },
                 HeadlessMode::Scout { schema: &schema },
-                HeadlessMode::Research,
+                HeadlessMode::Research { web: true },
+                HeadlessMode::Research { web: false },
                 HeadlessMode::Digest { schema: &schema },
             ] {
                 let run = RunRequest {
@@ -941,6 +942,52 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Plan 70 A7: an investigation doppel starts on its own gets no web
+    /// tool on any harness (Claude Code: neither offered nor allowed, and
+    /// refused besides; Codex: no `--search`; OpenCode: neither `webfetch`
+    /// nor `websearch`). One the developer clicked keeps the web.
+    #[test]
+    fn automatic_research_has_no_web_tools_on_any_harness() {
+        const WEB: [&str; 5] = ["WebSearch", "WebFetch", "--search", "websearch", "webfetch"];
+        const DENY: &str = "--disallowedTools";
+        for h in HARNESSES {
+            let spec = |web| {
+                h.spec(&RunRequest {
+                    mode: HeadlessMode::Research { web },
+                    model: None,
+                    system_prompt: "SYS",
+                    prompt: "PROMPT",
+                    project_root: Path::new("/repo"),
+                    scratch: Path::new("/state/doppel/p"),
+                })
+            };
+            // What the run may use: everything handed to the harness but
+            // the value of a deny list.
+            let offered = |mut s: HeadlessSpec| {
+                let denies = s.args.iter().position(|a| a == DENY).map(|i| i + 1);
+                let denied = denies.map(|i| s.args.remove(i)).unwrap_or_default();
+                (format!("{s:?}"), denied)
+            };
+            let (off, denied) = offered(spec(false));
+            for w in WEB {
+                assert!(!off.contains(w), "{:?} offline offers {w}: {off}", h.kind());
+            }
+            if !denied.is_empty() {
+                assert!(
+                    denied.contains("WebSearch") && denied.contains("WebFetch"),
+                    "{:?}: {denied}",
+                    h.kind()
+                );
+            }
+            let (on, _) = offered(spec(true));
+            assert!(
+                WEB.iter().any(|w| on.contains(w)),
+                "{:?} clicked research lost the web: {on}",
+                h.kind()
+            );
         }
     }
 

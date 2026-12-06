@@ -128,7 +128,13 @@ impl HeadlessHarness for ClaudeCode {
             ]);
         }
         if run.reads_project() {
-            args.extend(["--disallowedTools".to_string(), secret_read_denies()]);
+            let mut denies = secret_read_denies();
+            if run.research() && !online {
+                // Research without the web (plan 70 A7): the web tools are
+                // not offered and refused besides.
+                denies.push_str(",WebSearch,WebFetch");
+            }
+            args.extend(["--disallowedTools".to_string(), denies]);
         }
         let model = run.model_id();
         if let Some(m) = &model {
@@ -381,7 +387,7 @@ mod tests {
         let schema = ops_schema();
         for mode in [
             HeadlessMode::Triage { schema: &schema },
-            HeadlessMode::Research,
+            HeadlessMode::Research { web: true },
             HeadlessMode::Scout { schema: &schema },
             HeadlessMode::Digest { schema: &schema },
         ] {

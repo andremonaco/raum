@@ -164,7 +164,9 @@ impl Subject {
                     pushed: item.fix_pushed.clone(),
                     review_rounds: item.fix_review_rounds,
                     snapshot: item.fix_git_snapshot.clone(),
-                    outside_input: item.outside_input,
+                    // Its own text, or an investigation that read web
+                    // pages, which its fix brief carries (plan 70 A7).
+                    outside_input: item.outside_input || item.research_is_outside(),
                     why: item.why.clone(),
                     evidence: item.evidence.clone(),
                     approved: None,
@@ -507,7 +509,6 @@ fn holds(
             }
         }
     }
-    // A7 adds `research_origin`; until then outside input is the card's.
     if subject.outside_input {
         reasons.push(HeldReason::OutsideText);
     }

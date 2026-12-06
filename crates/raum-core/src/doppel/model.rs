@@ -126,6 +126,12 @@ pub struct DoppelItem {
     /// Report of the stronger agent doppel dispatched to look into this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub research: Option<String>,
+    /// Who stands behind `research` (plan 70 A7): `ModelFromProject` for an
+    /// investigation without the web on a card from the project,
+    /// `ModelFromOutsideText` when it read web pages or the card came from
+    /// outside text. `Unknown` before A7 or without a report.
+    #[serde(skip_serializing_if = "Origin::is_unknown")]
+    pub research_origin: Origin,
     /// Watch that produced the fact behind this item (`security_alerts`, …).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watch: Option<String>,
@@ -324,6 +330,14 @@ pub enum FixPrEvent {
 }
 
 impl DoppelItem {
+    /// Its investigation's report is text from outside the project (it read
+    /// web pages, or the card did): a fix brief that carries it is outside
+    /// text too (plan 70 A7).
+    #[must_use]
+    pub fn research_is_outside(&self) -> bool {
+        self.research.is_some() && self.research_origin == Origin::ModelFromOutsideText
+    }
+
     /// Watch-shaped category used for learning and muting: the watch the
     /// item came from, else `ideas` for a next step and `sessions` for
     /// anything read off a session.

@@ -32,6 +32,12 @@ pub enum Origin {
 }
 
 impl Origin {
+    /// Nothing recorded (serde: left out of what is written).
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
+    }
+
     /// What a model run writes: outside text taints the whole run.
     #[must_use]
     pub fn of_run(outside_input: bool) -> Self {

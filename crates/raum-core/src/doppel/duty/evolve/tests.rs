@@ -638,6 +638,10 @@ fn explore_after_a_click_keeps_the_web() {
     detail.write(&mut d);
     let brief = explore_brief(&d, &material(), NOW);
     for &h in HARNESSES {
-        assert!(web_in(h, HeadlessMode::Research, &brief), "{:?}", h.kind());
+        assert!(
+            web_in(h, HeadlessMode::Research { web: true }, &brief),
+            "{:?}",
+            h.kind()
+        );
     }
 }
