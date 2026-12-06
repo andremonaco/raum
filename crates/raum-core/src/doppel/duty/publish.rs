@@ -19,6 +19,8 @@ pub const STEP_HELD: &str = "held";
 /// Why a held push was dropped on its own.
 pub const CARD_CLOSED: &str = "The card was closed.";
 pub const REPLACED: &str = "A newer commit replaced this one.";
+/// Why a held push of a line for the instruction file was dropped on its own.
+pub const LINE_CLOSED: &str = "The line is no longer waiting to be added.";
 /// Longest evidence line (the changed paths).
 const MAX_PATHS_TEXT: usize = 200;
 
@@ -128,10 +130,22 @@ pub fn dropped(duty: &Duty, why: &str) -> Duty {
 }
 
 /// Engine step. Never settles the push: only the developer's click does.
-/// Drops the row when its card is closed or gone ("The card was closed.");
-/// otherwise [`Step::Stay`].
+/// Drops the row when its card is closed or gone ("The card was closed."),
+/// or for a line when it no longer waits to be added; otherwise
+/// [`Step::Stay`].
 #[must_use]
 pub fn step(duty: &Duty, ledger: &Ledger, _seen: &Seen) -> Step {
+    use crate::doppel::ConventionState;
+    if let Some(id) = target(&duty.subject).and_then(|t| t.strip_prefix('C')) {
+        let waits = ledger.conventions.iter().any(|c| {
+            c.id == id && matches!(c.state, ConventionState::Accepted | ConventionState::Opened)
+        });
+        return if waits {
+            Step::Stay
+        } else {
+            Step::To(Box::new(dropped(duty, LINE_CLOSED)))
+        };
+    }
     let Some(id) = duty.item_id.as_deref() else {
         return Step::Stay;
     };

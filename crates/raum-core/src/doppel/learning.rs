@@ -675,6 +675,77 @@ pub fn answer_convention(
     Ok(c.clone())
 }
 
+/// The branches of lines raum committed whose pull request is still to
+/// come or still open (one `gh` lookup each per beat), newest first, at
+/// most `max`.
+#[must_use]
+pub fn awaited_convention_branches(ledger: &Ledger, max: usize) -> Vec<String> {
+    let mut waiting: Vec<&Convention> = ledger
+        .conventions
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.state,
+                ConventionState::Accepted | ConventionState::Opened | ConventionState::Failed
+            ) && c.branch.is_some()
+                && c.pr.as_ref().is_none_or(|pr| pr.state == "open")
+        })
+        .collect();
+    waiting.sort_by_key(|c| std::cmp::Reverse(c.answered_at_ms));
+    waiting
+        .into_iter()
+        .filter_map(|c| c.branch.clone())
+        .take(max)
+        .collect()
+}
+
+/// Take note of the pull requests on the branches of lines raum committed:
+/// merged is `Merged` (the line is in the file the agents read), closed
+/// without merging is `Declined` (never proposed again), an open one seen
+/// for a line left to the developer is `Opened`. Returns what to tell them.
+pub fn note_convention_prs(
+    ledger: &mut Ledger,
+    prs: &[(String, super::model::FixPr)],
+    now_ms: u64,
+) -> Vec<String> {
+    let mut told = Vec::new();
+    for (branch, pr) in prs {
+        let Some(c) = ledger.conventions.iter_mut().find(|c| {
+            c.branch.as_deref() == Some(branch.as_str())
+                && matches!(
+                    c.state,
+                    ConventionState::Accepted | ConventionState::Opened | ConventionState::Failed
+                )
+        }) else {
+            continue;
+        };
+        if c.pr.as_ref() == Some(pr) {
+            continue;
+        }
+        c.pr = Some(pr.clone());
+        match pr.state.as_str() {
+            "merged" => {
+                c.state = ConventionState::Merged;
+                c.merged_at_ms = now_ms;
+                told.push(format!(
+                    "Pull request #{} was merged: your agents now read \"{}\" in {}.",
+                    pr.number, c.line, c.target
+                ));
+            }
+            "closed" => {
+                c.state = ConventionState::Declined;
+                told.push(format!(
+                    "Pull request #{} with the line \"{}\" was closed without merging. I won't \
+                     propose it again.",
+                    pr.number, c.line
+                ));
+            }
+            _ => c.state = ConventionState::Opened,
+        }
+    }
+    told
+}
+
 /// The developer's messages to doppel as a reflection sees them, the
 /// newest [`REFLECT_SAID_SHOWN`]: each with the doppel message it answers
 /// (`answered`, by seq) and the verdict the chat made of it. A verdict the

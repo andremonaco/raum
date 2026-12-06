@@ -8,6 +8,7 @@
 //! re-reads it on every `doppel-changed` event.
 
 pub mod briefing;
+mod convention;
 pub mod dispatch;
 mod duties;
 mod learning;
@@ -1224,7 +1225,16 @@ pub fn doppel_convention_answer<R: Runtime>(
 ) -> Result<String, String> {
     let answered = learning::answer_convention(&svc, &project_slug, &convention_id, allow);
     notify(&app, &project_slug);
-    answered.map(|(said, _)| said)
+    let (said, convention) = answered?;
+    // Allow: the line's own worktree, its commit and the publisher, in the
+    // background.
+    if allow {
+        let svc = svc.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            convention::apply(&app, &svc, &project_slug, &convention.id).await;
+        });
+    }
+    Ok(said)
 }
 
 /// How doppel understands a project, for the project's settings

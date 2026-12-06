@@ -689,6 +689,13 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   when there is none, and the question names the agents that would not
   read it there. **Not this one** declines the line for good; doppel never
   asks about it again. It asks at most once a week, one line at a time.
+  **Allow** makes the line its own worktree on `doppel/convention-…` from
+  the default branch and one commit that adds only that line. raum's
+  publisher then reviews it, pushes it and opens the pull request, like a
+  fix. You allowed that line, so a commit of exactly that line is not asked
+  about again; a commit that changes anything more is. The line counts as
+  added once the pull request is merged; closed without merging counts as
+  no.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what

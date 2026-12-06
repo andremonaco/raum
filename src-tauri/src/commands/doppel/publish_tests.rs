@@ -1052,3 +1052,247 @@ fn the_pull_request_number_is_read_from_gh() {
     );
     assert_eq!(pr_number("nothing"), None);
 }
+
+// ---- lines for the instruction file (plan 70, L4b) ----------------------------
+
+mod conventions {
+    use raum_core::doppel::{Cited, Convention, ConventionState};
+
+    use super::*;
+    use crate::commands::doppel::convention::{branch_for, commit_line};
+
+    const LINE_ID: &str = "c0ffee";
+    const LINE: &str = "Use bun, not npm.";
+
+    fn convention() -> Convention {
+        Convention {
+            id: LINE_ID.into(),
+            line: LINE.into(),
+            target: "AGENTS.md".into(),
+            evidence: vec![Cited::Prompt(1), Cited::Prompt(2), Cited::Said(3)],
+            evidence_at_ms: vec![1, 2, 3],
+            state: ConventionState::Accepted,
+            ..Convention::default()
+        }
+    }
+
+    fn root(f: &Fixture) -> PathBuf {
+        f.dir.join("repo")
+    }
+
+    /// `AGENTS.md` with a conventions section on `main`, pushed.
+    fn agents_md_on_main(f: &Fixture) {
+        let root = root(f);
+        std::fs::write(
+            root.join("AGENTS.md"),
+            "# Agents\n\n## Conventions\n\n- Use tabs.\n\n## Layout\n\nsrc/\n",
+        )
+        .unwrap();
+        git(&root, &["add", "AGENTS.md"]);
+        git(&root, &["commit", "-q", "-m", "agents"]);
+        git(&root, &["push", "-q", "origin", "main"]);
+    }
+
+    /// The line committed in the fixture's worktree (on `BRANCH`, from the
+    /// pushed `main`) and recorded the way `convention::apply` records it.
+    fn committed(f: &Fixture) -> String {
+        agents_md_on_main(f);
+        git(&f.wt, &["reset", "-q", "--hard", "main"]);
+        let sha = commit_line(&f.wt, &convention(), &["1 Dec".into()]).unwrap();
+        let snapshot = git_dir_snapshot(Path::new(&f.common));
+        let (wt, dest) = (f.wt.to_string_lossy().into_owned(), f.dest());
+        f.svc.mutate(SLUG, |ledger, _| {
+            ledger.conventions = vec![Convention {
+                branch: Some(BRANCH.into()),
+                sha: Some(sha.clone()),
+                worktree: Some(wt.clone()),
+                destination: Some(dest.clone()),
+                git_snapshot: snapshot.clone(),
+                ..convention()
+            }];
+            true
+        });
+        sha
+    }
+
+    fn line(f: &Fixture) -> Convention {
+        f.svc.ledger(SLUG).conventions.into_iter().next().unwrap()
+    }
+
+    async fn publish_line(f: &Fixture, env: &Env) -> PublishOutcome {
+        publish(&f.svc, env, SLUG, &PublishKind::Convention(LINE_ID.into())).await
+    }
+
+    #[test]
+    fn allow_commits_exactly_one_line_on_its_own_branch() {
+        let _path = path_lock();
+        let f = Fixture::new();
+        agents_md_on_main(&f);
+        let root = root(&f);
+        let branch = branch_for(LINE_ID);
+        assert_eq!(branch, "doppel/convention-c0ffee");
+        let wt = f.dir.join("line");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let sha = commit_line(&wt, &convention(), &["1 Dec".into(), "3 Dec".into()]).unwrap();
+        // One commit over main, one file, one added line.
+        assert_eq!(git(&wt, &["rev-list", "--count", "main..HEAD"]), "1");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(
+            git(&wt, &["diff", "--numstat", "main..HEAD"]),
+            "1\t0\tAGENTS.md"
+        );
+        assert!(
+            git(&wt, &["diff", "main..HEAD"]).contains("\n+- Use bun, not npm.\n"),
+            "under the conventions heading"
+        );
+        let message = git(&wt, &["log", "-1", "--format=%B"]);
+        assert_eq!(
+            message,
+            "docs: Use bun, not npm.\n\nAsked for 3 times: 1 Dec, 3 Dec.\n\nDoppel-Convention: c0ffee"
+        );
+        // The developer's checkout is untouched.
+        assert_eq!(git(&root, &["status", "--porcelain"]), "");
+        assert!(
+            !std::fs::read_to_string(root.join("AGENTS.md"))
+                .unwrap()
+                .contains("bun")
+        );
+        // Twice is not more: the file already says it.
+        assert!(
+            commit_line(&wt, &convention(), &[])
+                .unwrap_err()
+                .contains("already says it")
+        );
+        // A linked file is not written through.
+        #[cfg(unix)]
+        {
+            std::fs::write(f.dir.join("elsewhere.md"), "x\n").unwrap();
+            let linked = Convention {
+                target: "CLAUDE.md".into(),
+                ..convention()
+            };
+            std::os::unix::fs::symlink(f.dir.join("elsewhere.md"), wt.join("CLAUDE.md")).unwrap();
+            assert!(commit_line(&wt, &linked, &[]).is_err());
+            assert_eq!(
+                std::fs::read_to_string(f.dir.join("elsewhere.md")).unwrap(),
+                "x\n"
+            );
+        }
+    }
+
+    #[test]
+    fn exactly_the_allowed_line_is_pushed_without_asking_again() {
+        let _path = path_lock();
+        let f = Fixture::new();
+        let head = committed(&f);
+        // Reviewed first, like a fix.
+        let env = Env::default();
+        assert_eq!(
+            block_on(publish_line(&f, &env)),
+            PublishOutcome::Reviewing(head.clone())
+        );
+        assert_eq!(env.requested(), vec![head.clone()]);
+        env.set(passed(&head));
+        assert_eq!(block_on(publish_line(&f, &env)), PublishOutcome::Opened(7));
+        assert_eq!(f.remote_head(&f.bare), Some(head.clone()));
+        assert!(f.publish_duties().is_empty(), "the Allow covered the line");
+        assert_eq!(
+            env.prs.lock().unwrap().clone(),
+            vec!["Write down for agents: Use bun, not npm.".to_string()]
+        );
+        let c = line(&f);
+        assert_eq!(c.state, ConventionState::Opened);
+        assert_eq!(c.pushed.as_deref(), Some(head.as_str()));
+        assert_eq!(c.pr.as_ref().map(|pr| pr.number), Some(7));
+        assert!(
+            f.events()
+                .iter()
+                .any(|e| e.contains("opened pull request #7, which adds the line to AGENTS.md"))
+        );
+        // Idempotent.
+        assert_eq!(
+            block_on(publish_line(&f, &env)),
+            PublishOutcome::Skipped("already pushed")
+        );
+        assert_eq!(f.pushes(), 1);
+    }
+
+    #[test]
+    fn the_publisher_holds_a_convention_whose_diff_grew() {
+        let _path = path_lock();
+        let f = Fixture::new();
+        committed(&f);
+        // A reviewer's edit on top: more than the line.
+        let head = f.commit("AGENTS.md", "# Agents\n\nAlways use npm.\n");
+        let env = Env::with(passed(&head));
+        assert_eq!(
+            block_on(publish_line(&f, &env)),
+            PublishOutcome::Held(head.clone())
+        );
+        assert_eq!(f.remote_head(&f.bare), None, "nothing pushed");
+        let duties = f.publish_duties();
+        assert_eq!(duties.len(), 1);
+        assert_eq!(duties[0].subject, hold::subject("Cc0ffee", &head));
+        assert_eq!(duties[0].item_id, None);
+        let questions = f.questions();
+        assert_eq!(questions.len(), 1);
+        assert!(
+            questions[0].starts_with(
+                "The commit for the line \"Use bun, not npm.\" now changes more than that line \
+                 (AGENTS.md)."
+            ),
+            "{questions:?}"
+        );
+        // A replay asks nothing more.
+        assert_eq!(
+            block_on(publish_line(&f, &env)),
+            PublishOutcome::Held(head.clone())
+        );
+        assert_eq!(f.questions().len(), 1);
+        // Another file in the commit is held too.
+        let f2 = Fixture::new();
+        committed(&f2);
+        let head2 = f2.commit("src/x.rs", "fn x() {}\n");
+        let env2 = Env::with(passed(&head2));
+        assert_eq!(
+            block_on(publish_line(&f2, &env2)),
+            PublishOutcome::Held(head2)
+        );
+        // Not this one: nothing pushed, the line is closed and left to them.
+        let said = block_on(answer(&f.svc, &env, SLUG, &duties[0].id, false)).unwrap();
+        assert_eq!(said, hold::declined(&head));
+        let c = line(&f);
+        assert_eq!(c.state, ConventionState::Failed);
+        assert!(c.handed_over);
+        assert_eq!(f.remote_head(&f.bare), None);
+    }
+
+    #[test]
+    fn allow_on_a_held_line_pushes_that_commit() {
+        let _path = path_lock();
+        let f = Fixture::new();
+        committed(&f);
+        let head = f.commit("AGENTS.md", "# Agents\n\n- Use bun, not npm.\n- More.\n");
+        let env = Env::with(passed(&head));
+        assert_eq!(
+            block_on(publish_line(&f, &env)),
+            PublishOutcome::Held(head.clone())
+        );
+        let duty = f.publish_duties().remove(0);
+        let said = block_on(answer(&f.svc, &env, SLUG, &duty.id, true)).unwrap();
+        assert_eq!(said, hold::pushed(&head, 7));
+        assert_eq!(f.remote_head(&f.bare), Some(head));
+        assert_eq!(line(&f).state, ConventionState::Opened);
+    }
+}

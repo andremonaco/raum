@@ -1069,3 +1069,83 @@ fn the_convention_question_is_exact() {
     );
     assert!(!q.contains('—'));
 }
+
+#[test]
+fn a_merged_pr_marks_the_convention_merged() {
+    use crate::doppel::FixPr;
+    let pr = |number: u64, state: &str| FixPr {
+        number,
+        state: state.into(),
+        checks: "none".into(),
+        ..FixPr::default()
+    };
+    let line = |id: &str, branch: &str, state: ConventionState| Convention {
+        id: id.into(),
+        line: format!("Line {id}."),
+        target: "AGENTS.md".into(),
+        branch: Some(branch.into()),
+        state,
+        answered_at_ms: NOW,
+        ..Convention::default()
+    };
+    let mut l = Ledger {
+        conventions: vec![
+            line("a1", "doppel/convention-a1", ConventionState::Opened),
+            line("b2", "doppel/convention-b2", ConventionState::Opened),
+            line("c3", "doppel/convention-c3", ConventionState::Failed),
+            line("d4", "doppel/convention-d4", ConventionState::Declined),
+        ],
+        ..Ledger::default()
+    };
+    assert_eq!(awaited_convention_branches(&l, 8).len(), 3);
+    let told = note_convention_prs(
+        &mut l,
+        &[
+            ("doppel/convention-a1".into(), pr(5, "merged")),
+            ("doppel/convention-b2".into(), pr(6, "closed")),
+            // A line left to the developer that they opened themselves.
+            ("doppel/convention-c3".into(), pr(7, "open")),
+            // Declined stays declined.
+            ("doppel/convention-d4".into(), pr(8, "merged")),
+        ],
+        NOW + DAY_MS,
+    );
+    let state = |id: &str| l.conventions.iter().find(|c| c.id == id).unwrap().state;
+    assert_eq!(state("a1"), ConventionState::Merged);
+    assert_eq!(l.conventions[0].merged_at_ms, NOW + DAY_MS);
+    assert_eq!(state("b2"), ConventionState::Declined);
+    assert_eq!(state("c3"), ConventionState::Opened);
+    assert_eq!(state("d4"), ConventionState::Declined);
+    assert_eq!(
+        told,
+        vec![
+            "Pull request #5 was merged: your agents now read \"Line a1.\" in AGENTS.md."
+                .to_string(),
+            "Pull request #6 with the line \"Line b2.\" was closed without merging. I won't \
+             propose it again."
+                .to_string(),
+        ]
+    );
+    // Seen again unchanged: nothing more to say; only c3 is still awaited.
+    assert!(
+        note_convention_prs(
+            &mut l,
+            &[("doppel/convention-a1".into(), pr(5, "merged"))],
+            NOW
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        awaited_convention_branches(&l, 8),
+        vec!["doppel/convention-c3"]
+    );
+    // A declined line is never proposed again, also after its PR was closed.
+    let r = propose(
+        &mut l,
+        "",
+        "Line b2.",
+        &["P1", "P3", "S4"],
+        NOW + 30 * DAY_MS,
+    );
+    assert_eq!(refused(&r), Refusal::TurnedDown);
+}

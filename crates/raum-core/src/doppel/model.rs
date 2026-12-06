@@ -1106,10 +1106,28 @@ pub struct Convention {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unseen_by: Vec<AgentKind>,
     pub state: ConventionState,
+    /// `doppel/convention-{id}`, once Allow made its worktree.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The commit that adds the line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
+    /// The worktree the commit was made in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Where the publisher pushes it; recorded with the commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Destination>,
+    /// The repository's git settings and hooks when the commit was made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_snapshot: Option<GitDirSnapshot>,
+    /// Reviews of a reviewer's own commit on top.
+    pub review_rounds: u32,
+    /// The commit raum pushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<String>,
+    /// Left to the developer (said once).
+    pub handed_over: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<FixPr>,
     /// Times it was said in the 14 days before it was proposed.

@@ -457,9 +457,10 @@ impl DoppelService {
         ledger
     }
 
-    /// `branch` is one a fix of doppel's runs on, in the repository whose
-    /// shared git directory is `common_dir`: an item of a project in
-    /// `projects` (slug and root) started its fix there.
+    /// `branch` is one a fix of doppel's, or a line it adds to the
+    /// instruction file, runs on in the repository whose shared git
+    /// directory is `common_dir`, in a project of `projects` (slug and
+    /// root).
     pub fn is_doppel_branch(
         &self,
         common_dir: &str,
@@ -467,20 +468,21 @@ impl DoppelService {
         projects: &[(String, std::path::PathBuf)],
     ) -> bool {
         !self
-            .fixes_on_branch(common_dir, branch, projects)
+            .published_on_branch(common_dir, branch, projects)
             .is_empty()
     }
 
-    /// The items (project and id) whose fix runs on `branch` in the
+    /// The fixes (their cards) and lines whose commit is on `branch` in the
     /// repository whose shared git directory is `common_dir`, among
-    /// `projects` (slug and root). Only projects with such an item are asked
-    /// for their git directory.
-    pub fn fixes_on_branch(
+    /// `projects` (slug and root), with their project. Only projects with
+    /// such a branch are asked for their git directory.
+    pub(crate) fn published_on_branch(
         &self,
         common_dir: &str,
         branch: &str,
         projects: &[(String, std::path::PathBuf)],
-    ) -> Vec<(String, String)> {
+    ) -> Vec<(String, super::publish::PublishKind)> {
+        use super::publish::PublishKind;
         let same = |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(a), Ok(b)) => a == b,
             _ => a == b,
@@ -490,21 +492,28 @@ impl DoppelService {
         }
         let mut found = Vec::new();
         for (slug, root) in projects {
-            let ids: Vec<String> = self
-                .ledger(slug)
+            let ledger = self.ledger(slug);
+            let kinds: Vec<PublishKind> = ledger
                 .items
                 .iter()
                 .filter(|i| i.fix_branch.as_deref() == Some(branch))
-                .map(|i| i.id.clone())
+                .map(|i| PublishKind::Fix(i.id.clone()))
+                .chain(
+                    ledger
+                        .conventions
+                        .iter()
+                        .filter(|c| c.branch.as_deref() == Some(branch))
+                        .map(|c| PublishKind::Convention(c.id.clone())),
+                )
                 .collect();
-            if ids.is_empty() {
+            if kinds.is_empty() {
                 continue;
             }
             let here =
                 crate::commands::github::review_gate::git_common_dir(&root.to_string_lossy())
                     .is_some_and(|dir| same(&dir, common_dir));
             if here {
-                found.extend(ids.into_iter().map(|id| (slug.clone(), id)));
+                found.extend(kinds.into_iter().map(|kind| (slug.clone(), kind)));
             }
         }
         found
@@ -1814,6 +1823,22 @@ impl DoppelService {
                 for (id, line) in told {
                     self.post(slug, ThreadRole::Event, &line, Some(&id));
                 }
+            }
+        }
+        // The same for the lines raum added to the instruction file.
+        let lines =
+            raum_core::doppel::learning::awaited_convention_branches(&before, MAX_FIX_LOOKUPS);
+        if !lines.is_empty()
+            && let Some(prs) = watch::fix_prs(root, &lines, false).await
+        {
+            let mut told = Vec::new();
+            self.mutate(slug, |ledger, now| {
+                let before = ledger.conventions.clone();
+                told = raum_core::doppel::learning::note_convention_prs(ledger, &prs, now);
+                ledger.conventions != before
+            });
+            for line in told {
+                self.post(slug, ThreadRole::Event, &line, None);
             }
         }
         drop(watching);

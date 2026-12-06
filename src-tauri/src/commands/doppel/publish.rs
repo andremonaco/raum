@@ -26,10 +26,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::duty::{DutyKind, DutyState, Opened, Tell};
 use raum_core::doppel::publish::{
-    self as rules, Destination, HeldReason, git_dir_snapshot, held_paths, secret_shaped_paths,
-    short_sha,
+    self as rules, Destination, GitDirSnapshot, HeldReason, git_dir_snapshot, held_paths,
+    secret_shaped_paths, short_sha,
 };
-use raum_core::doppel::{DoppelItem, DutyFilter, ItemStatus, ThreadRole};
+use raum_core::doppel::{Convention, ConventionState, DutyFilter, FixPr, ItemStatus, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
 
@@ -89,13 +89,163 @@ pub(crate) trait PublishEnv: Send + Sync {
     ) -> impl Future<Output = Result<u64, String>> + Send;
 }
 
-/// One publish at a time per card: a turn's end and a review's end can
-/// arrive together.
+/// What raum publishes: the fix of a card, or a line for the project's
+/// instruction file the developer allowed (plan 70 §3.1, L4b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublishKind {
+    /// The card's id.
+    Fix(String),
+    /// The convention's id (without the `C`).
+    Convention(String),
+}
+
+impl PublishKind {
+    /// What a held push names (`<item id>` or `C<convention id>`), and the
+    /// lock key.
+    pub(crate) fn target(&self) -> String {
+        match self {
+            Self::Fix(id) => id.clone(),
+            Self::Convention(id) => format!("C{id}"),
+        }
+    }
+
+    /// The kind a held push's target names. Item ids are lowercase hex, so
+    /// a leading `C` is a convention.
+    fn from_target(target: &str) -> Self {
+        match target.strip_prefix('C') {
+            Some(id) => Self::Convention(id.to_string()),
+            None => Self::Fix(target.to_string()),
+        }
+    }
+}
+
+/// What the publisher reads of what it publishes, from the ledger.
+#[derive(Debug, Clone)]
+struct Subject {
+    kind: PublishKind,
+    /// The card, for a fix: what its posts and held push hang on.
+    item_id: Option<String>,
+    /// The card's title, or the pull request title of a line.
+    title: String,
+    destination: Option<Destination>,
+    worktree: Option<String>,
+    branch: String,
+    handed_over: bool,
+    taken_over: bool,
+    live: bool,
+    pushed: Option<String>,
+    review_rounds: u32,
+    snapshot: Option<GitDirSnapshot>,
+    outside_input: bool,
+    why: String,
+    evidence: Vec<String>,
+    /// A line: the file and the line the developer allowed, and the pull
+    /// request body.
+    approved: Option<(String, String)>,
+    body: Option<String>,
+}
+
+impl Subject {
+    fn load(svc: &DoppelService, slug: &str, kind: &PublishKind) -> Option<Self> {
+        let ledger = svc.ledger(slug);
+        match kind {
+            PublishKind::Fix(id) => {
+                let item = ledger.items.iter().find(|i| &i.id == id)?;
+                Some(Self {
+                    kind: kind.clone(),
+                    item_id: Some(id.clone()),
+                    title: item.title.clone(),
+                    destination: item.fix_destination.clone(),
+                    worktree: item.fix_worktree.clone(),
+                    branch: item.fix_branch.clone().unwrap_or_default(),
+                    handed_over: item.fix_handed_over,
+                    taken_over: item.fix_taken_over,
+                    live: item.status.is_live(),
+                    pushed: item.fix_pushed.clone(),
+                    review_rounds: item.fix_review_rounds,
+                    snapshot: item.fix_git_snapshot.clone(),
+                    outside_input: item.outside_input,
+                    why: item.why.clone(),
+                    evidence: item.evidence.clone(),
+                    approved: None,
+                    body: None,
+                })
+            }
+            PublishKind::Convention(id) => {
+                let c = ledger.conventions.iter().find(|c| &c.id == id)?;
+                Some(Self {
+                    kind: kind.clone(),
+                    item_id: None,
+                    title: rules::convention_title(&c.line),
+                    destination: c.destination.clone(),
+                    worktree: c.worktree.clone(),
+                    branch: c.branch.clone().unwrap_or_default(),
+                    handed_over: c.handed_over,
+                    taken_over: false,
+                    live: matches!(c.state, ConventionState::Accepted | ConventionState::Opened),
+                    pushed: c.pushed.clone(),
+                    review_rounds: c.review_rounds,
+                    snapshot: c.git_snapshot.clone(),
+                    outside_input: false,
+                    why: String::new(),
+                    evidence: Vec::new(),
+                    approved: Some((c.target.clone(), c.line.clone())),
+                    body: Some(super::convention::pr_body(svc, slug, c)),
+                })
+            }
+        }
+    }
+
+    /// The held push's subject target.
+    fn target(&self) -> String {
+        self.kind.target()
+    }
+
+    /// Change the ledger's record of it; `f` says whether it changed.
+    fn update(
+        &self,
+        svc: &DoppelService,
+        slug: &str,
+        f: impl FnOnce(&mut bool, &mut u32, &mut Option<String>, &mut Option<&mut Convention>) -> bool,
+    ) {
+        svc.mutate(slug, |ledger, now| match &self.kind {
+            PublishKind::Fix(id) => ledger.item_mut(id).is_some_and(|i| {
+                let changed = f(
+                    &mut i.fix_handed_over,
+                    &mut i.fix_review_rounds,
+                    &mut i.fix_pushed,
+                    &mut None,
+                );
+                if changed {
+                    i.updated_at_ms = now;
+                }
+                changed
+            }),
+            PublishKind::Convention(id) => ledger
+                .conventions
+                .iter_mut()
+                .find(|c| &c.id == id)
+                .is_some_and(|c| {
+                    let (mut handed, mut rounds, mut pushed) =
+                        (c.handed_over, c.review_rounds, c.pushed.clone());
+                    let mut other = Some(&mut *c);
+                    let changed = f(&mut handed, &mut rounds, &mut pushed, &mut other);
+                    c.handed_over = handed;
+                    c.review_rounds = rounds;
+                    c.pushed = pushed;
+                    changed
+                }),
+        });
+    }
+}
+
+/// One publish at a time per card or line: a turn's end and a review's end
+/// can arrive together.
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn lock_for(slug: &str, item_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let key = format!("{slug}\0{item_id}");
+fn lock_for(slug: &str, target: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = format!("{slug}\0{target}");
     LOCKS
         .lock()
         .map(|mut locks| locks.entry(key).or_default().clone())
@@ -105,7 +255,7 @@ fn lock_for(slug: &str, item_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 // ---- triggers -------------------------------------------------------------
 
 /// A review of a doppel branch finished (or could not start): publish the
-/// fix it was for. From the review gate; returns at once.
+/// fix or the line it was for. From the review gate; returns at once.
 pub(crate) fn after_review<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &str) {
     let (app, path, branch) = (app.clone(), path.to_string(), branch.to_string());
     tauri::async_runtime::spawn(async move {
@@ -116,8 +266,8 @@ pub(crate) fn after_review<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &
             return;
         };
         let projects = projects(&app);
-        for (slug, item_id) in svc.fixes_on_branch(&common, &branch, &projects) {
-            publish_and_tell(&app, &svc, &slug, &item_id).await;
+        for (slug, kind) in svc.published_on_branch(&common, &branch, &projects) {
+            publish_and_tell(&app, &svc, &slug, kind).await;
         }
     });
 }
@@ -136,19 +286,19 @@ pub(super) fn after_turn<R: Runtime>(
         item_id.to_string(),
     );
     tauri::async_runtime::spawn(async move {
-        publish_and_tell(&app, &svc, &slug, &item_id).await;
+        publish_and_tell(&app, &svc, &slug, PublishKind::Fix(item_id)).await;
     });
 }
 
-async fn publish_and_tell<R: Runtime>(
+pub(super) async fn publish_and_tell<R: Runtime>(
     app: &AppHandle<R>,
     svc: &DoppelService,
     slug: &str,
-    item_id: &str,
+    kind: PublishKind,
 ) {
     let env = AppEnv { app: app.clone() };
-    let outcome = publish_fix(svc, &env, slug, item_id).await;
-    info!(project = slug, item = item_id, ?outcome, "doppel: publish");
+    let outcome = publish(svc, &env, slug, &kind).await;
+    info!(project = slug, ?kind, ?outcome, "doppel: publish");
     super::notify(app, slug);
 }
 
@@ -173,28 +323,38 @@ fn projects<R: Runtime>(app: &AppHandle<R>) -> Vec<(String, PathBuf)> {
 
 // ---- the publisher --------------------------------------------------------
 
-/// Publish the fix of card `item_id`: steps 1–8 of plan 70's publisher, all
-/// code. See [`PublishOutcome`].
+/// Publish the fix of card `item_id`. See [`publish`].
+#[cfg(test)]
 pub(crate) async fn publish_fix(
     svc: &DoppelService,
     env: &impl PublishEnv,
     slug: &str,
     item_id: &str,
 ) -> PublishOutcome {
-    let lock = lock_for(slug, item_id);
+    publish(svc, env, slug, &PublishKind::Fix(item_id.to_string())).await
+}
+
+/// Publish a fix or a line: steps 1–8 of plan 70's publisher, all code. See
+/// [`PublishOutcome`].
+pub(crate) async fn publish(
+    svc: &DoppelService,
+    env: &impl PublishEnv,
+    slug: &str,
+    kind: &PublishKind,
+) -> PublishOutcome {
+    let lock = lock_for(slug, &kind.target());
     let _one = lock.lock().await;
-    let ledger = svc.ledger(slug);
-    let Some(item) = ledger.items.iter().find(|i| i.id == item_id).cloned() else {
+    let Some(subject) = Subject::load(svc, slug, kind) else {
         return PublishOutcome::Skipped("the card is gone");
     };
-    let (Some(dest), Some(worktree)) = (item.fix_destination.clone(), item.fix_worktree.clone())
+    let (Some(dest), Some(worktree)) = (subject.destination.clone(), subject.worktree.clone())
     else {
         return PublishOutcome::Skipped("not a fix raum publishes");
     };
-    if item.fix_handed_over {
+    if subject.handed_over {
         return PublishOutcome::Skipped("left to the developer");
     }
-    if !item.status.is_live() {
+    if !subject.live {
         return PublishOutcome::Skipped("the card is closed");
     }
     // 1. What there is to push.
@@ -211,30 +371,30 @@ pub(crate) async fn publish_fix(
     {
         return PublishOutcome::NothingToPush;
     }
-    if item.fix_pushed.as_deref() == Some(head.as_str()) {
+    if subject.pushed.as_deref() == Some(head.as_str()) {
         return PublishOutcome::Skipped("already pushed");
     }
     // 8. Nowhere to push.
     if dest.url.trim().is_empty() {
-        return hand_over(svc, slug, &item, rules::NO_REMOTE);
+        return hand_over(svc, slug, &subject, rules::NO_REMOTE);
     }
     // 2. Taken over: from the delivery records, never the prompt's text.
-    if item.fix_taken_over {
-        return hand_over(svc, slug, &item, rules::TAKEN_OVER);
+    if subject.taken_over {
+        return hand_over(svc, slug, &subject, rules::TAKEN_OVER);
     }
     // 3. The repository's git settings or hooks changed while it ran.
-    if settings_changed(&item, &common) {
-        return settings_hand_over(svc, slug, &item, &dest);
+    if settings_changed(subject.snapshot.as_ref(), &common) {
+        return settings_hand_over(svc, slug, &subject, &dest);
     }
     let Some(base) = base else {
-        return hand_over(svc, slug, &item, rules::UNKNOWN_CHANGE);
+        return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
     let Some(merge_base) = merge_base(&common, &head, &base) else {
-        return hand_over(svc, slug, &item, rules::UNKNOWN_CHANGE);
+        return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
     // 4. Review.
     if !env.gate_active() {
-        return hand_over(svc, slug, &item, rules::GATE_OFF);
+        return hand_over(svc, slug, &subject, rules::GATE_OFF);
     }
     let record = env
         .review(&common, &worktree, &dest.branch)
@@ -245,20 +405,17 @@ pub(crate) async fn publish_fix(
             GateStatus::Running => return PublishOutcome::Reviewing(head),
             GateStatus::Failed | GateStatus::Error => {
                 let reason = review_reason(&gate);
-                return hand_over(svc, slug, &item, &reason);
+                return hand_over(svc, slug, &subject, &reason);
             }
             // A reviewer's own commit on top: the new head is reviewed again,
             // at most twice.
             GateStatus::Passed => {
-                if item.fix_review_rounds >= MAX_REVIEW_ROUNDS {
-                    return hand_over(svc, slug, &item, rules::REVIEW_ROUNDS);
+                if subject.review_rounds >= MAX_REVIEW_ROUNDS {
+                    return hand_over(svc, slug, &subject, rules::REVIEW_ROUNDS);
                 }
-                svc.mutate(slug, |ledger, now| {
-                    ledger.item_mut(item_id).is_some_and(|i| {
-                        i.fix_review_rounds += 1;
-                        i.updated_at_ms = now;
-                        true
-                    })
+                subject.update(svc, slug, |_, rounds, _, _| {
+                    *rounds += 1;
+                    true
                 });
                 env.request_review(&worktree, &dest.branch, &head, &dest.base)
                     .await;
@@ -277,23 +434,28 @@ pub(crate) async fn publish_fix(
         }
     }
     // 5. Hold what the developer decides on.
-    let Some((reasons, paths)) = holds(&common, &merge_base, &head, &item) else {
-        return hand_over(svc, slug, &item, rules::UNKNOWN_CHANGE);
+    let Some((reasons, paths)) = holds(&common, &merge_base, &head, &subject) else {
+        return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
     if !reasons.is_empty() {
-        return hold_for_answer(svc, slug, &item, &dest, &worktree, &head, &reasons, &paths);
+        return hold_for_answer(
+            svc, slug, &subject, &dest, &worktree, &head, &reasons, &paths,
+        );
     }
     // 6–7. Push and open the pull request.
-    push_and_open(svc, env, slug, &item, &dest, &common, &head, &merge_base).await
+    push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await
 }
 
 /// Why the commit waits for a click, and the paths that say so; `None` when
-/// what it changes could not be read.
+/// what it changes could not be read. A line for the instruction file is
+/// not held for changing what agents read when its commit is exactly the
+/// line the developer allowed (`insert_line` of the file as it was, in that
+/// file only); anything more is held for it.
 fn holds(
     common: &str,
     merge_base: &str,
     head: &str,
-    item: &DoppelItem,
+    subject: &Subject,
 ) -> Option<(Vec<HeldReason>, Vec<String>)> {
     let range = format!("{merge_base}..{head}");
     let names = git_at(
@@ -316,11 +478,24 @@ fn holds(
             &range,
         ],
     )?;
+    let mut held = held_paths(&changed);
+    if let Some((path, line)) = &subject.approved {
+        if exactly_the_line(common, merge_base, head, &changed, path, line) {
+            held.retain(|(_, why)| *why != HeldReason::AgentInstructions);
+        } else if !held
+            .iter()
+            .any(|(p, why)| p == path && *why == HeldReason::AgentInstructions)
+        {
+            held.push((path.clone(), HeldReason::AgentInstructions));
+        }
+    }
     let mut reasons = Vec::new();
     let mut paths = Vec::new();
-    for (path, why) in held_paths(&changed) {
+    for (path, why) in held {
         reasons.push(why);
-        paths.push(path);
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
     }
     if diff.stdout.len() > MAX_DIFF_BYTES {
         reasons.push(HeldReason::SecretShaped);
@@ -333,19 +508,44 @@ fn holds(
         }
     }
     // A7 adds `research_origin`; until then outside input is the card's.
-    if item.outside_input {
+    if subject.outside_input {
         reasons.push(HeldReason::OutsideText);
     }
     Some((reasons, paths))
 }
 
-/// Open the held push for `head` (dropping the card's older ones) and ask,
-/// once.
+/// The commit changes `path` only, and exactly as adding `line` to it as it
+/// was at `merge_base` would.
+fn exactly_the_line(
+    common: &str,
+    merge_base: &str,
+    head: &str,
+    changed: &[String],
+    path: &str,
+    line: &str,
+) -> bool {
+    if changed != [path.to_string()] {
+        return false;
+    }
+    let at = |rev: &str| {
+        git_at(common, &["show", &format!("{rev}:{path}")])
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let Some(after) = at(head) else {
+        return false;
+    };
+    let before = at(merge_base).unwrap_or_default();
+    raum_core::doppel::instructions::insert_line(&before, line).as_deref() == Some(after.as_str())
+}
+
+/// Open the held push for `head` (dropping the older ones of the same card
+/// or line) and ask, once.
 #[allow(clippy::too_many_arguments)]
 fn hold_for_answer(
     svc: &DoppelService,
     slug: &str,
-    item: &DoppelItem,
+    subject: &Subject,
     dest: &Destination,
     worktree: &str,
     head: &str,
@@ -354,11 +554,12 @@ fn hold_for_answer(
 ) -> PublishOutcome {
     let now = now_ms();
     let store = svc.store();
-    let subject = hold::subject(&item.id, head);
+    let target = subject.target();
+    let held_subject = hold::subject(&target, head);
     for older in store.duties(slug, DutyFilter::Live) {
         if older.kind == DutyKind::Publish
-            && older.subject != subject
-            && hold::target(&older.subject) == Some(item.id.as_str())
+            && older.subject != held_subject
+            && hold::target(&older.subject) == Some(target.as_str())
         {
             let _ = store.update_duty(slug, &older.id, now, |d| {
                 if !d.state.is_live() {
@@ -370,9 +571,9 @@ fn hold_for_answer(
         }
     }
     let new = hold::new_hold(
-        &item.id,
-        Some(&item.id),
-        &item.title,
+        &target,
+        subject.item_id.as_deref(),
+        &subject.title,
         dest,
         worktree,
         head,
@@ -381,19 +582,28 @@ fn hold_for_answer(
     );
     match store.open_duty(slug, new, now) {
         Ok(Opened::New(duty)) => {
-            let text = rules::hold_question(
-                &item.title,
-                reasons,
-                paths,
-                head,
-                &dest.branch,
-                &repo_name(&dest.url),
-            );
+            let text = match &subject.approved {
+                Some((_, line)) => rules::convention_hold_question(
+                    line,
+                    paths,
+                    head,
+                    &dest.branch,
+                    &repo_name(&dest.url),
+                ),
+                None => rules::hold_question(
+                    &subject.title,
+                    reasons,
+                    paths,
+                    head,
+                    &dest.branch,
+                    &repo_name(&dest.url),
+                ),
+            };
             svc.post_tell(
                 slug,
                 &Tell {
                     duty_id: duty.id,
-                    item_id: Some(item.id.clone()),
+                    item_id: subject.item_id.clone(),
                     text,
                     urgent: false,
                 },
@@ -402,11 +612,11 @@ fn hold_for_answer(
         }
         Ok(Opened::Existing(_)) => PublishOutcome::Held(head.to_string()),
         Ok(Opened::Refused(why)) => {
-            warn!(project = slug, item = %item.id, why, "doppel: held push not opened");
+            warn!(project = slug, target, why, "doppel: held push not opened");
             PublishOutcome::Skipped("the held push could not be recorded")
         }
         Err(e) => {
-            warn!(project = slug, item = %item.id, error = %e, "doppel: held push not opened");
+            warn!(project = slug, target, error = %e, "doppel: held push not opened");
             PublishOutcome::Skipped("the held push could not be recorded")
         }
     }
@@ -419,23 +629,28 @@ async fn push_and_open(
     svc: &DoppelService,
     env: &impl PublishEnv,
     slug: &str,
-    item: &DoppelItem,
+    subject: &Subject,
     dest: &Destination,
     common: &str,
     sha: &str,
     merge_base: &str,
 ) -> PublishOutcome {
     if let Err(reason) = push(common, dest, sha) {
-        return hand_over(svc, slug, item, &reason);
+        return hand_over(svc, slug, subject, &reason);
     }
-    let commits = git_at(
-        common,
-        &["log", "--format=%B", &format!("{merge_base}..{sha}")],
-    )
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-    .unwrap_or_default();
-    let body = rules::pr_body(&item.why, &item.evidence, &commits, sha);
-    let number = match env.pull_request(common, dest, &item.title, &body).await {
+    let body = match &subject.body {
+        Some(body) => body.clone(),
+        None => {
+            let commits = git_at(
+                common,
+                &["log", "--format=%B", &format!("{merge_base}..{sha}")],
+            )
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+            rules::pr_body(&subject.why, &subject.evidence, &commits, sha)
+        }
+    };
+    let number = match env.pull_request(common, dest, &subject.title, &body).await {
         Ok(number) => number,
         Err(e) => {
             let reason = format!(
@@ -443,32 +658,43 @@ async fn push_and_open(
                 short_sha(sha),
                 first_line(&e)
             );
-            return hand_over(svc, slug, item, &reason);
+            return hand_over(svc, slug, subject, &reason);
         }
     };
-    let first = {
-        let mut first = false;
-        svc.mutate(slug, |ledger, now| {
-            ledger.item_mut(&item.id).is_some_and(|i| {
-                first = i.fix_pushed.as_deref() != Some(sha);
-                i.fix_pushed = Some(sha.to_string());
-                i.updated_at_ms = now;
-                first
-            })
-        });
+    let mut first = false;
+    subject.update(svc, slug, |_, _, pushed, convention| {
+        first = pushed.as_deref() != Some(sha);
+        *pushed = Some(sha.to_string());
+        if let Some(c) = convention {
+            if c.state == ConventionState::Accepted {
+                c.state = ConventionState::Opened;
+            }
+            if c.pr.is_none() {
+                c.pr = Some(FixPr {
+                    number,
+                    state: "open".into(),
+                    checks: "none".into(),
+                    ..FixPr::default()
+                });
+            }
+        }
         first
-    };
+    });
     if first {
-        svc.post(
-            slug,
-            ThreadRole::Event,
-            &format!(
+        let text = match &subject.approved {
+            Some((path, _)) => format!(
+                "raum pushed {} to `{}` after its review passed and opened pull request #{number}, \
+                 which adds the line to {path}.",
+                short_sha(sha),
+                dest.branch
+            ),
+            None => format!(
                 "raum pushed {} to `{}` after its review passed and opened pull request #{number}.",
                 short_sha(sha),
                 dest.branch
             ),
-            Some(&item.id),
-        );
+        };
+        svc.post(slug, ThreadRole::Event, &text, subject.item_id.as_deref());
     }
     PublishOutcome::Opened(number)
 }
@@ -564,21 +790,40 @@ pub(crate) async fn answer(
     if !duty.state.is_live() {
         return Err("This is already settled.".to_string());
     }
-    let (Some(sha), Some(dest), Some(item_id)) = (
+    let kind = hold::target(&duty.subject).map(PublishKind::from_target);
+    let (Some(sha), Some(dest), Some(kind)) = (
         hold::sha(&duty).map(str::to_string),
         hold::destination(&duty),
-        duty.item_id.clone(),
+        kind,
     ) else {
         return Err("This question is missing what it was about.".to_string());
     };
-    let lock = lock_for(slug, &item_id);
+    // A fix's held push names its card; a line's names no card.
+    if let PublishKind::Fix(id) = &kind
+        && duty.item_id.as_deref() != Some(id.as_str())
+    {
+        return Err("This question is missing what it was about.".to_string());
+    }
+    let lock = lock_for(slug, &kind.target());
     let _one = lock.lock().await;
     let verdict = if allow {
         "publish_allowed"
     } else {
         "publish_declined"
     };
-    super::learning::clicked_on_card(svc, slug, &item_id, verdict);
+    let subject = Subject::load(svc, slug, &kind);
+    match (&kind, &subject) {
+        (PublishKind::Fix(id), _) => super::learning::clicked_on_card(svc, slug, id, verdict),
+        (PublishKind::Convention(_), Some(s)) => {
+            let line = s
+                .approved
+                .as_ref()
+                .map(|(_, l)| l.as_str())
+                .unwrap_or_default();
+            super::learning::clicked(svc, slug, &kind.target(), line, verdict);
+        }
+        (PublishKind::Convention(_), None) => {}
+    }
     let settle = |state: DutyState, result: &str| {
         let _ = svc.store().update_duty(slug, duty_id, now_ms(), |d| {
             if !d.state.is_live() {
@@ -592,37 +837,57 @@ pub(crate) async fn answer(
     if !allow {
         let result = hold::declined(&sha);
         settle(DutyState::Dropped, &result);
-        svc.mutate(slug, |ledger, now| {
-            ledger.item_mut(&item_id).is_some_and(|i| {
-                if i.status.is_live() {
-                    i.status = ItemStatus::Open;
-                    i.claimed_by_look = false;
+        match &kind {
+            PublishKind::Fix(item_id) => {
+                svc.mutate(slug, |ledger, now| {
+                    ledger.item_mut(item_id).is_some_and(|i| {
+                        if i.status.is_live() {
+                            i.status = ItemStatus::Open;
+                            i.claimed_by_look = false;
+                        }
+                        i.note = Some(result.clone());
+                        i.fix_declined = true;
+                        i.updated_at_ms = now;
+                        true
+                    })
+                });
+            }
+            // The line stays committed in its worktree, left to the
+            // developer; it is never proposed again.
+            PublishKind::Convention(_) => {
+                if let Some(s) = &subject {
+                    s.update(svc, slug, |handed, _, _, convention| {
+                        *handed = true;
+                        if let Some(c) = convention {
+                            c.state = ConventionState::Failed;
+                        }
+                        true
+                    });
                 }
-                i.note = Some(result.clone());
-                i.fix_declined = true;
-                i.updated_at_ms = now;
-                true
-            })
-        });
+            }
+        }
         return Ok(result);
     }
+    let item_id = subject.as_ref().and_then(|s| s.item_id.clone());
     let not_pushed = |why: &str| -> Result<String, String> {
         let result = format!("Not pushed: {why}");
         settle(DutyState::Dropped, &result);
-        svc.post(slug, ThreadRole::Event, &result, Some(&item_id));
+        svc.post(slug, ThreadRole::Event, &result, item_id.as_deref());
         Ok(result)
     };
-    let ledger = svc.ledger(slug);
-    let Some(item) = ledger.items.iter().find(|i| i.id == item_id).cloned() else {
-        return not_pushed("the card is gone.");
+    let Some(subject) = subject else {
+        return not_pushed(match kind {
+            PublishKind::Fix(_) => "the card is gone.",
+            PublishKind::Convention(_) => "the line is gone.",
+        });
     };
-    if item.fix_destination.as_ref() != Some(&dest) {
+    if subject.destination.as_ref() != Some(&dest) {
         return not_pushed("where the fix goes changed after you were asked.");
     }
-    let Some(common) = item.fix_worktree.as_deref().and_then(git_common_dir) else {
+    let Some(common) = subject.worktree.as_deref().and_then(git_common_dir) else {
         return not_pushed("the fix's worktree is gone.");
     };
-    let worktree = item.fix_worktree.clone().unwrap_or_default();
+    let worktree = subject.worktree.clone().unwrap_or_default();
     let passed = env
         .review(&common, &worktree, &dest.branch)
         .is_some_and(|g| passed_exactly(&g, &sha));
@@ -632,8 +897,8 @@ pub(crate) async fn answer(
             short_sha(&sha)
         ));
     }
-    if settings_changed(&item, &common) {
-        settings_hand_over(svc, slug, &item, &dest);
+    if settings_changed(subject.snapshot.as_ref(), &common) {
+        settings_hand_over(svc, slug, &subject, &dest);
         settle(
             DutyState::Dropped,
             "Not pushed: the repository's git settings or hooks changed.",
@@ -645,7 +910,7 @@ pub(crate) async fn answer(
     else {
         return not_pushed("raum could not tell what the fix changes.");
     };
-    match push_and_open(svc, env, slug, &item, &dest, &common, &sha, &merge_base).await {
+    match push_and_open(svc, env, slug, &subject, &dest, &common, &sha, &merge_base).await {
         PublishOutcome::Opened(number) => {
             let result = hold::pushed(&sha, number);
             settle(DutyState::Done, &result);
@@ -664,15 +929,19 @@ pub(crate) async fn answer(
 
 // ---- helpers ----------------------------------------------------------------
 
-/// Leave the fix to the developer and say why on its card, once.
-fn hand_over(svc: &DoppelService, slug: &str, item: &DoppelItem, reason: &str) -> PublishOutcome {
-    if first_hand_over(svc, slug, &item.id) {
-        let text = rules::handed_over(
-            item.fix_branch.as_deref().unwrap_or_default(),
-            item.fix_worktree.as_deref().unwrap_or_default(),
-            reason,
-        );
-        svc.post(slug, ThreadRole::Event, &text, Some(&item.id));
+/// Leave the fix or the line to the developer and say why, once (on the
+/// card for a fix). A line left to them is closed as failed, so the next one
+/// can be proposed; it is never proposed again.
+fn hand_over(svc: &DoppelService, slug: &str, subject: &Subject, reason: &str) -> PublishOutcome {
+    if first_hand_over(svc, slug, subject) {
+        let worktree = subject.worktree.as_deref().unwrap_or_default();
+        let text = match subject.kind {
+            PublishKind::Fix(_) => rules::handed_over(&subject.branch, worktree, reason),
+            PublishKind::Convention(_) => {
+                rules::convention_handed_over(&subject.branch, worktree, reason)
+            }
+        };
+        svc.post(slug, ThreadRole::Event, &text, subject.item_id.as_deref());
     }
     PublishOutcome::HandedOver(reason.to_string())
 }
@@ -681,34 +950,37 @@ fn hand_over(svc: &DoppelService, slug: &str, item: &DoppelItem, reason: &str) -
 fn settings_hand_over(
     svc: &DoppelService,
     slug: &str,
-    item: &DoppelItem,
+    subject: &Subject,
     dest: &Destination,
 ) -> PublishOutcome {
     let text = rules::git_settings_changed(&dest.branch);
-    if first_hand_over(svc, slug, &item.id) {
-        svc.post(slug, ThreadRole::Event, &text, Some(&item.id));
+    if first_hand_over(svc, slug, subject) {
+        svc.post(slug, ThreadRole::Event, &text, subject.item_id.as_deref());
     }
     PublishOutcome::HandedOver(text)
 }
 
-/// Mark the card handed over; whether it was not already.
-fn first_hand_over(svc: &DoppelService, slug: &str, item_id: &str) -> bool {
+/// Mark it handed over; whether it was not already.
+fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
     let mut first = false;
-    svc.mutate(slug, |ledger, now| {
-        ledger.item_mut(item_id).is_some_and(|i| {
-            first = !i.fix_handed_over;
-            i.fix_handed_over = true;
-            i.updated_at_ms = now;
-            first
-        })
+    subject.update(svc, slug, |handed, _, _, convention| {
+        first = !*handed;
+        *handed = true;
+        if let Some(c) = convention
+            && first
+            && matches!(c.state, ConventionState::Accepted | ConventionState::Opened)
+        {
+            c.state = ConventionState::Failed;
+        }
+        first
     });
     first
 }
 
 /// The git `config` or hooks of the repository differ from when the fix
 /// started (a fix without a snapshot counts as changed).
-fn settings_changed(item: &DoppelItem, common: &str) -> bool {
-    match (&item.fix_git_snapshot, git_dir_snapshot(Path::new(common))) {
+fn settings_changed(then: Option<&GitDirSnapshot>, common: &str) -> bool {
+    match (then, git_dir_snapshot(Path::new(common))) {
         (Some(then), Some(now)) => *then != now,
         _ => true,
     }
