@@ -244,6 +244,31 @@ State transitions emit `agent-state-changed` on the Tauri event bus, where
 the notifications subsystem (§11), the top-row filters (§8), and the
 sidebar agent list (§9) subscribe.
 
+### What the user is asked, in words
+
+Whatever a harness asks for (a parked `PermissionRequest`, a Codex `notify`
+approval or OSC 9 line, Claude Code's MCP elicitation, an OpenCode
+`question.asked`, a dialog the screen watcher read) reaches the webview as a
+`notification-event` with the harness's own payload. One describer,
+`frontend/src/lib/harnessRequest.ts`, words it the same way for every harness
+and every surface (OS banner, attention toast, "Needs you" rail):
+`<Harness> <action>` over one line of detail, under the project's name.
+
+| Asked for | Reads |
+|---|---|
+| a shell command | Codex wants to run a command · `cargo test` |
+| a file edit / patch | Claude wants to edit a file · `src/main.rs` (or "edit 3 files") |
+| an MCP tool | Claude wants to use figma · `get_design_context` |
+| `AskUserQuestion`, an OpenCode question | Claude has a question · the first question |
+| `ExitPlanMode` | Claude wants to exit plan mode · the plan's title |
+| MCP elicitation | Claude needs input · its message |
+| anything else | Claude wants to use `<tool>`, or Claude needs you |
+
+Only a permission gets Allow / Deny, and only when it has a reply token.
+A question or a plan is answered in the harness's own dialog: answering it
+from outside would skip the question or approve an unread plan. Its banner,
+toast or rail row opens the pane instead.
+
 ## Panes follow their agent into a worktree
 
 An agent started in the project root often creates a worktree for the

@@ -413,7 +413,8 @@ fn permission_notification_event_uses_request_id_as_key() {
         reliability: None,
         payload: serde_json::json!({ "tool_name": "Bash" }),
     };
-    let payload = build_permission_notification_event(&ev).expect("permission payload");
+    let payload = build_permission_notification_event(&ev, AgentKind::ClaudeCode)
+        .expect("permission payload");
     assert_eq!(payload.permission_key, "req-1");
     assert_eq!(payload.request_id.as_deref(), Some("req-1"));
     assert_eq!(payload.session_id.as_deref(), Some("raum-1"));
@@ -431,10 +432,86 @@ fn permission_notification_event_falls_back_to_session_id_key() {
         reliability: None,
         payload: serde_json::Value::String("{\"type\":\"approval-requested\"}".into()),
     };
-    let payload = build_permission_notification_event(&ev).expect("permission payload");
+    let payload =
+        build_permission_notification_event(&ev, AgentKind::Codex).expect("permission payload");
     assert_eq!(payload.permission_key, "raum-codex-1");
     assert!(payload.request_id.is_none());
     assert_eq!(payload.payload["type"].as_str(), Some("approval-requested"));
+}
+
+fn notification(harness: &str, source: Option<&str>, payload: serde_json::Value) -> HookEvent {
+    HookEvent {
+        harness: harness.into(),
+        event: "Notification".into(),
+        session_id: Some("raum-q".into()),
+        request_id: None,
+        source: source.map(Into::into),
+        reliability: None,
+        payload,
+    }
+}
+
+#[test]
+fn questions_reach_the_webview_with_their_text() {
+    // OpenCode `question.asked`, as `harness_runtime` puts it on the socket.
+    let ev = notification(
+        "opencode",
+        Some("opencode-sse"),
+        serde_json::json!({ "questions": [{ "question": "Deploy to staging?" }] }),
+    );
+    let payload =
+        build_permission_notification_event(&ev, AgentKind::OpenCode).expect("question payload");
+    assert_eq!(payload.permission_key, "question:raum-q");
+    assert!(payload.request_id.is_none());
+    assert_eq!(
+        payload.payload["questions"][0]["question"].as_str(),
+        Some("Deploy to staging?")
+    );
+
+    // Claude Code's MCP elicitation arrives as the hook's raw stdin string.
+    let ev = notification(
+        "claude-code",
+        None,
+        serde_json::Value::String(
+            r#"{"notification_type":"elicitation_dialog","message":"Sign in to Linear"}"#.into(),
+        ),
+    );
+    let payload =
+        build_permission_notification_event(&ev, AgentKind::ClaudeCode).expect("question payload");
+    assert_eq!(payload.permission_key, "question:raum-q");
+    assert_eq!(
+        payload.payload["message"].as_str(),
+        Some("Sign in to Linear")
+    );
+
+    // A Codex `notify` approval is a permission, keyed like one.
+    let ev = notification(
+        "codex",
+        Some("notify"),
+        serde_json::json!({ "type": "approval-requested" }),
+    );
+    let payload =
+        build_permission_notification_event(&ev, AgentKind::Codex).expect("approval payload");
+    assert_eq!(payload.permission_key, "raum-q");
+}
+
+#[test]
+fn notifications_that_ask_nothing_stay_off_the_webview() {
+    let idle = notification(
+        "claude-code",
+        None,
+        serde_json::json!({ "notification_type": "idle_prompt", "message": "waiting" }),
+    );
+    assert!(build_permission_notification_event(&idle, AgentKind::ClaudeCode).is_none());
+    let turn_end = notification(
+        "codex",
+        Some("notify"),
+        serde_json::json!({ "type": "agent-turn-complete" }),
+    );
+    assert!(build_permission_notification_event(&turn_end, AgentKind::Codex).is_none());
+    let mut stop = notification("claude-code", None, serde_json::json!({}));
+    stop.event = "Stop".into();
+    assert!(build_permission_notification_event(&stop, AgentKind::ClaudeCode).is_none());
 }
 
 #[test]

@@ -7,8 +7,10 @@
  *
  * Anatomy: project sigil (in project color) + project name, harness tab
  * label in muted mono, elapsed time tinted by state (waiting / errored /
- * done). A waiting toast with a replyable permission carries the tool +
- * subject line and inline Allow / Deny. Clicking the body focuses the pane.
+ * done). A waiting toast says what the agent asks for ("Claude wants to run
+ * a command" + the command); a permission it can answer carries inline
+ * Allow / Deny, a question or plan does not. Clicking the body focuses the
+ * pane.
  *
  * Renders nothing itself — mount once next to `<Toaster />`.
  */
@@ -27,7 +29,7 @@ import { attentionQueue, markAcknowledged, type AttentionItem } from "../stores/
 import { projectBySlug } from "../stores/projectStore";
 import { terminalStore } from "../stores/terminalStore";
 import { resolveSessionTabLabel } from "../lib/harnessTabLabel";
-import { pendingPermissionForSession, replyPermission } from "../lib/notificationCenter";
+import { pendingRequestForSession, replyPermission } from "../lib/notificationCenter";
 import {
   ackGithubAttention,
   activateGithubAttention,
@@ -35,7 +37,7 @@ import {
   githubAttention,
   type GithubAttentionRow,
 } from "../lib/githubAttention";
-import { permissionSummary } from "../lib/permissionSummary";
+import { describeRequest, isReplyable, requestSentence } from "../lib/harnessRequest";
 import { closedByPressElsewhere } from "../lib/toastPress";
 import { formatAge, stateVerb } from "./attention-rail";
 
@@ -61,16 +63,22 @@ const AttentionToast: Component<{ item: AttentionItem; toastId: string }> = (pro
       : state() === "completed"
         ? "text-success"
         : "text-warning";
-  const pending = () => (state() === "waiting" ? pendingPermissionForSession(id()) : undefined);
-  const summary = createMemo(() => {
+  const pending = () => (state() === "waiting" ? pendingRequestForSession(id()) : undefined);
+  const request = createMemo(() => {
     const p = pending();
-    return p ? permissionSummary(props.item.session.harness, p.payload) : null;
+    if (!p) return null;
+    const d = describeRequest(p.payload);
+    return {
+      sentence: requestSentence(props.item.session.harness, d),
+      detail: d.detail,
+      replyable: Boolean(p.requestId) && isReplyable(d),
+    };
   });
   const [replying, setReplying] = createSignal(false);
 
   async function reply(decision: "allow" | "deny"): Promise<void> {
     const p = pending();
-    if (!p || replying()) return;
+    if (!p || !request()?.replyable || replying()) return;
     setReplying(true);
     try {
       await replyPermission(p, decision);
@@ -119,20 +127,22 @@ const AttentionToast: Component<{ item: AttentionItem; toastId: string }> = (pro
               {stateVerb(state())} {formatAge(props.item.blockedSince, now())}
             </span>
           </span>
-          <Show when={summary()}>
-            {(s) => (
+          <Show when={request()}>
+            {(r) => (
               <span
-                class="truncate font-mono text-[10.5px] text-muted-foreground"
-                title={`${s().tool}${s().head ? `: ${s().head}` : ""}`}
+                class="truncate text-[11px] text-muted-foreground"
+                title={`${r().sentence}${r().detail ? `: ${r().detail}` : ""}`}
               >
-                <span class="font-medium text-foreground-subtle">{s().tool}</span>
-                {s().head ? ` ${s().head}` : ""}
+                <span class="font-medium text-foreground-subtle">{r().sentence}</span>
+                <Show when={r().detail}>
+                  <span class="font-mono text-[10.5px]"> {r().detail}</span>
+                </Show>
               </span>
             )}
           </Show>
         </span>
       </button>
-      <Show when={summary()}>
+      <Show when={request()?.replyable}>
         <div class="flex gap-1.5 pl-[26px]" data-testid="attention-toast-permission">
           <button
             type="button"
