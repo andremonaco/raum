@@ -743,28 +743,6 @@ impl Ledger {
         }
     }
 
-    /// The slow ideas look is due: `ideas_days` since the last one that
-    /// succeeded, and none started in the last [`RETRY_MS`].
-    pub fn ideas_due(&self, now_ms: u64, ideas_days: u32) -> bool {
-        ideas_days > 0
-            && now_ms.saturating_sub(self.last_ideas_ms)
-                >= u64::from(ideas_days) * 24 * 60 * 60 * 1000
-            && now_ms >= self.ideas_retry_at_ms
-    }
-
-    /// An ideas run starts: no other starts for [`RETRY_MS`]. A lease, not
-    /// a success; [`Self::finish_ideas`] records how it went.
-    pub fn start_ideas(&mut self, now_ms: u64) {
-        self.ideas_retry_at_ms = now_ms + RETRY_MS;
-    }
-
-    /// An ideas run ended. Only a successful one moves the clock by days.
-    pub fn finish_ideas(&mut self, ok: bool, now_ms: u64) {
-        if ok {
-            self.last_ideas_ms = now_ms;
-        }
-    }
-
     /// Remove a standing instruction. Removing one doppel learned by itself
     /// also wipes the slate for that category: only what happens from now on
     /// counts, so it does not immediately re-learn the same thing.
@@ -3295,37 +3273,6 @@ mod tests {
 
     const HOUR: u64 = 60 * 60 * 1000;
     const DAY: u64 = 24 * HOUR;
-
-    #[test]
-    fn a_failed_ideas_run_does_not_count_as_done() {
-        let mut l = Ledger::default();
-        let now = 100 * DAY;
-        assert!(l.ideas_due(now, 7));
-        l.start_ideas(now);
-        l.finish_ideas(false, now + HOUR);
-        assert_eq!(l.last_ideas_ms, 0, "nothing came of it");
-        assert!(!l.ideas_due(now + 2 * HOUR, 7));
-        // Tried again in hours, not in a week.
-        assert!(l.ideas_due(now + RETRY_MS, 7));
-        // Switched off: never due.
-        assert!(!Ledger::default().ideas_due(now, 0));
-    }
-
-    #[test]
-    fn ideas_are_not_started_twice_while_one_runs() {
-        let mut l = Ledger::default();
-        let now = 100 * DAY;
-        l.start_ideas(now);
-        // Still running (or never came back): not started again.
-        assert!(!l.ideas_due(now + 1, 7));
-        assert!(!l.ideas_due(now + RETRY_MS - 1, 7));
-        l.finish_ideas(true, now + 10 * 60 * 1000);
-        assert_eq!(l.last_ideas_ms, now + 10 * 60 * 1000);
-        // Done: the next one waits its days, not the lease.
-        assert!(!l.ideas_due(now + RETRY_MS + 1, 7));
-        assert!(!l.ideas_due(now + 6 * DAY, 7));
-        assert!(l.ideas_due(now + 10 * 60 * 1000 + 7 * DAY, 7));
-    }
 
     #[test]
     fn a_failed_reflection_is_retried_in_hours_not_days() {

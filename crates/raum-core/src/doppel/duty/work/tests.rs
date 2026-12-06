@@ -1,5 +1,5 @@
 use super::*;
-use crate::doppel::duty::ACTION_DONE;
+use crate::doppel::duty::{ACTION_DONE, ACTION_DROP};
 use crate::doppel::origin::Origin;
 use crate::doppel::select::{SelectInput, rank_work};
 use crate::doppel::situation::{Action, Commitment, CommitmentKind};
@@ -50,6 +50,7 @@ fn gate(duty: &Duty) -> GateInput<'_> {
         look_share: 10,
         strong_runs_today: 0,
         strong_cap: 2,
+        research_auto: true,
         step_in_flight: false,
         now_ms: NOW,
     }
@@ -260,7 +261,8 @@ fn a_step_waits_for_the_budget_and_says_until_when() {
         ("You are working in this project", Some(NOW + HOUR_MS))
     );
     // A stronger step counts against the stronger runs, not the looks.
-    let evolve = duty("d3", DutyKind::Evolve, "explore:ab:2026-12-04");
+    let mut evolve = duty("d3", DutyKind::Evolve, "explore:ab:2026-12-04");
+    evolve.detail = serde_json::json!({"run": "strong"});
     assert_eq!(
         step_gate(&GateInput {
             look_runs_today: 10,
@@ -572,28 +574,32 @@ fn a_step_prompt_opens_with_the_selection_block() {
 }
 
 #[test]
-fn an_answer_is_checked_redacted_and_kept_short() {
-    // A kind without its own step yet takes the general answer.
+fn an_answer_is_counted_and_only_taken_with_its_kinds_material() {
+    // Every kind has its own step: shown another kind's material, or none,
+    // the answer is not taken and nothing is written.
     let mut d = duty("d1", DutyKind::Evolve, "explore:ab:2026-12-04");
-    let none = &Material::None;
-    assert!(apply_answer(&mut d, &serde_json::json!({}), none, NOW).is_err());
-    assert!(apply_answer(&mut d, &serde_json::json!({"summary": "  "}), none, NOW).is_err());
-    assert!(d.evidence.is_empty());
-    let long = format!("token ghp_{} {}", "a".repeat(36), "word ".repeat(200));
-    let tells = apply_answer(&mut d, &serde_json::json!({ "summary": long }), none, NOW).unwrap();
-    assert!(tells.is_empty());
-    let kept = d.result.clone().unwrap();
-    assert!(!kept.contains("ghp_") && kept.chars().count() <= MAX_SUMMARY_CHARS);
-    assert_eq!(d.evidence.last().unwrap().source, EvidenceSource::Model);
-    // Answered: no longer wanted, and the developer acts next.
-    assert!(!wants_step(&d, NOW + DAY_MS));
-    assert_eq!(d.next_actor, Actor::Developer);
+    let before = d.clone();
+    for material in [Material::None, Material::Tidy(Box::default())] {
+        let answer = serde_json::json!({"summary": "x", "findings": [], "nothing": "y"});
+        assert!(apply_answer(&mut d, &answer, &material, NOW).is_err());
+        assert!(job(&d, &this_run(None), &material, NOW).is_none());
+    }
+    assert_eq!(d, before);
     count_run(&mut d, 1_500);
     count_run(&mut d, 500);
     assert_eq!((d.runs, d.spent_micros), (2, 2_000));
-    // Answered, it no longer waits for a step: a late answer is not taken.
+    assert!(still_asking(&d));
+    // A failed try is counted, redacted and kept short, and waits.
+    let long = format!("token ghp_{} {}", "a".repeat(36), "word ".repeat(200));
+    step_failed(&mut d, &long, NOW);
+    let kept = &d.evidence.last().unwrap().text;
+    assert!(!kept.contains("ghp_") && kept.chars().count() <= MAX_SUMMARY_CHARS + 30);
+    assert_eq!(d.attempts, 1);
+    assert!(!wants_step(&d, NOW));
+    assert!(wants_step(&d, NOW + DAY_MS));
+    // Moved on by a click while it ran: a late answer is not taken.
+    d.step = evolve::STEP_EXPLORING.into();
     assert!(!still_asking(&d));
-    assert!(still_asking(&duty("d2", DutyKind::Respond, "issue:13")));
 }
 
 #[test]

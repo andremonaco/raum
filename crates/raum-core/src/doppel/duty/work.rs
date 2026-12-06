@@ -21,13 +21,13 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::engine::watch_of;
 use super::{
-    ACTION_DROP, Actor, Budget, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
-    HOUR_MS, MAX_ATTEMPTS, NewDuty, PaceNeed, Paid, SpendGate, Tell, backoff_ms, evolve, maintain,
-    one_line, operate, respond, spend_gate, tidy, work_title,
+    Actor, Budget, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, HOUR_MS,
+    MAX_ATTEMPTS, NewDuty, PaceNeed, Paid, SpendGate, Tell, backoff_ms, evolve, maintain, one_line,
+    operate, respond, spend_gate, tidy, work_title,
 };
 use crate::doppel::model::WorkKind;
 use crate::doppel::origin::Origin;
@@ -199,6 +199,23 @@ pub fn work_kind(kind: DutyKind) -> Option<WorkKind> {
     })
 }
 
+/// The tier `duty`'s step runs on: its kind's, except an exploration's
+/// offer, which is one cheap run. `None` for a kind that is not one of the
+/// five.
+#[must_use]
+pub fn step_tier(duty: &Duty) -> Option<Tier> {
+    let spec = spec(duty.kind)?;
+    Some(
+        if duty.kind == DutyKind::Evolve
+            && evolve::EvolveDetail::of(duty).run == evolve::EvolveRun::Offer
+        {
+            Tier::Cheap
+        } else {
+            spec.tier
+        },
+    )
+}
+
 /// Whether the pace leaves room for a step that needs `need`: an urgent
 /// one runs on anything but a spent budget, a routine one while half is
 /// left, an optional one only with plenty left.
@@ -237,10 +254,13 @@ pub struct GateInput<'a> {
     /// its share of the day's runs.
     pub look_runs_today: u32,
     pub look_share: u32,
-    /// Stronger-agent runs in the project in the last 24 hours, and how many
-    /// it may have.
+    /// Stronger-agent runs in the project in the last 24 hours (and those
+    /// still running), and how many it may have.
     pub strong_runs_today: u32,
     pub strong_cap: u32,
+    /// The developer lets doppel investigate on its own (`research =
+    /// auto`): only then does a stronger step start by itself.
+    pub research_auto: bool,
     /// A paid duty step runs somewhere in the app, or a look in this
     /// project.
     pub step_in_flight: bool,
@@ -278,7 +298,8 @@ impl Deferral {
 }
 
 /// Whether a duty's paid step may start on its own now. In order: paused,
-/// muted, another step in flight (nothing written); then the duty's caps
+/// muted, another step in flight, a stronger step while research is not
+/// `auto` (nothing written); then the duty's caps
 /// and the budget (`spend_gate`: a cap reached or three failed tries
 /// blocks it, a spent budget or a pace too low for the kind waits until
 /// the budget frees up, an hour when that is unknown); the plan nearly
@@ -296,6 +317,10 @@ pub fn step_gate(g: &GateInput<'_>) -> Result<(), Deferral> {
     }
     if g.step_in_flight {
         return Err(Deferral::skip("Another step is running"));
+    }
+    let tier = step_tier(g.duty).unwrap_or(g.spec.tier);
+    if tier == Tier::Strong && !g.research_auto {
+        return Err(Deferral::skip("Investigations wait for you"));
     }
     let paid = Paid {
         estimate_micros: g.estimate_micros,
@@ -326,7 +351,7 @@ pub fn step_gate(g: &GateInput<'_>) -> Result<(), Deferral> {
         let at = g.oldest_kind_run_ms.map_or(now + DAY_MS, |t| t + DAY_MS);
         return Err(Deferral::until("Had its share today", at.max(now + 1)));
     }
-    let shared = match g.spec.tier {
+    let shared = match tier {
         Tier::Cheap => g.look_runs_today < g.look_share,
         Tier::Strong => g.strong_runs_today < g.strong_cap,
     };
@@ -501,30 +526,40 @@ pub enum Material {
     /// operate: one group of error lines, counted, with its redacted
     /// samples (only this tool-less step sees them).
     Logs(Box<operate::LogMaterial>),
+    /// evolve: the project's commitments and memory, and after the run the
+    /// line counts of the files the answer names.
+    Explore(Box<evolve::ExploreMaterial>),
 }
 
 impl Material {
     /// The files an answer names that code must count lines of before the
-    /// answer is taken (maintain's `fix` places); empty for other kinds.
+    /// answer is taken (maintain's `fix` places, an exploration's files);
+    /// empty for other kinds.
     #[must_use]
     pub fn paths_to_confirm(&self, answer: &Value) -> Vec<String> {
         match self {
             Self::Update(_) => maintain::named_paths(answer),
+            Self::Explore(_) => evolve::named_paths(answer),
             Self::None | Self::Issue(_) | Self::Tidy(_) | Self::Logs(_) => Vec::new(),
         }
     }
 
     /// Record a file's line count (`None`: not a file of the project).
     pub fn confirm(&mut self, path: &str, lines: Option<usize>) {
-        if let (Self::Update(m), Some(n)) = (self, lines) {
-            m.files.insert(path.to_string(), n);
+        match (self, lines) {
+            (Self::Update(m), Some(n)) => {
+                m.files.insert(path.to_string(), n);
+            }
+            (Self::Explore(m), Some(n)) => {
+                m.files.insert(path.to_string(), n);
+            }
+            _ => {}
         }
     }
 }
 
 /// The step `duty` runs, its prompt opening with `this_run`. `None` for a
 /// kind that is not one of the five, or material that is not the kind's.
-/// A kind not built yet runs the general job below.
 #[must_use]
 pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Option<StepJob> {
     spec(duty.kind)?;
@@ -541,26 +576,8 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
         (DutyKind::Tidy, _) => None,
         (DutyKind::Operate, Material::Logs(logs)) => Some(operate::job(this_run, logs)),
         (DutyKind::Operate, _) => None,
-        _ => Some(general_job(duty, this_run)),
-    }
-}
-
-/// Until a kind has its own: one sentence on what the duty needs next,
-/// with no tools.
-fn general_job(duty: &Duty, this_run: &str) -> StepJob {
-    StepJob {
-        prompt: format!(
-            "{this_run}\n# The task\n{}\n\n# Your job\nSay in `summary`, in one sentence for the \
-             developer, what this needs next.\n",
-            line(duty)
-        ),
-        schema: json!({
-            "type": "object",
-            "properties": { "summary": { "type": "string" } },
-            "required": ["summary"],
-            "additionalProperties": false,
-        }),
-        tool_less: true,
+        (DutyKind::Evolve, Material::Explore(m)) => Some(evolve::job(duty, this_run, m, now_ms)),
+        _ => None,
     }
 }
 
@@ -578,40 +595,23 @@ pub fn apply_answer(
     }
     match (duty.kind, material) {
         (DutyKind::Respond, Material::Issue(issue)) => {
-            return respond::apply_answer(duty, answer, issue, now_ms);
+            respond::apply_answer(duty, answer, issue, now_ms)
         }
-        (DutyKind::Respond, _) => return Err("the step was shown no issue".to_string()),
+        (DutyKind::Respond, _) => Err("the step was shown no issue".to_string()),
         (DutyKind::Maintain, Material::Update(update)) => {
-            return maintain::apply_answer(duty, answer, update, now_ms);
+            maintain::apply_answer(duty, answer, update, now_ms)
         }
-        (DutyKind::Maintain, _) => return Err("the step was shown no update".to_string()),
-        (DutyKind::Tidy, Material::Tidy(tidy)) => {
-            return tidy::apply_answer(duty, answer, tidy, now_ms);
-        }
-        (DutyKind::Tidy, _) => return Err("the step was shown no findings".to_string()),
+        (DutyKind::Maintain, _) => Err("the step was shown no update".to_string()),
+        (DutyKind::Tidy, Material::Tidy(tidy)) => tidy::apply_answer(duty, answer, tidy, now_ms),
+        (DutyKind::Tidy, _) => Err("the step was shown no findings".to_string()),
         (DutyKind::Operate, Material::Logs(logs)) => {
-            return operate::apply_answer(duty, answer, logs, now_ms);
+            operate::apply_answer(duty, answer, logs, now_ms)
         }
-        (DutyKind::Operate, _) => return Err("the step was shown no error lines".to_string()),
-        _ => {}
+        (DutyKind::Operate, _) => Err("the step was shown no error lines".to_string()),
+        (DutyKind::Evolve, Material::Explore(m)) => evolve::apply_answer(duty, answer, m, now_ms),
+        (DutyKind::Evolve, _) => Err("the step was shown nothing to explore from".to_string()),
+        _ => Err("doppel cannot take that answer".to_string()),
     }
-    let summary = answer
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(|s| clip(&redact_text(&one_line(s)), MAX_SUMMARY_CHARS))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "the answer has no summary".to_string())?;
-    duty.evidence.push(Evidence {
-        source: EvidenceSource::Model,
-        at_ms: now_ms,
-        text: summary.clone(),
-        ..Evidence::default()
-    });
-    duty.step = "answered".to_string();
-    duty.state = DutyState::Waiting;
-    duty.next_actor = Actor::Developer;
-    duty.result = Some(summary);
-    Ok(Vec::new())
 }
 
 /// The duty still waits for the step that was started: live, doppel acting
@@ -671,7 +671,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
         DutyKind::Respond => respond::actions(duty),
         DutyKind::Maintain => maintain::actions(duty),
         DutyKind::Tidy => tidy::actions(duty),
-        DutyKind::Evolve => vec![ACTION_DROP],
+        DutyKind::Evolve => evolve::actions(duty),
         DutyKind::Operate => operate::actions(duty),
         DutyKind::Verify
         | DutyKind::Condition
@@ -814,6 +814,19 @@ pub struct WorkMemory {
     pub tidy_last_ms: u64,
     /// When an exploration was last offered.
     pub evolve_last_offer_ms: u64,
+    /// When the last exploration worked. `None` until it was first read
+    /// from the ledger's old `last_ideas_ms` ([`evolve::seed_done`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evolve_done_ms: Option<u64>,
+    /// Explorations the developer started with a click: like an
+    /// investigation they asked for, trust counts them (`trust::Capability`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub explore_clicks: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl WorkMemory {

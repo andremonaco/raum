@@ -6,7 +6,7 @@
 //!   Kept small (a few thousand tokens): cheap tiers charge a multiple above
 //!   a long-prompt threshold. Every section is clipped and
 //!   [`MAX_PROMPT_CHARS`] is the backstop.
-//! * [`build_research_prompt`] / [`build_ideas_prompt`] — briefs for the
+//! * [`build_research_prompt`] / [`explore_memory`] — briefs for the
 //!   **stronger** agent triage may dispatch. Read-only; answers in prose.
 //! * [`build_fix_prompt`] — the launch prompt of a visible harness session
 //!   that changes code in its own worktree and opens a pull request.
@@ -1372,22 +1372,13 @@ DECISION: unfounded — <why it is not a real problem here, in one line>\n",
     p
 }
 
-/// Brief for the slow "how could this project be better" look.
-pub fn build_ideas_prompt(project_name: &str, project_root: &str, ledger: &Ledger) -> String {
-    let mut p = format!(
-        "Project: {project_name} — {project_root}\n\n\
-You are looking at this project with fresh eyes on behalf of its developer. Read enough of it \
-to understand what it is for and how it is built (README, docs, the main entry points, recent \
-commits, open TODOs). Think across its whole lifecycle — what it could become, how it is \
-planned and built, how changes are reviewed and shipped, and how the running system is \
-observed. Then propose UP TO THREE improvements with the best ratio of value to effort: \
-product gaps a user would notice, reliability or security weaknesses, missing observability, or \
-friction in the development workflow. Skip style, formatting and generic best-practice advice. \
-If nothing is worth their time, answer only `Nothing warranted:` and one line saying why — that \
-is a good answer.\n\n\
-For each: one-line title, why it matters for THIS project, the files it touches, and a rough \
-size (hours / days). Under 400 words in total.\n"
-    );
+/// What an exploration (`duty::evolve`) is told about what it must not
+/// bring again and how the developer works: the titles already suggested or
+/// rejected, their standing instructions, the categories they stopped acting
+/// on, and the lessons. Empty parts are left out.
+#[must_use]
+pub fn explore_memory(ledger: &Ledger) -> String {
+    let mut p = String::new();
     let mut known: Vec<&str> = ledger.memory.iter().map(|m| m.title.as_str()).collect();
     for item in &ledger.items {
         if !known.contains(&item.title.as_str()) {
@@ -2157,7 +2148,7 @@ reason to raise the same subject again, as a new risk that says what changed.\n\
         let changelog = section.find("- Add a changelog (acted on)").unwrap();
         assert!(zig < changelog);
 
-        let ideas = build_ideas_prompt("raum", "/repo", &ledger);
+        let ideas = explore_memory(&ledger);
         assert!(ideas.contains("- Rewrite in Zig"));
         assert_eq!(ideas.matches("- Still open").count(), 1);
     }
@@ -2607,8 +2598,8 @@ decision, not yours."
         assert!(!reflect.contains("stopped raising"), "{reflect}");
         assert!(!reflect.contains("Stopped raising Dependabot"), "{reflect}");
 
-        // Ideas.
-        let ideas = build_ideas_prompt("raum", "/repo", &ledger);
+        // Explorations.
+        let ideas = explore_memory(&ledger);
         assert!(ideas.contains("\nStanding instruction from the developer: no CI please\n"));
         assert!(ideas.contains(&format!(
             "\nThey have not acted on these lately: {label}.\n"
@@ -2906,7 +2897,7 @@ instead of forcing it."
             items: vec![item],
             ..Ledger::default()
         };
-        let p = build_ideas_prompt("raum", "/repo", &ledger);
+        let p = explore_memory(&ledger);
         assert!(p.contains("- Is CVE-1 reachable?"));
     }
 
@@ -2937,17 +2928,6 @@ instead of forcing it."
                 crate::doppel::duty::decision::Verdict::Fix,
                 "bump the crate to 1.2".into()
             ))
-        );
-    }
-
-    #[test]
-    fn the_ideas_look_may_find_nothing() {
-        let p = build_ideas_prompt("raum", "/repo", &Ledger::default());
-        assert!(p.contains("propose UP TO THREE improvements"), "{p}");
-        assert!(!p.contains("the THREE improvements"), "{p}");
-        assert!(
-            p.contains("answer only `Nothing warranted:` and one line saying why"),
-            "{p}"
         );
     }
 

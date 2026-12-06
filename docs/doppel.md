@@ -106,8 +106,8 @@ a week.
 doppel understands a project before it does anything of its own there. Until
 it has shown you its first overview of the project, it picks only work that
 is due, and no look starts an investigation, a fix or a health check on its
-own: it recommends them instead. It also researches no dependencies, looks
-for no improvement ideas, makes no guess at what you are working toward and
+own: it recommends them instead. It also researches no dependencies,
+explores nothing, makes no guess at what you are working toward and
 asks you nothing about where the project stands; that question waits until a
 day after the overview, so you are not asked two things the same day. Looks
 that something new started, chat turns and your clicks work as before.
@@ -186,7 +186,7 @@ its title.
 
 | Stage   | What doppel looks at |
 | ------- | -------------------- |
-| ideate  | Improvement ideas from the stronger agent (`ideas`). |
+| ideate  | Explorations toward your focus (`ideas`). |
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
 | build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until it is run or a CI workflow that runs it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
@@ -437,6 +437,49 @@ settled:
 - **An investigation.** Every investigation ends in a decision: worth
   fixing (you start the fix), one question for you, or not a real problem
   (the card closes; restore brings it back).
+- **An exploration toward your focus.** See
+  [Exploring toward your focus](#exploring-toward-your-focus).
+
+### Exploring toward your focus
+
+When doppel knows what you are working toward, it now and then explores in
+that direction. You switch this on and off only in the chat: name a
+direction ("I'm working on making the first install easier") and that is
+your focus; "stop bringing ideas" switches the `ideas` source off, and a
+message never lets doppel explore on its own. How often, and how:
+
+| Your focus | Investigations on their own (`research = "auto"`) | Investigations wait for you (`"ask"`) |
+| --- | --- | --- |
+| one you set | explores, at most once a week | offers one question, at most once a week |
+| doppel's guess, backed by your own prompts or commits on two days of the last week | explores, at most every two weeks | offers one question, at most every two weeks |
+| doppel's guess, less backed | nothing | nothing |
+| none | general ideas every `ideas_days`, if you set it | nothing |
+
+Nothing happens with `research = "off"`, with the `ideas` source switched
+off, while less than half of the budget is left, or before doppel has shown
+you its first overview of the project.
+
+- **An offer** is one cheap run with no tools at all: it sees only your
+  focus and the lines of yours it came from, and suggests one question. The
+  message reads like "Toward “first install easier” (your focus since 2
+  Dec): I could look into …". **Explore** in its ⋯ menu runs the stronger
+  agent on it, with the web, as your click; **Not needed** drops it. An
+  offer nobody took up goes after a week (two for a guess).
+- **An exploration doppel starts on its own** runs the stronger agent on the
+  project and nothing else: it can read the code, never the web. It brings
+  at most three things, each with why it helps, the files it touches and a
+  rough size. raum keeps a file only when that file has that line. If
+  nothing is worth your time, that is a complete answer: one line says so,
+  and nothing is journalled.
+- **What it found** is one message, and a fact from the `ideas` watch a
+  later look may turn into cards. That watch counts as written outside your
+  team: a card made from it never starts a fix by itself.
+
+Only an exploration that worked, or one you said Not needed to, counts:
+one that failed is tried again later, and one a cap or the budget held back
+waits. Clicking Explore three times counts like asking for three
+investigations: doppel then asks once whether it may investigate on its
+own.
 
 What is owed, and who acts next, is listed in the project's settings under
 doppel ("What doppel owes": waiting on you, doppel is following, an agent is
@@ -505,7 +548,7 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   responded. A new item with the same title as a remembered one is rejected.
   Items from a watch also carry the report they came from (an alert number, a
   workflow, a PR), so the same report cannot return reworded while it is still
-  open or after you turned it down. The ideas look is given the full list of
+  open or after you turned it down. An exploration is given the full list of
   what was already suggested.
 - **Its evidence is checked.** When a look that could read the repository
   points at a file, raum checks that the file exists and is that long. A
@@ -1021,7 +1064,7 @@ everyone who opens the project in raum.
 - Do not suggest frontend refactors; the UI is being rewritten.
 ```
 
-Every look, investigation and ideas run is shown the file (the first 6 000
+Every look, investigation and exploration is shown the file (the first 6 000
 characters) after its standing instructions and lessons. It cannot grant
 doppel anything: what doppel may do on its own stays in your settings. The
 file counts as outside input, like an issue or a pull request: a look that
@@ -1035,7 +1078,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 
 | Watch             | Stage   | What it reports                                           | Source |
 | ----------------- | ------- | --------------------------------------------------------- | ------ |
-| `ideas`           | ideate  | Up to three improvements with the best value-to-effort ratio, or none | the stronger agent, every `ideas_days` after one that worked (a failed one is retried in hours) — off by default (`ideas_days = 0`) |
+| `ideas`           | ideate  | Up to three things that move the project toward your focus, or none | an exploration (see [Exploring toward your focus](#exploring-toward-your-focus)); without a focus only every `ideas_days` (off by default, `ideas_days = 0`) |
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
@@ -1340,7 +1383,9 @@ for:
   adds a flag that skips permissions; a permission setting in your own
   harness flags (Settings → Harnesses) is left as it is. OpenCode takes its
   permissions from your `opencode.json`.
-- *Improvement ideas*.
+- *Explore*: the exploration you click Explore on (see
+  [Exploring toward your focus](#exploring-toward-your-focus)), with the
+  same posture and limits as an investigation.
 
 ## Harness contract
 
@@ -1353,8 +1398,9 @@ impl provides:
 - **the command** for each run shape: *triage* (looks and chat), *digest*
   (studies and reflections: no tools of any kind, empty directory,
   everything in the prompt), *scout* (web only,
-  no file tools, empty directory) and *research* (investigations and ideas:
-  prose, the harness's own system prompt kept),
+  no file tools, empty directory) and *research* (investigations and the
+  explorations you click Explore on: prose, the harness's own system prompt
+  kept),
 - **read-only enforcement** by the harness itself — an OS sandbox or a tool
   allow-list raum sets for the run, never only a sentence in the prompt —
   and no session left behind; where the harness can, the credential files
@@ -1467,7 +1513,7 @@ budget is left (the tighter of the two when both are known).
 | Left of the budget | What doppel does |
 | ------------------ | ---------------- |
 | more than half     | everything |
-| half to a fifth    | goes easy: no getting to know projects, no thinking over its reports, no improvement ideas, no dependency research; the watches are polled half as often |
+| half to a fifth    | goes easy: no getting to know projects, no thinking over its reports, no exploring, no dependency research; the watches are polled half as often |
 | under a fifth      | only what is urgent; the watches a quarter as often; no investigations of its own |
 | nothing            | holds back, as above |
 
@@ -1570,7 +1616,7 @@ quiet_secs            = 45
 heartbeat_minutes     = 30              # 0 = no heartbeat
 plan_ceiling_percent  = 85              # back off above this much plan use; 0 = never
 daily_budget_cents    = 0               # US cents doppel may spend per day; 0 = no limit
-ideas_days            = 0               # timed ideas look; 0 = never (default)
+ideas_days            = 0               # without a focus: general ideas this often; 0 = never (default)
 daily_run_cap         = 96              # looks per day, shared by all projects
 daily_scout_cap       = 12              # research scouts per day; 0 = off
 daily_strong_cap      = 6

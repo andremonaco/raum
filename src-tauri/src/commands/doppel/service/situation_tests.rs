@@ -408,7 +408,6 @@ fn nothing_elective_starts_before_the_overview() {
     assert_eq!(scout_batch(&supported, &cfg, NOW), 2);
     let none = Elective {
         scouts: 0,
-        ideas: false,
         focus_draft: false,
         situation_question: false,
     };
@@ -425,7 +424,6 @@ fn nothing_elective_starts_before_the_overview() {
         elective(&supported, &cfg, NOW),
         Elective {
             scouts: 2,
-            ideas: true,
             focus_draft: true,
             situation_question: true,
         }

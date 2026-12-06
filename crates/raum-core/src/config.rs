@@ -366,7 +366,9 @@ pub struct DoppelConfig {
     /// Minutes between heartbeats (watches) per project. `0` = no heartbeat;
     /// doppel then only looks after finished turns.
     pub heartbeat_minutes: u32,
-    /// Days between "how could this project be better" looks. `0` = never.
+    /// Without a focus: days between explorations for general ideas
+    /// (`doppel::duty::evolve`), only with `research = "auto"`. `0` = never.
+    /// A focus sets its own cadence.
     pub ideas_days: u32,
     /// May doppel dispatch a read-only investigation by the stronger agent?
     pub research: Autonomy,

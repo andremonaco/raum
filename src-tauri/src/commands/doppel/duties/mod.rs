@@ -41,14 +41,17 @@ use raum_core::store::StoreError;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::warn;
 
-use super::service::{DoppelService, now_ms, project_session_working, spends_since, watch_skipped};
+use super::service::{
+    DoppelService, now_ms, observer_harness, project_session_working, spends_since, watch_skipped,
+};
 use super::watch::WatchReport;
 use crate::state::AppHandleState;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Bring the project's duties up to this beat: answers → conditions →
-/// reads → step → tells. Called once per heartbeat after the probes ran.
+/// reads → step → tells, then the explorations and the tidy pass. Called
+/// once per heartbeat after the probes ran.
 /// `probes`: each probe that ran this beat and its exit code.
 pub(super) async fn after_beat<R: Runtime>(
     svc: &DoppelService,
@@ -61,6 +64,13 @@ pub(super) async fn after_beat<R: Runtime>(
 ) {
     let now = now_ms();
     follow(svc, slug, root, cfg, report, probes, now).await;
+    // Explorations wait for a day with plenty of the budget left.
+    let pace = svc.pace(
+        &app.state::<AppHandleState>(),
+        cfg,
+        observer_harness(app, slug, cfg),
+    );
+    evolve::sync(svc, slug, cfg, pace, now);
     // tidy collects only while no session of the project is working.
     let (sessions, working) = {
         let state = app.state::<AppHandleState>();
@@ -156,7 +166,6 @@ async fn follow(
         None
     };
     tells.extend(operate::sync(svc, slug, root, logs_stopped, &operate::Cli, now).await);
-    tells.extend(evolve::sync(slug, report, now));
     decision::settle_from_items(store, slug, &ledger);
     for tell in &tells {
         svc.post_tell(slug, tell);

@@ -235,6 +235,7 @@ async fn an_error_after_a_release_is_followed_until_the_logs_stop_showing_it() {
         look_share: 10,
         strong_runs_today: 0,
         strong_cap: 2,
+        research_auto: false,
         step_in_flight: false,
         now_ms: now,
     };

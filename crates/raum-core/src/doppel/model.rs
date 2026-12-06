@@ -850,12 +850,10 @@ pub struct Ledger {
     /// Watches that could not be read on the last heartbeat, and why.
     pub blind: std::collections::BTreeMap<String, String>,
     /// When the slow "how could this project be better" look last ran
-    /// successfully.
+    /// successfully, before explorations became duties
+    /// (`duty::evolve`): read once as the last exploration's date
+    /// (`WorkMemory::evolve_done_ms`), then left alone.
     pub last_ideas_ms: u64,
-    /// No ideas run starts before this: set when one starts (a lease, so a
-    /// run in flight is not started twice), so a failed or skipped one is
-    /// tried again after [`crate::doppel::ledger::RETRY_MS`], not after days.
-    pub ideas_retry_at_ms: u64,
     /// Capabilities (`doppel::trust::Capability::key`) the user answered
     /// "keep asking" for: doppel does not offer to do them on its own again.
     #[serde(skip_serializing_if = "Vec::is_empty")]

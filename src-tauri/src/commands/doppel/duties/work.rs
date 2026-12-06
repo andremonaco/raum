@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use raum_core::agent::AgentKind;
-use raum_core::config::DoppelConfig;
+use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::maintain;
 use raum_core::doppel::duty::work::{self, DUTY_SYSTEM_PROMPT, GateInput, Material, Tier};
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, Budget, Duty, Tell};
@@ -32,7 +32,7 @@ use tracing::{debug, info, warn};
 
 use super::super::service::{
     ActivityGuard, DoppelService, file_lines, now_ms, resolve_observer_harness,
-    resolve_strong_harness, run_prices, runs_today,
+    resolve_strong_harness, run_prices, runs_today, skip_text,
 };
 use crate::state::AppHandleState;
 
@@ -199,6 +199,7 @@ async fn gather(
         DutyKind::Tidy => tokio::task::spawn_blocking(move || super::tidy::material(&root, &duty))
             .await
             .map_err(|e| e.to_string()),
+        DutyKind::Evolve => Ok(super::evolve::material(&svc, &slug, &root)),
         _ => Ok(Material::None),
     }
 }
@@ -274,8 +275,10 @@ pub(in super::super) fn check_step(
         oldest_kind_run_ms: kind_runs.iter().copied().min(),
         look_runs_today: project.look_runs_today,
         look_share: project.look_share,
-        strong_runs_today: u32::try_from(runs_today(ledger, true)).unwrap_or(u32::MAX),
+        strong_runs_today: u32::try_from(runs_today(ledger, true) + svc.research_in_flight(slug))
+            .unwrap_or(u32::MAX),
         strong_cap: cfg.daily_strong_cap,
+        research_auto: cfg.research == Autonomy::Auto,
         step_in_flight: svc.duty_step_in_flight() || project.look_running,
         now_ms: now,
     };
@@ -347,6 +350,39 @@ impl Drop for StepGuard {
     }
 }
 
+/// A stronger step held as an investigation in flight, so the day's cap
+/// of stronger runs counts it until it is recorded; released however the
+/// step ends.
+struct StrongSlot {
+    svc: DoppelService,
+    key: (String, String),
+}
+
+impl StrongSlot {
+    /// `cap`: the day's cap a step doppel started keeps to; `None` for a
+    /// click.
+    fn take(
+        svc: &DoppelService,
+        slug: &str,
+        duty_id: &str,
+        cap: Option<usize>,
+    ) -> Result<Self, String> {
+        let key = (slug.to_string(), format!("duty:{duty_id}"));
+        svc.reserve_research(&key, cap)
+            .map_err(|skip| skip_text(skip).to_string())?;
+        Ok(Self {
+            svc: svc.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for StrongSlot {
+    fn drop(&mut self) {
+        self.svc.release_research(&self.key);
+    }
+}
+
 /// Take the app's one paid step for the duty `selection` names and run it
 /// in the background. `None` when a step runs already, or `selection` is
 /// not a duty's step.
@@ -393,6 +429,7 @@ pub(in super::super) async fn run_step<E: StepEnv>(
         .find(|d| d.id == duty_id)
         .ok_or(GONE)?;
     let spec = work::spec(duty.kind).ok_or("This version of raum cannot do that.")?;
+    let tier = work::step_tier(&duty).unwrap_or(spec.tier);
     let (root, cfg, default) = env
         .with_state(|state| {
             let store = state.config_store.lock().ok()?;
@@ -402,9 +439,9 @@ pub(in super::super) async fn run_step<E: StepEnv>(
         })
         .ok_or(GONE)?;
     let harness = env
-        .harness(&cfg, default, spec.tier)
+        .harness(&cfg, default, tier)
         .ok_or("doppel has no harness to run this on.")?;
-    let model = match spec.tier {
+    let model = match tier {
         Tier::Cheap => cfg
             .model_for(harness)
             .cloned()
@@ -458,9 +495,17 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     )
     .ok_or("doppel has no harness to run this on.")?;
     let model_id = run_spec.model.clone();
-    let timeout = match spec.tier {
+    let timeout = match tier {
         Tier::Cheap => STEP_TIMEOUT,
         Tier::Strong => STRONG_STEP_TIMEOUT,
+    };
+    // Not a failed try: the day's stronger runs are taken, or one runs.
+    let _strong = match tier {
+        Tier::Strong => {
+            let cap = selection.is_some().then_some(cfg.daily_strong_cap as usize);
+            Some(StrongSlot::take(svc, slug, duty_id, cap)?)
+        }
+        Tier::Cheap => None,
     };
 
     let out = {
@@ -518,7 +563,7 @@ pub(in super::super) async fn run_step<E: StepEnv>(
         id: new_run_id(started_at),
         at_ms: started_at,
         kind: Some(ActivityKind::Duty),
-        strong: spec.tier == Tier::Strong,
+        strong: tier == Tier::Strong,
         manual: selection.is_none(),
         harness: Some(harness),
         model: model_id,
@@ -554,6 +599,12 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     }
     if let Some(after) = after.as_ref().filter(|d| d.kind == DutyKind::Operate) {
         super::operate::after_answer(svc, slug, after);
+    }
+    if let Some(after) = after
+        .as_ref()
+        .filter(|d| d.kind == DutyKind::Evolve && error.is_none() && !moved_on)
+    {
+        super::evolve::after_answer(svc, slug, after);
     }
     if let Some(after) = after.filter(|d| d.kind == DutyKind::Maintain && maintain::wants_fix(d)) {
         let backing_off = svc.backing_off(&cfg, Some(harness));
@@ -615,6 +666,7 @@ pub(in super::super) async fn act<R: Runtime>(
         DutyKind::Maintain => super::maintain::act(app, svc, slug, &duty, action).await,
         DutyKind::Tidy => super::tidy::act(app, svc, slug, &duty, action, arg).await,
         DutyKind::Operate => super::operate::act(app, svc, slug, &duty, action).await,
+        DutyKind::Evolve => super::evolve::act(app, svc, slug, &duty, action),
         _ => Err(duty.settle_refusal().to_string()),
     }
 }
