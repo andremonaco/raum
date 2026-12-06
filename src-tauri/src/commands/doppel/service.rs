@@ -4419,6 +4419,8 @@ impl Applying {
             allow_lessons: false,
             outside_input: self.outside_input,
             live_sessions: &self.live_sessions,
+            // A look never creates a log target.
+            log_targets: raum_core::doppel::LogTargetRoute::Refuse,
         };
         let report = match result {
             Ok(out) => {
@@ -5138,19 +5140,41 @@ impl DoppelService {
     /// stopped running it: log lines carry text anyone can write, and a
     /// probe's output goes into a look as it is.
     fn probes_to_run(&self, slug: &str) -> Vec<Probe> {
+        use raum_core::doppel::knowledge::{Converted, log_read_paused_line, log_read_target_line};
         let mut stopped = Vec::new();
-        self.mutate(slug, |ledger, _| {
+        let mut converted = Vec::new();
+        self.mutate(slug, |ledger, now| {
             stopped = ledger.knowledge.pause_log_reads();
-            !stopped.is_empty()
+            // A paused log read becomes a log target: allowed when the
+            // template reproduces it exactly, else a proposal for the next
+            // check question (plan 60 §3.5).
+            converted = ledger.knowledge.convert_paused_probes(now);
+            !stopped.is_empty() || !converted.is_empty()
         });
         for command in &stopped {
             info!(project = slug, probe = %command, "doppel: paused a probe that reads logs");
-            self.post(
-                slug,
-                ThreadRole::Event,
-                &raum_core::doppel::knowledge::log_read_paused_line(command),
-                None,
-            );
+            let exactly = converted
+                .iter()
+                .any(|c| matches!(c, Converted::Exactly { command: c, .. } if c == command));
+            if !exactly {
+                self.post(
+                    slug,
+                    ThreadRole::Event,
+                    &log_read_paused_line(command),
+                    None,
+                );
+            }
+        }
+        for c in &converted {
+            if let Converted::Exactly { command, .. } = c {
+                info!(project = slug, probe = %command, "doppel: a log read became a log target");
+                self.post(
+                    slug,
+                    ThreadRole::Event,
+                    &log_read_target_line(command),
+                    None,
+                );
+            }
         }
         self.ledger(slug)
             .knowledge

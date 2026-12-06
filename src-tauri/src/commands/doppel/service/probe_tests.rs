@@ -6,7 +6,11 @@ use raum_core::doppel::ProbeStatus;
 use raum_core::doppel::knowledge::LOG_READ_PAUSED;
 
 const SLUG: &str = "p";
-const LOGS: &str = "kubectl -n app logs deploy/web --tail=200";
+/// A log read the log target template cannot reproduce (a label
+/// selector), so it stays paused (P6.5a).
+const LOGS: &str = "kubectl -n app logs -l app=web --tail=200";
+/// One it reproduces exactly.
+const EXACT: &str = "kubectl -n app logs deploy/web --tail=200";
 /// Refused at once on any Mac (nothing listens on port 1): a real run that
 /// fails, without the network.
 const HEALTH: &str = "curl -sS -m 5 http://127.0.0.1:1/healthz";
@@ -67,6 +71,33 @@ async fn a_paused_probe_leaves_nothing_in_the_journal() {
     assert!(run_probe(dir.path(), &probe("logs", LOGS)).await.is_none());
     assert_eq!(svc.ledger(SLUG).knowledge.probes[0].last_run_ms, 0);
     assert!(svc.store.read_journal(SLUG).is_empty());
+}
+
+#[tokio::test]
+async fn an_exactly_reproducible_log_probe_becomes_a_target_and_says_so() {
+    let (_dir, svc) = service_with(vec![probe("logs", EXACT)]);
+    assert!(svc.probes_to_run(SLUG).is_empty());
+    let knowledge = svc.ledger(SLUG).knowledge;
+    assert!(knowledge.probes.is_empty(), "the probe is replaced");
+    assert_eq!(knowledge.log_targets.len(), 1);
+    assert_eq!(knowledge.log_targets[0].status, ProbeStatus::Allowed);
+    assert_eq!(
+        events(&svc),
+        [format!(
+            "I used to read `{EXACT}` every heartbeat. I now count its errors instead of \
+             reading its lines, from the same place."
+        )]
+    );
+    // Said once, and no question about it.
+    assert!(svc.probes_to_run(SLUG).is_empty());
+    assert_eq!(events(&svc).len(), 1);
+    // The paused one beside it is a proposal for the next check question.
+    let (_dir, svc) = service_with(vec![probe("logs", LOGS)]);
+    svc.probes_to_run(SLUG);
+    let knowledge = svc.ledger(SLUG).knowledge;
+    assert_eq!(knowledge.log_targets.len(), 1);
+    assert_eq!(knowledge.log_targets[0].status, ProbeStatus::Proposed);
+    assert_eq!(knowledge.log_targets[0].probe.as_deref(), Some("logs"));
 }
 
 #[tokio::test]

@@ -27,7 +27,9 @@ use raum_core::doppel::effects::{
     question_text, receipt_lines, writes_config,
 };
 use raum_core::doppel::prompt::held_back;
-use raum_core::doppel::{DoppelItem, DutyFilter, EscalationMode, IngestState, Rule, Situation};
+use raum_core::doppel::{
+    DoppelItem, DutyFilter, EscalationMode, IngestState, LogTargetRoute, Rule, Situation,
+};
 use serde::Deserialize;
 
 use super::{
@@ -1351,6 +1353,9 @@ impl DoppelService {
                         let limits = LedgerLimits {
                             observe_auto: prep.observe_auto,
                             outside_input: prep.outside_input,
+                            // A log read the developer asked for becomes a
+                            // log target proposal (plan 60 §3.5).
+                            log_targets: LogTargetRoute::Chat,
                             ..LedgerLimits::default()
                         };
                         self.mutate(slug, |ledger, now| {

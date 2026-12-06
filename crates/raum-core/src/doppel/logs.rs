@@ -1096,6 +1096,61 @@ fn clip_chars(text: &str, max: usize) -> &str {
     }
 }
 
+/// One fetch of a log target as stored (`log_windows`): the interval it
+/// covered, how many lines it read, and the counts per signature. Never a
+/// line of the log.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LogWindow {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub lines_read: u32,
+    pub error_lines: u32,
+    /// Why part of the requested window was not seen ([`coverage`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
+    /// Signature id and its count in this window.
+    pub sigs: Vec<(String, u32)>,
+    pub client_errors: u32,
+    pub unparsed: u32,
+    pub truncated: bool,
+}
+
+/// What doppel keeps about one signature of a target
+/// (`log_signatures`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SignatureState {
+    pub id: String,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Redacted, at most [`MAX_SAMPLES`]: only the developer (⋯ Show
+    /// examples) and a zero-tool run see them.
+    pub samples: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explained: Option<Explained>,
+}
+
+/// What the explain step said about a signature: written from outside
+/// text, so only ever shown to the developer or attached to a card marked
+/// outside input.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Explained {
+    pub what: String,
+    #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// `bug`, `dependency`, `infrastructure`, `client` or `unknown`.
+    pub kind: String,
+    pub at_ms: u64,
+}
+
 /// Eight hex characters of `text`'s SHA-256.
 pub(crate) fn sha8(text: &str) -> String {
     Sha256::digest(text.as_bytes())

@@ -724,6 +724,8 @@ fn apply_answer(
         allow_lessons: false,
         outside_input: outside,
         live_sessions: &live,
+        // A look never creates a log target.
+        log_targets: raum_core::doppel::LogTargetRoute::Refuse,
     };
     let mut ledger = ledger.clone();
     let report = ledger.apply_ops(&ops, limits, case.now_ms);

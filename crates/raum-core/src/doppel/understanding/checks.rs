@@ -401,6 +401,32 @@ pub fn wanted_checks(ledger: &Ledger, _now: u64) -> Vec<CheckItem> {
             });
         }
     }
+    // Log targets proposed by a chat turn or built from a paused probe
+    // (plan 60 §3.5), and the paused probes no target can be built from.
+    for target in &ledger.knowledge.log_targets {
+        if target.status == ProbeStatus::Proposed && target.set.is_none() {
+            let (label, note) = crate::doppel::duty::operate::target_item(target);
+            items.push(CheckItem {
+                key: target.id.clone(),
+                kind: CheckKind::Errors,
+                label,
+                command: target.command(),
+                note: Some(note),
+                ..CheckItem::default()
+            });
+        }
+    }
+    for probe in ledger.knowledge.unconvertible_probes() {
+        let (label, note) = crate::doppel::duty::operate::unconvertible_item(probe);
+        items.push(CheckItem {
+            key: probe.id.clone(),
+            kind: CheckKind::Errors,
+            label,
+            command: probe.command.clone(),
+            note: Some(note),
+            ..CheckItem::default()
+        });
+    }
     items.dedup_by(|a, b| a.command == b.command);
     items
 }
@@ -480,7 +506,18 @@ pub fn open_check_question(
                 });
                 item.key = id;
             }
-            CheckKind::Errors => continue,
+            CheckKind::Errors => {
+                if let Some(target) = ledger
+                    .knowledge
+                    .log_targets
+                    .iter_mut()
+                    .find(|t| t.id == item.key)
+                {
+                    target.set = Some(qid.clone());
+                } else if !ledger.knowledge.probes.iter().any(|p| p.id == item.key) {
+                    continue;
+                }
+            }
         }
         items.push(item);
     }
@@ -590,7 +627,23 @@ pub fn answer_checks(
                     out.refused += 1;
                 }
             }
-            CheckKind::Errors => {}
+            // A log target: allowed only here, by this click, after its
+            // command is built and checked again. A paused probe no target
+            // can be built from is denied whatever the answer.
+            CheckKind::Errors => {
+                let knowledge = &mut ledger.knowledge;
+                if knowledge.log_targets.iter().any(|t| t.id == item.key) {
+                    if !allow {
+                        knowledge.deny_target(&item.key);
+                    } else if knowledge.allow_target(&item.key, now).is_ok() {
+                        out.allowed += 1;
+                    } else {
+                        out.refused += 1;
+                    }
+                } else if let Some(probe) = knowledge.probes.iter_mut().find(|p| p.id == item.key) {
+                    probe.status = ProbeStatus::Denied;
+                }
+            }
         }
     }
     ledger.understanding.last_question_ms = now;

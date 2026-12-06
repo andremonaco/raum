@@ -756,8 +756,33 @@ A check is still treated as untrusted:
   reads a probe's output as it is. doppel does not propose one, and refuses
   one you type. A probe like that you allowed earlier is paused: it no
   longer runs, doppel says so once in the chat, and the project's settings
-  under doppel show it as paused.
+  under doppel show it as paused. It becomes a **log target** (below).
 - 20 seconds and 1 500 characters per run.
+
+**Log targets.** Where doppel may count errors is a log target: a
+Kubernetes workload (`kubectl logs`, with its context, namespace and
+container) or a Fly app (`fly logs --no-tail`). raum builds its command
+from a fixed form and the names alone; each name must fit a short
+character set, and the command must still pass the read-only test. A
+target comes to exist in only these ways:
+
+- You ask for it in the chat ("watch the errors of deploy/web"): doppel
+  takes only where to read from what you wrote, never other flags.
+- A log probe you allowed earlier: when the fixed form reads exactly what
+  the probe read (the same context, namespace, workload and container, or
+  the same app; never further back and never more lines), it becomes an
+  allowed target with your earlier consent, and the chat says so once. When
+  it cannot (a label selector, `--previous`, a second name), the probe
+  stays paused and doppel proposes the closest target it can build, saying
+  which command it replaces. A `journalctl` probe cannot become one: it
+  stays off for good.
+
+A proposed target waits for your click, whatever `observe` says: it is an
+item of the one check question ("count errors in deploy/web in namespace
+app every 15 minutes"), with a note on what leaves this computer. **Not
+these** or **Leave out** says no to the target and to the probe it
+replaces. A look never creates one, at most three are kept per project, and
+nothing doppel learns or forgets removes one: only you can.
 
 You can type a check yourself; it is checked by the same rules and tells you
 why if it is refused.

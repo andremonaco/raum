@@ -175,7 +175,8 @@ pub use hydrate::{
 };
 pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{
-    ApplyReport, LEARN_WINDOW_MS, LedgerLimits, OpOutcome, evidence_path, verify_evidence,
+    ApplyReport, LEARN_WINDOW_MS, LedgerLimits, LogTargetRoute, OpOutcome, evidence_path,
+    verify_evidence,
 };
 pub use model::WorkKind;
 pub use model::{

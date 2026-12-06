@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::effects::VerdictKind;
-use super::knowledge::ProbeStatus;
+use super::knowledge::{ProbeStatus, TargetOrigin, is_log_read, validate_probe};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
     FixPr, FixPrEvent, ItemKind, ItemStatus, Ledger, Lesson, MergedPr, Refusal, Reported, Response,
@@ -61,6 +61,20 @@ pub struct LedgerLimits<'a> {
     /// would hold the item for two days with nobody on it. Empty (the
     /// default): the run may not claim at all.
     pub live_sessions: &'a [String],
+    /// Where a `probe` op that reads log lines goes: from a chat turn it
+    /// becomes a log target proposal; from any other run it is refused.
+    pub log_targets: LogTargetRoute,
+}
+
+/// Where a `probe` op that reads log lines ([`is_log_read`]) goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogTargetRoute {
+    /// Refused: a background look never creates a target.
+    #[default]
+    Refuse,
+    /// A chat turn: a log target proposal, waiting for the owner's click
+    /// whatever `observe` says.
+    Chat,
 }
 
 impl Default for LedgerLimits<'_> {
@@ -71,6 +85,7 @@ impl Default for LedgerLimits<'_> {
             allow_lessons: false,
             outside_input: false,
             live_sessions: &[],
+            log_targets: LogTargetRoute::Refuse,
         }
     }
 }
@@ -341,6 +356,27 @@ impl Ledger {
                 // Before the first overview no run proposes a check; after
                 // it a proposal waits for the next check question.
                 "probe" if !self.understanding.ready() => Err(Refusal::NotHere),
+                // A log read is never a probe: from a chat turn it is a
+                // log target proposal, from anything else it is refused.
+                "probe"
+                    if validate_probe(op.prompt.as_deref().unwrap_or_default())
+                        .is_ok_and(|argv| is_log_read(&argv)) =>
+                {
+                    let argv = validate_probe(op.prompt.as_deref().unwrap_or_default())
+                        .unwrap_or_default();
+                    match limits.log_targets {
+                        LogTargetRoute::Chat => {
+                            let proposed = self.knowledge.propose_log_target(
+                                &argv,
+                                TargetOrigin::Chat,
+                                now_ms,
+                            );
+                            report.knowledge += u32::from(proposed.is_ok());
+                            proposed.map_err(|_| Refusal::Invalid)
+                        }
+                        LogTargetRoute::Refuse => Err(Refusal::NotHere),
+                    }
+                }
                 "probe" => {
                     let command = op.prompt.as_deref().unwrap_or_default();
                     let id = self.fresh_id(command, now_ms);
@@ -2675,6 +2711,7 @@ mod tests {
         allow_lessons: false,
         outside_input: true,
         live_sessions: &[],
+        log_targets: LogTargetRoute::Refuse,
     };
 
     #[test]

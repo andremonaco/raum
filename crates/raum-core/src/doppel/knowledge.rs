@@ -16,6 +16,12 @@
 
 use serde::{Deserialize, Serialize};
 
+mod targets;
+pub use targets::{
+    Converted, DEFAULT_TAIL, FIRST_WINDOW_MS, Fetch, LogLimits, LogProvider, LogTarget,
+    MAX_LOG_TARGETS, TargetOrigin,
+};
+
 use super::hydrate::Hydration;
 use super::model::Refusal;
 use super::origin::Origin;
@@ -126,6 +132,9 @@ pub struct Knowledge {
     /// before hydration existed loads as `pending`, so every project is
     /// hydrated once.
     pub hydration: Hydration,
+    /// Where doppel may count errors (plan 60 §3.5). Only the owner's
+    /// click allows or removes one; a model's `forget` never reaches them.
+    pub log_targets: Vec<LogTarget>,
 }
 
 fn key(s: &str) -> String {
@@ -323,6 +332,15 @@ pub fn log_read_paused_line(command: &str) -> String {
     format!(
         "I stopped running `{command}`: it reads log lines, which can carry text from anyone. \
          Before I count its errors instead, I will ask you."
+    )
+}
+
+/// What doppel says once when a paused log read became an allowed log
+/// target with the same consent.
+pub fn log_read_target_line(command: &str) -> String {
+    format!(
+        "I used to read `{command}` every heartbeat. I now count its errors instead of reading \
+         its lines, from the same place."
     )
 }
 
