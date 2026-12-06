@@ -1104,6 +1104,10 @@ fn clip_chars(text: &str, max: usize) -> &str {
 pub struct LogWindow {
     pub start_ms: u64,
     pub end_ms: u64,
+    /// The window the read asked for: the part of it outside
+    /// `start_ms..end_ms` was not seen (`gap` says why).
+    pub asked_from_ms: u64,
+    pub asked_to_ms: u64,
     pub lines_read: u32,
     pub error_lines: u32,
     /// Why part of the requested window was not seen ([`coverage`]).

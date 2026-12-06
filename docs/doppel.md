@@ -784,6 +784,20 @@ these** or **Leave out** says no to the target and to the probe it
 replaces. A look never creates one, at most three are kept per project, and
 nothing doppel learns or forgets removes one: only you can.
 
+What an allowed target is read for, and what each reader gets: the read
+runs as the fixed command with raum's session variables removed, a
+30-second limit and 4 MB at most, and is reduced on the spot to counts per
+kind of error, the error class (only names from a fixed list or found in
+the project's own code), an HTTP status, and a `path:line` the project
+has. Requests that failed on the caller's side (4xx) are counted apart and
+never followed. A look only gets the counted line; the cheap run that
+explains one error is the only run that ever sees examples, cleaned of
+credentials, addresses and links, three at most; a stronger agent you send
+gets the counts and the explanation marked as written outside the project,
+never examples. What doppel keeps is the counts per read for 8 days and
+each kind of error until it has not been seen for 30 days. The reads cost
+no model run, so they go on when the budget is spent.
+
 You can type a check yourself; it is checked by the same rules and tells you
 why if it is refused.
 
@@ -896,7 +910,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `issues`          | operate | Open issues, led by the newest; issues waiting for an answer are followed (see below) | `gh issue list`, `gh issue view` |
 | `operations`      | operate | A probe whose result changed                              | the probes you allowed |
 | `tidy`            | build   | A tidy pass: merged branches, old worktrees, your own forgotten TODOs, and what the project's dead-code tools find (see below) | git, `gh pr list`, `cargo-machete`, the project's own `tsc`, `vulture`, `staticcheck`, when a pass is due |
-| `logs`            | operate | New errors in the logs you let doppel read (not yet)      | the log targets you allowed |
+| `logs`            | operate | New errors in the logs you let doppel read (see below)    | the log targets you allowed |
 
 The GitHub watches need the `gh` CLI installed and logged in — the same
 condition as raum's GitHub integration. A watch that cannot run is skipped,
@@ -972,6 +986,33 @@ each one again first: a branch that is checked out, or that moved since it
 was merged, is kept and the line says why. Old worktrees are only listed;
 remove them in raum's worktree dialog. Switching the `tidy` watch off drops
 the pass.
+
+**Errors in a log you allowed.** Each allowed log target (see
+[Observing the running system](#observing-the-running-system)) is read at
+most every 15 minutes, from where the last read stopped (an hour back the
+first time, a day at most). raum counts the lines and groups the error
+lines by kind at once; the lines themselves are never stored. doppel
+follows an error when it is new since the latest release (or, with no
+release known, after its first day of reading) and showed at least 3 times
+in an hour; when the error rate is well over the usual one in two reads in
+a row (once a day of reading is behind it); or when 5 errors show where
+there are usually none. You see one line, such as "prod web logged 31
+errors in the last hour (usually 0). 31 are TypeError at
+src/api/user.ts:88, new since the release at 09:12. Not seen 23:10–09:30:
+fly keeps only recent lines." A cheap run with no tools then gets that
+group's count, class, place and up to three cleaned-up examples, and its
+reading comes as a message of its own ("My reading of the lines: …"),
+written from what the service logged, so it starts nothing. When there is
+no budget left, the line still comes and says the closer look waits. The
+⋯ menu offers Investigate, Show examples (shown to you only, never in the
+chat) and Fix in a worktree, each only on your click; Already done and Not
+needed are not offered: it closes when the logs stop showing it for 3
+hours over enough lines ("prod web: no TypeError at src/api/user.ts:88 for
+3 hours over 2400 lines since 11:40. Closed."). Too little traffic says so
+instead of closing; a read with no lines, or a part of the window that was
+not seen, never counts as quiet. If it comes back, a new one follows the
+old one. While one is open, doppel never says all clear. Removing the
+target, switching the `logs` watch or observing off ends it.
 
 Each fact is reported once: doppel is told about it when it appears or
 changes, and told again when it is gone, so it can resolve the item.

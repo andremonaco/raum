@@ -406,9 +406,16 @@ fn my_kinds_recur_stand_and_cover_as_specified() {
             "{kind:?}"
         );
     }
-    // The ⋯ entries: an error in a log can be neither done nor dropped.
+    // The ⋯ entries: an error in a log can be neither done nor dropped
+    // (P6.5b gives it its own: investigate and fix, and examples when it
+    // is one signature).
     let operate = duty("d1", DutyKind::Operate, "logs:web:ab12");
-    assert!(operate.actions().is_empty());
+    assert_eq!(
+        operate.actions(),
+        [operate::ACTION_INVESTIGATE, operate::ACTION_FIX]
+    );
+    assert!(!operate.actions().contains(&ACTION_DONE));
+    assert!(!operate.actions().contains(&ACTION_DROP));
     assert_eq!(
         operate.settle_refusal(),
         "An error closes when the logs stop showing it."

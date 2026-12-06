@@ -77,6 +77,7 @@ impl StepEnv for TestEnv {
 
     fn material(
         &self,
+        _slug: &str,
         _root: &Path,
         duty: &Duty,
     ) -> impl Future<Output = Result<Material, String>> + Send {

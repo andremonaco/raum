@@ -496,6 +496,9 @@ pub enum Material {
     Update(Box<maintain::UpdateMaterial>),
     /// tidy: raum's excerpt of each finding, and which findings are listed.
     Tidy(Box<tidy::TidyMaterial>),
+    /// operate: one group of error lines, counted, with its redacted
+    /// samples (only this tool-less step sees them).
+    Logs(Box<operate::LogMaterial>),
 }
 
 impl Material {
@@ -505,7 +508,7 @@ impl Material {
     pub fn paths_to_confirm(&self, answer: &Value) -> Vec<String> {
         match self {
             Self::Update(_) => maintain::named_paths(answer),
-            Self::None | Self::Issue(_) | Self::Tidy(_) => Vec::new(),
+            Self::None | Self::Issue(_) | Self::Tidy(_) | Self::Logs(_) => Vec::new(),
         }
     }
 
@@ -534,6 +537,8 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
         (DutyKind::Maintain, _) => None,
         (DutyKind::Tidy, Material::Tidy(tidy)) => Some(tidy::job(duty, this_run, tidy)),
         (DutyKind::Tidy, _) => None,
+        (DutyKind::Operate, Material::Logs(logs)) => Some(operate::job(this_run, logs)),
+        (DutyKind::Operate, _) => None,
         _ => Some(general_job(duty, this_run)),
     }
 }
@@ -582,6 +587,10 @@ pub fn apply_answer(
             return tidy::apply_answer(duty, answer, tidy, now_ms);
         }
         (DutyKind::Tidy, _) => return Err("the step was shown no findings".to_string()),
+        (DutyKind::Operate, Material::Logs(logs)) => {
+            return operate::apply_answer(duty, answer, logs, now_ms);
+        }
+        (DutyKind::Operate, _) => return Err("the step was shown no error lines".to_string()),
         _ => {}
     }
     let summary = answer
@@ -661,8 +670,8 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
         DutyKind::Maintain => maintain::actions(duty),
         DutyKind::Tidy => tidy::actions(duty),
         DutyKind::Evolve => vec![ACTION_DROP],
-        DutyKind::Operate
-        | DutyKind::Verify
+        DutyKind::Operate => operate::actions(duty),
+        DutyKind::Verify
         | DutyKind::Condition
         | DutyKind::Fix
         | DutyKind::Decision

@@ -268,7 +268,7 @@ async fn read_run(root: &Path, id: u64) -> Option<LogDigest> {
 }
 
 /// Whether the project's tracked files name `class` as a word.
-fn class_known(root: &Path, class: &str) -> bool {
+pub(super) fn class_known(root: &Path, class: &str) -> bool {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["grep", "-q", "-I", "-F", "-w", "-e", class, "--"])
         .current_dir(root)

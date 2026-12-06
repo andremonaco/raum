@@ -65,6 +65,7 @@ pub(in super::super) trait StepEnv: Clone + Send + Sync + 'static {
     /// What the step is shown besides its duty, read by code first.
     fn material(
         &self,
+        slug: &str,
         root: &Path,
         duty: &Duty,
     ) -> impl Future<Output = Result<Material, String>> + Send;
@@ -146,10 +147,12 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
 
     fn material(
         &self,
+        slug: &str,
         root: &Path,
         duty: &Duty,
     ) -> impl Future<Output = Result<Material, String>> + Send {
-        gather(root.to_path_buf(), duty.clone())
+        let svc = self.app.state::<DoppelService>().inner().clone();
+        gather(svc, slug.to_string(), root.to_path_buf(), duty.clone())
     }
 
     fn run(
@@ -181,8 +184,14 @@ impl<R: Runtime> StepEnv for AppStepEnv<R> {
 }
 
 /// What each kind's step is shown, read by its own module.
-async fn gather(root: PathBuf, duty: Duty) -> Result<Material, String> {
+async fn gather(
+    svc: DoppelService,
+    slug: String,
+    root: PathBuf,
+    duty: Duty,
+) -> Result<Material, String> {
     match duty.kind {
+        DutyKind::Operate => super::operate::material(&svc, &slug, &duty),
         DutyKind::Respond => super::respond::material(&root, &duty).await,
         DutyKind::Maintain => super::maintain::material(&root, &duty).await,
         DutyKind::Tidy => tokio::task::spawn_blocking(move || super::tidy::material(&root, &duty))
@@ -405,7 +414,7 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     };
     // Read by code before anything is paid for; a read that fails is a
     // failed try, with no run.
-    let mut material = match env.material(&root, &duty).await {
+    let mut material = match env.material(slug, &root, &duty).await {
         Ok(material) => material,
         Err(why) => {
             let now = now_ms();
@@ -541,6 +550,9 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     if let Some(after) = after.as_ref().filter(|d| d.kind == DutyKind::Tidy) {
         super::tidy::after_answer(svc, slug, after);
     }
+    if let Some(after) = after.as_ref().filter(|d| d.kind == DutyKind::Operate) {
+        super::operate::after_answer(svc, slug, after);
+    }
     if let Some(after) = after.filter(|d| d.kind == DutyKind::Maintain && maintain::wants_fix(d)) {
         let backing_off = svc.backing_off(&cfg, Some(harness));
         super::maintain::after_fix_answer(svc, env, slug, &after, &material, &cfg, backing_off);
@@ -600,6 +612,7 @@ pub(in super::super) async fn act<R: Runtime>(
         DutyKind::Respond => super::respond::act(app, svc, slug, &duty, action).await,
         DutyKind::Maintain => super::maintain::act(app, svc, slug, &duty, action).await,
         DutyKind::Tidy => super::tidy::act(app, svc, slug, &duty, action, arg).await,
+        DutyKind::Operate => super::operate::act(app, svc, slug, &duty, action).await,
         _ => Err(duty.settle_refusal().to_string()),
     }
 }

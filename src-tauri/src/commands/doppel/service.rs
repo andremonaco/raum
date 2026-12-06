@@ -551,7 +551,7 @@ impl DoppelService {
         &self.store
     }
 
-    fn append_journal(&self, slug: &str, entry: JournalEntry) {
+    pub(super) fn append_journal(&self, slug: &str, entry: JournalEntry) {
         let _io = self.inner.io.lock();
         if let Err(e) = self.store.append_journal(slug, entry) {
             warn!(error = %e, project = slug, "doppel: journal append failed");

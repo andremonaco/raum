@@ -15,7 +15,9 @@ mod fix;
 #[cfg(test)]
 mod fix_tests;
 mod maintain;
-mod operate;
+pub(super) mod operate;
+#[cfg(test)]
+mod operate_tests;
 mod respond;
 #[cfg(test)]
 mod tests;
@@ -32,7 +34,7 @@ use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
 use raum_core::doppel::duty::{Tell, budget_frees_at};
 use raum_core::doppel::{
-    DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES,
+    DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES, WATCH_LOGS,
     WATCH_OPERATIONS, WATCH_SECURITY_ALERTS, WATCH_TIDY,
 };
 use raum_core::store::StoreError;
@@ -146,9 +148,15 @@ async fn follow(
         )
         .await,
     );
-    for sync in [operate::sync, evolve::sync] {
-        tells.extend(sync(slug, report, now));
-    }
+    let logs_stopped = if muted(WATCH_LOGS) {
+        Some(operate::MUTED)
+    } else if cfg.observe == Autonomy::Off {
+        Some(operate::OBSERVE_OFF)
+    } else {
+        None
+    };
+    tells.extend(operate::sync(svc, slug, root, logs_stopped, &operate::Cli, now).await);
+    tells.extend(evolve::sync(slug, report, now));
     decision::settle_from_items(store, slug, &ledger);
     for tell in &tells {
         svc.post_tell(slug, tell);
