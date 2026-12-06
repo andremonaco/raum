@@ -237,6 +237,32 @@ describe("doppelMessageActions", () => {
     text: "Added a card: Cover the retry path",
     ...over,
   });
+  it("the weekly message offers Keep and Forget per lesson it names, and what they rest on", () => {
+    const lessons = [
+      {
+        id: "l1",
+        text: "Runs everything with bun, never with npm or yarn",
+        kind: "habit" as const,
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      },
+      { id: "l2", text: "Keeps CI green", kind: "values" as const, createdAtMs: 1, updatedAtMs: 1 },
+    ];
+    const weekly = msg({ text: "What I picked up this week:", lessonIds: ["l1", "gone", "l2"] });
+    const actions = doppelMessageActions(weekly, [], { project: "shop", lessons });
+    expect(actions.map((a) => [a.id, a.label, a.index])).toEqual([
+      ["reply", "Reply", undefined],
+      ["keep_lesson", "Keep: Runs everything with bun, never with np…", 0],
+      ["forget_lesson", "Forget: Runs everything with bun, never with np…", 0],
+      ["keep_lesson", "Keep: Keeps CI green", 2],
+      ["forget_lesson", "Forget: Keeps CI green", 2],
+      ["show_evidence", "Show what this is based on", undefined],
+    ]);
+    // No feedback buttons anywhere else: a message without lessons has none.
+    expect(
+      doppelMessageActions(msg({}), [], { project: "shop", lessons }).map((a) => a.id),
+    ).toEqual(["reply"]);
+  });
   it("doppelMessageActions: reply on doppel rows, one undo per undoable effect, send again on failed messages", () => {
     const ids = (m: DoppelMessage, effects: DoppelEffect[] = []) =>
       doppelMessageActions(m, effects, { project: "shop" }).map((a) => [a.id, a.label]);

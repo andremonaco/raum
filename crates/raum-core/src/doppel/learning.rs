@@ -746,6 +746,255 @@ pub fn note_convention_prs(
     told
 }
 
+/// What doppel learned and wrote down in a project so far, counted by code
+/// (plan 70 §3.1): the weekly message's last lines and the line under the
+/// lessons in the project's settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LearningCounts {
+    /// Lines proposed for the instruction file.
+    pub proposed: u32,
+    /// Merged and not taken out.
+    pub added: u32,
+    pub declined: u32,
+    pub reverted: u32,
+    /// Lessons the developer kept.
+    pub kept: u32,
+    /// Lessons the developer deleted (their Forget clicks).
+    pub deleted: u32,
+    /// Lessons held now and deleted.
+    pub created: u32,
+    /// Changes from the chat the developer undid, of `receipts`.
+    pub undone: u32,
+    pub receipts: u32,
+}
+
+/// [`LearningCounts`] of `ledger`, with the developer's Forget clicks and
+/// `(applied, undone)` changes from the chat, which live in the store.
+#[must_use]
+pub fn counts(ledger: &Ledger, deleted: u32, receipts: (u32, u32)) -> LearningCounts {
+    let lines = |state: ConventionState| {
+        u32::try_from(
+            ledger
+                .conventions
+                .iter()
+                .filter(|c| c.state == state)
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    };
+    let held = u32::try_from(ledger.lessons.len()).unwrap_or(u32::MAX);
+    LearningCounts {
+        proposed: u32::try_from(ledger.conventions.len()).unwrap_or(u32::MAX),
+        added: lines(ConventionState::Merged),
+        declined: lines(ConventionState::Declined),
+        reverted: lines(ConventionState::Reverted),
+        kept: u32::try_from(ledger.lessons.iter().filter(|l| l.kept_at_ms > 0).count())
+            .unwrap_or(u32::MAX),
+        deleted,
+        created: held.saturating_add(deleted),
+        undone: receipts.1,
+        receipts: receipts.0,
+    }
+}
+
+/// The weekly message: what changed in what doppel learned since
+/// `since_ms`, and the counts. Pure; no model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeeklyEntry {
+    pub text: String,
+    /// The lessons it names, in the order of its menu.
+    pub lesson_ids: Vec<String>,
+    pub convention_ids: Vec<String>,
+}
+
+/// One lesson's text in the weekly message, at most this long.
+const WEEKLY_LESSON_CHARS: usize = 160;
+
+/// The weekly message for the week since `since_ms`, or `None` when no
+/// lesson was learned, confirmed, narrowed or dropped and no line was
+/// added. `when` gives the time of a cited row (`None` when it aged out);
+/// `day` formats a time as the chat says a day.
+#[must_use]
+pub fn weekly_entry(
+    ledger: &Ledger,
+    since_ms: u64,
+    counts: &LearningCounts,
+    when: &dyn Fn(Cited) -> Option<u64>,
+    day: &dyn Fn(u64) -> String,
+) -> Option<WeeklyEntry> {
+    let text = |l: &str| clip(l, WEEKLY_LESSON_CHARS);
+    let days_of = |cited: &[Cited]| {
+        let mut ms: Vec<u64> = cited.iter().filter_map(|c| when(*c)).collect();
+        ms.sort_unstable();
+        let mut out: Vec<String> = Vec::new();
+        for at in ms {
+            let d = day(at);
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+        out
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut lesson_ids: Vec<String> = Vec::new();
+    let mut name = |id: &str| {
+        if !lesson_ids.iter().any(|x| x == id) {
+            lesson_ids.push(id.to_string());
+        }
+    };
+    for l in &ledger.lessons {
+        let this_week: Vec<&LessonChange> =
+            l.history.iter().filter(|c| c.at_ms >= since_ms).collect();
+        let new = l.created_at_ms >= since_ms;
+        match l.state {
+            LessonState::Candidate if new => {
+                let days = days_of(&l.evidence);
+                let from = if l.delivery_only {
+                    "from how you handled my reports"
+                } else {
+                    "from what you typed"
+                };
+                lines.push(if days.is_empty() {
+                    format!("- New, not confirmed yet: {}", text(&l.text))
+                } else {
+                    format!(
+                        "- New, not confirmed yet: {} ({from} on {})",
+                        text(&l.text),
+                        days.join(", ")
+                    )
+                });
+                name(&l.id);
+            }
+            LessonState::Confirmed
+                if l.kept_at_ms < since_ms
+                    && this_week.iter().any(|c| c.state == LessonState::Confirmed)
+                    && l.history
+                        .iter()
+                        .filter(|c| c.at_ms < since_ms)
+                        .all(|c| c.state != LessonState::Confirmed) =>
+            {
+                lines.push(format!("- Confirmed: {}", text(&l.text)));
+                name(&l.id);
+            }
+            LessonState::Narrowed => {
+                let Some(at) = l
+                    .history
+                    .iter()
+                    .rposition(|c| c.state == LessonState::Narrowed && c.at_ms >= since_ms)
+                else {
+                    continue;
+                };
+                let was = l.history[..at]
+                    .iter()
+                    .rev()
+                    .find(|c| c.text != l.history[at].text)
+                    .map(|c| c.text.clone());
+                lines.push(match was {
+                    Some(was) => format!("- Narrowed: {} (was: {})", text(&l.text), text(&was)),
+                    None => format!("- Narrowed: {}", text(&l.text)),
+                });
+                name(&l.id);
+            }
+            LessonState::Contradicted => {
+                let Some(change) = this_week
+                    .iter()
+                    .rev()
+                    .find(|c| c.state == LessonState::Contradicted)
+                else {
+                    continue;
+                };
+                let on = change
+                    .evidence
+                    .iter()
+                    .filter_map(|c| when(*c))
+                    .max()
+                    .unwrap_or(change.at_ms);
+                lines.push(format!(
+                    "- Dropped: {}; you said otherwise on {}",
+                    text(&l.text),
+                    day(on)
+                ));
+                name(&l.id);
+            }
+            _ => {}
+        }
+    }
+    let mut convention_ids = Vec::new();
+    let mut added_this_week = false;
+    for c in &ledger.conventions {
+        if c.state != ConventionState::Merged
+            || c.merged_at_ms == 0
+            || c.merged_at_ms + RECURRENCE_WINDOW_MS < since_ms
+        {
+            continue;
+        }
+        added_this_week |= c.merged_at_ms >= since_ms;
+        let head = format!(
+            "- \"{}\" is in {} since {}",
+            c.line.trim().trim_end_matches('.'),
+            c.target,
+            day(c.merged_at_ms)
+        );
+        lines.push(if c.sessions_after == 0 {
+            format!("{head}; no sessions since, so it is untested.")
+        } else {
+            format!(
+                "{head}. Since then you typed it again {} times in {} sessions; in the two weeks \
+                 before, {} times.",
+                c.repeats_after.len(),
+                c.sessions_after,
+                c.repeats_before
+            )
+        });
+        convention_ids.push(c.id.clone());
+    }
+    if lesson_ids.is_empty() && !added_this_week {
+        return None;
+    }
+    let mut out = String::from("What I picked up this week:\n");
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let _ = write!(
+        out,
+        "So far here: {} lines written down, {} you said no to, {} taken out again;\n{} lessons \
+         you kept, {} you deleted; {} of {} changes you undid.",
+        counts.added,
+        counts.declined,
+        counts.reverted,
+        counts.kept,
+        counts.deleted,
+        counts.undone,
+        counts.receipts
+    );
+    Some(WeeklyEntry {
+        text: out,
+        lesson_ids,
+        convention_ids,
+    })
+}
+
+/// The developer's Keep on lesson `id`: confirmed and kept, so it holds
+/// whatever it rested on. `false` when there is no such lesson.
+pub fn keep_lesson(ledger: &mut Ledger, id: &str, now_ms: u64) -> bool {
+    let Some(lesson) = ledger.lessons.iter_mut().find(|l| l.id == id) else {
+        return false;
+    };
+    lesson.kept_at_ms = now_ms;
+    lesson.state = LessonState::Confirmed;
+    lesson.updated_at_ms = now_ms;
+    let change = LessonChange {
+        at_ms: now_ms,
+        state: LessonState::Confirmed,
+        text: lesson.text.clone(),
+        evidence: Vec::new(),
+    };
+    remember(lesson, change);
+    true
+}
+
 /// The developer's messages to doppel as a reflection sees them, the
 /// newest [`REFLECT_SAID_SHOWN`]: each with the doppel message it answers
 /// (`answered`, by seq) and the verdict the chat made of it. A verdict the

@@ -636,7 +636,7 @@ impl DoppelService {
     }
 
     /// Append `message` when it says something; a failure is logged.
-    fn post_message(&self, slug: &str, message: ThreadMessage) {
+    pub(super) fn post_message(&self, slug: &str, message: ThreadMessage) {
         if message.text.trim().is_empty() {
             return;
         }
@@ -2096,6 +2096,10 @@ impl DoppelService {
             if let Err(skip) = self.reflect(app, slug).await {
                 debug!(project = %slug, ?skip, "doppel: reflection skipped");
             }
+        }
+        // Once a week, what it picked up: made by code, never a run.
+        if scheduled {
+            super::learning::post_weekly(self, slug, now_ms());
         }
 
         emit_changed(app, slug);

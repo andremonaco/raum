@@ -1149,3 +1149,197 @@ fn a_merged_pr_marks_the_convention_merged() {
     );
     assert_eq!(refused(&r), Refusal::TurnedDown);
 }
+
+// The weekly message (L5).
+
+fn day_of(at: u64) -> String {
+    format!("day{}", at.saturating_sub(NOW) / DAY_MS)
+}
+
+fn weekly(l: &Ledger, since: u64, counts: &LearningCounts) -> Option<WeeklyEntry> {
+    let when = |c: Cited| match c {
+        Cited::Prompt(seq) => Some(NOW + seq * DAY_MS),
+        Cited::Said(seq) => Some(NOW + seq * DAY_MS),
+        Cited::Episode(_) => None,
+    };
+    weekly_entry(l, since, counts, &when, &day_of)
+}
+
+fn changed(at: u64, state: LessonState, text: &str) -> LessonChange {
+    LessonChange {
+        at_ms: at,
+        state,
+        text: text.into(),
+        evidence: vec![Cited::Prompt(9)],
+    }
+}
+
+#[test]
+fn nothing_changed_no_message() {
+    let since = NOW + 7 * DAY_MS;
+    assert!(weekly(&Ledger::default(), since, &LearningCounts::default()).is_none());
+    // Lessons from before the week, and a line merged long ago: nothing new.
+    let l = Ledger {
+        lessons: vec![Lesson {
+            id: "old".into(),
+            text: "Old lesson".into(),
+            state: LessonState::Confirmed,
+            created_at_ms: NOW,
+            history: vec![changed(NOW + DAY_MS, LessonState::Confirmed, "Old lesson")],
+            ..Lesson::default()
+        }],
+        conventions: vec![Convention {
+            id: "c1".into(),
+            line: "Use bun.".into(),
+            target: "AGENTS.md".into(),
+            state: ConventionState::Merged,
+            merged_at_ms: NOW,
+            ..Convention::default()
+        }],
+        ..Ledger::default()
+    };
+    assert!(weekly(&l, since, &LearningCounts::default()).is_none());
+}
+
+#[test]
+fn the_message_lists_new_confirmed_narrowed_dropped() {
+    let since = NOW + 7 * DAY_MS;
+    let at = since + DAY_MS;
+    let l = Ledger {
+        lessons: vec![
+            Lesson {
+                id: "new".into(),
+                text: "Runs everything with bun".into(),
+                evidence: vec![Cited::Prompt(8), Cited::Prompt(9), Cited::Prompt(8)],
+                created_at_ms: at,
+                ..Lesson::default()
+            },
+            Lesson {
+                id: "conf".into(),
+                text: "Keeps CI green first".into(),
+                state: LessonState::Confirmed,
+                created_at_ms: NOW,
+                history: vec![
+                    changed(NOW, LessonState::Candidate, "Keeps CI green first"),
+                    changed(at, LessonState::Confirmed, "Keeps CI green first"),
+                ],
+                ..Lesson::default()
+            },
+            Lesson {
+                id: "narrow".into(),
+                text: "Wants tests for backend changes".into(),
+                state: LessonState::Narrowed,
+                created_at_ms: NOW,
+                history: vec![
+                    changed(NOW, LessonState::Candidate, "Wants tests for every change"),
+                    changed(at, LessonState::Narrowed, "Wants tests for backend changes"),
+                ],
+                ..Lesson::default()
+            },
+            Lesson {
+                id: "drop".into(),
+                text: "Ignores frontend refactors".into(),
+                state: LessonState::Contradicted,
+                created_at_ms: NOW,
+                against: vec![Cited::Said(10)],
+                history: vec![LessonChange {
+                    at_ms: at,
+                    state: LessonState::Contradicted,
+                    text: "Ignores frontend refactors".into(),
+                    evidence: vec![Cited::Said(10)],
+                }],
+                ..Lesson::default()
+            },
+        ],
+        ..Ledger::default()
+    };
+    let counts = LearningCounts {
+        added: 1,
+        declined: 2,
+        reverted: 0,
+        kept: 3,
+        deleted: 4,
+        undone: 1,
+        receipts: 9,
+        ..LearningCounts::default()
+    };
+    let entry = weekly(&l, since, &counts).expect("a message");
+    assert_eq!(
+        entry.text,
+        "What I picked up this week:\n\
+         - New, not confirmed yet: Runs everything with bun (from what you typed on day8, day9)\n\
+         - Confirmed: Keeps CI green first\n\
+         - Narrowed: Wants tests for backend changes (was: Wants tests for every change)\n\
+         - Dropped: Ignores frontend refactors; you said otherwise on day10\n\
+         So far here: 1 lines written down, 2 you said no to, 0 taken out again;\n\
+         3 lessons you kept, 4 you deleted; 1 of 9 changes you undid."
+    );
+    assert_eq!(entry.lesson_ids, vec!["new", "conf", "narrow", "drop"]);
+    assert!(entry.convention_ids.is_empty());
+    assert!(!entry.text.contains('—'));
+}
+
+#[test]
+fn an_untested_convention_says_so() {
+    let since = NOW + 7 * DAY_MS;
+    let line = |id: &str, sessions_after: u32| Convention {
+        id: id.into(),
+        line: format!("Use {id}."),
+        target: "AGENTS.md".into(),
+        state: ConventionState::Merged,
+        merged_at_ms: since + DAY_MS,
+        repeats_before: 4,
+        repeats_after: vec![Cited::Prompt(30)],
+        sessions_after,
+        ..Convention::default()
+    };
+    let l = Ledger {
+        conventions: vec![line("bun", 0), line("tabs", 3)],
+        ..Ledger::default()
+    };
+    let entry = weekly(&l, since, &LearningCounts::default()).expect("a line was added");
+    let lines: Vec<&str> = entry.text.lines().collect();
+    assert_eq!(
+        lines[1],
+        "- \"Use bun\" is in AGENTS.md since day8; no sessions since, so it is untested."
+    );
+    assert_eq!(
+        lines[2],
+        "- \"Use tabs\" is in AGENTS.md since day8. Since then you typed it again 1 times in 3 \
+         sessions; in the two weeks before, 4 times."
+    );
+    assert_eq!(entry.convention_ids, vec!["bun", "tabs"]);
+    assert!(entry.lesson_ids.is_empty());
+}
+
+#[test]
+fn keep_confirms_and_marks_kept() {
+    let mut l = Ledger::default();
+    let r = run(
+        &mut l,
+        vec![lesson(
+            "Prefers small pull requests",
+            "habit",
+            &["P1", "P3"],
+        )],
+    );
+    let id = r.changed[0].0.clone();
+    assert_eq!(
+        only(&l, "Prefers small pull requests").state,
+        LessonState::Candidate
+    );
+    assert!(keep_lesson(&mut l, &id, NOW + 20 * DAY_MS));
+    let kept = only(&l, "Prefers small pull requests");
+    assert_eq!(kept.state, LessonState::Confirmed);
+    assert_eq!(kept.kept_at_ms, NOW + 20 * DAY_MS);
+    assert!(kept.may_reach_writing_run());
+    assert_eq!(kept.history.last().unwrap().state, LessonState::Confirmed);
+    assert!(!keep_lesson(&mut l, "nope", NOW));
+    // Counted as kept; nothing about it was a model's.
+    let c = counts(&l, 2, (5, 1));
+    assert_eq!((c.kept, c.deleted, c.created), (1, 2, 3));
+    assert_eq!((c.receipts, c.undone), (5, 1));
+    // Kept this week is the developer's own act, not "confirmed".
+    let entry = weekly(&l, NOW + 15 * DAY_MS, &c);
+    assert!(entry.is_none_or(|e| !e.text.contains("Confirmed:")));
+}

@@ -622,3 +622,84 @@ fn a_repeated_instruction_becomes_one_question_and_the_answer_is_a_click() {
     assert!(answer_convention(&svc, SLUG, &proposed.id, true).is_err());
     assert_eq!(clicks(&svc).len(), 1);
 }
+
+#[test]
+fn forget_counts_as_deleted() {
+    let (_dir, svc) = service();
+    with_cards(&svc, &[]);
+    let ledger = svc.ledger(SLUG);
+    assert_eq!(learning_counts(&svc, SLUG, &ledger).deleted, 0);
+    forget_lesson(&svc, SLUG, "l1");
+    let ledger = svc.ledger(SLUG);
+    assert!(ledger.lessons.is_empty());
+    let counts = learning_counts(&svc, SLUG, &ledger);
+    assert_eq!((counts.deleted, counts.created, counts.kept), (1, 1, 0));
+    // Forgetting what is gone counts nothing more.
+    forget_lesson(&svc, SLUG, "l1");
+    assert_eq!(learning_counts(&svc, SLUG, &svc.ledger(SLUG)).deleted, 1);
+}
+
+#[test]
+fn counts_are_made_without_a_model() {
+    let (_dir, svc) = service();
+    let now = now_ms();
+    // A lesson learned in the last week, from two typed prompts.
+    typed_prompt(&svc, "raum-claude-1", now - 3 * DAY, "use bun, not npm");
+    typed_prompt(&svc, "raum-claude-2", now - 2 * DAY, "again: bun, not npm");
+    let ledger = svc.ledger(SLUG);
+    let (shown, _) = reflect_input(svc.store(), SLUG, &ledger, now);
+    let cites: Vec<String> = shown
+        .prompts
+        .iter()
+        .map(|p| format!("P{}", p.seq))
+        .collect();
+    let lesson = DoppelOp {
+        op: "lesson".into(),
+        note: Some("Runs the project with bun, never npm".into()),
+        kind: Some("habit".into()),
+        mode: Some("project".into()),
+        evidence: Some(cites),
+        ..DoppelOp::default()
+    };
+    settle_reflection(&svc, SLUG, Ok(output(vec![lesson])), &shown, reflecting());
+    let runs_before = svc.ledger(SLUG).runs.len();
+    let thread_before = svc.thread(SLUG, 100).len();
+
+    assert!(post_weekly(&svc, SLUG, now));
+    let ledger = svc.ledger(SLUG);
+    // No run was started for it.
+    assert_eq!(ledger.runs.len(), runs_before);
+    assert_eq!(ledger.last_weekly_ms, now);
+    assert_eq!(ledger.first_weekly_ms, now);
+    let thread = svc.thread(SLUG, 100);
+    assert_eq!(thread.len(), thread_before + 1);
+    let weekly = thread.last().unwrap();
+    assert_eq!(weekly.role, ThreadRole::Doppel);
+    assert!(weekly.run_id.is_none());
+    assert!(
+        weekly
+            .text
+            .starts_with("What I picked up this week:\n- New, not confirmed yet: Runs the project with bun, never npm (from what you typed on "),
+        "{}",
+        weekly.text
+    );
+    assert!(weekly.text.ends_with(
+        "So far here: 0 lines written down, 0 you said no to, 0 taken out again;\n0 lessons you \
+         kept, 0 you deleted; 0 of 0 changes you undid."
+    ));
+    assert_eq!(weekly.lesson_ids, vec![ledger.lessons[0].id.clone()]);
+    // Not again within the week; after it, nothing changed means no message.
+    assert!(!post_weekly(&svc, SLUG, now + DAY));
+    assert!(!post_weekly(&svc, SLUG, now + 8 * DAY));
+    assert_eq!(svc.ledger(SLUG).last_weekly_ms, now + 8 * DAY);
+    assert_eq!(svc.ledger(SLUG).first_weekly_ms, now);
+    // Keep from its menu, and what it rests on.
+    let id = ledger.lessons[0].id.clone();
+    assert!(keep_lesson(&svc, SLUG, &id));
+    assert!(!keep_lesson(&svc, SLUG, "gone"));
+    assert_eq!(learning_counts(&svc, SLUG, &svc.ledger(SLUG)).kept, 1);
+    assert!(clicks(&svc).contains(&("keep".to_string(), id.clone())));
+    let rests_on = lesson_evidence(&svc, SLUG, &id);
+    assert_eq!(rests_on.len(), 2);
+    assert_eq!(rests_on[0].text, "use bun, not npm");
+}

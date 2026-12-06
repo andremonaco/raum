@@ -54,6 +54,17 @@ const knowledge = (slug: string, ...views: DoppelView[]) => {
   for (const v of views) __setDoppelViewForTests(v);
   return render(() => <DoppelProjectKnowledge slug={slug} />);
 };
+const EMPTY_COUNTS = {
+  proposed: 0,
+  added: 0,
+  declined: 0,
+  reverted: 0,
+  kept: 0,
+  deleted: 0,
+  created: 0,
+  undone: 0,
+  receipts: 0,
+};
 /** Project `p`'s setup. */
 const setup = (v = view()) => {
   knowledge("p", v);
@@ -251,6 +262,57 @@ describe("<DoppelProjectKnowledge> setup", () => {
     ]);
     await fireEvent.click(screen.getByLabelText("Forget: Lint nits"));
     expect(called("doppel_lesson_forget")).toEqual([{ projectSlug: "p", id: "l2" }]);
+  });
+
+  it("says how each lesson stands, and counts what it learned and wrote down", () => {
+    setup(
+      view({
+        lessons: [
+          {
+            id: "l1",
+            text: "Runs everything with bun",
+            kind: "habit",
+            createdAtMs: 1,
+            updatedAtMs: 1,
+            state: "candidate",
+            evidence: ["P1", "P2"],
+          },
+          {
+            id: "l2",
+            text: "Keeps CI green first",
+            kind: "values",
+            createdAtMs: 1,
+            updatedAtMs: 1,
+            state: "confirmed",
+            evidence: ["E3"],
+            keptAtMs: 5,
+          },
+        ],
+        learningCounts: {
+          proposed: 3,
+          added: 1,
+          declined: 1,
+          reverted: 0,
+          kept: 1,
+          deleted: 2,
+          created: 4,
+          undone: 1,
+          receipts: 6,
+        },
+      }),
+    );
+    expect(screen.getAllByTestId("doppel-lesson-standing").map((l) => l.textContent)).toEqual([
+      "not confirmed yet, from 2 things you said",
+      "kept, from 1 thing you said",
+    ]);
+    expect(screen.getByTestId("doppel-learning-counts").textContent).toBe(
+      "So far: 1 lines written down, 1 you said no to, 0 taken out again; 1 lessons you kept, " +
+        "2 you deleted; 1 of 6 changes you undid.",
+    );
+    // Nothing counted yet: no line.
+    cleanup();
+    setup(view({ learningCounts: { ...EMPTY_COUNTS } }));
+    expect(screen.queryByTestId("doppel-learning-counts")).toBeNull();
   });
 
   it("does not list what it was told or may do on its own: that is asked in the chat", () => {

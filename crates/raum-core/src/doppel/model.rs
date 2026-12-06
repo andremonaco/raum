@@ -588,6 +588,13 @@ pub struct ThreadMessage {
     /// on doppel's rows, events and messages from before it was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingest: Option<IngestState>,
+    /// The lessons a weekly message names, in the order its menu offers
+    /// Keep and Forget for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lesson_ids: Vec<String>,
+    /// The lines for the instruction file it names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub convention_ids: Vec<String>,
 }
 
 /// Where a developer's message to doppel stands.
@@ -934,6 +941,9 @@ pub struct Ledger {
     pub conventions: Vec<Convention>,
     /// When the weekly message on what doppel picked up was last posted.
     pub last_weekly_ms: u64,
+    /// When the first one was (what the counts of undone changes start
+    /// from); 0 until then.
+    pub first_weekly_ms: u64,
     /// When doppel last thought over how its reports were taken,
     /// successfully.
     pub last_reflect_ms: u64,

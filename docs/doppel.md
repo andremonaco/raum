@@ -696,6 +696,20 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   about again; a commit that changes anything more is. The line counts as
   added once the pull request is merged; closed without merging counts as
   no.
+- **Once a week it says what it picked up**, in one message made by raum
+  without a model: lessons that are new and not confirmed yet (with the
+  days you typed what they rest on), confirmed, narrowed (with what they
+  said before) or dropped because you said otherwise, and each line it
+  wrote down with whether you stopped repeating it ("no sessions since, so
+  it is untested" until you worked again). The message ends with what it
+  has counted here so far: lines written down, declined and taken out
+  again, lessons you kept and deleted, and how many changes from the chat
+  you undid. Its **⋯** menu has **Keep** and **Forget** for each lesson it
+  names and **Show what this is based on**. Keep confirms a lesson
+  whatever it rests on. There is no message in a week where nothing
+  changed. The project's settings show under *What it has learned about
+  you* whether each lesson is confirmed yet or kept and how many things it
+  rests on, and the same counts in one line.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what

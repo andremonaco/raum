@@ -7,6 +7,7 @@
 //! And the reflection that learns from them (L3): what it is shown, when it
 //! is due, and how what it proposes is applied.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use raum_core::agent::AgentKind;
@@ -21,7 +22,7 @@ use raum_core::doppel::{
     ReflectInput, RunOutcome, RunRecord, SaidLine, ThreadRole, build_reflect_prompt,
     default_observer_model, headless_spec, reflect_ops_schema,
 };
-use raum_core::doppel::{Cited, redact_text};
+use raum_core::doppel::{Cited, ThreadMessage, redact_text};
 use raum_core::harness::ModelOverride;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
@@ -126,6 +127,117 @@ pub(super) fn cited_views(store: &DoppelStore, slug: &str, cited: &[Cited]) -> V
             }
         })
         .collect()
+}
+
+/// What doppel learned and wrote down in `slug` so far: the developer's
+/// Forget clicks from the episodes, the changes from the chat since the
+/// first weekly message.
+pub(super) fn learning_counts(
+    svc: &DoppelService,
+    slug: &str,
+    ledger: &raum_core::doppel::Ledger,
+) -> learning::LearningCounts {
+    let deleted = svc
+        .store()
+        .episodes_since(slug, 0, &[EpisodeKind::Click], 10_000)
+        .iter()
+        .filter(|e| e.verdict.as_deref() == Some("forget") && e.actor == Actor::Developer)
+        .count();
+    let receipts = svc.store().effect_counts(slug, ledger.first_weekly_ms);
+    learning::counts(ledger, u32::try_from(deleted).unwrap_or(u32::MAX), receipts)
+}
+
+/// Post the weekly message when it is due ([`learning::WEEKLY_MS`] after
+/// the last) and something changed; code only. Returns whether one was
+/// posted.
+pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
+    let ledger = svc.ledger(slug);
+    if now.saturating_sub(ledger.last_weekly_ms) < learning::WEEKLY_MS {
+        return false;
+    }
+    let since = ledger
+        .last_weekly_ms
+        .max(now.saturating_sub(learning::WEEKLY_MS));
+    let first = if ledger.first_weekly_ms == 0 {
+        now
+    } else {
+        ledger.first_weekly_ms
+    };
+    let counts = learning_counts(svc, slug, &ledger);
+    let offset = local_utc_offset() / 60;
+    let cited: Vec<Cited> = ledger
+        .lessons
+        .iter()
+        .flat_map(|l| l.evidence.iter().chain(&l.against).copied())
+        .collect();
+    let times: HashMap<Cited, u64> = cited_views(svc.store(), slug, &cited)
+        .into_iter()
+        .zip(cited.iter().copied())
+        .filter(|(v, _)| v.at_ms > 0)
+        .map(|(v, c)| (c, v.at_ms))
+        .collect();
+    let day = |at: u64| {
+        raum_core::usage::time::short_day_label(
+            i64::try_from(at).unwrap_or(i64::MAX),
+            i64::try_from(now).unwrap_or(i64::MAX),
+            offset,
+        )
+    };
+    let entry = learning::weekly_entry(&ledger, since, &counts, &|c| times.get(&c).copied(), &day);
+    svc.mutate(slug, |ledger, _| {
+        ledger.last_weekly_ms = now;
+        if entry.is_some() {
+            ledger.first_weekly_ms = first;
+        }
+        true
+    });
+    let Some(entry) = entry else {
+        return false;
+    };
+    svc.post_message(
+        slug,
+        ThreadMessage {
+            at_ms: now,
+            role: ThreadRole::Doppel,
+            text: entry.text,
+            lesson_ids: entry.lesson_ids,
+            convention_ids: entry.convention_ids,
+            ..ThreadMessage::default()
+        },
+    );
+    true
+}
+
+/// The developer's Keep on lesson `id` (the weekly message's menu): it is
+/// confirmed and kept, and the click is learned from. `false` when there is
+/// no such lesson.
+pub(super) fn keep_lesson(svc: &DoppelService, slug: &str, id: &str) -> bool {
+    let mut text = None;
+    svc.mutate(slug, |ledger, now| {
+        text = ledger
+            .lessons
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.text.clone());
+        learning::keep_lesson(ledger, id, now)
+    });
+    match text {
+        Some(text) => {
+            clicked(svc, slug, id, &text, "keep");
+            true
+        }
+        None => false,
+    }
+}
+
+/// What lesson `id` rests on, for "Show what this is based on".
+pub(super) fn lesson_evidence(svc: &DoppelService, slug: &str, id: &str) -> Vec<CitedView> {
+    svc.ledger(slug)
+        .lessons
+        .iter()
+        .find(|l| l.id == id)
+        .map(|l| cited_views(svc.store(), slug, &l.evidence))
+        .unwrap_or_default()
 }
 
 /// The developer's answer to the proposed line `id`, from its question's

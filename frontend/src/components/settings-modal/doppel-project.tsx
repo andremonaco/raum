@@ -30,6 +30,8 @@ import {
 import {
   DOPPEL_LESSON_KIND_LABEL,
   type DoppelView,
+  doppelLearningCountsLine,
+  doppelLessonStanding,
   addDoppelKnowledge,
   doppelFactGroups,
   doppelHydration,
@@ -375,6 +377,16 @@ const ProjectSetup: Component<{
                         {DOPPEL_LESSON_KIND_LABEL[lesson.kind] ?? lesson.kind}
                       </span>{" "}
                       {lesson.text}
+                      <Show when={doppelLessonStanding(lesson)}>
+                        {(standing) => (
+                          <span
+                            class="block text-[11px] text-foreground-subtle"
+                            data-testid="doppel-lesson-standing"
+                          >
+                            {standing()}
+                          </span>
+                        )}
+                      </Show>
                     </span>
                     <button
                       type="button"
@@ -390,6 +402,18 @@ const ProjectSetup: Component<{
                 )}
               </For>
             </ul>
+          </Show>
+          <Show
+            when={(() => {
+              const c = v().learningCounts;
+              return c && Object.values(c).some((n) => n > 0) ? c : undefined;
+            })()}
+          >
+            {(c) => (
+              <p class="text-[12px] text-foreground-subtle" data-testid="doppel-learning-counts">
+                {doppelLearningCountsLine(c())}
+              </p>
+            )}
           </Show>
         </div>
       </SettingsPanel>

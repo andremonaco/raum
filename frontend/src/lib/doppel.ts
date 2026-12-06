@@ -169,7 +169,58 @@ export interface DoppelLesson {
   kind: "values" | "avoids" | "habit";
   createdAtMs: number;
   updatedAtMs: number;
+  /** True of the developer anywhere, or of this project. */
+  scope?: "project" | "developer";
+  /** `candidate`: not confirmed yet. */
+  state?: "candidate" | "confirmed" | "contradicted" | "narrowed";
+  /** What it rests on: `P<seq>`, `S<seq>`, `E<id>`. */
+  evidence?: string[];
+  /** When the user clicked Keep; 0 or absent: never. */
+  keptAtMs?: number;
+  /** Rests only on how reports were handled. */
+  deliveryOnly?: boolean;
 }
+
+/** What doppel learned and wrote down in a project so far, counted by code. */
+export interface DoppelLearningCounts {
+  proposed: number;
+  added: number;
+  declined: number;
+  reverted: number;
+  kept: number;
+  deleted: number;
+  created: number;
+  undone: number;
+  receipts: number;
+}
+
+/** The line under the lessons in a project's settings. */
+export function doppelLearningCountsLine(c: DoppelLearningCounts): string {
+  return (
+    `So far: ${c.added} lines written down, ${c.declined} you said no to, ` +
+    `${c.reverted} taken out again; ${c.kept} lessons you kept, ${c.deleted} you deleted; ` +
+    `${c.undone} of ${c.receipts} changes you undid.`
+  );
+}
+
+/** How a lesson stands, for the project's settings: "kept", else "not
+ *  confirmed yet" while it is a candidate, and how many things it rests on. */
+export function doppelLessonStanding(l: DoppelLesson): string {
+  const n = l.evidence?.length ?? 0;
+  const parts: string[] = [];
+  if ((l.keptAtMs ?? 0) > 0) parts.push("kept");
+  else if (l.state === "candidate") parts.push("not confirmed yet");
+  if (n > 0) parts.push(`from ${n} ${n === 1 ? "thing" : "things"} you said`);
+  return parts.join(", ");
+}
+
+/** Keep a lesson (the weekly message's ⋯ menu). */
+export const keepDoppelLesson = (slug: string, id: string) =>
+  invoke("doppel_lesson_keep", { projectSlug: slug, id });
+
+/** What a lesson rests on, redacted. */
+export const doppelLessonEvidence = (slug: string, id: string) =>
+  invoke<DoppelCitedView[]>("doppel_lesson_evidence", { projectSlug: slug, id });
 
 /** How a lesson's kind is shown next to it. */
 export const DOPPEL_LESSON_KIND_LABEL: Record<DoppelLesson["kind"], string> = {
@@ -278,6 +329,10 @@ export interface DoppelMessage {
   dutyId?: string;
   /** A row that interrupts (plan 40). */
   urgent?: boolean;
+  /** The lessons a weekly message names, in its menu's order. */
+  lessonIds?: string[];
+  /** The lines for the instruction file it names. */
+  conventionIds?: string[];
 }
 
 /** Who a message to doppel is for. */
@@ -537,6 +592,9 @@ export interface DoppelView {
   blind: Record<string, string>;
   /** What doppel has learned about the developer; forgettable one by one. */
   lessons: DoppelLesson[];
+  /** What doppel learned and wrote down here so far (absent from an older
+   *  backend). */
+  learningCounts?: DoppelLearningCounts;
   settings: DoppelSettings;
   /** Every source of this project: built-in watches, custom watches and
    *  routines, with whether each runs. Health is in `checkedAtMs` / `blind`
@@ -2072,6 +2130,9 @@ export type DoppelMessageActionId =
   | "already_done"
   | "not_needed"
   | "copy_fix_brief"
+  | "keep_lesson"
+  | "forget_lesson"
+  | "show_evidence"
   | DoppelDutyActionId;
 
 /** The event a card gets when no installed agent can run a fix that cannot
@@ -2088,7 +2149,8 @@ export interface DoppelMessageAction {
   effect?: DoppelEffect;
   /** The duty the entry acts on. */
   duty?: DoppelDuty;
-  /** Which cleanup proposal an Open a cleanup PR starts. */
+  /** Which cleanup proposal an Open a cleanup PR starts; which of
+   *  `lessonIds` a Keep or Forget is for. */
   index?: number;
 }
 
@@ -2126,7 +2188,7 @@ export function doppelMessageDuty(
 export function doppelMessageActions(
   m: DoppelMessage,
   effects: readonly DoppelEffect[],
-  ctx: { project: string; duties?: readonly DoppelDuty[] },
+  ctx: { project: string; duties?: readonly DoppelDuty[]; lessons?: readonly DoppelLesson[] },
 ): DoppelMessageAction[] {
   const actions: DoppelMessageAction[] = [];
   if (m.role === "doppel" || (m.role === "event" && m.itemId != null)) {
@@ -2142,6 +2204,19 @@ export function doppelMessageActions(
   }
   if (m.role === "user" && m.ingest === "failed") {
     actions.push({ id: "send_again", label: "Send again" });
+  }
+  // The weekly message: Keep and Forget per lesson it names (that still is
+  // one), and what they rest on.
+  const lessonIds = m.lessonIds ?? [];
+  if (lessonIds.length > 0) {
+    const clip = (s: string) => (s.length > 40 ? `${s.slice(0, 39)}…` : s);
+    lessonIds.forEach((id, index) => {
+      const lesson = ctx.lessons?.find((l) => l.id === id);
+      if (!lesson) return;
+      actions.push({ id: "keep_lesson", label: `Keep: ${clip(lesson.text)}`, index });
+      actions.push({ id: "forget_lesson", label: `Forget: ${clip(lesson.text)}`, index });
+    });
+    actions.push({ id: "show_evidence", label: "Show what this is based on" });
   }
   const duty = doppelMessageDuty(m, ctx.duties);
   for (const how of duty?.actions ?? []) {

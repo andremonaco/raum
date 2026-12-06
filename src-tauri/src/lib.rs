@@ -336,6 +336,8 @@ pub fn run() {
             commands::doppel::doppel_situation_forget,
             commands::doppel::doppel_knowledge_forget,
             commands::doppel::doppel_lesson_forget,
+            commands::doppel::doppel_lesson_keep,
+            commands::doppel::doppel_lesson_evidence,
             commands::doppel::doppel_knowledge_add,
             commands::doppel::doppel_study,
             commands::doppel::dispatch::doppel_fix,

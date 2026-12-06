@@ -1023,6 +1023,33 @@ impl DoppelStore {
         })
     }
 
+    /// The changes chat messages made in `slug` since `since_ms`, and how
+    /// many of them the developer undid: `(applied, undone)`. A change is an
+    /// effect that was applied (and may since be undone); a verdict, a
+    /// refusal or a question still waiting is none.
+    pub fn effect_counts(&self, slug: &str, since_ms: u64) -> (u32, u32) {
+        self.read_or_empty(slug, |conn| {
+            Ok(conn
+                .prepare_cached(
+                    "SELECT COUNT(*), COALESCE(SUM(state = 'undone'), 0)
+                     FROM message_effects
+                     WHERE project = ?1 AND kind <> 'verdict'
+                       AND state IN ('applied', 'undone') AND created_at_ms >= ?2",
+                )?
+                .query_row(params![slug, sql_int(since_ms)], |r| {
+                    let n: i64 = r.get(0)?;
+                    let u: i64 = r.get(1)?;
+                    Ok(vec![(
+                        u32::try_from(n).unwrap_or(u32::MAX),
+                        u32::try_from(u).unwrap_or(u32::MAX),
+                    )])
+                })?)
+        })
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+    }
+
     /// The verdicts the developer gave since `since_ms` and did not undo,
     /// oldest first, each with the message it answered: what learning
     /// reads of them.
