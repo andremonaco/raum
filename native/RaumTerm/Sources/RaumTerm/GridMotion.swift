@@ -60,6 +60,11 @@ struct PaneMotion: Equatable {
     var shadow = PaneMotion.shadowTiming
     var dim = PaneMotion.dimTiming
     var controls = PaneMotion.controlsTiming
+    /// A web overlay over the grid (a menu, the doppel chat, a toast)
+    /// opening or closing (contract 6 `motion.overlay`, `--overlay-fade`):
+    /// the terminals fade out of its cut-out as it fades in, and back in as
+    /// it fades out, on its clock (`CutoutView`).
+    var overlay = PaneMotion.overlayTiming
 
     static let defaultEase: [Double] = [0.32, 0.72, 0, 1]
     /// `--dnd-pane-shrink` in `styles.css`.
@@ -87,6 +92,9 @@ struct PaneMotion: Equatable {
     static let dimFade = 0.18
     /// The header controls' fade (`--pane-controls-fade`, ease-out).
     static let controlsFade = 0.15
+    /// A web overlay's open and close (`--overlay-fade`, ease-out): the
+    /// floating panels' `animate-in` / `animate-out`.
+    static let overlayFade = 0.15
     /// CSS `ease-out`.
     static let easeOut = CubicBezier(0, 0, 0.58, 1)
     /// CSS `ease`.
@@ -95,6 +103,7 @@ struct PaneMotion: Equatable {
     static let shadowTiming = MotionTiming(duration: elevationFade, curve: cssEaseCurve)
     static let dimTiming = MotionTiming(duration: dimFade, curve: easeOut)
     static let controlsTiming = MotionTiming(duration: controlsFade, curve: easeOut)
+    static let overlayTiming = MotionTiming(duration: overlayFade, curve: easeOut)
 
     init(ease: CubicBezier, move: Double, zoom: Double) {
         self.ease = ease
@@ -109,7 +118,7 @@ struct PaneMotion: Equatable {
         siblingsIn = MotionTiming(duration: still ? 0 : PaneMotion.recedeFadeIn, curve: PaneMotion.easeOut)
         siblingsInDelay = still ? 0 : PaneMotion.recedeFadeInDelay
         if still {
-            for keyPath in [\PaneMotion.border, \.shadow, \.dim, \.controls] {
+            for keyPath in [\PaneMotion.border, \.shadow, \.dim, \.controls, \.overlay] {
                 self[keyPath: keyPath].duration = 0
             }
         }
@@ -145,6 +154,7 @@ struct PaneMotion: Equatable {
         shadow = fade("shadow", PaneMotion.shadowTiming)
         dim = fade("dim", PaneMotion.dimTiming)
         controls = fade("controls", PaneMotion.controlsTiming)
+        overlay = fade("overlay", PaneMotion.overlayTiming)
     }
 
     var moveTiming: MotionTiming { MotionTiming(duration: move, curve: ease) }

@@ -513,7 +513,7 @@ final class TerminalBehaviourTests: XCTestCase {
         let promised = FileDrag(promising: NSFilePromiseReceiver.readableDraggedTypes, at: windowPoint(250, 250))
         defer { promised.release() }
         refused(promised, "promised files")
-        grid.setOverlays(holes: [CGRect(x: 200, y: 200, width: 100, height: 100)], veils: [])
+        grid.setOverlays(holes: [WebHole(rect: CGRect(x: 200, y: 200, width: 100, height: 100))], veils: [])
         let underMenu = FileDrag(urls: urls, at: windowPoint(250, 250))
         defer { underMenu.release() }
         refused(underMenu, "web UI over the grid")

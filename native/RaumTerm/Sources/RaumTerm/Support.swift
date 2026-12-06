@@ -30,12 +30,13 @@ func webFrame(in host: NSView, x: Double, y: Double, width: Double, height: Doub
 let settleDelay: TimeInterval = 0.12
 
 /// Web overlays as `raum_grid_set_overlays` receives them: `holeCount`
-/// rectangles of four doubles (x, y, width, height) where an opaque web
-/// element covers the grid, and `veilCount` entries of eight doubles (x, y,
+/// entries of nine doubles (x, y, width, height, the top-left, top-right,
+/// bottom-right and bottom-left corner radii, and the overlay's id) where an
+/// opaque web element covers the grid, and `veilCount` entries of eight doubles (x, y,
 /// width, height, red, green, blue, alpha; colors 0–1) where a translucent
 /// one does. CSS pixels from the top-left of the grid's bounds.
 struct WebOverlays {
-    var holes: [NSRect] = []
+    var holes: [WebHole] = []
     var veils: [(rect: NSRect, color: CGColor)] = []
 
     init(
@@ -46,9 +47,18 @@ struct WebOverlays {
     ) {
         if let holes, holeCount > 0 {
             for index in 0 ..< holeCount {
-                let base = index * 4
-                self.holes.append(NSRect(
-                    x: holes[base], y: holes[base + 1], width: holes[base + 2], height: holes[base + 3]
+                let base = index * 9
+                let id = holes[base + 8]
+                self.holes.append(WebHole(
+                    rect: NSRect(
+                        x: holes[base], y: holes[base + 1],
+                        width: holes[base + 2], height: holes[base + 3]
+                    ),
+                    radii: CornerRadii(
+                        topLeft: holes[base + 4], topRight: holes[base + 5],
+                        bottomRight: holes[base + 6], bottomLeft: holes[base + 7]
+                    ),
+                    id: id.isFinite && id >= 1 && id < Double(Int.max) ? Int(id) : 0
                 ))
             }
         }

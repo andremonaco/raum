@@ -67,6 +67,7 @@ import {
   moveTab,
   moveTabToPane,
   over,
+  cornerRadii,
   findGridOverlays,
   paintColor,
   parseBoxShadow,
@@ -1397,6 +1398,8 @@ const LOCKED_STYLE = {
       shadow: { durationMs: 240, easing: [0.25, 0.1, 0.25, 1] },
       dim: { durationMs: 180, easing: [0, 0, 0.58, 1] },
       controls: { durationMs: 150, easing: [0, 0, 0.58, 1] },
+      // Added with the overlay fades (`--overlay-fade`).
+      overlay: { durationMs: 150, easing: [0, 0, 0.58, 1] },
     },
     paneShadow: "none",
     paneShadowFocused: "none",
@@ -3235,6 +3238,23 @@ describe("stripTerminalReplies", () => {
   });
 });
 
+/** All four corners, as a browser expands `border-radius` (jsdom does not). */
+function rounded(radius: string): Partial<CSSStyleDeclaration> {
+  return {
+    borderTopLeftRadius: radius,
+    borderTopRightRadius: radius,
+    borderBottomRightRadius: radius,
+    borderBottomLeftRadius: radius,
+  };
+}
+
+/** `findGridOverlays`, its holes without their ids (each hole's ninth
+ *  number), which count up across the whole test run. */
+function overlaysAt(root: HTMLElement, area: Parameters<typeof findGridOverlays>[1]) {
+  const found = findGridOverlays(root, area);
+  return { ...found, holes: found.holes.filter((_, i) => i % 9 !== 8) };
+}
+
 describe("findGridOverlays", () => {
   const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
 
@@ -3290,8 +3310,8 @@ describe("findGridOverlays", () => {
   const AREA = { left: 0, top: 0, right: 300, bottom: 200 };
 
   it("cuts out an overlay of a pane, next to its terminal place, not the pane's sheet", () => {
-    expect(findGridOverlays(pane(), AREA)).toEqual({
-      holes: [50, 0, 101, 41],
+    expect(overlaysAt(pane(), AREA)).toEqual({
+      holes: [50, 0, 101, 41, 0, 0, 0, 0],
       veils: [],
     });
   });
@@ -3309,7 +3329,10 @@ describe("findGridOverlays", () => {
         x >= 40 && x < 160 && y >= 20 && y < 100 ? picker : x < 200 ? frame : root,
     });
 
-    expect(findGridOverlays(root, AREA)).toEqual({ holes: [40, 20, 121, 81], veils: [] });
+    expect(overlaysAt(root, AREA)).toEqual({
+      holes: [40, 20, 121, 81, 0, 0, 0, 0],
+      veils: [],
+    });
   });
 
   it("cuts out the part of a sidebar tooltip that crosses into the grid between sample rows", () => {
@@ -3322,8 +3345,8 @@ describe("findGridOverlays", () => {
       value: (x: number, y: number) => (x >= 185 && x < 270 && y >= 60 && y < 85 ? tooltip : root),
     });
 
-    expect(findGridOverlays(root, { left: 250, top: 50, right: 550, bottom: 250 })).toEqual({
-      holes: [0, 10, 21, 26],
+    expect(overlaysAt(root, { left: 250, top: 50, right: 550, bottom: 250 })).toEqual({
+      holes: [0, 10, 21, 26, 0, 0, 0, 0],
       veils: [],
     });
   });
@@ -3347,12 +3370,121 @@ describe("findGridOverlays", () => {
       value: (x: number, y: number) => (x >= 130 && x < 250 && y >= 100 && y < 180 ? menu : scrim),
     });
 
-    expect(findGridOverlays(root, AREA)).toEqual({
-      holes: [130, 100, 121, 81, 50, 20, 201, 151],
+    expect(overlaysAt(root, AREA)).toEqual({
+      holes: [130, 100, 121, 81, 0, 0, 0, 0, 50, 20, 201, 151, 0, 0, 0, 0],
       veils: [0, 0, 301, 201, 0, 0, 0, 0.7],
     });
 
     dialog.style.opacity = "0";
-    expect(findGridOverlays(root, AREA).holes).toEqual([130, 100, 121, 81]);
+    expect(overlaysAt(root, AREA).holes).toEqual([130, 100, 121, 81, 0, 0, 0, 0]);
+  });
+
+  it("rounds a cut-out like its element, except corners the grid's edge cuts off", () => {
+    const root = el(document.body);
+    // A toast portaled outside the grid, its top above the grid's top edge.
+    const toast = el(document.body, "", {
+      backgroundColor: "rgb(30, 30, 30)",
+      ...rounded("12px"),
+    });
+    at(toast, 100, -40, 180, 120);
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => (x >= 100 && x < 280 && y < 80 ? toast : root),
+    });
+
+    expect(overlaysAt(root, AREA).holes).toEqual([100, 0, 181, 81, 0, 0, 12, 12]);
+
+    at(toast, 100, 20, 180, 120);
+    expect(overlaysAt(root, AREA).holes).toEqual([100, 20, 181, 121, 12, 12, 12, 12]);
+  });
+
+  /** Two opaque panels portaled over the grid: `a` at (20, 20) and `b` at
+   *  (160, 20), each 100 × 60, inside a positioner as Kobalte renders them. */
+  function twoPanels() {
+    const root = el(document.body);
+    const panels = [20, 160].map((left) => {
+      const positioner = el(document.body);
+      positioner.setAttribute("data-popper-positioner", "");
+      const panel = el(positioner, "", { backgroundColor: "rgb(30, 30, 30)" });
+      at(panel, left, 20, 100, 60);
+      return panel;
+    });
+    const [a, b] = panels;
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) =>
+        y >= 20 && y < 80 ? (x >= 20 && x < 120 ? a : x >= 160 && x < 260 ? b : root) : root,
+    });
+    return { root, a, b };
+  }
+
+  it("names each overlay, the same from scan to scan", () => {
+    const { root } = twoPanels();
+    const ids = (holes: number[]) => holes.filter((_, i) => i % 9 === 8);
+    const first = ids(findGridOverlays(root, AREA).holes);
+    expect(first).toHaveLength(2);
+    expect(first[0]).not.toBe(first[1]);
+    expect(first.every((id) => id >= 1)).toBe(true);
+    expect(ids(findGridOverlays(root, AREA).holes)).toEqual(first);
+  });
+
+  it("gives a closing overlay's place back at once, so the grid can fade over it", () => {
+    const { root, a, b } = twoPanels();
+    a.setAttribute("data-closed", "");
+    expect(overlaysAt(root, AREA).holes).toEqual([160, 20, 101, 61, 0, 0, 0, 0]);
+    // A toast on its way out, as sonner marks it.
+    b.setAttribute("data-removed", "true");
+    expect(overlaysAt(root, AREA).holes).toEqual([]);
+    b.setAttribute("data-removed", "false");
+    expect(overlaysAt(root, AREA).holes).toEqual([160, 20, 101, 61, 0, 0, 0, 0]);
+  });
+
+  it("keeps a dialog cut out whose closed menu trigger was hit", () => {
+    const root = el(document.body);
+    const dialog = el(document.body, "", { backgroundColor: "rgb(24, 24, 32)" });
+    dialog.setAttribute("role", "dialog");
+    at(dialog, 50, 20, 200, 150);
+    // Kobalte marks a closed trigger `data-closed` too.
+    const trigger = el(dialog, "", { backgroundColor: "rgb(40, 40, 48)" });
+    trigger.setAttribute("data-closed", "");
+    at(trigger, 60, 30, 80, 20);
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) =>
+        x >= 60 && x < 140 && y >= 30 && y < 50
+          ? trigger
+          : x >= 50 && x < 250 && y >= 20 && y < 170
+            ? dialog
+            : root,
+    });
+    expect(overlaysAt(root, AREA).holes).toEqual([50, 20, 201, 151, 0, 0, 0, 0]);
+  });
+});
+
+describe("cornerRadii", () => {
+  function box(style: Partial<CSSStyleDeclaration>): [Element, CSSStyleDeclaration] {
+    const node = document.createElement("div");
+    Object.assign(node.style, style);
+    return [node, node.style];
+  }
+
+  it("reads each corner, and a percentage of the box", () => {
+    const [node, style] = box({
+      borderTopLeftRadius: "8px",
+      borderTopRightRadius: "0px",
+      borderBottomRightRadius: "10%",
+      borderBottomLeftRadius: "",
+    });
+    expect(cornerRadii(node, style, { width: 200, height: 100 })).toEqual([8, 0, 10, 0]);
+  });
+
+  it("takes an elliptical corner's smaller radius", () => {
+    const [node, style] = box({ borderTopLeftRadius: "12px 6px" });
+    expect(cornerRadii(node, style, { width: 200, height: 100 })[0]).toBe(6);
+  });
+
+  it("shrinks radii that would overlap, as CSS does for a pill", () => {
+    const [node, style] = box(rounded("9999px"));
+    expect(cornerRadii(node, style, { width: 80, height: 20 })).toEqual([10, 10, 10, 10]);
   });
 });

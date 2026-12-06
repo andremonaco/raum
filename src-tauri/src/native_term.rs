@@ -2296,10 +2296,12 @@ fn report_terminal_colors(window: &WebviewWindow, snapshot: &serde_json::Value) 
 }
 
 /// Replace the web overlays over the grid, in CSS pixels from the top-left of
-/// the snapshot's `bounds`. `holes`: flat `[x, y, width, height, ...]`, one
-/// quadruple per opaque overlay (cut out). `veils`: flat `[x, y, width,
-/// height, r, g, b, a, ...]`, one octuple per translucent overlay (drawn as a
-/// tint). Both pass clicks through.
+/// the snapshot's `bounds`. `holes`: flat `[x, y, width, height, top_left,
+/// top_right, bottom_right, bottom_left, id, ...]`, nine numbers per opaque
+/// overlay (cut out, its corners rounded by those radii; an `id` that comes
+/// or goes fades the terminals out of its place or back in). `veils`: flat
+/// `[x, y, width, height, r, g, b, a, ...]`, one octuple per translucent
+/// overlay (drawn as a tint). Both pass clicks through.
 #[tauri::command]
 pub fn native_grid_set_overlays(holes: Vec<f64>, veils: Vec<f64>) {
     let Ok(grid) = library() else { return };
@@ -2307,7 +2309,7 @@ pub fn native_grid_set_overlays(holes: Vec<f64>, veils: Vec<f64>) {
         return;
     }
     let (Ok(hole_count), Ok(veil_count)) = (
-        isize::try_from(holes.len() / 4),
+        isize::try_from(holes.len() / 9),
         isize::try_from(veils.len() / 8),
     ) else {
         return;

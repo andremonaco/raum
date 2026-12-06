@@ -377,7 +377,7 @@ struct GridMotionSpec: Equatable, Decodable {
     }
 
     /// `move`, `zoom`, `dragReflow`, `dragShrink`, `enter`, `border`,
-    /// `shadow`, `dim`, `controls`.
+    /// `shadow`, `dim`, `controls`, `overlay`.
     var timings: [String: Timing] = [:]
     /// `maximizeSiblings.out` / `.in` / `.scale`.
     var siblingsOut: Timing?

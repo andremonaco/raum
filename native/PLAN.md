@@ -197,7 +197,13 @@ void raum_grid_apply(const char *json);
 // Output bytes for a native-body session. Any thread.
 void raum_grid_feed(const char *session_id, const uint8_t *bytes, intptr_t len);
 // Web overlays over the whole grid (same meaning as today's per-pane call),
-// in CSS pixels from the top-left of `bounds`.
+// in CSS pixels from the top-left of `bounds`. Each hole is nine doubles:
+// x, y, width, height, its top-left, top-right, bottom-right and bottom-left
+// corner radii (a rounded menu or toast is cut out rounded), and the
+// overlay's id, stable across calls: an id that comes or goes is an overlay
+// opening or closing, and the terminals fade out of its place or back in on
+// contract 6's `motion.overlay`. Each veil is eight: x, y, width, height, r,
+// g, b, a (0–1).
 void raum_grid_set_overlays(const double *holes, intptr_t hole_count,
                             const double *veils, intptr_t veil_count);
 void raum_grid_destroy(void);

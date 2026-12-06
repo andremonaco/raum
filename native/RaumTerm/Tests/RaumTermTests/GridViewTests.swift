@@ -198,8 +198,119 @@ final class GridViewTests: XCTestCase {
         let inHeader = grid.convert(a.convert(CGPoint(x: 200, y: 16), to: grid), to: host)
         XCTAssertNotNil(grid.hitTest(inHeader))
         // A web menu over the top-left of the grid (CSS px from bounds' top-left).
-        grid.setOverlays(holes: [CGRect(x: 0, y: 0, width: 400, height: 100)], veils: [])
+        grid.setOverlays(holes: [WebHole(rect: CGRect(x: 0, y: 0, width: 400, height: 100))], veils: [])
         XCTAssertNil(grid.hitTest(inHeader))
+    }
+
+    func testRoundedCutoutsLeaveTheirCornersToTheGrid() throws {
+        grid.apply(snapshot())
+        let round = CornerRadii(topLeft: 12, topRight: 12, bottomRight: 12, bottomLeft: 12)
+        // A rounded toast, 200 × 100 at (100, 100) CSS px from bounds' top-left.
+        let toast = WebHole(rect: CGRect(x: 100, y: 100, width: 200, height: 100), radii: round)
+        grid.setOverlays(holes: [toast], veils: [])
+        // The grid's own coordinates: y up, 600 tall.
+        func web(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: 600 - y) }
+        XCTAssertTrue(grid.isUnderOverlay(web(200, 150)), "the middle")
+        XCTAssertTrue(grid.isUnderOverlay(web(101, 150)), "an edge")
+        XCTAssertFalse(grid.isUnderOverlay(web(101, 101)), "the top-left corner")
+        XCTAssertFalse(grid.isUnderOverlay(web(299, 199)), "the bottom-right corner")
+        let mask = try XCTUnwrap(grid.cutoutMaskPath)
+        XCTAssertTrue(mask.contains(web(101, 101)), "the grid draws in the corner")
+        XCTAssertFalse(mask.contains(web(200, 150)), "and not under the toast")
+        XCTAssertTrue(mask.contains(web(50, 50)), "nor anywhere else it was")
+
+        // Another overlay reaching into a corner paints there: cut out.
+        let menu = WebHole(rect: CGRect(x: 60, y: 60, width: 60, height: 60))
+        grid.setOverlays(holes: [toast, menu], veils: [])
+        let covered = try XCTUnwrap(grid.cutoutMaskPath)
+        XCTAssertFalse(covered.contains(web(101, 101)))
+        XCTAssertTrue(covered.contains(web(299, 101)), "the other corners stay the grid's")
+    }
+
+    func testAnOverlayOpeningAndClosingFadesTheTerminalsOutOfItsPlaceAndBack() throws {
+        grid.apply(snapshot())
+        func web(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: 600 - y) }
+        let chat = WebHole(rect: CGRect(x: 100, y: 100, width: 200, height: 100), id: 7)
+        func fade() throws -> OverlayFade { try XCTUnwrap(grid.overlayFades.first { $0.id == 7 }) }
+
+        // Opening: cut out, and the terminals fade out of it from full strength.
+        grid.setOverlays(holes: [chat], veils: [])
+        XCTAssertEqual(try fade().direction, .opening)
+        XCTAssertEqual(try fade().layer.opacity, 0)
+        let opening = try XCTUnwrap(fade().layer.animation(forKey: "overlay-fade") as? CABasicAnimation)
+        XCTAssertEqual(opening.fromValue as? Float, 1)
+        XCTAssertEqual(opening.duration, PaneMotion.overlayFade, accuracy: 1e-9)
+        XCTAssertTrue(try XCTUnwrap(fade().layer.path).contains(web(200, 150)))
+        XCTAssertFalse(try XCTUnwrap(grid.cutoutMaskPath).contains(web(200, 150)))
+        XCTAssertTrue(grid.isUnderOverlay(web(200, 150)), "it takes clicks at once")
+
+        // Moving while it opens: the fade follows it, and nothing new starts.
+        let moved = WebHole(rect: CGRect(x: 120, y: 100, width: 200, height: 100), id: 7)
+        grid.setOverlays(holes: [moved], veils: [])
+        XCTAssertEqual(grid.overlayFades.count, 1)
+        XCTAssertEqual(try fade().hole, moved)
+        grid.settleOverlayFades(at: .infinity)
+        XCTAssertTrue(grid.overlayFades.isEmpty)
+
+        // Closing: the terminals come back over its place, which takes no
+        // clicks any more; the place stays out of the full-strength mask until
+        // the fade is over.
+        grid.setOverlays(holes: [], veils: [])
+        XCTAssertEqual(try fade().direction, .closing)
+        XCTAssertEqual(try fade().layer.opacity, 1)
+        let closing = try XCTUnwrap(fade().layer.animation(forKey: "overlay-fade") as? CABasicAnimation)
+        XCTAssertEqual(closing.fromValue as? Float, 0)
+        XCTAssertFalse(grid.isUnderOverlay(web(200, 150)))
+        XCTAssertFalse(try XCTUnwrap(grid.cutoutMaskPath).contains(web(200, 150)))
+        grid.settleOverlayFades(at: .infinity)
+        XCTAssertNil(grid.layer?.mask, "nothing cut out: no mask")
+    }
+
+    func testAnOverlayThatTurnsAroundFadesFromWhereItIs() throws {
+        grid.apply(snapshot())
+        let chat = WebHole(rect: CGRect(x: 100, y: 100, width: 200, height: 100), id: 7)
+        grid.setOverlays(holes: [chat], veils: [])
+        let opening = try XCTUnwrap(grid.overlayFades.first)
+        let halfway = opening.start + opening.timing.duration / 2
+        let left = opening.value(at: halfway)
+        XCTAssertGreaterThan(left, 0)
+        XCTAssertLessThan(left, 1)
+        // Closed right away: one fade, back toward the terminals.
+        grid.setOverlays(holes: [], veils: [])
+        XCTAssertEqual(grid.overlayFades.count, 1)
+        let closing = try XCTUnwrap(grid.overlayFades.first)
+        XCTAssertEqual(closing.direction, .closing)
+        XCTAssertGreaterThan(closing.from, 0.9, "barely open: the terminals were still nearly all there")
+    }
+
+    func testOverlaysArriveAsNineNumbersPerHole() {
+        let holes: [Double] = [
+            10, 20, 300, 200, 12, 12, 8, 8, 42,
+            0, 0, 50, 50, 0, 0, 0, 0, -1,
+        ]
+        let overlays = holes.withUnsafeBufferPointer {
+            WebOverlays(holes: $0.baseAddress, holeCount: 2, veils: nil, veilCount: 0)
+        }
+        XCTAssertEqual(overlays.holes, [
+            WebHole(
+                rect: CGRect(x: 10, y: 20, width: 300, height: 200),
+                radii: CornerRadii(topLeft: 12, topRight: 12, bottomRight: 8, bottomLeft: 8),
+                id: 42
+            ),
+            // No usable id: cut in and out at once.
+            WebHole(rect: CGRect(x: 0, y: 0, width: 50, height: 50)),
+        ])
+    }
+
+    func testOverlaysCutInAndOutAtOnceWithoutMotion() throws {
+        var still = snapshot()
+        still.theme.motion = GridMotionSpec()
+        grid.apply(still)
+        grid.setOverlays(holes: [WebHole(rect: CGRect(x: 100, y: 100, width: 200, height: 100), id: 7)], veils: [])
+        XCTAssertTrue(grid.overlayFades.isEmpty)
+        grid.setOverlays(holes: [], veils: [])
+        XCTAssertTrue(grid.overlayFades.isEmpty)
+        XCTAssertNil(grid.layer?.mask)
     }
 
     func testHeaderActionsEmitContractEvents() throws {

@@ -341,6 +341,11 @@ body,
   --pane-elevation-ease: ease;
   --pane-dim-fade: 180ms;
   --pane-controls-fade: 150ms;
+  /* A web overlay over the terminals (a menu, the doppel chat, a toast)
+     opening or closing: the floating panels' `animate-in` / `animate-out`
+     (tw-animate's 150ms). The native grid fades its terminals out of the
+     overlay's cut-out, and back in, on this clock and `--pane-fade-ease`. */
+  --overlay-fade: 150ms;
   /* A pane in flight (maximize/restore) lifts further off the canvas. */
   --pane-shadow-lift: 0 4px 10px rgb(0 0 0 / 0.4), 0 28px 56px -18px rgb(0 0 0 / 0.7);
   /* While some pane is focused, every other pane's header and body recede to
@@ -770,6 +775,20 @@ body,
 }
 .terminal-surface-body[data-native-term] .terminal-pane-shell {
   background-color: transparent;
+}
+
+/* A floating panel that opens over the terminals moves by opacity only. The
+   native grid fades its terminals out of the panel's cut-out as the panel
+   fades in, and back in as it fades out (`--overlay-fade`); a panel that also
+   scaled or slid would outrun its cut-out between two overlay scans and show
+   the canvas at its edges. Overrides tw-animate's enter/exit transforms. */
+.overlay-fade-only {
+  --tw-enter-scale: 1 !important;
+  --tw-exit-scale: 1 !important;
+  --tw-enter-translate-x: 0 !important;
+  --tw-enter-translate-y: 0 !important;
+  --tw-exit-translate-x: 0 !important;
+  --tw-exit-translate-y: 0 !important;
 }
 
 /* ── Review picker overlay (cross-harness review) ───────────────────── */

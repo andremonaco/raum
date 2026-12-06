@@ -166,6 +166,9 @@ export interface GridMotion {
   /** The header controls' rest ↔ shown opacity (`headerControlsOpacity`):
    *  `--pane-controls-fade`. */
   controls?: GridAnimate;
+  /** A web overlay opening or closing over the grid: the terminals fade out
+   *  of its cut-out, and back in, as it fades (`--overlay-fade`). */
+  overlay?: GridAnimate;
 }
 
 /** One `box-shadow` layer (outer), CSS pixels. `color` is opaque; its alpha
@@ -780,6 +783,8 @@ export const GRID_TOKENS = {
   dimFade: "--pane-dim-fade",
   /** The header controls' rest ↔ shown fade. */
   controlsFade: "--pane-controls-fade",
+  /** A web overlay opening or closing over the grid. */
+  overlayFade: "--overlay-fade",
   // Elevation and recede.
   shadow: "--pane-shadow",
   shadowFocus: "--pane-shadow-focus",
@@ -880,6 +885,8 @@ export function readGridMotion(read: TokenReader): GridMotion {
   if (dim) motion.dim = dim;
   const controls = timing(T.controlsFade, T.fadeEase, F.controls);
   if (controls) motion.controls = controls;
+  const overlay = timing(T.overlayFade, T.fadeEase, F.overlay);
+  if (overlay) motion.overlay = overlay;
   return motion;
 }
 
@@ -1364,6 +1371,7 @@ export const FALLBACK_MOTION: GridMotion = {
   shadow: { durationMs: 240, easing: [0.25, 0.1, 0.25, 1] },
   dim: { durationMs: 180, easing: EASE_OUT },
   controls: { durationMs: 150, easing: EASE_OUT },
+  overlay: { durationMs: 150, easing: EASE_OUT },
 };
 
 /** raum-default-dark, for when the CSS cannot be read. */
@@ -1731,7 +1739,13 @@ function hasOwnText(el: Element): boolean {
 }
 
 export interface Overlays {
-  /** `[x, y, w, h, ...]` — opaque web elements over the grid: cut out. */
+  /** `[x, y, w, h, topLeft, topRight, bottomRight, bottomLeft, id, ...]` —
+   *  opaque web elements over the grid: cut out, with the corner radii they
+   *  paint (0 for a corner the grid's edge cuts off), so a rounded menu or
+   *  toast shows its own corners instead of the empty canvas around them.
+   *  `id` is the element's, the same from scan to scan (`overlayId`): one
+   *  that comes or goes is an overlay opening or closing, and the grid fades
+   *  its terminals out of its place or back in (`motion.overlay`). */
   holes: number[];
   /** `[x, y, w, h, r, g, b, a, ...]` — translucent ones: tinted natively. */
   veils: number[];
@@ -1754,6 +1768,87 @@ function isSettling(el: Element): boolean {
   } catch {
     return false;
   }
+}
+
+/** One corner's radius as CSS gives it (`12px`, `50%`, `12px 8px`), in
+ *  pixels of a box `width` × `height`: the smaller of an elliptical
+ *  corner's two radii. */
+function cornerRadius(value: string, width: number, height: number): number {
+  const [horizontal = "0", vertical = horizontal] = value.trim().split(/\s+/);
+  const length = (part: string, of: number) =>
+    part.endsWith("%") ? (Number.parseFloat(part) / 100) * of : Number.parseFloat(part);
+  const radius = Math.min(length(horizontal, width), length(vertical, height));
+  return Number.isFinite(radius) && radius > 0 ? radius : 0;
+}
+
+/**
+ * The radii `el` rounds its corners with on screen, `[topLeft, topRight,
+ * bottomRight, bottomLeft]` for its box `rect` (transforms included): radii
+ * that would overlap shrink as CSS shrinks them (`rounded-full`), and an
+ * elliptical corner counts as a circle of its smaller radius, so a cut-out is
+ * never rounder than what it shows.
+ */
+export function cornerRadii(
+  el: Element,
+  style: CSSStyleDeclaration,
+  rect: { width: number; height: number },
+): [number, number, number, number] {
+  // A scaled element (a toast stacked behind another) rounds by its scaled
+  // radius; the computed style gives the unscaled one.
+  const layoutWidth = el instanceof HTMLElement ? el.offsetWidth : 0;
+  const scale = layoutWidth > 0 ? rect.width / layoutWidth : 1;
+  const width = rect.width / scale;
+  const height = rect.height / scale;
+  const radii = [
+    style.borderTopLeftRadius,
+    style.borderTopRightRadius,
+    style.borderBottomRightRadius,
+    style.borderBottomLeftRadius,
+  ].map((value) => cornerRadius(value ?? "", width, height));
+  const [topLeft, topRight, bottomRight, bottomLeft] = radii;
+  let fit = 1;
+  for (const [sum, side] of [
+    [topLeft + topRight, width],
+    [bottomLeft + bottomRight, width],
+    [topLeft + bottomLeft, height],
+    [topRight + bottomRight, height],
+  ]) {
+    if (sum > side) fit = Math.min(fit, side / sum);
+  }
+  return radii.map((radius) => Math.floor(radius * fit * scale)) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+}
+
+/**
+ * An overlay on its way out: Kobalte's popovers, menus, tooltips and dialogs
+ * mark their content `data-closed` while they animate out, sonner marks a
+ * toast `data-removed`. Its cut-out goes at once, so the grid fades its
+ * terminals back in while the overlay fades out, instead of the overlay
+ * fading into the empty canvas behind the cut-out. Only floating content
+ * counts: a closed accordion or a trigger is `data-closed` too.
+ */
+export const CLOSING_OVERLAY = [
+  '[data-removed="true"]',
+  "[data-popper-positioner] > [data-closed]",
+  '[role="dialog"][data-closed]',
+  '[role="alertdialog"][data-closed]',
+].join(", ");
+
+let nextOverlayId = 1;
+const overlayIds = new WeakMap<Element, number>();
+
+/** `el`'s overlay id: the same for as long as it lives. */
+function overlayId(el: Element): number {
+  let id = overlayIds.get(el);
+  if (id === undefined) {
+    id = nextOverlayId++;
+    overlayIds.set(el, id);
+  }
+  return id;
 }
 
 /** The area to scan, in viewport CSS pixels. */
@@ -1788,8 +1883,9 @@ export interface ScanArea {
  *   - outside the root (portaled menus, dialogs, toasts) it ends at the first
  *     ancestor that contains the root.
  *
- * The outermost opaque box on that chain becomes a cut-out (exact edges for
- * menus and dialogs); a chain that only paints a translucent color, like a
+ * The outermost opaque box on that chain becomes a cut-out (exact edges and
+ * rounded corners for menus, dialogs and toasts) unless it is closing
+ * (`CLOSING_OVERLAY`); a chain that only paints a translucent color, like a
  * dialog's dim backdrop, becomes a veil so the terminal stays visible under it.
  *
  * A chain that is fading (an entrance like the "waking" cover's, a menu's
@@ -1936,8 +2032,24 @@ export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
     ];
   };
   for (const el of solids) {
+    if (el.matches(CLOSING_OVERLAY)) continue;
     const rect = clip(el);
-    if (rect) result.holes.push(...rect);
+    if (!rect) continue;
+    // A corner the scan area cuts off is not the element's own: square.
+    const box = el.getBoundingClientRect();
+    const top = box.top >= area.top;
+    const bottom = box.bottom <= area.bottom;
+    const left = box.left >= area.left;
+    const right = box.right <= area.right;
+    const [topLeft, topRight, bottomRight, bottomLeft] = cornerRadii(el, styleOf(el), box);
+    result.holes.push(
+      ...rect,
+      top && left ? topLeft : 0,
+      top && right ? topRight : 0,
+      bottom && right ? bottomRight : 0,
+      bottom && left ? bottomLeft : 0,
+      overlayId(el),
+    );
   }
   for (const [el, color] of veils) {
     const rect = clip(el);
@@ -3784,13 +3896,37 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
   }
 
   // Anything that adds, removes or restyles DOM may have put an overlay over
-  // the grid (or taken one away).
-  const mutations = new MutationObserver(() => requestScan());
+  // the grid (or taken one away). An overlay that starts closing is scanned
+  // at once: the grid fades its terminals back in on the overlay's own clock,
+  // which has already started.
+  const mutations = new MutationObserver((records) => {
+    const closing = records.some(
+      (record) =>
+        record.type === "attributes" &&
+        record.target instanceof Element &&
+        record.target.matches(CLOSING_OVERLAY),
+    );
+    if (!closing) {
+      requestScan();
+      return;
+    }
+    if (scanTimer !== null) clearTimeout(scanTimer);
+    scan();
+  });
   mutations.observe(document.body, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["class", "style", "hidden", "open", "aria-hidden", "data-expanded"],
+    attributeFilter: [
+      "class",
+      "style",
+      "hidden",
+      "open",
+      "aria-hidden",
+      "data-expanded",
+      "data-closed",
+      "data-removed",
+    ],
   });
   // Heartbeat for changes no observer sees (pure `:hover` styling).
   const heartbeat = setInterval(requestScan, SCAN_IDLE_INTERVAL_MS);

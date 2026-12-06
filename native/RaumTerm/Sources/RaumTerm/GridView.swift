@@ -169,6 +169,9 @@ final class GridView: CutoutView {
         snapshot.map { GridPalette($0.theme).motion } ?? .standard
     }
 
+    /// Web overlays open and close on the web's clock (`--overlay-fade`).
+    override var overlayFade: MotionTiming { paneMotion.overlay }
+
     // MARK: - Snapshot
 
     func apply(_ incoming: GridSnapshot) {

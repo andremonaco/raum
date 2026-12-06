@@ -234,9 +234,10 @@ export const Doppel: Component<{ actions?: readonly DoppelAction[] }> = (props) 
       </PopoverTrigger>
       <PopoverPortal>
         {/* `w-auto` matters: the popover primitive defaults to 18rem and
-            would clip the chat. */}
+            would clip the chat. It hangs over the terminals, so it fades
+            without scaling or sliding (`.overlay-fade-only`). */}
         <PopoverContent
-          class="w-auto max-w-none p-0"
+          class="overlay-fade-only w-auto max-w-none p-0"
           data-testid="doppel-popover"
           data-mode={allOff() ? "off" : "chat"}
         >
