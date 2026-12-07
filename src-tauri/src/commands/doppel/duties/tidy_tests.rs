@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::process::Command;
 
-use raum_core::doppel::duty::tidy::FindingKind;
 use raum_core::doppel::duty::work::ASK_STEP;
 use raum_core::doppel::{Actor, DutyState};
 
@@ -174,9 +173,17 @@ fn missing_tools_are_listed_as_not_checked() {
             "Go (no staticcheck)",
         ]
     );
-    assert_eq!(found.findings.len(), 1, "{:?}", found.findings);
-    assert_eq!(found.findings[0].kind, FindingKind::Todo);
-    assert_eq!(found.findings[0].place(), "old.rs:1");
+    // The developer's own TODO, as one line under what found it.
+    assert_eq!(found.flagged.len(), 1, "{:?}", found.flagged);
+    assert!(
+        found.flagged[0]
+            .source
+            .starts_with("git grep and git blame: your own TODO")
+    );
+    assert_eq!(
+        found.flagged[0].text,
+        "old.rs:1: TODO: drop the old parser (yours, 60 days old)"
+    );
     // `feat/done` points at an older commit of `main`: merged.
     let names: Vec<&str> = found.branches.iter().map(|b| b.name.as_str()).collect();
     assert_eq!(names, ["feat/done"]);
@@ -226,32 +233,9 @@ fn a_pass_opens_when_due_waits_for_collection_and_is_dropped_when_switched_off()
     sync(&svc, slug, root, false, &[], true, now);
     assert_eq!(svc.store().duties(slug, DutyFilter::All).len(), 1);
 
-    // What code found is taken; a finding kept before is left out.
-    let keep = Finding::new(
-        FindingKind::UnusedCode,
-        "tsc",
-        "a.ts",
-        1,
-        "kept",
-        "`kept` is unused",
-    );
-    let judge = Finding::new(
-        FindingKind::UnusedCode,
-        "tsc",
-        "a.ts",
-        9,
-        "dead",
-        "`dead` is unused",
-    );
-    svc.mutate(slug, |ledger, now| {
-        tidy::remember_kept(
-            &mut ledger.work.tidy_kept,
-            std::slice::from_ref(&keep.id),
-            now,
-        )
-    });
+    // What code found is taken; the pass asks for its closer look.
     let found = Collected {
-        findings: vec![keep, judge.clone()],
+        flagged: vec![Flagged::new("tsc", "a.ts(9,1): error TS6133: 'dead' is declared").unwrap()],
         checked: vec!["tsc".into()],
         ..Collected::default()
     };
@@ -262,22 +246,9 @@ fn a_pass_opens_when_due_waits_for_collection_and_is_dropped_when_switched_off()
         (DutyState::Open, Actor::Doppel)
     );
     assert_eq!(pass.step, ASK_STEP);
-    let ids: Vec<String> = TidyDetail::of(&pass)
-        .findings
-        .into_iter()
-        .map(|f| f.id)
-        .collect();
-    assert_eq!(ids, std::slice::from_ref(&judge.id));
+    assert_eq!(TidyDetail::of(&pass).flagged.len(), 1);
     // A second collection for the same pass is not taken.
     assert!(take_collected(&svc, slug, &pass.id, Collected::default(), now).is_none());
-
-    // The judge said to keep it: remembered.
-    let mut judged = pass.clone();
-    judged.detail = serde_json::json!({
-        "verdicts": [{ "id": judge.id, "verdict": "keep", "reason": "used by a macro" }],
-    });
-    after_answer(&svc, slug, &judged);
-    assert!(svc.ledger(slug).work.tidy_kept.contains_key(&judge.id));
 
     // Switched off: the pass is no longer owed.
     sync(&svc, slug, root, true, &[], false, now);

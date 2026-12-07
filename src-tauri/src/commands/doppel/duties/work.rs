@@ -21,9 +21,9 @@ use raum_core::doppel::duty::work::{self, DUTY_SYSTEM_PROMPT, GateInput, Materia
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, Budget, Duty, Tell};
 use raum_core::doppel::situation::Action;
 use raum_core::doppel::{
-    ActivityKind, DoppelStore, DutyFilter, DutyKind, HeadlessMode, HeadlessSpec, Ledger, ModelTier,
-    RunOutcome, RunRecord, RunUsage, Selection, default_observer_model, harness_for, headless_spec,
-    new_run_id, parse_answer,
+    ActivityKind, DoppelStore, DutyFilter, DutyKind, HeadlessSpec, Ledger, ModelTier, RunOutcome,
+    RunRecord, RunUsage, Selection, default_observer_model, harness_for, headless_spec, new_run_id,
+    parse_answer,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
@@ -209,9 +209,7 @@ async fn gather(
         DutyKind::Operate => super::operate::material(&svc, &slug, &duty, &cfg),
         DutyKind::Respond => super::respond::material(&root, &duty).await,
         DutyKind::Maintain => super::maintain::material(&root, &duty).await,
-        DutyKind::Tidy => tokio::task::spawn_blocking(move || super::tidy::material(&root, &duty))
-            .await
-            .map_err(|e| e.to_string()),
+        DutyKind::Tidy => Ok(Material::Tidy(Box::default())),
         DutyKind::Evolve => Ok(super::evolve::material(&svc, &slug, &root)),
         _ => Ok(Material::None),
     }
@@ -454,18 +452,9 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     )
     .ok_or("This version of raum cannot do that.")?;
     let scratch = svc.run_dir(slug);
-    let mode = if job.tool_less {
-        HeadlessMode::Digest {
-            schema: &job.schema,
-        }
-    } else {
-        HeadlessMode::Triage {
-            schema: &job.schema,
-        }
-    };
     let run_spec = headless_spec(
         harness,
-        mode,
+        job.mode(),
         model.as_ref(),
         DUTY_SYSTEM_PROMPT,
         &job.prompt,
@@ -572,9 +561,6 @@ pub(in super::super) async fn run_step<E: StepEnv>(
     });
     for tell in &tells {
         svc.post_tell(slug, tell);
-    }
-    if let Some(after) = after.as_ref().filter(|d| d.kind == DutyKind::Tidy) {
-        super::tidy::after_answer(svc, slug, after);
     }
     if let Some(after) = after.as_ref().filter(|d| d.kind == DutyKind::Operate) {
         super::operate::after_answer(svc, slug, after);

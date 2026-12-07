@@ -29,6 +29,7 @@ use super::{
     NewDuty, Tell, backoff_ms, evolve, maintain, one_line, operate, respond, tidy, work_title,
 };
 use crate::doppel::effects::VerdictKind;
+use crate::doppel::headless::HeadlessMode;
 use crate::doppel::model::WorkKind;
 use crate::doppel::origin::Origin;
 use crate::doppel::prompt::identity;
@@ -471,6 +472,23 @@ pub struct StepJob {
     pub tool_less: bool,
 }
 
+impl StepJob {
+    /// How the harness runs it: [`HeadlessMode::Digest`] when tool-less,
+    /// else [`HeadlessMode::Triage`], read-only in the project like a look.
+    #[must_use]
+    pub fn mode(&self) -> HeadlessMode<'_> {
+        if self.tool_less {
+            HeadlessMode::Digest {
+                schema: &self.schema,
+            }
+        } else {
+            HeadlessMode::Triage {
+                schema: &self.schema,
+            }
+        }
+    }
+}
+
 /// What a step is shown besides its duty, gathered by code before it runs
 /// (`commands/doppel/duties/work.rs`): the kind says what it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -483,7 +501,7 @@ pub enum Material {
     /// maintain: the failing checks counted, the package's use, and after
     /// the run the line counts of the files the answer names.
     Update(Box<maintain::UpdateMaterial>),
-    /// tidy: raum's excerpt of each finding, and which findings are listed.
+    /// tidy: after the run, the line counts of the files the answer names.
     Tidy(Box<tidy::TidyMaterial>),
     /// operate: one group of error lines, counted, with its redacted
     /// samples (only this tool-less step sees them).
@@ -495,14 +513,15 @@ pub enum Material {
 
 impl Material {
     /// The files an answer names that code must count lines of before the
-    /// answer is taken (maintain's `fix` places, an exploration's files);
-    /// empty for other kinds.
+    /// answer is taken (maintain's `fix` places, an exploration's files, a
+    /// cleanup's files); empty for other kinds.
     #[must_use]
     pub fn paths_to_confirm(&self, answer: &Value) -> Vec<String> {
         match self {
             Self::Update(_) => maintain::named_paths(answer),
             Self::Explore(_) => evolve::named_paths(answer),
-            Self::None | Self::Issue(_) | Self::Tidy(_) | Self::Logs(_) => Vec::new(),
+            Self::Tidy(_) => tidy::named_paths(answer),
+            Self::None | Self::Issue(_) | Self::Logs(_) => Vec::new(),
         }
     }
 
@@ -513,6 +532,9 @@ impl Material {
                 m.files.insert(path.to_string(), n);
             }
             (Self::Explore(m), Some(n)) => {
+                m.files.insert(path.to_string(), n);
+            }
+            (Self::Tidy(m), Some(n)) => {
                 m.files.insert(path.to_string(), n);
             }
             _ => {}
@@ -534,7 +556,7 @@ pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Opt
             Some(maintain::job(duty, this_run, update))
         }
         (DutyKind::Maintain, _) => None,
-        (DutyKind::Tidy, Material::Tidy(tidy)) => Some(tidy::job(duty, this_run, tidy)),
+        (DutyKind::Tidy, Material::Tidy(_)) => Some(tidy::job(duty, this_run)),
         (DutyKind::Tidy, _) => None,
         (DutyKind::Operate, Material::Logs(logs)) => Some(operate::job(this_run, logs)),
         (DutyKind::Operate, _) => None,
@@ -565,7 +587,7 @@ pub fn apply_answer(
         }
         (DutyKind::Maintain, _) => Err("the step was shown no update".to_string()),
         (DutyKind::Tidy, Material::Tidy(tidy)) => tidy::apply_answer(duty, answer, tidy, now_ms),
-        (DutyKind::Tidy, _) => Err("the step was shown no findings".to_string()),
+        (DutyKind::Tidy, _) => Err("the step's files were not read".to_string()),
         (DutyKind::Operate, Material::Logs(logs)) => {
             operate::apply_answer(duty, answer, logs, now_ms)
         }
@@ -860,10 +882,6 @@ pub struct WorkMemory {
     /// kept.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub respond_seen: BTreeMap<u64, u64>,
-    /// Tidy findings judged worth keeping (signature → when), not judged
-    /// again.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub tidy_kept: BTreeMap<String, u64>,
     /// When doppel first saw the project, for the first tidy pass.
     pub tidy_first_seen_ms: u64,
     /// When the last tidy pass was due; the next is counted from it.

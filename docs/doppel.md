@@ -476,9 +476,9 @@ settled:
 - **A tidy pass.** It opens every 14 days while you work on a project
   (every 30 while it is deployed or someone relies on it, never while it
   is parked). Code finds merged branches, old worktrees, your own old TODOs
-  and what the project's own tools report; a cheap run with no tools only
-  judges those findings and groups at most three cleanups. You see one
-  line; its **⋯** menu has Open a cleanup PR (one per cleanup), Delete
+  and what the project's own tools report; one cheap run that can read the
+  project but change nothing checks how each flagged thing is used and
+  proposes at most three cleanups with their files. You see one line; its **⋯** menu has Open a cleanup PR (one per cleanup), Delete
   merged branches, Show findings and Not needed. It is done when the next
   pass is due, or when you drop it.
 - **An exploration toward your focus.** It opens when you work toward
@@ -1139,7 +1139,7 @@ prompts and closing messages it journals, what you write to doppel on its
 way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
-gets, investigation reports, and probe and custom watch output (which also loses whole lines that
+gets, what a tidy pass's tools printed, investigation reports, and probe and custom watch output (which also loses whole lines that
 name a credential). The thread keeps what you and doppel write with any
 credential replaced by `[redacted]`; long opaque words such as a full commit
 hash go too.
@@ -1306,16 +1306,22 @@ dependencies (`cargo-machete`), unused TypeScript code (the project's own
 `node_modules/.bin/tsc`), unused Python code (`vulture`) and unused Go code
 (`staticcheck`). It installs nothing, builds nothing and runs no project
 script; a tool that is not there is named in the pass's line as not
-checked ("not checked: Python (no vulture)"). A cheap run with no tools
-then judges the code findings, at most 40, from excerpts raum read
-(never a credential file): remove, keep or unsure, each one exactly once,
-and groups what can go into at most three small cleanups. Branches and
-worktrees are never shown to it. What it says to keep is not shown again
-for half a year. The pass says what it found in one line ("Tidy pass: 2
-cleanups ready: …. 4 merged branches and 1 old worktree can go. Checked
-cargo machete, tsc, git."). Its ⋯ menu offers Clean up (a card whose
-prompt lists only what was judged to go; it starts on your click), Delete
-merged branches, Show findings and Not needed. Deleting branches checks
+checked ("not checked: Python (no vulture)"). What a tool flagged, and your
+old TODOs, go as they were printed (redacted, clipped) to one cheap run in
+the project that can read it but change nothing, denied the credential files
+like a look: "These are things the project's own tools and git flagged as
+left over. Check how each is used before you call it removable. Propose at
+most three small cleanups a coding agent could do in one pull request each,
+with the files. Nothing worth cleaning is a complete answer." raum keeps a
+cleanup only when every file it names is in the project. Branches and
+worktrees are never shown to it: a local branch can carry a name someone
+outside the project chose (a fork's branch you checked out), and a run that
+can read files is shown no outside text. The pass says what it found in one
+line ("Tidy pass: 2 cleanups ready: …. 4 merged branches and 1 old worktree
+can go. Checked cargo machete, tsc, git."). Its ⋯ menu offers Clean up (a
+card whose prompt names only that cleanup and its files; it starts on your
+click), Delete merged branches, Show findings (the cleanups, the first lines
+each tool printed, the branches and worktrees) and Not needed. Deleting branches checks
 each one again first: a branch that is checked out, or that moved since it
 was merged, is kept and the line says why. Old worktrees are only listed;
 remove them in raum's worktree dialog. Switching the `tidy` watch off drops

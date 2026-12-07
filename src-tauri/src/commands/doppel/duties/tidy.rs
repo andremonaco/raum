@@ -1,12 +1,12 @@
-//! tidy's sync, collection, reads and clicks (plan 60 §3.3,
+//! tidy's sync, collection and clicks (plan 60 §3.3,
 //! `raum_core::doppel::duty::tidy`). After each beat the sync opens a pass
 //! when one is due; when no session of the project is working, code
-//! collects the findings in the background: git (merged branches, old
-//! worktrees, the developer's own TODOs) and the dead-code tools the project
-//! already has. Every tool runs as an argv with raum's session variables
-//! removed, in its own process group, with no stdin, a read cap and a
-//! timeout; no project script, no `npx`, no build. Before the judge's step,
-//! [`material`] reads raum's excerpt of each finding.
+//! collects in the background: git (merged branches, old worktrees, the
+//! developer's own TODOs) and the output of the dead-code tools the project
+//! already has, kept as they said it when they flagged something. Every
+//! tool runs as an argv with raum's session variables removed, in its own
+//! process group, with no stdin, a read cap and a timeout; no project
+//! script, no `npx`, no build.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -17,9 +17,8 @@ use std::time::Duration;
 use raum_core::config::TrackedSession;
 use raum_core::doppel::duty::tidy::{
     self, ACTION_CLEANUP, ACTION_DELETE_BRANCHES, ACTION_SHOW_FINDINGS, Cadence, Collected,
-    Finding, MergedBranch, STEP_COLLECT, TidyDetail, TidyMaterial, WorktreeFacts,
+    Flagged, MergedBranch, STEP_COLLECT, TidyDetail, WorktreeFacts,
 };
-use raum_core::doppel::duty::work::Material;
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::{
     DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, LedgerLimits, WATCH_TIDY,
@@ -172,9 +171,8 @@ pub(super) fn sync(
     }
 }
 
-/// Write what was collected onto the pass ([`tidy::collected`]), leaving
-/// out findings judged worth keeping and those an open cleanup card covers.
-/// Returns the line the developer is told, if any.
+/// Write what was collected onto the pass ([`tidy::collected`]). Returns
+/// the line the developer is told, if any.
 pub(super) fn take_collected(
     svc: &DoppelService,
     slug: &str,
@@ -182,15 +180,6 @@ pub(super) fn take_collected(
     found: Collected,
     now: u64,
 ) -> Option<Tell> {
-    let ledger = svc.ledger(slug);
-    let in_cards: BTreeSet<String> = ledger
-        .items
-        .iter()
-        .filter(|i| i.status.is_live())
-        .flat_map(|i| i.sources.iter())
-        .filter_map(|s| s.strip_prefix("tidy:"))
-        .map(str::to_string)
-        .collect();
     let mut told = false;
     let mut found = Some(found);
     let written = svc.store().update_duty(slug, duty_id, now, |d| {
@@ -200,7 +189,7 @@ pub(super) fn take_collected(
         else {
             return false;
         };
-        told = tidy::collected(d, found, &ledger.work.tidy_kept, &in_cards, now);
+        told = tidy::collected(d, found, now);
         true
     });
     match written {
@@ -273,7 +262,8 @@ async fn default_branch(root: &Path) -> Option<String> {
     None
 }
 
-/// Everything a pass finds, by code alone. `sessions`: the project's raum
+/// Everything a pass finds, by code alone: a tool's output is kept when its
+/// exit code says it found something. `sessions`: the project's raum
 /// sessions (a branch or worktree one works on is never listed).
 pub(super) async fn collect(
     root: &Path,
@@ -285,11 +275,15 @@ pub(super) async fn collect(
     let (branches, worktrees, git_ok) = branches_and_worktrees(root, sessions, now).await;
     c.branches = branches;
     c.worktrees = worktrees;
-    let mut findings: Vec<Finding> = Vec::new();
+    let mut flagged: Vec<Flagged> = Vec::new();
 
     // The developer's own TODOs.
     if git_ok {
-        findings.extend(todos(root, now).await);
+        flagged.extend(Flagged::new(
+            "git grep and git blame: your own TODO, FIXME, XXX and HACK comments written 30 to \
+             180 days ago",
+            &todos(root, now).await.join("\n"),
+        ));
         c.checked.push("git".to_string());
     } else {
         c.not_checked.push("git (it could not be read)".to_string());
@@ -311,8 +305,11 @@ pub(super) async fn collect(
             None
         };
         match out {
-            Some((Some(0 | 1), out)) => {
-                findings.extend(tidy::parse_machete(&out));
+            Some((Some(code @ (0 | 1)), out)) => {
+                // 1: it found unused dependencies.
+                if code == 1 {
+                    flagged.extend(Flagged::new("cargo-machete --skip-target-dir", &out));
+                }
                 c.checked.push("cargo machete".to_string());
             }
             _ if tools.machete => c
@@ -348,8 +345,21 @@ pub(super) async fn collect(
             "-p",
             "tsconfig.json",
         ];
-        if let Some((Some(_), out)) = run(dir, &argv, &[], TOOL_TIMEOUT).await {
-            findings.extend(tidy::parse_tsc(&out, rel));
+        if let Some((Some(code), out)) = run(dir, &argv, &[], TOOL_TIMEOUT).await {
+            if code != 0 {
+                let place = if rel.is_empty() {
+                    "the project root".to_string()
+                } else {
+                    rel.clone()
+                };
+                flagged.extend(Flagged::new(
+                    &format!(
+                        "tsc --noEmit --noUnusedLocals --noUnusedParameters, in {place} (its \
+                         paths are relative to it)"
+                    ),
+                    &out,
+                ));
+            }
             ts_ran = true;
         }
     }
@@ -382,8 +392,10 @@ pub(super) async fn collect(
         };
         match out {
             // vulture exits 3 when it found dead code.
-            Some((Some(0 | 3), out)) => {
-                findings.extend(tidy::parse_vulture(&out));
+            Some((Some(code @ (0 | 3)), out)) => {
+                if code == 3 {
+                    flagged.extend(Flagged::new("vulture . --min-confidence 80", &out));
+                }
                 c.checked.push("vulture".to_string());
             }
             _ if tools.vulture.is_some() => {
@@ -405,8 +417,11 @@ pub(super) async fn collect(
             None => None,
         };
         match out {
-            Some((Some(0 | 1), out)) => {
-                findings.extend(tidy::parse_staticcheck(&out));
+            // 1: it found unused code.
+            Some((Some(code @ (0 | 1)), out)) => {
+                if code == 1 {
+                    flagged.extend(Flagged::new("staticcheck -checks U1000 ./...", &out));
+                }
                 c.checked.push("staticcheck".to_string());
             }
             _ if tools.staticcheck.is_some() => {
@@ -415,7 +430,7 @@ pub(super) async fn collect(
             _ => c.not_checked.push("Go (no staticcheck)".to_string()),
         }
     }
-    c.findings = findings;
+    c.flagged = flagged;
     c
 }
 
@@ -526,8 +541,8 @@ async fn branches_and_worktrees(
     (branches, tidy::old_worktrees(&facts, now), true)
 }
 
-/// The developer's own TODOs, 30 to 180 days old.
-async fn todos(root: &Path, now: u64) -> Vec<Finding> {
+/// The developer's own TODOs, 30 to 180 days old, one line each.
+async fn todos(root: &Path, now: u64) -> Vec<String> {
     let Some(email) = git(root, &["config", "user.email"]).await else {
         return Vec::new();
     };
@@ -564,36 +579,7 @@ async fn todos(root: &Path, now: u64) -> Vec<Finding> {
             blames.insert(path.to_string(), tidy::parse_blame(&porcelain));
         }
     }
-    tidy::todo_findings(&hits, &blames, &email, now)
-}
-
-// ---- before the judge ------------------------------------------------------------
-
-/// What the judge is shown: raum's excerpt of each finding (credential
-/// files never read), and which findings fit its prompt.
-pub(super) fn material(root: &Path, duty: &Duty) -> Material {
-    let detail = TidyDetail::of(duty);
-    let mut excerpts: BTreeMap<String, String> = BTreeMap::new();
-    for f in &detail.findings {
-        if let Some(text) = super::respond::read_file(root, &f.path)
-            && let Some(e) = tidy::excerpt(&text, f.line, &f.symbol)
-        {
-            excerpts.insert(f.id.clone(), e);
-        }
-    }
-    let ids = tidy::listed(&detail, &excerpts);
-    Material::Tidy(Box::new(TidyMaterial { excerpts, ids }))
-}
-
-/// After the judge answered: what it said to keep is not judged again.
-pub(super) fn after_answer(svc: &DoppelService, slug: &str, duty: &Duty) {
-    let kept = tidy::kept_ids(duty);
-    if kept.is_empty() {
-        return;
-    }
-    svc.mutate(slug, |ledger, now| {
-        tidy::remember_kept(&mut ledger.work.tidy_kept, &kept, now)
-    });
+    tidy::todo_lines(&hits, &blames, &email, now)
 }
 
 // ---- the developer's clicks ----------------------------------------------------
@@ -699,8 +685,9 @@ pub(super) async fn delete_branches(
     (deleted, refused)
 }
 
-/// The card for proposal `index`: the one the pass already led to, else a
-/// new one. Its prompt lists only what was judged `remove`.
+/// The card for proposal `index`: the one a click on the same cleanup
+/// already made, else a new one. Its prompt names only that cleanup and
+/// its files.
 fn cleanup_card(
     svc: &DoppelService,
     slug: &str,

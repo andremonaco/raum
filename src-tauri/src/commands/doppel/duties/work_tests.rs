@@ -113,6 +113,7 @@ impl StepEnv for TestEnv {
                 })))
             }
             None if duty.kind == DutyKind::Evolve => Ok(Material::Explore(Box::default())),
+            None if duty.kind == DutyKind::Tidy => Ok(Material::Tidy(Box::default())),
             None => Ok(Material::None),
         };
         std::future::ready(out)
@@ -1127,4 +1128,70 @@ fn muting_ideas_ends_an_exploration_and_research_off_opens_none() {
     };
     sync(&off);
     assert!(explorations(&fx, "a", DutyFilter::Live).is_empty());
+}
+
+/// R2 F3: a tidy pass is one read-only run in the project, shown what the
+/// tools flagged; code reads the files its answer names in the project and
+/// keeps a cleanup only when every one of them is there.
+#[test]
+fn a_tidy_pass_reads_the_project_and_keeps_only_cleanups_whose_files_exist() {
+    use raum_core::doppel::duty::tidy::{self, Collected, Flagged, TidyDetail};
+    let fx = Fixture::with(&["a"]);
+    let root = fx.env.with_state(|state| {
+        let store = state.config_store.lock().unwrap();
+        store.read_project("a").unwrap().unwrap().root_path
+    });
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/old_parser.rs"), "fn parse() {}\n").unwrap();
+    let now = now_ms();
+    let Opened::New(pass) = fx
+        .svc
+        .store()
+        .open_duty("a", tidy::opens(now, now).unwrap(), now)
+        .unwrap()
+    else {
+        panic!("not opened");
+    };
+    let found = Collected {
+        flagged: vec![
+            Flagged::new(
+                "vulture . --min-confidence 80",
+                "src/old_parser.rs:1: unused function 'parse' (60% confidence)",
+            )
+            .unwrap(),
+        ],
+        checked: vec!["vulture".into()],
+        ..Collected::default()
+    };
+    assert!(super::tidy::take_collected(&fx.svc, "a", &pass.id, found, now).is_none());
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({ "proposals": [
+            { "title": "Delete the old parser", "what": "Nothing calls parse().",
+              "files": ["src/old_parser.rs"] },
+            { "title": "Delete the gone module", "what": "x", "files": ["src/gone.rs"] },
+        ]})));
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &pass.id, None)).unwrap();
+    // It ran in the project, able to read it, and was shown the output.
+    assert_eq!(*fx.env.read_repo.lock().unwrap(), [true]);
+    let prompt = fx.env.ran.lock().unwrap()[0].clone();
+    assert!(prompt.contains(
+        "## vulture . --min-confidence 80\nsrc/old_parser.rs:1: unused function 'parse'"
+    ));
+    let after = fx.duty("a", &pass.id);
+    let titles: Vec<String> = TidyDetail::of(&after)
+        .proposals
+        .into_iter()
+        .map(|p| p.title)
+        .collect();
+    assert_eq!(titles, ["Delete the old parser"]);
+    assert_eq!(
+        (after.state, after.next_actor),
+        (DutyState::Waiting, Actor::Developer)
+    );
+    // Nothing became a branch: that waits for the developer's click.
+    assert!(fx.env.auto_fixes.lock().unwrap().is_empty());
+    assert!(fx.svc.ledger("a").items.is_empty());
 }
