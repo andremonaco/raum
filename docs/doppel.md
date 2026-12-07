@@ -127,7 +127,7 @@ it already sees, and the tempo sets only how often it checks:
 | Tempo        | When                                             | Watches polled | Looks at most |
 | ------------ | ------------------------------------------------ | -------------- | ------------- |
 | active       | you worked on it in the last day and a half: you typed to an agent (sessions doppel started do not count), committed, or used an agent session there outside raum; or six or more of your prompts and the turns they started in the last few days | every heartbeat | every few minutes, at turn boundaries |
-| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a deployment fact from the project or from you (not one read in an issue or a web page) | every second heartbeat | every 6 hours |
+| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a deployment fact from the project or from you (not one read in an issue or a web page, nor one doppel kept before it recorded where facts came from, until the project's files say it again) | every second heartbeat | every 6 hours |
 | quiet        | anything else                                    | every 16th heartbeat | once a day |
 
 Every watch runs in every tempo; quiet only means less often. What doppel
@@ -1560,7 +1560,8 @@ for:
   its own does too, unless you switched the web off (`research_web =
   false`, or tell doppel in the chat); then it reads only the project, with
   no web tool on any harness. One you click always has the web. A report
-  from a run that could read web pages counts as outside text: a look sees
+  from a run that could read web pages counts as outside text, and so does
+  one from before doppel recorded where a report came from: a look sees
   only that the card was investigated, "not a real problem" asks you to
   close the card instead of closing it, doppel starts no fix for that card
   on its own, a session working on it counts as outside, and a fix's commit

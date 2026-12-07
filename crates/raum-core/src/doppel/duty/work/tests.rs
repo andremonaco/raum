@@ -830,6 +830,16 @@ fn a_reply_never_starts_work_or_grants_anything() {
         None,
         NOW
     ));
+    // Nor does one nobody recorded the origin of.
+    let mut unknown = proposed();
+    unknown.origin = Origin::Unknown;
+    assert!(reply_reads_outside(&unknown));
+    assert!(!apply_reply(
+        &mut unknown,
+        VerdictKind::NotWanted,
+        None,
+        NOW
+    ));
     let mut clicked = proposed();
     clicked.kind = DutyKind::Evolve;
     clicked.detail = serde_json::json!({"clicked": true});

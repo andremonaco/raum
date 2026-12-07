@@ -130,7 +130,8 @@ pub struct DoppelItem {
     /// investigation without the web on a card from the project,
     /// `ModelFromOutsideText` when it could read web pages (a click, or one
     /// doppel started on its own where `research_web` is on) or the card
-    /// came from outside text. `Unknown` before A7 or without a report.
+    /// came from outside text. `Unknown` before A7 or without a report; a
+    /// report of unknown origin counts as outside text.
     #[serde(skip_serializing_if = "Origin::is_unknown")]
     pub research_origin: Origin,
     /// Watch that produced the fact behind this item (`security_alerts`, …).
@@ -332,11 +333,11 @@ pub enum FixPrEvent {
 
 impl DoppelItem {
     /// Its investigation's report is text from outside the project (it read
-    /// web pages, or the card did): a fix brief that carries it is outside
-    /// text too (plan 70 A7).
+    /// web pages, or the card did, or nobody recorded which): a fix brief
+    /// that carries it is outside text too (plan 70 A7).
     #[must_use]
     pub fn research_is_outside(&self) -> bool {
-        self.research.is_some() && self.research_origin == Origin::ModelFromOutsideText
+        self.research.is_some() && !self.research_origin.vouched()
     }
 
     /// Watch-shaped category used for learning and muting: the watch the
@@ -1076,8 +1077,7 @@ impl Lesson {
     /// developer (an unknown or outside origin only once they kept it).
     #[must_use]
     pub fn reaches_runs(&self) -> bool {
-        self.state != LessonState::Contradicted
-            && (self.kept_at_ms > 0 || self.origin > Origin::Unknown)
+        self.state != LessonState::Contradicted && (self.kept_at_ms > 0 || self.origin.vouched())
     }
 
     /// May go into a run that writes code: a `habit` whose evidence is the

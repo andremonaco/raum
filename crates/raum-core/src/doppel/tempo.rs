@@ -128,7 +128,7 @@ impl Ledger {
             return self.understanding.says_deployed();
         }
         self.knowledge.facts.iter().any(|f| {
-            f.origin.may_set_situation()
+            f.origin.vouched()
                 && matches!(
                     f.topic.as_str(),
                     "deploy" | "url" | "environment" | "service"
@@ -376,6 +376,13 @@ mod tests {
             .add(fly_target(), Origin::ModelFromOutsideText, T0)
             .unwrap();
         assert!(!outside.files_say_deployed());
+        // Nor is one nobody recorded the origin of.
+        let mut unknown = l.clone();
+        unknown
+            .understanding
+            .add(fly_target(), Origin::Unknown, T0)
+            .unwrap();
+        assert!(!unknown.files_say_deployed());
         // One the files show is.
         l.understanding
             .add(fly_target(), Origin::ObservedByCode, T0)
@@ -394,6 +401,7 @@ mod tests {
         assert_eq!(l.tempo(T0), Tempo::Quiet, "a mere note is not a deployment");
         l.knowledge.facts.push(KnownFact {
             topic: "deploy".into(),
+            origin: Origin::ModelFromProject,
             ..KnownFact::default()
         });
         assert_eq!(l.tempo(T0), Tempo::Production);
@@ -439,9 +447,8 @@ mod tests {
     }
 
     #[test]
-    fn a_deploy_fact_from_the_project_or_before_origins_still_means_production() {
+    fn a_deploy_fact_from_the_project_means_production() {
         for origin in [
-            Origin::Unknown,
             Origin::ModelFromProject,
             Origin::ObservedByCode,
             Origin::DeveloperTyped,
@@ -451,6 +458,26 @@ mod tests {
                 .learn("f1".into(), "deploy", "Deployed to Fly.io", origin, T0);
             assert_eq!(l.tempo(T0), Tempo::Production, "{origin:?}");
         }
+        // One stored before origins were recorded may come from outside
+        // text (a look could read issues then): it counts once the project
+        // says it again, as the next study does.
+        let mut l = worked(&[(200, 3)]);
+        l.knowledge.learn(
+            "f1".into(),
+            "deploy",
+            "Deployed to Fly.io",
+            Origin::Unknown,
+            T0,
+        );
+        assert_eq!(l.tempo(T0), Tempo::Quiet);
+        l.knowledge.learn(
+            "f2".into(),
+            "deploy",
+            "Deployed to Fly.io",
+            Origin::ModelFromProject,
+            T0,
+        );
+        assert_eq!(l.tempo(T0), Tempo::Production);
         // The same fact said again by the project lifts one read outside.
         let mut l = worked(&[(200, 3)]);
         let outside = Origin::ModelFromOutsideText;

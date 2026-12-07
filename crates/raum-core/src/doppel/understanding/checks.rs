@@ -267,10 +267,8 @@ pub fn status_check(entry: &Entry) -> Option<(String, String)> {
 /// lookup or the owner's own words, from no outside or unknown source,
 /// and not "does not apply".
 fn buildable(entry: &Entry) -> Option<&super::Part> {
-    (entry.part_verified()
-        && !entry.absent
-        && !matches!(entry.origin, Origin::ModelFromOutsideText | Origin::Unknown))
-    .then_some(entry.part.as_ref()?)
+    (entry.part_verified() && !entry.absent && entry.origin.vouched())
+        .then_some(entry.part.as_ref()?)
 }
 
 /// The lookup for `entry`'s part when its status check lacks a scope value

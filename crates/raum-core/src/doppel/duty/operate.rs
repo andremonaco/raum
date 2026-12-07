@@ -258,7 +258,7 @@ pub fn observe(part: &PartRef<'_>) -> Option<OperateWay> {
     };
     // As for a status check: named in a file line or by the owner, never
     // only by a run that read text from outside.
-    if !part.verified || matches!(part.origin, Origin::ModelFromOutsideText | Origin::Unknown) {
+    if !part.verified || !part.origin.vouched() {
         return Some(OperateWay::NotWatched(OperateGap::Unverified));
     }
     match way {

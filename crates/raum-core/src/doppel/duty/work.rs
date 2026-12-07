@@ -652,13 +652,14 @@ pub fn step_failed(duty: &mut Duty, why: &str, now_ms: u64) {
 // ---- replies -------------------------------------------------------------
 
 /// The duty's message carries text a model wrote from outside the project
-/// (an issue, log lines, the web): a run that read that reply changes
-/// nothing (merge notes, ruling 3), so what the developer said is only
-/// recorded, and they decide with the message's ⋯ menu.
+/// (an issue, log lines, the web), or nobody vouches for where it came
+/// from: a run that read that reply changes nothing (merge notes, ruling
+/// 3), so what the developer said is only recorded, and they decide with
+/// the message's ⋯ menu.
 #[must_use]
 pub fn reply_reads_outside(duty: &Duty) -> bool {
     spec(duty.kind).is_none_or(|s| s.outside_text)
-        || duty.origin == Origin::ModelFromOutsideText
+        || !duty.origin.vouched()
         || (duty.kind == DutyKind::Evolve && evolve::EvolveDetail::of(duty).clicked)
 }
 

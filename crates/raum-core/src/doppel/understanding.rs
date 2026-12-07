@@ -685,7 +685,7 @@ impl Entry {
     /// by code or the developer).
     pub fn confirmed(&self) -> bool {
         !self.stale
-            && !matches!(self.origin, Origin::Unknown | Origin::ModelFromOutsideText)
+            && self.origin.vouched()
             && (self.cites.iter().any(Cite::is_firm)
                 || self.origin == Origin::ObservedByCode
                 || self.origin.is_developers())
@@ -1269,6 +1269,9 @@ impl Understanding {
         } else if by == Origin::ObservedByCode {
             of == Origin::ObservedByCode
         } else if by == Origin::ModelFromOutsideText {
+            // Who wrote it, not whether it is vouched for: outside text
+            // removes only what outside text wrote, never one of unknown
+            // origin.
             of == Origin::ModelFromOutsideText
         } else {
             is_model(of)
@@ -1500,8 +1503,8 @@ impl Understanding {
     }
 
     /// The files (or the owner) say it runs somewhere: a verified target
-    /// part, not absent, not marked as not deployed, from an origin that
-    /// may set the situation. A registry is not where it runs.
+    /// part, not absent, not marked as not deployed, from a vouched origin.
+    /// A registry is not where it runs.
     pub fn says_deployed(&self) -> bool {
         self.entries.iter().any(|e| {
             e.stage == LifeStage::Deploy
@@ -1509,7 +1512,7 @@ impl Understanding {
                 && !e.absent
                 && e.part_verified()
                 && e.part.as_ref().is_some_and(|p| p.deployed != Some(false))
-                && e.origin.may_set_situation()
+                && e.origin.vouched()
         })
     }
 

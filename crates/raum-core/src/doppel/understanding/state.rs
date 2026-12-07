@@ -7,7 +7,6 @@ use super::{
 };
 use crate::doppel::knowledge::{Probe, ProbeStatus};
 use crate::doppel::model::{FactState, Ledger};
-use crate::doppel::origin::Origin;
 use crate::doppel::situation::{DAY_MS, RELEASE_ID, clip, day_label};
 use crate::doppel::sources::{SourceStatus, SourceView};
 use crate::doppel::{
@@ -379,7 +378,7 @@ fn check_status(input: &SightInput<'_>, entry: &Entry) -> SightStatus {
         // inside parentheses without nesting them.
         return SightStatus::not_possible(why.replacen(" (", ": ", 1).trim_end_matches(')'));
     }
-    if matches!(entry.origin, Origin::ModelFromOutsideText | Origin::Unknown) {
+    if !entry.origin.vouched() {
         return SightStatus::not_possible("nobody in the project named it");
     }
     if status_check(entry).is_some() || part.scope.keys().len() < check.needs.len() {

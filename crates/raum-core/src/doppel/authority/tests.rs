@@ -3,6 +3,7 @@ use crate::agent::AgentKind;
 use crate::config::CustomWatch;
 use crate::doppel::knowledge::Knowledge;
 use crate::doppel::model::{ItemStatus, Response};
+use crate::doppel::origin::Origin;
 use crate::doppel::prompt::{
     ActiveSession, Follows, ObserverContext, OutsideText, build_look, render_shared,
 };
@@ -127,17 +128,6 @@ fn split_window_puts_outside_facts_apart() {
 
 #[test]
 fn a_fact_of_unknown_origin_is_outside() {
-    assert!(origin_is_outside(Origin::Unknown));
-    assert!(origin_is_outside(Origin::ModelFromOutsideText));
-    for o in [
-        Origin::ModelFromProject,
-        Origin::ObservedByCode,
-        Origin::DeveloperClick,
-        Origin::DeveloperTyped,
-    ] {
-        assert!(!origin_is_outside(o), "{o:?}");
-    }
-
     let mut ledger = Ledger::default();
     let k: &mut Knowledge = &mut ledger.knowledge;
     k.learn(

@@ -48,11 +48,14 @@ impl Origin {
         }
     }
 
-    /// May change the project's situation (its tempo today). Text read
-    /// outside the project never may.
+    /// Someone raum trusts stands behind it: the developer, raum's own code,
+    /// or a model run that read only the project. Not vouched for: what a
+    /// run wrote after reading text from outside the project, and what was
+    /// stored before origins were recorded (`Unknown`: nobody can say it
+    /// was not outside text). The one test for "outside" on an origin.
     #[must_use]
-    pub fn may_set_situation(self) -> bool {
-        self != Self::ModelFromOutsideText
+    pub fn vouched(self) -> bool {
+        self > Self::Unknown
     }
 
     /// The developer's own: only the developer may take it back.
@@ -84,10 +87,16 @@ mod tests {
         assert_eq!(Origin::of_run(true), Origin::ModelFromOutsideText);
         assert_eq!(Origin::of_run(false), Origin::ModelFromProject);
 
-        assert!(!Origin::ModelFromOutsideText.may_set_situation());
-        for o in &order[1..] {
-            assert!(o.may_set_situation(), "{o:?}");
-        }
+        let vouched: Vec<Origin> = order.into_iter().filter(|o| o.vouched()).collect();
+        assert_eq!(
+            vouched,
+            [
+                Origin::ModelFromProject,
+                Origin::ObservedByCode,
+                Origin::DeveloperClick,
+                Origin::DeveloperTyped
+            ]
+        );
 
         let developers: Vec<Origin> = order.into_iter().filter(|o| o.is_developers()).collect();
         assert_eq!(developers, [Origin::DeveloperClick, Origin::DeveloperTyped]);

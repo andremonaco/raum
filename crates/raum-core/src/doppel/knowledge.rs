@@ -221,6 +221,8 @@ impl Knowledge {
             .position(|f| f.id == id)
             .ok_or(Refusal::NotFound)?;
         let origin = self.facts[at].origin;
+        // Who wrote it, not whether it is vouched for: outside text removes
+        // only what outside text wrote, never a fact of unknown origin.
         let protected = (origin.is_developers() && !by.is_developers())
             || (by == Origin::ModelFromOutsideText && origin != Origin::ModelFromOutsideText);
         if protected {

@@ -18,7 +18,6 @@ use std::sync::LazyLock;
 
 use crate::config::DoppelConfig;
 use crate::doppel::model::{DoppelItem, JournalEntry, JournalKind, Ledger, Reported};
-use crate::doppel::origin::Origin;
 use crate::doppel::prompt::MAX_JOURNAL_ENTRIES;
 use crate::doppel::sources::outside_written;
 
@@ -63,14 +62,6 @@ pub const REASON_KNOWLEDGE: &str = "a fact nobody can vouch for";
 pub fn no_config() -> &'static DoppelConfig {
     static EMPTY: LazyLock<DoppelConfig> = LazyLock::new(DoppelConfig::default);
     &EMPTY
-}
-
-/// An origin that cannot vouch for what it stands behind: text a model
-/// wrote after reading outside text, or anything stored before origins were
-/// recorded.
-#[must_use]
-pub fn origin_is_outside(origin: Origin) -> bool {
-    origin <= Origin::Unknown
 }
 
 /// A card made from outside text, or by a run that had read some. Set by
