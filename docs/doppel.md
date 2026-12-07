@@ -841,7 +841,9 @@ nothing to read is skipped.
    `CLAUDE.md`, `README`, `ARCHITECTURE`, `CONTRIBUTING`, `DOPPEL.md`, the
    Markdown under `docs/`, the manifests and the other files of those
    stages. A long document is cut down to its outline: every heading and the
-   first paragraph under it.
+   first paragraph under it. When a README or a doc also says where the
+   project runs or how it is watched, this pass notes that too: each pass
+   is asked every question, and any file it was shown may answer one.
 2. **Chats** reads the newest sessions of every harness in the project and
    its worktrees (up to 40 per harness): what was asked and how each session
    ended. Claude Code and Codex sessions come from their transcripts,

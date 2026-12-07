@@ -1197,8 +1197,9 @@ pub struct StudyPrompt {
 }
 
 /// The prompt of one study pass (plan 25 §3.7): the project model so far,
-/// numbered material for the pass's stages and the job. `gap` is what a
-/// gap or directed pass looks at. `None` when the pass has nothing to read.
+/// numbered material for the pass's stages and the job. A files pass is
+/// asked every slot: any file may answer any question. `gap` is what a gap
+/// or directed pass looks at. `None` when the pass has nothing to read.
 pub fn build_study_prompt(
     phase: HydrationPhase,
     input: &StudyInput<'_>,
@@ -1208,7 +1209,8 @@ pub fn build_study_prompt(
         HydrationPhase::Docs => (
             DOCS_PROMPT_CHARS,
             "You are getting to know this project from its own files: what it is, what it is \
-built with, how it is built and tested, how work flows in it and how it is released.",
+built with, how it is built and tested, how work flows in it and how it is released. When these \
+files also say where or how it runs or is watched, note that too.",
         ),
         HydrationPhase::Infra => (
             INFRA_PROMPT_CHARS,
@@ -1251,10 +1253,7 @@ what it shows.",
                     }
                 }
             }
-            (
-                stages.iter().flat_map(|s| stage_slots(*s)).collect(),
-                material,
-            )
+            (SLOTS.iter().collect(), material)
         }
     };
     let nothing = match phase {
@@ -1722,6 +1721,7 @@ mod tests {
 
     use super::*;
     use crate::doppel::knowledge::ops_commands;
+    use crate::doppel::model::{DoppelOp, DoppelOps};
     use crate::doppel::origin::Origin;
     use crate::review::transcript::{SessionLimits, project_sessions};
 
@@ -2440,6 +2440,65 @@ mod tests {
     }
 
     #[test]
+    fn a_readme_that_says_where_it_is_deployed_yields_a_deploy_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "README.md",
+            "# shop\n\nThe web shop.\n\nIt is deployed to Fly.io as shop-web.\n",
+        );
+        let files = tracked(&["README.md"]);
+        let survey = super::super::understanding::survey::survey(root, &ls(&files));
+        let mut ledger = Ledger::default();
+        let docs = study_prompt(
+            HydrationPhase::Docs,
+            &ledger,
+            &survey,
+            &[],
+            &[],
+            &ProjectState::default(),
+            &[],
+        )
+        .expect("the README to read");
+        assert!(docs.prompt.contains("## README.md"), "{}", docs.prompt);
+        assert!(
+            docs.prompt.contains("  - `deploy.targets` (part)"),
+            "{}",
+            docs.prompt
+        );
+        let answer = DoppelOps {
+            ops: vec![DoppelOp {
+                op: "entry".into(),
+                kind: Some("deploy.targets".into()),
+                note: Some("Deployed to Fly.io as shop-web".into()),
+                title: Some("fly:shop-web".into()),
+                evidence: Some(vec![
+                    r#"README.md:5 "It is deployed to Fly.io as shop-web""#.into(),
+                ]),
+                ..DoppelOp::default()
+            }],
+            ..DoppelOps::default()
+        };
+        let report = ledger.fold_study_pass(
+            HydrationPhase::Docs,
+            &answer,
+            &docs.shown,
+            &survey,
+            pass_stages(HydrationPhase::Docs),
+            NOW,
+        );
+        assert!(report.refused.is_empty(), "{report:?}");
+        let entry = &ledger.understanding.entries[0];
+        assert_eq!(entry.kind(), "deploy.targets");
+        let part = entry.part.as_ref().expect("the app it runs as");
+        assert_eq!(
+            (part.provider.as_str(), part.name.as_str()),
+            ("fly", "shop-web")
+        );
+    }
+
+    #[test]
     fn each_pass_names_its_slots_shows_the_model_and_ends_with_the_contract() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2464,16 +2523,18 @@ mod tests {
         );
 
         let docs = prompt_of(HydrationPhase::Docs, &ledger, &survey);
+        // Every slot: any file may answer any question.
         for slot in [
             "product.what",
             "stack.languages",
             "build.build",
             "workflow.ci",
             "release.process",
+            "deploy.targets",
+            "observe.monitoring",
         ] {
             assert!(docs.contains(&format!("  - `{slot}`")), "{slot}: {docs}");
         }
-        assert!(!docs.contains("`deploy.targets`"), "{docs}");
         assert!(
             docs.contains("## Cargo.toml\n```\n   1| [package]\n"),
             "{docs}"

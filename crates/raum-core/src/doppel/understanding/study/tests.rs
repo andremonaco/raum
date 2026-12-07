@@ -90,7 +90,8 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
             op("add", "", "a card", &[]),
         ]
     };
-    // The docs pass: its own stages, no facts, no probe, no card.
+    // The docs pass: any slot a cite backs, a later stage's too; no facts,
+    // no probe, no card.
     let mut l = Ledger::default();
     let r = apply_study_ops(
         &mut l,
@@ -100,11 +101,10 @@ fn study_ops_are_entry_absent_forget_and_know_on_chats_only() {
         MODEL,
         NOW,
     );
-    assert_eq!(r.entries.len(), 2);
+    assert_eq!(r.entries.len(), 3);
     assert_eq!(
         refusals(&r),
         [
-            ("deploy.targets", Refusal::NotHere),
             ("know", Refusal::NotHere),
             ("know", Refusal::NotHere),
             ("probe", Refusal::NotHere),

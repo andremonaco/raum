@@ -63,7 +63,9 @@ fn deployments_seen(ledger: &Ledger) -> bool {
         .any(crate::doppel::situation::Commitment::observed_service)
 }
 
-/// The stages a pass fills (the chats pass and a gap pass: any).
+/// The stages whose material a files pass is shown (the chats pass and a
+/// gap pass: any). What it may write is not bound to them: any slot, as long
+/// as a cite checks out.
 pub fn pass_stages(phase: HydrationPhase) -> &'static [LifeStage] {
     use LifeStage as L;
     match phase {
@@ -108,8 +110,8 @@ static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("source pattern")
 });
 
-/// Apply one pass's ops (plan 25 §3.7). `entry` and `absent` for a slot of
-/// this pass's stages, with at least one cite that checks out against
+/// Apply one pass's ops (plan 25 §3.7). `entry` and `absent` for any slot,
+/// with at least one cite that checks out against
 /// `shown` and, for a part, its name on a cited line; `forget` of an entry
 /// (`u…`) as `origin` may; `know` only on the chats pass and only about
 /// recent work; fact `forget` as [`Ledger::apply_ops`] has it. Everything
@@ -136,8 +138,8 @@ pub fn apply_study_ops(
             .to_ascii_lowercase();
         match name.as_str() {
             "entry" | "absent" => {
-                let Some(slot) = parse_slot(&kind).filter(|s| stages.contains(&s.stage)) else {
-                    report.refused.push((kind, Refusal::NotHere));
+                let Some(slot) = parse_slot(&kind) else {
+                    report.refused.push((kind, Refusal::Invalid));
                     continue;
                 };
                 if written >= pass_max_entries(phase) {
@@ -152,7 +154,9 @@ pub fn apply_study_ops(
                         report.entries.push(id);
                     }
                     Err(e) => {
-                        if e == Refusal::NoEvidence {
+                        // A try counts against the material of the slot's
+                        // own stage, so only where that was shown.
+                        if e == Refusal::NoEvidence && stages.contains(&slot.stage) {
                             report.tried.insert(slot.kind());
                         }
                         report.refused.push((kind, e));
