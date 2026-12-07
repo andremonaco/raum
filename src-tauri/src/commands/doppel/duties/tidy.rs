@@ -16,17 +16,14 @@ use std::time::Duration;
 
 use raum_core::config::TrackedSession;
 use raum_core::doppel::duty::tidy::{
-    self, ACTION_CLEANUP, ACTION_DELETE_BRANCHES, ACTION_SHOW_FINDINGS, Cadence, Collected,
-    Flagged, MergedBranch, STEP_COLLECT, TidyDetail, WorktreeFacts,
+    self, ACTION_DELETE_BRANCHES, ACTION_SHOW_FINDINGS, Cadence, Collected, Flagged, MergedBranch,
+    STEP_COLLECT, TidyDetail, WorktreeFacts,
 };
 use raum_core::doppel::duty::{Opened, Tell, work};
-use raum_core::doppel::{
-    DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, LedgerLimits, WATCH_TIDY,
-};
+use raum_core::doppel::{Duty, DutyFilter, DutyKind};
 use tauri::{AppHandle, Runtime};
 use tracing::{debug, warn};
 
-use super::super::dispatch::{FixOrigin, dispatch_fix};
 use super::super::service::{DoppelService, manifest_dirs, now_ms};
 use super::super::watch::{gh_json, run_bounded_raw_env};
 use crate::commands::github::gh;
@@ -592,18 +589,9 @@ pub(super) async fn act<R: Runtime>(
     slug: &str,
     duty: &Duty,
     action: &str,
-    arg: Option<&str>,
 ) -> Result<String, String> {
     match action {
         ACTION_SHOW_FINDINGS => Ok(tidy::findings_text(duty)),
-        ACTION_CLEANUP => {
-            let index = arg
-                .and_then(|a| a.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let item = cleanup_card(svc, slug, duty, index)?;
-            dispatch_fix(app, slug, &item, FixOrigin::User).await?;
-            Ok("Started a cleanup in a worktree.".to_string())
-        }
         ACTION_DELETE_BRANCHES => {
             let root = super::maintain::root_of(app, slug).ok_or("doppel no longer has that.")?;
             let detail = TidyDetail::of(duty);
@@ -612,7 +600,7 @@ pub(super) async fn act<R: Runtime>(
             let _ = svc.store().update_duty(slug, &duty.id, now_ms(), |d| {
                 let mut detail = TidyDetail::of(d);
                 detail.branches.retain(|b| !gone.contains(b.name.as_str()));
-                d.detail = serde_json::to_value(&detail).unwrap_or_default();
+                d.set_detail(&detail);
                 !gone.is_empty()
             });
             Ok(deleted_line(&deleted, &refused))
@@ -683,56 +671,6 @@ pub(super) async fn delete_branches(
         }
     }
     (deleted, refused)
-}
-
-/// The card for proposal `index`: the one a click on the same cleanup
-/// already made, else a new one. Its prompt names only that cleanup and
-/// its files.
-fn cleanup_card(
-    svc: &DoppelService,
-    slug: &str,
-    duty: &Duty,
-    index: usize,
-) -> Result<String, String> {
-    let card = tidy::cleanup_card(duty, index).ok_or("That cleanup is no longer offered.")?;
-    let ledger = svc.ledger(slug);
-    if let Some(item) = ledger
-        .items
-        .iter()
-        .find(|i| i.status.is_live() && i.sources.first() == card.sources.first())
-    {
-        return Ok(item.id.clone());
-    }
-    let op = DoppelOp {
-        op: "add".to_string(),
-        title: Some(card.title),
-        why: Some(card.why),
-        kind: Some("next".to_string()),
-        evidence: Some(card.evidence),
-        prompt: Some(card.prompt),
-        watch: Some(WATCH_TIDY.to_string()),
-        sources: Some(card.sources),
-        ..DoppelOp::default()
-    };
-    let mut added = None;
-    svc.mutate(slug, |ledger, now| {
-        let limits = LedgerLimits {
-            // The developer asked for it.
-            max_open: usize::MAX,
-            ..LedgerLimits::default()
-        };
-        let ops = DoppelOps {
-            ops: vec![op],
-            ..DoppelOps::default()
-        };
-        added = ledger
-            .apply_ops(&ops, limits, now)
-            .added_ids
-            .first()
-            .cloned();
-        added.is_some()
-    });
-    added.ok_or_else(|| "doppel could not make a card for this.".to_string())
 }
 
 #[cfg(test)]

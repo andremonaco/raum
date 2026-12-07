@@ -17,18 +17,22 @@ use std::time::{Duration, Instant};
 use raum_core::agent::AgentKind;
 use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::maintain;
-use raum_core::doppel::duty::work::{self, DUTY_SYSTEM_PROMPT, GateInput, Material, Tier};
+use raum_core::doppel::duty::tidy::ACTION_CLEANUP;
+use raum_core::doppel::duty::work::{
+    self, ACTION_FIX, ACTION_INVESTIGATE, CardInput, DUTY_SYSTEM_PROMPT, GateInput, Material, Tier,
+};
 use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, Budget, Duty, Tell};
 use raum_core::doppel::situation::Action;
 use raum_core::doppel::{
-    ActivityKind, DoppelStore, DutyFilter, DutyKind, HeadlessSpec, Ledger, ModelTier, RunOutcome,
-    RunRecord, RunUsage, Selection, default_observer_model, harness_for, headless_spec, new_run_id,
-    parse_answer,
+    ActivityKind, DoppelOp, DoppelOps, DoppelStore, DutyFilter, DutyKind, HeadlessSpec, Ledger,
+    LedgerLimits, ModelTier, RunOutcome, RunRecord, RunUsage, Selection, default_observer_model,
+    harness_for, headless_spec, new_run_id, parse_answer,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
+use super::super::dispatch::{FixOrigin, dispatch_fix};
 use super::super::service::{
     ActivityGuard, DoppelService, Research, file_lines, now_ms, resolve_observer_harness,
     resolve_strong_harness, run_prices, runs_today, skip_text,
@@ -626,12 +630,138 @@ pub(in super::super) async fn act<R: Runtime>(
     arg: Option<&str>,
 ) -> Result<String, String> {
     let duty = check_act(svc.store(), slug, duty_id, action)?;
+    if matches!(action, ACTION_FIX | ACTION_INVESTIGATE | ACTION_CLEANUP) {
+        return work_on_card(app, svc, slug, &duty, action, arg).await;
+    }
     match duty.kind {
-        DutyKind::Respond => super::respond::act(app, svc, slug, &duty, action).await,
-        DutyKind::Maintain => super::maintain::act(app, svc, slug, &duty, action).await,
-        DutyKind::Tidy => super::tidy::act(app, svc, slug, &duty, action, arg).await,
-        DutyKind::Operate => super::operate::act(app, svc, slug, &duty, action).await,
+        DutyKind::Respond => super::respond::act(svc, slug, &duty, action),
+        DutyKind::Maintain => super::maintain::act(svc, slug, &duty, action),
+        DutyKind::Tidy => super::tidy::act(app, svc, slug, &duty, action).await,
+        DutyKind::Operate => super::operate::act(&duty, action),
         DutyKind::Evolve => super::evolve::act(app, svc, slug, &duty, action),
         _ => Err(duty.settle_refusal().to_string()),
     }
+}
+
+/// Fix, Investigate or Clean up: each works on the duty's card
+/// ([`card_item`]). A fix starts in a worktree; an investigation is asked
+/// of a stronger agent. Clean up's `arg` says which cleanup.
+async fn work_on_card<R: Runtime>(
+    app: &AppHandle<R>,
+    svc: &DoppelService,
+    slug: &str,
+    duty: &Duty,
+    action: &str,
+    arg: Option<&str>,
+) -> Result<String, String> {
+    let names_branch = work::spec(duty.kind).is_some_and(|s| s.card_names_branch);
+    let default = if names_branch {
+        super::maintain::default_branch_of(app, slug).await
+    } else {
+        String::new()
+    };
+    let cleanup = arg
+        .and_then(|a| a.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let item = card_item(svc, slug, duty, &default, cleanup)?;
+    if action == ACTION_INVESTIGATE {
+        let (svc, handle, slug, kind) = (svc.clone(), app.clone(), slug.to_string(), duty.kind);
+        tauri::async_runtime::spawn(async move {
+            if let Err(skip) = svc
+                .research(&handle, &slug, Research::Item(item), true)
+                .await
+            {
+                debug!(
+                    ?skip,
+                    ?kind,
+                    "doppel: an investigation from a duty did not start"
+                );
+            }
+        });
+        return Ok("Asked a stronger agent to look into this.".to_string());
+    }
+    dispatch_fix(app, slug, &item, FixOrigin::User).await?;
+    Ok(if action == ACTION_CLEANUP {
+        "Started a cleanup in a worktree."
+    } else {
+        "Started a fix in a worktree."
+    }
+    .to_string())
+}
+
+/// The card a click (or a maintain step that asks for a fix) works on: the
+/// live one the duty already led to, else a new one its kind makes
+/// (`work::card_from`). The developer asked for it, so doppel's own cap on
+/// open cards does not stop it; a card made from outside text is marked
+/// so, and a fix of it never starts on its own. A duty with one card
+/// remembers it.
+pub(super) fn card_item(
+    svc: &DoppelService,
+    slug: &str,
+    duty: &Duty,
+    default_branch: &str,
+    cleanup: usize,
+) -> Result<String, String> {
+    let ledger = svc.ledger(slug);
+    let card = work::card_from(
+        duty,
+        &CardInput {
+            ledger: &ledger,
+            default_branch,
+            cleanup,
+        },
+    )?;
+    let key = card.sources.first().cloned().unwrap_or_default();
+    let existing = ledger
+        .items
+        .iter()
+        .find(|i| {
+            i.status.is_live()
+                && ((card.per_duty && duty.item_id.as_deref() == Some(i.id.as_str()))
+                    || i.sources.contains(&key))
+        })
+        .map(|i| i.id.clone());
+    let per_duty = card.per_duty;
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let limits = LedgerLimits {
+                max_open: usize::MAX,
+                outside_input: card.outside_input,
+                ..LedgerLimits::default()
+            };
+            let ops = DoppelOps {
+                ops: vec![DoppelOp {
+                    op: "add".to_string(),
+                    title: Some(card.title),
+                    why: Some(card.why),
+                    kind: Some("next".to_string()),
+                    evidence: Some(card.evidence),
+                    prompt: Some(card.prompt),
+                    watch: Some(card.watch.to_string()),
+                    sources: Some(card.sources),
+                    ..DoppelOp::default()
+                }],
+                ..DoppelOps::default()
+            };
+            let mut added = None;
+            svc.mutate(slug, |ledger, now| {
+                added = ledger
+                    .apply_ops(&ops, limits, now)
+                    .added_ids
+                    .first()
+                    .cloned();
+                added.is_some()
+            });
+            added.ok_or_else(|| "doppel could not make a card for this.".to_string())?
+        }
+    };
+    if per_duty {
+        let _ = svc.store().update_duty(slug, &duty.id, now_ms(), |d| {
+            let changed = d.item_id.as_deref() != Some(id.as_str());
+            d.item_id = Some(id.clone());
+            changed
+        });
+    }
+    Ok(id)
 }

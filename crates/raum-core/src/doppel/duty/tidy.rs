@@ -27,11 +27,12 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::work::{ASK_STEP, StepJob, clip, new_duty};
+use super::work::{ASK_STEP, Card, CardInput, StepJob, clip, new_duty};
 use super::{
     ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, NewDuty, Tell,
     one_line, path_ok,
 };
+use crate::doppel::WATCH_TIDY;
 use crate::doppel::logs::sha8;
 use crate::doppel::origin::Origin;
 use crate::doppel::secrets::redact_text;
@@ -883,24 +884,16 @@ pub fn card_source(files: &[String]) -> String {
     format!("tidy:{}", sha8(&files.join("\n")))
 }
 
-/// A cleanup card, as a ledger item takes it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CleanupCard {
-    pub title: String,
-    pub why: String,
-    /// The files it changes.
-    pub evidence: Vec<String>,
-    pub prompt: String,
-    /// [`card_source`] of its files.
-    pub sources: Vec<String>,
-}
-
-/// The card for proposal `index`. `None` for an index the pass does not
-/// have, or a proposal with no files.
-#[must_use]
-pub fn cleanup_card(duty: &Duty, index: usize) -> Option<CleanupCard> {
+/// The card for cleanup `input.cleanup`: the files it changes are where
+/// to look, and its key is [`card_source`] of them. None for an index the
+/// pass does not have, or a proposal with no files.
+pub(super) fn card(duty: &Duty, input: &CardInput) -> Result<Card, &'static str> {
     let d = TidyDetail::of(duty);
-    let p = d.proposals.get(index).filter(|p| !p.files.is_empty())?;
+    let p = d
+        .proposals
+        .get(input.cleanup)
+        .filter(|p| !p.files.is_empty())
+        .ok_or("That cleanup is no longer offered.")?;
     let what = if p.what.is_empty() {
         String::new()
     } else {
@@ -914,12 +907,14 @@ pub fn cleanup_card(duty: &Duty, index: usize) -> Option<CleanupCard> {
         p.title.trim_end_matches('.'),
         files.join("\n")
     );
-    Some(CleanupCard {
+    Ok(Card {
         title: p.title.clone(),
         why: "A tidy pass found this can go.".to_string(),
         evidence: p.files.clone(),
         prompt,
+        watch: WATCH_TIDY,
         sources: vec![card_source(&p.files)],
+        ..Card::default()
     })
 }
 

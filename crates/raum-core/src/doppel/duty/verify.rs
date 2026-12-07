@@ -381,7 +381,6 @@ fn new_duty(claim: &VerifyClaim, evidence: Evidence) -> NewDuty {
         next_actor,
         step: follow.to_string(),
         anchor: super::Anchor {
-            session: Some(claim.session.clone()),
             worktree: Some(claim.worktree.clone()),
             revision: claim.revision.clone(),
             check: Some(claim.check.clone()),

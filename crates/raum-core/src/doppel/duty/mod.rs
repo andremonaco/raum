@@ -301,22 +301,27 @@ impl Revision {
     }
 }
 
-/// What a duty is tied to. Which fields a kind uses is said on each.
+/// What a duty is tied to: what code reads to settle it. Which fields a
+/// kind uses is said on each; a work kind keeps its own state in `detail`.
+/// A row written before a field was removed still loads (the field is
+/// ignored).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Anchor {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// The path whose revision is read.
+    /// Verify, publish: the path whose revision is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+    /// Verify, publish, fix: the revision the work was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+    /// Fix: the pull request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
+    /// Fix: the merge commit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_sha: Option<String>,
-    /// Fix: the reports that must be gone. Condition: its key.
+    /// Fix: the reports that must be gone. Condition: its key. Maintain:
+    /// the update's pull request and alert.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
     /// Verify: the one check, as the session named it.

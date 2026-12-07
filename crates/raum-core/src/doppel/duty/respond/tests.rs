@@ -2,6 +2,7 @@ use serde_json::json;
 
 use super::*;
 use crate::doppel::duty::work::{self, Material, wants_step};
+use crate::doppel::model::Ledger;
 use crate::doppel::origin::Origin;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
@@ -633,10 +634,23 @@ fn the_fix_card_and_prompt_name_the_issue_as_a_report() {
         NOW,
     )
     .unwrap();
-    let (title, why, evidence) = card(&duty);
-    assert_eq!(title, "Fix #12: Crash on resize");
-    assert_eq!(why, "Resizing crashes the grid.");
-    assert_eq!(evidence, ["src/grid.rs:3"]);
+    let ledger = Ledger::default();
+    let input = CardInput {
+        ledger: &ledger,
+        default_branch: "",
+        cleanup: 0,
+    };
+    let card = work::card_from(&duty, &input).unwrap();
+    assert_eq!(card.title, "Fix #12: Crash on resize");
+    assert_eq!(card.why, "Resizing crashes the grid.");
+    assert_eq!(card.evidence, ["src/grid.rs:3"]);
+    assert_eq!(card.prompt, fix_prompt(&duty));
+    assert_eq!(
+        (card.watch, card.sources.as_slice()),
+        ("issues", [duty.subject.clone()].as_slice())
+    );
+    // Made from an issue: never fixed without a click.
+    assert!(card.per_duty && card.outside_input);
     assert_eq!(
         fix_prompt(&duty),
         "Fix GitHub issue #12 (https://github.com/acme/app/issues/12): Resizing crashes the \

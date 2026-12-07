@@ -2053,7 +2053,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   doppel owes (the record, the engine, failures, checks a session left
   open, fixes past their merge, investigations' decisions; `duty/work.rs`
   the five work kinds' one frame: each kind's description, one step
-  prompt, one answer shape and one apply);
+  prompt, one answer shape and one apply, one card a click works on);
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
@@ -2072,7 +2072,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   stands), `pick.rs` (the one picker for the whole app), `duties/` (what
   following a duty reads: CI runs, workflow files, pull requests,
   deployments, replies, issues, dependency updates; `duties/work.rs` the
-  paid steps: their gate, one at a time, their runs), `picture.rs` (what a
+  paid steps: their gate, one at a time, their runs, and the card Fix,
+  Investigate and Clean up work on), `picture.rs` (what a
   project's settings show of it: what is owed and where it stands),
   `understanding.rs` (posting the overview,
   answering the check question, the lookups), `mod.rs` (IPC).

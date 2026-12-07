@@ -537,7 +537,18 @@ fn a_cleanup_becomes_a_card_only_on_a_click() {
             ACTION_DROP
         ]
     );
-    let card = cleanup_card(&duty, 0).unwrap();
+    let ledger = crate::doppel::model::Ledger::default();
+    let cleanup = |duty: &Duty, cleanup: usize| {
+        let input = work::CardInput {
+            ledger: &ledger,
+            default_branch: "",
+            cleanup,
+        };
+        work::card_from(duty, &input)
+    };
+    let card = cleanup(&duty, 0).unwrap();
+    assert_eq!(card.watch, "tidy");
+    assert!(!card.per_duty, "a pass has one card per cleanup");
     assert_eq!(card.title, "Remove unused serde_yaml.");
     assert_eq!(card.evidence, ["crates/raum-core/Cargo.toml", "Cargo.lock"]);
     assert_eq!(
@@ -554,7 +565,7 @@ fn a_cleanup_becomes_a_card_only_on_a_click() {
          If something turns out to be used after all, leave it and say so in the pull request. \
          Run the project's checks before you commit."
     );
-    assert!(cleanup_card(&duty, 1).is_none());
+    assert_eq!(cleanup(&duty, 1), Err("That cleanup is no longer offered."));
     let shown = findings_text(&duty);
     assert!(shown.starts_with(
         "cleanup: Remove unused serde_yaml. (crates/raum-core/Cargo.toml, Cargo.lock)\n\
@@ -565,5 +576,5 @@ fn a_cleanup_becomes_a_card_only_on_a_click() {
     // An older pass's cleanup named findings, not files: no card.
     let mut old = duty.clone();
     old.detail = json!({ "proposals": [{ "title": "Old", "findings": ["ab12cd34"] }] });
-    assert!(cleanup_card(&old, 0).is_none());
+    assert!(cleanup(&old, 0).is_err());
 }

@@ -20,10 +20,11 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use super::work::{ASK_STEP, Choice, Decision, clip, new_duty};
+use super::work::{ASK_STEP, Card, CardInput, Choice, Decision, clip, new_duty};
 use super::{
     Actor, Duty, DutyKind, DutyState, Evidence, EvidenceSource, NewDuty, Tell, work_title,
 };
+use crate::doppel::WATCH_LOGS;
 use crate::doppel::knowledge::{
     Knowledge, LogProvider, LogTarget, MAX_LOG_TARGETS, Probe, ProbeStatus, log_target_label,
 };
@@ -1169,12 +1170,17 @@ pub(super) fn decided(duty: &mut Duty, decision: Decision, now_ms: u64) -> Vec<T
     vec![Tell::of(duty, reading_line(&what))]
 }
 
-/// The card ⋯ Investigate or Fix works on: title, why, evidence and
-/// prompt. The explanation is quoted as what the log lines suggest, never
-/// as a fact, and no sample is in it.
-#[must_use]
-pub fn card(duty: &Duty, label: &str) -> (String, String, Vec<String>, String) {
+/// The card ⋯ Investigate or Fix works on. The explanation is quoted as
+/// what the log lines suggest, never as a fact, and no sample is in it.
+pub(super) fn card(duty: &Duty, input: &CardInput) -> Result<Card, &'static str> {
     let d = OperateDetail::of(duty);
+    let label = input
+        .ledger
+        .knowledge
+        .log_targets
+        .iter()
+        .find(|t| t.id == d.target)
+        .map_or("the service", |t| t.label.as_str());
     let line = duty
         .evidence
         .iter()
@@ -1204,7 +1210,15 @@ pub fn card(duty: &Duty, label: &str) -> (String, String, Vec<String>, String) {
         .and_then(|e| e.place.clone())
         .into_iter()
         .collect();
-    (clip(&duty.title, 70), why, evidence, prompt)
+    Ok(Card {
+        title: clip(&duty.title, 70),
+        why,
+        evidence,
+        prompt,
+        watch: WATCH_LOGS,
+        per_duty: true,
+        ..Card::default()
+    })
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.

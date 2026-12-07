@@ -22,15 +22,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use super::work::{ACTION_FIX, ACTION_INVESTIGATE};
-use super::work::{ASK_STEP, Choice, Decision, PROPOSED_STEP, clip, new_duty, tell};
+use super::work::{
+    ASK_STEP, Card, CardInput, Choice, Decision, PROPOSED_STEP, clip, new_duty, tell,
+};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
     NewDuty, Tell, one_line, str_at, work_title,
 };
 use crate::config::Autonomy;
-use crate::doppel::WATCH_SECURITY_ALERTS;
 use crate::doppel::logs::LogDigest;
 use crate::doppel::secrets::redact_text;
+use crate::doppel::{WATCH_DEPENDABOT_PRS, WATCH_SECURITY_ALERTS};
 use crate::usage::time::parse_rfc3339_ms;
 
 /// A pull request that cannot be merged counts as conflicting once it is
@@ -478,7 +480,6 @@ pub fn opens_pr(pr: &UpdatePr, now_ms: u64) -> Option<NewDuty> {
     let mut detail = MaintainDetail::default();
     detail.take_pr(pr, now_ms);
     new.result = Some(reason.line().to_string());
-    new.anchor.pr = Some(pr.number);
     new.created_at_ms = Some(pr.created_ms).filter(|t| *t > 0);
     new.set_detail(&detail);
     Some(new)
@@ -502,7 +503,6 @@ pub fn opens_alert(alert: &AlertRow, pr: Option<&UpdatePr>, now_ms: u64) -> Opti
     detail.take_alert(alert);
     if let Some(pr) = pr {
         detail.take_pr(pr, now_ms);
-        new.anchor.pr = Some(pr.number);
     }
     new.anchor.keys = vec![alert_key(alert.number)];
     new.result = Some(alert_line(&detail));
@@ -651,7 +651,6 @@ pub fn advance(duty: &mut Duty, seen: &Seen<'_>, now_ms: u64) -> bool {
             || detail.checks != pr.checks;
         if changed {
             detail.take_pr(pr, now_ms);
-            duty.anchor.pr = Some(pr.number);
             let held = duty.step == STEP_HELD;
             match (detail.reason, pr.checks) {
                 (_, Checks::Pending) => set(
@@ -973,8 +972,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
 /// The fix prompt (plan 60 §3.2, exact for a pull request); `default` is
 /// the repository's default branch. `build_fix_prompt` adds the usual
 /// tail.
-#[must_use]
-pub fn fix_prompt(duty: &Duty, default: &str) -> String {
+fn fix_prompt(duty: &Duty, default: &str) -> String {
     let d = MaintainDetail::of(duty);
     let places = d.decision.map(|dec| dec.places).unwrap_or_default();
     match d.pr {
@@ -1041,10 +1039,16 @@ pub fn fix_prompt(duty: &Duty, default: &str) -> String {
 }
 
 /// The card a fix or an investigation of the update works on: its title,
-/// why and where to look.
-#[must_use]
-pub fn card(duty: &Duty) -> (String, String, Vec<String>) {
+/// why and where to look; its fix opens a pull request against
+/// `input.default_branch`. It stands for the update and its alert.
+pub(super) fn card(duty: &Duty, input: &CardInput) -> Result<Card, &'static str> {
     let d = MaintainDetail::of(duty);
+    let prompt = fix_prompt(duty, input.default_branch);
+    let watch = if d.pr.is_some() {
+        WATCH_DEPENDABOT_PRS
+    } else {
+        WATCH_SECURITY_ALERTS
+    };
     let title = if d.package.is_empty() {
         format!("Make {} pass", work_title(duty))
     } else if d.to.is_empty() {
@@ -1062,10 +1066,18 @@ pub fn card(duty: &Duty) -> (String, String, Vec<String>) {
     if evidence.is_empty() && !d.url.is_empty() {
         evidence.push(d.url);
     }
-    if evidence.is_empty() {
-        evidence.push(duty.subject.clone());
-    }
-    (clip(&title, 100), why, evidence)
+    let mut sources = vec![duty.subject.clone()];
+    sources.extend(duty.anchor.keys.iter().cloned());
+    Ok(Card {
+        title: clip(&title, 100),
+        why,
+        evidence,
+        prompt,
+        watch,
+        sources,
+        per_duty: true,
+        ..Card::default()
+    })
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.

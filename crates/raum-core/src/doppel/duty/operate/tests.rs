@@ -564,11 +564,20 @@ fn the_explain_answer_is_outside_derived_and_never_starts_work() {
     let explained = detail.explained.unwrap();
     assert_eq!(explained.place.as_deref(), Some("src/api/user.ts"));
     // The card made on a click quotes it as unverified, outside text.
-    let (_, why, evidence, prompt) = card(&duty, "fly app web");
-    assert!(why.contains("written outside the project"));
-    assert!(prompt.contains("unverified"));
-    assert_eq!(evidence, ["src/api/user.ts"]);
-    assert!(!prompt.contains("cannot read"), "no sample on a card");
+    let mut ledger = crate::doppel::model::Ledger::default();
+    ledger.knowledge.log_targets.push(t.clone());
+    let input = work::CardInput {
+        ledger: &ledger,
+        default_branch: "",
+        cleanup: 0,
+    };
+    let card = work::card_from(&duty, &input).unwrap();
+    assert!(card.why.contains("written outside the project"));
+    assert!(card.prompt.contains("unverified"));
+    assert!(card.prompt.contains(&format!("The service ({})", t.label)));
+    assert_eq!(card.evidence, ["src/api/user.ts"]);
+    assert!(!card.prompt.contains("cannot read"), "no sample on a card");
+    assert!(card.outside_input, "never fixed without a click");
 
     // A place that is not the group's own is dropped; a kind doppel does
     // not know is refused; `client` says nothing.

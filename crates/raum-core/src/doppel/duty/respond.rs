@@ -16,11 +16,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use super::work::{ACTION_FIX, ACTION_INVESTIGATE};
-use super::work::{ASK_STEP, Choice, Decision, clip, new_duty, tell};
+use super::work::{ASK_STEP, Card, CardInput, Choice, Decision, clip, new_duty, tell};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
     NewDuty, Tell, age, one_line, str_at, work_title,
 };
+use crate::doppel::WATCH_ISSUES;
 use crate::doppel::secrets::{is_secret_path, redact_text};
 use crate::usage::time::parse_rfc3339_ms;
 
@@ -817,8 +818,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
 
 /// The prompt of a fix started from the issue: the issue, where to start,
 /// and that the issue's text is a report.
-#[must_use]
-pub fn fix_prompt(duty: &Duty) -> String {
+fn fix_prompt(duty: &Duty) -> String {
     let detail = RespondDetail::of(duty);
     let decision = detail.decision.unwrap_or_default();
     let summary = if decision.summary.is_empty() {
@@ -840,11 +840,11 @@ pub fn fix_prompt(duty: &Duty) -> String {
     )
 }
 
-/// The card a click on Fix or Investigate works on: its title, why, where
-/// to start and the source it stands for (`issue:N`).
-#[must_use]
-pub fn card(duty: &Duty) -> (String, String, Vec<String>) {
+/// The card a click on Fix or Investigate works on: where to start is the
+/// confirmed places, else the issue itself.
+pub(super) fn card(duty: &Duty, _: &CardInput) -> Result<Card, &'static str> {
     let detail = RespondDetail::of(duty);
+    let prompt = fix_prompt(duty);
     let decision = detail.decision.unwrap_or_default();
     let title = clip(
         &format!(
@@ -862,7 +862,19 @@ pub fn card(duty: &Duty) -> (String, String, Vec<String>) {
     } else {
         decision.summary
     };
-    (title, why, decision.places)
+    let mut evidence = decision.places;
+    if evidence.is_empty() && !detail.url.is_empty() {
+        evidence.push(detail.url);
+    }
+    Ok(Card {
+        title,
+        why,
+        evidence,
+        prompt,
+        watch: WATCH_ISSUES,
+        per_duty: true,
+        ..Card::default()
+    })
 }
 
 #[cfg(test)]

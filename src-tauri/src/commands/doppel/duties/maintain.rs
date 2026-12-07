@@ -14,25 +14,22 @@ use std::time::Duration;
 
 use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::maintain::{
-    self, ACTION_FIX, ACTION_HOLD, ACTION_INVESTIGATE, AlertRow, Checks, ClosedPr, MaintainDetail,
-    Seen, UpdateMaterial, UpdatePr,
+    self, ACTION_HOLD, AlertRow, Checks, ClosedPr, MaintainDetail, Seen, UpdateMaterial, UpdatePr,
 };
 use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::logs::{self, LogDigest, LogFormat};
 use raum_core::doppel::{
-    DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, LedgerLimits, WATCH_DEPENDABOT_PRS,
-    WATCH_SECURITY_ALERTS, is_secret_path, redact_text,
+    Duty, DutyFilter, DutyKind, WATCH_DEPENDABOT_PRS, WATCH_SECURITY_ALERTS, is_secret_path,
+    redact_text,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, warn};
 
-use super::super::dispatch::{
-    FixOrigin, auto_fix_refusal, dispatch_fix, isolated_worker_installed,
-};
-use super::super::service::{DoppelService, Research, file_lines, now_ms, usage_excerpts};
+use super::super::dispatch::{auto_fix_refusal, isolated_worker_installed};
+use super::super::service::{DoppelService, file_lines, now_ms, usage_excerpts};
 use super::super::watch::{DependabotPr, WatchReport, failing_checks, gh_json, run_bounded_raw};
 use super::work::StepEnv;
 use crate::commands::github::gh;
@@ -325,7 +322,7 @@ pub(super) fn after_fix_answer<E: StepEnv>(
         Material::Update(m) if !m.default_branch.is_empty() => m.default_branch.clone(),
         _ => DEFAULT_BRANCH.to_string(),
     };
-    let id = match card(svc, slug, duty, &default) {
+    let id = match super::work::card_item(svc, slug, duty, &default, 0) {
         Ok(id) => id,
         Err(why) => {
             debug!(project = slug, why, "doppel: no card for an update's fix");
@@ -363,10 +360,19 @@ pub(super) fn root_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> Option<Path
     store.read_project(slug).ok().flatten().map(|p| p.root_path)
 }
 
-/// A click on one of a maintain duty's own ⋯ entries. Returns the sentence
-/// the hint line shows.
-pub(super) async fn act<R: Runtime>(
-    app: &AppHandle<R>,
+/// The project's default branch on GitHub, or words for it: what an
+/// update's fix opens its pull request against.
+pub(super) async fn default_branch_of<R: Runtime>(app: &AppHandle<R>, slug: &str) -> String {
+    match root_of(app, slug) {
+        Some(root) => default_branch(&root).await,
+        None => DEFAULT_BRANCH.to_string(),
+    }
+}
+
+/// A click on one of a maintain duty's own ⋯ entries other than
+/// Investigate and Fix (`work::act`). Returns the sentence the hint line
+/// shows.
+pub(super) fn act(
     svc: &DoppelService,
     slug: &str,
     duty: &Duty,
@@ -382,100 +388,8 @@ pub(super) async fn act<R: Runtime>(
                 .map_err(|e| e.to_string())?;
             Ok("On hold. doppel brings it up again when the update changes.".to_string())
         }
-        ACTION_FIX | ACTION_INVESTIGATE => {
-            let default = match root_of(app, slug) {
-                Some(root) => default_branch(&root).await,
-                None => DEFAULT_BRANCH.to_string(),
-            };
-            let item = card(svc, slug, duty, &default)?;
-            if action == ACTION_FIX {
-                dispatch_fix(app, slug, &item, FixOrigin::User).await?;
-                return Ok("Started a fix in a worktree.".to_string());
-            }
-            let (svc, handle, slug) = (svc.clone(), app.clone(), slug.to_string());
-            tauri::async_runtime::spawn(async move {
-                if let Err(skip) = svc
-                    .research(&handle, &slug, Research::Item(item), true)
-                    .await
-                {
-                    debug!(?skip, "doppel: investigation of an update did not start");
-                }
-            });
-            Ok("Asked a stronger agent to look into this.".to_string())
-        }
         _ => Err(duty.settle_refusal().to_string()),
     }
-}
-
-/// The card a fix or an investigation of the update works on: the one it
-/// already led to, else a new one. The duty remembers it.
-pub(super) fn card(
-    svc: &DoppelService,
-    slug: &str,
-    duty: &Duty,
-    default_branch: &str,
-) -> Result<String, String> {
-    let detail = MaintainDetail::of(duty);
-    let ledger = svc.ledger(slug);
-    let existing = ledger
-        .items
-        .iter()
-        .find(|i| {
-            i.status.is_live()
-                && (duty.item_id.as_deref() == Some(i.id.as_str())
-                    || i.sources.contains(&duty.subject))
-        })
-        .map(|i| i.id.clone());
-    let id = match existing {
-        Some(id) => id,
-        None => {
-            let (title, why, evidence) = maintain::card(duty);
-            let mut sources = vec![duty.subject.clone()];
-            sources.extend(duty.anchor.keys.iter().cloned());
-            let op = DoppelOp {
-                op: "add".to_string(),
-                title: Some(title),
-                why: Some(why),
-                kind: Some("next".to_string()),
-                evidence: Some(evidence),
-                prompt: Some(maintain::fix_prompt(duty, default_branch)),
-                watch: Some(
-                    if detail.pr.is_some() {
-                        WATCH_DEPENDABOT_PRS
-                    } else {
-                        WATCH_SECURITY_ALERTS
-                    }
-                    .to_string(),
-                ),
-                sources: Some(sources),
-                ..DoppelOp::default()
-            };
-            let mut added = None;
-            svc.mutate(slug, |ledger, now| {
-                let limits = LedgerLimits {
-                    max_open: usize::MAX,
-                    ..LedgerLimits::default()
-                };
-                let ops = DoppelOps {
-                    ops: vec![op],
-                    ..DoppelOps::default()
-                };
-                added = ledger
-                    .apply_ops(&ops, limits, now)
-                    .added_ids
-                    .first()
-                    .cloned();
-                added.is_some()
-            });
-            added.ok_or_else(|| "doppel could not make a card for this.".to_string())?
-        }
-    };
-    let _ = svc.store().update_duty(slug, &duty.id, now_ms(), |d| {
-        let changed = d.item_id.as_deref() != Some(id.as_str());
-        d.item_id = Some(id.clone());
-        changed
-    });
-    Ok(id)
 }
 
 #[cfg(test)]

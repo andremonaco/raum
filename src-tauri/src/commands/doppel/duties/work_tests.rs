@@ -584,7 +584,7 @@ fn a_card_from_an_issue_never_starts_a_fix_by_itself() {
     let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 Crash on resize");
     tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &respond.id, None)).unwrap();
     let duty = fx.duty("a", &respond.id);
-    let id = super::respond::card(&fx.svc, "a", &duty).unwrap();
+    let id = super::work::card_item(&fx.svc, "a", &duty, "", 0).unwrap();
     let ledger = fx.svc.ledger("a");
     let item = ledger.items.iter().find(|i| i.id == id).unwrap();
     assert!(item.outside_input);
@@ -610,7 +610,7 @@ fn a_card_from_an_issue_never_starts_a_fix_by_itself() {
         fx.duty("a", &respond.id).item_id.as_deref(),
         Some(id.as_str())
     );
-    let again = super::respond::card(&fx.svc, "a", &fx.duty("a", &respond.id)).unwrap();
+    let again = super::work::card_item(&fx.svc, "a", &fx.duty("a", &respond.id), "", 0).unwrap();
     assert_eq!(again, id);
     assert_eq!(fx.svc.ledger("a").items.len(), 1);
 }

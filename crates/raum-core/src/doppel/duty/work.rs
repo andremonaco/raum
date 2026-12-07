@@ -19,8 +19,9 @@
 //! entries) plus its own opener and closer in its module. Around them one
 //! frame: the gate, the candidates the picker ranks, one step prompt
 //! ([`job`]: [`this_run`], the task, what code read, the choices), one
-//! answer shape ([`Decision`]) taken by one apply ([`apply_answer`]), and
-//! which journal fact a duty already follows ([`covers`]). A tidy pass and an exploration keep their
+//! answer shape ([`Decision`]) taken by one apply ([`apply_answer`]), one
+//! card a click works on ([`card_from`]), and which journal fact a duty
+//! already follows ([`covers`]). A tidy pass and an exploration keep their
 //! own answers (lists of cleanups or findings, an exploration's question):
 //! they are not one decision.
 
@@ -38,7 +39,7 @@ use super::{
 };
 use crate::doppel::effects::VerdictKind;
 use crate::doppel::headless::HeadlessMode;
-use crate::doppel::model::WorkKind;
+use crate::doppel::model::{Ledger, WorkKind};
 use crate::doppel::origin::Origin;
 use crate::doppel::prompt::identity;
 use crate::doppel::secrets::redact_text;
@@ -196,6 +197,12 @@ pub struct KindSpec {
     pub reason: fn(&Duty, u64) -> (String, String),
     /// The ⋯ entries of a live duty of the kind, in the order they show.
     pub actions: fn(&Duty) -> Vec<&'static str>,
+    /// The card its Fix, Investigate or Clean up works on, or why there is
+    /// none.
+    pub card: fn(&Duty, &CardInput) -> Result<Card, &'static str>,
+    /// Its card's fix prompt names the repository's default branch, which
+    /// a click asks GitHub for first.
+    pub card_names_branch: bool,
 }
 
 /// The five kinds (plan 60 §3.0).
@@ -214,6 +221,8 @@ pub const KINDS: &[KindSpec] = &[
         summary: respond::SUMMARY,
         reason: respond::reason,
         actions: respond::actions,
+        card: respond::card,
+        card_names_branch: false,
     },
     KindSpec {
         kind: DutyKind::Maintain,
@@ -229,6 +238,8 @@ pub const KINDS: &[KindSpec] = &[
         summary: maintain::SUMMARY,
         reason: maintain::reason,
         actions: maintain::actions,
+        card: maintain::card,
+        card_names_branch: true,
     },
     KindSpec {
         kind: DutyKind::Tidy,
@@ -244,6 +255,8 @@ pub const KINDS: &[KindSpec] = &[
         summary: "",
         reason: tidy::reason,
         actions: tidy::actions,
+        card: tidy::card,
+        card_names_branch: false,
     },
     KindSpec {
         kind: DutyKind::Evolve,
@@ -259,6 +272,8 @@ pub const KINDS: &[KindSpec] = &[
         summary: "",
         reason: evolve::reason,
         actions: evolve::actions,
+        card: no_card,
+        card_names_branch: false,
     },
     KindSpec {
         kind: DutyKind::Operate,
@@ -274,6 +289,8 @@ pub const KINDS: &[KindSpec] = &[
         summary: operate::SUMMARY,
         reason: operate::reason,
         actions: operate::actions,
+        card: operate::card,
+        card_names_branch: false,
     },
 ];
 
@@ -281,6 +298,65 @@ pub const KINDS: &[KindSpec] = &[
 #[must_use]
 pub fn spec(kind: DutyKind) -> Option<&'static KindSpec> {
     KINDS.iter().find(|s| s.kind == kind)
+}
+
+/// What a click gives a kind to make its card from, beyond the duty.
+#[derive(Debug, Clone, Copy)]
+pub struct CardInput<'a> {
+    /// The project's ledger: what its log targets are called.
+    pub ledger: &'a Ledger,
+    /// The branch a fix opens its pull request against.
+    pub default_branch: &'a str,
+    /// Which of a tidy pass's cleanups.
+    pub cleanup: usize,
+}
+
+/// The card a click on Fix, Investigate or Clean up works on, as a ledger
+/// item takes it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Card {
+    pub title: String,
+    pub why: String,
+    /// Where to look: the places code confirmed, else what the duty
+    /// follows.
+    pub evidence: Vec<String>,
+    pub prompt: String,
+    /// The watch it belongs to.
+    pub watch: &'static str,
+    /// The first is its key: a second click finds the card the first made.
+    pub sources: Vec<String>,
+    /// Its step read text written outside the project: doppel never
+    /// starts a fix of it on its own.
+    pub outside_input: bool,
+    /// The duty has at most one card and remembers it (`item_id`); a tidy
+    /// pass has one per cleanup.
+    pub per_duty: bool,
+}
+
+/// The card a click works on, made from the duty by its kind. A card of a
+/// kind whose step reads outside text is outside input, whatever the kind
+/// put in it.
+///
+/// # Errors
+/// Why there is none: the cleanup is no longer offered, or the kind has no
+/// card.
+pub fn card_from(duty: &Duty, input: &CardInput) -> Result<Card, &'static str> {
+    let spec = spec(duty.kind).ok_or(NO_CARD)?;
+    let mut card = (spec.card)(duty, input)?;
+    if card.evidence.is_empty() {
+        card.evidence.push(duty.subject.clone());
+    }
+    if card.sources.is_empty() {
+        card.sources.push(duty.subject.clone());
+    }
+    card.outside_input = spec.outside_text;
+    Ok(card)
+}
+
+const NO_CARD: &str = "There is nothing to work on here.";
+
+fn no_card(_: &Duty, _: &CardInput) -> Result<Card, &'static str> {
+    Err(NO_CARD)
 }
 
 /// The kind of work selection weighs a kind's step as.

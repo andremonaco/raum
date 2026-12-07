@@ -3,6 +3,7 @@ use serde_json::json;
 use super::*;
 use crate::doppel::duty::work::{self, Material, wants_step};
 use crate::doppel::logs::SigCount;
+use crate::doppel::model::Ledger;
 use crate::doppel::origin::Origin;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
@@ -573,10 +574,21 @@ fn a_red_major_bump_goes_to_one_duty_one_line_and_a_fix_on_its_branch() {
          this worktree, make the project build and pass its checks on the new version, commit, \
          and open a pull request against main that supersedes #31 (say so in its description)."
     );
-    let (title, why, evidence) = card(&duty);
-    assert_eq!(title, "Update serde to 2.0.0");
-    assert_eq!(why, "The code needs changes for 2.0.");
-    assert_eq!(evidence, ["src/config.rs:40"]);
+    let ledger = Ledger::default();
+    let input = CardInput {
+        ledger: &ledger,
+        default_branch: "main",
+        cleanup: 0,
+    };
+    let card = work::card_from(&duty, &input).unwrap();
+    assert_eq!(card.title, "Update serde to 2.0.0");
+    assert_eq!(card.why, "The code needs changes for 2.0.");
+    assert_eq!(card.evidence, ["src/config.rs:40"]);
+    assert_eq!(card.prompt, fix_prompt(&duty, "main"));
+    assert_eq!(card.watch, "dependabot_prs");
+    assert_eq!(card.sources[0], duty.subject);
+    // Its step read only what code counted: a fix may start on its own.
+    assert!(card.per_duty && !card.outside_input);
     assert_eq!(
         duty.actions(),
         [
