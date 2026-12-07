@@ -448,17 +448,6 @@ pub fn wanted_checks(ledger: &Ledger) -> Vec<CheckItem> {
         });
         room -= 1;
     }
-    for probe in ledger.knowledge.unconvertible_probes() {
-        let (label, note) = crate::doppel::duty::operate::unconvertible_item(probe);
-        items.push(CheckItem {
-            key: probe.id.clone(),
-            kind: CheckKind::Errors,
-            label,
-            command: probe.command.clone(),
-            note: Some(note),
-            ..CheckItem::default()
-        });
-    }
     items.dedup_by(|a, b| a.command == b.command);
     items
 }

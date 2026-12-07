@@ -555,7 +555,17 @@ impl Situation {
                     day(service.at_ms)
                 ));
             } else {
-                lines.push(format!("Runs at: somewhere the developer named{says}"));
+                // Where it runs is the project model's to say, once: here
+                // only the developer's word on whether people use it.
+                let word = if matches!(service.support, Support::Declined { .. }) {
+                    "nobody uses it yet"
+                } else {
+                    "people use it"
+                };
+                lines.push(format!(
+                    "In use: {word} (the developer said so on {})",
+                    day(service.at_ms)
+                ));
             }
         }
         for promise in self

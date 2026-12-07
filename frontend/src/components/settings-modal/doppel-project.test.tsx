@@ -395,22 +395,20 @@ describe("<DoppelProjectKnowledge> setup", () => {
               status: "allowed",
               lastRunMs: 9,
               lastExit: 0,
-              paused: "reads log lines; waiting to become a log target",
+              paused: "reads log lines, so it no longer runs",
             }),
             probe({
               id: "l2l2l2",
               command: "journalctl -u web",
               purpose: "journal",
-              paused: "reads log lines; waiting to become a log target",
+              paused: "reads log lines, so it no longer runs",
             }),
           ],
         },
       }),
     );
     const probes = screen.getAllByTestId("doppel-probe");
-    expect(probes[0]!.textContent).toContain(
-      "paused: reads log lines; waiting to become a log target",
-    );
+    expect(probes[0]!.textContent).toContain("paused: reads log lines, so it no longer runs");
     expect(probes[0]!.textContent).not.toContain("last run fine");
     expect(probes[1]!.textContent).not.toContain("waiting for your answer");
     expect(screen.queryByLabelText("Allow health check: journalctl -u web")).toBeNull();
@@ -773,14 +771,13 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
     expect(within(panel).queryAllByRole("checkbox")).toEqual([]);
   });
 
-  it("sits above what else it noted, which keeps only facts outside the model", async () => {
+  it("sits above what else it knows, which the backend keeps outside the model", async () => {
     withModel(
       understanding(),
       view({
         knowledge: {
           lastStudyMs: 5,
           facts: [
-            { id: "f1f1f1", topic: "deploy", text: "Runs on Fly.io", atMs: 1 },
             { id: "f2f2f2", topic: "state", text: "Halfway through the v2 importer", atMs: 2 },
             {
               id: "f3f3f3",
@@ -798,7 +795,7 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
     const el = screen.getByTestId("doppel-project-section");
     expect([...el.querySelectorAll("h3")].map((h) => h.textContent)).toEqual([
       "How doppel understands this project",
-      "Recent work it noted",
+      "What it knows about this project",
       "What it has learned about you",
     ]);
     // What the developer added stays, whatever its topic.

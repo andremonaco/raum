@@ -99,10 +99,10 @@ impl Ledger {
     /// How often doppel checks the project. `Active` while it is being
     /// worked on; else `Production` when something runs for others
     /// ([`super::situation::Situation::operated`]), a health check is
-    /// allowed, or doppel learned a deployment fact it may trust (one read
-    /// in outside text does not count: anyone can write one); else `Quiet`.
-    /// A learned fact sets only the cadence, never a commitment, a weight
-    /// or a rung.
+    /// allowed, or the project model says it runs somewhere (one read in
+    /// outside text does not count: anyone can write one); else `Quiet`.
+    /// The model sets only the cadence, never a commitment, a weight or a
+    /// rung.
     pub fn tempo(&self, now_ms: u64) -> Tempo {
         if matches!(self.work_state(now_ms), WorkState::Active { .. }) {
             Tempo::Active
@@ -116,24 +116,14 @@ impl Ledger {
         }
     }
 
-    /// The project's own files (never outside text) say it runs somewhere.
-    /// Once doppel has shown its overview of the project, that is the
-    /// project model's word ([`super::understanding::Understanding::says_deployed`]:
-    /// a verified target); before it, a deployment, URL, environment or
-    /// service fact doppel learned. It sets the cadence and may prompt the
-    /// owner's question whether the project is live; it is never a
-    /// commitment.
+    /// The project's own files (never outside text) or the developer say
+    /// it runs somewhere: the project model's word
+    /// ([`super::understanding::Understanding::says_deployed`]: a verified
+    /// target), also before its overview. It sets the cadence and may
+    /// prompt the owner's question whether the project is live; it is never
+    /// a commitment.
     pub fn files_say_deployed(&self) -> bool {
-        if self.understanding.ready() {
-            return self.understanding.says_deployed();
-        }
-        self.knowledge.facts.iter().any(|f| {
-            f.origin.vouched()
-                && matches!(
-                    f.topic.as_str(),
-                    "deploy" | "url" | "environment" | "service"
-                )
-        })
+        self.understanding.says_deployed()
     }
 }
 
@@ -325,8 +315,8 @@ mod tests {
     }
 
     #[test]
-    fn tempo_reads_the_model_after_the_overview_and_facts_before() {
-        // Before the overview a deploy fact sets the cadence.
+    fn tempo_reads_the_project_model() {
+        // A deploy fact is not where it runs: the model is.
         let mut l = worked(&[(200, 3)]);
         l.knowledge
             .learn(
@@ -337,21 +327,14 @@ mod tests {
                 T0,
             )
             .unwrap();
-        assert_eq!(l.tempo(T0), Tempo::Production);
-        // After it only the model counts: no target, quiet.
-        l.understanding.overview.shown_ms = T0 - DAY_MS;
         assert_eq!(l.tempo(T0), Tempo::Quiet);
+        // A verified target counts, before the overview too.
         l.understanding
             .add(fly_target(), Origin::ModelFromProject, T0)
             .unwrap();
         assert_eq!(l.tempo(T0), Tempo::Production);
-        // A target in a model not shown yet is not read.
-        let mut reading = worked(&[(200, 3)]);
-        reading
-            .understanding
-            .add(fly_target(), Origin::ModelFromProject, T0)
-            .unwrap();
-        assert_eq!(reading.tempo(T0), Tempo::Quiet);
+        l.understanding.overview.shown_ms = T0 - DAY_MS;
+        assert_eq!(l.tempo(T0), Tempo::Production);
     }
 
     #[test]
@@ -399,11 +382,9 @@ mod tests {
             ..KnownFact::default()
         });
         assert_eq!(l.tempo(T0), Tempo::Quiet, "a mere note is not a deployment");
-        l.knowledge.facts.push(KnownFact {
-            topic: "deploy".into(),
-            origin: Origin::ModelFromProject,
-            ..KnownFact::default()
-        });
+        l.understanding
+            .add(fly_target(), Origin::ModelFromProject, T0)
+            .unwrap();
         assert_eq!(l.tempo(T0), Tempo::Production);
 
         let mut probed = Ledger::default();
@@ -417,18 +398,13 @@ mod tests {
     }
 
     #[test]
-    fn a_deploy_fact_from_outside_text_keeps_a_quiet_project_quiet() {
+    fn where_it_runs_from_outside_text_keeps_a_quiet_project_quiet() {
         let mut l = worked(&[(200, 3)]);
-        let id = l.knowledge.learn(
-            "f1".into(),
-            "deploy",
-            "Deployed to Fly.io as shop-web",
-            Origin::ModelFromOutsideText,
-            T0,
-        );
-        assert!(id.is_some());
+        l.understanding
+            .add(fly_target(), Origin::ModelFromOutsideText, T0)
+            .unwrap();
         assert_eq!(l.tempo(T0), Tempo::Quiet);
-        // The scout's `know` op is stored the same way.
+        // A scout's `know` about where it runs is not taken at all.
         let ops = DoppelOps {
             ops: vec![DoppelOp {
                 op: "know".into(),
@@ -442,54 +418,31 @@ mod tests {
             outside_input: true,
             ..LedgerLimits::default()
         };
-        assert_eq!(l.apply_ops(&ops, limits, T0).knowledge, 1);
+        assert_eq!(l.apply_ops(&ops, limits, T0).knowledge, 0);
         assert_eq!(l.tempo(T0), Tempo::Quiet);
     }
 
     #[test]
-    fn a_deploy_fact_from_the_project_means_production() {
+    fn a_target_from_the_project_means_production() {
         for origin in [
             Origin::ModelFromProject,
             Origin::ObservedByCode,
             Origin::DeveloperTyped,
         ] {
             let mut l = worked(&[(200, 3)]);
-            l.knowledge
-                .learn("f1".into(), "deploy", "Deployed to Fly.io", origin, T0);
+            l.understanding.add(fly_target(), origin, T0).unwrap();
             assert_eq!(l.tempo(T0), Tempo::Production, "{origin:?}");
         }
-        // One stored before origins were recorded may come from outside
-        // text (a look could read issues then): it counts once the project
-        // says it again, as the next study does.
+        // One nobody recorded the origin of counts once the project says it
+        // again, as the next study does.
         let mut l = worked(&[(200, 3)]);
-        l.knowledge.learn(
-            "f1".into(),
-            "deploy",
-            "Deployed to Fly.io",
-            Origin::Unknown,
-            T0,
-        );
+        l.understanding
+            .add(fly_target(), Origin::Unknown, T0)
+            .unwrap();
         assert_eq!(l.tempo(T0), Tempo::Quiet);
-        l.knowledge.learn(
-            "f2".into(),
-            "deploy",
-            "Deployed to Fly.io",
-            Origin::ModelFromProject,
-            T0,
-        );
-        assert_eq!(l.tempo(T0), Tempo::Production);
-        // The same fact said again by the project lifts one read outside.
-        let mut l = worked(&[(200, 3)]);
-        let outside = Origin::ModelFromOutsideText;
-        l.knowledge
-            .learn("f1".into(), "deploy", "On Fly.io", outside, T0);
-        l.knowledge.learn(
-            "f2".into(),
-            "deploy",
-            "On Fly.io",
-            Origin::ModelFromProject,
-            T0,
-        );
+        l.understanding
+            .add(fly_target(), Origin::ModelFromProject, T0)
+            .unwrap();
         assert_eq!(l.tempo(T0), Tempo::Production);
     }
 
@@ -547,16 +500,12 @@ mod tests {
     }
 
     #[test]
-    fn knowledge_fact_sets_cadence_only() {
+    fn where_it_runs_sets_cadence_only() {
         let plain = worked(&[(200, 3)]);
         let mut l = plain.clone();
-        l.knowledge.learn(
-            "f1".into(),
-            "deploy",
-            "Deployed to Fly.io as shop-web",
-            Origin::ModelFromProject,
-            T0,
-        );
+        l.understanding
+            .add(fly_target(), Origin::ModelFromProject, T0)
+            .unwrap();
         assert_eq!(l.tempo(T0), Tempo::Production);
         assert!(!l.situation.operated(T0));
         assert!(l.situation.commitments.is_empty());

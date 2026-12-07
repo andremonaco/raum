@@ -5688,43 +5688,23 @@ impl DoppelService {
     /// The probes this heartbeat runs. First every probe that reads log
     /// lines is paused, and doppel says once for each allowed one that it
     /// stopped running it: log lines carry text anyone can write, and a
-    /// probe's output goes into a look as it is.
+    /// probe's output goes into a look as it is. It stays paused; counting
+    /// its errors instead is asked in a later check question.
     fn probes_to_run(&self, slug: &str) -> Vec<Probe> {
-        use raum_core::doppel::knowledge::{Converted, log_read_paused_line, log_read_target_line};
+        use raum_core::doppel::knowledge::log_read_paused_line;
         let mut stopped = Vec::new();
-        let mut converted = Vec::new();
-        self.mutate(slug, |ledger, now| {
+        self.mutate(slug, |ledger, _| {
             stopped = ledger.knowledge.pause_log_reads();
-            // A paused log read becomes a log target: allowed when the
-            // template reproduces it exactly, else a proposal for the next
-            // check question (plan 60 §3.5).
-            converted = ledger.knowledge.convert_paused_probes(now);
-            !stopped.is_empty() || !converted.is_empty()
+            !stopped.is_empty()
         });
         for command in &stopped {
             info!(project = slug, probe = %command, "doppel: paused a probe that reads logs");
-            let exactly = converted
-                .iter()
-                .any(|c| matches!(c, Converted::Exactly { command: c, .. } if c == command));
-            if !exactly {
-                self.post(
-                    slug,
-                    ThreadRole::Event,
-                    &log_read_paused_line(command),
-                    None,
-                );
-            }
-        }
-        for c in &converted {
-            if let Converted::Exactly { command, .. } = c {
-                info!(project = slug, probe = %command, "doppel: a log read became a log target");
-                self.post(
-                    slug,
-                    ThreadRole::Event,
-                    &log_read_target_line(command),
-                    None,
-                );
-            }
+            self.post(
+                slug,
+                ThreadRole::Event,
+                &log_read_paused_line(command),
+                None,
+            );
         }
         self.ledger(slug)
             .knowledge

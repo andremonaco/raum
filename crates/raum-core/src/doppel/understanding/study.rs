@@ -14,8 +14,6 @@
 //!   material changed (those are studied again), and which entries only old
 //!   chats say. After a files pass, `reverify` checks the cites into files
 //!   that changed against what the pass was shown (review 3 F2).
-//! - [`Ledger::retire_model_topics`]: at the overview, the facts the model
-//!   now holds leave the knowledge (the developer's become entries).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -533,21 +531,6 @@ fn said_only_in_old_chats(e: &Entry, now: u64) -> bool {
         && newest.is_some_and(|at| now.saturating_sub(at) > CHAT_ONLY_KEPT_MS)
 }
 
-/// The slot a fact of a model topic belongs in, for the developer's own
-/// facts when the model takes those topics over.
-fn slot_of_topic(topic: &str) -> Option<&'static Slot> {
-    parse_slot(match topic {
-        "purpose" => "product.what",
-        "stack" => "stack.languages",
-        "convention" => "workflow.conventions",
-        "command" => "build.build",
-        "deploy" | "service" => "deploy.targets",
-        "url" | "environment" => "deploy.environments",
-        "variable" => "security.secrets",
-        _ => return None,
-    })
-}
-
 impl Ledger {
     /// Fold one study pass's answer in (plan 25 §3.7): its ops as
     /// [`apply_study_ops`] takes them, then on a files pass the cites into
@@ -574,44 +557,6 @@ impl Ledger {
             self.understanding.record_material(survey, scope.stages);
         }
         report
-    }
-
-    /// When the overview is shown (plan 25 §3.7, "Legacy facts"): facts a
-    /// model wrote about what the project is and how it runs are removed,
-    /// the model holds them now; the developer's own become entries, their
-    /// origin kept, read as "you added it". Recent work and state stay.
-    /// Returns how many facts left the knowledge.
-    pub fn retire_model_topics(&mut self, now: u64) -> usize {
-        let before = self.knowledge.facts.len();
-        let facts = std::mem::take(&mut self.knowledge.facts);
-        for fact in facts {
-            if !is_model_topic(&fact.topic) {
-                self.knowledge.facts.push(fact);
-                continue;
-            }
-            if !fact.origin.is_developers() {
-                continue;
-            }
-            let noted = slot_of_topic(&fact.topic).is_some_and(|slot| {
-                self.understanding
-                    .add(
-                        EntryDraft {
-                            slot,
-                            text: fact.text.clone(),
-                            absent: false,
-                            cites: vec![Cite::Message { seq: 0 }],
-                            part: None,
-                        },
-                        fact.origin,
-                        now,
-                    )
-                    .is_ok()
-            });
-            if !noted {
-                self.knowledge.facts.push(fact);
-            }
-        }
-        before - self.knowledge.facts.len()
     }
 }
 

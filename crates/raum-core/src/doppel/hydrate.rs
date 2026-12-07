@@ -37,7 +37,7 @@ use rustix::fs::{self, Dir, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::knowledge::{HISTORY_TOPICS, Knowledge, KnownFact, is_model_topic};
+use super::knowledge::{HISTORY_TOPICS, Knowledge};
 use super::model::Ledger;
 use super::prompt::render_knowledge;
 use super::secrets::{is_secret_path, redact_text};
@@ -1071,11 +1071,11 @@ fn file_block(m: &Material, left: usize) -> Option<(String, Material)> {
     Some((format!("{}{text}{fence}\n", title(true)), kept))
 }
 
-/// "# What you have noted" (plan 25 §3.7): the model's entries with their
-/// ids, stage by stage, then what a study said it could not find. Before
-/// the overview the facts earlier studies wrote about the same things
-/// follow as "Noted before (not checked)"; the chats pass also gets the
-/// recent work it noted, to forget what is done.
+/// What the study is shown of the model (plan 25 §3.7, review 3 F3): the
+/// developer's own entries first, as theirs; then "# What you have noted",
+/// the other entries with their ids, stage by stage, and what a study said
+/// it could not find. The chats pass also gets the recent work it noted,
+/// to forget what is done.
 pub fn render_model_for_study(ledger: &Ledger, recent_work: bool) -> String {
     let model = &ledger.understanding;
     let mut p = String::new();
@@ -1133,20 +1133,6 @@ pub fn render_model_for_study(ledger: &Ledger, recent_work: bool) -> String {
                 u.slot,
                 redact_text(&u.text)
             );
-        }
-    }
-    if !model.ready() {
-        let before: Vec<&KnownFact> = ledger
-            .knowledge
-            .facts
-            .iter()
-            .filter(|f| is_model_topic(&f.topic))
-            .collect();
-        if !before.is_empty() {
-            p.push_str("\n# Noted before (not checked)\n");
-            for f in before {
-                let _ = writeln!(p, "- ({}) {}", f.topic, redact_text(&f.text));
-            }
         }
     }
     if recent_work {
@@ -2064,13 +2050,6 @@ mod tests {
         let survey = super::super::understanding::survey::survey(root, &ls(&files));
         let mut ledger = Ledger::default();
         ledger.knowledge.learn(
-            "f1".into(),
-            "deploy",
-            "Deployed to Fly.io as shop-web",
-            Origin::ModelFromProject,
-            1,
-        );
-        ledger.knowledge.learn(
             "f2".into(),
             "history",
             "Added a checkout page",
@@ -2098,12 +2077,6 @@ mod tests {
         );
         assert!(
             docs.contains("# What you have noted\n(nothing yet)\n"),
-            "{docs}"
-        );
-        assert!(
-            docs.contains(
-                "# Noted before (not checked)\n- (deploy) Deployed to Fly.io as shop-web"
-            ),
             "{docs}"
         );
         assert!(!docs.contains("Added a checkout page"), "{docs}");

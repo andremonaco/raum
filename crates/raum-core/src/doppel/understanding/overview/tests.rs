@@ -232,19 +232,27 @@ fn three_failed_studies_post_a_files_only_overview_and_make_the_project_ready() 
 }
 
 #[test]
-fn the_overview_retires_model_topics() {
+fn the_overview_drops_what_a_model_noted_before_the_model_held_it() {
     use crate::doppel::knowledge::KnownFact;
     use crate::doppel::origin::Origin;
     let mut l = shop();
-    l.knowledge.facts.push(KnownFact {
-        id: "f1".into(),
-        topic: "deploy".into(),
-        text: "Deployed to Fly".into(),
-        origin: Origin::ModelFromProject,
-        ..KnownFact::default()
-    });
+    for (id, topic, origin) in [
+        ("f1", "deploy", Origin::ModelFromProject),
+        ("f2", "url", Origin::Unknown),
+        ("f3", "stack", Origin::DeveloperTyped),
+        ("f4", "history", Origin::ModelFromProject),
+    ] {
+        l.knowledge.facts.push(KnownFact {
+            id: id.into(),
+            topic: topic.into(),
+            text: format!("about {topic}"),
+            origin,
+            ..KnownFact::default()
+        });
+    }
     overview(&mut l, &sources(), false);
-    assert!(l.knowledge.facts.is_empty(), "{:?}", l.knowledge.facts);
+    let kept: Vec<&str> = l.knowledge.facts.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(kept, ["f3", "f4"], "the developer's and recent work stay");
 }
 
 #[test]

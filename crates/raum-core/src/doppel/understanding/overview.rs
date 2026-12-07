@@ -15,7 +15,7 @@ use super::{
 };
 use crate::doppel::duty::operate::operate_sight;
 use crate::doppel::hydrate::HydrationRead;
-use crate::doppel::knowledge::ProbeStatus;
+use crate::doppel::knowledge::{ProbeStatus, is_model_topic};
 use crate::doppel::model::Ledger;
 use crate::doppel::origin::Origin;
 use crate::doppel::situation::{DAY_MS, day_label};
@@ -209,9 +209,9 @@ pub struct OverviewContext<'a> {
     pub offset_min: i32,
 }
 
-/// Take the overview that is `due` (plan 25 §3.11), in one change: the
-/// facts the model now holds leave the knowledge
-/// ([`Ledger::retire_model_topics`]), the check question opens (not while
+/// Take the overview that is `due` (plan 25 §3.11), in one change: facts a
+/// model wrote about what the project is and how it runs before the model
+/// held them go (the developer's stay), the check question opens (not while
 /// checks are off, or when nothing is wanted), the project is ready
 /// ([`Understanding::ready`]), and the lines a later study compares with
 /// are kept. Returns the text to post; the caller sets `overview.seq` once
@@ -222,7 +222,10 @@ pub fn prepare_overview(
     ctx: &OverviewContext<'_>,
     now: u64,
 ) -> String {
-    ledger.retire_model_topics(now);
+    ledger
+        .knowledge
+        .facts
+        .retain(|f| f.origin.is_developers() || !is_model_topic(&f.topic));
     let files_only = due == OverviewDue::FilesOnly;
     ledger.understanding.overview.files_only = files_only;
     open_check_question(ledger, ctx.observe_off, now);

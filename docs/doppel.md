@@ -114,10 +114,12 @@ that something new started, chat turns and your clicks work as before.
 
 Every look and chat turn is told how the project works (what it is, what it
 is built with, how it is built, released, run and watched), and what of that
-nobody has found yet. Once the overview is shown, that picture is where
-doppel keeps what a project is and how it runs: a look, a chat turn or a
-scout no longer notes such facts, and whether the files say the project runs
-somewhere comes from it.
+nobody has found yet. That picture is the one place doppel keeps what a
+project is and how it runs: a look, a chat turn or a scout notes no such
+facts, and whether the files say the project runs somewhere comes from it.
+What a look is told about where the project stands adds only what code saw
+happen (a release, a deployment, with their dates) and what you said (that
+people use it, a promise), never where it runs a second time.
 
 ### How often it checks
 
@@ -127,7 +129,7 @@ it already sees, and the tempo sets only how often it checks:
 | Tempo        | When                                             | Watches polled | Looks at most |
 | ------------ | ------------------------------------------------ | -------------- | ------------- |
 | active       | you worked on it in the last day and a half: you typed to an agent (sessions doppel started do not count), committed, or used an agent session there outside raum; or six or more of your prompts and the turns they started in the last few days | every heartbeat | every few minutes, at turn boundaries |
-| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a deployment fact from the project or from you (not one read in an issue or a web page, nor one doppel kept before it recorded where facts came from, until the project's files say it again) | every second heartbeat | every 6 hours |
+| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a place it runs that the project's files or you name in doppel's picture of the project (not one read in an issue or a web page, nor one doppel kept before it recorded where things came from, until the files say it again) | every second heartbeat | every 6 hours |
 | quiet        | anything else                                    | every 16th heartbeat | once a day |
 
 Every watch runs in every tempo; quiet only means less often. What doppel
@@ -136,9 +138,9 @@ of its dependencies are researched follow where the project stands, not its
 tempo: the budget is split by weight (1, plus 3 for a focus you set or 2 for
 one doppel guessed, plus 2 when something runs for others, a release people
 rely on or a promise is open, plus 1 while you work on it; at most 7), with a
-small floor so every project can still raise an alert. A fact doppel learned
-from the project's files only sets the tempo: it never counts as something
-running for others. Tempo is doppel's own business and is not shown per
+small floor so every project can still raise an alert. Where the project's
+files say it runs only sets the tempo: it never counts as something running
+for others. Tempo is doppel's own business and is not shown per
 project; the usage line under the chat's message box says why it works as
 much as it does when you rest the pointer on it.
 
@@ -900,10 +902,11 @@ each with where it was read (`fly.toml:1`, "a Codex chat on 3 Dec", "you
 said so on 4 Dec") and "(not confirmed)" when no file backs it, then what is
 true right now, what doppel sees, what it cannot see and why, and what it
 has not found yet. It is read-only: what is missing or wrong you tell doppel
-in the chat. Below it, once the overview is shown, **Recent work it noted**
-keeps what lies outside the model: where things stand, the project's recent
-history, and what you added by hand (before the overview this list, titled
-*What it knows about this project*, holds every fact). The line above it
+in the chat. Below it, **What it knows about this project** keeps what lies
+outside the model: where things stand, the project's recent history, and
+what you added by hand. A fact about what the project is or how it runs
+that doppel noted before it held the model goes when the overview is shown;
+one you added stays. The line above it
 says when doppel last studied the project and how much it read, what it is
 reading right now, or why it waits or failed. doppel also picks facts up
 from what you tell it in the chat and from the research scouts; an ordinary
@@ -993,7 +996,8 @@ A check is still treated as untrusted:
   reads a probe's output as it is. doppel does not propose one, and refuses
   one you type. A probe like that you allowed earlier is paused: it no
   longer runs, doppel says so once in the chat, and the project's settings
-  under doppel show it as paused. It becomes a **log target** (below).
+  under doppel show it as paused. It stays paused; counting errors where it
+  read is a **log target** (below).
 - 20 seconds and 1 500 characters per run.
 
 **Log targets.** Where doppel may count errors is a log target: a
@@ -1006,14 +1010,6 @@ read-only test. A target comes to exist in only these ways:
 
 - You ask for it in the chat ("watch the errors of deploy/web"): doppel
   takes only where to read from what you wrote, never other flags.
-- A log probe you allowed earlier: when the fixed form reads exactly what
-  the probe read (the same context, namespace, workload and container, or
-  the same app; never further back and never more lines), it becomes an
-  allowed target with your earlier consent, and the chat says so once. When
-  it cannot (a label selector, `--previous`, a second name), the probe
-  stays paused and doppel proposes the closest target it can build, saying
-  which command it replaces. A `journalctl` probe cannot become one: it
-  stays off for good.
 - A part of the project the files name (see
   [Getting to know a project](#getting-to-know-a-project)): a Fly app or a
   Kubernetes deployment with its namespace where it runs, an Application
@@ -1025,8 +1021,7 @@ read-only test. A target comes to exist in only these ways:
 A proposed target waits for your click, whatever `observe` says: it is an
 item of the one check question ("count errors in deploy/web in namespace
 app every 15 minutes"), with a note on what leaves this computer. **Not
-these** or **Leave out** says no to the target and to the probe it
-replaces. A look never creates one, at most three are kept per project, and
+these** or **Leave out** says no to the target. A look never creates one, at most three are kept per project, and
 nothing doppel learns or forgets removes one: only you can. The project's
 settings under doppel list them under **Logs it reads**, each with what it
 is doing ("reading", "cannot read: …", "waiting for your answer in the

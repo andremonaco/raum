@@ -5,7 +5,6 @@ use crate::doppel::hydrate::{
     HydrationScope, HydrationState, ProjectState, StageSet, StudyInput, build_study_prompt,
     study_due,
 };
-use crate::doppel::knowledge::KnownFact;
 use crate::doppel::understanding::Entry;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
@@ -746,73 +745,6 @@ fn nothing_changed_runs_no_model() {
     ));
     ledger.knowledge.last_study_ms = NOW - DAY / 2;
     assert_eq!(study_due(&ledger, NOW, false), None);
-}
-
-#[test]
-fn legacy_model_facts_are_shown_then_retired_developer_facts_kept_as_entries() {
-    let mut ledger = Ledger::default();
-    for (id, topic, text, origin) in [
-        ("f1", "deploy", "Deployed to Fly.io as shop-web", MODEL),
-        (
-            "f2",
-            "stack",
-            "We use Rust and Solid",
-            Origin::DeveloperTyped,
-        ),
-        ("f3", "history", "Added a checkout page", MODEL),
-        (
-            "f4",
-            "url",
-            "Served at https://shop.example",
-            Origin::Unknown,
-        ),
-    ] {
-        ledger
-            .knowledge
-            .learn(id.into(), topic, text, origin, 1)
-            .unwrap();
-    }
-    // Before the overview the passes see them, as not checked.
-    let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
-    assert!(shown.contains("# Noted before (not checked)\n"), "{shown}");
-    for text in [
-        "(deploy) Deployed to Fly.io as shop-web",
-        "(stack) We use Rust and Solid",
-        "(url) Served at https://shop.example",
-    ] {
-        assert!(shown.contains(text), "{text}: {shown}");
-    }
-    assert!(!shown.contains("checkout"), "{shown}");
-
-    assert_eq!(ledger.retire_model_topics(NOW), 3);
-    let topics: Vec<&str> = ledger
-        .knowledge
-        .facts
-        .iter()
-        .map(|f| f.topic.as_str())
-        .collect();
-    assert_eq!(topics, ["history"]);
-    let e = &ledger.understanding.entries[0];
-    assert_eq!(ledger.understanding.entries.len(), 1);
-    assert_eq!(
-        (e.kind().as_str(), e.text.as_str(), e.origin),
-        (
-            "stack.languages",
-            "We use Rust and Solid",
-            Origin::DeveloperTyped
-        )
-    );
-    assert_eq!(e.cites, [Cite::Message { seq: 0 }]);
-    assert!(e.confirmed());
-    // After the overview they are not shown as "noted before" any more.
-    ledger.understanding.overview.shown_ms = NOW;
-    ledger.knowledge.facts.push(KnownFact {
-        topic: "deploy".into(),
-        text: "left over".into(),
-        ..KnownFact::default()
-    });
-    let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
-    assert!(!shown.contains("Noted before"), "{shown}");
 }
 
 #[test]

@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::doppel::knowledge::{LOG_READ_PAUSED, Probe};
 use crate::doppel::model::{DoppelOp, DoppelOps, Ledger, Refusal};
 use crate::doppel::understanding::checks::{
-    CheckAnswer, CheckKind, answer_checks, leave_out, open_check_question,
+    CheckAnswer, CheckKind, answer_checks, open_check_question,
 };
 use crate::doppel::{LedgerLimits, LogTargetRoute};
 
@@ -265,214 +266,25 @@ fn a_target_waits_for_a_click_even_when_observe_is_auto() {
 }
 
 #[test]
-fn an_exactly_reproducible_kubectl_probe_becomes_an_allowed_target() {
-    let mut k = Knowledge::default();
-    paused(
-        &mut k,
-        "p1",
-        "kubectl --context prod -n app logs deploy/web -c api --since=2h --tail=200 --timestamps",
-    );
-    paused(&mut k, "p2", "kubectl -n app logs deploy/worker --tail=200");
-    paused(&mut k, "p3", "flyctl logs --app web --no-tail");
-    let done = k.convert_paused_probes(NOW);
-    assert_eq!(done.len(), 3);
-    assert!(
-        done.iter().all(|c| matches!(c, Converted::Exactly { .. })),
-        "{done:?}"
-    );
-    assert!(k.probes.is_empty(), "the probes are replaced");
-    let by_label: BTreeMap<&str, &LogTarget> = k
-        .log_targets
-        .iter()
-        .map(|t| (t.label.as_str(), t))
-        .collect();
-    let api = by_label["deploy/web container api in namespace app (context prod)"];
-    assert_eq!(api.status, ProbeStatus::Allowed);
-    assert_eq!(api.origin, TargetOrigin::Probe);
-    assert_eq!(
-        api.scope,
-        scope(&[
-            ("context", "prod"),
-            ("namespace", "app"),
-            ("workload", "deploy/web"),
-            ("container", "api"),
-        ])
-    );
-    assert_eq!(
-        api.limits,
-        LogLimits {
-            since_s: Some(7200),
-            tail: Some(200),
-        }
-    );
-    assert_eq!(
-        by_label["fly app web"].command(),
-        "fly logs --no-tail -a web"
-    );
-    // The acceptance case: no question is asked for any of them.
-    let mut ledger = studied();
-    ledger.knowledge = k;
-    assert!(open_check_question(&mut ledger, false, NOW).is_none());
-    // Converting again changes nothing.
-    assert!(ledger.knowledge.convert_paused_probes(NOW).is_empty());
-}
-
-#[test]
-fn a_converted_target_never_reads_more_than_its_probe_did() {
-    let mut k = Knowledge::default();
-    paused(
-        &mut k,
-        "p1",
-        "kubectl -n app logs deploy/web --since=30m --tail=200",
-    );
-    k.convert_paused_probes(NOW);
-    let t = &k.log_targets[0];
-    for window_ms in [60_000, 15 * 60_000, 60 * 60_000, 24 * 60 * 60_000] {
-        let f = t
-            .provider
-            .fetches(&t.scope, &t.limits, NOW - window_ms, NOW)
-            .unwrap();
-        let argv = &f[0].argv;
-        let since: u64 = argv
-            .iter()
-            .find_map(|a| a.strip_prefix("--since="))
-            .and_then(|s| s.strip_suffix('s'))
-            .unwrap()
-            .parse()
-            .unwrap();
-        let tail: u32 = argv
-            .iter()
-            .find_map(|a| a.strip_prefix("--tail="))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(
-            since <= 1800 && since <= window_ms.div_ceil(1000),
-            "{argv:?}"
-        );
-        assert!(tail <= 200, "{argv:?}");
-    }
-    // Without a tail the probe read everything; the target reads at most
-    // its own cap.
-    let mut k = Knowledge::default();
-    paused(&mut k, "p1", "kubectl -n app logs deploy/web");
-    k.convert_paused_probes(NOW);
-    assert_eq!(k.log_targets[0].limits.tail, Some(DEFAULT_TAIL));
-    assert_eq!(k.log_targets[0].status, ProbeStatus::Allowed);
-}
-
-#[test]
-fn a_probe_with_a_selector_previous_or_all_containers_stays_paused_and_asks() {
-    let mut ledger = studied();
-    let k = &mut ledger.knowledge;
-    paused(k, "sel", "kubectl -n app logs -l app=web --tail=100");
-    paused(k, "prev", "kubectl -n app logs web-7d9f --previous");
-    let done = k.convert_paused_probes(NOW);
-    assert_eq!(done.len(), 2);
-    assert!(
-        done.iter().all(|c| matches!(c, Converted::Proposed { .. })),
-        "{done:?}"
-    );
-    // Both probes stay paused, each with exactly one proposal standing for
-    // it, built from what carries over.
-    for id in ["sel", "prev"] {
-        let probe = k.probes.iter().find(|p| p.id == id).unwrap();
-        assert_eq!(probe.paused.as_deref(), Some(LOG_READ_PAUSED));
-        let standing: Vec<&LogTarget> = k
-            .log_targets
-            .iter()
-            .filter(|t| t.probe.as_deref() == Some(id))
-            .collect();
-        assert_eq!(standing.len(), 1, "{id}");
-        assert_eq!(standing[0].status, ProbeStatus::Proposed);
-    }
-    let sel = k
-        .log_targets
-        .iter()
-        .find(|t| t.probe.as_deref() == Some("sel"))
-        .unwrap();
-    assert_eq!(sel.scope["workload"], "deploy/web");
-    assert_eq!(sel.limits.tail, Some(100));
-    // `--all-containers` never passed the read-only test, so that probe
-    // never ran and has nothing to carry over.
-    assert!(validate_probe("kubectl -n app logs deploy/web --all-containers").is_err());
-
-    // The next check question carries them; it has none of its own.
-    let q = open_check_question(&mut ledger, false, NOW).unwrap();
-    assert_eq!(q.items.len(), 2);
-    for item in &q.items {
-        assert_eq!(item.kind, CheckKind::Errors);
-        let note = item.note.as_deref().unwrap();
-        assert!(
-            note.starts_with("I used to read `kubectl -n app logs"),
-            "{note}"
-        );
-        assert!(
-            note.contains("I now count errors instead of reading lines."),
-            "{note}"
-        );
-    }
-    // Allowed: the targets run, the probes they stand for are gone.
-    answer_checks(&mut ledger, &q.id, CheckAnswer::Allow, NOW).unwrap();
-    assert_eq!(ledger.knowledge.allowed_targets().count(), 2);
-    assert!(ledger.knowledge.probes.is_empty());
-}
-
-#[test]
-fn journalctl_probes_stay_paused_and_ask() {
-    let mut ledger = studied();
-    paused(
-        &mut ledger.knowledge,
-        "j",
+fn a_paused_log_probe_stays_paused_and_is_not_asked_about() {
+    for command in [
+        "kubectl --context prod -n app logs deploy/web --since 1h --tail 200",
+        "kubectl -n app logs -l app=web",
         "journalctl -u web --since 1h --no-pager",
-    );
-    assert!(ledger.knowledge.convert_paused_probes(NOW).is_empty());
-    assert!(ledger.knowledge.log_targets.is_empty());
-    let probe = &ledger.knowledge.probes[0];
-    assert_eq!(probe.paused.as_deref(), Some(LOG_READ_PAUSED));
-    assert_eq!(probe.status, ProbeStatus::Allowed);
-    // Asked once in the next question; either answer stops it for good.
-    let q = open_check_question(&mut ledger, false, NOW).unwrap();
-    assert_eq!(q.items.len(), 1);
-    assert_eq!(q.items[0].key, "j");
-    assert_eq!(q.items[0].kind, CheckKind::Errors);
-    assert!(q.items[0].label.starts_with("stop `journalctl -u web"));
-    let out = answer_checks(&mut ledger, &q.id, CheckAnswer::Allow, NOW).unwrap();
-    assert_eq!(out.allowed, 0);
-    assert_eq!(ledger.knowledge.probes[0].status, ProbeStatus::Denied);
-    assert!(ledger.knowledge.runnable_probes().next().is_none());
-}
-
-#[test]
-fn not_this_one_denies_the_paused_probe() {
-    for how in ["not these", "leave out"] {
+    ] {
         let mut ledger = studied();
-        paused(
-            &mut ledger.knowledge,
-            "sel",
-            "kubectl -n app logs -l app=web",
-        );
-        ledger.knowledge.convert_paused_probes(NOW);
-        let q = open_check_question(&mut ledger, false, NOW).unwrap();
-        let key = q.items[0].key.clone();
-        let answer = if how == "leave out" {
-            leave_out(&mut ledger, &q.id, &key).unwrap();
-            CheckAnswer::Allow
-        } else {
-            CheckAnswer::NotThese
-        };
-        let out = answer_checks(&mut ledger, &q.id, answer, NOW).unwrap();
-        assert_eq!(out.allowed, 0, "{how}");
-        let k = &ledger.knowledge;
-        assert_eq!(k.log_targets[0].status, ProbeStatus::Denied, "{how}");
-        assert_eq!(k.probes[0].status, ProbeStatus::Denied, "{how}");
-        assert_eq!(k.allowed_targets().count(), 0);
-        // Not proposed again, and nothing is asked again.
-        assert!(ledger.knowledge.convert_paused_probes(NOW).is_empty());
-        ledger.understanding.last_question_ms = 0;
+        paused(&mut ledger.knowledge, "p", command);
+        // Paused once: a later call stops nothing more.
+        assert!(ledger.knowledge.pause_log_reads().is_empty(), "{command}");
+        let probe = &ledger.knowledge.probes[0];
+        assert_eq!(probe.status, ProbeStatus::Allowed, "{command}");
+        assert!(ledger.knowledge.runnable_probes().next().is_none());
+        assert!(ledger.knowledge.log_targets.is_empty(), "{command}");
+        // Nothing to ask about it: a part of the project model gets its
+        // own proposal.
         assert!(
             open_check_question(&mut ledger, false, NOW).is_none(),
-            "{how}"
+            "{command}"
         );
     }
 }

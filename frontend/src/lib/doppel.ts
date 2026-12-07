@@ -1071,25 +1071,6 @@ export function doppelCheckParts(item: DoppelCheckItem): {
   }
 }
 
-/** Facts the project model holds once doppel has shown its overview
- *  (`knowledge.rs`: `PROJECT_TOPICS`, `OPERATIONS_TOPICS`). */
-const DOPPEL_MODEL_TOPICS = new Set([
-  "purpose",
-  "stack",
-  "convention",
-  "deploy",
-  "service",
-  "url",
-  "environment",
-  "command",
-  "variable",
-]);
-
-/** A fact about what the project is or how it runs, which the project
- *  model holds instead. */
-export const doppelIsModelTopic = (topic: string): boolean =>
-  DOPPEL_MODEL_TOPICS.has(topic.trim().toLowerCase());
-
 /** The user's Yes or No under doppel's question. Rejects with why it could
  *  not be taken (already answered, not saved). */
 export async function doppelSituationAnswer(
