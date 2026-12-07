@@ -204,15 +204,11 @@ impl Seen {
 }
 
 /// Whether the engine steps duties of this kind. Conditions are synced on
-/// their own (`condition::sync_conditions`), release recipes by their own
-/// read (`understanding::recipe::step_duty`), and the work kinds, whose syncs
+/// their own (`condition::sync_conditions`), and the work kinds, whose syncs
 /// run after the engine and whose model step only the picker starts
 /// ([`super::work`]); a kind this build does not know is never touched.
 fn stepped(kind: DutyKind) -> bool {
-    !matches!(
-        kind,
-        DutyKind::Condition | DutyKind::Recipe | DutyKind::Other
-    ) && work::spec(kind).is_none()
+    !matches!(kind, DutyKind::Condition | DutyKind::Other) && work::spec(kind).is_none()
 }
 
 /// The live duties this beat steps, at most [`MAX_DUTY_STEPS_PER_BEAT`]:
@@ -269,7 +265,6 @@ pub fn reads(
             DutyKind::Fix => fix::reads(&duty, ledger, &mut reads),
             DutyKind::Decision
             | DutyKind::Condition
-            | DutyKind::Recipe
             | DutyKind::Respond
             | DutyKind::Maintain
             | DutyKind::Tidy
@@ -296,7 +291,6 @@ pub fn pairs_to_check(store: &DoppelStore, slug: &str, seen: &Seen) -> Vec<(Stri
             DutyKind::Fix => fix::pairs(d, seen),
             DutyKind::Condition
             | DutyKind::Decision
-            | DutyKind::Recipe
             | DutyKind::Respond
             | DutyKind::Maintain
             | DutyKind::Tidy
@@ -342,7 +336,6 @@ fn step_kind(duty: &Duty, ledger: &Ledger, seen: &Seen, held: &BTreeSet<String>)
         DutyKind::Decision => decision::step(duty, ledger, seen),
         DutyKind::Publish => super::publish::step(duty, ledger, seen),
         DutyKind::Condition
-        | DutyKind::Recipe
         | DutyKind::Respond
         | DutyKind::Maintain
         | DutyKind::Tidy

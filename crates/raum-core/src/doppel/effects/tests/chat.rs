@@ -1,9 +1,8 @@
 //! Plan 50, P5.2: a message's ingest, the confirmation rule, apply and
 //! undo on the in-memory ledger, and the wording made from stored effects.
 
-use crate::doppel::effects::ingest::ingest_with;
 use crate::doppel::effects::*;
-use crate::doppel::ledger::{ALREADY_ON_THE_LIST, CardState, RequestedTask};
+use crate::doppel::ledger::{ALREADY_ON_THE_LIST, RequestedTask};
 use crate::doppel::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, EscalationMode, ItemKind, ItemStatus, Ledger,
     MessageScope, ReplyCertainty, Response, Rule, ThreadMessage, ThreadRole, WorkKind,
@@ -62,7 +61,7 @@ struct Given {
     probes: Vec<crate::doppel::knowledge::Probe>,
 }
 
-fn ingest_at(ops: Vec<DoppelOp>, g: &Given, card_verdicts: bool) -> IngestResult {
+fn ingest(ops: Vec<DoppelOp>, g: &Given) -> IngestResult {
     let watch_ok = |w: &str| is_source_id(w);
     let f = IngestFacts {
         message_seq: SEQ,
@@ -81,19 +80,14 @@ fn ingest_at(ops: Vec<DoppelOp>, g: &Given, card_verdicts: bool) -> IngestResult
         understanding: &g.understanding,
         probes: &g.probes,
     };
-    ingest_with(
+    effects_from_ingest(
         &DoppelOps {
             ops,
             ..DoppelOps::default()
         },
         &f,
         now(),
-        card_verdicts,
     )
-}
-
-fn ingest(ops: Vec<DoppelOp>, g: &Given) -> IngestResult {
-    ingest_at(ops, g, CARD_VERDICTS)
 }
 
 fn states(r: &IngestResult) -> Vec<EffectState> {
@@ -529,34 +523,34 @@ fn on_card(item: &DoppelItem) -> Given {
     }
 }
 
+/// Step 1.14: what the developer says of a card is recorded for learning,
+/// with the card it answered; no card changes and nothing can be undone.
 #[test]
-fn closing_verdicts_only_touch_live_cards() {
-    let closed = card("c1", ItemStatus::Dismissed);
-    let open = card("c2", ItemStatus::Open);
-    let verdict = |kind: &str, item: &DoppelItem| {
-        ingest_at(vec![verdict_op(kind)], &on_card(item), true).effects[0].state
-    };
-    for kind in ["wrong", "not_wanted", "already_handled"] {
-        assert_eq!(verdict(kind, &closed), EffectState::Recorded, "{kind}");
-        assert_eq!(verdict(kind, &open), EffectState::Applied, "{kind}");
+fn a_verdict_on_a_card_is_recorded_and_changes_nothing() {
+    for kind in [
+        "agreed",
+        "wrong",
+        "not_wanted",
+        "already_handled",
+        "corrected",
+    ] {
+        let mut l = Ledger::default();
+        l.items.push(card("c1", ItemStatus::Open));
+        let mut r = ingest(vec![verdict_op(kind)], &on_card(&l.items[0]));
+        assert_eq!(states(&r), vec![EffectState::Recorded], "{kind}");
+        assert_eq!(r.effects[0].effect.item_id(), Some("c1"), "{kind}");
+        let before = l.clone();
+        let m = message("that one");
+        apply_all(&mut r.effects, &mut l, &ctx(&m, false), now());
+        assert_eq!(l, before, "{kind}");
+        assert_eq!(r.effects[0].state, EffectState::Recorded, "{kind}");
+        assert_eq!(view(&r.effects[0], "shop", titles(&l), 0).undo_label, None);
+        assert_eq!(
+            receipt_lines(&r.effects, "shop", titles(&l), 0),
+            vec![NOTED],
+            "{kind}"
+        );
     }
-    for kind in ["agreed", "corrected"] {
-        assert_eq!(verdict(kind, &closed), EffectState::Applied, "{kind}");
-    }
-    // Without a card, and on a card whose message came from outside text,
-    // it is only recorded.
-    let no_card = Given {
-        certainty: Some(ReplyCertainty::Explicit),
-        ..Given::default()
-    };
-    let r = ingest_at(vec![verdict_op("agreed")], &no_card, true);
-    assert_eq!(states(&r), vec![EffectState::Recorded]);
-    let outside = Given {
-        outside: true,
-        ..on_card(&open)
-    };
-    let r = ingest_at(vec![verdict_op("wrong")], &outside, true);
-    assert_eq!(states(&r), vec![EffectState::Recorded]);
 }
 
 #[test]
@@ -576,85 +570,6 @@ fn at_most_four_effects_per_message() {
     assert!(r.effects.is_empty() && !r.wants_reply);
     let r = ingest(vec![op("question")], &Given::default());
     assert!(r.effects.is_empty() && r.wants_reply);
-}
-
-#[test]
-fn verdicts_set_the_card_and_undo_restores_it() {
-    let expect = |kind: &str| match kind {
-        "agreed" => (ItemStatus::Open, None, true, None),
-        "wrong" => (
-            ItemStatus::Dismissed,
-            Some(DismissReason::Wrong),
-            false,
-            None,
-        ),
-        "not_wanted" => (
-            ItemStatus::Dismissed,
-            Some(DismissReason::NotWanted),
-            false,
-            None,
-        ),
-        "already_handled" => (
-            ItemStatus::Done,
-            Some(DismissReason::AlreadyDone),
-            false,
-            None,
-        ),
-        _ => (
-            ItemStatus::Open,
-            None,
-            false,
-            Some("Only the API crashes".to_string()),
-        ),
-    };
-    for kind in [
-        "agreed",
-        "wrong",
-        "not_wanted",
-        "already_handled",
-        "corrected",
-    ] {
-        let mut l = Ledger::default();
-        l.items.push(card("c1", ItemStatus::Open));
-        let original = l.card_state("c1").unwrap();
-        let r = ingest_at(vec![verdict_op(kind)], &on_card(&l.items[0]), true);
-        let mut e = applied(r.effects[0].clone(), &mut l, false);
-        assert_eq!(e.state, EffectState::Applied, "{kind}");
-        let now_state = l.card_state("c1").unwrap();
-        assert_eq!(
-            (
-                now_state.status,
-                now_state.dismiss_reason,
-                now_state.endorsed,
-                now_state.correction.clone()
-            ),
-            expect(kind),
-            "{kind}"
-        );
-        assert_eq!(
-            serde_json::from_value::<CardState>(e.after.clone().unwrap()).unwrap(),
-            now_state
-        );
-        assert!(
-            view(&e, "shop", titles(&l), 0).undo_label.is_some(),
-            "{kind}"
-        );
-        undo(&mut e, &mut l, now()).unwrap();
-        assert_eq!(l.card_state("c1").unwrap(), original, "{kind}");
-    }
-    // Once the card changed after the verdict, Undo leaves it alone.
-    let mut l = Ledger::default();
-    l.items.push(card("c1", ItemStatus::Open));
-    let r = ingest_at(vec![verdict_op("wrong")], &on_card(&l.items[0]), true);
-    let mut e = applied(r.effects[0].clone(), &mut l, false);
-    assert!(l.restore("c1", now() + 5));
-    let reopened = l.card_state("c1").unwrap();
-    assert_eq!(
-        undo(&mut e, &mut l, now() + 9),
-        Err(UNDO_CHANGED.to_string())
-    );
-    assert_eq!(l.card_state("c1").unwrap(), reopened);
-    assert_eq!(e.state, EffectState::Applied);
 }
 
 #[test]
@@ -707,7 +622,6 @@ fn a_card_the_developer_asked_for_teaches_nothing() {
     let item = l.item_mut(&id).unwrap();
     item.dispatched = true;
     item.claimed_by = Some("s1".into());
-    item.endorsed = true;
     assert_eq!(item.response(), Response::None);
     l.learn(now());
     assert!(l.unlearn(now() + 1).is_empty());
@@ -1182,16 +1096,12 @@ fn direction_and_model_effects_need_a_project() {
             id: Some("c1".into()),
             ..op("leave_out")
         },
-        DoppelOp {
-            id: Some("r1a2b3c".into()),
-            ..op("decline_recipe")
-        },
     ];
     // Four effects a message at most: the model kinds in a second one.
     let r = ingest(ops, &g);
     assert_eq!(states(&r), vec![EffectState::Refused; 4]);
     let m = ingest(model, &g);
-    assert_eq!(states(&m), vec![EffectState::Refused; 4]);
+    assert_eq!(states(&m), vec![EffectState::Refused; 3]);
     assert!(
         m.effects
             .iter()
@@ -1332,31 +1242,6 @@ fn undoing_direction_restores_what_was_there() {
 }
 
 #[test]
-fn agreeing_or_correcting_counts_as_acting_on_it() {
-    let open = card("c1", ItemStatus::Open);
-    assert_eq!(open.response(), Response::None);
-    let endorsed = DoppelItem {
-        endorsed: true,
-        ..open.clone()
-    };
-    assert_eq!(endorsed.response(), Response::Acted);
-    let corrected = DoppelItem {
-        correction: Some("Only the API".into()),
-        ..open.clone()
-    };
-    assert_eq!(corrected.response(), Response::Acted);
-    // Through the chat, with a correction stored redacted.
-    let mut l = Ledger::default();
-    l.items.push(open);
-    let said = format!("Only the API, token {KEY}");
-    l.apply_verdict("c1", VerdictKind::Corrected, Some(&said), now())
-        .unwrap();
-    let item = &l.items[0];
-    assert_eq!(item.response(), Response::Acted);
-    assert!(!item.correction.as_deref().unwrap().contains(KEY));
-}
-
-#[test]
 fn undoing_a_learned_instruction_resets_its_count() {
     let mut l = Ledger::default();
     let rule = Rule {
@@ -1406,18 +1291,16 @@ fn receipts_are_built_from_stored_state_only() {
         card: Some(l.items[0].clone()),
         ..Given::default()
     };
-    let mut r = ingest_at(
+    let mut r = ingest(
         vec![
             instruction(Some("more"), "Raise more about tests"),
             DoppelOp {
                 title: Some("Look at the flaky test".into()),
                 ..op("task")
             },
-            verdict_op("already_handled"),
             with("focus", "Ship the importer"),
         ],
         &g,
-        true,
     );
     apply_all(&mut r.effects, &mut l, &ctx(&m, false), now());
     // As the store keeps them: the body, without the row id.
@@ -1433,15 +1316,15 @@ fn receipts_are_built_from_stored_state_only() {
         vec![
             "Noted for shop: \"Raise more about tests\"",
             "Added a card: Look at the flaky test",
-            "Marked done: The parser crashes",
             "Noted: you are working toward \"Ship the importer\".",
         ]
     );
     // A card's title is its current one.
-    l.items[0].title = "The parser crashes on empty input".into();
+    let added = stored[1].effect.item_id().unwrap().to_string();
+    l.item_mut(&added).unwrap().title = "Look at the flaky login test".into();
     assert_eq!(
-        receipt_lines(&stored[2..3], "shop", titles(&l), 0),
-        vec!["Marked done: The parser crashes on empty input"]
+        receipt_lines(&stored[1..2], "shop", titles(&l), 0),
+        vec!["Added a card: Look at the flaky login test"]
     );
 }
 
@@ -1470,7 +1353,6 @@ fn every_applied_effect_has_an_undo_label() {
                 title: Some("Look at the flaky test".into()),
                 ..op("task")
             },
-            verdict_op("wrong"),
         ],
         vec![
             op("unfocus"),
@@ -1488,7 +1370,7 @@ fn every_applied_effect_has_an_undo_label() {
     ];
     let mut labels = Vec::new();
     for ops in batches {
-        let mut r = ingest_at(ops, &g, true);
+        let mut r = ingest(ops, &g);
         for e in &mut r.effects {
             // Accept what waits, as the click would.
             apply(e, &mut l, &ctx(&m, e.asked), now());
@@ -1502,7 +1384,6 @@ fn every_applied_effect_has_an_undo_label() {
             "Undo: forget \"Raise more about tests\"",
             "Undo: bring back \"Stop watching CI\"",
             "Undo: remove the card",
-            "Undo: reopen \"The parser crashes\"",
             "Undo: keep working toward \"Ship the importer\"",
             "Undo: forget this aim",
             "Undo: forget this promise",

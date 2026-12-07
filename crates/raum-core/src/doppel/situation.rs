@@ -256,11 +256,6 @@ pub struct Inventory {
     pub newest_session_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside: Option<OutsideAuthors>,
-    /// The newest published release's tag (not a draft or a prerelease) in
-    /// the last read, for the release recipes; kept when the release
-    /// commitment is not.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub newest_tag: String,
     /// `releases` | `deployments` | `authors` | `git` | `sessions` → why,
     /// in words.
     pub blind: BTreeMap<String, String>,
@@ -625,8 +620,6 @@ impl Situation {
         let Some((published_ms, tag)) = newest else {
             return false;
         };
-        // For the release recipes, whatever becomes of the commitment.
-        self.inventory.newest_tag.clone_from(&tag);
         if self.dismissed.contains(RELEASE_ID) {
             return false;
         }

@@ -1527,8 +1527,6 @@ describe("<DoppelChat> first contact and an empty chat", () => {
       blind: [],
       duties: [],
       closed: [],
-      missed: [],
-      unwatched: [],
     });
     chat();
     const box = screen.getByTestId("doppel-chat-briefing");
@@ -2113,34 +2111,6 @@ describe("<DoppelChat> where a project stands", () => {
         "Could not record your answer: That question was already answered.",
       ),
     );
-  });
-
-  it("release steps show Allow and Not this one, and only the click answers", async () => {
-    markDoppelIntroRead();
-    const recipe = {
-      id: "r1a2b3",
-      text: "I saw how v1.2.0 was released: tagged v1.2.0; Release passed in 14 min (run 812); published with 4 assets, 32 min after the tag. Shall I check the next release against these steps and tell you which one does not happen?",
-      askedMs: 50,
-    };
-    chat(
-      view({
-        thread: [message({ seq: 1, atMs: 10 }), message({ seq: 2, atMs: 90 })],
-        recipeQuestion: recipe,
-      }),
-    );
-    expect(rowKinds()).toEqual(["message", "recipe_question", "message"]);
-    const asked = screen.getByTestId("doppel-recipe-question");
-    expect(asked.textContent).toContain(recipe.text);
-    expect(within(asked).queryByTestId("doppel-message-menu")).toBeNull();
-    const buttons = within(within(asked).getByTestId("doppel-choices")).getAllByRole("button");
-    expect(buttons.map((b) => b.textContent)).toEqual(["Allow", "Not this one"]);
-    expect(called("doppel_recipe_answer")).toEqual([]);
-    await fireEvent.click(buttons[0]!);
-    await fireEvent.click(buttons[1]!);
-    expect(called("doppel_recipe_answer")).toEqual([
-      { projectSlug: "p", recipeId: "r1a2b3", allow: true },
-      { projectSlug: "p", recipeId: "r1a2b3", allow: false },
-    ]);
   });
 
   it("a text approval is a question with Allow and Not this one", async () => {

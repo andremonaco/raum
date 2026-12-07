@@ -122,24 +122,6 @@ pub(super) fn cited_views(store: &DoppelStore, slug: &str, cited: &[Cited]) -> V
         .collect()
 }
 
-/// What doppel learned and wrote down in `slug` so far: the developer's
-/// Forget clicks from the episodes, the changes from the chat since the
-/// first weekly message.
-pub(super) fn learning_counts(
-    svc: &DoppelService,
-    slug: &str,
-    ledger: &raum_core::doppel::Ledger,
-) -> learning::LearningCounts {
-    let deleted = svc
-        .store()
-        .episodes_since(slug, 0, &[EpisodeKind::Click], 10_000)
-        .iter()
-        .filter(|e| e.verdict.as_deref() == Some("forget") && e.actor == Actor::Developer)
-        .count();
-    let receipts = svc.store().effect_counts(slug, ledger.first_weekly_ms);
-    learning::counts(ledger, u32::try_from(deleted).unwrap_or(u32::MAX), receipts)
-}
-
 /// Post the weekly message when it is due ([`learning::WEEKLY_MS`] after
 /// the last) and something changed; code only. Returns whether one was
 /// posted.
@@ -151,12 +133,6 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
     let since = ledger
         .last_weekly_ms
         .max(now.saturating_sub(learning::WEEKLY_MS));
-    let first = if ledger.first_weekly_ms == 0 {
-        now
-    } else {
-        ledger.first_weekly_ms
-    };
-    let counts = learning_counts(svc, slug, &ledger);
     let offset = local_utc_offset() / 60;
     let cited: Vec<Cited> = ledger
         .lessons
@@ -176,12 +152,9 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
             offset,
         )
     };
-    let entry = learning::weekly_entry(&ledger, since, &counts, &|c| times.get(&c).copied(), &day);
+    let entry = learning::weekly_entry(&ledger, since, &|c| times.get(&c).copied(), &day);
     svc.mutate(slug, |ledger, _| {
         ledger.last_weekly_ms = now;
-        if entry.is_some() {
-            ledger.first_weekly_ms = first;
-        }
         true
     });
     let Some(entry) = entry else {

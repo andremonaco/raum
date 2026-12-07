@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::doppel::model::Ledger;
-use crate::doppel::runtime::{KEY_ALIVE, KEY_QUIT};
+use crate::doppel::runtime::KEY_ALIVE;
 use crate::doppel::store::{DB_FILE, MIGRATIONS, RELEASED_VERSION};
 
 const NOW: u64 = 1_796_000_000_000;
@@ -19,9 +19,6 @@ fn gap(from: u64, to: u64) -> RuntimeGap {
         id: 0,
         from_ms: from,
         to_ms: to,
-        clean: true,
-        interrupted: Vec::new(),
-        caught_up: Vec::new(),
     }
 }
 
@@ -32,15 +29,15 @@ fn runtime_values_are_written_read_and_cleared() {
     assert_eq!(store.runtime_get(KEY_ALIVE), None);
     assert_eq!(store.runtime_ms(KEY_ALIVE), 0);
     store
-        .runtime_set(&[(KEY_ALIVE, Some("12")), (KEY_QUIT, Some("15"))])
+        .runtime_set(&[(KEY_ALIVE, Some("12")), ("other", Some("15"))])
         .unwrap();
     assert_eq!(store.runtime_ms(KEY_ALIVE), 12);
-    assert_eq!(store.runtime_ms(KEY_QUIT), 15);
+    assert_eq!(store.runtime_ms("other"), 15);
     store
-        .runtime_set(&[(KEY_ALIVE, Some("20")), (KEY_QUIT, None)])
+        .runtime_set(&[(KEY_ALIVE, Some("20")), ("other", None)])
         .unwrap();
     assert_eq!(store.runtime_ms(KEY_ALIVE), 20);
-    assert_eq!(store.runtime_get(KEY_QUIT), None);
+    assert_eq!(store.runtime_get("other"), None);
     // Not a number reads as nothing recorded.
     store.runtime_set(&[(KEY_ALIVE, Some("soon"))]).unwrap();
     assert_eq!(store.runtime_ms(KEY_ALIVE), 0);
@@ -62,11 +59,6 @@ fn gaps_are_kept_newest_and_read_by_overlap() {
     assert!(read[0].id > first);
     assert_eq!(store.gaps_between(NOW - 9 * HOUR, NOW).len(), 2);
     assert!(store.gaps_between(NOW - 30 * 60 * 1000, NOW).is_empty());
-    // An update replaces the record.
-    let mut caught = read[0].clone();
-    caught.clean = false;
-    store.update_gap(caught.id, &caught).unwrap();
-    assert_eq!(store.gaps_between(NOW - 2 * HOUR, NOW), [caught]);
     // A row that does not parse is skipped.
     raw(dir.path())
         .execute(
@@ -99,11 +91,11 @@ fn at_most_a_hundred_gaps_are_kept() {
 fn runtime_rows_are_not_project_data() {
     let dir = tempfile::tempdir().unwrap();
     let store = DoppelStore::new(dir.path());
-    store.runtime_set(&[(KEY_QUIT, Some("5"))]).unwrap();
+    store.runtime_set(&[(KEY_ALIVE, Some("5"))]).unwrap();
     store.record_gap(&gap(NOW - HOUR, NOW)).unwrap();
     store.save_ledger("p", &Ledger::default()).unwrap();
     store.forget("p");
-    assert_eq!(store.runtime_ms(KEY_QUIT), 5);
+    assert_eq!(store.runtime_ms(KEY_ALIVE), 5);
     assert_eq!(store.gaps_between(0, NOW).len(), 1);
 }
 

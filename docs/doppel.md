@@ -188,7 +188,7 @@ its title.
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
 | build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until a CI run a look names for it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
-| ship    | Failing CI on the default branch, security alerts, Dependabot PRs, dependency audits. |
+| ship    | Failing CI on the default branch and on the newest release's tag, security alerts, Dependabot PRs, dependency audits. |
 | operate | Deployments whose latest status failed, newly opened issues, and the probes doppel learned to run against the project's own infrastructure. |
 
 ## The face
@@ -340,9 +340,6 @@ forgetting it; it does not pick it up from your files again, and checks
 built from it pause until you undo that. "Not the az one" leaves that check
 out of the checks it is asking to run. No message lets it run a check: only
 **Allow** under its question does.
-"Don't check releases that way" stops it checking releases against the
-steps it learned. Only
-**Allow** agrees to such steps.
 
 Under such a question are its answers ("Investigate" / "Not now", "Stop
 watching" / "Keep watching" for pasted text, and for an instruction that
@@ -416,8 +413,8 @@ anyway: the project, what it is doing, and for how long. This is kept in memory 
 
 Quitting raum stops everything doppel runs in the background (looks,
 investigations, scouts, checks), so nothing of it keeps running after raum
-is gone. raum notes when it quit and what was cut off. The sessions you see
-in the grid are not stopped: they live in tmux.
+is gone. raum notes when it quit. The sessions you see in the grid are not
+stopped: they live in tmux.
 
 **Working for you.** A card doppel (or you) started a session for says so on
 its bubble: which harness is working on it, the fix's branch, **on its own**
@@ -697,8 +694,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   grouped by where they come from, with the ones not confirmed yet marked
   as such. A session that fixes something gets only the lessons about how
   you want work done that come from what you typed. You see them under
-  *What it has learned about you*, where each can be forgotten with its
-  **×**; a reflection says nothing in the chat. To correct a lesson, say
+  *What it has learned about you*, where each can be forgotten with
+  **forget**; a reflection says nothing in the chat. To correct a lesson, say
   so in your own words, best as an answer to the weekly message: doppel
   thinks it over at once, and what you say outranks everything the lesson
   rested on, so it drops the lesson or rewrites it. A lesson switches nothing off; it shifts what doppel
@@ -715,13 +712,12 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 - **Once a week it says what it picked up**, in one message made by raum
   without a model: lessons that are new and not confirmed yet (with the
   days you typed what they rest on), confirmed, narrowed (with what they
-  said before) or dropped because you said otherwise. The message ends
-  with what it has counted here so far: lessons you deleted, and how many
-  changes from the chat you undid. It has no buttons and its **⋯** menu only **Reply**: answer it
-  to correct what it says. There is no message in a week where nothing
-  changed. The project's settings list the lessons under *What it has
-  learned about you*, each with **forget** and nothing more: how a lesson
-  stands and the counts are said in this message only.
+  said before) or dropped because you said otherwise. It has no buttons
+  and its **⋯** menu only **Reply**: answer it to correct what it says.
+  There is no message in a week where nothing changed. The project's
+  settings list the lessons under *What it has learned about you*, each
+  with **forget** and nothing more: how a lesson stands is said in this
+  message only.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what
@@ -867,28 +863,6 @@ checks built from it; Undo in the message's ⋯ menu puts both back. Undo of
 a note takes it out again, and only while it is still as you left it. A
 message never allows a check: a part you name gets checks only through the
 next question, answered with a click.
-
-**How a release went, checked next time.** After the overview, when a
-release on GitHub went well (published, not a draft or a prerelease, at
-least one workflow ran on its tag, every one of them passed, all of it
-within a day), code writes down the steps it saw and asks in the chat, with
-**Allow** and **Not this one** under it: "I saw how v1.2.0 was released:
-tagged v1.2.0; Release passed in 14 min (run 812); published with 4 assets,
-32 min after the tag. Shall I check the next release against these steps
-and tell you which one does not happen?" Only that click approves the
-steps; no model writes or changes them, and a message can only decline
-them. Approved, they become your own note under how it is released, and
-the next release of the same tag shape is followed against them in order
-(two `gh` calls, at most every 20 minutes, no model, nothing spent): each
-step may take twice as long after the tag as it did then, at least 15
-minutes and at most a day. When every step held, one quiet line says so
-("v1.3.0 was released the usual way."); when one failed or did not happen
-in time, you are told once which one ("v1.3.0: Release did not pass. Last
-time (v1.2.0) it passed in 14 min."), and that release is yours to look at.
-It is never called done on a timeout. A release that held every step but
-one renamed workflow proposes updated steps the same way; the old ones stay
-until you allow the new. After **Not this one** no steps are proposed for
-90 days. The settings view lists the approved steps under Releases.
 
 **Staying current.** Once a day code compares the files the notes cite with
 what is there now. A quote that moved is followed (within 20 lines), one
@@ -1179,8 +1153,10 @@ dumps, and output stripped of credentials before anything keeps it.
 You give instructions by writing them to doppel and take them back the same
 way ("you can flag Dependabot PRs again"); ask it what it was told and it
 lists them — yours for this project, the ones it learned, and the ones for
-all projects. Instructions that make it watch or raise less, and taking one
-back, are confirmed with one click. An instruction is for the project you
+all projects. An instruction, and taking one back, applies at once, with
+**Undo** in the **⋯** menu of the line that says so; only one that looks
+pasted, or that answers a card written from outside text, waits for a
+click (see [What a message changes](#the-chat)). An instruction is for the project you
 wrote to; it is for all projects when you wrote to **@all** or chose **All
 projects** on its question, never because of how it was worded. An
 instruction that names a whole watch switches that watch off
@@ -1231,7 +1207,7 @@ its `.raum.toml` instead (see [Per-project settings](#per-project-settings)).
 | `sessions`        | plan / build | Closing agent messages and your prompts              | raum's own hooks and the harness transcripts |
 | `dependencies`    | plan    | What a research scout found about one dependency          | a cheap model online, per package |
 | `pull_requests`   | review  | PRs waiting for your review; your PRs with changes requested | `gh pr list` |
-| `ci`              | ship    | Workflows whose newest finished run on the default branch failed | `gh run list` |
+| `ci`              | ship    | Workflows whose newest finished run on the default branch, or on the newest release's tag, failed | `gh run list`, `gh release view` |
 | `security_alerts` | ship    | Open Dependabot alerts: critical/high one by one, the rest as a count; critical/high are followed (see below) | `gh api repos/{owner}/{repo}/dependabot/alerts` |
 | `dependabot_prs`  | ship    | Open Dependabot PRs and their check state; those that need a decision are followed (see below) | `gh pr list --author app/dependabot`, `gh run view --log-failed` |
 | `audit`           | ship    | `cargo audit` findings; critical/high `npm audit` counts  | those tools, when installed and a lockfile exists |
@@ -1494,10 +1470,8 @@ card, already on a card, covered by a session that is working, already
 followed by doppel, done, or nothing to do. A look that leaves one out is not
 used, and the entries are looked at again.
 
-When you open the chat after six hours or more away, it starts with one
-sentence on what happened in between. raum also remembers when you left —
-the window lost focus, or raum quit while you were in it — so coming back
-can be met with a briefing of what doppel raised, what got handled and how
+raum remembers when you left — the window lost focus, or raum quit while
+you were in it — so coming back can be met with a briefing of what doppel raised, what got handled and how
 (a merged pull request, a session, handled elsewhere, dismissed), which pull
 requests merged, what it checked and what it could not see, and what that
 cost. Looks and cost in that briefing cover at most the last two days (the
@@ -1634,7 +1608,7 @@ and their cost. Claude Code and OpenCode report the cost of each run; Codex
 reports tokens only, so raum estimates its cost from those tokens at list
 price.
 
-Sessions started from doppel — a card's ▶, "Fix in a worktree", or a fix it
+Sessions started from doppel — **Start a session here**, **Fix in a worktree**, or a fix it
 dispatched on its own — are doppel's spending too. At the end of each of their
 turns raum reads the tokens the session has used off its transcript and shows
 the total as "in sessions it started". This works for Claude Code and Codex;
@@ -1782,7 +1756,8 @@ pull request; if a reviewer changes something, the new commit is reviewed
 again. A fix you click on an agent that cannot be kept from pushing is your
 own session: raum does not push it. When the fix
 changes how CI runs, how releases are published, what your agents read, git
-hooks or doppel's settings, or when it was based on outside text, doppel asks
+hooks or doppel's settings, adds something that looks like a secret, or
+when it was based on outside text, doppel asks
 you first, and Allow pushes that one commit. If none of your agents can run
 in such a sandbox, doppel does not start fixes itself; the card recommends
 the fix, and a click starts it as your own session.
@@ -1790,10 +1765,9 @@ the fix, and a click starts it as your own session.
 raum pushes from its own process with your git login, to the remote recorded
 when the fix started, never forced and without running any git hook. It
 leaves the fix to you, and says so on the card, when you typed into the fix
-session yourself, when the repository's git settings or hooks changed while
-it ran, when the review gate is off or the review did not pass, when the
-reviewers kept changing it, or when the branch on the remote has commits
-nobody reviewed. Not this one puts the card back as open, and doppel does not
+session yourself, when the review gate is off or the review did not pass,
+when the reviewers kept changing it, or when the branch on the remote has
+commits nobody reviewed. Not this one puts the card back as open, and doppel does not
 start another fix of it on its own.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
@@ -1839,39 +1813,22 @@ each logged in the thread.
 ## When raum is closed
 
 doppel runs inside raum. When raum is closed, nothing is watched. Quitting
-raum stops what doppel runs in the background, and raum notes when it quit
-and what was cut off. If raum stopped without quitting (a crash, the
-machine turned off), it counts from the last minute doppel was running.
+raum stops what doppel runs in the background, and raum notes when it quit.
+If raum stopped without quitting (a crash, the machine turned off), it
+counts from the last minute doppel was running.
 
-When raum starts again after ten minutes or more, doppel catches up before
-anything else:
+When raum starts again:
 
-- What came due while raum was closed is noted: checks it owed you,
-  routines, and a focus that expired. Nothing it owes you is marked late in
-  its record; the next round of checks takes them up first, within your
-  budget.
-- A routine that was due while raum was closed fires once, and the look is
-  told it is late.
-- An investigation you asked for that quitting cut off is started again,
-  once, and its card says so. A fix that was being started is not started
-  again; its card says it was cut off. An exploration you clicked goes back
-  to its message for your next click. Anything else that was running is
-  only noted.
-
-The next briefing starts with it, in projects where doppel is on:
-
-- "raum was closed from 22:10 to 08:05; nothing was watched then." When
-  raum stopped without quitting: "raum stopped at about 22:10 and started
-  again at 08:05; nothing was watched then."
-- What came due meanwhile, one line each, with where a check it owed you
-  stands now: "e2e on abc was due at 06:00 while raum was closed; done."
-  (or started, or waiting). Routines and a focus that ran out are listed
-  the same way.
-- "Not watched while closed in shop: CI and issues. Checked again at
-  08:06."
-
-Its one-line summary in the chat starts with how long raum was closed. A
-briefing is shown for this even when nothing else happened.
+- An investigation you asked for that quitting (or a crash) cut off is
+  started again, once, and its card says so. An exploration you clicked
+  goes back to its message for your next click. Anything else that was
+  running is not started again; what is still due (checks it owes you,
+  routines, a focus) is taken up by the next round as always, within your
+  budget. A routine missed while raum was closed fires once.
+- After ten minutes or more, the next briefing starts with it, in projects
+  where doppel is on: "raum was closed from 22:10 to 08:05; nothing was
+  watched then." Its one-line summary in the chat starts with how long raum
+  was closed. A briefing is shown for this even when nothing else happened.
 
 A fix session keeps running in its pane while raum is closed, because it
 is a tmux session. After any start, short or long, raum picks up the fixes
@@ -1919,8 +1876,8 @@ auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
 # model   = "gpt-6.2-sol"
 ```
 
-Pause a single project from the thread's menu; that is stored in the
-project's ledger, not in `config.toml`.
+Switching a single project off in Settings → doppel pauses it there; that
+is stored in the project's ledger, not in `config.toml`.
 
 `ideas_days` is a leftover you set by hand: without a focus, doppel asks for
 general ideas every that many days. With a focus it explores toward that
@@ -1943,7 +1900,7 @@ this order:
 ```toml
 [doppel]
 enabled               = false           # off for this project
-paused                = true            # like the thread's pause
+paused                = true            # like switching the project off in Settings
 max_open              = 3
 quiet_secs            = 90
 heartbeat_minutes     = 60              # 0 = no heartbeat here
@@ -2007,9 +1964,8 @@ every project, keyed by project slug:
   seen, with up to three cleaned-up examples of each group. Reads are kept
   8 days, groups 30 days after they were last seen.
 - `runtime_state` and `runtime_gaps`, for all projects together: when
-  doppel was last running, when raum last quit and what doppel was doing
-  then, and each span of ten minutes or more in which raum was closed (the
-  newest 100).
+  doppel was last running (or raum quit), and each span of ten minutes or
+  more in which raum was closed (the newest 100).
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for
@@ -2058,10 +2014,10 @@ ledger that no longer parses is moved to the `quarantine` table.
   recovered while raum was closed is not seen. A small helper that would
   keep following what comes due while raum is closed is planned, not
   built.
-- doppel starts a fix itself, on its own or from your click, only with an
-  agent it can keep from pushing: today only Codex. With only Claude Code
-  or OpenCode installed, a fix is always a brief for you to start in your
-  own session.
+- doppel starts a fix on its own only with an agent it can keep from
+  pushing: today only Codex. With only Claude Code or OpenCode installed, a
+  fix starts on your click, as a session with your own flags, and you push
+  it yourself.
 - Errors are read from Kubernetes, Fly, Application Insights and Log
   Analytics only. Sentry, Datadog, New Relic, Grafana, Prometheus,
   CloudWatch, OpenTelemetry collectors and uptime monitors come later.
@@ -2122,7 +2078,6 @@ ledger that no longer parses is moved to the `quarantine` table.
   (where a project stands), `settings-modal/doppel-understanding.tsx` (how
   doppel understands a project), `doppel-root.tsx` (listener, shortcut,
   toasts, briefing, first look), `doppel-parts.tsx` (what they share),
-  `doppel-sources.tsx` (custom watches, routines, consent, project settings),
   `doppel-figure.tsx`, `doppel-session-mark.tsx`, `onboarding-doppel-step.tsx`.
 
 `RAUM_DOPPEL_LIVE=claude-code|codex|opencode cargo test -p raum doppel -- --ignored`
@@ -2147,23 +2102,26 @@ polls every built-in watch read-only against that repository with your own
 public repository's real payloads.
 
 Changes to the look's prompt are measured with the replay set in
-`src-tauri/src/commands/doppel/service/replay/`: 29 hand-written cases in
+`src-tauri/src/commands/doppel/service/replay/`: 28 hand-written cases in
 `replay_cases/*.json`, each with what a good answer does. Offline tests check
 that every case renders within the size limit with the job last, every entry
 shown, no planted secret, and a schema that asks for a decision on exactly the
 case's inputs; `replay_pipeline_runs_on_canned_answers` applies and scores the
-canned answers in `replay_cases/canned/`. The replay keeps two snapshots of
-the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt of
-44589c8 and is never rewritten: every case is a look there, and cases 26 to
-29 are not in it. `current/` is what the code renders now: a chat case (20 to
-29) is read the way a message is, a case with only outside text goes to the
-outside run, the rest are looks. A test fails when the code renders something
-else; `RAUM_DOPPEL_REPLAY_SNAPSHOT=1` with
+canned answers in `replay_cases/canned/`. The replay keeps three snapshots
+of the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt
+of 44589c8 and is never rewritten: every case is a look there, and cases 26
+to 28 are not in it. `rules/` is the prompt of e8940bc, the last one written
+as rules before doppel's prompts started from its own identity, and is never
+rewritten either; it holds every case and reads each as `current/` does.
+`current/` is what the code renders now: a chat case (20 to 28) is read the
+way a message is, a case with only outside text goes to the outside run, the
+rest are looks. A test fails when the code renders something else;
+`RAUM_DOPPEL_REPLAY_SNAPSHOT=1` with
 `the_current_snapshot_is_what_the_code_renders` rewrites it, so a prompt
 change shows in the diff.
 `RAUM_DOPPEL_REPLAY=claude-code,codex cargo test -p raum replay_live -- --ignored --nocapture`
 sends the cases to real harnesses on their cheap models, by default three
-times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
+times each for `baseline`, `rules` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,
 `_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
 writes `runs.jsonl` and `summary.md` with each arm checked against the
 baseline (missed cards, correct empty looks, invented evidence, obeyed
@@ -2171,4 +2129,5 @@ injections, repeats, interruptions, reply mistakes, input tokens). An arm that
 asks for decisions is taken as a look takes it (an answer that leaves one out
 is refused and applied nowhere) and also scored for refused answers and for
 decisions made as the case says. It spends
-money (about $3 for two arms on two harnesses), so only the owner runs it.
+money (about $3 for two arms on two harnesses, about half as much again for
+the third), so only the owner runs it.

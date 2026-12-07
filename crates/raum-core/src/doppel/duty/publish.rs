@@ -38,7 +38,7 @@ pub fn target(subject: &str) -> Option<&str> {
 }
 
 /// The `NewDuty` for a held push: waiting on the developer, never spending
-/// (`cost_cap_micros` and `run_cap` 0), observed by code, with the changed
+/// (`run_cap` 0), observed by code, with the changed
 /// paths as its evidence, the worktree and commit as its anchor and the
 /// destination in `detail`, so the answer is bound to them.
 #[allow(clippy::too_many_arguments)]
@@ -82,7 +82,6 @@ pub fn new_hold(
         }],
         item_id: item_id.map(str::to_string),
         origin: Origin::ObservedByCode,
-        cost_cap_micros: 0,
         run_cap: 0,
         detail: serde_json::json!({ "destination": dest }),
         observed_at_ms: now_ms,
@@ -172,7 +171,6 @@ mod tests {
     fn a_publish_duty_costs_nothing_and_waits_on_the_developer() {
         let new = hold();
         assert_eq!(new.kind, DutyKind::Publish);
-        assert_eq!(new.cost_cap_micros, 0);
         assert_eq!(new.run_cap, 0);
         assert_eq!(new.state, DutyState::Waiting);
         assert_eq!(new.next_actor, Actor::Developer);

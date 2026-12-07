@@ -112,7 +112,6 @@ fn a_started_fix_opens_its_duty() {
         },
         harness: AgentKind::Codex,
         destination: None,
-        snapshot: None,
     };
     assert!(record_fix_started(
         &svc,

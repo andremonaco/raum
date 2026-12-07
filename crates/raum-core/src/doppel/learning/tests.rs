@@ -848,13 +848,13 @@ fn day_of(at: u64) -> String {
     format!("day{}", at.saturating_sub(NOW) / DAY_MS)
 }
 
-fn weekly(l: &Ledger, since: u64, counts: &LearningCounts) -> Option<WeeklyEntry> {
+fn weekly(l: &Ledger, since: u64) -> Option<WeeklyEntry> {
     let when = |c: Cited| match c {
         Cited::Prompt(seq) => Some(NOW + seq * DAY_MS),
         Cited::Said(seq) => Some(NOW + seq * DAY_MS),
         Cited::Episode(_) => None,
     };
-    weekly_entry(l, since, counts, &when, &day_of)
+    weekly_entry(l, since, &when, &day_of)
 }
 
 fn changed(at: u64, state: LessonState, text: &str) -> LessonChange {
@@ -869,7 +869,7 @@ fn changed(at: u64, state: LessonState, text: &str) -> LessonChange {
 #[test]
 fn nothing_changed_no_message() {
     let since = NOW + 7 * DAY_MS;
-    assert!(weekly(&Ledger::default(), since, &LearningCounts::default()).is_none());
+    assert!(weekly(&Ledger::default(), since).is_none());
     // Lessons from before the week: nothing new.
     let l = Ledger {
         lessons: vec![Lesson {
@@ -882,7 +882,7 @@ fn nothing_changed_no_message() {
         }],
         ..Ledger::default()
     };
-    assert!(weekly(&l, since, &LearningCounts::default()).is_none());
+    assert!(weekly(&l, since).is_none());
 }
 
 #[test]
@@ -937,21 +937,14 @@ fn the_message_lists_new_confirmed_narrowed_dropped() {
         ],
         ..Ledger::default()
     };
-    let counts = LearningCounts {
-        deleted: 4,
-        undone: 1,
-        receipts: 9,
-        ..LearningCounts::default()
-    };
-    let entry = weekly(&l, since, &counts).expect("a message");
+    let entry = weekly(&l, since).expect("a message");
     assert_eq!(
         entry.text,
         "What I picked up this week:\n\
          - New, not confirmed yet: Runs everything with bun (from what you typed on day8, day9)\n\
          - Confirmed: Keeps CI green first\n\
          - Narrowed: Wants tests for backend changes (was: Wants tests for every change)\n\
-         - Dropped: Ignores frontend refactors; you said otherwise on day10\n\
-         So far here: 4 lessons you deleted; 1 of 9 changes you undid."
+         - Dropped: Ignores frontend refactors; you said otherwise on day10"
     );
     assert_eq!(entry.lesson_ids, vec!["new", "conf", "narrow", "drop"]);
     assert!(!entry.text.contains('—'));

@@ -10,7 +10,7 @@ use raum_core::agent_state::PromptUpdated;
 use raum_core::config::{Autonomy, DoppelConfig, TrackedSession};
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::ledger::claim_marker;
-use raum_core::doppel::publish::{self as rules, Destination, git_dir_snapshot};
+use raum_core::doppel::publish::{self as rules, Destination};
 use raum_core::doppel::{DoppelItem, Duty, DutyFilter, ItemStatus, ThreadRole};
 use raum_core::provenance::PromptAuthor;
 
@@ -139,13 +139,12 @@ struct Fixture {
     svc: DoppelService,
     wt: PathBuf,
     bare: PathBuf,
-    common: String,
 }
 
 impl Fixture {
     /// A repository on `main` pushed to a bare remote, a worktree on the
     /// fix's branch, and the card as a fix raum publishes: started in
-    /// `SESSION`, with the destination and snapshot taken now.
+    /// `SESSION`, with the destination recorded now.
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
@@ -172,7 +171,6 @@ impl Fixture {
             &root,
             &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", BRANCH],
         );
-        let common = git_common_dir(&wt.to_string_lossy()).unwrap();
         let svc = DoppelService::with_root(&dir.join("state"));
         let fixture = Self {
             _dir: tmp,
@@ -180,14 +178,12 @@ impl Fixture {
             svc,
             wt,
             bare,
-            common,
         };
         fixture.start_fix();
         fixture
     }
 
     fn start_fix(&self) {
-        let snapshot = git_dir_snapshot(Path::new(&self.common));
         let dest = self.dest();
         let wt = self.wt.to_string_lossy().into_owned();
         self.svc.mutate(SLUG, |ledger, now| {
@@ -205,7 +201,6 @@ impl Fixture {
                 fix_worktree: Some(wt.clone()),
                 fix_harness: Some(AgentKind::Codex),
                 fix_destination: Some(dest.clone()),
-                fix_git_snapshot: snapshot.clone(),
                 fix_session: Some(SESSION.into()),
                 created_at_ms: now,
                 updated_at_ms: now,
@@ -617,38 +612,6 @@ fn the_gate_switched_off_hands_over() {
 }
 
 #[test]
-fn a_changed_git_config_or_hook_hands_over() {
-    let _path = path_lock();
-    block_on(async {
-        for change in ["hook", "config"] {
-            let f = Fixture::new();
-            let head = f.commit("src/cache.rs", "fn key() {}\n");
-            let common = PathBuf::from(&f.common);
-            if change == "hook" {
-                std::fs::write(common.join("hooks/pre-push"), "#!/bin/sh\nexit 0\n").unwrap();
-            } else {
-                git(
-                    &f.wt,
-                    &["config", "core.sshCommand", "ssh -o ProxyCommand=evil"],
-                );
-            }
-            let env = Env::with(passed(&head));
-            assert_eq!(
-                f.publish(&env).await,
-                PublishOutcome::HandedOver(rules::git_settings_changed(BRANCH)),
-                "{change}"
-            );
-            assert_eq!(f.remote_head(&f.bare), None, "{change}");
-            assert_eq!(
-                f.events(),
-                [rules::git_settings_changed(BRANCH)],
-                "{change}"
-            );
-        }
-    });
-}
-
-#[test]
 fn push_goes_to_the_recorded_url_not_the_remote_name() {
     let _path = path_lock();
     block_on(async {
@@ -656,13 +619,11 @@ fn push_goes_to_the_recorded_url_not_the_remote_name() {
         let head = f.commit("src/cache.rs", "fn key() {}\n");
         let decoy = f.dir.join("decoy.git");
         git(&f.dir, &["init", "-q", "--bare", decoy.to_str().unwrap()]);
-        // `origin` now names somewhere else; the snapshot is retaken so only
-        // the remote name differs from when the fix started.
+        // `origin` now names somewhere else.
         git(
             &f.wt,
             &["remote", "set-url", "origin", decoy.to_str().unwrap()],
         );
-        f.start_fix();
         let env = Env::with(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
         assert_eq!(f.remote_head(&f.bare), Some(head));
@@ -727,7 +688,6 @@ fn the_push_runs_no_hook_the_fix_wrote() {
         let f = Fixture::new();
         // The project keeps its hooks in the repository, as husky does.
         git(&f.wt, &["config", "core.hooksPath", ".githooks"]);
-        f.start_fix();
         let marker = f.dir.join("hook-ran");
         let head = f.commit(
             ".githooks/pre-push",

@@ -140,9 +140,6 @@ export interface DoppelItem {
   /** Why the look that raised this was started, when doppel picked the work
    *  on its own: what the card's "Why this?" shows. */
   because?: string;
-  /** What the developer said is wrong with it, from a reply: an agent
-   *  started on it is told. */
-  correction?: string;
   /** The chat message the developer asked for it in. */
   requestedSeq?: number;
 }
@@ -557,9 +554,6 @@ export interface DoppelView {
   situationQuestion?: DoppelSituationQuestion;
   /** doppel's one open question which read-only checks it may run. */
   checkQuestion?: DoppelCheckQuestion;
-  /** Release steps doppel saw, asking whether to check later releases
-   *  against them (Allow / Not this one). */
-  recipeQuestion?: DoppelRecipeQuestion;
   /** A DOPPEL.md or `.raum.toml` instructions nobody approved as they are
    *  now, one per path (Allow / Not this one; plan 70 A6). */
   textApprovals?: DoppelTextApproval[];
@@ -699,24 +693,6 @@ export interface DoppelSituation {
   last?: DoppelSelection & { atMs: number };
 }
 
-/** Release steps doppel saw once and proposes to check later releases
- *  against (plan 25 §3.18). The text is code-made. */
-export interface DoppelRecipeQuestion {
-  id: string;
-  text: string;
-  askedMs: number;
-}
-
-/** The user's Allow or Not this one under proposed release steps. Only a
- *  click calls it. Rejects with why it could not be taken. */
-export async function doppelRecipeAnswer(
-  projectSlug: string,
-  recipeId: string,
-  allow: boolean,
-): Promise<void> {
-  await invoke("doppel_recipe_answer", { projectSlug, recipeId, allow });
-}
-
 /** doppel asks whether it may follow a DOPPEL.md or `.raum.toml`
  *  instructions as they are now (plan 70 A6). The text is code-made;
  *  `preview` is what "Show the file" expands (redacted, at most 6000
@@ -765,7 +741,7 @@ export const doppelProjectPicture = (slug: string) =>
 
 // ── What doppel owes (plan 40) ───────────────────────────────────────────
 
-/** `publish`: the learning plan's; `recipe`: plan 25's; `respond` to
+/** `publish`: the learning plan's; `respond` to
  *  `operate`: the work kinds (plan 60). An older or newer kind the backend
  *  does not know arrives as `other`. */
 export type DoppelDutyKind =
@@ -774,7 +750,6 @@ export type DoppelDutyKind =
   | "fix"
   | "decision"
   | "publish"
-  | "recipe"
   | "respond"
   | "maintain"
   | "tidy"
@@ -1015,8 +990,6 @@ export interface DoppelStageView {
   now: string[];
   sights: DoppelSight[];
   gaps: string[];
-  /** Releases: the steps the owner approved, as code last saw them hold. */
-  recipe?: { learnedFrom: string; steps: string[] };
 }
 
 /** One check of doppel's question, built by code from the project's files. */
@@ -2163,19 +2136,11 @@ export async function researchDoppelItem(slug: string, id: string): Promise<Dopp
  *  first because raum keeps only the first 4 KB of a submitted prompt. Keep
  *  the `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
 export function doppelLaunchPrompt(
-  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why" | "correction">,
+  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why">,
 ): string {
   const body = item.prompt.trim() || item.title.trim();
   const why = item.why.trim();
-  const correction = item.correction?.trim();
-  return [
-    `(doppel:${item.id})\n`,
-    body,
-    why ? `\nContext: ${why}` : "",
-    correction ? `\nThe developer added: ${correction}` : "",
-  ]
-    .join("\n")
-    .trim();
+  return [`(doppel:${item.id})\n`, body, why ? `\nContext: ${why}` : ""].join("\n").trim();
 }
 
 /** Launch `harness` on `item` where it is (its worktree, or the project
@@ -2296,40 +2261,12 @@ export interface DoppelBriefing {
   /** When raum was closed in the window, oldest first: nothing was watched
    *  then. Said first. */
   closed: DoppelClosedSpan[];
-  /** What came due while raum was closed. */
-  missed: DoppelBriefMissed[];
-  /** Watches nobody looked at while raum was closed, per project. */
-  unwatched: DoppelBriefUnwatched[];
 }
 
-/** A span in which raum was closed. `clean`: it quit; otherwise it stopped
- *  without quitting and `fromMs` is its last sign of life. */
+/** A span in which raum was closed. */
 export interface DoppelClosedSpan {
   fromMs: number;
   toMs: number;
-  clean: boolean;
-}
-
-/** Something that came due while raum was closed. */
-export interface DoppelBriefMissed {
-  projectSlug: string;
-  what: "duty" | "routine" | "focus_expired";
-  dueMs: number;
-  /** The duty's title, the routine's name, the focus. */
-  note: string;
-  id?: string;
-  /** For a duty, what it is now. */
-  now?: "done" | "dropped" | "started" | "waiting";
-}
-
-/** The watches of one project nobody looked at while raum was closed. */
-export interface DoppelBriefUnwatched {
-  projectSlug: string;
-  watches: string[];
-  fromMs: number;
-  toMs: number;
-  /** When one of them answered again after raum started. */
-  checkedAgainMs?: number;
 }
 
 /** One duty in the briefing. */
@@ -2394,10 +2331,9 @@ export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
 export const doppelBriefingOpen = (b: DoppelBriefing): DoppelBriefItem[] =>
   b.raised.filter((i) => i.status === "open");
 
-/** Nothing raised, handled, merged, followed or come due while the user
- *  was away. */
+/** Nothing raised, handled, merged or followed while the user was away. */
 export const doppelBriefingQuiet = (b: DoppelBriefing): boolean =>
-  b.raised.length + doppelBriefingWins(b).count + b.duties.length + b.missed.length === 0;
+  b.raised.length + doppelBriefingWins(b).count + b.duties.length === 0;
 
 /**
  * What got handled: cards closed as done (`handled` also lists cards the
@@ -2435,36 +2371,12 @@ export function doppelBriefingSummary(b: DoppelBriefing): string {
   return `While you were away (${lines.away}): ${[closed, what].filter(Boolean).join(" · ")}`;
 }
 
-/** What it is now, for a duty that came due while raum was closed. */
-const MISSED_NOW: Record<NonNullable<DoppelBriefMissed["now"]>, string> = {
-  done: "done",
-  dropped: "dropped",
-  started: "started",
-  waiting: "waiting",
-};
-
 /** When raum was closed, one sentence per span. */
 function closedLines(b: DoppelBriefing): string[] {
-  return b.closed.map((c) => {
-    const from = doppelWhen(c.fromMs, b.untilMs);
-    const to = doppelWhen(c.toMs, b.untilMs);
-    return c.clean
-      ? `raum was closed from ${from} to ${to}; nothing was watched then.`
-      : `raum stopped at about ${from} and started again at ${to}; nothing was watched then.`;
-  });
-}
-
-/** What came due while raum was closed, one sentence each. */
-function missedLine(m: DoppelBriefMissed, until: number): string {
-  const at = doppelWhen(m.dueMs, until);
-  switch (m.what) {
-    case "routine":
-      return `The routine “${m.note}” was due at ${at} while raum was closed.`;
-    case "focus_expired":
-      return `Your focus “${m.note}” ran out at ${at} while raum was closed.`;
-    default:
-      return `${m.note} was due at ${at} while raum was closed${m.now ? `; ${MISSED_NOW[m.now]}` : ""}.`;
-  }
+  return b.closed.map(
+    (c) =>
+      `raum was closed from ${doppelWhen(c.fromMs, b.untilMs)} to ${doppelWhen(c.toMs, b.untilMs)}; nothing was watched then.`,
+  );
 }
 
 /** How the face greets a briefing: pleased when something was handled,
@@ -2503,9 +2415,6 @@ export function doppelBriefingLines(
   quiet: string | null;
   /** When raum was closed: one sentence per span, said first. */
   closed: string[];
-  /** What came due meanwhile, and the watches nobody looked at, one
-   *  sentence each. */
-  missed: string[];
 } {
   const away = doppelAge(b.sinceMs, b.untilMs);
   const done = doppelBriefingWins(b).count;
@@ -2549,17 +2458,6 @@ export function doppelBriefingLines(
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
     quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
     closed: closedLines(b),
-    missed: [
-      ...b.missed.map((m) => missedLine(m, b.untilMs)),
-      ...b.unwatched.map((u) => {
-        const watches = listWords(inWatchOrder(u.watches).map(doppelWatchShort));
-        const again =
-          u.checkedAgainMs != null
-            ? `Checked again at ${doppelWhen(u.checkedAgainMs, b.untilMs)}.`
-            : "Not checked again yet.";
-        return `Not watched while closed in ${projectName(u.projectSlug)}: ${watches}. ${again}`;
-      }),
-    ],
   };
 }
 
@@ -2916,7 +2814,6 @@ function onlyCard(view: DoppelView): DoppelItem | undefined {
   const open = view.items.filter((i) => i.status === "open");
   const asks =
     (view.checkQuestion ? 1 : 0) +
-    (view.recipeQuestion ? 1 : 0) +
     (view.textApprovals?.length ?? 0) +
     doppelConsentRequests(view).length +
     view.permissionOffers.length;
@@ -3329,7 +3226,6 @@ export type DoppelEntry = { key: string; atMs: number; slug: string } & (
   | { kind: "card"; item: DoppelItem }
   | { kind: "closed"; item: DoppelItem }
   | { kind: "checks"; question: DoppelCheckQuestion }
-  | { kind: "recipe_question"; question: DoppelRecipeQuestion }
   | { kind: "text_approval"; approval: DoppelTextApproval }
   | { kind: "consent"; source: DoppelSource }
   | { kind: "offer"; offer: DoppelPermissionOffer }
@@ -3419,16 +3315,6 @@ export function doppelTimeline(
         atMs: question.askedMs,
         slug,
         question,
-      });
-    }
-    const recipe = view.recipeQuestion;
-    if (recipe) {
-      entries.push({
-        kind: "recipe_question",
-        key: `${slug}:r:${recipe.id}`,
-        atMs: recipe.askedMs,
-        slug,
-        question: recipe,
       });
     }
     const checks = view.checkQuestion;

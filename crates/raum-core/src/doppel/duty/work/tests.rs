@@ -75,7 +75,6 @@ fn every_kind_has_a_spec_and_a_registered_source() {
         assert!(work_kind(kind).is_some(), "{kind:?}");
         // The picker lifts what is due; a kind's home is never Due.
         assert_ne!(spec.rung, Rung::Due, "{kind:?}");
-        assert!(spec.max_live <= super::super::MAX_LIVE_PER_KIND, "{kind:?}");
         // What a sync opens carries the one number of runs per duty: a duty
         // without runs may not spend at all.
         let new = new_duty(kind, "s:1", "S", NOW).unwrap();
@@ -287,7 +286,6 @@ fn a_duty_never_starts_past_its_runs_or_three_tries() {
     // What a step cost earlier does not stop it: the budget does.
     let mut costly = duty("d4", DutyKind::Maintain, "update:serde");
     costly.spent_micros = 5_000_000;
-    costly.cost_cap_micros = 250_000;
     assert_eq!(step_gate(&gate(&costly)), Ok(()));
     // Three failed tries stop it too, and say so.
     let mut failing = duty("d3", DutyKind::Respond, "issue:14");
@@ -747,16 +745,9 @@ fn a_reply_never_starts_work_or_grants_anything() {
             // runs stay, and it never sits at a step that runs by itself.
             assert_eq!(d.origin, before.origin, "{kind:?} {verdict:?}");
             assert_eq!(
-                (
-                    d.run_cap,
-                    d.cost_cap_micros,
-                    d.runs,
-                    d.spent_micros,
-                    d.attempts
-                ),
+                (d.run_cap, d.runs, d.spent_micros, d.attempts),
                 (
                     before.run_cap,
-                    before.cost_cap_micros,
                     before.runs,
                     before.spent_micros,
                     before.attempts

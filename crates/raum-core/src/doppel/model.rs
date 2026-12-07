@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use serde::{Deserialize, Serialize};
 
 use super::origin::{Origin, PromptAuthor};
-use super::publish::{Destination, GitDirSnapshot};
+use super::publish::Destination;
 use super::secrets::redact_text;
 use crate::agent::AgentKind;
 
@@ -149,6 +149,11 @@ pub struct DoppelItem {
     /// The user asked for this item to be investigated.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub research_requested: bool,
+    /// An investigation of it is running: set when one starts, cleared when
+    /// it ends. Still set when raum starts, it was cut off by the quit (or
+    /// a crash).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub research_running: bool,
     /// What a look wanted a stronger agent to do with this while that was
     /// set to "when I click": shown on the card as doppel's recommendation.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,9 +215,6 @@ pub struct DoppelItem {
     /// pushing; the developer pushes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_destination: Option<Destination>,
-    /// The repository's git `config` and hooks when that fix started.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fix_git_snapshot: Option<GitDirSnapshot>,
     /// The session that fix runs in, as started. Kept when the claim moves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_session: Option<String>,
@@ -251,13 +253,6 @@ pub struct DoppelItem {
     /// "Why this?" shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub because: Option<String>,
-    /// The developer said in the chat that this card is right.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub endorsed: bool,
-    /// What the developer said is right instead, in the chat (redacted, at
-    /// most 600 characters).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub correction: Option<String>,
     /// The developer asked for this card in the chat, in message `seq`. Their
     /// own task is no verdict on what doppel raises.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -413,10 +408,7 @@ impl DoppelItem {
             || self.research_requested
             || self.dismiss_reason == Some(DismissReason::AlreadyDone)
             // The user merged doppel's fix.
-            || (by_doppel && merged)
-            // They said in the chat that it is right, or how it is right.
-            || self.endorsed
-            || self.correction.is_some();
+            || (by_doppel && merged);
         match self.status {
             // "It's wrong" is a verdict on this card, not on its category —
             // but this card must not come back.
@@ -968,9 +960,6 @@ pub struct Ledger {
     pub text_questions: Vec<TextQuestion>,
     /// When the weekly message on what doppel picked up was last posted.
     pub last_weekly_ms: u64,
-    /// When the first one was (what the counts of undone changes start
-    /// from); 0 until then.
-    pub first_weekly_ms: u64,
     /// When doppel last thought over how its reports were taken,
     /// successfully.
     pub last_reflect_ms: u64,

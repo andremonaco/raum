@@ -329,7 +329,6 @@ pub fn run() {
             commands::doppel::doppel_permission_set,
             commands::doppel::doppel_situation_answer,
             commands::doppel::doppel_checks_answer,
-            commands::doppel::doppel_recipe_answer,
             commands::doppel::doppel_text_approve,
             commands::doppel::doppel_check_leave_out,
             commands::doppel::doppel_understanding,

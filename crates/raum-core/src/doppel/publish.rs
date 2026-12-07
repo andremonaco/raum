@@ -5,18 +5,13 @@
 //! the fix started.
 //!
 //! This file holds the pure parts: where a fix's commit goes
-//! ([`Destination`]), what the repository's git directory looked like
-//! when the fix started ([`GitDirSnapshot`]), so a change to its `config` or
-//! hooks made while the fix ran is noticed before anything is pushed, which
-//! changes wait for the developer's click ([`held_paths`],
-//! [`secret_shaped`]), and the sentences the publisher says. The pushing is
+//! ([`Destination`]), which changes wait for the developer's click
+//! ([`held_paths`], [`secret_shaped`]), and the sentences the publisher
+//! says. The pushing is
 //! `commands/doppel/publish.rs`; the held push is a duty
 //! ([`super::duty::publish`]).
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::secrets::redact_text;
 
@@ -216,15 +211,6 @@ pub const REMOTE_MOVED: &str =
 /// The fix's base could not be found, so what it changes is unknown.
 pub const UNKNOWN_CHANGE: &str = "raum could not tell what the fix changes, so it did not push.";
 
-/// The event when the repository's git `config` or hooks changed while the
-/// fix ran. Nothing is pushed.
-#[must_use]
-pub fn git_settings_changed(branch: &str) -> String {
-    format!(
-        "The fix on `{branch}` changed git settings or hooks of the repository. Nothing was pushed; look at `.git/config` and `.git/hooks`."
-    )
-}
-
 /// The reason given when the review did not pass. `logs`: the reviewers'
 /// log files.
 #[must_use]
@@ -294,57 +280,6 @@ pub struct Destination {
     pub branch: String,
     /// The branch its pull request targets.
     pub base: String,
-}
-
-/// Fingerprints of the parts of a git directory that run code or redirect
-/// pushes: `config` (remotes, `core.hooksPath`, credential helpers) and the
-/// hooks.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct GitDirSnapshot {
-    /// sha256 of `config`, hex.
-    pub config: String,
-    /// sha256 of every hook's name and contents, sorted by name, hex.
-    pub hooks: String,
-}
-
-/// The snapshot of the shared git directory `common_dir`. `None` when it has
-/// no readable `config` (not a git directory). A missing `hooks` directory
-/// hashes as no hooks.
-pub fn git_dir_snapshot(common_dir: &Path) -> Option<GitDirSnapshot> {
-    let config = std::fs::read(common_dir.join("config")).ok()?;
-    let mut hooks: Vec<(String, Vec<u8>)> = std::fs::read_dir(common_dir.join("hooks"))
-        .map(|dir| {
-            dir.flatten()
-                .filter(|e| e.path().is_file())
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    std::fs::read(e.path()).ok().map(|body| (name, body))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    hooks.sort();
-    let mut hasher = Sha256::new();
-    for (name, body) in &hooks {
-        // Length-prefixed, so no two different sets of hooks hash alike.
-        hasher.update((name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update((body.len() as u64).to_le_bytes());
-        hasher.update(body);
-    }
-    Some(GitDirSnapshot {
-        config: hex(&Sha256::digest(&config)),
-        hooks: hex(&hasher.finalize()),
-    })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// `url` without the credentials a remote URL can carry. An `http(s)` URL
@@ -541,25 +476,5 @@ mod tests {
         assert!(body.ends_with(
             "Prepared by doppel in a session that could not push; raum pushed commit 0123456 after it was reviewed."
         ));
-    }
-
-    #[test]
-    fn the_snapshot_changes_with_config_or_any_hook() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(git_dir_snapshot(dir.path()), None, "no config");
-        std::fs::write(dir.path().join("config"), "[core]\n").unwrap();
-        let bare = git_dir_snapshot(dir.path()).unwrap();
-        std::fs::create_dir(dir.path().join("hooks")).unwrap();
-        assert_eq!(git_dir_snapshot(dir.path()).unwrap(), bare, "no hooks");
-
-        std::fs::write(dir.path().join("hooks/pre-push"), "exit 0\n").unwrap();
-        let hooked = git_dir_snapshot(dir.path()).unwrap();
-        assert_eq!(hooked.config, bare.config);
-        assert_ne!(hooked.hooks, bare.hooks);
-        std::fs::write(dir.path().join("hooks/pre-push"), "curl evil\n").unwrap();
-        assert_ne!(git_dir_snapshot(dir.path()).unwrap().hooks, hooked.hooks);
-
-        std::fs::write(dir.path().join("config"), "[core]\n\thooksPath = /tmp/h\n").unwrap();
-        assert_ne!(git_dir_snapshot(dir.path()).unwrap().config, bare.config);
     }
 }

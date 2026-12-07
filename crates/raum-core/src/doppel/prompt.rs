@@ -1582,23 +1582,12 @@ every unused field to null. If nothing qualifies, return {{\"reply\": null, \"op
     p
 }
 
-/// "The developer added: …", the correction they gave the card in the
-/// chat (redacted when it was stored), for the briefs of the stronger
-/// agents. `None` without one.
-fn developer_added(item: &DoppelItem) -> Option<String> {
-    let correction = item.correction.as_deref().map(str::trim)?;
-    (!correction.is_empty()).then(|| format!("The developer added: {}", redact_text(correction)))
-}
-
 /// Brief for the stronger agent investigating one item.
 pub fn build_research_prompt(project_name: &str, project_root: &str, item: &DoppelItem) -> String {
     let mut p = format!(
         "Project: {project_name} — {project_root}\n\n# Question\n{}\n\n# Why it came up\n{}\n",
         item.title, item.why
     );
-    if let Some(correction) = developer_added(item) {
-        let _ = writeln!(p, "{correction}");
-    }
     if !item.evidence.is_empty() {
         p.push_str("\n# Pointers\n");
         for e in &item.evidence {
@@ -1690,9 +1679,6 @@ pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
     });
     if !item.why.trim().is_empty() {
         let _ = write!(p, "\n\nContext: {}", item.why.trim());
-    }
-    if let Some(correction) = developer_added(item) {
-        let _ = write!(p, "\n\n{correction}");
     }
     if !item.evidence.is_empty() {
         p.push_str("\n\nPointers:\n");

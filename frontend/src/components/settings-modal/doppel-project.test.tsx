@@ -776,22 +776,6 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
     expect(within(panel).queryAllByRole("checkbox")).toEqual([]);
   });
 
-  it("lists the release steps the owner approved under Releases", async () => {
-    const u = understanding();
-    u.stages[1]!.recipe = {
-      learnedFrom: "v1.2.0",
-      steps: ["tagged v1.2.0", "Release passed in 14 min (run 812)"],
-    };
-    withModel(u);
-    const panel = await screen.findByTestId("doppel-understanding");
-    const [deploy, release] = within(panel).getAllByTestId("doppel-understanding-stage");
-    expect(within(deploy!).queryByTestId("doppel-understanding-recipe")).toBeNull();
-    expect(within(release!).getByTestId("doppel-understanding-recipe").textContent).toBe(
-      "Releases are checked against the steps you approved from v1.2.0: tagged v1.2.0; Release passed in 14 min (run 812)",
-    );
-    expect(within(panel).queryAllByRole("button")).toEqual([]);
-  });
-
   it("sits above what else it noted, which keeps only facts outside the model", async () => {
     withModel(
       understanding(),

@@ -5,7 +5,7 @@
 
 use super::{
     CHANGED_SINCE, Choice, Effect, EffectChoice, EffectState, EffectView, MessageEffect,
-    VerdictKind, closes, doing, failed_line,
+    VerdictKind, doing, failed_line,
 };
 use crate::doppel::model::{EscalationMode, MessageScope};
 use crate::doppel::situation::{FILES_SERVICE_ID, RELEASE_ID};
@@ -144,18 +144,6 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
             VerdictKind::AlreadyHandled => "Marked done: handled by you.".to_string(),
             VerdictKind::Corrected => "Noted your words in its place.".to_string(),
         },
-        Effect::Verdict {
-            verdict, item_id, ..
-        } => {
-            let title = w.title(item_id.as_deref());
-            match verdict {
-                VerdictKind::Agreed => format!("Noted: \"{title}\" stays open."),
-                VerdictKind::Wrong => format!("Closed as wrong: {title}"),
-                VerdictKind::NotWanted => format!("Closed: {title}"),
-                VerdictKind::AlreadyHandled => format!("Marked done: {title}"),
-                VerdictKind::Corrected => format!("Added your correction to \"{title}\"."),
-            }
-        }
         Effect::Focus { text, due_ms, .. } => match due_ms {
             Some(due) => format!(
                 "Noted: you are working toward \"{text}\". By {}.",
@@ -196,9 +184,6 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
         Effect::LeaveOut { label, .. } => {
             format!("Left out of the checks I asked about: {label}.")
         }
-        Effect::DeclineRecipe { learned_from, .. } => {
-            format!("I will not check releases against the steps from {learned_from}.")
-        }
         Effect::Note { slot, text, part } => format!(
             "Noted for {}, {}: \"{text}\"{}",
             w.project,
@@ -214,7 +199,7 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
                 format!("Forgot: \"{text}\"")
             }
         }
-        Effect::Start { .. } | Effect::Learned { .. } => return None,
+        Effect::Start { .. } | Effect::Learned { .. } | Effect::Verdict { .. } => return None,
     })
 }
 
@@ -370,12 +355,6 @@ fn question<F: Fn(&str) -> Option<String>>(
             }
             q
         }
-        Effect::DeclineRecipe {
-            learned_from,
-            approved: true,
-            ..
-        } => format!("Stop checking releases against the steps you approved from {learned_from}?"),
-        Effect::DeclineRecipe { .. } => return None,
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -448,8 +427,6 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         | Effect::Support { .. }
         | Effect::Note { .. } => pair("Note it", "Don't"),
         Effect::Wrong { .. } => pair("Forget it", "Keep it"),
-        Effect::DeclineRecipe { approved: true, .. } => pair("Stop", "Keep checking"),
-        Effect::DeclineRecipe { .. } => Vec::new(),
         Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
@@ -461,10 +438,7 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
 
 /// What Undo of an applied effect is called; `None` when there is nothing
 /// to undo (it changed nothing, or started a run).
-fn undo_label<F: Fn(&str) -> Option<String>>(
-    e: &MessageEffect,
-    w: &Wording<'_, F>,
-) -> Option<String> {
+fn undo_label(e: &MessageEffect) -> Option<String> {
     if e.state != EffectState::Applied || e.before == e.after {
         return None;
     }
@@ -476,13 +450,6 @@ fn undo_label<F: Fn(&str) -> Option<String>>(
             format!("Undo: let it {} on its own again", verb(*capability))
         }
         Effect::WebOff { .. } => "Undo: let it search the web on its own again".to_string(),
-        Effect::Verdict {
-            verdict, item_id, ..
-        } => match verdict {
-            v if closes(*v) => format!("Undo: reopen \"{}\"", w.title(item_id.as_deref())),
-            VerdictKind::Corrected => "Undo: remove the correction".to_string(),
-            _ => "Undo: take that back".to_string(),
-        },
         Effect::Learned { watch, .. } => format!("Undo: keep raising {}", source_label(watch)),
         Effect::Focus { .. } => "Undo: forget this aim".to_string(),
         Effect::Unfocus { text, .. } => format!("Undo: keep working toward \"{text}\""),
@@ -498,10 +465,7 @@ fn undo_label<F: Fn(&str) -> Option<String>>(
         Effect::LeaveOut { label, .. } => format!("Undo: ask about {label} again"),
         Effect::Note { text, .. } => format!("Undo: forget \"{text}\""),
         Effect::Wrong { text, .. } => format!("Undo: bring back \"{text}\""),
-        Effect::DeclineRecipe { learned_from, .. } => {
-            format!("Undo: bring back the release steps from {learned_from}")
-        }
-        Effect::Start { .. } => return None,
+        Effect::Start { .. } | Effect::Verdict { .. } => return None,
     })
 }
 
@@ -568,7 +532,7 @@ pub fn view(
         item_id: e.effect.item_id().map(str::to_string),
         line,
         choices: choices(e, project_name),
-        undo_label: undo_label(e, &w),
+        undo_label: undo_label(e),
         outcome: outcome(e),
     }
 }

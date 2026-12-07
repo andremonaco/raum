@@ -102,8 +102,6 @@ pub struct KindSpec {
     /// lines): it runs with no tools at all, and what it decides only
     /// proposes.
     pub outside_text: bool,
-    /// Live duties of the kind per project; its sync opens no more.
-    pub max_live: usize,
 }
 
 /// The five kinds (plan 60 §3.0).
@@ -116,7 +114,6 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: false,
         outside_text: true,
-        max_live: 5,
     },
     KindSpec {
         kind: DutyKind::Maintain,
@@ -126,7 +123,6 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: false,
         outside_text: false,
-        max_live: 5,
     },
     KindSpec {
         kind: DutyKind::Tidy,
@@ -136,7 +132,6 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: true,
         outside_text: false,
-        max_live: 1,
     },
     KindSpec {
         kind: DutyKind::Evolve,
@@ -146,7 +141,6 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Strong,
         optional: true,
         outside_text: false,
-        max_live: 1,
     },
     KindSpec {
         kind: DutyKind::Operate,
@@ -156,7 +150,6 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: false,
         outside_text: true,
-        max_live: 6,
     },
 ];
 
@@ -179,7 +172,6 @@ pub fn work_kind(kind: DutyKind) -> Option<WorkKind> {
         | DutyKind::Condition
         | DutyKind::Fix
         | DutyKind::Decision
-        | DutyKind::Recipe
         | DutyKind::Publish
         | DutyKind::Other => return None,
     })
@@ -431,7 +423,6 @@ fn reasons(duty: &Duty, now_ms: u64) -> (String, String) {
         | DutyKind::Condition
         | DutyKind::Fix
         | DutyKind::Decision
-        | DutyKind::Recipe
         | DutyKind::Publish
         | DutyKind::Other => {
             let title = work_title(duty);
@@ -754,7 +745,6 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
         | DutyKind::Condition
         | DutyKind::Fix
         | DutyKind::Decision
-        | DutyKind::Recipe
         | DutyKind::Publish
         | DutyKind::Other => Vec::new(),
     }

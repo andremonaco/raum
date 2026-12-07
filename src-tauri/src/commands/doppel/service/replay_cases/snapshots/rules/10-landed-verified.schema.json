@@ -2,15 +2,47 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "reply",
+    "dispositions",
     "ops"
   ],
   "properties": {
-    "reply": {
-      "type": [
-        "string",
-        "null"
-      ]
+    "dispositions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "j91",
+        "j92",
+        "c_ab12cd"
+      ],
+      "properties": {
+        "j91": {
+          "type": "string",
+          "enum": [
+            "new_card",
+            "on_card",
+            "done",
+            "no_work"
+          ]
+        },
+        "j92": {
+          "type": "string",
+          "enum": [
+            "new_card",
+            "on_card",
+            "followed",
+            "done",
+            "no_work"
+          ]
+        },
+        "c_ab12cd": {
+          "type": "string",
+          "enum": [
+            "verified",
+            "not_done",
+            "cannot_tell"
+          ]
+        }
+      }
     },
     "ops": {
       "type": "array",
@@ -29,28 +61,19 @@
           "session",
           "note",
           "mode",
-          "watch",
-          "sources",
-          "due"
+          "inputs"
         ],
         "properties": {
           "op": {
             "type": "string",
             "enum": [
-              "instruction",
-              "unrule",
-              "task",
-              "ask",
-              "verdict",
-              "focus",
-              "unfocus",
-              "promise",
-              "relied_on",
-              "note",
-              "wrong",
-              "leave_out",
-              "decline_recipe",
-              "question"
+              "add",
+              "claim",
+              "resolve",
+              "reopen",
+              "retire",
+              "escalate",
+              "verify"
             ]
           },
           "id": {
@@ -116,26 +139,18 @@
               "null"
             ]
           },
-          "watch": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sources": {
+          "inputs": {
             "type": [
               "array",
               "null"
             ],
             "items": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "j91",
+                "j92"
+              ]
             }
-          },
-          "due": {
-            "type": [
-              "string",
-              "null"
-            ]
           }
         }
       }

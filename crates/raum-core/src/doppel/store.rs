@@ -20,8 +20,7 @@
 //! * `episodes` — what the developer clicked, and what doppel or an agent did
 //!   on its own, kept by age for learning (`store/learning.rs`).
 //! * `runtime_state`, `runtime_gaps` — app-wide: when doppel was last
-//!   alive, when raum quit, and the spans it did not run
-//!   (`store/runtime.rs`).
+//!   alive, and the spans it did not run (`store/runtime.rs`).
 //! * `removed_projects` — projects removed from raum, by canonical root. Their
 //!   data stays; the next registration of the same root adopts it under its
 //!   new slug, and the old slug is retired: writes to it are refused.
@@ -1061,33 +1060,6 @@ impl DoppelStore {
                 params![slug, sql_int(from_seq)],
             )
         })
-    }
-
-    /// The changes chat messages made in `slug` since `since_ms`, and how
-    /// many of them the developer undid: `(applied, undone)`. A change is an
-    /// effect that was applied (and may since be undone); a verdict, a
-    /// refusal or a question still waiting is none.
-    pub fn effect_counts(&self, slug: &str, since_ms: u64) -> (u32, u32) {
-        self.read_or_empty(slug, |conn| {
-            Ok(conn
-                .prepare_cached(
-                    "SELECT COUNT(*), COALESCE(SUM(state = 'undone'), 0)
-                     FROM message_effects
-                     WHERE project = ?1 AND kind <> 'verdict'
-                       AND state IN ('applied', 'undone') AND created_at_ms >= ?2",
-                )?
-                .query_row(params![slug, sql_int(since_ms)], |r| {
-                    let n: i64 = r.get(0)?;
-                    let u: i64 = r.get(1)?;
-                    Ok(vec![(
-                        u32::try_from(n).unwrap_or(u32::MAX),
-                        u32::try_from(u).unwrap_or(u32::MAX),
-                    )])
-                })?)
-        })
-        .into_iter()
-        .next()
-        .unwrap_or_default()
     }
 
     /// The verdicts the developer gave since `since_ms` and did not undo,

@@ -22,13 +22,12 @@ use super::prompt::{
 use super::secrets::redact_text;
 use super::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation, Support};
 use super::sources::{BUILTIN_SOURCES, source_label};
-use super::understanding::recipe::{MAX_RECIPES, RecipeStatus};
 use super::understanding::{Entry, LifeStage, PROVIDERS, SLOTS, Understanding, find_provider};
 use crate::usage::time::{MS_PER_DAY, local_day_label};
 
 /// The ops a message's ingest may return: the changes code knows how to
 /// make, and `question` for everything that wants words.
-pub const INGEST_OPS: [&str; 14] = [
+pub const INGEST_OPS: [&str; 13] = [
     "instruction",
     "unrule",
     "task",
@@ -41,7 +40,6 @@ pub const INGEST_OPS: [&str; 14] = [
     "note",
     "wrong",
     "leave_out",
-    "decline_recipe",
     "question",
 ];
 /// The ops a chat answer may return.
@@ -122,9 +120,6 @@ pub struct IngestInput<'a> {
     /// The open check question's items not left out: key, label
     /// ([`open_checks`]). Empty under `scope == All`.
     pub checks: &'a [(String, String)],
-    /// The release steps doppel checks releases against or asks about: id,
-    /// line ([`offered_recipes`]). Empty under `scope == All`.
-    pub recipes: &'a [(String, String)],
 }
 
 /// "Friday, 2026-12-04": today, local, as the ingest run reads it so it can
@@ -263,30 +258,6 @@ pub fn open_checks(u: &Understanding) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The release steps a message may decline: the proposed and approved
-/// recipes, at most [`MAX_RECIPES`]: id, line.
-#[must_use]
-pub fn offered_recipes(u: &Understanding) -> Vec<(String, String)> {
-    u.recipes
-        .iter()
-        .filter(|r| r.live())
-        .take(MAX_RECIPES)
-        .map(|r| {
-            let how = if r.status == RecipeStatus::Approved {
-                "checked against them since you approved them"
-            } else {
-                "asked about them"
-            };
-            let steps: Vec<&str> = r.steps.iter().map(|s| s.evidence.as_str()).collect();
-            let steps = one_line(&steps.join("; "), 200);
-            (
-                r.id.clone(),
-                format!("{how}, learned from {}: {steps}", r.learned_from),
-            )
-        })
-        .collect()
-}
-
 /// The project-model sections of the ingest prompt (project scope only).
 fn render_model_sections(i: &IngestInput<'_>, p: &mut String) {
     p.push_str("\n# What doppel has noted about how this project works\n");
@@ -300,12 +271,6 @@ fn render_model_sections(i: &IngestInput<'_>, p: &mut String) {
         p.push_str("\n# The checks doppel is asking to run (the question is still open)\n");
         for (key, label) in i.checks {
             let _ = writeln!(p, "- [{key}] {}", one_line(label, 200));
-        }
-    }
-    if !i.recipes.is_empty() {
-        p.push_str("\n# Release steps doppel checks releases against or asks about\n");
-        for (id, line) in i.recipes {
-            let _ = writeln!(p, "- [{id}] {line}");
         }
     }
     p.push_str("\n# Where a note can go\n");
@@ -448,25 +413,9 @@ pub fn build_ingest_prompt(i: &IngestInput<'_>) -> String {
         render_model_sections(i, &mut p);
     }
 
-    if i.scope == MessageScope::Project && !i.recipes.is_empty() {
-        p.push_str(&INGEST_JOB.replacen(
-            QUESTION_OP,
-            &format!("{DECLINE_RECIPE_OP}{QUESTION_OP}"),
-            1,
-        ));
-    } else {
-        p.push_str(INGEST_JOB);
-    }
+    p.push_str(INGEST_JOB);
     p
 }
-
-/// The `question` op's line in [`INGEST_JOB`]; the recipe op goes right
-/// before it.
-const QUESTION_OP: &str = "- `question` —";
-/// The `decline_recipe` op, only when release steps are listed.
-const DECLINE_RECIPE_OP: &str = "- `decline_recipe` — they do not want releases checked against \
-steps listed under \"Release steps\" (\"don't check releases that way\"). `id`: its id. When they \
-agree to the steps, return `question`: only their click on the question's button can agree.\n";
 
 /// The ingest run's job (plan 50 §3.3), last so it is read right before the
 /// answer.

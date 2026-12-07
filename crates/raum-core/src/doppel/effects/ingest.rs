@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::{
-    CARD_VERDICTS, Effect, EffectState, Lean, MAX_EFFECTS, MessageEffect, PASTED_CHARS,
-    PASTED_LINES, VerdictKind, rule_text, watch_of,
+    Effect, EffectState, Lean, MAX_EFFECTS, MessageEffect, PASTED_CHARS, PASTED_LINES, VerdictKind,
+    rule_text, watch_of,
 };
 use crate::doppel::knowledge::{Probe, ProbeStatus};
 use crate::doppel::ledger::{MAX_PROMPT_CHARS, MAX_WHY_CHARS, clip, title_key};
@@ -18,7 +18,6 @@ use crate::doppel::model::{
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation};
 use crate::doppel::trust::Capability;
-use crate::doppel::understanding::recipe::RecipeStatus;
 use crate::doppel::understanding::{
     MAX_ENTRY_CHARS, Part, ScopeFrom, ScopeValue, Understanding, parse_slot,
 };
@@ -51,7 +50,7 @@ pub fn not_in_message(value: &str) -> String {
 pub const WEB_MODE: &str = "web";
 
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 13] = [
+const RECOGNISED: [&str; 12] = [
     "instruction",
     "unrule",
     "task",
@@ -64,7 +63,6 @@ const RECOGNISED: [&str; 13] = [
     "note",
     "wrong",
     "leave_out",
-    "decline_recipe",
 ];
 
 /// Over [`PASTED_CHARS`] characters, over [`PASTED_LINES`] lines, or a code
@@ -296,20 +294,9 @@ fn verdict_kind(op: &DoppelOp) -> Option<VerdictKind> {
 /// `question`, an op code could not take as said, or more than four set
 /// `wants_reply`. Each effect waits for a click when
 /// [`needs_confirmation`] says so, and is otherwise `Applied` (the caller
-/// applies it, which may still refuse it). While [`CARD_VERDICTS`] is off,
-/// every verdict is only recorded.
+/// applies it, which may still refuse it). A verdict is only recorded.
 #[must_use]
 pub fn effects_from_ingest(ops: &DoppelOps, f: &IngestFacts<'_>, now_ms: u64) -> IngestResult {
-    ingest_with(ops, f, now_ms, CARD_VERDICTS)
-}
-
-/// [`effects_from_ingest`] with the verdict gate given.
-pub(crate) fn ingest_with(
-    ops: &DoppelOps,
-    f: &IngestFacts<'_>,
-    now_ms: u64,
-    card_verdicts: bool,
-) -> IngestResult {
     let mut out = IngestResult::default();
     let mut handled = 0;
     for op in &ops.ops {
@@ -326,7 +313,7 @@ pub(crate) fn ingest_with(
             break;
         }
         handled += 1;
-        match effects_of(&name, op, f, now_ms, card_verdicts) {
+        match effects_of(&name, op, f, now_ms) {
             Some(effects) => out.effects.extend(effects),
             None => out.wants_reply = true,
         }
@@ -347,7 +334,6 @@ fn effects_of(
     op: &DoppelOp,
     f: &IngestFacts<'_>,
     now_ms: u64,
-    card_verdicts: bool,
 ) -> Option<Vec<MessageEffect>> {
     let seq = f.message_seq;
     let new = |effect: Effect| {
@@ -451,26 +437,21 @@ fn effects_of(
             if verdict == VerdictKind::Corrected && correction.is_none() {
                 return Some(Vec::new());
             }
-            let card = f.answered_card;
-            // A run that read outside text changes no card (merge notes,
-            // ruling 3): what it said of one is only recorded.
-            let on_card = card_verdicts
-                && !f.answered_outside
-                && card.is_some_and(|c| match verdict {
-                    VerdictKind::Agreed | VerdictKind::Corrected => true,
-                    _ => c.status.is_live(),
-                });
-            let mut e = new(Effect::Verdict {
+            // Recorded for learning; no card changes (plan 20, gate G4).
+            // A reply to a duty is decided on it by the caller.
+            let verdict = Effect::Verdict {
                 verdict,
-                item_id: card.map(|c| c.id.clone()),
+                item_id: f.answered_card.map(|c| c.id.clone()),
                 correction,
                 certainty,
                 duty_id: None,
-            });
-            if !on_card {
-                e.state = EffectState::Recorded;
-            }
-            vec![e]
+            };
+            vec![MessageEffect::new(
+                seq,
+                verdict,
+                EffectState::Recorded,
+                now_ms,
+            )]
         }
         "focus" => {
             let text = text_of(op.note.as_deref(), DIRECTION_CHARS);
@@ -658,29 +639,6 @@ fn effects_of(
                 label: item.label.clone(),
             })]
         }
-        "decline_recipe" => {
-            let id = op.id.as_deref().map(str::trim).unwrap_or_default();
-            if project_only {
-                return Some(vec![refused(
-                    Effect::DeclineRecipe {
-                        recipe_id: id.to_string(),
-                        learned_from: String::new(),
-                        approved: false,
-                    },
-                    ONE_PROJECT,
-                )]);
-            }
-            let recipe = f
-                .understanding
-                .recipes
-                .iter()
-                .find(|r| r.id == id && r.live())?;
-            vec![new(Effect::DeclineRecipe {
-                recipe_id: recipe.id.clone(),
-                learned_from: recipe.learned_from.clone(),
-                approved: recipe.status == RecipeStatus::Approved,
-            })]
-        }
         _ => Vec::new(),
     })
 }
@@ -703,8 +661,7 @@ pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     match e {
         Effect::Start { .. } | Effect::Wrong { .. } => true,
         Effect::Instruction { global_hint, .. } => *global_hint || unsure,
-        Effect::DeclineRecipe { .. }
-        | Effect::Note { .. }
+        Effect::Note { .. }
         | Effect::Unrule { .. }
         | Effect::Unfocus { .. }
         | Effect::Focus { .. }

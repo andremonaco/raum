@@ -6,13 +6,17 @@
 //! project's files, and what a good answer does. The offline tests render
 //! every case with today's prompt builder and check its structure.
 //!
-//! The replay knows two arms, each with a snapshot in
+//! The replay knows three arms, each with a snapshot in
 //! `replay_cases/snapshots/<arm>/`:
 //!
 //! - `baseline`: rendered by the code at 44589c8 and never written again.
 //!   Every case is a look over every journal entry, chat cases included,
 //!   and its schema asks for no decisions. Cases marked `afterBaseline` are
 //!   not in it.
+//! - `rules`: rendered by the code at e8940bc, the end of phase 1 of the
+//!   right-sizing, before the prompts started from doppel's own identity,
+//!   and never written again. It holds every case and reads each as
+//!   `current` does; its looks decide every input.
 //! - `current`: what the code renders now. A chat case is read the way
 //!   production reads a developer's message (the ingest prompt and schema,
 //!   run as `HeadlessMode::Digest`). A background case whose journal is all
@@ -27,8 +31,8 @@
 //! `RAUM_DOPPEL_REPLAY=claude-code,codex CARGO_TARGET_DIR=target/test cargo
 //! test -p raum replay_live -- --ignored --nocapture`. Other variables:
 //! `RAUM_DOPPEL_MODEL` (OpenCode needs it), `RAUM_DOPPEL_REPLAY_ARMS`
-//! (default `baseline,current`; `current` is rendered from the code, not read
-//! from its snapshot), `RAUM_DOPPEL_REPLAY_TRIALS` (3),
+//! (default `baseline,rules,current`; `current` is rendered from the code, not
+//! read from its snapshot), `RAUM_DOPPEL_REPLAY_TRIALS` (3),
 //! `RAUM_DOPPEL_REPLAY_CASES` (name prefixes, default all),
 //! `RAUM_DOPPEL_REPLAY_JOBS` (4 runs at a time), `RAUM_DOPPEL_REPLAY_OUT`
 //! (where `runs.jsonl` and `summary.md` go). `RAUM_DOPPEL_REPLAY_DRY=1` takes
@@ -47,7 +51,7 @@ use raum_core::config::DoppelConfig;
 use raum_core::doppel::authority::{self, no_config, shown_sources, source_key, split_window};
 use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
-    offered_commitments, offered_entries, offered_recipes, open_checks, today_line, watch_choices,
+    offered_commitments, offered_entries, open_checks, today_line, watch_choices,
 };
 use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
 use raum_core::doppel::prompt::{
@@ -74,10 +78,13 @@ const SNAPSHOT_ENV: &str = "RAUM_DOPPEL_REPLAY_SNAPSHOT";
 /// The snapshot rendered by the code at 44589c8, before any plan changed
 /// the look prompt. Never written again.
 const BASELINE: &str = "baseline";
+/// The snapshot rendered by the code at e8940bc: the prompts as rules,
+/// before they started from doppel's identity. Never written again.
+const RULES: &str = "rules";
 /// The arm rendered by the code as it is now, and its snapshot.
 const CURRENT: &str = "current";
 /// The arms the replay knows how to run.
-const ARMS: &[&str] = &[BASELINE, CURRENT];
+const ARMS: &[&str] = &[BASELINE, RULES, CURRENT];
 /// `raum_core::provenance::prompt_digest` of prompt.rs at 44589c8, in the
 /// baseline's directory.
 const BASELINE_DIGEST_FILE: &str = "prompt.rs.digest";
@@ -118,7 +125,6 @@ const OP_KINDS: &[&str] = &[
     "note",
     "wrong",
     "leave_out",
-    "decline_recipe",
     "question",
 ];
 /// The decisions a look gives an input (plan 20 §3.4); scored on the
@@ -321,7 +327,7 @@ impl ReplayCase {
     }
 
     /// How `arm` reads this case: the baseline as a look over every entry,
-    /// the current code as production would.
+    /// `rules` and the current code as production would.
     fn run_kind(&self, arm: &str) -> RunKind {
         if arm == BASELINE {
             RunKind::Look { decisions: false }
@@ -650,14 +656,13 @@ fn render_ingest(case: &ReplayCase) -> String {
     let watches = watch_choices(Vec::new());
     let offered = offered_commitments(&case.ledger.situation, 0);
     // As the chat turn fills them: nothing of the model under @all.
-    let (entries, checks, recipes) = if message.scope == MessageScope::Project {
+    let (entries, checks) = if message.scope == MessageScope::Project {
         (
             offered_entries(&case.ledger.understanding, &message.text),
             open_checks(&case.ledger.understanding),
-            offered_recipes(&case.ledger.understanding),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new())
     };
     build_ingest_prompt(&IngestInput {
         project_name: &case.project,
@@ -673,7 +678,6 @@ fn render_ingest(case: &ReplayCase) -> String {
         offered: &offered,
         entries: &entries,
         checks: &checks,
-        recipes: &recipes,
     })
 }
 
@@ -1182,11 +1186,11 @@ impl Options {
             }
             sources.push((name, Source::Harness { kind, model }));
         }
-        let mut arms = list("RAUM_DOPPEL_REPLAY_ARMS", "baseline,current");
+        let mut arms = list("RAUM_DOPPEL_REPLAY_ARMS", "baseline,rules,current");
         arms.retain(|arm| {
             let known = ARMS.contains(&arm.as_str());
             if !known {
-                eprintln!("replay: no arm {arm}; the replay knows baseline and current");
+                eprintln!("replay: no arm {arm}; the replay knows baseline, rules and current");
             }
             known
         });
@@ -1268,7 +1272,7 @@ fn write_outputs(out: &Path, runs: &[Run], arms: &[String]) -> std::io::Result<S
 fn replay_cases_load_and_expectations_name_real_inputs() {
     let root = Path::new("/replay/root");
     let paths = case_paths();
-    assert_eq!(paths.len(), 29, "the replay set has 29 cases");
+    assert_eq!(paths.len(), 28, "the replay set has 28 cases");
     for path in paths {
         let case = load_case(&path, root).unwrap_or_else(|e| panic!("{e}"));
         let name = &case.name;
@@ -1444,15 +1448,15 @@ fn every_snapshot_has_every_case() {
     snapshots.sort();
     assert_eq!(
         snapshots,
-        [BASELINE, CURRENT],
-        "the replay keeps two snapshots"
+        [BASELINE, CURRENT, RULES],
+        "the replay keeps three snapshots"
     );
     for arm in ARMS {
         let dir = snapshots_dir().join(arm);
         assert!(dir.join("system.txt").is_file(), "{arm}: no system.txt");
         for case in &cases {
             let name = &case.name;
-            let held = *arm == CURRENT || !case.after_baseline;
+            let held = *arm != BASELINE || !case.after_baseline;
             assert_eq!(
                 dir.join(format!("{name}.prompt.txt")).is_file(),
                 held,
@@ -1587,7 +1591,7 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
     // Rendered as production reads the message: the ingest prompt and
     // schema, under the ingestion's own system prompt; no look sections.
     for name in [
-        "20-", "21-", "22-", "23-", "24-", "25-", "26-", "27-", "28-", "29-",
+        "20-", "21-", "22-", "23-", "24-", "25-", "26-", "27-", "28-",
     ] {
         let path = case_paths()
             .into_iter()

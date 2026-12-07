@@ -5,9 +5,7 @@ use crate::doppel::context::{ContextLine, Who};
 use crate::doppel::effects::{Effect, Lean};
 use crate::doppel::model::{DoppelItem, Ledger};
 use crate::doppel::origin::Origin;
-use crate::doppel::prompt::{
-    Follows, build_fix_prompt, build_research_prompt, held_back, ops_schema,
-};
+use crate::doppel::prompt::{Follows, held_back, ops_schema};
 use crate::doppel::situation::{Commitment, Focus, FocusEvidence};
 
 /// 2026-12-04, 10:00 UTC, a Friday.
@@ -57,7 +55,6 @@ fn input<'a>(
         offered,
         entries: &[],
         checks: &[],
-        recipes: &[],
     }
 }
 
@@ -363,7 +360,6 @@ fn the_ingest_schema_allows_only_effect_ops() {
             "note",
             "wrong",
             "leave_out",
-            "decline_recipe",
             "question"
         ]
     );
@@ -793,38 +789,6 @@ fn an_overlong_project_loses_its_shared_part_not_the_conversation_or_the_job() {
     assert!(p.contains("Set every field you do not use to null.\n"));
 }
 
-#[test]
-fn corrections_reach_fix_and_research_prompts() {
-    let item = DoppelItem {
-        correction: Some(format!("only for the API, not the CLI {KEY}")),
-        ..card()
-    };
-    let research = build_research_prompt("raum", "/repo", &item);
-    assert!(research.contains(
-        "# Why it came up\nIt failed three times on main this week.\nThe developer added: only \
-         for the API, not the CLI [redacted]\n"
-    ));
-    // The decision lines still end the brief.
-    assert!(
-        research
-            .trim_end()
-            .ends_with("DECISION: unfounded — <why it is not a real problem here, in one line>")
-    );
-    let fix = build_fix_prompt(&item, &Ledger::default());
-    assert!(fix.starts_with("(doppel:ab12cd)"));
-    assert!(fix.contains(
-        "Context: It failed three times on main this week.\n\nThe developer added: only for the \
-         API, not the CLI [redacted]"
-    ));
-    for p in [&research, &fix] {
-        assert!(!p.contains("sk-ant"));
-    }
-    // Without a correction nothing is added.
-    let plain = card();
-    assert!(!build_research_prompt("raum", "/repo", &plain).contains("The developer added"));
-    assert!(!build_fix_prompt(&plain, &Ledger::default()).contains("The developer added"));
-}
-
 /// An entry of the project model, as a study or the owner left it.
 fn entry(n: usize, slot: &str, text: &str, part: Option<(&str, &str)>) -> Entry {
     let (stage, key) = slot.split_once('.').unwrap();
@@ -1094,69 +1058,4 @@ fn a_message_with_a_full_model_and_an_open_question_stays_under_12000_characters
         "{} characters",
         p.chars().count()
     );
-}
-
-#[test]
-fn the_recipe_section_only_when_steps_are_proposed_or_approved() {
-    use crate::doppel::understanding::recipe::{
-        ReleaseObservation, TagRelease, TagRun, answer, decline, keep, propose_recipe,
-    };
-    const MIN: u64 = 60 * 1000;
-    let start = NOW - 120 * MIN;
-    let obs = ReleaseObservation {
-        tag: "v1.2.0".into(),
-        release: Some(TagRelease {
-            published_ms: start + 32 * MIN,
-            draft: false,
-            prerelease: false,
-            assets: 4,
-        }),
-        runs: vec![TagRun {
-            workflow: "Release".into(),
-            status: "completed".into(),
-            conclusion: "success".into(),
-            head_sha: "abc".into(),
-            number: 812,
-            created_ms: start,
-            updated_ms: start + 14 * MIN,
-        }],
-    };
-    let mut u = Understanding::default();
-    u.overview.shown_ms = NOW - 1;
-    let heading = "# Release steps doppel checks releases against or asks about";
-    let prompt = |u: &Understanding| {
-        let recipes = offered_recipes(u);
-        build_ingest_prompt(&IngestInput {
-            message: "don't check releases that way",
-            recipes: &recipes,
-            ..input(&[], &[], &[])
-        })
-    };
-    assert!(!prompt(&u).contains(heading), "none yet");
-    let recipe = propose_recipe(&obs, &u.recipes, NOW).unwrap();
-    let id = recipe.id.clone();
-    keep(&mut u, recipe);
-    assert!(prompt(&u).contains(&format!(
-        "{heading}\n- [{id}] asked about them, learned from v1.2.0: tagged v1.2.0; Release \
-         passed in 14 min (run 812); published with 4 assets, 32 min after the tag\n"
-    )));
-    answer(&mut u, &id, true, NOW).unwrap();
-    let p = prompt(&u);
-    assert!(p.contains(&format!(
-        "- [{id}] checked against them since you approved them, learned from v1.2.0: "
-    )));
-    let at = |h: &str| p.find(h).unwrap_or_else(|| panic!("{h}"));
-    assert!(at(heading) < at("# Where a note can go"));
-    assert!(at("- `decline_recipe` —") < at("- `question` —"));
-    decline(&mut u, &id, NOW).unwrap();
-    assert!(!prompt(&u).contains(heading), "declined: not offered");
-    // Nothing under @all.
-    let recipes = offered_recipes(&u);
-    let p = build_ingest_prompt(&IngestInput {
-        scope: MessageScope::All,
-        message: "don't check releases that way",
-        recipes: &recipes,
-        ..input(&[], &[], &[])
-    });
-    assert!(!p.contains(heading));
 }

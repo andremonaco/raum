@@ -288,28 +288,6 @@ fn backoff_doubles_up_to_six_hours() {
 }
 
 #[test]
-fn due_between_takes_due_and_retry_inside_window() {
-    let (from, to) = (NOW - 10 * HOUR_MS, NOW);
-    let mut due_inside = duty("a", DutyKind::Fix, DutyState::Open);
-    due_inside.due_ms = Some(NOW - 2 * HOUR_MS);
-    let mut retry_inside = duty("b", DutyKind::Verify, DutyState::Waiting);
-    retry_inside.retry_at_ms = Some(NOW - 8 * HOUR_MS);
-    let mut settled = duty("c", DutyKind::Fix, DutyState::Done);
-    settled.due_ms = Some(NOW - 3 * HOUR_MS);
-    let mut later = duty("d", DutyKind::Fix, DutyState::Open);
-    later.due_ms = Some(NOW + HOUR_MS);
-    let mut before = duty("e", DutyKind::Fix, DutyState::Blocked);
-    before.retry_at_ms = Some(from - 1);
-    let undated = duty("f", DutyKind::Fix, DutyState::Open);
-    let duties = [due_inside, retry_inside, settled, later, before, undated];
-    let ids: Vec<&str> = due_between(&duties, from, to)
-        .iter()
-        .map(|d| d.id.as_str())
-        .collect();
-    assert_eq!(ids, vec!["b", "a"]);
-}
-
-#[test]
 fn owed_lines_put_the_developer_first() {
     let mut mine = duty("m", DutyKind::Verify, DutyState::Blocked);
     mine.next_actor = Actor::Developer;

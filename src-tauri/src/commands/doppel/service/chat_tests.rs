@@ -2479,7 +2479,6 @@ fn duty_row(f: &Fixture, kind: raum_core::doppel::DutyKind) -> (String, u64) {
                 result: Some("I suggest merging it.".into()),
                 origin: Origin::ModelFromProject,
                 run_cap: 3,
-                cost_cap_micros: 100_000,
                 ..NewDuty::default()
             },
             now_ms(),
@@ -2603,17 +2602,10 @@ async fn a_reply_on_a_duty_row_decides_the_duty_and_starts_nothing() {
     assert!(f.env.started.lock().unwrap().is_empty());
     let d = duty(&f);
     assert_eq!(
-        (
-            d.origin,
-            d.run_cap,
-            d.cost_cap_micros,
-            d.runs,
-            d.spent_micros
-        ),
+        (d.origin, d.run_cap, d.runs, d.spent_micros),
         (
             before.origin,
             before.run_cap,
-            before.cost_cap_micros,
             before.runs,
             before.spent_micros
         )

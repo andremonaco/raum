@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use raum_core::doppel::duty::covering;
-use raum_core::doppel::runtime::{CaughtUpKind, RuntimeGap};
+use raum_core::doppel::runtime::RuntimeGap;
 use raum_core::doppel::tally::{Week, week};
 use raum_core::doppel::{
     Actor, DismissReason, DoppelItem, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, ItemKind,
@@ -77,41 +77,6 @@ pub struct BriefDuty {
 pub struct ClosedSpan {
     pub from_ms: u64,
     pub to_ms: u64,
-    /// raum quit; `false` when it stopped without quitting and `from_ms` is
-    /// only its last sign of life.
-    pub clean: bool,
-}
-
-/// Something that came due while raum was closed: a duty, a routine, a
-/// focus that expired.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BriefMissed {
-    pub project_slug: String,
-    pub what: CaughtUpKind,
-    pub due_ms: u64,
-    /// The duty's title, the routine's name, the focus.
-    pub note: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// For a duty, what it is now, read from its current state: `done`,
-    /// `dropped`, `started` (changed since raum started again) or
-    /// `waiting`. `None` for the rest, or a duty no longer kept.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub now: Option<&'static str>,
-}
-
-/// The watches of one project nobody looked at while raum was closed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BriefUnwatched {
-    pub project_slug: String,
-    pub watches: Vec<String>,
-    pub from_ms: u64,
-    pub to_ms: u64,
-    /// The first time one of them answered again after raum started.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked_again_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -141,10 +106,6 @@ pub struct DoppelBriefing {
     /// When raum was closed in the window, oldest first: nothing was
     /// watched then. The briefing says this first.
     pub closed: Vec<ClosedSpan>,
-    /// What came due while it was closed, by project, earliest first.
-    pub missed: Vec<BriefMissed>,
-    /// Watches not looked at while it was closed, per project.
-    pub unwatched: Vec<BriefUnwatched>,
 }
 
 impl DoppelBriefing {
@@ -161,73 +122,17 @@ impl DoppelBriefing {
             blind: Vec::new(),
             duties: Vec::new(),
             closed: Vec::new(),
-            missed: Vec::new(),
-            unwatched: Vec::new(),
         }
     }
 
     /// Add the spans raum was closed (`gaps`, those overlapping the
-    /// window) and what was caught up on after each, for the projects of
-    /// this briefing. A missed duty says what it is now, read from its
-    /// current state, never from a stored mark.
-    fn absorb_gaps(&mut self, gaps: &[RuntimeGap], projects: &[(String, Ledger, Vec<Duty>)]) {
-        for gap in gaps {
-            self.closed.push(ClosedSpan {
-                from_ms: gap.from_ms,
-                to_ms: gap.to_ms,
-                clean: gap.clean,
-            });
-            for (slug, ledger, duties) in projects {
-                for c in gap.caught_up.iter().filter(|c| c.project == *slug) {
-                    match c.what {
-                        CaughtUpKind::Duty | CaughtUpKind::Routine | CaughtUpKind::FocusExpired => {
-                            let now = (c.what == CaughtUpKind::Duty)
-                                .then(|| {
-                                    let id = c.id.as_deref()?;
-                                    duties.iter().find(|d| d.id == id).map(|d| duty_now(d, gap))
-                                })
-                                .flatten();
-                            self.missed.push(BriefMissed {
-                                project_slug: slug.clone(),
-                                what: c.what,
-                                due_ms: c.due_ms,
-                                note: c.note.clone(),
-                                id: c.id.clone(),
-                                now,
-                            });
-                        }
-                        CaughtUpKind::Unwatched => {
-                            let watches: Vec<String> = c
-                                .note
-                                .split(", ")
-                                .filter(|w| !w.is_empty())
-                                .map(str::to_string)
-                                .collect();
-                            let checked_again_ms = watches
-                                .iter()
-                                .filter_map(|w| ledger.checked_at_ms.get(w))
-                                .filter(|at| **at >= gap.to_ms)
-                                .min()
-                                .copied();
-                            self.unwatched.push(BriefUnwatched {
-                                project_slug: slug.clone(),
-                                watches,
-                                from_ms: gap.from_ms,
-                                to_ms: gap.to_ms,
-                                checked_again_ms,
-                            });
-                        }
-                        // Said on the card when raum started again.
-                        CaughtUpKind::Research | CaughtUpKind::Fix => {}
-                    }
-                }
-            }
-        }
+    /// window).
+    fn absorb_gaps(&mut self, gaps: &[RuntimeGap]) {
+        self.closed.extend(gaps.iter().map(|gap| ClosedSpan {
+            from_ms: gap.from_ms,
+            to_ms: gap.to_ms,
+        }));
         self.closed.sort_by_key(|c| c.from_ms);
-        self.missed
-            .sort_by(|a, b| (&a.project_slug, a.due_ms).cmp(&(&b.project_slug, b.due_ms)));
-        self.unwatched
-            .sort_by(|a, b| (&a.project_slug, a.from_ms).cmp(&(&b.project_slug, b.from_ms)));
     }
 
     /// Add one project's duties: done in the window; live and waiting on
@@ -404,16 +309,6 @@ impl DoppelBriefing {
     }
 }
 
-/// What a duty that came due in `gap` is now.
-fn duty_now(duty: &Duty, gap: &RuntimeGap) -> &'static str {
-    match duty.state {
-        DutyState::Done => "done",
-        DutyState::Dropped => "dropped",
-        _ if duty.updated_at_ms > gap.to_ms => "started",
-        _ => "waiting",
-    }
-}
-
 /// How a closed item was handled, in a few words.
 fn closed_why(item: &DoppelItem) -> String {
     let note = item
@@ -471,7 +366,7 @@ fn briefing(
         out.absorb(slug, ledger);
         out.absorb_duties(slug, duties);
     }
-    out.absorb_gaps(gaps, projects);
+    out.absorb_gaps(gaps);
     out.finish(projects)
 }
 
@@ -650,7 +545,6 @@ pub fn doppel_briefing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raum_core::doppel::runtime::CaughtUp;
     use raum_core::doppel::{FixPr, MergedPr};
 
     fn item(id: &str, status: ItemStatus, created: u64, updated: u64) -> DoppelItem {
@@ -958,8 +852,6 @@ mod tests {
             "blind",
             "duties",
             "closed",
-            "missed",
-            "unwatched",
         ] {
             assert!(json.get(key).is_some(), "{key}");
         }
@@ -975,171 +867,41 @@ mod tests {
         );
     }
 
-    fn gap(from: u64, to: u64, clean: bool, caught_up: Vec<CaughtUp>) -> RuntimeGap {
+    fn gap(from: u64, to: u64) -> RuntimeGap {
         RuntimeGap {
             id: 1,
             from_ms: from,
             to_ms: to,
-            clean,
-            interrupted: Vec::new(),
-            caught_up,
-        }
-    }
-
-    fn came_due(
-        project: &str,
-        what: CaughtUpKind,
-        due: u64,
-        note: &str,
-        id: Option<&str>,
-    ) -> CaughtUp {
-        CaughtUp {
-            project: project.into(),
-            what,
-            due_ms: due,
-            note: note.into(),
-            id: id.map(str::to_string),
         }
     }
 
     #[test]
-    fn the_briefing_names_the_closed_span_first() {
+    fn the_briefing_names_the_closed_spans() {
         let (since, until) = (1_000, 90_000);
-        let gaps = [
-            gap(
-                40_000,
-                60_000,
-                false,
-                vec![
-                    came_due("shop", CaughtUpKind::Unwatched, 40_000, "ci, issues", None),
-                    came_due("blog", CaughtUpKind::Routine, 50_000, "staging green", None),
-                    came_due("shop", CaughtUpKind::Research, 40_000, "card", Some("c1")),
-                ],
-            ),
-            gap(2_000, 10_000, true, Vec::new()),
-        ];
-        let shop = Ledger {
-            checked_at_ms: [
-                ("ci".to_string(), 61_000),
-                ("issues".to_string(), 65_000),
-                ("audit".to_string(), 30_000),
-            ]
-            .into_iter()
-            .collect(),
-            ..Ledger::default()
-        };
-        let projects = [("shop".to_string(), shop, Vec::new())];
+        let gaps = [gap(40_000, 60_000), gap(2_000, 10_000)];
+        let projects = [("shop".to_string(), Ledger::default(), Vec::new())];
         let b = briefing(&projects, &gaps, since, until);
-        // Both spans, oldest first, whatever project the briefing is for.
+        // Both spans, oldest first.
         assert_eq!(
             b.closed,
             [
                 ClosedSpan {
                     from_ms: 2_000,
                     to_ms: 10_000,
-                    clean: true
                 },
                 ClosedSpan {
                     from_ms: 40_000,
                     to_ms: 60_000,
-                    clean: false
                 },
             ]
-        );
-        // Only this briefing's projects; a cut-off investigation was said on
-        // its card and is not repeated.
-        assert!(b.missed.is_empty());
-        assert_eq!(
-            b.unwatched,
-            [BriefUnwatched {
-                project_slug: "shop".into(),
-                watches: vec!["ci".into(), "issues".into()],
-                from_ms: 40_000,
-                to_ms: 60_000,
-                checked_again_ms: Some(61_000),
-            }]
         );
         let json = serde_json::to_value(&b).unwrap();
         assert_eq!(
             json["closed"][1],
-            serde_json::json!({ "fromMs": 40_000, "toMs": 60_000, "clean": false })
+            serde_json::json!({ "fromMs": 40_000, "toMs": 60_000 })
         );
-        assert_eq!(json["unwatched"][0]["checkedAgainMs"], 61_000);
-        // No gap: nothing about it, and nothing else changes.
-        let none = briefing(&projects, &[], since, until);
-        assert!(none.closed.is_empty() && none.missed.is_empty() && none.unwatched.is_empty());
-    }
-
-    #[test]
-    fn a_missed_duty_shows_its_state_now() {
-        let g = gap(
-            10_000,
-            20_000,
-            true,
-            vec![
-                came_due("p", CaughtUpKind::Duty, 12_000, "CI on main", Some("done1")),
-                came_due("p", CaughtUpKind::Duty, 15_000, "e2e on abc", Some("wait1")),
-                came_due(
-                    "p",
-                    CaughtUpKind::Duty,
-                    11_000,
-                    "lint on abc",
-                    Some("step1"),
-                ),
-                came_due("p", CaughtUpKind::Duty, 13_000, "gone", Some("gone1")),
-                came_due(
-                    "p",
-                    CaughtUpKind::FocusExpired,
-                    14_000,
-                    "demo by Friday",
-                    Some("f1"),
-                ),
-            ],
-        );
-        let duty = |id: &str, state: DutyState, updated: u64| Duty {
-            id: id.into(),
-            state,
-            updated_at_ms: updated,
-            ..Duty::default()
-        };
-        let duties = vec![
-            // Due in the gap, done after the start.
-            duty("done1", DutyState::Done, 21_000),
-            // Untouched since the gap.
-            duty("wait1", DutyState::Waiting, 5_000),
-            // A step taken after the start.
-            duty("step1", DutyState::Open, 25_000),
-        ];
-        let b = briefing(
-            &[("p".to_string(), Ledger::default(), duties)],
-            &[g],
-            1_000,
-            30_000,
-        );
-        let got: Vec<(&str, Option<&str>)> =
-            b.missed.iter().map(|m| (m.note.as_str(), m.now)).collect();
-        assert_eq!(
-            got,
-            [
-                ("lint on abc", Some("started")),
-                ("CI on main", Some("done")),
-                ("gone", None),
-                ("demo by Friday", None),
-                ("e2e on abc", Some("waiting")),
-            ]
-        );
-        let json = serde_json::to_value(&b.missed[1]).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({
-                "projectSlug": "p",
-                "what": "duty",
-                "dueMs": 12_000,
-                "note": "CI on main",
-                "id": "done1",
-                "now": "done",
-            })
-        );
+        // No gap: nothing about it.
+        assert!(briefing(&projects, &[], since, until).closed.is_empty());
     }
 
     #[test]

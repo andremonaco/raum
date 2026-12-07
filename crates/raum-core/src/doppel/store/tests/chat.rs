@@ -690,11 +690,6 @@ fn every_kind() -> Vec<Effect> {
             text: "Runs on Fly as shop-web".into(),
             pauses: true,
         },
-        Effect::DeclineRecipe {
-            recipe_id: "r1a2b3c".into(),
-            learned_from: "v1.2.0".into(),
-            approved: true,
-        },
     ];
     for e in &all {
         match e {
@@ -712,8 +707,7 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Support { .. }
             | Effect::LeaveOut { .. }
             | Effect::Note { .. }
-            | Effect::Wrong { .. }
-            | Effect::DeclineRecipe { .. } => {}
+            | Effect::Wrong { .. } => {}
         }
     }
     all
@@ -791,8 +785,7 @@ fn every_effect_kind_round_trips_through_its_row() {
             "support",
             "leave_out",
             "note",
-            "wrong",
-            "decline_recipe"
+            "wrong"
         ]
     );
     // The stored kind is the effect's own name for itself.
@@ -1181,8 +1174,7 @@ fn card_verdicts_stay_recorded_until_g4() {
             ..Default::default()
         },
     );
-    // Until the owner ran G4 (`CARD_VERDICTS`), what was said is kept and
-    // the card is as it was.
+    // What was said is kept for learning and the card is as it was.
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].state, EffectState::Recorded);
     let stored = store.load_ledger("p");

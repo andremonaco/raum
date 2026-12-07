@@ -97,9 +97,6 @@ pub enum DutyKind {
     Fix,
     /// What an investigation decided, and who acts on it.
     Decision,
-    /// A release followed against the steps the owner approved (plan 25
-    /// §3.18): code only, no model step, free.
-    Recipe,
     /// A GitHub issue waiting for an answer, followed to a decision.
     Respond,
     /// A dependency update that is not a plain merge, followed to a
@@ -122,12 +119,11 @@ pub enum DutyKind {
 }
 
 impl DutyKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Verify,
         Self::Condition,
         Self::Fix,
         Self::Decision,
-        Self::Recipe,
         Self::Respond,
         Self::Maintain,
         Self::Tidy,
@@ -143,7 +139,6 @@ impl DutyKind {
             Self::Condition => "condition",
             Self::Fix => "fix",
             Self::Decision => "decision",
-            Self::Recipe => "recipe",
             Self::Respond => "respond",
             Self::Maintain => "maintain",
             Self::Tidy => "tidy",
@@ -365,9 +360,6 @@ pub struct Duty {
     /// change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,
-    /// Not read: the budget bounds what a step costs. Older rows carry a
-    /// money cap per duty; the publish and recipe openers still write 0.
-    pub cost_cap_micros: u64,
     /// What its paid steps cost, in millionths of a dollar.
     pub spent_micros: u64,
     /// Paid runs allowed (`work::RUNS_PER_DUTY`); 0: it may not spend.
@@ -417,7 +409,7 @@ impl Duty {
             return Vec::new();
         }
         match self.kind {
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => {
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => {
                 vec![ACTION_DONE, ACTION_DROP]
             }
             DutyKind::Respond
@@ -444,7 +436,7 @@ impl Duty {
             | DutyKind::Tidy
             | DutyKind::Evolve
             | DutyKind::Operate => work::settle_refusal(self).unwrap_or(NOT_OFFERED),
-            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision | DutyKind::Recipe => NOT_OFFERED,
+            DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => NOT_OFFERED,
         }
     }
 
@@ -540,7 +532,6 @@ pub struct NewDuty {
     pub item_id: Option<String>,
     pub origin: Origin,
     pub due_ms: Option<u64>,
-    pub cost_cap_micros: u64,
     pub run_cap: u32,
     pub detail: serde_json::Value,
     /// When it started, if before now (a condition: when its fact was
@@ -563,7 +554,6 @@ impl NewDuty {
             due_ms: self.due_ms,
             evidence: self.evidence,
             result: self.result,
-            cost_cap_micros: self.cost_cap_micros,
             run_cap: self.run_cap,
             created_at_ms: self.created_at_ms.unwrap_or(now_ms),
             updated_at_ms: now_ms,
@@ -800,8 +790,6 @@ pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
     }
     let title = after.title.trim().trim_end_matches('.');
     let text = match after.result.as_deref().map(str::trim) {
-        // A release that broke a recipe: its line says it all (exact).
-        Some(result) if after.kind == DutyKind::Recipe && !result.is_empty() => result.to_string(),
         Some(result) if !result.is_empty() => format!("{title}. {result}"),
         _ => format!("{title}."),
     };
@@ -837,31 +825,6 @@ pub fn backoff_ms(attempts: u32) -> u64 {
 }
 
 // ---- reading -------------------------------------------------------------
-
-/// Live duties whose date or next try falls in `[from_ms, to_ms]`, earliest
-/// first: what came due while raum was closed. Lateness is read from
-/// `due_ms` against the window; it is not stored.
-#[must_use]
-pub fn due_between(duties: &[Duty], from_ms: u64, to_ms: u64) -> Vec<&Duty> {
-    let inside = |t: Option<u64>| t.filter(|t| (from_ms..=to_ms).contains(t));
-    let mut found: Vec<(u64, &Duty)> = duties
-        .iter()
-        .filter(|d| d.state.is_live())
-        .filter_map(|d| {
-            [inside(d.due_ms), inside(d.retry_at_ms)]
-                .into_iter()
-                .flatten()
-                .min()
-                .map(|t| (t, d))
-        })
-        .collect();
-    found.sort_by(|(ta, a), (tb, b)| {
-        ta.cmp(tb)
-            .then(a.created_at_ms.cmp(&b.created_at_ms))
-            .then(a.id.cmp(&b.id))
-    });
-    found.into_iter().map(|(_, d)| d).collect()
-}
 
 /// At most this many lines of what is owed go into a prompt.
 pub const MAX_OWED_LINES: usize = 12;

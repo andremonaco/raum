@@ -117,22 +117,6 @@ impl ActivityBoard {
             .map(|list| list.iter().map(|(_, a)| a.clone()).collect())
             .unwrap_or_default()
     }
-
-    /// Everything on the board, by project (sorted), each project's oldest
-    /// first: what a quit cuts off.
-    pub fn all(&self) -> Vec<(String, DoppelActivity)> {
-        let entries = self.entries();
-        let mut slugs: Vec<&String> = entries.keys().collect();
-        slugs.sort();
-        slugs
-            .into_iter()
-            .flat_map(|slug| {
-                entries[slug]
-                    .iter()
-                    .map(move |(_, a)| (slug.clone(), a.clone()))
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -240,24 +224,6 @@ mod tests {
         assert_eq!(kinds(&board, "b"), [ActivityKind::Answering]);
         assert!(board.of("c").is_empty());
         assert!(board.end(&b));
-    }
-
-    #[test]
-    fn all_lists_every_project_in_order() {
-        let board = ActivityBoard::new();
-        board.begin("b", ActivityKind::Looking, None, None, true, 3);
-        board.begin("a", ActivityKind::Researching, Some("x"), None, false, 1);
-        board.begin("a", ActivityKind::Scouting, None, None, true, 2);
-        let all: Vec<(String, ActivityKind)> =
-            board.all().into_iter().map(|(s, a)| (s, a.kind)).collect();
-        assert_eq!(
-            all,
-            [
-                ("a".to_string(), ActivityKind::Researching),
-                ("a".to_string(), ActivityKind::Scouting),
-                ("b".to_string(), ActivityKind::Looking),
-            ]
-        );
     }
 
     #[test]
