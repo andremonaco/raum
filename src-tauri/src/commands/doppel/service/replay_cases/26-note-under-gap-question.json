@@ -134,5 +134,5 @@
       "verdict": []
     }
   },
-  "since": "P5.10"
+  "afterBaseline": true
 }

@@ -2167,18 +2167,17 @@ Changes to the look's prompt are measured with the replay set in
 `src-tauri/src/commands/doppel/service/replay/`: 29 hand-written cases in
 `replay_cases/*.json`, each with what a good answer does. Offline tests check
 that every case renders within the size limit with the job last, every entry
-shown, no planted secret, and (from `snapshots/P2.4/` on) a schema that asks
-for a decision on exactly the case's inputs; `replay_pipeline_runs_on_canned_answers` applies
-and scores the canned answers in `replay_cases/canned/`. Every package that
-changes the look's prompt writes its own snapshot of the rendered text
-(`RAUM_DOPPEL_REPLAY_SNAPSHOT=<package id>` with
-`replay_cases_render_with_their_structure`) into `replay_cases/snapshots/`;
-`snapshots/baseline/` is the prompt of 44589c8 and is never rewritten.
-The chat cases (20 to 29) are rendered as a message is read: from
-`snapshots/P5.5/` on, with the prompt, schema and system prompt of that
-step, scored on the changes it lists (`the_replay_chat_arm_renders_through_the_ingest_path`);
-cases 26 to 28 are there from `snapshots/P5.10/` on, 29 (declining release
-steps) from `snapshots/P5.11/`.
+shown, no planted secret, and a schema that asks for a decision on exactly the
+case's inputs; `replay_pipeline_runs_on_canned_answers` applies and scores the
+canned answers in `replay_cases/canned/`. The replay keeps two snapshots of
+the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt of
+44589c8 and is never rewritten: every case is a look there, and cases 26 to
+29 are not in it. `current/` is what the code renders now: a chat case (20 to
+29) is read the way a message is, a case with only outside text goes to the
+outside run, the rest are looks. A test fails when the code renders something
+else; `RAUM_DOPPEL_REPLAY_SNAPSHOT=1` with
+`the_current_snapshot_is_what_the_code_renders` rewrites it, so a prompt
+change shows in the diff.
 `RAUM_DOPPEL_REPLAY=claude-code,codex cargo test -p raum replay_live -- --ignored --nocapture`
 sends the cases to real harnesses on their cheap models, by default three
 times each for `baseline` and the current code (`RAUM_DOPPEL_REPLAY_ARMS`,

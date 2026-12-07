@@ -2,9 +2,9 @@
 //!
 //! Scores are counts per run. The summary takes the mean over trials and
 //! sums it over cases, per harness, arms side by side, and checks each arm
-//! against `baseline` with the gate of §3.1. From prompt v2 on (P2.4) a run
-//! is also scored for its decisions (`rejected`, `decisions right`); a v1
-//! answer has none.
+//! against `baseline` with the gate of §3.1. A run of the `current` arm is
+//! also scored for its decisions (`rejected`, `decisions right`); the
+//! baseline asked for none.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

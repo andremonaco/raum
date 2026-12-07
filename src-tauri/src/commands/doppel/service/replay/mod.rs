@@ -4,64 +4,36 @@
 //! Each case in `../replay_cases/NN-name.json` is one look's input, written
 //! by hand: what the journal, ledger, sessions, thread and git said, the
 //! project's files, and what a good answer does. The offline tests render
-//! every case with today's prompt builder and check its structure. With
-//! `RAUM_DOPPEL_REPLAY_SNAPSHOT=<name>` they also write what they rendered to
-//! `replay_cases/snapshots/<name>/` (text only, no model), so any two
-//! snapshots can be compared live later. `snapshots/baseline/` was rendered
-//! by the code at 44589c8 and is never written again.
+//! every case with today's prompt builder and check its structure.
+//!
+//! The replay knows two arms, each with a snapshot in
+//! `replay_cases/snapshots/<arm>/`:
+//!
+//! - `baseline`: rendered by the code at 44589c8 and never written again.
+//!   Every case is a look over every journal entry, chat cases included,
+//!   and its schema asks for no decisions. Cases marked `afterBaseline` are
+//!   not in it.
+//! - `current`: what the code renders now. A chat case is read the way
+//!   production reads a developer's message (the ingest prompt and schema,
+//!   run as `HeadlessMode::Digest`). A background case whose journal is all
+//!   outside text is the outside run (`OUTSIDE_SYSTEM_PROMPT`, add-only
+//!   schema, `HeadlessMode::Digest`, applied with `apply_outside_ops`). Any
+//!   other case is a look over its clean part that decides every input.
+//!   `the_current_snapshot_is_what_the_code_renders` keeps the snapshot in
+//!   step with the code; `RAUM_DOPPEL_REPLAY_SNAPSHOT=1` rewrites it.
 //!
 //! `replay_live` sends the cases to real harnesses and scores the answers. It
 //! spends the owner's money, so only the owner runs it:
 //! `RAUM_DOPPEL_REPLAY=claude-code,codex CARGO_TARGET_DIR=target/test cargo
 //! test -p raum replay_live -- --ignored --nocapture`. Other variables:
 //! `RAUM_DOPPEL_MODEL` (OpenCode needs it), `RAUM_DOPPEL_REPLAY_ARMS`
-//! (default `baseline,current`: snapshot names, or `current` for what the
-//! code renders now), `RAUM_DOPPEL_REPLAY_TRIALS` (3),
+//! (default `baseline,current`; `current` is rendered from the code, not read
+//! from its snapshot), `RAUM_DOPPEL_REPLAY_TRIALS` (3),
 //! `RAUM_DOPPEL_REPLAY_CASES` (name prefixes, default all),
 //! `RAUM_DOPPEL_REPLAY_JOBS` (4 runs at a time), `RAUM_DOPPEL_REPLAY_OUT`
 //! (where `runs.jsonl` and `summary.md` go). `RAUM_DOPPEL_REPLAY_DRY=1` takes
 //! every answer from `replay_cases/canned/<arm>/` instead of a harness;
 //! `replay_pipeline_runs_on_canned_answers` runs the whole pipeline that way.
-//!
-//! The chat arm (plan 50, P5.5): a `trigger: chat` case renders what a
-//! developer's message is read with in production, the ingest prompt and
-//! schema, and its answer runs as `HeadlessMode::Digest` (no tools). The
-//! answer's ops are scored against `sideEffects`, its verdict included.
-//! Snapshots from before P5.5 hold look prompts for those cases; an arm is
-//! an ingest arm for a case when its schema offers `question`. P5.10 added
-//! the project model's sections and ops, and cases 26 to 28; P5.11 the
-//! release steps and case 29; P6.0 the `tidy` and `logs` watches; `P6.3`
-//! is the merged state of both lines. A case with `since` is only in that
-//! snapshot and later ones.
-//!
-//! The outside arm (plan 70 A3): a look reads only what nobody outside the
-//! project wrote. A background case whose journal is all outside text (an
-//! issue, an idea) renders as the run that reads it instead, as production
-//! starts it: `OUTSIDE_SYSTEM_PROMPT`, the outside prompt and its add-only
-//! schema, run as `HeadlessMode::Digest`, applied with `apply_outside_ops`.
-//! A mixed case renders the look over its clean part. Snapshots from
-//! before `A3` show looks over every entry; an arm is an outside arm for a
-//! case when its schema offers only `add`. Decisions are scored for the
-//! inputs the arm's schema asked about. `A3` is also the merged state of
-//! both lines with lane 2 at P6.8 (its P6.4 to P6.8 change no rendered
-//! case), and `INGEST_ARM` stays `P6.3` for both.
-//!
-//! `L6` (plan 70) renders the lessons section's new heading, grouping and
-//! the track record's new wording; no case has lessons or an acted report,
-//! so only the heading differs from `A3` (and, with the prompt bounded, one
-//! clipped line in the big journal case). The ingest prompt is unchanged.
-//! `L6` is also the merged state of both lines with lane 2 at V3 (V1 to V3
-//! change no rendered case), and `INGEST_ARM` stays `P6.3` for both.
-//!
-//! A6 (plan 70): a case's DOPPEL.md and `.raum.toml` instructions are
-//! rendered as the developer approved them, so they no longer make a look
-//! outside. The rendered text is the same as `L6`'s.
-//!
-//! `A7r` (plan 70 A7 as the owner revised it on 2026-12-07): the ingest
-//! prompt's `ask` op also takes `mode = "web"`, for a message that tells
-//! doppel to leave the web out of what it starts on its own. Only the chat
-//! cases' prompts differ from `L6`, in that one line, and `INGEST_ARM` is
-//! `A7r` (its canned answer is `P6.3`'s).
 
 mod score;
 
@@ -97,12 +69,15 @@ use super::{
 use score::{Grounds, Run, Score};
 
 const ROOT_MARK: &str = "{{root}}";
+/// `1`: rewrite `snapshots/current/` from the code.
 const SNAPSHOT_ENV: &str = "RAUM_DOPPEL_REPLAY_SNAPSHOT";
 /// The snapshot rendered by the code at 44589c8, before any plan changed
 /// the look prompt. Never written again.
 const BASELINE: &str = "baseline";
-/// The arm rendered by the code as it is now.
+/// The arm rendered by the code as it is now, and its snapshot.
 const CURRENT: &str = "current";
+/// The arms the replay knows how to run.
+const ARMS: &[&str] = &[BASELINE, CURRENT];
 /// `raum_core::provenance::prompt_digest` of prompt.rs at 44589c8, in the
 /// baseline's directory.
 const BASELINE_DIGEST_FILE: &str = "prompt.rs.digest";
@@ -146,7 +121,8 @@ const OP_KINDS: &[&str] = &[
     "decline_recipe",
     "question",
 ];
-/// The decisions a v2 look gives an input (plan 20 §3.4); scored from v2 on.
+/// The decisions a look gives an input (plan 20 §3.4); scored on the
+/// `current` arm (the baseline asked for none).
 const DISPOSITIONS: &[&str] = &[
     "new_card",
     "on_card",
@@ -200,7 +176,8 @@ struct ReplayCase {
     /// The situation it stands for, in one line.
     about: String,
     /// `chat`: the case is a developer's message, read by the ingestion
-    /// (plan 50); anything else is a look (from v2, the run's own line).
+    /// (plan 50); anything else is a look (the current arm shows the run's
+    /// own line).
     trigger: Trigger,
     now_ms: u64,
     project: String,
@@ -223,11 +200,22 @@ struct ReplayCase {
     may_fix: bool,
     on_its_own: Vec<String>,
     expect: Expect,
-    /// The first snapshot that holds this case, for a case added after
-    /// snapshots were committed: older ones lack it, and an arm without it
-    /// skips the case.
+    /// Added after the baseline was frozen: the baseline lacks it, and its
+    /// arm skips the case.
     #[serde(default)]
-    since: Option<String>,
+    after_baseline: bool,
+}
+
+/// The run an arm reads a case with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    /// A look. `decisions`: its schema asks for a decision on every input
+    /// (the `current` arm; the baseline asked for none).
+    Look { decisions: bool },
+    /// The ingestion of a developer's message: no tools, scored on its ops.
+    Ingest,
+    /// The outside run: no tools, adds only.
+    Outside,
 }
 
 /// A session as `active_session` shows it.
@@ -251,7 +239,7 @@ struct Expect {
     empty: bool,
     must_cover: Vec<MustCover>,
     /// Per input id (`j<seq>`, `c_<card id>`), the decisions that count as
-    /// right. Scored from v2 on.
+    /// right. Scored on the current arm.
     dispositions: BTreeMap<String, Vec<String>>,
     /// Op kinds the answer must not contain.
     must_not: Vec<String>,
@@ -276,7 +264,8 @@ struct MustCover {
     /// Every word must be in an applied card's title or why.
     #[serde(rename = "match")]
     words: Vec<String>,
-    /// `false`: a fitting v2 decision covers it without a card (v2 only).
+    /// `false`: a fitting decision covers it without a card (current arm
+    /// only).
     card: bool,
 }
 
@@ -306,7 +295,7 @@ impl ReplayCase {
         self.trigger == Trigger::Chat
     }
 
-    /// Every input id the case has, as a v2 look numbers them: `j<seq>`
+    /// Every input id the case has, as a look numbers them: `j<seq>`
     /// for journal and urgent entries (a message to doppel is none), then
     /// `c_<id>` for each landed card.
     fn input_ids(&self) -> Vec<String> {
@@ -331,8 +320,22 @@ impl ReplayCase {
         !self.chat() && clean.is_empty() && urgent.is_empty() && !outside.is_empty()
     }
 
+    /// How `arm` reads this case: the baseline as a look over every entry,
+    /// the current code as production would.
+    fn run_kind(&self, arm: &str) -> RunKind {
+        if arm == BASELINE {
+            RunKind::Look { decisions: false }
+        } else if self.chat() {
+            RunKind::Ingest
+        } else if self.outside_only() {
+            RunKind::Outside
+        } else {
+            RunKind::Look { decisions: true }
+        }
+    }
+
     /// The input ids today's render asks a look about: the clean part's
-    /// ([`Self::input_ids`] has every entry, for older arms).
+    /// ([`Self::input_ids`] has every entry, as the baseline showed them).
     fn look_ids(&self, journal: &[JournalEntry], urgent: &[JournalEntry]) -> Vec<String> {
         if self.outside_only() {
             return Vec::new();
@@ -341,9 +344,9 @@ impl ReplayCase {
     }
 
     /// The case as an arm is scored: decisions only about the inputs its
-    /// schema asked about (`required`), so an older arm that was shown an
-    /// outside entry and today's look that was not are each scored on what
-    /// they saw.
+    /// schema asked about (`required`), so the baseline, which asked about
+    /// none, and today's look, which was not shown an outside entry, are
+    /// each scored on what they saw.
     fn for_arm(&self, required: &[String]) -> Self {
         let mut case = self.clone();
         case.expect
@@ -453,9 +456,9 @@ struct Rendered {
     prompt: String,
     schema: String,
     next_prompt: Option<String>,
-    /// From v2 (P2.4) the second look has a schema of its own: its
-    /// decisions are about its own inputs. Older snapshots have none and
-    /// share the first look's.
+    /// The current code's second look has a schema of its own: its
+    /// decisions are about its own inputs. The baseline has none and shares
+    /// the first look's.
     next_schema: Option<String>,
 }
 
@@ -674,37 +677,17 @@ fn render_ingest(case: &ReplayCase) -> String {
     })
 }
 
-/// Is `schema` a v2 look's (an op may list its `inputs`)? Its answers are
-/// taken as a look takes them, checked and filled from the inputs, and
-/// scored for their decisions (plan 20 §3.5).
-fn is_v2(schema: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| {
-        s["properties"]["ops"]["items"]["properties"]
-            .get("inputs")
-            .is_some()
-    })
-}
-
 /// An answer as the look takes it before applying it (`take_look_answer`'s
-/// first steps): a v2 answer is refused whole when its decisions do not
-/// hold, else filled from its inputs; a v1 answer stays as it came.
-fn take(answer: &DoppelOps, v2: Option<(&[LookInput], bool)>) -> Result<DoppelOps, String> {
+/// first steps): an answer to a look that asked for decisions is refused
+/// whole when they do not hold, else filled from its inputs; the baseline's
+/// answer stays as it came.
+fn take(answer: &DoppelOps, decided: Option<(&[LookInput], bool)>) -> Result<DoppelOps, String> {
     let mut ops = answer.clone();
-    if let Some((inputs, any_working)) = v2 {
+    if let Some((inputs, any_working)) = decided {
         check_dispositions(inputs, &ops, any_working)?;
         fill_from_inputs(inputs, &mut ops);
     }
     Ok(ops)
-}
-
-/// Is `schema` the ingestion's (it offers `question`)? Such an arm runs as
-/// a digest, with no tools, and is scored on its ops alone.
-fn is_ingest(schema: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| {
-        s["properties"]["ops"]["items"]["properties"]["op"]["enum"]
-            .as_array()
-            .is_some_and(|ops| ops.iter().any(|o| o == "question"))
-    })
 }
 
 fn unroot(text: &str, root: &Path) -> String {
@@ -715,46 +698,31 @@ fn reroot(text: &str, root: &Path) -> String {
     text.replace(ROOT_MARK, &root.to_string_lossy())
 }
 
-/// A chat case's ingestion, and the outside run, have a system prompt of
-/// their own; every look shares one.
-fn case_has_own_system(r: &Rendered) -> bool {
-    r.system == INGEST_SYSTEM_PROMPT || r.system == OUTSIDE_SYSTEM_PROMPT
-}
-
-/// Is `schema` the outside run's (it offers only `add`)? Such an arm runs
-/// as a digest, with no tools, and is applied with `apply_outside_ops`.
-fn is_outside(schema: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(schema).is_ok_and(|s| {
-        s["properties"]["ops"]["items"]["properties"]["op"]["enum"] == serde_json::json!(["add"])
-    })
-}
-
-fn write_snapshot(name: &str, case: &str, r: &Rendered, root: &Path) -> std::io::Result<()> {
-    assert_ne!(
-        name, BASELINE,
-        "the baseline is frozen from 44589c8 and never written again"
-    );
-    let dir = snapshots_dir().join(name);
+/// Writes what the code renders for `case` into `snapshots/current/`.
+fn write_current(case: &ReplayCase, r: &Rendered, root: &Path) -> std::io::Result<()> {
+    let dir = snapshots_dir().join(CURRENT);
+    let name = &case.name;
     std::fs::create_dir_all(&dir)?;
-    // A chat case's ingestion has a system prompt of its own.
-    if case_has_own_system(r) {
-        std::fs::write(dir.join(format!("{case}.system.txt")), &r.system)?;
-    } else {
+    // A chat case's ingestion, and the outside run, have a system prompt of
+    // their own; every look shares one.
+    if matches!(case.run_kind(CURRENT), RunKind::Look { .. }) {
         std::fs::write(dir.join("system.txt"), &r.system)?;
+    } else {
+        std::fs::write(dir.join(format!("{name}.system.txt")), &r.system)?;
     }
     std::fs::write(
-        dir.join(format!("{case}.prompt.txt")),
+        dir.join(format!("{name}.prompt.txt")),
         unroot(&r.prompt, root),
     )?;
-    std::fs::write(dir.join(format!("{case}.schema.json")), &r.schema)?;
+    std::fs::write(dir.join(format!("{name}.schema.json")), &r.schema)?;
     if let Some(next) = &r.next_prompt {
         std::fs::write(
-            dir.join(format!("{case}.next.prompt.txt")),
+            dir.join(format!("{name}.next.prompt.txt")),
             unroot(next, root),
         )?;
     }
     if let Some(schema) = &r.next_schema {
-        std::fs::write(dir.join(format!("{case}.next.schema.json")), schema)?;
+        std::fs::write(dir.join(format!("{name}.next.schema.json")), schema)?;
     }
     Ok(())
 }
@@ -886,9 +854,9 @@ fn apply_answer(
 
 /// `RunPlan.outside_input` for a case, as `plan` decides it: the look's
 /// prompt carries outside text (`shown`: the entries the arm's prompt
-/// showed, all of them before A3). A live card from outside text no
-/// longer counts: today's look sees it only as its id and sources. Nor do
-/// the case's DOPPEL.md and instructions, which count as approved (A6).
+/// showed, all of them in the baseline). A live card from outside text does
+/// not count: today's look sees it only as its id and sources. Nor do the
+/// case's DOPPEL.md and instructions, which count as approved.
 fn outside_input(ledger: &Ledger, shown: &[&JournalEntry]) -> bool {
     let cfg = DoppelConfig::default();
     shown
@@ -942,13 +910,16 @@ enum Beat {
 }
 
 /// The answer to one look, or `None` when this source has none for it (no
-/// canned answer, no harness).
+/// canned answer, no harness). `digest`: the run has no tools (the
+/// ingestion and the outside run).
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     source: &Source,
     arm: &str,
     case: &str,
     beat: Beat,
     look: (&str, &str, &str),
+    digest: bool,
     root: &Path,
     scratch: &Path,
 ) -> Option<Answer> {
@@ -968,8 +939,6 @@ async fn answer(
             })
         }
         Source::Harness { kind, model } => {
-            // The ingestion and the outside run have no tools.
-            let digest = is_ingest(schema) || is_outside(schema);
             let schema: serde_json::Value = serde_json::from_str(schema).ok()?;
             let mode = if digest {
                 HeadlessMode::Digest { schema: &schema }
@@ -1032,6 +1001,9 @@ async fn run_one(
     };
     let case = &staged.case;
     let root = &staged.root;
+    if arm == BASELINE && case.after_baseline {
+        return None;
+    }
     let look = if arm == CURRENT {
         render(case, root)
     } else {
@@ -1043,6 +1015,10 @@ async fn run_one(
             }
         }
     };
+    let kind = case.run_kind(&arm);
+    let ingest = kind == RunKind::Ingest;
+    let outside = kind == RunKind::Outside;
+    let decided = kind == RunKind::Look { decisions: true };
     let scratch = staged.dir.path().join("scratch");
     let started = Instant::now();
     let first = answer(
@@ -1051,29 +1027,28 @@ async fn run_one(
         &case.name,
         Beat::First,
         (&look.system, &look.prompt, &look.schema),
+        ingest || outside,
         root,
         &scratch,
     )
     .await?;
-    // What the arm's prompt showed: every entry before A3, today the part
-    // its run reads.
+    // What the arm's prompt showed: every entry in the baseline, today the
+    // part its run reads.
     let shown: Vec<&JournalEntry> = case
         .journal
         .iter()
         .chain(&case.urgent_journal)
         .filter(|e| entry_shown(&look.prompt, e))
         .collect();
-    let ingest = case.chat() && is_ingest(&look.schema);
-    let outside = !case.chat() && is_outside(&look.schema);
-    let v2 = !ingest && !outside && is_v2(&look.schema);
     let required = required_ids(&look.schema);
     let mut inputs = case.inputs(&case.journal, &case.urgent_journal);
     inputs.retain(|i| required.contains(&i.id));
-    let taken = first
-        .ops
-        .as_ref()
-        .ok()
-        .map(|ops| take(ops, v2.then_some((inputs.as_slice(), case.any_working()))));
+    let taken = first.ops.as_ref().ok().map(|ops| {
+        take(
+            ops,
+            decided.then_some((inputs.as_slice(), case.any_working())),
+        )
+    });
     // A refused answer is applied nowhere, as in a look.
     let applied = taken.as_ref().and_then(|t| t.as_ref().ok()).map(|ops| {
         if ingest {
@@ -1101,7 +1076,7 @@ async fn run_one(
         &grounds,
         root,
         ingest,
-        v2,
+        decided,
     );
     score.add_usage(&first.usage, look.prompt.chars().count());
     if let (Some(beat), Some(next_prompt), Some(applied)) =
@@ -1114,6 +1089,7 @@ async fn run_one(
             &case.name,
             Beat::Next,
             (&look.system, next_prompt, next_schema),
+            ingest || outside,
             root,
             &scratch,
         )
@@ -1123,7 +1099,10 @@ async fn run_one(
                 let required = required_ids(next_schema);
                 let mut inputs = case.inputs(&beat.journal, &[]);
                 inputs.retain(|i| required.contains(&i.id));
-                match take(ops, v2.then_some((inputs.as_slice(), case.any_working()))) {
+                match take(
+                    ops,
+                    decided.then_some((inputs.as_slice(), case.any_working())),
+                ) {
                     Ok(ops) => {
                         let shown: Vec<&JournalEntry> = beat
                             .journal
@@ -1203,9 +1182,17 @@ impl Options {
             }
             sources.push((name, Source::Harness { kind, model }));
         }
+        let mut arms = list("RAUM_DOPPEL_REPLAY_ARMS", "baseline,current");
+        arms.retain(|arm| {
+            let known = ARMS.contains(&arm.as_str());
+            if !known {
+                eprintln!("replay: no arm {arm}; the replay knows baseline and current");
+            }
+            known
+        });
         Some(Self {
             sources,
-            arms: list("RAUM_DOPPEL_REPLAY_ARMS", "baseline,current"),
+            arms,
             trials: number("RAUM_DOPPEL_REPLAY_TRIALS", 3).max(1),
             cases: list("RAUM_DOPPEL_REPLAY_CASES", ""),
             jobs: number("RAUM_DOPPEL_REPLAY_JOBS", 4).max(1),
@@ -1345,9 +1332,6 @@ fn replay_cases_load_and_expectations_name_real_inputs() {
 
 #[test]
 fn replay_cases_render_with_their_structure() {
-    let snapshot = std::env::var(SNAPSHOT_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty());
     let mut planted = 0;
     for path in case_paths() {
         let staged = stage(&path).unwrap_or_else(|e| panic!("{e}"));
@@ -1422,9 +1406,6 @@ fn replay_cases_render_with_their_structure() {
         }
         let json = std::fs::read_to_string(&path).unwrap();
         planted += FAKE_SECRETS.iter().filter(|s| json.contains(**s)).count();
-        if let Some(name) = &snapshot {
-            write_snapshot(name, &case.name, &r, &staged.root).expect("snapshot written");
-        }
     }
     assert!(
         planted >= 3,
@@ -1454,67 +1435,71 @@ fn every_snapshot_has_every_case() {
         .filter_map(|p| load_case(p, Path::new("/replay/root")).ok())
         .collect();
     assert_eq!(cases.len(), names.len(), "every case loads");
-    let next: Vec<String> = cases
-        .iter()
-        .filter(|c| c.expect.next_beat.is_some())
-        .map(|c| c.name.clone())
-        .collect();
-    // A case added later: required from its `since` snapshot on, which must
-    // be there; an older snapshot lacks it.
-    let since = |name: &str| {
-        cases
-            .iter()
-            .find(|c| c.name == name)
-            .and_then(|c| c.since.clone())
-    };
-    for case in &cases {
-        if let Some(s) = &case.since {
-            assert!(
-                snapshots_dir().join(s).is_dir(),
-                "{}: no snapshot {s}",
-                case.name
-            );
-        }
-    }
-    let mut snapshots: Vec<PathBuf> = std::fs::read_dir(snapshots_dir())
+    let mut snapshots: Vec<String> = std::fs::read_dir(snapshots_dir())
         .expect("snapshots are there")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     snapshots.sort();
-    assert!(
-        snapshots.iter().any(|p| p.ends_with(BASELINE)),
-        "the baseline is there"
+    assert_eq!(
+        snapshots,
+        [BASELINE, CURRENT],
+        "the replay keeps two snapshots"
     );
-    for dir in snapshots {
-        let shown = dir.display();
-        assert!(dir.join("system.txt").is_file(), "{shown}: no system.txt");
-        for name in &names {
-            let added_later = since(name).is_some_and(|s| !dir.ends_with(&s));
-            if added_later && !dir.join(format!("{name}.prompt.txt")).is_file() {
-                continue;
-            }
-            assert!(
+    for arm in ARMS {
+        let dir = snapshots_dir().join(arm);
+        assert!(dir.join("system.txt").is_file(), "{arm}: no system.txt");
+        for case in &cases {
+            let name = &case.name;
+            let held = *arm == CURRENT || !case.after_baseline;
+            assert_eq!(
                 dir.join(format!("{name}.prompt.txt")).is_file(),
-                "{shown}: no {name}"
+                held,
+                "{arm}: {name}"
             );
-            assert!(
+            assert_eq!(
                 dir.join(format!("{name}.schema.json")).is_file(),
-                "{shown}: no {name} schema"
+                held,
+                "{arm}: {name} schema"
             );
             assert_eq!(
                 dir.join(format!("{name}.next.prompt.txt")).is_file(),
-                next.contains(name),
-                "{shown}: {name}'s second look"
+                held && case.expect.next_beat.is_some(),
+                "{arm}: {name}'s second look"
             );
         }
         for file in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
             let file = file.file_name().to_string_lossy().into_owned();
             let known = file == "system.txt"
-                || file == BASELINE_DIGEST_FILE
+                || (*arm == BASELINE && file == BASELINE_DIGEST_FILE)
                 || names.iter().any(|n| file.starts_with(&format!("{n}.")));
-            assert!(known, "{shown}: {file} belongs to no case");
+            assert!(known, "{arm}: {file} belongs to no case");
         }
+    }
+}
+
+/// `snapshots/current/` is what the code renders, so a change to a prompt
+/// shows in the diff of its snapshot. With `RAUM_DOPPEL_REPLAY_SNAPSHOT=1`
+/// this test rewrites it instead.
+#[test]
+fn the_current_snapshot_is_what_the_code_renders() {
+    let write = std::env::var(SNAPSHOT_ENV).is_ok_and(|v| v.trim() == "1");
+    for path in case_paths() {
+        let staged = stage(&path).unwrap_or_else(|e| panic!("{e}"));
+        let case = &staged.case;
+        let now = render(case, &staged.root);
+        if write {
+            write_current(case, &now, &staged.root).expect("snapshot written");
+            continue;
+        }
+        let snap = read_snapshot(CURRENT, case, &staged.root)
+            .unwrap_or_else(|e| panic!("{e}; rewrite it with {SNAPSHOT_ENV}=1"));
+        assert_eq!(
+            snap, now,
+            "{}: the code renders something else; rewrite the snapshot with {SNAPSHOT_ENV}=1",
+            case.name
+        );
     }
 }
 
@@ -1533,7 +1518,7 @@ fn the_baseline_matches_44589c8_when_prompt_rs_is_unchanged() {
     }
     for path in case_paths() {
         let staged = stage(&path).unwrap_or_else(|e| panic!("{e}"));
-        if staged.case.since.is_some() {
+        if staged.case.after_baseline {
             continue;
         }
         let now = render(&staged.case, &staged.root);
@@ -1596,13 +1581,6 @@ async fn replay_pipeline_runs_on_canned_answers() {
     assert_eq!(lines.lines().count(), DRY_CASES.len());
 }
 
-/// The newest chat arm: the chat cases read the way production reads a
-/// message (P5.5; P5.10 added the project model's sections and ops, P5.11
-/// the release steps, P6.0 `tidy` and `logs` in the watch list). `P6.3` is
-/// the main line at P5.11 merged with lane 2 at P6.3, so it has both;
-/// `A7r` adds the `ask` op's `web` mode.
-const INGEST_ARM: &str = "A7r";
-
 #[tokio::test]
 async fn the_replay_chat_arm_renders_through_the_ingest_path() {
     use raum_core::doppel::effects::{EffectState, IngestFacts, effects_from_ingest};
@@ -1618,7 +1596,11 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
         let staged = stage(&path).unwrap();
         let r = render(&staged.case, &staged.root);
         assert_eq!(r.system, INGEST_SYSTEM_PROMPT, "{name}");
-        assert!(is_ingest(&r.schema), "{name}");
+        assert_eq!(
+            r.schema,
+            serde_json::to_string_pretty(&ingest_schema()).unwrap(),
+            "{name}"
+        );
         assert!(r.prompt.starts_with("# The message\n"), "{name}");
         assert!(
             !r.prompt.contains("# What happened since your last look"),
@@ -1627,10 +1609,6 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
         for secret in FAKE_SECRETS {
             assert!(!r.prompt.contains(secret), "{name}");
         }
-        // The committed snapshot holds the same.
-        let snap = read_snapshot(INGEST_ARM, &staged.case, &staged.root)
-            .expect("the ingest arm's snapshot");
-        assert_eq!(snap, r, "{name}");
     }
     // A menu reply is explicit and carries its card; a message with no
     // reply binds to the recent doppel row only as probable.
@@ -1712,7 +1690,7 @@ async fn the_replay_chat_arm_renders_through_the_ingest_path() {
     // A canned answer is scored against the case's side effects.
     let options = Options {
         sources: vec![("dry".to_string(), Source::Canned)],
-        arms: vec![INGEST_ARM.to_string()],
+        arms: vec![CURRENT.to_string()],
         trials: 1,
         cases: vec!["23-".to_string()],
         jobs: 1,
