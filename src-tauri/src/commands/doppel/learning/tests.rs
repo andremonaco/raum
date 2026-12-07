@@ -8,7 +8,7 @@ use raum_core::doppel::harness::HARNESSES;
 use raum_core::doppel::ledger::claim_marker;
 use raum_core::doppel::{
     ActivityKind, Cited, DismissReason, DoppelItem, DoppelOp, DoppelOps, EpisodeKind, ItemKind,
-    ItemStatus, Lesson, LessonState, PromptAuthor, REFLECT_OPS, Refusal, RunUsage,
+    ItemStatus, Lesson, Origin, PromptAuthor, REFLECT_OPS, Refusal, RunUsage,
 };
 
 use super::*;
@@ -331,7 +331,6 @@ fn two_sessions_on_two_days_make_one_candidate_lesson_without_a_card_verdict() {
         op: "lesson".into(),
         note: Some("Runs the project with bun, never npm".into()),
         kind: Some("habit".into()),
-        mode: Some("project".into()),
         evidence: Some(cites.iter().map(|s| format!("P{s}")).collect()),
         ..DoppelOp::default()
     };
@@ -340,7 +339,7 @@ fn two_sessions_on_two_days_make_one_candidate_lesson_without_a_card_verdict() {
     let ledger = svc.ledger(SLUG);
     assert_eq!(ledger.lessons.len(), 1);
     let learned = &ledger.lessons[0];
-    assert_eq!(learned.state, LessonState::Candidate);
+    assert_eq!(learned.origin, Origin::DeveloperTyped);
     assert_eq!(
         learned.evidence,
         cites.iter().map(|&s| Cited::Prompt(s)).collect::<Vec<_>>()
@@ -368,7 +367,6 @@ fn no_learned_bubble_is_posted() {
         op: "lesson".into(),
         note: Some("Uses bun, never npm".into()),
         kind: Some("habit".into()),
-        mode: Some("developer".into()),
         evidence: Some(evidence),
         ..DoppelOp::default()
     };
@@ -511,7 +509,6 @@ fn the_weekly_message_is_made_without_a_model() {
         op: "lesson".into(),
         note: Some("Runs the project with bun, never npm".into()),
         kind: Some("habit".into()),
-        mode: Some("project".into()),
         evidence: Some(cites),
         ..DoppelOp::default()
     };
@@ -532,7 +529,7 @@ fn the_weekly_message_is_made_without_a_model() {
     assert!(
         weekly
             .text
-            .starts_with("What I picked up this week:\n- New, not confirmed yet: Runs the project with bun, never npm (from what you typed on "),
+            .starts_with("What I picked up this week:\n- New: Runs the project with bun, never npm (from what you typed on "),
         "{}",
         weekly.text
     );
@@ -541,6 +538,25 @@ fn the_weekly_message_is_made_without_a_model() {
     assert!(!post_weekly(&svc, SLUG, now + DAY));
     assert!(!post_weekly(&svc, SLUG, now + 8 * DAY));
     assert_eq!(svc.ledger(SLUG).last_weekly_ms, now + 8 * DAY);
+    // A lesson dropped is said once, with why, and then forgotten.
+    let id = ledger.lessons[0].id.clone();
+    let unlesson = DoppelOp {
+        op: "unlesson".into(),
+        id: Some(id.clone()),
+        ..DoppelOp::default()
+    };
+    settle_reflection(&svc, SLUG, Ok(output(vec![unlesson])), &shown, reflecting());
+    assert!(svc.ledger(SLUG).lessons.is_empty());
+    assert!(post_weekly(&svc, SLUG, now + 16 * DAY));
+    let weekly = svc.thread(SLUG, 100).pop().unwrap();
+    assert_eq!(
+        weekly.text,
+        "What I picked up this week:\n- Dropped: Runs the project with bun, never npm; nothing \
+         bore it out any more"
+    );
+    assert_eq!(weekly.lesson_ids, [id]);
+    assert!(svc.ledger(SLUG).unlearned.is_empty());
+    assert!(!post_weekly(&svc, SLUG, now + 24 * DAY));
 }
 
 #[test]
@@ -556,8 +572,7 @@ fn an_answer_to_the_weekly_message_makes_the_reflection_due_at_once() {
         ThreadMessage {
             at_ms: now + 1_000,
             role: ThreadRole::Doppel,
-            text: "What I picked up this week:\n- New, not confirmed yet: Prefers squash merges"
-                .into(),
+            text: "What I picked up this week:\n- New: Prefers squash merges".into(),
             lesson_ids: vec!["l1".into()],
             ..ThreadMessage::default()
         },

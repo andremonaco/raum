@@ -16,7 +16,7 @@ use super::effects::{EffectState, SaidVerdict};
 use super::ledger::{OpOutcome, clip, title_key};
 use super::model::{
     Cited, DoppelItem, DoppelOp, DoppelOps, Episode, EpisodeKind, JournalEntry, Ledger, Lesson,
-    LessonChange, LessonScope, LessonState, Refusal, ThreadMessage, ThreadRole,
+    Refusal, ThreadMessage, ThreadRole, Unlearned,
 };
 use super::origin::{Origin, PromptAuthor};
 use super::prompt::{REFLECT_SAID_SHOWN, SaidLine};
@@ -39,17 +39,8 @@ pub const MAX_LESSONS: usize = 40;
 pub const LESSONS_SHOWN: usize = 10;
 /// A lesson's text, at most.
 pub const MAX_LESSON_CHARS: usize = 200;
-/// Changes a lesson remembers, newest last.
-pub const MAX_HISTORY: usize = 12;
 /// How often doppel says what it picked up.
 pub const WEEKLY_MS: u64 = 7 * DAY_MS;
-
-/// What a new lesson cites, at least, and what makes one confirmed.
-const LESSON_MIN_CITED: usize = 2;
-const CONFIRM_MIN_CITED: usize = 3;
-const CONFIRM_MIN_SESSIONS: usize = 2;
-/// The developer's evidence a lesson keeps the sessions of, at most.
-const MAX_SESSIONS_KEPT: usize = 24;
 
 /// Reflection is due this soon after the developer corrected doppel, after
 /// a day with [`REFLECT_MIN_ROWS`] things the developer did, or after a
@@ -71,12 +62,9 @@ pub struct Shown {
 }
 
 /// One cited thing, as code checked it against what was shown.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Checked {
     cited: Cited,
-    /// The session it came from, or for what has none the day (`d<n>`).
-    session: String,
-    day: u64,
     at_ms: u64,
     /// The developer's own words (a typed prompt or a message to doppel).
     typed: bool,
@@ -85,44 +73,27 @@ struct Checked {
 impl Shown {
     /// `cited`, when this run was shown it as something the developer did.
     fn check(&self, cited: Cited) -> Option<Checked> {
-        let day_key = |at: u64| format!("d{}", at / DAY_MS);
+        let checked = |at_ms: u64, typed: bool| Checked {
+            cited,
+            at_ms,
+            typed,
+        };
         match cited {
             Cited::Prompt(seq) => self
                 .prompts
                 .iter()
                 .find(|p| p.seq == seq && p.prompt_author() == Some(PromptAuthor::Typed))
-                .map(|p| Checked {
-                    cited,
-                    session: format!("s:{}", p.session),
-                    day: p.at_ms / DAY_MS,
-                    at_ms: p.at_ms,
-                    typed: true,
-                }),
+                .map(|p| checked(p.at_ms, true)),
             Cited::Said(seq) => self
                 .said
                 .iter()
                 .find(|m| m.seq == seq && m.role == ThreadRole::User)
-                .map(|m| Checked {
-                    cited,
-                    session: day_key(m.at_ms),
-                    day: m.at_ms / DAY_MS,
-                    at_ms: m.at_ms,
-                    typed: true,
-                }),
+                .map(|m| checked(m.at_ms, true)),
             Cited::Episode(id) => self
                 .episodes
                 .iter()
                 .find(|e| e.id == id && e.kind == EpisodeKind::Click && e.actor == Actor::Developer)
-                .map(|e| Checked {
-                    cited,
-                    session: e
-                        .session
-                        .as_ref()
-                        .map_or_else(|| day_key(e.at_ms), |s| format!("s:{s}")),
-                    day: e.at_ms / DAY_MS,
-                    at_ms: e.at_ms,
-                    typed: false,
-                }),
+                .map(|e| checked(e.at_ms, false)),
         }
     }
 }
@@ -130,8 +101,8 @@ impl Shown {
 /// What one reflection changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LearningReport {
-    /// Lessons written or changed, with the state each is in now.
-    pub changed: Vec<(String, LessonState)>,
+    /// Lessons written, rewritten or borne out again.
+    pub changed: Vec<String>,
     /// Lessons dropped.
     pub dropped: Vec<String>,
     /// Ops code refused.
@@ -147,11 +118,12 @@ impl LearningReport {
     }
 }
 
-/// Apply a reflection's ops to the lessons. Every op may cite only ids
-/// `shown` to that run as something the developer did, at most one op
-/// touches a lesson, and what a lesson rests on decides its origin and
-/// state: the model proposes, code decides. Ops for anything but lessons
-/// are refused.
+/// Apply a reflection's ops to the lessons: `lesson` (new, or with an `id`
+/// a rewrite or more of what bears it out) and `unlesson`. Every op may
+/// cite only ids `shown` to that run as something the developer did, at
+/// most one op touches a lesson, and what a lesson rests on decides its
+/// origin: the model proposes and weighs, code checks. Ops for anything but
+/// lessons are refused.
 pub fn apply_learning_ops(
     ledger: &mut Ledger,
     ops: &DoppelOps,
@@ -173,14 +145,12 @@ pub fn apply_learning_ops(
         } else {
             match cited(op.evidence.as_deref().unwrap_or_default(), shown) {
                 Err(refusal) => Err(refusal),
-                Ok(evidence) => match kind.as_str() {
-                    "lesson" => new_lesson(ledger, op, &evidence, now_ms),
-                    "confirm" => confirm(ledger, id.as_deref(), &evidence, now_ms),
-                    "contradict" => contradict(ledger, id.as_deref(), &evidence, now_ms),
-                    "narrow" => {
-                        narrow(ledger, id.as_deref(), op.note.as_deref(), &evidence, now_ms)
+                Ok(evidence) => match (kind.as_str(), id.as_deref()) {
+                    ("lesson", None) => new_lesson(ledger, op, &evidence, now_ms),
+                    ("lesson", Some(id)) => {
+                        revise(ledger, id, op.note.as_deref(), &evidence, now_ms)
                     }
-                    "unlesson" => unlesson(ledger, id.as_deref()),
+                    ("unlesson", id) => unlesson(ledger, id, &evidence, now_ms),
                     // Every other op is a look's.
                     _ => Err(Refusal::NotHere),
                 },
@@ -189,9 +159,10 @@ pub fn apply_learning_ops(
         match &result {
             Ok(id) => {
                 touched.insert(id.clone());
-                match ledger.lessons.iter().find(|l| &l.id == id) {
-                    Some(lesson) => report.changed.push((id.clone(), lesson.state)),
-                    None => report.dropped.push(id.clone()),
+                if ledger.lessons.iter().any(|l| &l.id == id) {
+                    report.changed.push(id.clone());
+                } else {
+                    report.dropped.push(id.clone());
                 }
             }
             Err(_) => report.rejected += 1,
@@ -219,16 +190,6 @@ fn cited(ids: &[String], shown: &Shown) -> Result<Vec<Checked>, Refusal> {
     Ok(out)
 }
 
-/// On how many occasions (a session, or a day for what has none, on one
-/// day) cited things came.
-fn occasions(evidence: &[Checked]) -> usize {
-    evidence
-        .iter()
-        .map(|c| (c.session.as_str(), c.day))
-        .collect::<HashSet<_>>()
-        .len()
-}
-
 /// Who a lesson resting on `evidence` rests on.
 fn origin_of(evidence: &[Checked]) -> Origin {
     if evidence.iter().all(|c| c.typed) {
@@ -238,28 +199,25 @@ fn origin_of(evidence: &[Checked]) -> Origin {
     }
 }
 
+/// When the newest of `evidence` happened.
+fn newest(evidence: &[Checked]) -> u64 {
+    evidence.iter().map(|c| c.at_ms).max().unwrap_or_default()
+}
+
 fn lesson_text(note: Option<&str>) -> String {
     clip(&redact_text(note.unwrap_or_default()), MAX_LESSON_CHARS)
 }
 
-fn remember(lesson: &mut Lesson, change: LessonChange) {
-    lesson.history.push(change);
-    let excess = lesson.history.len().saturating_sub(MAX_HISTORY);
-    lesson.history.drain(..excess);
+/// Keep `gone` for the weekly message, the newest [`MAX_LESSONS`].
+fn unlearn(ledger: &mut Ledger, gone: Unlearned) {
+    ledger.unlearned.push(gone);
+    let excess = ledger.unlearned.len().saturating_sub(MAX_LESSONS);
+    ledger.unlearned.drain(..excess);
 }
 
-fn add_sessions(lesson: &mut Lesson, evidence: &[Checked]) {
-    for c in evidence {
-        if !lesson.sessions.contains(&c.session) {
-            lesson.sessions.push(c.session.clone());
-        }
-    }
-    let excess = lesson.sessions.len().saturating_sub(MAX_SESSIONS_KEPT);
-    lesson.sessions.drain(..excess);
-}
-
-/// `lesson`: a new candidate, resting on at least two things the developer
-/// did on different occasions; a `habit` only on their own words.
+/// `lesson` without an `id`: a new one, resting on at least one thing the
+/// developer did (how often is the reflection's to weigh); a `habit` only
+/// on their own words.
 fn new_lesson(
     ledger: &mut Ledger,
     op: &DoppelOp,
@@ -268,15 +226,10 @@ fn new_lesson(
 ) -> Result<String, Refusal> {
     let text = lesson_text(op.note.as_deref());
     let kind = op.kind.as_deref().map(str::trim).unwrap_or_default();
-    let scope = match op.mode.as_deref().map(str::trim) {
-        Some("project") => LessonScope::Project,
-        Some("developer") => LessonScope::Developer,
-        _ => return Err(Refusal::Invalid),
-    };
     if text.is_empty() || !matches!(kind, "habit" | "values" | "avoids") {
         return Err(Refusal::Invalid);
     }
-    if evidence.len() < LESSON_MIN_CITED || occasions(evidence) < LESSON_MIN_CITED {
+    if evidence.is_empty() {
         return Err(Refusal::NoEvidence);
     }
     // How they want work done is learned only from what they said.
@@ -293,184 +246,101 @@ fn new_lesson(
     if ledger.lessons.len() >= MAX_LESSONS {
         return Err(Refusal::Full);
     }
-    let cites: Vec<Cited> = evidence.iter().map(|c| c.cited).collect();
-    let mut lesson = Lesson {
+    let lesson = Lesson {
         id: ledger.fresh_id(&text, now_ms),
-        text: text.clone(),
+        text,
         kind: kind.to_string(),
         created_at_ms: now_ms,
-        updated_at_ms: now_ms,
-        scope,
-        state: LessonState::Candidate,
+        updated_at_ms: newest(evidence),
         origin: origin_of(evidence),
-        evidence: cites.clone(),
-        delivery_only: kind != "habit" && evidence.iter().all(|c| !c.typed),
-        ..Lesson::default()
+        evidence: evidence.iter().map(|c| c.cited).collect(),
     };
-    add_sessions(&mut lesson, evidence);
-    remember(
-        &mut lesson,
-        LessonChange {
-            at_ms: now_ms,
-            state: LessonState::Candidate,
-            text,
-            evidence: cites,
-        },
-    );
     let id = lesson.id.clone();
     ledger.lessons.push(lesson);
     Ok(id)
 }
 
-/// The lesson `id`, and what of `evidence` it does not cite yet (at least
-/// one thing).
-fn lesson_and_new<'a>(
-    ledger: &'a mut Ledger,
-    id: Option<&str>,
-    evidence: &[Checked],
-) -> Result<(&'a mut Lesson, Vec<Checked>), Refusal> {
-    let id = id.ok_or(Refusal::Invalid)?;
-    let lesson = ledger
-        .lessons
-        .iter_mut()
-        .find(|l| l.id == id)
-        .ok_or(Refusal::NotFound)?;
-    let new: Vec<Checked> = evidence
-        .iter()
-        .filter(|c| !lesson.evidence.contains(&c.cited) && !lesson.against.contains(&c.cited))
-        .cloned()
-        .collect();
-    if new.is_empty() {
-        return Err(Refusal::NoEvidence);
-    }
-    Ok((lesson, new))
-}
-
-/// `confirm`: more evidence for it. Confirmed once it cites three things
-/// across two sessions (unless contradicted). Its origin can only go down:
-/// a lesson nobody can vouch for stays so until the developer keeps it.
-fn confirm(
+/// `lesson` with an `id`: more of what the developer did bears it out, and
+/// with a `note` its sentence is rewritten (the old one is kept for the
+/// weekly message, with what changed it). It needs at least one thing it
+/// does not cite yet; a `habit` only their words. Its origin can only go
+/// down: a lesson nobody can vouch for stays so.
+fn revise(
     ledger: &mut Ledger,
-    id: Option<&str>,
-    evidence: &[Checked],
-    now_ms: u64,
-) -> Result<String, Refusal> {
-    let (lesson, new) = lesson_and_new(ledger, id, evidence)?;
-    if lesson.kind == "habit" && !new.iter().all(|c| c.typed) {
-        return Err(Refusal::NoEvidence);
-    }
-    lesson.evidence.extend(new.iter().map(|c| c.cited));
-    add_sessions(lesson, &new);
-    lesson.origin = lesson.origin.min(origin_of(&new));
-    lesson.delivery_only &= new.iter().all(|c| !c.typed);
-    // A contradiction stands until the lesson is narrowed or forgotten.
-    if lesson.state != LessonState::Contradicted
-        && lesson.evidence.len() >= CONFIRM_MIN_CITED
-        && lesson.sessions.len() >= CONFIRM_MIN_SESSIONS
-    {
-        lesson.state = LessonState::Confirmed;
-    }
-    lesson.updated_at_ms = now_ms;
-    let change = LessonChange {
-        at_ms: now_ms,
-        state: lesson.state,
-        text: lesson.text.clone(),
-        evidence: new.iter().map(|c| c.cited).collect(),
-    };
-    remember(lesson, change);
-    Ok(lesson.id.clone())
-}
-
-/// `contradict`: something the developer did goes against it. It reaches
-/// no run from now on and is listed in the next weekly message.
-fn contradict(
-    ledger: &mut Ledger,
-    id: Option<&str>,
-    evidence: &[Checked],
-    now_ms: u64,
-) -> Result<String, Refusal> {
-    let (lesson, new) = lesson_and_new(ledger, id, evidence)?;
-    lesson.against.extend(new.iter().map(|c| c.cited));
-    lesson.state = LessonState::Contradicted;
-    lesson.updated_at_ms = now_ms;
-    let change = LessonChange {
-        at_ms: now_ms,
-        state: LessonState::Contradicted,
-        text: lesson.text.clone(),
-        evidence: new.iter().map(|c| c.cited).collect(),
-    };
-    remember(lesson, change);
-    Ok(lesson.id.clone())
-}
-
-/// `narrow`: only true in part. The new text needs new evidence; the old
-/// one stays in its history.
-fn narrow(
-    ledger: &mut Ledger,
-    id: Option<&str>,
+    id: &str,
     note: Option<&str>,
     evidence: &[Checked],
     now_ms: u64,
 ) -> Result<String, Refusal> {
     let text = lesson_text(note);
-    if text.is_empty() {
-        return Err(Refusal::Invalid);
-    }
-    let taken = ledger
+    let at = ledger
         .lessons
         .iter()
-        .any(|l| Some(l.id.as_str()) != id && title_key(&l.text) == title_key(&text));
-    if taken {
+        .position(|l| l.id == id)
+        .ok_or(Refusal::NotFound)?;
+    let rewrite = !text.is_empty() && title_key(&text) != title_key(&ledger.lessons[at].text);
+    if rewrite
+        && ledger
+            .lessons
+            .iter()
+            .any(|l| l.id != id && title_key(&l.text) == title_key(&text))
+    {
         return Err(Refusal::Duplicate);
     }
-    let (lesson, new) = lesson_and_new(ledger, id, evidence)?;
-    if title_key(&lesson.text) == title_key(&text) {
-        return Err(Refusal::Duplicate);
-    }
-    if lesson.kind == "habit" && !new.iter().all(|c| c.typed) {
+    let lesson = &mut ledger.lessons[at];
+    let new: Vec<Checked> = evidence
+        .iter()
+        .filter(|c| !lesson.evidence.contains(&c.cited))
+        .copied()
+        .collect();
+    if new.is_empty() || (lesson.kind == "habit" && !new.iter().all(|c| c.typed)) {
         return Err(Refusal::NoEvidence);
     }
-    // A lesson from before history was kept: its old text first.
-    if lesson.history.is_empty() {
-        let change = LessonChange {
-            at_ms: lesson.created_at_ms,
-            state: lesson.state,
-            text: lesson.text.clone(),
-            evidence: lesson.evidence.clone(),
-        };
-        remember(lesson, change);
-    }
-    lesson.text.clone_from(&text);
     lesson.evidence.extend(new.iter().map(|c| c.cited));
-    add_sessions(lesson, &new);
     lesson.origin = lesson.origin.min(origin_of(&new));
-    lesson.delivery_only &= new.iter().all(|c| !c.typed);
-    lesson.state = LessonState::Narrowed;
-    lesson.updated_at_ms = now_ms;
-    remember(
-        lesson,
-        LessonChange {
+    lesson.updated_at_ms = lesson.updated_at_ms.max(newest(&new));
+    if !rewrite {
+        return Ok(lesson.id.clone());
+    }
+    let old = std::mem::replace(&mut lesson.text, text);
+    let id = lesson.id.clone();
+    unlearn(
+        ledger,
+        Unlearned {
+            id: id.clone(),
+            text: old,
             at_ms: now_ms,
-            state: LessonState::Narrowed,
-            text,
-            evidence: new.iter().map(|c| c.cited).collect(),
+            because: new.iter().map(|c| c.cited).collect(),
         },
     );
-    Ok(lesson.id.clone())
+    Ok(id)
 }
 
-/// `unlesson`: drop one nothing supports any more, or one the developer
-/// said is wrong.
-fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
+/// `unlesson`: drop it. What it cites is what went against it; nothing
+/// cited means nothing bore it out any more. The weekly message says which.
+fn unlesson(
+    ledger: &mut Ledger,
+    id: Option<&str>,
+    evidence: &[Checked],
+    now_ms: u64,
+) -> Result<String, Refusal> {
     let id = id.ok_or(Refusal::Invalid)?;
-    let lesson = ledger
+    let at = ledger
         .lessons
         .iter()
-        .find(|l| l.id == id)
+        .position(|l| l.id == id)
         .ok_or(Refusal::NotFound)?;
-    let id = lesson.id.clone();
-    ledger.lessons.retain(|l| l.id != id);
-    Ok(id)
+    let lesson = ledger.lessons.remove(at);
+    unlearn(
+        ledger,
+        Unlearned {
+            id: lesson.id.clone(),
+            text: lesson.text,
+            at_ms: now_ms,
+            because: evidence.iter().map(|c| c.cited).collect(),
+        },
+    );
+    Ok(lesson.id)
 }
 
 /// The weekly message: what changed in what doppel learned since
@@ -478,16 +348,19 @@ fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WeeklyEntry {
     pub text: String,
-    /// The lessons it names, in the order of its menu.
+    /// The lessons it names: a reply to it makes the reflection due at once.
     pub lesson_ids: Vec<String>,
 }
 
 /// One lesson's text in the weekly message, at most this long.
 const WEEKLY_LESSON_CHARS: usize = 160;
 
-/// The weekly message for the week since `since_ms`, or `None` when no
-/// lesson was learned, confirmed, narrowed or dropped. `when` gives the time of a cited row (`None` when it aged out);
-/// `day` formats a time as the chat says a day.
+/// The weekly message for the week since `since_ms`, or `None` when
+/// nothing was learned or taken back: what is new (a lesson written since,
+/// or rewritten), with the days of what it rests on, then what was dropped
+/// and why: all of [`Ledger::unlearned`], which holds only what no weekly
+/// message said yet. `when` gives the time of a cited row (`None` when it
+/// aged out); `day` formats a time as the chat says a day.
 #[must_use]
 pub fn weekly_entry(
     ledger: &Ledger,
@@ -496,102 +369,54 @@ pub fn weekly_entry(
     day: &dyn Fn(u64) -> String,
 ) -> Option<WeeklyEntry> {
     let text = |l: &str| clip(l, WEEKLY_LESSON_CHARS);
-    let days_of = |cited: &[Cited]| {
-        let mut ms: Vec<u64> = cited.iter().filter_map(|c| when(*c)).collect();
-        ms.sort_unstable();
-        let mut out: Vec<String> = Vec::new();
-        for at in ms {
-            let d = day(at);
-            if !out.contains(&d) {
-                out.push(d);
-            }
-        }
-        out
-    };
+    let typed = |c: &Cited| !matches!(c, Cited::Episode(_));
+    let gone = &ledger.unlearned;
     let mut lines: Vec<String> = Vec::new();
     let mut lesson_ids: Vec<String> = Vec::new();
-    let mut name = |id: &str| {
-        if !lesson_ids.iter().any(|x| x == id) {
-            lesson_ids.push(id.to_string());
-        }
-    };
     for l in &ledger.lessons {
-        let this_week: Vec<&LessonChange> =
-            l.history.iter().filter(|c| c.at_ms >= since_ms).collect();
-        let new = l.created_at_ms >= since_ms;
-        match l.state {
-            LessonState::Candidate if new => {
-                let days = days_of(&l.evidence);
-                let from = if l.delivery_only {
-                    "from how you handled my reports"
-                } else {
-                    "from what you typed"
-                };
-                lines.push(if days.is_empty() {
-                    format!("- New, not confirmed yet: {}", text(&l.text))
-                } else {
-                    format!(
-                        "- New, not confirmed yet: {} ({from} on {})",
-                        text(&l.text),
-                        days.join(", ")
-                    )
-                });
-                name(&l.id);
+        if l.created_at_ms < since_ms && !gone.iter().any(|u| u.id == l.id) {
+            continue;
+        }
+        let mut at: Vec<u64> = l.evidence.iter().filter_map(|c| when(*c)).collect();
+        at.sort_unstable();
+        let mut days: Vec<String> = Vec::new();
+        for d in at.into_iter().map(day) {
+            if !days.contains(&d) {
+                days.push(d);
             }
-            LessonState::Confirmed
-                if this_week.iter().any(|c| c.state == LessonState::Confirmed)
-                    && l.history
-                        .iter()
-                        .filter(|c| c.at_ms < since_ms)
-                        .all(|c| c.state != LessonState::Confirmed) =>
-            {
-                lines.push(format!("- Confirmed: {}", text(&l.text)));
-                name(&l.id);
-            }
-            LessonState::Narrowed => {
-                let Some(at) = l
-                    .history
-                    .iter()
-                    .rposition(|c| c.state == LessonState::Narrowed && c.at_ms >= since_ms)
-                else {
-                    continue;
-                };
-                let was = l.history[..at]
-                    .iter()
-                    .rev()
-                    .find(|c| c.text != l.history[at].text)
-                    .map(|c| c.text.clone());
-                lines.push(match was {
-                    Some(was) => format!("- Narrowed: {} (was: {})", text(&l.text), text(&was)),
-                    None => format!("- Narrowed: {}", text(&l.text)),
-                });
-                name(&l.id);
-            }
-            LessonState::Contradicted => {
-                let Some(change) = this_week
-                    .iter()
-                    .rev()
-                    .find(|c| c.state == LessonState::Contradicted)
-                else {
-                    continue;
-                };
-                let on = change
-                    .evidence
-                    .iter()
-                    .filter_map(|c| when(*c))
-                    .max()
-                    .unwrap_or(change.at_ms);
-                lines.push(format!(
-                    "- Dropped: {}; you said otherwise on {}",
-                    text(&l.text),
-                    day(on)
-                ));
-                name(&l.id);
-            }
-            _ => {}
+        }
+        let from = match (
+            l.evidence.iter().any(typed),
+            l.evidence.iter().any(|c| !typed(c)),
+        ) {
+            (true, true) => "from what you typed and how you handled my reports",
+            (false, true) => "from how you handled my reports",
+            _ => "from what you typed",
+        };
+        lines.push(if days.is_empty() {
+            format!("- New: {}", text(&l.text))
+        } else {
+            format!("- New: {} ({from} on {})", text(&l.text), days.join(", "))
+        });
+        lesson_ids.push(l.id.clone());
+    }
+    for u in gone {
+        let verb = if u.because.iter().any(typed) {
+            "said"
+        } else {
+            "did"
+        };
+        let why = match u.because.iter().filter_map(|c| when(*c)).max() {
+            Some(on) => format!("you {verb} otherwise on {}", day(on)),
+            None if u.because.is_empty() => "nothing bore it out any more".to_string(),
+            None => format!("you {verb} otherwise"),
+        };
+        lines.push(format!("- Dropped: {}; {why}", text(&u.text)));
+        if !lesson_ids.contains(&u.id) {
+            lesson_ids.push(u.id.clone());
         }
     }
-    if lesson_ids.is_empty() {
+    if lines.is_empty() {
         return None;
     }
     Some(WeeklyEntry {

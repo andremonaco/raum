@@ -946,7 +946,12 @@ pub struct Ledger {
     pub scouted: std::collections::BTreeMap<String, crate::doppel::deps::ScoutState>,
     /// What doppel has concluded about this developer and project from how
     /// its reports were taken — shown to every run, and to the user.
+    #[serde(deserialize_with = "lessons_in_force")]
     pub lessons: Vec<Lesson>,
+    /// What the reflection took back since the weekly message last said
+    /// so, at most `learning::MAX_LESSONS`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unlearned: Vec<Unlearned>,
     /// The exact content of a `DOPPEL.md` or of `.raum.toml`'s instructions
     /// the developer said doppel may follow, one per path (plan 70 A6,
     /// `doppel::approval`). Only text whose blob is here is project text.
@@ -994,9 +999,11 @@ pub struct MergedPr {
     pub at_ms: u64,
 }
 
-/// Something doppel learned about what this developer wants from it: a
-/// generalisation over several outcomes, in a sentence. Unlike a [`Rule`]
-/// it switches nothing off — it shifts what the model looks for.
+/// Something doppel learned about what this developer wants from it, in a
+/// sentence, with what it rests on. Unlike a [`Rule`] it switches nothing
+/// off: it shifts what the model looks for. Runs are shown how often it was
+/// borne out and when last, and weigh it themselves
+/// (`prompt::lessons_section`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Lesson {
@@ -1006,84 +1013,65 @@ pub struct Lesson {
     /// or `habit` (how they want work done).
     pub kind: String,
     pub created_at_ms: u64,
+    /// When the newest thing it rests on happened (for a lesson stored
+    /// before that was kept: when it last changed).
     pub updated_at_ms: u64,
-    /// True of the developer anywhere, or of this project.
-    pub scope: LessonScope,
-    /// Set by code from what it cites (`learning::apply_learning_ops`).
-    pub state: LessonState,
-    /// Who it rests on: the developer's typed words, or their clicks. A
-    /// lesson from before origins were recorded is `Unknown` and reaches
-    /// no run.
+    /// Who it rests on, set by code from what it cites
+    /// (`learning::apply_learning_ops`): the developer's typed words, or
+    /// their clicks. A lesson from before origins were recorded is
+    /// `Unknown` and reaches no run.
     pub origin: Origin,
     /// What it rests on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<Cited>,
-    /// What went against it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub against: Vec<Cited>,
-    /// The sessions (or, for what has none, the days) its evidence came
-    /// from, kept so a later confirmation can count them without the rows.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sessions: Vec<String>,
-    /// Rests only on how reports were handled (`values` / `avoids`): it may
-    /// change what doppel interrupts them for, never what work is done.
-    pub delivery_only: bool,
-    /// Every change, newest last, at most `learning::MAX_HISTORY`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub history: Vec<LessonChange>,
 }
 
 impl Lesson {
-    /// May be shown to a run at all: not contradicted, and resting on the
-    /// developer.
+    /// May be shown to a run at all: it rests on the developer.
     #[must_use]
     pub fn reaches_runs(&self) -> bool {
-        self.state != LessonState::Contradicted && self.origin.vouched()
+        self.origin.vouched()
     }
 
     /// May go into a run that writes code: a `habit` whose evidence is the
     /// developer's own typed words.
     #[must_use]
     pub fn may_reach_writing_run(&self) -> bool {
-        self.reaches_runs() && self.kind == "habit" && self.origin == Origin::DeveloperTyped
+        self.kind == "habit" && self.origin == Origin::DeveloperTyped
     }
 }
 
-/// Whom a lesson is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum LessonScope {
-    /// True in this project.
-    #[default]
-    Project,
-    /// True of the developer anywhere.
-    Developer,
+/// The lessons as stored. One stored while lessons had states and marked
+/// `contradicted` (the developer went against it) is dropped as it loads:
+/// nothing else would keep it from runs now.
+fn lessons_in_force<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Lesson>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(flatten)]
+        lesson: Lesson,
+        #[serde(default)]
+        state: Option<String>,
+    }
+    Ok(Vec::<Stored>::deserialize(d)?
+        .into_iter()
+        .filter(|s| s.state.as_deref() != Some("contradicted"))
+        .map(|s| s.lesson)
+        .collect())
 }
 
-/// How far a lesson is borne out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum LessonState {
-    /// One or two signs: not to be relied on alone.
-    #[default]
-    Candidate,
-    /// Three or more cited things across two sessions, or kept.
-    Confirmed,
-    /// Something the developer did went against it: it reaches no run.
-    Contradicted,
-    /// Only true in part: reworded, the old text kept in its history.
-    Narrowed,
-}
-
-/// One change to a lesson.
+/// A sentence the reflection took back: a lesson it dropped, or the old
+/// text of one it rewrote. Kept until the weekly message has said so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-pub struct LessonChange {
-    pub at_ms: u64,
-    pub state: LessonState,
+pub struct Unlearned {
+    /// The lesson's id; still among the lessons when only its text changed.
+    pub id: String,
     pub text: String,
+    pub at_ms: u64,
+    /// What the developer said or did that went against it; empty when
+    /// nothing bore it out any more.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<Cited>,
+    pub because: Vec<Cited>,
 }
 
 /// One exact content of a project text that steers doppel (`DOPPEL.md`, or

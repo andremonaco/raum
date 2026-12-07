@@ -296,9 +296,7 @@ impl Ledger {
                 // Only a reflection writes lessons, through
                 // `learning::apply_learning_ops`, which checks what each
                 // cites against what that run was shown.
-                "lesson" | "unlesson" | "confirm" | "contradict" | "narrow" => {
-                    Err(Refusal::NotHere)
-                }
+                "lesson" | "unlesson" => Err(Refusal::NotHere),
                 // Facts only, and never the developer's: a probe, or a fact
                 // they added, goes only when they remove it.
                 "forget" => {

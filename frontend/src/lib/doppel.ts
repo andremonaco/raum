@@ -165,15 +165,10 @@ export interface DoppelLesson {
    *  `habit` (how they work). */
   kind: "values" | "avoids" | "habit";
   createdAtMs: number;
+  /** When the newest thing it rests on happened. */
   updatedAtMs: number;
-  /** True of the developer anywhere, or of this project. */
-  scope?: "project" | "developer";
-  /** `candidate`: not confirmed yet. */
-  state?: "candidate" | "confirmed" | "contradicted" | "narrowed";
   /** What it rests on: `P<seq>`, `S<seq>`, `E<id>`. */
   evidence?: string[];
-  /** Rests only on how reports were handled. */
-  deliveryOnly?: boolean;
 }
 
 /** How a lesson's kind is shown next to it. */

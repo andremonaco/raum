@@ -694,17 +694,18 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   refactors"): a day after the last one once you did five things, soon
   after you corrected doppel, at once when you answered its weekly
   message, and after a week if you did anything at all.
-  A lesson names the things behind it, and code keeps it only when each of
-  them was shown to that run; until three of them agree, in at least two
-  sessions, it is not confirmed yet. Lessons about how you want work done
-  come only from your own words. How you handle cards only changes what
-  doppel interrupts you for. At most ten lessons are shown to later runs
-  (looks, research scouts, ideas, investigations), confirmed ones first,
-  grouped by where they come from, with the ones not confirmed yet marked
-  as such. A session that fixes something gets only the lessons about how
-  you want work done that come from what you typed. You see them under
-  *What it has learned about you*, where each can be forgotten with
-  **forget**; a reflection says nothing in the chat. To correct a lesson, say
+  A lesson is one sentence with the things behind it, and code keeps it
+  only when each of them was shown to that run as something you did; the
+  reflection weighs how often you showed it (one remark is not a lesson).
+  Lessons about how you want work done come only from your own words. How
+  you handle cards only changes what doppel interrupts you for. At most ten
+  lessons are shown to later runs (looks, research scouts, ideas,
+  investigations), those resting on most first, grouped by where they come
+  from, each with how often it was borne out and when last ("said 4 times,
+  last on 2026-12-02"). A session that fixes something gets only the
+  lessons about how you want work done that come from what you typed. You
+  see them under *What it has learned about you*, where each can be
+  forgotten with **forget**; a reflection says nothing in the chat. To correct a lesson, say
   so in your own words, best as an answer to the weekly message: doppel
   thinks it over at once, and what you say outranks everything the lesson
   rested on, so it drops the lesson or rewrites it. A lesson switches nothing off; it shifts what doppel
@@ -719,14 +720,13 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   or to your own instruction files. Only `DOPPEL.md` and the instructions
   in `.raum.toml` steer it, once you allowed them.
 - **Once a week it says what it picked up**, in one message made by raum
-  without a model: lessons that are new and not confirmed yet (with the
-  days you typed what they rest on), confirmed, narrowed (with what they
-  said before) or dropped because you said otherwise. It has no buttons
+  without a model: what is new (a lesson learned or rewritten, with the
+  days of what it rests on), then what was dropped and why (you said or did
+  otherwise, or nothing bore it out any more). It has no buttons
   and its **⋯** menu only **Reply**: answer it to correct what it says.
   There is no message in a week where nothing changed. The project's
   settings list the lessons under *What it has learned about you*, each
-  with **forget** and nothing more: how a lesson stands is said in this
-  message only.
+  with **forget** and nothing more.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what
