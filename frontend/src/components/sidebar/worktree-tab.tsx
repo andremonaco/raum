@@ -82,6 +82,40 @@ function resolveBaseBranchLabel(wt: Worktree, fallback: string | null): string |
   return base;
 }
 
+/** `{branch-slug}` as raum's path patterns spell it (the `slug` crate):
+ *  lowercase ASCII letters and digits, every other run a single `-`. */
+export function branchSlug(name: string): string {
+  return name
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** Whether a worktree folder is just its branch spelled as a path: raum's
+ *  `{branch-slug}` (`fix/x-y` → `fix-x-y`), or the last segment a
+ *  `{branch-name}` pattern leaves (`fix/x-y` → `x-y`). */
+export function worktreeNameIsBranch(folder: string, branch: string): boolean {
+  const name = branchSlug(folder);
+  return name === branchSlug(branch) || name === branchSlug(branch.split("/").pop() ?? branch);
+}
+
+/** A branch name that may wrap after each `/` as well as at its hyphens,
+ *  so a long name folds at its own seams instead of mid-word. */
+const BranchName: Component<{ name: string }> = (props) => (
+  <For each={props.name.split("/")}>
+    {(part, i) => (
+      <>
+        <Show when={i() > 0}>
+          /<wbr />
+        </Show>
+        {part}
+      </>
+    )}
+  </For>
+);
+
 export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
   const [diffTarget, setDiffTarget] = createSignal<DiffTarget | null>(null);
   const [editorPath, setEditorPath] = createSignal<string | null>(null);
@@ -176,18 +210,25 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
     });
   });
 
-  // The row names the worktree by its branch; the folder only stands in for a
-  // detached HEAD and otherwise lives in the tooltip.
+  // A worktree's name is its folder. raum names it after the branch, so the
+  // row usually names the branch alone; a worktree made elsewhere (plain git,
+  // another tool) or switched to another branch since is headed by its own
+  // name, with the branch beneath. The main worktree's folder is the project.
   const folderName = createMemo(() => {
     const parts = props.worktree.path.split("/");
     return parts[parts.length - 1] ?? props.worktree.path;
+  });
+  const ownName = createMemo(() => {
+    const branch = props.worktree.branch;
+    if (props.isMain || branch === null) return null;
+    return worktreeNameIsBranch(folderName(), branch) ? null : folderName();
   });
   const rowTitle = createMemo(() =>
     props.isMain
       ? `${folderName()} \u2014 the project's main repo. ${
           props.isActive ? "Click to switch branch" : "Click to show its terminals"
         }`
-      : folderName(),
+      : props.worktree.path,
   );
 
   const baseLabel = createMemo(() =>
@@ -247,6 +288,32 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
     setBranchesOpen(!branchesOpen());
   };
 
+  let headerButton: HTMLButtonElement | undefined;
+  /** A press anywhere on the header acts as the branch button (whose own
+   *  click, mouse or keyboard, bubbles here); the header's other buttons
+   *  (PR chip, actions, "+") do their own thing. */
+  const onHeaderAreaClick = (ev: MouseEvent) => {
+    const control = (ev.target as Element | null)?.closest("button");
+    if (control && control !== headerButton) return;
+    onHeaderClick();
+  };
+
+  /** The line under the branch: where it came from, then its status. Main
+   *  has no base, so it gets the line only while there is status to show. */
+  const hasSubline = createMemo(
+    () =>
+      !props.isMain ||
+      baseLabel() !== null ||
+      statusPending() ||
+      branchEnvs().length > 0 ||
+      waiting() > 0 ||
+      pullRequest() !== null ||
+      displayIns() > 0 ||
+      displayDel() > 0 ||
+      status().ahead > 0 ||
+      status().behind > 0,
+  );
+
   const detail = () => (
     <div
       class="no-scrollbar min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
@@ -278,181 +345,211 @@ export const WorktreeTab: Component<WorktreeTabProps> = (props) => {
         "shrink-0": !props.isOpen || !!props.detailMount,
       }}
     >
-      {/* ---- Header — one line; the name selects the worktree and opens its
-          detail, the PR chip and the hover actions are its siblings. ---- */}
+      {/* ---- Header — the branch on a line of its own, never cut short;
+          beneath it, smaller, the branch it sprouted from and the worktree's
+          status. A press anywhere on it selects the worktree and opens its
+          detail; the PR chip and the actions are buttons of their own. ---- */}
       <div
         // A heading, not a selection: the open worktree is told apart by weight
         // and brightness alone, so the one filled row in the tree is always the
         // focused session.
-        class="flex h-7 shrink-0 items-center gap-1.5 rounded-lg pr-1.5 transition-colors duration-150 hover:bg-hover"
+        class="flex shrink-0 flex-col rounded-lg py-[3px] pr-1.5 transition-colors duration-150 hover:bg-hover"
+        // The branch list folds on a click elsewhere; this row is not elsewhere.
+        data-branch-picker={props.isMain ? "" : undefined}
+        onClick={onHeaderAreaClick}
       >
-        <button
-          type="button"
-          class="focus-ring flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg pl-2 text-left font-mono text-xs"
-          classList={{
-            "font-semibold text-foreground": props.isActive || props.isOpen,
-            "font-medium text-foreground-subtle": !props.isActive && !props.isOpen,
-          }}
-          title={rowTitle()}
-          aria-current={props.isActive ? "true" : undefined}
-          aria-expanded={props.isMain ? branchesOpen() : props.isOpen}
-          // The branch list folds on a click elsewhere; this row is not elsewhere.
-          data-branch-picker={props.isMain ? "" : undefined}
-          onClick={onHeaderClick}
-        >
-          {/* Marks the row as a worktree: sessions beneath carry their
-              harness's mark in the indented column, this one sits at the edge. */}
-          <GitBranchIcon
-            class="size-3.5 shrink-0"
-            classList={{ "text-foreground-dim": !props.isActive && !props.isOpen }}
-          />
-          <Show when={baseLabel()}>
-            {(base) => (
-              <>
-                <span class="max-w-[35%] shrink-0 truncate font-normal text-foreground-dim">
-                  {base()}
-                </span>
-                <span class="shrink-0 font-normal text-foreground-dim" aria-hidden="true">
-                  →
-                </span>
-              </>
-            )}
-          </Show>
-          <span class="truncate">{props.worktree.branch ?? folderName()}</span>
-          <Show when={statusPending()}>
-            <LoaderIcon class="size-3 shrink-0 animate-spin text-foreground-dim" />
-          </Show>
-          {/* Pipelines of this branch only: one mark per environment deployed
-              from it. The project's full set is on its tab in the top bar. */}
-          <Show when={branchEnvs().length > 0}>
-            <DeployMarks envs={branchEnvs()} />
-          </Show>
-        </button>
-
-        {/* Sessions waiting for the user: the top bar's badge, first among
-            the row's status so it reads before the PR and the diffstat. */}
-        <Show when={waiting() > 0}>
-          <Hint
-            label={`${waiting()} session${waiting() === 1 ? " is" : "s are"} waiting for your input`}
-            class="shrink-0 rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+        <div class="flex min-w-0 items-start gap-1.5">
+          <button
+            ref={(el) => (headerButton = el)}
+            type="button"
+            class="focus-ring flex min-w-0 flex-1 items-start gap-1.5 rounded-md pl-2 text-left font-mono text-[11px] leading-5"
+            classList={{
+              "font-semibold text-foreground": props.isActive || props.isOpen,
+              "font-medium text-foreground-subtle": !props.isActive && !props.isOpen,
+            }}
+            title={rowTitle()}
+            aria-current={props.isActive ? "true" : undefined}
+            aria-expanded={props.isMain ? branchesOpen() : props.isOpen}
           >
-            {waiting()}
-          </Hint>
-        </Show>
+            {/* Marks the row as a worktree: sessions beneath carry their
+                harness's mark in the indented column, this one sits at the edge. */}
+            <GitBranchIcon
+              class="mt-[3px] size-3.5 shrink-0"
+              classList={{ "text-foreground-dim": !props.isActive && !props.isOpen }}
+            />
+            {/* Wraps rather than truncates: the name is how a worktree is known. */}
+            <span class="min-w-0 [overflow-wrap:anywhere]">
+              <BranchName name={ownName() ?? props.worktree.branch ?? folderName()} />
+            </span>
+          </button>
 
-        {/* Pull request: number, what blocks it (nothing when green), and the
-            review gate while it objects. Opens the GitHub view. */}
-        <Show when={pullRequest()}>
-          {(pr) => (
+          {/* Main row: start a new worktree. Always there, quietly — it is the
+              only way in, so it must not hide behind a hover. */}
+          <Show when={props.onRequestCreate}>
             <Tooltip>
               <TooltipTrigger
                 as="button"
                 type="button"
-                class="focus-ring flex h-[18px] shrink-0 items-center gap-1 rounded-[5px] border border-border px-1.5 font-mono text-[10px] text-foreground-subtle transition-colors duration-150 hover:bg-hover hover:text-foreground"
-                aria-label={`Pull request #${pr().number}: open its GitHub view`}
-                onClick={() => requestDetailTab("github")}
+                class="focus-ring flex size-5 shrink-0 items-center justify-center rounded-md text-foreground-dim transition-colors duration-100 hover:bg-hover hover:text-foreground"
+                aria-label="New worktree"
+                onClick={() => props.onRequestCreate?.()}
               >
-                <span class={prNumberClass(pr())}>#{pr().number}</span>
-                <Show when={prChipLabel(pr())}>
-                  {(label) => <span class="text-foreground-dim">{label()}</span>}
-                </Show>
-                <Show when={gateChip()}>
-                  {(label) => <span class="text-foreground-dim">{label()}</span>}
-                </Show>
+                <PlusIcon class="size-3" />
               </TooltipTrigger>
               <TooltipPortal>
-                <TooltipContent class="flex flex-col gap-0.5 text-left">
-                  <For each={prSummaryLines(pr(), gateText())}>
-                    {(line, i) => (
-                      <span
-                        classList={{ "font-medium": i() === 0, "text-muted-foreground": i() > 0 }}
-                      >
-                        {line}
-                      </span>
-                    )}
-                  </For>
-                </TooltipContent>
+                <TooltipContent>New worktree</TooltipContent>
               </TooltipPortal>
             </Tooltip>
-          )}
-        </Show>
+          </Show>
+        </div>
 
-        {/* Net churn as a bar; the figures take its place while the row is
+        <Show when={hasSubline()}>
+          {/* Indented to the name above (button inset + mark + gap). The
+              branch, when the worktree has a name of its own, and its base
+              wrap rather than truncate, like the name. */}
+          <div class="flex min-h-[18px] min-w-0 items-start gap-1.5 pl-[28px]">
+            <Show when={ownName() !== null || baseLabel() !== null}>
+              <span class="min-w-0 font-mono text-[10px] leading-[18px] [overflow-wrap:anywhere]">
+                <Show when={ownName() !== null && props.worktree.branch}>
+                  {(branch) => (
+                    <span class="text-foreground-subtle" title={`On branch ${branch()}`}>
+                      <BranchName name={branch()} />{" "}
+                    </span>
+                  )}
+                </Show>
+                <Show when={baseLabel()}>
+                  {(base) => (
+                    <span class="text-foreground-dim" title={`Sprouted from ${base()}`}>
+                      from <BranchName name={base()} />
+                    </span>
+                  )}
+                </Show>
+              </span>
+            </Show>
+            <span class="ml-auto flex h-[18px] shrink-0 items-center gap-1.5">
+              <Show when={statusPending()}>
+                <LoaderIcon class="size-3 shrink-0 animate-spin text-foreground-dim" />
+              </Show>
+              {/* Pipelines of this branch only: one mark per environment deployed
+                  from it. The project's full set is on its tab in the top bar. */}
+              <Show when={branchEnvs().length > 0}>
+                <DeployMarks envs={branchEnvs()} />
+              </Show>
+
+              {/* Sessions waiting for the user: the top bar's badge, first among
+            the row's status so it reads before the PR and the diffstat. */}
+              <Show when={waiting() > 0}>
+                <Hint
+                  label={`${waiting()} session${waiting() === 1 ? " is" : "s are"} waiting for your input`}
+                  class="shrink-0 rounded-[4px] bg-warning/15 px-1 font-mono text-[10px] leading-4 tabular-nums text-warning"
+                >
+                  {waiting()}
+                </Hint>
+              </Show>
+
+              {/* Pull request: number, what blocks it (nothing when green), and the
+            review gate while it objects. Opens the GitHub view. */}
+              <Show when={pullRequest()}>
+                {(pr) => (
+                  <Tooltip>
+                    <TooltipTrigger
+                      as="button"
+                      type="button"
+                      class="focus-ring flex h-[18px] shrink-0 items-center gap-1 rounded-[5px] border border-border px-1.5 font-mono text-[10px] text-foreground-subtle transition-colors duration-150 hover:bg-hover hover:text-foreground"
+                      aria-label={`Pull request #${pr().number}: open its GitHub view`}
+                      onClick={() => requestDetailTab("github")}
+                    >
+                      <span class={prNumberClass(pr())}>#{pr().number}</span>
+                      <Show when={prChipLabel(pr())}>
+                        {(label) => <span class="text-foreground-dim">{label()}</span>}
+                      </Show>
+                      <Show when={gateChip()}>
+                        {(label) => <span class="text-foreground-dim">{label()}</span>}
+                      </Show>
+                    </TooltipTrigger>
+                    <TooltipPortal>
+                      <TooltipContent class="flex flex-col gap-0.5 text-left">
+                        <For each={prSummaryLines(pr(), gateText())}>
+                          {(line, i) => (
+                            <span
+                              classList={{
+                                "font-medium": i() === 0,
+                                "text-muted-foreground": i() > 0,
+                              }}
+                            >
+                              {line}
+                            </span>
+                          )}
+                        </For>
+                      </TooltipContent>
+                    </TooltipPortal>
+                  </Tooltip>
+                )}
+              </Show>
+
+              {/* Net churn as a bar; the figures take its place while the row is
             hovered. Fed the *displayed* (animating) values so a count-down to
             zero stays visible until the tween lands. */}
-        <DiffBar insertions={displayIns()} deletions={displayDel()} label="Uncommitted changes" />
+              <DiffBar
+                insertions={displayIns()}
+                deletions={displayDel()}
+                label="Uncommitted changes"
+              />
 
-        <Show when={status().ahead > 0 || status().behind > 0}>
-          <Hint
-            label={syncHint()}
-            class="flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-foreground-subtle"
-          >
-            <Show when={status().ahead > 0}>
-              <span>↑{status().ahead}</span>
-            </Show>
-            <Show when={status().behind > 0}>
-              <span>↓{status().behind}</span>
-            </Show>
-          </Hint>
-        </Show>
-
-        {/* Main row: start a new worktree. Always there, quietly — it is the
-            only way in, so it must not hide behind a hover. */}
-        <Show when={props.onRequestCreate}>
-          <Tooltip>
-            <TooltipTrigger
-              as="button"
-              type="button"
-              class="focus-ring flex size-5 shrink-0 items-center justify-center rounded-md text-foreground-dim transition-colors duration-100 hover:bg-hover hover:text-foreground"
-              aria-label="New worktree"
-              onClick={() => props.onRequestCreate?.()}
-            >
-              <PlusIcon class="size-3" />
-            </TooltipTrigger>
-            <TooltipPortal>
-              <TooltipContent>New worktree</TooltipContent>
-            </TooltipPortal>
-          </Tooltip>
-        </Show>
-
-        {/* Row-level actions (merge + delete) — additional worktrees only; they
-            take their place at the end of the line while the row is hovered or
-            holds focus. Outside the header button so a click doesn't toggle the
-            tab. */}
-        <Show when={!props.isMain}>
-          <div class="flex w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-opacity duration-100 focus-within:w-auto focus-within:opacity-100 group-hover/wt:w-auto group-hover/wt:opacity-100">
-            <Show when={props.onRequestMerge}>
-              <Tooltip>
-                <TooltipTrigger
-                  as="button"
-                  type="button"
-                  class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-success active:scale-90"
-                  aria-label="Merge worktree into its base branch"
-                  onClick={() => props.onRequestMerge?.()}
+              <Show when={status().ahead > 0 || status().behind > 0}>
+                <Hint
+                  label={syncHint()}
+                  class="flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-foreground-subtle"
                 >
-                  <GitMergeIcon class="size-3" />
-                </TooltipTrigger>
-                <TooltipPortal>
-                  <TooltipContent>Merge into base branch</TooltipContent>
-                </TooltipPortal>
-              </Tooltip>
-            </Show>
-            <Show when={props.onRequestDelete}>
-              <Tooltip>
-                <TooltipTrigger
-                  as="button"
-                  type="button"
-                  class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-destructive active:scale-90"
-                  aria-label="Delete worktree"
-                  onClick={() => props.onRequestDelete?.()}
-                >
-                  <TrashGlyph class="size-3" />
-                </TooltipTrigger>
-                <TooltipPortal>
-                  <TooltipContent>Delete worktree</TooltipContent>
-                </TooltipPortal>
-              </Tooltip>
-            </Show>
+                  <Show when={status().ahead > 0}>
+                    <span>↑{status().ahead}</span>
+                  </Show>
+                  <Show when={status().behind > 0}>
+                    <span>↓{status().behind}</span>
+                  </Show>
+                </Hint>
+              </Show>
+
+              {/* Row-level actions (merge + delete) — additional worktrees only; they
+            take their place at the end of the status line while the row is
+            hovered or holds focus, so the branch name above never moves. */}
+              <Show when={!props.isMain}>
+                <div class="flex w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-opacity duration-100 focus-within:w-auto focus-within:opacity-100 group-hover/wt:w-auto group-hover/wt:opacity-100">
+                  <Show when={props.onRequestMerge}>
+                    <Tooltip>
+                      <TooltipTrigger
+                        as="button"
+                        type="button"
+                        class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-success active:scale-90"
+                        aria-label="Merge worktree into its base branch"
+                        onClick={() => props.onRequestMerge?.()}
+                      >
+                        <GitMergeIcon class="size-3" />
+                      </TooltipTrigger>
+                      <TooltipPortal>
+                        <TooltipContent>Merge into base branch</TooltipContent>
+                      </TooltipPortal>
+                    </Tooltip>
+                  </Show>
+                  <Show when={props.onRequestDelete}>
+                    <Tooltip>
+                      <TooltipTrigger
+                        as="button"
+                        type="button"
+                        class="flex size-5 items-center justify-center rounded text-foreground-dim transition-all duration-100 hover:bg-hover hover:text-destructive active:scale-90"
+                        aria-label="Delete worktree"
+                        onClick={() => props.onRequestDelete?.()}
+                      >
+                        <TrashGlyph class="size-3" />
+                      </TooltipTrigger>
+                      <TooltipPortal>
+                        <TooltipContent>Delete worktree</TooltipContent>
+                      </TooltipPortal>
+                    </Tooltip>
+                  </Show>
+                </div>
+              </Show>
+            </span>
           </div>
         </Show>
       </div>
