@@ -842,11 +842,13 @@ fn applied_verify_seqs_only_for_written_claims() {
 
 #[test]
 fn an_older_check_row_loads_as_it_is() {
-    // Written by an earlier build: a check key, a money cap, no runs.
+    // Written by an earlier build: a check key, the session on the anchor,
+    // a money cap, no runs.
     let (_dir, store) = fresh();
     let duty = skipped_cargo_test(&store);
     let mut row = serde_json::to_value(&duty).unwrap();
     row["anchor"]["checkKey"] = "cargo test".into();
+    row["anchor"]["session"] = "raum-claude-1".into();
     row["costCapMicros"] = 250_000.into();
     let old: Duty = serde_json::from_value(row).unwrap();
     assert_eq!(old, duty);
