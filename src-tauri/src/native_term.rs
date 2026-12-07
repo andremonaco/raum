@@ -3053,15 +3053,15 @@ mod tests {
             .collect()
     }
 
-    /// Every tick of a seed's rows and of the live output after it (up to
-    /// its last whole line), in order, as the terminal reads them: the seed
-    /// without its escape sequences (the reset in front, the resets that
-    /// close each capture, the modes and cursor behind), then the output.
-    /// tmux's cut can fall inside a line, its start on the seed's last row
-    /// and its rest opening the output, and a chunk of output can end inside
-    /// one too; joined, an exact cut reads as consecutive ticks, and a line
-    /// lost or sent twice does not.
-    fn ticks_across_the_seed(seed: &[u8], after: &[u8]) -> Vec<u64> {
+    /// The lines of a seed and of the live output after it (up to its last
+    /// line break), as the terminal shows them: the seed without its escape
+    /// sequences (the reset in front, the resets a chunked capture puts at
+    /// its seams, the modes and cursor behind), then the output, without
+    /// CRs, from the first `tick` line on. tmux's cut can fall inside a
+    /// line, its start on the seed's last row and its rest opening the
+    /// output, and a chunk of output can end inside one too, so neither side
+    /// can be read on its own.
+    fn lines_across_the_seed(seed: &[u8], after: &[u8]) -> Vec<String> {
         let mut text = Vec::with_capacity(seed.len() + after.len());
         let mut bytes = seed.iter().copied();
         while let Some(b) = bytes.next() {
@@ -3090,14 +3090,58 @@ mod tests {
         }
         let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         text.extend_from_slice(&after[..whole]);
-        ticks(&text)
+        String::from_utf8_lossy(&text)
+            .split_terminator('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+            .skip_while(|line| !line.starts_with("tick"))
+            .collect()
     }
 
-    /// Where `ticks` first skips or repeats a line, and how far into them,
-    /// with the ticks around it: for a failure message.
-    fn first_break(ticks: &[u64]) -> Option<(usize, &[u64])> {
-        let at = ticks.windows(2).position(|w| w[1] != w[0] + 1)?;
-        Some((at, &ticks[at.saturating_sub(2)..(at + 4).min(ticks.len())]))
+    /// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte, from the
+    /// first one's N: an exact cut reads so, and a line lost or sent twice,
+    /// or a split line's start sent again, does not. The error names the
+    /// first line out of place.
+    fn consecutive(lines: &[String]) -> Result<(), String> {
+        let first: u64 = lines
+            .first()
+            .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+            .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+        for (n, line) in (first..).zip(lines) {
+            let want = format!("tick{n}");
+            if *line != want {
+                return Err(format!("{line:?} where {want:?} belongs"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The seam check on a seed built as `seed_blocking` builds one: taken
+    /// in two phases (a chunk seam's resets inside it, the modes and cursor
+    /// behind it), cut inside the word of its last line. With the output
+    /// that completes the line it reads as the lines it holds; with a line
+    /// lost, a split line's start sent again, or a line sent twice, not.
+    #[test]
+    fn reading_across_a_seed_joins_a_split_line_and_catches_an_inexact_cut() {
+        let modes = raum_tmux::manager::PaneModes {
+            cursor_x: 1,
+            cursor_y: 1,
+            width: 20,
+            height: 2,
+            ..raum_tmux::manager::PaneModes::default()
+        };
+        let head = seed::crlf_rows(b"tick6\x1b[0m\x1b]8;;\x1b\\\ntick7\n");
+        let built = seed::build_seed_after(&modes, &head, b"tick8\nt\n");
+        let read = |after: &[u8]| consecutive(&lines_across_the_seed(&built, after));
+        assert_eq!(read(b"ick9\r\ntick10\r\ntick1"), Ok(()));
+        assert!(read(b"ick10\r\ntick11\r\n").is_err(), "a line lost");
+        assert!(
+            read(b"tick9\r\ntick10\r\n").is_err(),
+            "a split line's start again"
+        );
+        assert!(
+            read(b"ick9\r\ntick9\r\ntick10\r\n").is_err(),
+            "a line twice"
+        );
     }
 
     /// The live output among what reached the library, as one stream.
@@ -3207,12 +3251,14 @@ mod tests {
             );
             let seeded = ticks(seed_bytes).len();
             assert!(seeded > 0, "the seed holds ticks");
-            let across = ticks_across_the_seed(seed_bytes, &output_bytes(&seen[begin + 3..]));
-            let gap = first_break(&across);
+            let across = consecutive(&lines_across_the_seed(
+                seed_bytes,
+                &output_bytes(&seen[begin + 3..]),
+            ));
             assert!(
-                gap.is_none(),
+                across.is_ok(),
                 "round {round}: live output resumes exactly where the seed ends \
-                 (the seed holds {seeded} ticks; first break at {gap:?})"
+                 (the seed holds {seeded} ticks): {across:?}"
             );
         }
         drop(bridge);
@@ -3323,12 +3369,14 @@ mod tests {
             let window = ticks(seed_bytes);
             assert!(window.len() >= 20_000, "round {round}: {}", window.len());
             assert!(rows >= 20_000, "round {round}: {rows}");
-            let across = ticks_across_the_seed(seed_bytes, &output_bytes(&seen[begin + 3..]));
-            let gap = first_break(&across);
+            let across = consecutive(&lines_across_the_seed(
+                seed_bytes,
+                &output_bytes(&seen[begin + 3..]),
+            ));
             assert!(
-                gap.is_none(),
+                across.is_ok(),
                 "round {round}: every row once, and live output resuming exactly where \
-                 the seed ends (the seed holds {} ticks; first break at {gap:?})",
+                 the seed ends (the seed holds {} ticks): {across:?}",
                 window.len()
             );
         }

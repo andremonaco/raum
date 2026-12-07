@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use raum_tmux::manager::PaneSeed;
+use raum_tmux::manager::{PaneModes, PaneSeed};
 use raum_tmux::{TmuxManager, attach_via_control};
 
 fn tmux_available() -> bool {
@@ -66,15 +66,15 @@ fn ticks(bytes: &[u8]) -> Vec<u64> {
     out
 }
 
-/// Every tick on both sides of a cut, in order: the capture's rows, then
-/// `after` (the stream after the mark) up to its last whole line. tmux cuts
+/// The lines on both sides of a cut, joined as the terminal joins them: the
+/// capture's rows, then `after` (the stream after the mark) up to its last
+/// line break, without CRs, from the first `tick` line on. tmux cuts
 /// wherever its last read of the pane ended, and that is often inside a line
 /// (`tick` | `104675`, `tick1006` | `76`): a program printing faster than
 /// tmux reads blocks mid-write on a full pty. The capture's last row, where
 /// the cursor is, then holds only the start of a line whose rest opens the
-/// stream. Joined as the terminal joins them, an exact cut reads as
-/// consecutive ticks; a line lost or sent twice at the seam does not.
-fn ticks_across_the_cut(seed: &PaneSeed, after: &[u8]) -> Vec<u64> {
+/// stream, so neither side can be read on its own.
+fn lines_across_the_cut(seed: &PaneSeed, after: &[u8]) -> Vec<String> {
     assert_eq!(
         seed.modes.cursor_y + 1,
         seed.modes.height,
@@ -82,7 +82,29 @@ fn ticks_across_the_cut(seed: &PaneSeed, after: &[u8]) -> Vec<u64> {
     );
     let rows = seed.content.strip_suffix(b"\n").unwrap_or(&seed.content);
     let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    ticks(&[rows, &after[..whole]].concat())
+    String::from_utf8_lossy(&[rows, &after[..whole]].concat())
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .skip_while(|line| !line.starts_with("tick"))
+        .collect()
+}
+
+/// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte, from the
+/// first one's N: an exact cut reads so, and a line lost or sent twice at
+/// the seam, or a split line's start sent again, does not. The error names
+/// the first line out of place.
+fn consecutive(lines: &[String]) -> Result<(), String> {
+    let first: u64 = lines
+        .first()
+        .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+        .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+    for (n, line) in (first..).zip(lines) {
+        let want = format!("tick{n}");
+        if *line != want {
+            return Err(format!("{line:?} where {want:?} belongs"));
+        }
+    }
+    Ok(())
 }
 
 /// The bytes on either side of a cut, for a failure message.
@@ -93,6 +115,45 @@ fn around_the_cut(seed: &PaneSeed, after: &[u8]) -> String {
         String::from_utf8_lossy(&rows[rows.len().saturating_sub(32)..]),
         String::from_utf8_lossy(&after[..after.len().min(32)])
     )
+}
+
+/// The seam check on cuts made by hand, on a 3-row screen with the cursor
+/// on its last row: cuts between two lines, inside the word, inside the
+/// number, before the CR and between CR and LF each read as the lines they
+/// split. A line lost or sent twice at the seam, a split line's start sent
+/// again, or a line break sent twice does not.
+#[test]
+fn reading_across_a_cut_joins_a_split_line_and_catches_an_inexact_cut() {
+    let read = |rows: &str, after: &str| {
+        let seed = PaneSeed {
+            modes: PaneModes {
+                cursor_y: 2,
+                height: 3,
+                ..PaneModes::default()
+            },
+            content: rows.as_bytes().to_vec(),
+            ..PaneSeed::default()
+        };
+        consecutive(&lines_across_the_cut(&seed, after.as_bytes()))
+    };
+    // A capture's rows end in LF, the stream's lines in CRLF.
+    for (rows, after) in [
+        ("tick7\ntick8\n\n", "tick9\r\ntick10\r\n"),
+        ("tick7\ntick8\nt\n", "ick9\r\ntick10\r\n"),
+        ("tick8\ntick9\ntick1\n", "0\r\ntick11\r\n"),
+        ("tick7\ntick8\ntick9\n", "\r\ntick10\r\n"),
+        ("tick7\ntick8\ntick9\n", "\ntick10\r\ntick1"),
+    ] {
+        assert_eq!(read(rows, after), Ok(()), "{rows:?} | {after:?}");
+    }
+    for (rows, after) in [
+        ("tick7\ntick8\n\n", "tick10\r\ntick11\r\n"),
+        ("tick7\ntick8\n\n", "tick8\r\ntick9\r\n"),
+        ("tick7\ntick8\nti\n", "tick9\r\ntick10\r\n"),
+        ("tick7\ntick8\ntick9\n", "\r\n\r\ntick10\r\n"),
+    ] {
+        assert!(read(rows, after).is_err(), "{rows:?} | {after:?}");
+    }
 }
 
 fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -169,11 +230,11 @@ fn a_paused_capture_cuts_the_bridge_stream_exactly() {
             ticks(&received.lock().expect("buf")[mark..]).len() > 5
         });
         let after = received.lock().expect("buf")[mark..].to_vec();
-        let across = ticks_across_the_cut(&seed, &after);
+        let across = consecutive(&lines_across_the_cut(&seed, &after));
         assert!(
-            across.windows(2).all(|w| w[1] == w[0] + 1),
+            across.is_ok(),
             "round {round}: the stream must resume exactly where the capture ends, \
-             with no gaps after: {}",
+             with no gaps after: {across:?}; {}",
             around_the_cut(&seed, &after)
         );
     }
@@ -482,7 +543,7 @@ fn capture_pane_text_tail_bounds_the_history_and_keeps_row_numbers() {
 /// taken then is exact. A producer printing as fast as it can (no gaps a
 /// quiet wait could rely on) is cut several times; each time the stream
 /// resumes exactly where the capture ends, often inside a line
-/// ([`ticks_across_the_cut`]).
+/// ([`lines_across_the_cut`]).
 #[test]
 fn the_pause_fence_marks_the_end_of_what_was_sent() {
     if !tmux_available() {
@@ -535,10 +596,11 @@ fn the_pause_fence_marks_the_end_of_what_was_sent() {
             ticks(&received.lock().expect("buf")[mark..]).len() > 5
         });
         let after = received.lock().expect("buf")[mark..].to_vec();
-        let across = ticks_across_the_cut(&seed, &after);
+        let across = consecutive(&lines_across_the_cut(&seed, &after));
         assert!(
-            across.windows(2).all(|w| w[1] == w[0] + 1),
-            "round {round}: the stream must resume exactly where the capture ends: {}",
+            across.is_ok(),
+            "round {round}: the stream must resume exactly where the capture ends: \
+             {across:?}; {}",
             around_the_cut(&seed, &after)
         );
     }

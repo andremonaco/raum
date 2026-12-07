@@ -292,13 +292,13 @@ fn ticks(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// Every tick of a two-phase seed's older rows (`head`), its rest and the
-/// stream after its cut (`after`, up to its last whole line), in order. The
-/// cut can fall inside a line: its start on the seed's last row, its rest
-/// opening the stream (see `ticks_across_the_cut` in `native_seed.rs`).
-/// Joined as the terminal joins them, an exact cut reads as consecutive
-/// ticks; a row lost or sent twice does not.
-fn ticks_across_the_cut(head: &[u8], seed: &PaneSeed, after: &[u8]) -> Vec<u64> {
+/// The lines of a two-phase seed's older rows (`head`), its rest and the
+/// stream after its cut (`after`, up to its last line break), joined as the
+/// terminal joins them, without CRs and without the resets a chunked
+/// capture puts at its seams. The cut can fall inside a line: its start on
+/// the seed's last row, its rest opening the stream (see
+/// `lines_across_the_cut` in `native_seed.rs`).
+fn lines_across_the_cut(head: &[u8], seed: &PaneSeed, after: &[u8]) -> Vec<String> {
     assert_eq!(
         seed.modes.cursor_y + 1,
         seed.modes.height,
@@ -306,7 +306,27 @@ fn ticks_across_the_cut(head: &[u8], seed: &PaneSeed, after: &[u8]) -> Vec<u64> 
     );
     let rows = seed.content.strip_suffix(b"\n").unwrap_or(&seed.content);
     let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    ticks(&[head, rows, &after[..whole]].concat())
+    String::from_utf8_lossy(&[head, rows, &after[..whole]].concat())
+        .replace("\x1b[0m\x1b]8;;\x1b\\", "")
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
+/// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte: every row
+/// once, in order. The error names the first line out of place.
+fn consecutive(lines: &[String]) -> Result<(), String> {
+    let first: u64 = lines
+        .first()
+        .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+        .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+    for (n, line) in (first..).zip(lines) {
+        let want = format!("tick{n}");
+        if *line != want {
+            return Err(format!("{line:?} where {want:?} belongs"));
+        }
+    }
+    Ok(())
 }
 
 /// A deep seed in two phases while output never stops, against a live
@@ -374,11 +394,11 @@ fn a_deep_two_phase_seed_cuts_exactly_while_output_never_stops() {
             ticks(&received.lock().expect("buf")[mark..]).len() > 5
         });
         let after = received.lock().expect("buf")[mark..].to_vec();
-        let across = ticks_across_the_cut(&head.content, &seed, &after);
+        let across = consecutive(&lines_across_the_cut(&head.content, &seed, &after));
         assert!(
-            across.windows(2).all(|w| w[1] == w[0] + 1),
+            across.is_ok(),
             "round {round}: every row once, in order, and the stream resuming exactly \
-             where the capture ends (it ends {:?}, the stream starts {:?})",
+             where the capture ends: {across:?} (it ends {:?}, the stream starts {:?})",
             String::from_utf8_lossy(&seed.content[seed.content.len().saturating_sub(32)..]),
             String::from_utf8_lossy(&after[..after.len().min(32)])
         );
