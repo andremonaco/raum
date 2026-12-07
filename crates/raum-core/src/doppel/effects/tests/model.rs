@@ -212,55 +212,44 @@ fn line(e: &MessageEffect) -> String {
 }
 
 #[test]
-fn a_note_keeps_only_the_developers_own_words() {
-    let l = Ledger::default();
+fn a_note_keeps_the_models_sentence_and_cites_the_message() {
+    let mut l = Ledger::default();
     let text = "FYI: It's monitored in   Sentry, project web.";
+    // A paraphrase is kept as the model wrote it.
     let r = ingest(
         vec![note(
             "observe.monitoring",
-            "\"it's monitored in sentry, project web\"",
+            " They use Sentry for monitoring ",
         )],
         text,
         &l,
     );
     assert_eq!(states(&r), [EffectState::Applied]);
-    let Effect::Note { slot, text, part } = &r.effects[0].effect else {
+    let Effect::Note {
+        slot,
+        text: noted,
+        part,
+    } = &r.effects[0].effect
+    else {
         panic!("{r:?}");
     };
     assert_eq!(slot, "observe.monitoring");
-    // As the message spells it, whitespace collapsed.
-    assert_eq!(text, "It's monitored in Sentry, project web");
+    assert_eq!(noted, "They use Sentry for monitoring");
     assert!(part.is_none());
+    let mut e = r.effects[0].clone();
+    apply_to(&mut e, &mut l, false);
+    let stored = the_entry(&e);
+    assert_eq!(stored.text, "They use Sentry for monitoring");
+    assert_eq!(stored.cites, [Cite::Message { seq: SEQ }]);
 
-    // A paraphrase is not their words.
-    let r = ingest(
-        vec![note("observe.monitoring", "They use Sentry for monitoring")],
-        text,
-        &l,
-    );
-    assert_eq!(states(&r), [EffectState::Refused]);
-    assert_eq!(r.effects[0].note.as_deref(), Some(NOT_OWN_WORDS));
-    assert_eq!(line(&r.effects[0]), NOT_OWN_WORDS);
-    let Effect::Note { text, .. } = &r.effects[0].effect else {
-        panic!()
-    };
-    assert!(text.is_empty(), "nothing the model wrote is kept");
+    // An empty note notes nothing.
+    let r = ingest(vec![note("observe.monitoring", "  ")], text, &l);
+    assert!(r.effects.is_empty());
 
     // No such slot: nothing is noted and they get an answer.
     let r = ingest(vec![note("observe.vibes", "monitored in Sentry")], text, &l);
     assert!(r.effects.is_empty());
     assert!(r.wants_reply);
-
-    assert_eq!(own_words("it is on fly", "on"), None);
-    assert_eq!(
-        own_words(&"word ".repeat(80), &"word ".repeat(50)),
-        None,
-        "over 240 characters"
-    );
-    assert_eq!(
-        own_words("it is on fly", "IS ON"),
-        Some("is on".to_string())
-    );
 }
 
 #[test]

@@ -335,8 +335,9 @@ only the project. That holds for the project, or for every project with
 the config (see [What it may do on its own](#what-it-may-do-on-its-own)).
 
 You can also tell it how the project works ("it's monitored in Sentry,
-project web"): it keeps your own words, and only names that are in your
-message. Say that something it noted is wrong and it asks once before
+project web"): it notes what you said, close to your words, with your
+message as where it comes from, and only names that are in your message
+exactly as you wrote them. Say that something it noted is wrong and it asks once before
 forgetting it; it does not pick it up from your files again, and checks
 built from it pause until you undo that. "Not the az one" leaves that check
 out of the checks it is asking to run. No message lets it run a check: only

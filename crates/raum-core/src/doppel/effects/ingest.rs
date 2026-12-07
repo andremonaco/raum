@@ -19,7 +19,9 @@ use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation};
 use crate::doppel::trust::Capability;
 use crate::doppel::understanding::recipe::RecipeStatus;
-use crate::doppel::understanding::{Part, ScopeFrom, ScopeValue, Understanding, parse_slot};
+use crate::doppel::understanding::{
+    MAX_ENTRY_CHARS, Part, ScopeFrom, ScopeValue, Understanding, parse_slot,
+};
 use crate::usage::time::{MS_PER_DAY, local_day_label, parse_rfc3339_ms};
 
 /// A task's title in the chat, at most.
@@ -37,12 +39,6 @@ pub const TASKS_NEED_A_PROJECT: &str =
     "Tasks need a project: start the message with @ and its name.";
 pub const ONE_PROJECT: &str = "This is about one project: start the message with @ and its name.";
 pub const NO_DATE: &str = "Not saved: I could not tell the date. Say it again with the date.";
-/// A note whose words code could not find in the message.
-pub const NOT_OWN_WORDS: &str = "Not noted: I keep only your own words, and I could not find them \
-     in your message. Say it again in one sentence.";
-/// A quote [`own_words`] takes, in characters (whitespace collapsed).
-pub const OWN_WORDS_MIN: usize = 3;
-pub const OWN_WORDS_MAX: usize = 240;
 
 /// A note naming `value`, which is not in the message.
 #[must_use]
@@ -184,51 +180,6 @@ fn word(value: Option<&String>) -> String {
     value
         .map(|v| v.trim().to_ascii_lowercase())
         .unwrap_or_default()
-}
-
-/// `text` with every run of whitespace one space, trimmed, as characters.
-fn collapsed(text: &str) -> Vec<char> {
-    let mut out: Vec<char> = Vec::new();
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if out.last().is_some_and(|l| *l != ' ') {
-                out.push(' ');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    if out.last() == Some(&' ') {
-        out.pop();
-    }
-    out
-}
-
-fn same_letter(a: char, b: char) -> bool {
-    a == b || a.to_lowercase().eq(b.to_lowercase())
-}
-
-/// The developer's own words for `quote`: found in `message` with
-/// whitespace collapsed in both and letter case ignored, and returned as the
-/// message spells them. `None` when the quote is under [`OWN_WORDS_MIN`] or
-/// over [`OWN_WORDS_MAX`] characters, or not in the message. Quote marks
-/// around the whole quote are not part of it.
-#[must_use]
-pub fn own_words(message: &str, quote: &str) -> Option<String> {
-    let quote = quote
-        .trim()
-        .trim_matches(|c: char| matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\'' | '`'));
-    let q = collapsed(quote);
-    if q.len() < OWN_WORDS_MIN || q.len() > OWN_WORDS_MAX {
-        return None;
-    }
-    let m = collapsed(message);
-    if q.len() > m.len() {
-        return None;
-    }
-    (0..=m.len() - q.len())
-        .find(|&at| q.iter().zip(&m[at..]).all(|(a, b)| same_letter(*a, *b)))
-        .map(|at| m[at..at + q.len()].iter().collect())
 }
 
 /// A character that makes a word go on (`web` in `webapp`, `rg-web`).
@@ -634,16 +585,13 @@ fn effects_of(
                 )]);
             }
             let slot = parse_slot(kind)?;
-            let Some(text) = own_words(f.message, op.note.as_deref().unwrap_or_default()) else {
-                return Some(vec![refused(
-                    Effect::Note {
-                        slot: slot.kind(),
-                        text: String::new(),
-                        part: None,
-                    },
-                    NOT_OWN_WORDS,
-                )]);
-            };
+            // The model's sentence, as it wrote it: the note cites the
+            // message it came from. Names and values are another matter
+            // (`noted_part`): they reach commands, so only exact ones count.
+            let text = text_of(op.note.as_deref(), MAX_ENTRY_CHARS);
+            if text.is_empty() {
+                return None;
+            }
             // A part only on a slot that takes one; elsewhere the words stay.
             let part = if slot.part {
                 match noted_part(op, f.message, seq) {

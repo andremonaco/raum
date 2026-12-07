@@ -40,9 +40,8 @@ pub use apply::{
 };
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
-    NO_DATE, NOT_OWN_WORDS, ONE_PROJECT, OWN_WORDS_MAX, OWN_WORDS_MIN, TASK_TITLE_CHARS,
-    TASKS_NEED_A_PROJECT, WEB_MODE, effects_from_ingest, looks_pasted, needs_confirmation,
-    not_in_message, own_words, parse_due, said_in,
+    NO_DATE, ONE_PROJECT, TASK_TITLE_CHARS, TASKS_NEED_A_PROJECT, WEB_MODE, effects_from_ingest,
+    looks_pasted, needs_confirmation, not_in_message, parse_due, said_in,
 };
 pub use wording::{NOTED, choices, question_text, receipt_lines, view};
 

@@ -505,9 +505,8 @@ nothing; never guess a date.\n\
 - `relied_on` — they say whether people use or rely on what this project releases or runs. \
 `id`: one id from the list above. `kind`: `yes` or `no`.\n\
 - `note` — they tell doppel how this project is built, released, deployed or watched (\"it's \
-monitored in Sentry, project web\"). `kind`: one slot from \"Where a note can go\". `note`: the \
-words of their message that say it, copied exactly. raum keeps only words it finds in the \
-message. For a slot marked (part) only: `title` as `provider:name`, with a provider from the list \
+monitored in Sentry, project web\"). `kind`: one slot from \"Where a note can go\". `note`: what they \
+said, in one sentence, close to their words. For a slot marked (part) only: `title` as `provider:name`, with a provider from the list \
 and the name exactly as they wrote it, and in `sources` each value they wrote as `key=value` \
 (`resource_group=rg-web`); else both null. Never guess a name or a value.\n\
 - `wrong` — they say something doppel has noted about how this project works is wrong (\"we left \
