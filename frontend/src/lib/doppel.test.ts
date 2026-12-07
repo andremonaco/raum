@@ -263,6 +263,27 @@ describe("doppelMessageActions", () => {
       doppelMessageActions(msg({}), [], { project: "shop", lessons }).map((a) => a.id),
     ).toEqual(["reply"]);
   });
+  it("the receipt of a line in the developer's own files offers Undo while it is there", () => {
+    const receipt = msg({
+      text: 'Added "Use bun" to ~/.claude/CLAUDE.md. Undo in this message\'s ⋯ menu takes it out again.',
+      conventionIds: ["d1"],
+    });
+    const userLines = [{ id: "d1", line: "Use bun." }];
+    const actions = doppelMessageActions(receipt, [], { project: "shop", userLines });
+    expect(actions.map((a) => [a.id, a.label, a.userLine?.id])).toEqual([
+      ["reply", "Reply", undefined],
+      ["undo_line", "Undo: take the line out again", "d1"],
+    ]);
+    // Undone already, or a project line the weekly message names: no Undo.
+    expect(
+      doppelMessageActions(receipt, [], { project: "shop", userLines: [] }).map((a) => a.id),
+    ).toEqual(["reply"]);
+    expect(
+      doppelMessageActions(msg({ conventionIds: ["p1"] }), [], { project: "shop", userLines }).map(
+        (a) => a.id,
+      ),
+    ).toEqual(["reply"]);
+  });
   it("doppelMessageActions: reply on doppel rows, one undo per undoable effect, send again on failed messages", () => {
     const ids = (m: DoppelMessage, effects: DoppelEffect[] = []) =>
       doppelMessageActions(m, effects, { project: "shop" }).map((a) => [a.id, a.label]);

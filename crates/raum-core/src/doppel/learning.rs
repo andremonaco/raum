@@ -623,6 +623,9 @@ fn trim_conventions(ledger: &mut Ledger) {
 #[must_use]
 pub fn convention_question(c: &Convention, now_ms: u64, offset_min: i32) -> String {
     use crate::usage::time::short_day_label;
+    if c.developer.is_some() {
+        return developer::developer_question(c);
+    }
     let mut days: Vec<String> = Vec::new();
     for at in &c.evidence_at_ms {
         let day = short_day_label(
@@ -779,6 +782,7 @@ pub fn counting_sessions(ledger: &Ledger, now_ms: u64) -> Vec<(String, u64)> {
         .iter()
         .filter(|c| {
             c.state == ConventionState::Merged
+                && c.developer.is_none()
                 && c.merged_at_ms > 0
                 && now_ms <= c.merged_at_ms + RECURRENCE_WINDOW_MS + DAY_MS
         })
@@ -1073,7 +1077,9 @@ pub fn weekly_entry(
     let mut convention_ids = Vec::new();
     let mut added_this_week = false;
     for c in &ledger.conventions {
+        // A line in the developer's own files was said when it was written.
         if c.state != ConventionState::Merged
+            || c.developer.is_some()
             || c.merged_at_ms == 0
             || c.merged_at_ms + RECURRENCE_WINDOW_MS < since_ms
         {
@@ -1263,6 +1269,7 @@ fn about_card(ledger: &Ledger, id: &str) -> Episode {
     }
 }
 
+pub mod developer;
 pub mod shadow;
 
 #[cfg(test)]

@@ -613,6 +613,9 @@ export interface DoppelView {
   /** A line the developer keeps telling their agents, proposed for the
    *  project's instruction file (Allow / Not this one). */
   conventionQuestion?: DoppelConventionQuestion;
+  /** Lines doppel wrote into the developer's own instruction files that the
+   *  receipt's Undo can still take out (plan 70 L9). */
+  userLines?: DoppelUserLine[];
   /** A DOPPEL.md or `.raum.toml` instructions nobody approved as they are
    *  now, one per path (Allow / Not this one; plan 70 A6). */
   textApprovals?: DoppelTextApproval[];
@@ -800,6 +803,23 @@ export async function answerDoppelConvention(
   allow: boolean,
 ): Promise<string> {
   return invoke<string>("doppel_convention_answer", { projectSlug, conventionId, allow });
+}
+
+/** A line in the developer's own instruction files (`~/.claude/CLAUDE.md`
+ *  …) that doppel wrote on their Allow (plan 70 L9). */
+export interface DoppelUserLine {
+  id: string;
+  line: string;
+}
+
+/** The Undo in a receipt's ⋯ menu: takes the line out of the developer's
+ *  own files where it is still as written. Only a click calls it. Resolves
+ *  to the sentence to show. */
+export async function undoDoppelUserLine(
+  projectSlug: string,
+  conventionId: string,
+): Promise<string> {
+  return invoke<string>("doppel_user_line_undo", { projectSlug, conventionId });
 }
 
 /** doppel asks whether it may follow a DOPPEL.md or `.raum.toml`
@@ -2160,6 +2180,7 @@ export type DoppelMessageActionId =
   | "keep_lesson"
   | "forget_lesson"
   | "show_evidence"
+  | "undo_line"
   | DoppelDutyActionId;
 
 /** The event a card gets when no installed agent can run a fix that cannot
@@ -2179,6 +2200,8 @@ export interface DoppelMessageAction {
   /** Which cleanup proposal an Open a cleanup PR starts; which of
    *  `lessonIds` a Keep or Forget is for. */
   index?: number;
+  /** The line in the developer's own files an Undo takes out. */
+  userLine?: DoppelUserLine;
 }
 
 /** A duty's own actions, as a message's ⋯ menu names them. `cleanup` is one
@@ -2215,7 +2238,12 @@ export function doppelMessageDuty(
 export function doppelMessageActions(
   m: DoppelMessage,
   effects: readonly DoppelEffect[],
-  ctx: { project: string; duties?: readonly DoppelDuty[]; lessons?: readonly DoppelLesson[] },
+  ctx: {
+    project: string;
+    duties?: readonly DoppelDuty[];
+    lessons?: readonly DoppelLesson[];
+    userLines?: readonly DoppelUserLine[];
+  },
 ): DoppelMessageAction[] {
   const actions: DoppelMessageAction[] = [];
   if (m.role === "doppel" || (m.role === "event" && m.itemId != null)) {
@@ -2231,6 +2259,13 @@ export function doppelMessageActions(
   }
   if (m.role === "user" && m.ingest === "failed") {
     actions.push({ id: "send_again", label: "Send again" });
+  }
+  // The receipt of a line written into the developer's own files: Undo
+  // while it is still there.
+  for (const id of m.conventionIds ?? []) {
+    const userLine = ctx.userLines?.find((l) => l.id === id);
+    if (userLine)
+      actions.push({ id: "undo_line", label: "Undo: take the line out again", userLine });
   }
   // The weekly message: Keep and Forget per lesson it names (that still is
   // one), and what they rest on.

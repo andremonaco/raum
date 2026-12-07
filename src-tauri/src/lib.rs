@@ -331,6 +331,7 @@ pub fn run() {
             commands::doppel::doppel_checks_answer,
             commands::doppel::doppel_recipe_answer,
             commands::doppel::doppel_convention_answer,
+            commands::doppel::doppel_user_line_undo,
             commands::doppel::doppel_text_approve,
             commands::doppel::doppel_check_leave_out,
             commands::doppel::doppel_understanding,

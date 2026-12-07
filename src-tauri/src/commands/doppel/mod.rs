@@ -21,6 +21,7 @@ mod runtime;
 pub mod service;
 mod situation;
 mod understanding;
+mod user_line;
 pub mod watch;
 
 use raum_core::ConfigStore;
@@ -201,6 +202,8 @@ pub struct DoppelView {
     /// this one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub convention_question: Option<ConventionQuestion>,
+    /// Lines in the developer's own files its receipts can still undo.
+    pub user_lines: Vec<UserLine>,
     /// A `DOPPEL.md` or `.raum.toml` instructions whose content nobody
     /// approved yet, one per path (plan 70 A6; shown in the chat with Allow
     /// and Not this one, and "Show the file" in the ⋯ menu).
@@ -232,6 +235,15 @@ pub struct ConventionQuestion {
     pub asked_ms: u64,
     /// What the developer typed that it rests on ("Show what you typed").
     pub cited: Vec<learning::CitedView>,
+}
+
+/// A line doppel wrote into the developer's own instruction files that
+/// Undo can still take out (plan 70 L9).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserLine {
+    pub id: String,
+    pub line: String,
 }
 
 /// doppel's question under release steps it saw (plan 25 §3.18).
@@ -473,6 +485,13 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
                 cited: learning::cited_views(svc.store(), slug, &c.evidence),
             }
         }),
+        user_lines: raum_core::doppel::learning::developer::undoable(&ledger)
+            .into_iter()
+            .map(|c| UserLine {
+                id: c.id.clone(),
+                line: c.line.clone(),
+            })
+            .collect(),
         text_approvals: if global.enabled && cfg.enabled {
             let name = service::project_name(&state.config_store, slug);
             ledger
@@ -1270,6 +1289,14 @@ pub fn doppel_convention_answer<R: Runtime>(
     let answered = learning::answer_convention(&svc, &project_slug, &convention_id, allow);
     notify(&app, &project_slug);
     let (said, convention) = answered?;
+    // A line for the developer's own files (plan 70 L9): written now, into
+    // raum's block of each file, with a receipt whose Undo takes it out.
+    if allow && convention.developer.is_some() {
+        let home = user_line::home().ok_or_else(|| "Your home folder is not known.".to_string())?;
+        let said = user_line::write(&svc, &project_slug, &convention.id, &home);
+        notify(&app, &project_slug);
+        return Ok(said);
+    }
     // Allow: the line's own worktree, its commit and the publisher, in the
     // background.
     if allow {
@@ -1279,6 +1306,22 @@ pub fn doppel_convention_answer<R: Runtime>(
         });
     }
     Ok(said)
+}
+
+/// The developer's Undo on a line doppel wrote into their own instruction
+/// files (plan 70 L9), from the receipt's ⋯ menu. Only ever called from a
+/// click. Returns the sentence the chat shows.
+#[tauri::command(async)]
+pub fn doppel_user_line_undo<R: Runtime>(
+    app: AppHandle<R>,
+    svc: State<'_, DoppelService>,
+    project_slug: String,
+    convention_id: String,
+) -> Result<String, String> {
+    let home = user_line::home().ok_or_else(|| "Your home folder is not known.".to_string())?;
+    let undone = user_line::undo(&svc, &project_slug, &convention_id, &home);
+    notify(&app, &project_slug);
+    undone
 }
 
 /// The developer's Allow or Not this one under doppel's question whether

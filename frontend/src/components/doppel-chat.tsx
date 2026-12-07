@@ -104,6 +104,7 @@ import {
   answerDoppelTextApproval,
   type DoppelCitedView,
   keepDoppelLesson,
+  undoDoppelUserLine,
   forgetDoppelLesson,
   doppelLessonEvidence,
   setDoppelPermission,
@@ -1604,6 +1605,14 @@ export const DoppelChat: Component<{
         );
         return;
       }
+      case "undo_line": {
+        const line = action.userLine;
+        if (!line) return;
+        void undoDoppelUserLine(s, line.id)
+          .then(setHint)
+          .catch((e: unknown) => setHint(`Could not take it out: ${doppelReason(e)}`));
+        return;
+      }
       case "reply":
         reply({ slug: s, seq: m.seq, text: m.text });
         return;
@@ -1892,6 +1901,7 @@ export const DoppelChat: Component<{
                     project: src()?.project.name ?? row().slug,
                     duties: viewOf(row().slug)?.duties,
                     lessons: viewOf(row().slug)?.lessons,
+                    userLines: viewOf(row().slug)?.userLines,
                   }),
                 );
                 const menu = () =>
