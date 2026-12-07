@@ -968,8 +968,9 @@ history, and what you added by hand (before the overview this list, titled
 *What it knows about this project*, holds every fact). The line above it
 says when doppel last studied the project and how much it read, what it is
 reading right now, or why it waits or failed. doppel also picks facts up
-from ordinary looks and from what you tell it in the chat. You can add a
-fact by hand, and forget any of them.
+from what you tell it in the chat and from the research scouts; an ordinary
+look notes none and proposes no check. You can add a fact by hand, and
+forget any of them.
 
 A fact read in text anyone can write (an issue, a pull request, a web page)
 is kept marked as unverified and never makes doppel treat the project as

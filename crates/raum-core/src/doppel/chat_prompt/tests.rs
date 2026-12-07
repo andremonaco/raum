@@ -568,6 +568,7 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     ));
     assert!(p.contains("`ops` may hold only:\n- `know` — "));
     assert!(p.contains("\n- `probe` — one READ-ONLY command"));
+    assert!(p.contains("reads log lines or prints secrets"));
     for gone in [
         "- `add`",
         "- `rule`",

@@ -1183,20 +1183,6 @@ fn render_sessions(
     }
 }
 
-/// The look's `know` op, also offered to a chat answer.
-pub(crate) const KNOW_OP: &str = "- `know` — something durable you just learned about how this project is built, shipped or \
-run (where it is deployed, the app or cluster name, the command that deploys it, a health URL, \
-which services it depends on). Needs `note` (one factual sentence) and `kind` (`deploy`, \
-`command`, `service`, `url`, `environment` or `note`). Only facts that will still be true next \
-month; never secrets.\n";
-/// The look's `probe` op, also offered to a chat answer.
-pub(crate) const PROBE_OP: &str = "- `probe` — one READ-ONLY command you would like to run on every heartbeat to observe the \
-running system (for example `fly status -a <app>`, `kubectl get pods -n <ns>`, \
-`curl -fsS -m 5 https://<host>/healthz`). Needs `prompt` (the exact command: one program, no \
-pipes, no shell syntax, nothing that writes, deploys, streams, reads log lines or prints \
-secrets) and `note` \
-(what it tells you). Only propose a probe for infrastructure you KNOW this project uses.\n";
-
 /// The inputs of the look `ctx` renders, in the order "# To decide" lists
 /// them ([`look::look_inputs`]). The service derives them with this same
 /// function for the look's schema and its checks, so the ids the model is
@@ -1283,20 +1269,8 @@ file and line, a commit, or the watch report that shows it is over). Refused whi
 still reports it or its fix's pull request is open.\n\
 - `reopen` — a LANDED card whose session finished without actually handling it. Needs `id`, \
 `note`.\n\
-- `retire` — a card that no longer makes sense. Needs `id`, `note`.\n",
-    );
-    p.push_str(KNOW_OP);
-    p.push_str(
-        "- `forget` — a known fact that turned out wrong. Needs `id`. Only facts: checks and \
-facts the developer added stay.\n",
-    );
-    p.push_str(PROBE_OP.trim_end());
-    p.push_str(
-        " A probe is asked together with others in one question. Propose one only for something \
-listed under \"Where it runs\" or \"How it is watched\".\n",
-    );
-    p.push_str(
-        "- `verify` — for each finished agent turn under \"To decide\" that changed code, say \
+- `retire` — a card that no longer makes sense. Needs `id`, `note`.\n\
+- `verify` — for each finished agent turn under \"To decide\" that changed code, say \
 whether the checks for that change were run. Needs `id` (the turn's id, `j41`), `kind`: \
 `skipped` (its final message says a check was not run, was skipped, or is left to someone else), \
 `passed` (it says a check ran and passed and names it), `failed` (it says a check failed and was \
@@ -2658,7 +2632,10 @@ decision, not yours."
             "- probe `fly status -a raum-web` — app health (you run it every heartbeat)"
         ));
         assert!(p.contains("the developer said no — do not propose it again"));
-        assert!(p.contains("- `probe` — one READ-ONLY command"));
+        // A look proposes no probe and learns no fact: a study and code do.
+        for op in ["- `probe`", "- `know`", "- `forget`"] {
+            assert!(!p.contains(op), "{op}");
+        }
     }
 
     #[test]
@@ -2683,7 +2660,6 @@ decision, not yours."
              runs as a probe)"
         ));
         assert!(!p.contains("you run it every heartbeat"));
-        assert!(p.contains("reads log lines or prints secrets"));
     }
 
     #[test]

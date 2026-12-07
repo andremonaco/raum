@@ -543,9 +543,6 @@
               "reopen",
               "retire",
               "escalate",
-              "know",
-              "forget",
-              "probe",
               "verify"
             ]
           },

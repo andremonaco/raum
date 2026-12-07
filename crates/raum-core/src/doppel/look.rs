@@ -21,10 +21,9 @@ use super::prompt::{MAX_JOURNAL_ENTRIES, MAX_URGENT_JOURNAL_ENTRIES, ops_schema_
 mod tests;
 
 /// The ops a look may use. `escalate` is added per run, when it may hand a
-/// card to a stronger agent ([`ESCALATE_OP`]).
-pub const LOOK_OPS: &[&str] = &[
-    "add", "claim", "resolve", "reopen", "retire", "know", "forget", "probe", "verify",
-];
+/// card to a stronger agent ([`ESCALATE_OP`]). No `know`, `forget` or
+/// `probe`: a study writes how the project works, and code builds checks.
+pub const LOOK_OPS: &[&str] = &["add", "claim", "resolve", "reopen", "retire", "verify"];
 /// Offered to a look that may ask for research or a fix.
 pub const ESCALATE_OP: &str = "escalate";
 
@@ -319,6 +318,17 @@ pub fn look_schema(inputs: &[LookInput], escalate: bool, any_working: bool) -> V
             "ops": ops_schema
         }
     })
+}
+
+/// Takes every op a look was not offered out of its answer: a harness that
+/// reads the schema from the prompt (OpenCode) can still return one.
+pub fn drop_unoffered(ops: &mut DoppelOps) {
+    ops.ops.retain(|op| {
+        LOOK_OPS
+            .iter()
+            .chain([&ESCALATE_OP])
+            .any(|offered| is_op(op, offered))
+    });
 }
 
 fn is_op(op: &DoppelOp, kind: &str) -> bool {

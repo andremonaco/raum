@@ -250,6 +250,9 @@ fn the_schema_offers_escalate_only_when_allowed_and_never_chat_ops() {
     assert!(with.contains(&"escalate".to_string()));
     assert_eq!(without.len() + 1, with.len());
     for forbidden in [
+        "know",
+        "forget",
+        "probe",
         "rule",
         "unrule",
         "ask",
@@ -265,11 +268,31 @@ fn the_schema_offers_escalate_only_when_allowed_and_never_chat_ops() {
     ] {
         assert!(!with.contains(&forbidden.to_string()), "{forbidden}");
     }
-    for needed in [
-        "add", "claim", "resolve", "reopen", "retire", "know", "forget", "probe", "verify",
-    ] {
+    for needed in ["add", "claim", "resolve", "reopen", "retire", "verify"] {
         assert!(with.contains(&needed.to_string()), "{needed}");
     }
+}
+
+#[test]
+fn an_op_the_look_was_not_offered_is_dropped() {
+    let mut ops = DoppelOps {
+        ops: [
+            "add",
+            "know",
+            " Escalate ",
+            "probe",
+            "forget",
+            "verify",
+            "rule",
+        ]
+        .into_iter()
+        .map(|kind| op(kind, None, &[]))
+        .collect(),
+        ..DoppelOps::default()
+    };
+    drop_unoffered(&mut ops);
+    let kept: Vec<&str> = ops.ops.iter().map(|o| o.op.as_str()).collect();
+    assert_eq!(kept, ["add", " Escalate ", "verify"]);
 }
 
 /// Every key under any `properties`, and every value of any `enum`.

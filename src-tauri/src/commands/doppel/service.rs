@@ -37,7 +37,8 @@ use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::learning::shadow;
 use raum_core::doppel::look::{
-    LookInput, check_dispositions, fill_from_inputs, followed_on_a_claim, look_schema,
+    LookInput, check_dispositions, drop_unoffered, fill_from_inputs, followed_on_a_claim,
+    look_schema,
 };
 use raum_core::doppel::prompt::{
     OutsideContext, any_working, build_outside_prompt, look_inputs_of, outside_spec,
@@ -5078,7 +5079,8 @@ struct TakenAnswer {
 
 /// Take a look's parsed answer (plan 20 §3.5): refused whole when a
 /// decision is missing, not one its input allows, or not backed by its op,
-/// so the failure path holds the journal cursor; otherwise what code derives
+/// so the failure path holds the journal cursor; otherwise ops it was not
+/// offered are dropped, what code derives
 /// from the decisions is filled in, adds from a watch switched off
 /// everywhere are dropped, the `verify` ops go to the duties instead of the
 /// ledger, and a look that could read the repository (`checked_root`) loses
@@ -5092,6 +5094,7 @@ fn take_look_answer(
     slug: &str,
 ) -> Result<TakenAnswer, String> {
     check_dispositions(inputs, &out.ops, any_working)?;
+    drop_unoffered(&mut out.ops);
     fill_from_inputs(inputs, &mut out.ops);
     let followed = followed_on_a_claim(inputs, &out.ops);
     drop_muted_adds(cfg, &mut out.ops);

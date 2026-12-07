@@ -16,8 +16,8 @@ use super::effects::{EffectState, MessageEffect, question_text, receipt_lines};
 use super::model::{DoppelItem, MessageScope, ReplyCertainty, Rule};
 use super::prompt::identity;
 use super::prompt::{
-    KNOW_OP, MAX_HELD_BACK, MAX_PROMPT_CHARS, ObserverContext, OutsideText, PROBE_OP, clip_chars,
-    clip_within, one_line, ops_schema_for, render_shared, render_situation, render_understanding,
+    MAX_HELD_BACK, MAX_PROMPT_CHARS, ObserverContext, OutsideText, clip_chars, clip_within,
+    one_line, ops_schema_for, render_shared, render_situation, render_understanding,
 };
 use super::secrets::redact_text;
 use super::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation, Support};
@@ -46,6 +46,20 @@ pub const INGEST_OPS: [&str; 14] = [
 ];
 /// The ops a chat answer may return.
 pub const CHAT_OPS: [&str; 2] = ["know", "probe"];
+/// The `know` op, as a chat answer is offered it.
+const KNOW_OP: &str = "- `know` — something durable you just learned about how this project is built, shipped or \
+run (where it is deployed, the app or cluster name, the command that deploys it, a health URL, \
+which services it depends on). Needs `note` (one factual sentence) and `kind` (`deploy`, \
+`command`, `service`, `url`, `environment` or `note`). Only facts that will still be true next \
+month; never secrets.\n";
+/// The `probe` op, as a chat answer is offered it.
+const PROBE_OP: &str = "- `probe` — one READ-ONLY command you would like to run on every heartbeat to observe the \
+running system (for example `fly status -a <app>`, `kubectl get pods -n <ns>`, \
+`curl -fsS -m 5 https://<host>/healthz`). Needs `prompt` (the exact command: one program, no \
+pipes, no shell syntax, nothing that writes, deploys, streams, reads log lines or prints \
+secrets) and `note` \
+(what it tells you). Only propose a probe for infrastructure you KNOW this project uses.\n";
+
 /// The message, at most, as the ingest run reads it.
 pub const INGEST_MESSAGE_CHARS: usize = 4_000;
 /// The answered doppel message, at most, as the ingest run reads it.
