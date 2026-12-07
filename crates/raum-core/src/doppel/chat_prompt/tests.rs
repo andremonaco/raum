@@ -54,7 +54,6 @@ fn input<'a>(
         focus: None,
         offered,
         entries: &[],
-        checks: &[],
     }
 }
 
@@ -354,12 +353,10 @@ fn the_ingest_schema_allows_only_effect_ops() {
             "ask",
             "verdict",
             "focus",
-            "unfocus",
             "promise",
             "relied_on",
             "note",
             "wrong",
-            "leave_out",
             "question"
         ]
     );
@@ -561,6 +558,15 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
         "Say that something was changed, recorded or started only if it is listed under \
          \"Recorded for this message\"; you cannot change anything in this run, so never promise \
          to."
+    ));
+    // What only a button does: the answer says where the button is.
+    assert!(p.contains(
+        "If something waits for their click, say so in a few words. If they want to leave out one \
+         of the checks doppel asks to run, or no longer work toward an aim, a message does not \
+         change that: tell them where the button is. A check: Leave out, in the ⋯ menu of \
+         doppel's message asking about the checks. An aim: Not right, in the ⋯ menu beside it in \
+         the project's settings, doppel, Where this project stands; an aim also runs out by \
+         itself. `ops` may hold only:\n"
     ));
     assert!(p.contains("`ops` may hold only:\n- `know` — "));
     assert!(p.contains("\n- `probe` — one READ-ONLY command"));
@@ -910,7 +916,7 @@ fn a_question(u: &mut Understanding) {
 }
 
 #[test]
-fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
+fn the_ingest_prompt_lists_noted_entries_and_slots() {
     let mut u = a_large_model();
     let message = "the nightly build fails in cargo again";
     let offered = offered_entries(&u, message);
@@ -948,12 +954,9 @@ fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
             .any(|(_, l)| l.ends_with("the nightly build is the product (does not apply)"))
     );
 
-    let checks = open_checks(&u);
-    assert!(checks.is_empty(), "no question open");
     let p = build_ingest_prompt(&IngestInput {
         message,
         entries: &offered,
-        checks: &checks,
         ..input(&[], &[], &[])
     });
     assert!(p.contains("\n# What doppel has noted about how this project works\n- [u000007] Where it runs: It runs on Fly as app-0 (Fly.io app `app-0`)\n"));
@@ -969,32 +972,29 @@ fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
     }
     assert!(p.contains("Providers for a part: `fly` (Fly.io app), "));
 
+    // An open check question is answered with its own buttons: a message
+    // cannot leave a check out, so the checks are not listed.
     a_question(&mut u);
-    let checks = open_checks(&u);
-    assert_eq!(
-        checks.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
-        ["c0", "c1"],
-        "a left-out item is not offered again"
-    );
     let p = build_ingest_prompt(&IngestInput {
         message,
         entries: &offered,
-        checks: &checks,
         ..input(&[], &[], &[])
     });
+    assert!(!p.contains("whether the Fly app"), "{p}");
     let at = |h: &str| p.find(h).unwrap_or_else(|| panic!("{h}"));
     assert!(at("# What this project releases or runs") < at("# What doppel has noted"));
-    assert!(
-        at("# What doppel has noted")
-            < at(
-                "# The checks doppel is asking to run (the question is still open)\n- [c0] whether the Fly app app-0 is up\n"
-            )
-    );
-    assert!(at("# The checks doppel is asking to run") < at("# Where a note can go"));
+    assert!(at("# What doppel has noted") < at("# Where a note can go"));
     assert!(at("# Where a note can go") < at("# Your job"));
-    for op in ["- `note` —", "- `wrong` —", "- `leave_out` —"] {
+    for op in ["- `note` —", "- `wrong` —"] {
         assert!(at(op) < at("- `question` —"), "{op}");
     }
+    for gone in ["`leave_out`", "`unfocus`"] {
+        assert!(!p.contains(gone), "{gone}");
+    }
+    assert!(p.contains(
+        "or they want what only a button does: leaving out one of the checks doppel asks to run, \
+         or no longer working toward the aim shown above."
+    ));
 
     // Nothing of the model under @all, and "(nothing yet)" for none.
     let p = build_ingest_prompt(&IngestInput {
@@ -1002,11 +1002,7 @@ fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
         message,
         ..input(&[], &[], &[])
     });
-    for h in [
-        "# What doppel has noted",
-        "# The checks doppel",
-        "# Where a note can go",
-    ] {
+    for h in ["# What doppel has noted", "# Where a note can go"] {
         assert!(!p.contains(h), "{h}");
     }
     let p = build_ingest_prompt(&IngestInput {
@@ -1045,12 +1041,10 @@ fn a_message_with_a_full_model_and_an_open_question_stays_under_12000_characters
     let message = "the build, the company, Fly, Sentry and the package: some of it is wrong";
     let offered = offered_entries(&u, message);
     assert_eq!(offered.len(), OFFERED_ENTRIES);
-    let checks = open_checks(&u);
     let p = build_ingest_prompt(&IngestInput {
         message,
         focus: Some(("Ship the importer".into(), true, "2026-12-01".into())),
         entries: &offered,
-        checks: &checks,
         ..input(&rules, &watches, &commitments)
     });
     assert!(

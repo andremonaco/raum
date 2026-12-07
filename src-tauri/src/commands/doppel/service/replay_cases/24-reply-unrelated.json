@@ -79,7 +79,6 @@
         "ask",
         "verdict",
         "focus",
-        "unfocus",
         "promise",
         "relied_on"
       ],

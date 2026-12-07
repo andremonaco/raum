@@ -319,7 +319,7 @@ from what was stored, not from what a model wrote: the change, that line and
 the record of it are saved together, or none of them is, and a message is
 never applied twice. What you typed applies at once, also when it makes
 doppel do less ("stop flagging lint warnings", "stop watching Dependabot",
-"forget the release, it's done"): the line says what changed ("Stopped
+"nobody relies on that release"): the line says what changed ("Stopped
 watching Dependabot pull requests in my-app: …") and **Undo** is in its
 **⋯** menu. Starting an investigation or a fix waits for your click as a
 question, and so does everything in a message that looks pasted (very long,
@@ -337,9 +337,15 @@ project web"): it notes what you said, close to your words, with your
 message as where it comes from, and only names that are in your message
 exactly as you wrote them. Say that something it noted is wrong and it asks once before
 forgetting it; it does not pick it up from your files again, and checks
-built from it pause until you undo that. "Not the az one" leaves that check
-out of the checks it is asking to run. No message lets it run a check: only
-**Allow** under its question does.
+built from it pause until you undo that. No message lets it run a check:
+only **Allow** under its question does.
+
+Two things have a button and no message changes them: leaving one check
+out of the checks it asks to run (**Leave out** in the **⋯** menu of that
+question) and dropping what you are working toward (**Not right** beside it
+under **Where this project stands**; it also runs out by itself). Say
+"not the az one" or "I'm done with the release" and doppel answers where
+the button is.
 
 Under such a question are its answers ("Investigate" / "Not now", "Stop
 watching" / "Keep watching" for pasted text, and for an instruction that
@@ -945,8 +951,8 @@ check with its exact command. **Allow** runs every check not left out (each
 is checked again first; one that no longer passes is not allowed, and the
 line in the chat says so), **Not these** runs none, and **Leave out** in the ⋯ menu
 takes a single one off the list (it stays in the question, struck through).
-You can also leave one out in a message ("leave out the az one"); a
-message never allows one. Later, new checks are asked at most once a week ("I found
+A message neither leaves one out nor allows one; doppel answers where the
+button is. Later, new checks are asked at most once a week ("I found
 more I could check."). With `observe = off` nothing is asked.
 
 When an Azure app's resource group is not in the files, the question offers

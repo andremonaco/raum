@@ -8102,7 +8102,6 @@ mod tests {
             focus: None,
             offered: &[],
             entries: &[],
-            checks: &[],
         });
         let schema = ingest_schema();
         let spec = headless_spec(

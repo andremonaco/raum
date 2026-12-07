@@ -50,19 +50,17 @@ pub fn not_in_message(value: &str) -> String {
 pub const WEB_MODE: &str = "web";
 
 /// The ops an ingest can return that change something.
-const RECOGNISED: [&str; 12] = [
+const RECOGNISED: [&str; 10] = [
     "instruction",
     "unrule",
     "task",
     "ask",
     "verdict",
     "focus",
-    "unfocus",
     "promise",
     "relied_on",
     "note",
     "wrong",
-    "leave_out",
 ];
 
 /// Over [`PASTED_CHARS`] characters, over [`PASTED_LINES`] lines, or a code
@@ -105,7 +103,7 @@ pub struct IngestFacts<'a> {
     /// keeps only words found in it.
     pub message: &'a str,
     /// The project's model (an empty one under `scope == All`): what
-    /// `wrong` and `leave_out` may name.
+    /// `wrong` may name.
     pub understanding: &'a Understanding,
     /// The project's checks: whether a `wrong` pauses any.
     pub probes: &'a [Probe],
@@ -477,22 +475,6 @@ fn effects_of(
             }
             vec![new(focus)]
         }
-        "unfocus" => {
-            if project_only {
-                return Some(vec![refused(
-                    Effect::Unfocus {
-                        focus_id: String::new(),
-                        text: String::new(),
-                    },
-                    ONE_PROJECT,
-                )]);
-            }
-            let focus = f.situation.live_focus(now_ms)?;
-            vec![new(Effect::Unfocus {
-                focus_id: focus.id.clone(),
-                text: focus.text.clone(),
-            })]
-        }
         "promise" => {
             let text = text_of(op.note.as_deref(), DIRECTION_CHARS);
             if text.is_empty() {
@@ -616,29 +598,6 @@ fn effects_of(
                 pauses: pauses_checks(f.probes, &entry.id),
             })]
         }
-        "leave_out" => {
-            let key = op.id.as_deref().map(str::trim).unwrap_or_default();
-            if project_only {
-                return Some(vec![refused(
-                    Effect::LeaveOut {
-                        question_id: String::new(),
-                        key: key.to_string(),
-                        label: String::new(),
-                    },
-                    ONE_PROJECT,
-                )]);
-            }
-            let question = f.understanding.question.as_ref()?;
-            let item = question
-                .items
-                .iter()
-                .find(|i| i.key == key && !i.left_out)?;
-            vec![new(Effect::LeaveOut {
-                question_id: question.id.clone(),
-                key: item.key.clone(),
-                label: item.label.clone(),
-            })]
-        }
         _ => Vec::new(),
     })
 }
@@ -650,11 +609,11 @@ fn effects_of(
 /// while it was typed in one (only the developer picks the scope). What the
 /// developer typed themself otherwise applies at once, with a receipt and
 /// Undo, also when it makes doppel do less ("stop flagging X", a watch
-/// switched off, an instruction dropped, a focus stopped, "nobody relies on
-/// it"). What comes from pasted text, or answers text written outside the
-/// team, waits. Tasks, asking again, leaving the web or a check out and
-/// verdicts never wait: they show themselves and Undo takes them back, and
-/// asking again (or leaving the web out) only lowers.
+/// switched off, an instruction dropped, "nobody relies on it"). What
+/// comes from pasted text, or answers text written outside the team, waits.
+/// Tasks, asking again, leaving the web out and verdicts never wait: they
+/// show themselves and Undo takes them back, and asking again (or leaving
+/// the web out) only lowers.
 #[must_use]
 pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     let unsure = f.pasted || f.answered_outside;
@@ -663,12 +622,10 @@ pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
         Effect::Instruction { global_hint, .. } => *global_hint || unsure,
         Effect::Note { .. }
         | Effect::Unrule { .. }
-        | Effect::Unfocus { .. }
         | Effect::Focus { .. }
         | Effect::Promise { .. }
         | Effect::Support { .. } => unsure,
-        Effect::LeaveOut { .. }
-        | Effect::Task { .. }
+        Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Verdict { .. }

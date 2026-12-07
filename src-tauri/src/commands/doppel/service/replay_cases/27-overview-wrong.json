@@ -116,9 +116,7 @@
         "task",
         "ask",
         "focus",
-        "unfocus",
-        "promise",
-        "leave_out"
+        "promise"
       ],
       "mustMatch": {
         "wrong": [

@@ -51,7 +51,7 @@ use raum_core::config::DoppelConfig;
 use raum_core::doppel::authority::{self, no_config, shown_sources, source_key, split_window};
 use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
-    offered_commitments, offered_entries, open_checks, today_line, watch_choices,
+    offered_commitments, offered_entries, today_line, watch_choices,
 };
 use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
 use raum_core::doppel::prompt::{
@@ -119,12 +119,10 @@ const OP_KINDS: &[&str] = &[
     "task",
     "verdict",
     "focus",
-    "unfocus",
     "promise",
     "relied_on",
     "note",
     "wrong",
-    "leave_out",
     "question",
 ];
 /// The decisions a look gives an input (plan 20 §3.4); scored on the
@@ -656,13 +654,10 @@ fn render_ingest(case: &ReplayCase) -> String {
     let watches = watch_choices(Vec::new());
     let offered = offered_commitments(&case.ledger.situation, 0);
     // As the chat turn fills them: nothing of the model under @all.
-    let (entries, checks) = if message.scope == MessageScope::Project {
-        (
-            offered_entries(&case.ledger.understanding, &message.text),
-            open_checks(&case.ledger.understanding),
-        )
+    let entries = if message.scope == MessageScope::Project {
+        offered_entries(&case.ledger.understanding, &message.text)
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
     build_ingest_prompt(&IngestInput {
         project_name: &case.project,
@@ -677,7 +672,6 @@ fn render_ingest(case: &ReplayCase) -> String {
         focus: ingest_focus(&case.ledger.situation, case.now_ms, 0),
         offered: &offered,
         entries: &entries,
-        checks: &checks,
     })
 }
 

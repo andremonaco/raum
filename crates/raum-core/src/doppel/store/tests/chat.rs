@@ -655,10 +655,6 @@ fn every_kind() -> Vec<Effect> {
             work: Some(WorkKind::Evolve),
             due_ms: Some(9_000),
         },
-        Effect::Unfocus {
-            focus_id: "a1b2c3".into(),
-            text: "ship the importer".into(),
-        },
         Effect::Promise {
             text: "fix the login bug".into(),
             due_ms: 9_000,
@@ -669,11 +665,6 @@ fn every_kind() -> Vec<Effect> {
             commitment_id: "release".into(),
             subject: "v1.2.0".into(),
             relied_on: false,
-        },
-        Effect::LeaveOut {
-            question_id: "q1".into(),
-            key: "c1a2b3".into(),
-            label: "the az check of web-ai".into(),
         },
         Effect::Note {
             slot: "observe.monitoring".into(),
@@ -702,10 +693,8 @@ fn every_kind() -> Vec<Effect> {
             | Effect::Verdict { .. }
             | Effect::Learned { .. }
             | Effect::Focus { .. }
-            | Effect::Unfocus { .. }
             | Effect::Promise { .. }
             | Effect::Support { .. }
-            | Effect::LeaveOut { .. }
             | Effect::Note { .. }
             | Effect::Wrong { .. } => {}
         }
@@ -780,10 +769,8 @@ fn every_effect_kind_round_trips_through_its_row() {
             "verdict",
             "learned",
             "focus",
-            "unfocus",
             "promise",
             "support",
-            "leave_out",
             "note",
             "wrong"
         ]
@@ -791,6 +778,30 @@ fn every_effect_kind_round_trips_through_its_row() {
     // The stored kind is the effect's own name for itself.
     let named: Vec<&str> = every_kind().iter().map(Effect::kind_name).collect();
     assert_eq!(kinds, named);
+
+    // A row of a kind a message no longer has (a stopped aim, a check left
+    // out, a declined release step) is skipped as it reads; the rest stay.
+    let conn = raw(dir.path());
+    for (from, to) in [
+        ("\"kind\":\"focus\"", "\"kind\":\"unfocus\""),
+        ("\"kind\":\"note\"", "\"kind\":\"leave_out\""),
+        ("\"kind\":\"wrong\"", "\"kind\":\"decline_recipe\""),
+    ] {
+        conn.execute(
+            "UPDATE message_effects SET body = replace(body, ?1, ?2) WHERE project = 'p'",
+            [from, to],
+        )
+        .unwrap();
+    }
+    let left: Vec<&str> = store
+        .effects_for("p", 1)
+        .iter()
+        .map(|e| e.effect.kind_name())
+        .collect();
+    assert_eq!(left.len(), written.len() - 3, "{left:?}");
+    for retired in ["focus", "note", "wrong"] {
+        assert!(!left.contains(&retired), "{retired}");
+    }
 }
 
 #[test]

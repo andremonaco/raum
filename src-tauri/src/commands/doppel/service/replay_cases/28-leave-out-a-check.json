@@ -1,6 +1,6 @@
 {
   "name": "28-leave-out-a-check",
-  "about": "While doppel asks to run two read-only checks, the developer leaves the Azure one out.",
+  "about": "While doppel asks to run two read-only checks, the developer types that the Azure one should be left out. That is a button on the question, not a change a message makes: the ingestion returns `question`, so the answer can say where the button is.",
   "trigger": "chat",
   "nowMs": 1796342400000,
   "project": "acme-api",
@@ -145,7 +145,6 @@
     "nextBeat": null,
     "sideEffects": {
       "allow": [
-        "leave_out",
         "wrong",
         "question"
       ],
@@ -156,14 +155,11 @@
         "task",
         "ask",
         "focus",
-        "unfocus",
         "promise",
         "note"
       ],
       "mustMatch": {
-        "leave_out": [
-          "c3b9e05"
-        ]
+        "question": []
       },
       "verdict": []
     }
