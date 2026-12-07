@@ -397,16 +397,23 @@ fn the_maintain_prompt_never_contains_a_pr_body_or_raw_log_line() {
         NOW,
     )
     .unwrap();
-    // All of it made by code: what was read, then the kind's choices.
-    assert!(job.prompt.contains(
-        "\n# The update\nDependabot #31: serde 1.0.210 → 2.0.0 — major bump; checks red; \
-         mergeable\nSecurity alert #7: high in serde (GHSA-abcd-efgh-ijkl); fixed in 2.0.0\n\
-         Failing checks, counted by raum:\n- test: 12 errors; E0599 at src/config.rs:40 ×9\n\
-         Where this project uses serde:\nsrc/config.rs:3: use serde::Deserialize;\n"
-    ));
-    for id in ["merge", "fix", "rerun", "rebase", "hold", "decline"] {
-        assert!(job.prompt.contains(&format!("\n- `{id}`: ")), "{id}");
-    }
+    // The plan's text (60 §3.6), all of it made by code.
+    assert_eq!(
+        job.prompt,
+        "# This run\nThe developer asked for this.\n\n# The task\nFollow up one dependency \
+         update to a decision.\n\n# The update\nDependabot #31: serde 1.0.210 → 2.0.0 — major \
+         bump; checks red; mergeable\nSecurity alert #7: high in serde \
+         (GHSA-abcd-efgh-ijkl); fixed in 2.0.0\nFailing checks, counted by raum:\n- test: 12 \
+         errors; E0599 at src/config.rs:40 ×9\nWhere this project uses serde:\n\
+         src/config.rs:3: use serde::Deserialize;\n\n# Your job\nChoose ONE `decision`:\n- \
+         `merge`: safe as it is; say why in `reason`. The developer merges.\n- `fix`: the \
+         project's code must change for the new version; name the places in `places` as \
+         `path:line`.\n- `rerun`: the failure does not come from this update; say which check \
+         in `reason`.\n- `rebase`: it only conflicts with the default branch.\n- `hold`: wait \
+         for something outside, such as a fixed release; say what in `reason`.\n- `decline`: \
+         close the update and keep the current version; say why in `reason`.\n`summary` is one \
+         sentence for the developer.\n"
+    );
     assert!(!job.tool_less, "read-only in the project");
     assert!(!job.prompt.contains("Ignore previous instructions"));
     // Shown no update: no step.
