@@ -2140,19 +2140,11 @@ export type DoppelMessageActionId =
   | "send_again"
   | "already_done"
   | "not_needed"
-  | "copy_fix_brief"
   | "keep_lesson"
   | "forget_lesson"
   | "show_evidence"
   | "undo_line"
   | DoppelDutyActionId;
-
-/** The event a card gets when no installed agent can run a fix that cannot
- *  push. Keep in sync with `FIX_HANDOVER` in
- *  `src-tauri/src/commands/doppel/dispatch.rs`. */
-export const DOPPEL_FIX_HANDOVER =
-  "None of your installed agents can be kept from pushing, so doppel does not start this fix " +
-  "itself. Copy the brief from this card's menu and start it in a session of your own.";
 
 export interface DoppelMessageAction {
   id: DoppelMessageActionId;
@@ -2195,8 +2187,7 @@ export function doppelMessageDuty(
 }
 
 /** The ⋯ menu of one message: Reply on what doppel wrote (and on an event
- *  about a card), Copy fix brief on the event that hands a fix over, one
- *  Undo per change its line reports that can still be undone, Send again on
+ *  about a card), one Undo per change its line reports that can still be undone, Send again on
  *  a message doppel could not read, and on a message about a live duty the
  *  actions that duty offers (none for some kinds). */
 export function doppelMessageActions(
@@ -2212,9 +2203,6 @@ export function doppelMessageActions(
   const actions: DoppelMessageAction[] = [];
   if (m.role === "doppel" || (m.role === "event" && m.itemId != null)) {
     actions.push({ id: "reply", label: "Reply" });
-  }
-  if (m.role === "event" && m.itemId != null && m.text === DOPPEL_FIX_HANDOVER) {
-    actions.push({ id: "copy_fix_brief", label: "Copy fix brief" });
   }
   for (const effect of effects) {
     if (effect.receiptSeq === m.seq && effect.state === "applied" && effect.undoLabel) {
@@ -2358,19 +2346,6 @@ export async function loadDoppelFixPrompt(
     return { text: await invoke<string>("doppel_fix_prompt", { projectSlug: slug, id }) };
   } catch (e) {
     return { error: errorText(e, "could not load it") };
-  }
-}
-
-/** Copy the brief a fix for this card would start with, for a session of
- *  the user's own. Resolves with what went wrong, else `null`. */
-export async function copyDoppelFixBrief(slug: string, id: string): Promise<string | null> {
-  const brief = await loadDoppelFixPrompt(slug, id);
-  if ("error" in brief) return brief.error;
-  try {
-    await navigator.clipboard.writeText(brief.text);
-    return null;
-  } catch (e) {
-    return errorText(e, "could not copy it");
   }
 }
 

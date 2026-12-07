@@ -58,10 +58,11 @@ pub fn harness_for(kind: AgentKind) -> Option<&'static dyn HeadlessHarness> {
     HARNESSES.iter().copied().find(|h| h.kind() == kind)
 }
 
-/// The harness a fix session starts on: the project's own if it can run an
-/// isolated worker ([`Capabilities::isolated_worker`]), else the first
-/// installed one that can, else `None` (no fix starts; the brief goes to the
-/// developer).
+/// The harness a fix doppel starts on its own runs on: the project's own if
+/// it can run an isolated worker ([`Capabilities::isolated_worker`]), else
+/// the first installed one that can, else `None` (doppel starts no fix; the
+/// card recommends it to the developer, whose click runs it on the
+/// project's harness).
 pub fn fix_harness(
     project: Option<AgentKind>,
     installed: &[AgentKind],

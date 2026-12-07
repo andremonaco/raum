@@ -44,9 +44,12 @@ Each names the code that enforces it. Never loosen one without a test.
   `thread_fts` holds only that.
 - Code reduces log lines to counts and signatures (`logs.rs`) before any
   model sees them.
-- A fix runs sandboxed without network (`HeadlessHarness::worker_flags`,
-  `Capabilities::isolated_worker`). raum pushes only the exact commit a
-  passing review covered (`commands/doppel/publish.rs`).
+- A fix doppel starts on its own runs sandboxed without network
+  (`HeadlessHarness::worker_flags`, `Capabilities::isolated_worker`). raum
+  pushes only the exact commit a passing review covered
+  (`commands/doppel/publish.rs`), and only for a fix that recorded a
+  destination. A click on another harness starts an ordinary session with
+  the user's own flags, which raum never pushes (`dispatch::worker_for`).
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
 - doppel data outlives a project's removal: never call

@@ -1772,17 +1772,17 @@ pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
     p
 }
 
-/// How every fix brief ends. The session runs in a sandbox that cannot
-/// push ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags));
-/// raum pushes the commit a review passed and opens the pull request, so
-/// the commit message is where the session says what it did and checked.
+/// How every fix brief ends. The session never pushes: a fix in a sandbox
+/// that cannot push ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags))
+/// is pushed by raum once a review passed it, one the developer started on
+/// another harness by the developer. Either way the commit message is
+/// where the session says what it did and checked.
 pub const FIX_CLOSING: &str = "You are in a fresh git worktree created for this. Before changing \
 anything, check that the problem described above is real in this code; if it is not, stop and say \
 so. Then make the change, run the project's checks and commit it, with a message that says what \
 you changed, why, and which checks you ran with their results. Do not push and do not open a pull \
-request: this session cannot, and raum pushes your commit and opens the pull request once it has \
-been checked. If the change turns out to be wrong or unnecessary, stop and say so instead of \
-forcing it.";
+request: your commit is checked and pushed after you are done. If the change turns out to be wrong \
+or unnecessary, stop and say so instead of forcing it.";
 
 /// The ops the shared schema offers (studies, research, ideas, scouts),
 /// in its order. No lesson op: lessons are made only by the reflection
@@ -3193,16 +3193,15 @@ was said at the time shown.\n\
 that the problem described above is real in this code; if it is not, stop and say so. Then make \
 the change, run the project's checks and commit it, with a message that says what you changed, \
 why, and which checks you ran with their results. Do not push and do not open a pull request: \
-this session cannot, and raum pushes your commit and opens the pull request once it has been \
-checked. If the change turns out to be wrong or unnecessary, stop and say so instead of forcing \
-it."
+your commit is checked and pushed after you are done. If the change turns out to be wrong or \
+unnecessary, stop and say so instead of forcing it."
         ));
         // The claim marker stays the first line (a long brief is cut at its end).
         assert!(p.starts_with("(doppel:ab12cd)\n\n"));
     }
 
     #[test]
-    fn the_fix_brief_says_raum_pushes() {
+    fn the_fix_brief_says_the_session_never_pushes() {
         let item = DoppelItem {
             id: "ab12cd".into(),
             title: "Upgrade lodash".into(),
@@ -3211,7 +3210,7 @@ it."
         let p = build_fix_prompt(&item, &Ledger::default());
         assert!(p.ends_with(FIX_CLOSING));
         assert!(p.contains("Do not push and do not open a pull request"));
-        assert!(p.contains("raum pushes your commit and opens the pull request"));
+        assert!(p.contains("your commit is checked and pushed after you are done"));
         for gone in ["push the branch", "Do not merge it"] {
             assert!(!p.contains(gone), "{gone}");
         }

@@ -198,12 +198,16 @@ pub struct DoppelItem {
     /// after its session is gone. Set and replaced with [`Self::fix_branch`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_worktree: Option<String>,
-    /// The harness that fix runs on: one that can be kept from pushing
-    /// ([`Capabilities::isolated_worker`](super::harness::Capabilities::isolated_worker)).
+    /// The harness that fix runs on. raum publishes the fix only when it is
+    /// one that can be kept from pushing
+    /// ([`Capabilities::isolated_worker`](super::harness::Capabilities::isolated_worker))
+    /// and [`Self::fix_destination`] was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_harness: Option<AgentKind>,
     /// Where raum sends that fix's commit once a review passed it, recorded
-    /// when the fix started, without credentials.
+    /// when the fix started, without credentials. `None`: raum does not
+    /// publish this fix (a click on a harness that cannot be kept from
+    /// pushing; the developer pushes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_destination: Option<Destination>,
     /// The repository's git `config` and hooks when that fix started.

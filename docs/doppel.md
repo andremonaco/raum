@@ -590,15 +590,17 @@ session for everything else.
   close it. The decision waits until you act on the card or answer the
   message,
 - **Fix in a worktree** (new worktree, a checked commit) — a stronger agent
-  gets a fresh worktree on a `doppel/…` branch as a background session, in a
-  sandbox without network, with instructions to first check that the problem
-  is real (and stop if it is not), make the change, run the checks and commit
-  it with a message that says which checks it ran and how they went. It
-  cannot push or open a pull request. raum starts it itself, so a fix doppel
-  decides on starts even when the chat is not open. If none of your agents
-  can run in such a sandbox, no fix starts: the card says so, and **Copy fix
-  brief** in its message's menu gives you the brief to start in a session of
-  your own. Once its pull request is open the card shows it and its checks,
+  gets a fresh worktree on a `doppel/…` branch as a background session, with
+  instructions to first check that the problem is real (and stop if it is
+  not), make the change, run the checks and commit it with a message that
+  says which checks it ran and how they went, and not to push. On an agent
+  that can be kept from pushing (today Codex) it runs in a sandbox without
+  network and raum pushes its commit; on any other agent it runs with your
+  own agent settings, like a session you start, and you push it yourself
+  (the card says so). raum starts it itself, so a fix doppel decides on
+  starts even when the chat is not open; doppel starts one on its own only
+  on an agent that can be kept from pushing. Once its pull request is open
+  the card shows it and its checks,
 - mark it done, remind you tomorrow, or dismiss it. To say why, reply to the
   card ("that's wrong", "already fixed in #12", "yes, but only for the
   API"); doppel says what it did with your reply. For now a reply does not
@@ -1567,18 +1569,21 @@ for:
   on its own, a session working on it counts as outside, and a fix's commit
   for it waits for your Allow.
 - *Fix in a worktree*: an ordinary interactive session you can watch and
-  steer, which cannot publish. It runs only on a harness that can be kept
-  from pushing (today Codex): an OS sandbox without network in which it may
-  edit the worktree, run the project's checks and commit (it may write the
-  repository's `objects`, `refs` and `logs` and its worktree's own git
-  directory, never the git `config` or hooks), with no MCP servers, apps or
-  plugins and web search off. Your own harness flags (Settings → Harnesses)
-  are not used for it, and its environment has no `SSH_AUTH_SOCK`,
-  `GH_TOKEN`, `GITHUB_TOKEN` or askpass helper; raum's `gh` refuses to open a
-  pull request in it. The project's own harness is used when it qualifies,
-  else another installed one that does; with none, no fix starts and the
-  card hands the brief to you. Anything outside the sandbox asks you, and
-  the session shows as waiting.
+  steer. On a harness that can be kept from pushing (today Codex) it cannot
+  publish: an OS sandbox without network in which it may edit the worktree,
+  run the project's checks and commit (it may write the repository's
+  `objects`, `refs` and `logs` and its worktree's own git directory, never
+  the git `config` or hooks), with no MCP servers, apps or plugins and web
+  search off. Your own harness flags (Settings → Harnesses) are not used for
+  it, and its environment has no `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`
+  or askpass helper; raum's `gh` refuses to open a pull request in it.
+  Anything outside the sandbox asks you, and the session shows as waiting.
+  A fix you click runs on the project's own harness: where that one cannot
+  be kept from pushing, it is a session with your own flags, its brief says
+  not to push, and raum never publishes it. A fix doppel starts on its own
+  runs only in the sandbox: on the project's harness when it qualifies, else
+  another installed one that does; with none, doppel starts no fix itself
+  and the card recommends it to you.
 - *Explore*: the exploration you click Explore on (see
   [Exploring toward your focus](#exploring-toward-your-focus)), with the
   same posture and limits as an investigation you click, the web included.
@@ -1794,15 +1799,17 @@ in that line's ⋯ menu switches it back on. No message switches it on: only
 that Undo, or your config. An investigation or an exploration you click
 always uses the web.
 
-No fix pushes itself. A fix session, and every reviewer that checks it, runs
-in a sandbox without network: it changes the code and commits. raum then
-pushes exactly the commit the review passed and opens the pull request; if a
-reviewer changes something, the new commit is reviewed again. When the fix
+No fix doppel starts pushes itself. Such a fix session, and every reviewer
+that checks it, runs in a sandbox without network: it changes the code and
+commits. raum then pushes exactly the commit the review passed and opens the
+pull request; if a reviewer changes something, the new commit is reviewed
+again. A fix you click on an agent that cannot be kept from pushing is your
+own session: raum does not push it. When the fix
 changes how CI runs, how releases are published, what your agents read, git
 hooks or doppel's settings, or when it was based on outside text, doppel asks
 you first, and Allow pushes that one commit. If none of your agents can run
-in such a sandbox, doppel does not start fixes itself; it gives you the brief
-to start in your own session.
+in such a sandbox, doppel does not start fixes itself; the card recommends
+the fix, and a click starts it as your own session.
 
 raum pushes from its own process with your git login, to the remote recorded
 when the fix started, never forced and without running any git hook. It

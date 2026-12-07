@@ -109,7 +109,6 @@ import {
   doppelLessonEvidence,
   setDoppelPermission,
   loadDoppelFixPrompt,
-  copyDoppelFixBrief,
   answerDoppelPublish,
   doppelPublishQuestion,
   performDoppelAction,
@@ -1629,12 +1628,6 @@ export const DoppelChat: Component<{
           if (error) setHint(error);
         });
         return;
-      case "copy_fix_brief": {
-        const id = m.itemId;
-        if (!id) return;
-        void copyDoppelFixBrief(s, id).then((error) => setHint(error ?? "Copied the fix brief."));
-        return;
-      }
       case "already_done":
       case "not_needed": {
         const duty = action.duty;

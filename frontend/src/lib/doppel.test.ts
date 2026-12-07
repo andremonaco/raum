@@ -100,8 +100,6 @@ import {
   doppelMessageActions,
   doppelPublishQuestion,
   answerDoppelPublish,
-  DOPPEL_FIX_HANDOVER,
-  copyDoppelFixBrief,
   loadDoppelThreadPage,
   retryDoppelMessage,
   undoDoppelEffect,
@@ -311,34 +309,11 @@ describe("doppelMessageActions", () => {
     // An event about a card can be answered; one about nothing cannot.
     expect(ids(msg({ role: "event", itemId: "ab12cd" }))).toEqual([["reply", "Reply"]]);
     expect(ids(msg({ role: "event" }))).toEqual([]);
-    // The event that hands a fix over offers its brief.
-    expect(ids(msg({ role: "event", itemId: "ab12cd", text: DOPPEL_FIX_HANDOVER }))).toEqual([
-      ["reply", "Reply"],
-      ["copy_fix_brief", "Copy fix brief"],
-    ]);
-    expect(ids(msg({ text: DOPPEL_FIX_HANDOVER }))).toEqual([["reply", "Reply"]]);
     // The user's own message: Send again only when doppel could not read it.
     expect(ids(msg({ role: "user", ingest: "failed" }))).toEqual([["send_again", "Send again"]]);
     for (const ingest of ["pending", "answering", "done", undefined] as const) {
       expect(ids(msg({ role: "user", ingest }))).toEqual([]);
     }
-  });
-});
-
-describe("copyDoppelFixBrief", () => {
-  it("copies the brief doppel_fix_prompt gives, and says why not", async () => {
-    const writeText = vi.fn(async (_: string) => {});
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-    invoke.mockResolvedValueOnce("(doppel:ab12cd)\n\nBump lodash.");
-    expect(await copyDoppelFixBrief("p", "ab12cd")).toBeNull();
-    expect(invoke).toHaveBeenLastCalledWith("doppel_fix_prompt", {
-      projectSlug: "p",
-      id: "ab12cd",
-    });
-    expect(writeText).toHaveBeenCalledWith("(doppel:ab12cd)\n\nBump lodash.");
-    invoke.mockRejectedValueOnce("no such item");
-    expect(await copyDoppelFixBrief("p", "gone00")).toBe("no such item");
-    expect(writeText).toHaveBeenCalledTimes(1);
   });
 });
 

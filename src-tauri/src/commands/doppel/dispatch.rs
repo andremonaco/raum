@@ -1,12 +1,14 @@
 //! Starting a fix: a fresh worktree on a `doppel/…` branch and a background
 //! harness session in it, started with the fix prompt.
 //!
-//! The session cannot publish: it runs on a harness that can be kept from
-//! pushing ([`fix_harness`]), with that harness's worker flags only (an OS
-//! sandbox without network that can commit, never the user's own flags) and
-//! without the credentials in its environment. raum pushes the commit once
-//! a review passed it. Where no installed harness can be kept from pushing,
-//! no fix starts: the card says so and its menu copies the brief.
+//! A fix on a harness that can be kept from pushing runs with that
+//! harness's worker flags only (an OS sandbox without network that can
+//! commit, never the user's own flags) and without the credentials in its
+//! environment; raum pushes the commit once a review passed it. A fix doppel
+//! starts on its own runs only there ([`fix_harness`]). A fix the developer
+//! clicks runs on the project's harness: where that one cannot be kept from
+//! pushing, it is an ordinary session with the developer's own flags, and
+//! raum never publishes it (no destination is recorded); they push it.
 //!
 //! This runs in the backend so a fix doppel decides on starts whether or
 //! not a window is listening. The session is an ordinary background session
@@ -22,7 +24,9 @@ use std::sync::{LazyLock, Mutex};
 use raum_core::agent::AgentKind;
 use raum_core::config::{Autonomy, DoppelConfig};
 use raum_core::doppel::duty::{Opened, fix};
-use raum_core::doppel::harness::{HARNESSES, HeadlessHarness, fix_harness, worker_git_dirs};
+use raum_core::doppel::harness::{
+    HARNESSES, HeadlessHarness, fix_harness, harness_for, worker_git_dirs,
+};
 use raum_core::doppel::publish::{Destination, GitDirSnapshot, git_dir_snapshot, strip_userinfo};
 use raum_core::doppel::{
     ActivityKind, Actor, DoppelItem, EscalationMode, ItemStatus, Ledger, ThreadRole,
@@ -50,15 +54,14 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Thread lines quote at most this much of an error.
 const ERROR_CHARS: usize = 200;
 
-/// What the card says when no installed harness can run a fix that cannot
-/// push. Its menu's "Copy fix brief" gives the brief.
-pub const FIX_HANDOVER: &str = "None of your installed agents can be kept from pushing, so doppel \
-does not start this fix itself. Copy the brief from this card's menu and start it in a session of \
-your own.";
-
 /// Why doppel does not start a fix on its own when no installed harness can
 /// run one that cannot push.
 const NO_ISOLATED_WORKER: &str = "no installed agent can run a fix that cannot push";
+
+/// Added to the line that says a fix started when raum will not push it: a
+/// click on a harness that cannot be kept from pushing.
+const FIX_NOT_PUBLISHED: &str = " It runs with your own agent settings, so raum does not push it: \
+push the branch yourself when it is done.";
 
 /// Unset in a fix session's environment. An extra layer only: credential
 /// files stay reachable without the sandbox, which is what keeps it from
@@ -112,9 +115,6 @@ enum FixError {
     Refused(String),
     /// Attempted and failed (worktree, harness). Said in the thread.
     Failed(String),
-    /// No installed harness can run a fix that cannot push: nothing ran,
-    /// and the card says how to start it by hand ([`FIX_HANDOVER`]).
-    HandOver,
 }
 
 /// The exact text a fix session is started with — the one source for
@@ -236,43 +236,74 @@ fn installed_harnesses() -> Vec<AgentKind> {
 }
 
 /// Some installed harness can run a fix that cannot push: [`fix_harness`]
-/// falls back to any of them, so this is what decides whether a fix can
-/// start at all.
+/// falls back to any of them, so this is what decides whether doppel may
+/// start a fix on its own at all.
 pub(super) fn isolated_worker_installed() -> bool {
     fix_harness(None, &installed_harnesses()).is_some()
 }
 
-/// The harness a fix starts on ([`fix_harness`]), or the hand-over when no
-/// installed one can be kept from pushing. The same for a click and for a
-/// fix doppel starts on its own.
-fn worker_for(
-    project: Option<AgentKind>,
-    installed: &[AgentKind],
-) -> Result<&'static dyn HeadlessHarness, FixError> {
-    fix_harness(project, installed).ok_or(FixError::HandOver)
+/// Where a fix runs, and whether raum publishes it.
+#[derive(Clone, Copy)]
+enum FixWorker {
+    /// A harness that can be kept from pushing: its worker flags only, and
+    /// raum pushes the commit a review passed.
+    Isolated(&'static dyn HeadlessHarness),
+    /// The developer's click on a harness that cannot be kept from pushing:
+    /// an ordinary session with their own flags. raum never publishes it.
+    Visible(AgentKind),
 }
 
-/// How a fix session on `harness` starts in `worktree`: its worker flags
-/// only, never the user's own, and the credentials taken out of its
-/// environment. `None` when the harness cannot run an isolated worker.
-pub(super) fn worker_session(
-    harness: &dyn HeadlessHarness,
-    worktree: &Path,
-    git_dirs: &[String],
-) -> Option<SessionFlags> {
-    if !harness.capabilities().isolated_worker {
-        return None;
+impl FixWorker {
+    fn kind(self) -> AgentKind {
+        match self {
+            Self::Isolated(h) => h.kind(),
+            Self::Visible(kind) => kind,
+        }
     }
-    Some(SessionFlags::Only {
-        flags: harness.worker_flags(worktree, git_dirs)?,
-        unset_env: WORKER_UNSET_ENV,
-        set_env: WORKER_SET_ENV,
-    })
+}
+
+/// Where a fix for `origin` runs. doppel on its own needs a harness that
+/// can be kept from pushing ([`fix_harness`]: the project's, else another
+/// installed one); `None` when none is installed. A click runs on the
+/// project's harness `project`, whatever it can do.
+fn worker_for(
+    origin: FixOrigin,
+    project: Option<AgentKind>,
+    installed: &[AgentKind],
+) -> Option<FixWorker> {
+    match origin {
+        FixOrigin::Auto => fix_harness(project, installed).map(FixWorker::Isolated),
+        FixOrigin::User => {
+            let kind = project?;
+            Some(
+                match harness_for(kind).filter(|h| h.capabilities().isolated_worker) {
+                    Some(h) => FixWorker::Isolated(h),
+                    None => FixWorker::Visible(kind),
+                },
+            )
+        }
+    }
+}
+
+/// How a fix session on `worker` starts in `worktree`. Isolated: its worker
+/// flags only, never the user's own, and the credentials taken out of its
+/// environment (`None` when the harness gives no worker flags). Visible:
+/// the user's own flags, as any session they start.
+fn worker_session(worker: FixWorker, worktree: &Path, git_dirs: &[String]) -> Option<SessionFlags> {
+    match worker {
+        FixWorker::Isolated(harness) => Some(SessionFlags::Only {
+            flags: harness.worker_flags(worktree, git_dirs)?,
+            unset_env: WORKER_UNSET_ENV,
+            set_env: WORKER_SET_ENV,
+        }),
+        FixWorker::Visible(_) => Some(SessionFlags::Own),
+    }
 }
 
 /// What the fix records about where it runs, read once it has its worktree:
 /// the git directories it may write, the git directory's fingerprint and
-/// where its commit goes.
+/// where its commit goes. Empty for a fix raum does not publish.
+#[derive(Default)]
 struct FixPlace {
     git_dirs: Vec<String>,
     snapshot: Option<GitDirSnapshot>,
@@ -451,6 +482,7 @@ pub async fn dispatch_fix<R: Runtime>(
     match result {
         Ok((fix, activity, unconfirmed)) => {
             record_fix_started(&svc, slug, item_id, &fix, origin);
+            let published = fix.destination.is_some();
             let started = fix.started;
             if origin == FixOrigin::Auto {
                 super::learning::acted_on_card(
@@ -462,7 +494,7 @@ pub async fn dispatch_fix<R: Runtime>(
                     Some(&started.session_id),
                 );
             }
-            let line = match (origin, unconfirmed) {
+            let mut line = match (origin, unconfirmed) {
                 (_, true) => format!(
                     "tmux has yet to confirm the fix on `{}`. Its session is in the dock.",
                     started.branch
@@ -475,6 +507,9 @@ pub async fn dispatch_fix<R: Runtime>(
                     format!("Started a fix in a new worktree on `{}`.", started.branch)
                 }
             };
+            if !published {
+                line.push_str(FIX_NOT_PUBLISHED);
+            }
             svc.post(slug, ThreadRole::Event, &line, Some(item_id));
             // Ended only now that the item is claimed, so the card never
             // reads as idle in between. Ending it tells the frontend.
@@ -497,16 +532,6 @@ pub async fn dispatch_fix<R: Runtime>(
                 "doppel: fix session recorded"
             );
             Ok(started)
-        }
-        Err(FixError::HandOver) => {
-            info!(
-                project = slug,
-                item = item_id,
-                "doppel: no harness can run a fix that cannot push; brief handed over"
-            );
-            svc.post(slug, ThreadRole::Event, FIX_HANDOVER, Some(item_id));
-            super::notify(app, slug);
-            Err(FIX_HANDOVER.to_string())
         }
         Err(FixError::Refused(why)) => {
             if origin == FixOrigin::Auto {
@@ -598,14 +623,14 @@ async fn start_fix<R: Runtime>(
         cfg,
         super::project_default(&app.state::<AppHandleState>(), slug),
     );
-    // Only a harness that can be kept from pushing runs a fix.
-    let worker = worker_for(harness, &installed_harnesses());
+    let worker = worker_for(origin, harness, &installed_harnesses());
     let ledger = svc.ledger(slug);
     let now = now_ms();
     if origin == FixOrigin::Auto {
-        let runs_on = worker.as_ref().ok().map(|w| w.kind()).or(harness);
+        let runs_on = worker.map(FixWorker::kind).or(harness);
         let backing_off = svc.backing_off(cfg, runs_on);
-        if let Some(why) = auto_fix_refusal(cfg, &ledger, item_id, worker.is_ok(), backing_off, now)
+        if let Some(why) =
+            auto_fix_refusal(cfg, &ledger, item_id, worker.is_some(), backing_off, now)
         {
             return Err(FixError::Refused(why.to_string()));
         }
@@ -618,16 +643,11 @@ async fn start_fix<R: Runtime>(
             ));
         }
     }
-    let worker = match worker {
-        Ok(worker) => worker,
-        Err(handover) => {
-            // A card that is no longer open says so rather than the hand-over.
-            plan_fix(&ledger, item_id, harness, cfg, now).map_err(FixError::Refused)?;
-            return Err(handover);
-        }
+    let job = plan_fix(&ledger, item_id, worker.map(FixWorker::kind), cfg, now)
+        .map_err(FixError::Refused)?;
+    let Some(worker) = worker else {
+        return Err(FixError::Refused("no harness installed".to_string()));
     };
-    let job =
-        plan_fix(&ledger, item_id, Some(worker.kind()), cfg, now).map_err(FixError::Refused)?;
     let activity = svc.begin_activity(
         app,
         slug,
@@ -665,15 +685,24 @@ async fn start_fix<R: Runtime>(
     let created = created.map_err(FixError::Failed)?;
 
     // Where it may write, what the git directory looks like and where its
-    // commit goes, before the session can touch any of it.
-    let (path, branch) = (created.path.clone(), created.branch.clone());
-    let place = tauri::async_runtime::spawn_blocking(move || fix_place(&path, &branch))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| FixError::Failed("git could not say where the worktree commits".into()))?;
-    let flags = worker_session(worker, Path::new(&created.path), &place.git_dirs)
-        .ok_or(FixError::HandOver)?;
+    // commit goes, before the session can touch any of it. A fix raum does
+    // not publish records none of it.
+    let place = if let FixWorker::Isolated(_) = worker {
+        let (path, branch) = (created.path.clone(), created.branch.clone());
+        tauri::async_runtime::spawn_blocking(move || fix_place(&path, &branch))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                FixError::Failed("git could not say where the worktree commits".into())
+            })?
+    } else {
+        FixPlace::default()
+    };
+    let flags =
+        worker_session(worker, Path::new(&created.path), &place.git_dirs).ok_or_else(|| {
+            FixError::Failed("the harness gave no flags for a fix that cannot push".into())
+        })?;
     let launch = crate::commands::terminal::spawn_background(
         app.clone(),
         slug.to_string(),
@@ -748,7 +777,6 @@ fn prompt_for(ledger: &Ledger, id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raum_core::doppel::harness::harness_for;
     use raum_core::harness::harness_launch_command_with_prompt_and_override;
 
     #[test]
@@ -1030,7 +1058,7 @@ mod tests {
                 flags,
                 unset_env,
                 set_env,
-            }) = worker_session(h, wt.path(), &dirs)
+            }) = worker_session(FixWorker::Isolated(h), wt.path(), &dirs)
             else {
                 panic!("{kind:?} starts with its worker flags only");
             };
@@ -1051,26 +1079,30 @@ mod tests {
             assert_eq!(flags, h.worker_flags(wt.path(), &dirs).unwrap());
             assert_eq!((unset_env, set_env), (WORKER_UNSET_ENV, WORKER_SET_ENV));
         }
-        // A harness that cannot be kept from pushing starts no fix at all.
+        // A harness that cannot be kept from pushing runs a clicked fix as
+        // any session the user starts: with their own flags.
         for kind in others {
             assert_eq!(
-                worker_session(harness_for(kind).unwrap(), wt.path(), &dirs),
-                None,
+                worker_session(FixWorker::Visible(kind), wt.path(), &dirs),
+                Some(SessionFlags::Own),
                 "{kind:?}"
             );
         }
-        // The user's own flags never reach a fix session: a fix starts with
-        // `SessionFlags::Only`, whatever their posture is; only an ordinary
-        // background session reads them.
+        // The user's own flags never reach an isolated fix session: it
+        // starts with `SessionFlags::Only`, whatever their posture is.
         assert_ne!(
-            SessionFlags::default(),
-            worker_session(&raum_core::doppel::harness::Codex, wt.path(), &dirs).unwrap()
+            Some(SessionFlags::default()),
+            worker_session(
+                FixWorker::Isolated(&raum_core::doppel::harness::Codex),
+                wt.path(),
+                &dirs
+            )
         );
     }
 
     #[test]
-    fn both_dispatch_paths_start_only_isolated_workers() {
-        let (isolated, others) = split_harnesses();
+    fn a_click_starts_a_fix_on_every_harness() {
+        let (isolated, _) = split_harnesses();
         let all: Vec<AgentKind> = HARNESSES.iter().map(|h| h.kind()).collect();
         // `start_fix` is the one place a fix session starts; `dispatch_fix`
         // (a click) and `spawn_auto_fix` both reach it.
@@ -1079,10 +1111,33 @@ mod tests {
         assert_eq!(source.matches(launch.as_str()).count(), 1);
         let start = ["start_fix(", "app, &svc"].concat();
         assert_eq!(source.matches(start.as_str()).count(), 1);
-        // With an isolatable harness installed, both start the same worker,
-        // whatever the project's own harness is.
+        for kind in all.iter().copied() {
+            // Whatever else is installed: the project's own harness runs it.
+            for installed in [all.clone(), vec![kind]] {
+                let worker = worker_for(FixOrigin::User, Some(kind), &installed).unwrap();
+                assert_eq!(worker.kind(), kind);
+                // Isolated, and so published by raum, exactly where the
+                // harness can be kept from pushing; else an ordinary session.
+                assert_eq!(
+                    matches!(worker, FixWorker::Isolated(_)),
+                    isolated.contains(&kind),
+                    "{kind:?}"
+                );
+            }
+        }
+        // No harness installed: nothing to start on.
+        assert!(worker_for(FixOrigin::User, None, &all).is_none());
+    }
+
+    #[test]
+    fn doppel_starts_a_fix_on_its_own_only_on_an_isolated_harness() {
+        let (isolated, others) = split_harnesses();
+        let all: Vec<AgentKind> = HARNESSES.iter().map(|h| h.kind()).collect();
+        // With an isolatable harness installed, it runs there, whatever the
+        // project's own harness is.
         for project in all.iter().copied().map(Some).chain([None]) {
-            let worker = worker_for(project, &all).ok().unwrap();
+            let worker = worker_for(FixOrigin::Auto, project, &all).unwrap();
+            assert!(matches!(worker, FixWorker::Isolated(_)));
             assert!(isolated.contains(&worker.kind()));
         }
         let l = ledger(vec![item("aa0001", "x")]);
@@ -1095,9 +1150,10 @@ mod tests {
             auto_fix_refusal(&auto, &l, "aa0001", true, false, DAY_MS * 10),
             None
         );
-        // Without one neither starts anything.
+        // Without one it starts nothing, on every project harness, and the
+        // card keeps the fix as a recommendation for a click.
         for project in all.iter().copied().map(Some).chain([None]) {
-            assert_eq!(worker_for(project, &others).err(), Some(FixError::HandOver));
+            assert!(worker_for(FixOrigin::Auto, project, &others).is_none());
         }
         assert_eq!(
             auto_fix_refusal(&auto, &l, "aa0001", false, false, DAY_MS * 10),
@@ -1106,28 +1162,21 @@ mod tests {
     }
 
     #[test]
-    fn no_isolatable_harness_hands_the_brief_over() {
-        let (_, others) = split_harnesses();
-        assert_eq!(worker_for(None, &others).err(), Some(FixError::HandOver));
+    fn a_fix_raum_does_not_publish_says_so() {
         assert_eq!(
-            FIX_HANDOVER,
-            "None of your installed agents can be kept from pushing, so doppel does not start \
-             this fix itself. Copy the brief from this card's menu and start it in a session of \
-             your own."
+            FIX_NOT_PUBLISHED,
+            " It runs with your own agent settings, so raum does not push it: push the branch \
+             yourself when it is done."
         );
-        assert_eq!(
-            NO_ISOLATED_WORKER,
-            "no installed agent can run a fix that cannot push"
-        );
-        // "Copy fix brief" copies what `doppel_fix_prompt` answers: the
-        // brief a session of doppel's own would have started with.
+        // "What the agent will be told" shows the brief a session gets; it
+        // never tells the session to push.
         let it = item("aa0001", "Bump lodash");
         let l = ledger(vec![it.clone()]);
         assert_eq!(prompt_for(&l, "aa0001").unwrap(), fix_prompt(&it, &l));
         assert!(
             prompt_for(&l, "aa0001")
                 .unwrap()
-                .contains("raum pushes your commit")
+                .contains("your commit is checked and pushed after you are done")
         );
     }
 
