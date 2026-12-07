@@ -151,19 +151,15 @@ pub fn watch_of(key: &str) -> &str {
     key.split(':').next().unwrap_or_default()
 }
 
-/// The keys whose passing answer matters this beat: live conditions'
-/// subjects and the reports other live duties wait to see gone.
+/// The keys whose passing answer matters this beat: the reports live
+/// duties wait to see gone (`anchor.keys`; a condition's is its subject).
 #[must_use]
 pub fn wanted(duties: &[Duty]) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
-    for duty in duties.iter().filter(|d| d.state.is_live()) {
-        if duty.kind == DutyKind::Condition {
-            keys.insert(duty.subject.clone());
-        } else {
-            keys.extend(duty.anchor.keys.iter().cloned());
-        }
-    }
-    keys
+    duties
+        .iter()
+        .filter(|d| d.state.is_live())
+        .flat_map(|d| d.anchor.keys.iter().cloned())
+        .collect()
 }
 
 /// Everything a beat saw that a duty's step may read.

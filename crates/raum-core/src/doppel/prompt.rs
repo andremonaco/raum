@@ -1114,9 +1114,6 @@ fn render_inputs(p: &mut String, inputs: &[LookInput], ctx: &ObserverContext<'_>
                 if input.unjudged {
                     when.push_str(" (earlier, not judged yet)");
                 }
-                if input.followed_by.is_some() {
-                    when.push_str(" (already followed by doppel)");
-                }
                 let _ = writeln!(p, "[{}] {when} — {}", input.id, entry_text(e));
             }
             InputKind::Landed => {

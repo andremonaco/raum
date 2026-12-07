@@ -45,13 +45,6 @@ pub fn is_condition_key(key: &str) -> bool {
     }
 }
 
-/// Whether `key` is still reported: a fact that has not cleared, or a
-/// health check whose last run failed ([`Ledger::still_reported`]).
-#[must_use]
-pub fn failing_now(ledger: &Ledger, key: &str) -> bool {
-    ledger.still_reported(key)
-}
-
 fn probe_id(key: &str) -> Option<&str> {
     key.strip_prefix(WATCH_OPERATIONS)?.strip_prefix(':')
 }
@@ -173,7 +166,7 @@ pub fn sync_conditions(
     for key in keys {
         let failing = outcomes
             .get(key)
-            .map_or_else(|| failing_now(ledger, key), |o| o.failing);
+            .map_or_else(|| ledger.still_reported(key), |o| o.failing);
         if !failing || !is_condition_key(key) || switched_off(key) {
             continue;
         }
