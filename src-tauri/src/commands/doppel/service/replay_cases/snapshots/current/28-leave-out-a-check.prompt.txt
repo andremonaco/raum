@@ -11,14 +11,8 @@ They chose Reply on it.
 May I run these read-only checks on acme-api? whether the Fly app acme-api is up (fly status -a acme-api); whether the Azure web app acme-ai is running (az webapp show --name acme-ai --resource-group rg-acme --query state).
 </answered>
 
-# Their standing instructions
-(none)
-
 # Watches an instruction can switch off
 ideas (improvement ideas), dependencies (dependency research), sessions (loose ends from sessions), pull_requests (pull requests waiting on you), ci (failing CI), dependabot_prs (Dependabot pull requests), security_alerts (security alerts), audit (dependency audits), deployments (failing deployments), issues (new issues), operations (health checks), tidy (tidying up), logs (error counts from logs)
-
-# What doppel has as their current aim in this project
-(none)
 
 # What this project releases or runs, as doppel saw it
 - [service:files] It runs somewhere people use it, though doppel saw no deployment

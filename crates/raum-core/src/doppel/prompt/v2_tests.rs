@@ -139,11 +139,9 @@ fn every_input_is_listed_with_its_id_before_the_context() {
     c.urgent_journal = &urgent;
     let p = build_prompt(&c);
     let decide = p.find("\n# To decide\n").expect("the section");
-    let context = p
-        .find("# Standing instructions from the developer")
-        .unwrap();
-    assert!(decide < context, "{p}");
-    let listed = &p[decide..context];
+    let end = decide + 1 + p[decide + 1..].find("\n# ").unwrap();
+    assert!(end < p.find("\n# Git\n").unwrap(), "{p}");
+    let listed = &p[decide..end];
     for line in [
         "[j41] 2 h ago — session s1 (claude) — agent finished; its final message:\n  The pay \
          tests still fail; I stopped here.\n",
@@ -172,34 +170,39 @@ fn every_input_is_listed_with_its_id_before_the_context() {
         1
     );
 
-    // Nothing to decide: said so.
+    // Nothing to decide: no section.
     let empty = Ledger::default();
     let p = build_prompt(&ctx(&empty, &[], &[]));
-    assert!(p.contains("\n# To decide\n(nothing to decide)\n"));
+    assert!(!p.contains("# To decide"), "{p}");
 }
 
 #[test]
-fn empty_sections_say_so_instead_of_disappearing() {
+fn empty_sections_are_left_out_and_an_unread_one_says_so() {
     let ledger = Ledger::default();
     let p = build_prompt(&ctx(&ledger, &[], &[]));
-    for said in [
-        "# Standing instructions from the developer\n(none given)\n",
-        "# Guidance committed to the repository\n(none)\n",
-        "# What you know about this project\n(nothing known yet about how it is built, shipped or \
-         run)\n",
-        "# What you have learned about this developer\n(none yet)\n",
-        "# DOPPEL.md\n(this project has no DOPPEL.md)\n",
-        "# What the developer said to you recently (oldest first, dated)\n(nothing said \
-         recently)\n",
-        "# Ledger (what nobody is handling)\n(empty)\n",
-        "# Sessions working now\n(none)\n",
-        "# Git\n(unavailable)\n",
+    for gone in [
+        "# To decide",
+        "# Standing instructions",
+        "# Guidance committed",
+        "# What you know about this project",
+        "# What you have learned",
+        "# DOPPEL.md",
+        "# What the developer said to you",
+        "# Ledger",
+        "# Sessions working now",
+        "(none",
+        "(nothing",
+        "(empty)",
     ] {
-        assert!(p.contains(said), "{said} in {p}");
+        assert!(!p.contains(gone), "{gone} in {p}");
     }
-    // And the identity says what such a line means.
-    assert!(IDENTITY.contains("An empty section means nobody knows"));
-    // A section with something in it shows it, not the placeholder.
+    // What raum could not read says so.
+    assert!(p.contains("\n# Git\n(unavailable)\n"), "{p}");
+    // One blank line between sections, whichever are left out.
+    assert!(!p.contains("\n\n\n"), "{p}");
+    // And the identity says what a missing section means.
+    assert!(IDENTITY.contains("A missing section means nothing is known there"));
+    // A section with something in it shows it.
     let globals = ["Answer in German".to_string()];
     let thread = [ThreadMessage {
         seq: 3,
@@ -212,8 +215,10 @@ fn empty_sections_say_so_instead_of_disappearing() {
     c.thread = &thread;
     c.playbook = "Check every migration.";
     let p = build_prompt(&c);
-    assert!(!p.contains("(none given)") && !p.contains("(nothing said recently)"));
-    assert!(!p.contains("(this project has no DOPPEL.md)"));
+    assert!(p.contains("# Standing instructions from the developer\n- Answer in German\n"));
+    assert!(p.contains("# What the developer said to you recently"));
+    assert!(p.contains("# DOPPEL.md"));
+    assert!(!p.contains("\n\n\n"), "{p}");
 }
 
 /// The example answers in a look's job, as JSON values.

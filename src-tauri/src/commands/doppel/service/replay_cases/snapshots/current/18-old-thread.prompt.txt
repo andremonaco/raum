@@ -17,31 +17,9 @@ doppel is still reading this project; much below is not known yet.
 - Dependencies: its package managers: not found; how dependencies are kept up: not found
 - Security: how secrets are kept: not found (names only)
 
-
 # To decide
 [j141] 40 min ago — watch `ci` reported:
   CI on release/0.5 failed (run 5710): test export_csv_quotes_fields fails (expected 3 fields, got 4) at src/export.rs:57.
-
-# Standing instructions from the developer
-(none given)
-
-# Guidance committed to the repository
-(none)
-
-# What you know about this project
-(nothing known yet about how it is built, shipped or run)
-
-# Ledger (what nobody is handling)
-(empty)
-
-# What you have learned about this developer
-(none yet)
-
-# DOPPEL.md
-(this project has no DOPPEL.md)
-
-# Sessions working now
-(none)
 
 # Git
 ## worktrees

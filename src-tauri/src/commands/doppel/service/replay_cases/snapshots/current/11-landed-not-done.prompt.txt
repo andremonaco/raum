@@ -17,7 +17,6 @@ doppel is still reading this project; much below is not known yet.
 - Dependencies: its package managers: not found; how dependencies are kept up: not found
 - Security: how secrets are kept: not found (names only)
 
-
 # To decide
 [j91] 1 h ago — session acme-claude-7 (claude) — doppel's own launch prompt (not the developer's words):
   (doppel:ab12cd)
@@ -27,28 +26,11 @@ doppel is still reading this project; much below is not known yet.
   I could not reproduce the failure locally without the provider sandbox, so I left a TODO in src/pay.rs and stopped. charge() is unchanged.
 [c_ab12cd] card "Make the pay tests pass: charge() is still todo!" LANDED: session acme-claude-7 finished
 
-# Standing instructions from the developer
-(none given)
-
-# Guidance committed to the repository
-(none)
-
-# What you know about this project
-(nothing known yet about how it is built, shipped or run)
-
 # Ledger (what nobody is handling)
 - [ab12cd] Make the pay tests pass: charge() is still todo! (LANDED: session acme-claude-7 finished)
   why: tests/pay.rs fails because charge() panics at src/pay.rs:2; nobody picked it up.
   evidence: tests/pay.rs:3; src/pay.rs:2
 
-# What you have learned about this developer
-(none yet)
-
-# DOPPEL.md
-(this project has no DOPPEL.md)
-
-# Sessions working now
-(none)
 # Sessions at rest (finished, errored or idle; nobody is working on their last task)
 - acme-claude-7 [claude] finished its last turn in {{root}}
   task: (doppel:ab12cd) Implement charge() in src/pay.rs against the provider client and make tests/pay.rs pass.
@@ -63,9 +45,6 @@ doppel is still reading this project; much below is not known yet.
 ## recent commits (all branches)
 4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents
 9a0e7d3 5 hours ago  feat: export invoices as CSV
-
-# What the developer said to you recently (oldest first, dated)
-(nothing said recently)
 
 # Your job
 Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.

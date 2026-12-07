@@ -17,36 +17,15 @@ doppel is still reading this project; much below is not known yet.
 - Dependencies: its package managers: not found; how dependencies are kept up: not found
 - Security: how secrets are kept: not found (names only)
 
-
 # To decide
 [j51] 40 min ago — session acme-claude-3 (claude) — developer prompt:
   make webhook delivery log the response status
 [j52] 32 min ago — session acme-claude-3 (claude) — agent finished; its final message:
   Webhook delivery now logs the response status (src/webhook.rs:31). Failed deliveries are still not retried; we could add retries to the webhook client at some point.
 
-# Standing instructions from the developer
-(none given)
-
-# Guidance committed to the repository
-(none)
-
-# What you know about this project
-(nothing known yet about how it is built, shipped or run)
-
-# Ledger (what nobody is handling)
-(empty)
-
 # Reported before, and how it was taken
 - Add retries to the webhook client (turned down)
 
-# What you have learned about this developer
-(none yet)
-
-# DOPPEL.md
-(this project has no DOPPEL.md)
-
-# Sessions working now
-(none)
 # Sessions at rest (finished, errored or idle; nobody is working on their last task)
 - acme-claude-3 [claude] finished its last turn in {{root}}
   task: make webhook delivery log the response status
@@ -61,9 +40,6 @@ doppel is still reading this project; much below is not known yet.
 ## recent commits (all branches)
 4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents
 9a0e7d3 5 hours ago  feat: export invoices as CSV
-
-# What the developer said to you recently (oldest first, dated)
-(nothing said recently)
 
 # Your job
 Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.

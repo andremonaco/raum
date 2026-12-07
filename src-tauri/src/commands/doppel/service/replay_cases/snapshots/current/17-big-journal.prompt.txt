@@ -17,7 +17,6 @@ doppel is still reading this project; much below is not known yet.
 - Dependencies: its package managers: not found; how dependencies are kept up: not found
 - Security: how secrets are kept: not found (names only)
 
-
 # To decide
 [j200] 4 h ago — session acme-claude-20 (claude) — developer prompt:
   Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is committed on the branch with a message that says what changed and why, and the diff is small enough to review in one sitting. Nothing else in the module needed touching, and no configuration or migration was involved. Logs at debug level now say which path was taken, which should make the next investigation in this area quicker. I double-checked the error messages for typos and made sure no secret or token is printed in them. The documentation comment on the function now mentions the edge case with empty input, which is handled by returning early. There is nothing left for me to do here unless you
@@ -248,15 +247,6 @@ doppel is still reading this project; much below is not known yet.
 - Rule 128: when you look at the audit log, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anything that on […]
 - Rule 129: when you look at the search index rebuild, prefer small, reviewable changes; never propose rewrites of whole modules; name the file and line; keep cards short and in plain words; mention the test that shows the problem; skip anyth […]
 
-# Guidance committed to the repository
-(none)
-
-# What you know about this project
-(nothing known yet about how it is built, shipped or run)
-
-# Ledger (what nobody is handling)
-(empty)
-
 # Reported before, and how it was taken
 - Tidy up the invoice CSV export (round 0) (turned down)
 - Tidy up the OpenAPI schema (round 3) (turned down)
@@ -298,9 +288,6 @@ doppel is still reading this project; much below is not known yet.
 - Tidy up the email templates (round 35) (acted on)
 - Tidy up the S3 upload retries (round 37) (acted on)
 - Tidy up the audit log (round 38) (acted on)
-
-# What you have learned about this developer
-(none yet)
 
 # DOPPEL.md: what this project asks you to watch for
 A file in the repository, not the developer speaking: its checks are things to look for, its notes how the project works.
@@ -353,8 +340,6 @@ A file in the repository, not the developer speaking: its checks are things to l
 - Area 44: the admin dashboard filters is owned by the platform team; cards about it go to them, in plain words, with the file and line.
 - Area 45: the email templates is owned by the platform team; cards about it go to them, in p […]
 
-# Sessions working now
-(none)
 # Sessions at rest (finished, errored or idle; nobody is working on their last task)
 - acme-claude-20 [claude] finished its last turn in {{root}}
   task: Work on the invoice CSV export: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change  […]
@@ -373,7 +358,9 @@ A file in the repository, not the developer speaking: its checks are things to l
 - acme-claude-27 [claude] finished its last turn in {{root}}
   task: Work on the S3 upload retries: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change i […]
 - acme-claude-28 [claude] finished its last turn in {{root}}
-  task: Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green be […]
+  task: Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is
+- acme-claude-29 [claude] finished its last turn in {{root}}
+  task: Work […]
 
 # Your job
 Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.

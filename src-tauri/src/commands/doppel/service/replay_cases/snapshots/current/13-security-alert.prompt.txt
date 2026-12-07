@@ -17,31 +17,9 @@ doppel is still reading this project; much below is not known yet.
 - Dependencies: its package managers: not found; how dependencies are kept up: not found
 - Security: how secrets are kept: not found (names only)
 
-
 # To decide
 [j111] 25 min ago — watch `security_alerts` reported:
   Dependabot alert #42 (high): jsonwebtoken 8.3.0 in Cargo.toml (runtime dependency): signature validation can be bypassed (GHSA-h395-gr6q-cpjc); fixed in 9.3.1.
-
-# Standing instructions from the developer
-(none given)
-
-# Guidance committed to the repository
-(none)
-
-# What you know about this project
-(nothing known yet about how it is built, shipped or run)
-
-# Ledger (what nobody is handling)
-(empty)
-
-# What you have learned about this developer
-(none yet)
-
-# DOPPEL.md
-(this project has no DOPPEL.md)
-
-# Sessions working now
-(none)
 
 # Git
 ## worktrees
@@ -53,9 +31,6 @@ doppel is still reading this project; much below is not known yet.
 ## recent commits (all branches)
 4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents
 9a0e7d3 5 hours ago  feat: export invoices as CSV
-
-# What the developer said to you recently (oldest first, dated)
-(nothing said recently)
 
 # Your job
 Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
