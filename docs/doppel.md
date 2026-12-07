@@ -1456,10 +1456,12 @@ keep failing (an expired harness login), the session chatter is eventually
 skipped but watch reports are reported again on the next heartbeat. A look
 waiting for quiet is put off when you send another prompt in that project.
 It may add at most two items and escalate at most one; the ledger holds at
-most `max_open` live items (default 5). Each look decides every new entry: a
-card, already on a card, covered by a session that is working, already
-followed by doppel, done, or nothing to do. A look that leaves one out is not
-used, and the entries are looked at again.
+most `max_open` live items (default 5). A look is shown every new entry with
+an id. The cards it adds name the entries they come from, and its check
+reports name the finished turn; raum reads from these what the look did about
+each entry. An entry no op names needs nothing from doppel: nothing follows
+from it, or a session or a card already has it. A landed card nothing settles
+is shown again at the next look.
 
 raum remembers when you left — the window lost focus, or raum quit while
 you were in it — so coming back can be met with a briefing of what doppel raised, what got handled and how
@@ -2099,8 +2101,8 @@ Changes to the look's prompt are measured with the replay set in
 `src-tauri/src/commands/doppel/service/replay/`: 28 hand-written cases in
 `replay_cases/*.json`, each with what a good answer does. Offline tests check
 that every case renders within the size limit with the job last, every entry
-shown, no planted secret, and a schema that asks for a decision on exactly the
-case's inputs; `replay_pipeline_runs_on_canned_answers` applies and scores the
+shown, no planted secret, and exactly the case's inputs listed under "To
+decide"; `replay_pipeline_runs_on_canned_answers` applies and scores the
 canned answers in `replay_cases/canned/`. The replay keeps three snapshots
 of the rendered text in `replay_cases/snapshots/`. `baseline/` is the prompt
 of 44589c8 and is never rewritten: every case is a look there, and cases 26
@@ -2119,9 +2121,8 @@ times each for `baseline`, `rules` and the current code (`RAUM_DOPPEL_REPLAY_ARM
 `_TRIALS`, `_CASES`, `_JOBS`, `_OUT`, `_DRY=1` for the canned answers), and
 writes `runs.jsonl` and `summary.md` with each arm checked against the
 baseline (missed cards, correct empty looks, invented evidence, obeyed
-injections, repeats, interruptions, reply mistakes, input tokens). An arm that
-asks for decisions is taken as a look takes it (an answer that leaves one out
-is refused and applied nowhere) and also scored for refused answers and for
-decisions made as the case says. It spends
+injections, repeats, interruptions, reply mistakes, input tokens). A look of
+`rules` or the current code is also scored for what its ops did about each
+input, read as code reads it, against what the case says. It spends
 money (about $3 for two arms on two harnesses, about half as much again for
 the third), so only the owner runs it.

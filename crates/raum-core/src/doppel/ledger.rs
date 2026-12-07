@@ -2323,7 +2323,6 @@ mod tests {
         let before = l.clone();
         let ops = DoppelOps {
             reply: None,
-            dispositions: Default::default(),
             ops: vec![DoppelOp {
                 op: "focus".into(),
                 note: Some("Ship the importer".into()),
@@ -2928,7 +2927,6 @@ mod tests {
             ..DoppelOp::default()
         };
         let mut ops = DoppelOps {
-            dispositions: Default::default(),
             reply: None,
             ops: vec![
                 add("real", &["src/real.rs:10", "src/gone.rs:3"]),

@@ -48,24 +48,11 @@ fn op(kind: &str, id: Option<&str>, inputs: &[&str]) -> DoppelOp {
     }
 }
 
-fn answer(decisions: &[(&str, &str)], ops: Vec<DoppelOp>) -> DoppelOps {
+fn answer(ops: Vec<DoppelOp>) -> DoppelOps {
     DoppelOps {
-        dispositions: decisions
-            .iter()
-            .map(|(id, d)| ((*id).to_string(), (*d).to_string()))
-            .collect(),
         ops,
         ..DoppelOps::default()
     }
-}
-
-fn enum_of(schema: &Value, id: &str) -> Vec<String> {
-    schema["properties"]["dispositions"]["properties"][id]["enum"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no enum for {id}: {schema}"))
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect()
 }
 
 fn op_enum(schema: &Value) -> Vec<String> {
@@ -126,35 +113,13 @@ fn unjudged_turns_become_inputs_marked_earlier() {
 }
 
 #[test]
-fn the_schema_requires_every_input_id_with_its_own_values() {
+fn the_schema_asks_for_ops_that_name_only_journal_ids() {
     let journal = vec![turn(41), fact(42, "ci", "ci:main")];
     let ledger = ledger_with(vec![landed("ab12cd")]);
     let inputs = look_inputs(&[], &journal, &[], &ledger);
-    let schema = look_schema(&inputs, false, true);
-    assert_eq!(
-        schema["required"],
-        serde_json::json!(["dispositions", "ops"])
-    );
-    let decisions = &schema["properties"]["dispositions"];
-    assert_eq!(decisions["additionalProperties"], Value::Bool(false));
-    assert_eq!(
-        decisions["required"],
-        serde_json::json!(["j41", "j42", "c_ab12cd"])
-    );
-    assert_eq!(
-        enum_of(&schema, "j41"),
-        [
-            "new_card", "on_card", "covered", "followed", "done", "no_work"
-        ]
-    );
-    assert_eq!(
-        enum_of(&schema, "j42"),
-        ["new_card", "on_card", "covered", "done", "no_work"]
-    );
-    assert_eq!(
-        enum_of(&schema, "c_ab12cd"),
-        ["verified", "not_done", "cannot_tell"]
-    );
+    let schema = look_schema(&inputs, false);
+    assert_eq!(schema["required"], serde_json::json!(["ops"]));
+    assert!(schema["properties"].get("dispositions").is_none());
     // `inputs` names only journal ids; code fills `sources` and `watch`.
     let item = &schema["properties"]["ops"]["items"];
     assert_eq!(
@@ -171,56 +136,58 @@ fn the_schema_requires_every_input_id_with_its_own_values() {
     assert!(!required.contains(&"sources") && !required.contains(&"watch"));
     assert!(item["properties"].get("sources").is_none());
     assert!(schema["properties"].get("reply").is_none());
-
-    // Nothing working: nothing can be covered.
-    let schema = look_schema(&inputs, false, false);
-    assert!(!enum_of(&schema, "j41").contains(&"covered".to_string()));
 }
 
 #[test]
-fn a_followed_entry_allows_only_followed_or_no_work() {
-    let mut inputs = look_inputs(&[], &[fact(42, "ci", "ci:main")], &[], &Ledger::default());
-    inputs[0].followed_by = Some("d0123456789".into());
-    let schema = look_schema(&inputs, false, true);
-    assert_eq!(enum_of(&schema, "j42"), ["followed", "no_work"]);
-    assert!(offers_followed(&inputs));
-    let card = answer(&[("j42", "new_card")], vec![op("add", None, &["j42"])]);
-    assert!(check_dispositions(&inputs, &card, true).is_err());
-    assert!(check_dispositions(&inputs, &answer(&[("j42", "followed")], vec![]), true).is_ok());
-}
-
-#[test]
-fn followed_on_a_finished_turn_needs_a_verify_op_for_it() {
-    let inputs = look_inputs(&[], &[turn(41), turn(43)], &[], &Ledger::default());
-    let bare = answer(&[("j41", "followed"), ("j43", "no_work")], vec![]);
-    let err = check_dispositions(&inputs, &bare, false).unwrap_err();
-    assert!(
-        err.contains("j41 `followed` needs a verify about it"),
-        "{err}"
+fn what_a_look_did_is_read_from_its_ops() {
+    let journal = [turn(41), turn(42), fact(43, "ci", "ci:main"), turn(44)];
+    let ledger = ledger_with(vec![landed("ab12cd"), landed("ef34ab"), landed("0a0b0c")]);
+    let inputs = look_inputs(&[], &journal, &[], &ledger);
+    let ops = answer(vec![
+        op("add", None, &["[j41]"]),
+        // A card counts before a claim about the same turn.
+        op("verify", Some("j41"), &[]),
+        op("verify", Some("42"), &[]),
+        // A watch report is no finished turn.
+        op("verify", Some("j43"), &[]),
+        op("resolve", Some("c_ab12cd"), &[]),
+        op("reopen", Some("ef34ab"), &[]),
+    ]);
+    let did: Vec<(&str, Option<Disposition>)> = inputs
+        .iter()
+        .map(|i| (i.id.as_str(), disposition(&ops, i)))
+        .collect();
+    assert_eq!(
+        did,
+        [
+            ("j41", Some(Disposition::NewCard)),
+            ("j42", Some(Disposition::Followed)),
+            ("j43", None),
+            ("j44", None),
+            ("c_ab12cd", Some(Disposition::Verified)),
+            ("c_ef34ab", Some(Disposition::NotDone)),
+            ("c_0a0b0c", None),
+        ]
     );
-    // About another turn: still not backed.
-    let other = answer(
-        &[("j41", "followed"), ("j43", "no_work")],
-        vec![op("verify", Some("j43"), &[])],
+    // A live duty follows an entry whatever the ops say.
+    let mut followed = inputs[3].clone();
+    followed.followed_by = Some("d1".into());
+    assert_eq!(
+        disposition(&DoppelOps::default(), &followed),
+        Some(Disposition::Followed)
     );
-    assert!(check_dispositions(&inputs, &other, false).is_err());
-    for id in ["j41", "41", "[j41]"] {
-        let ok = answer(
-            &[("j41", "followed"), ("j43", "no_work")],
-            vec![op("verify", Some(id), &[])],
-        );
-        assert_eq!(check_dispositions(&inputs, &ok, false), Ok(()), "{id}");
-    }
-    // A watch report is no finished turn: `followed` is not offered.
-    let inputs = look_inputs(&[], &[fact(50, "ci", "ci:main")], &[], &Ledger::default());
-    assert!(!offers_followed(&inputs));
-    let answer = answer(&[("j50", "followed")], vec![op("verify", Some("j50"), &[])]);
-    assert!(check_dispositions(&inputs, &answer, false).is_err());
+    // Another op on the card, or a resolve of another card, is no verdict.
+    let other = answer(vec![
+        op("claim", Some("ab12cd"), &[]),
+        op("resolve", Some("ffffff"), &[]),
+        op("add", None, &["j99"]),
+    ]);
+    assert!(inputs.iter().all(|i| disposition(&other, i).is_none()));
 }
 
 #[test]
 fn the_schema_without_inputs_is_valid() {
-    let schema = look_schema(&[], true, false);
+    let schema = look_schema(&[], true);
     assert_eq!(schema["required"], serde_json::json!(["ops"]));
     assert!(schema["properties"].get("dispositions").is_none());
     assert_eq!(
@@ -229,23 +196,18 @@ fn the_schema_without_inputs_is_valid() {
     );
     // Only landed cards: still no journal id to list.
     let inputs = look_inputs(&[], &[], &[], &ledger_with(vec![landed("ab12cd")]));
-    let schema = look_schema(&inputs, false, false);
+    let schema = look_schema(&inputs, false);
     assert_eq!(
         schema["properties"]["ops"]["items"]["properties"]["inputs"],
         serde_json::json!({ "type": "null" })
-    );
-    // Code treats a missing map as empty, and an empty answer is complete.
-    assert_eq!(
-        check_dispositions(&[], &DoppelOps::default(), false),
-        Ok(())
     );
 }
 
 #[test]
 fn the_schema_offers_escalate_only_when_allowed_and_never_chat_ops() {
     let inputs = look_inputs(&[], &[turn(1)], &[], &Ledger::default());
-    let without = op_enum(&look_schema(&inputs, false, false));
-    let with = op_enum(&look_schema(&inputs, true, false));
+    let without = op_enum(&look_schema(&inputs, false));
+    let with = op_enum(&look_schema(&inputs, true));
     assert!(!without.contains(&"escalate".to_string()));
     assert!(with.contains(&"escalate".to_string()));
     assert_eq!(without.len() + 1, with.len());
@@ -337,104 +299,9 @@ fn the_schema_stays_inside_strict_mode_limits() {
         inputs.len(),
         MAX_JOURNAL_ENTRIES + MAX_URGENT_JOURNAL_ENTRIES + max_open
     );
-    let (properties, enum_values) = sizes(&look_schema(&inputs, true, true));
+    let (properties, enum_values) = sizes(&look_schema(&inputs, true));
     assert!(properties < 100, "{properties} properties");
     assert!(enum_values < 500, "{enum_values} enum values");
-}
-
-#[test]
-fn check_refuses_an_answer_that_leaves_out_an_id() {
-    let inputs = look_inputs(
-        &[],
-        &[turn(41), turn(42), turn(43)],
-        &[],
-        &Ledger::default(),
-    );
-    let err = check_dispositions(&inputs, &answer(&[("j42", "done")], vec![]), false).unwrap_err();
-    assert!(err.contains("left out decisions for j41, j43"), "{err}");
-    assert!(check_dispositions(&inputs, &DoppelOps::default(), false).is_err());
-}
-
-#[test]
-fn check_refuses_a_value_from_the_other_list() {
-    let ledger = ledger_with(vec![landed("ab12cd")]);
-    let inputs = look_inputs(&[], &[turn(41)], &[], &ledger);
-    let swapped = answer(
-        &[("j41", "verified"), ("c_ab12cd", "no_work")],
-        vec![op("resolve", Some("ab12cd"), &[])],
-    );
-    let err = check_dispositions(&inputs, &swapped, false).unwrap_err();
-    assert!(err.contains("j41 cannot be `verified`"), "{err}");
-    assert!(err.contains("c_ab12cd cannot be `no_work`"), "{err}");
-    let made_up = answer(&[("j41", "maybe"), ("c_ab12cd", "cannot_tell")], vec![]);
-    assert!(check_dispositions(&inputs, &made_up, false).is_err());
-    // Case and spaces do not matter.
-    let loud = answer(&[("j41", " NO_WORK "), ("c_ab12cd", "Cannot_Tell")], vec![]);
-    assert_eq!(check_dispositions(&inputs, &loud, false), Ok(()));
-}
-
-#[test]
-fn check_refuses_new_card_without_an_add() {
-    let inputs = look_inputs(&[], &[turn(41)], &[], &Ledger::default());
-    let alone = answer(&[("j41", "new_card")], vec![]);
-    assert!(check_dispositions(&inputs, &alone, false).is_err());
-    let unlisted = answer(&[("j41", "new_card")], vec![op("add", None, &[])]);
-    assert!(check_dispositions(&inputs, &unlisted, false).is_err());
-    let other = answer(&[("j41", "new_card")], vec![op("add", None, &["j99"])]);
-    assert!(check_dispositions(&inputs, &other, false).is_err());
-    let listed = answer(&[("j41", "new_card")], vec![op("add", None, &["j41"])]);
-    assert_eq!(check_dispositions(&inputs, &listed, false), Ok(()));
-}
-
-#[test]
-fn check_refuses_verified_without_resolve_and_not_done_without_reopen() {
-    let ledger = ledger_with(vec![landed("ab12cd"), landed("ef34ab")]);
-    let inputs = look_inputs(&[], &[], &[], &ledger);
-    let bare = answer(
-        &[("c_ab12cd", "verified"), ("c_ef34ab", "not_done")],
-        vec![],
-    );
-    let err = check_dispositions(&inputs, &bare, false).unwrap_err();
-    assert!(err.contains("c_ab12cd `verified` needs a resolve"), "{err}");
-    assert!(err.contains("c_ef34ab `not_done` needs a reopen"), "{err}");
-    // The wrong op on each card.
-    let crossed = answer(
-        &[("c_ab12cd", "verified"), ("c_ef34ab", "not_done")],
-        vec![
-            op("reopen", Some("ab12cd"), &[]),
-            op("resolve", Some("ef34ab"), &[]),
-        ],
-    );
-    assert!(check_dispositions(&inputs, &crossed, false).is_err());
-    let right = answer(
-        &[("c_ab12cd", "verified"), ("c_ef34ab", "not_done")],
-        vec![
-            op("resolve", Some("c_ab12cd"), &[]),
-            op("reopen", Some("ef34ab"), &[]),
-        ],
-    );
-    assert_eq!(check_dispositions(&inputs, &right, false), Ok(()));
-}
-
-#[test]
-fn check_refuses_covered_when_nothing_is_working() {
-    let inputs = look_inputs(&[], &[turn(41)], &[], &Ledger::default());
-    let covered = answer(&[("j41", "covered")], vec![]);
-    assert!(check_dispositions(&inputs, &covered, false).is_err());
-    assert_eq!(check_dispositions(&inputs, &covered, true), Ok(()));
-}
-
-#[test]
-fn check_ignores_unknown_ids() {
-    let inputs = look_inputs(&[], &[turn(41)], &[], &Ledger::default());
-    let extra = answer(
-        &[("j41", "done"), ("j99", "new_card"), ("c_zzz", "x")],
-        vec![],
-    );
-    assert_eq!(check_dispositions(&inputs, &extra, false), Ok(()));
-    // A bare seq names the entry too.
-    let bare = answer(&[("41", "done")], vec![]);
-    assert_eq!(check_dispositions(&inputs, &bare, false), Ok(()));
 }
 
 #[test]
@@ -448,28 +315,25 @@ fn fill_from_inputs_derives_sources_and_watch_but_not_from_ideas() {
     ];
     let ledger = ledger_with(vec![landed("ab12cd")]);
     let inputs = look_inputs(&[], &journal, &[], &ledger);
-    let mut ops = answer(
-        &[],
-        vec![
-            // Two CI reports: both keys, one watch.
-            DoppelOp {
-                watch: Some("made-up".into()),
-                sources: Some(vec!["made-up:1".into()]),
-                ..op("add", None, &["j41", "[j42]", "j99"])
-            },
-            // An idea: its watch, never its key.
-            op("add", None, &["43"]),
-            // A turn and an alert: no shared watch, the alert's key.
-            op("add", None, &["j44", "j45"]),
-            // Lists nothing it was shown.
-            DoppelOp {
-                watch: Some("ci".into()),
-                ..op("add", None, &["j99"])
-            },
-            op("resolve", Some("c_ab12cd"), &[]),
-            op("claim", Some("ab12cd"), &[]),
-        ],
-    );
+    let mut ops = answer(vec![
+        // Two CI reports: both keys, one watch.
+        DoppelOp {
+            watch: Some("made-up".into()),
+            sources: Some(vec!["made-up:1".into()]),
+            ..op("add", None, &["j41", "[j42]", "j99"])
+        },
+        // An idea: its watch, never its key.
+        op("add", None, &["43"]),
+        // A turn and an alert: no shared watch, the alert's key.
+        op("add", None, &["j44", "j45"]),
+        // Lists nothing it was shown.
+        DoppelOp {
+            watch: Some("ci".into()),
+            ..op("add", None, &["j99"])
+        },
+        op("resolve", Some("c_ab12cd"), &[]),
+        op("claim", Some("ab12cd"), &[]),
+    ]);
     fill_from_inputs(&inputs, &mut ops);
     let o = &ops.ops;
     assert_eq!(
@@ -501,38 +365,46 @@ fn fill_from_inputs_derives_sources_and_watch_but_not_from_ideas() {
 }
 
 #[test]
-fn old_answers_without_dispositions_still_parse() {
+fn answers_with_or_without_decisions_parse() {
     let old: DoppelOps = serde_json::from_str(
         r#"{"reply": null, "ops": [{"op": "add", "title": "t", "why": "w", "kind": "gap",
             "evidence": ["a.rs:1"], "prompt": "p", "id": null, "worktree": null,
             "session": null, "note": null, "mode": null, "watch": "ci", "sources": ["ci:main"]}]}"#,
     )
     .unwrap();
-    assert!(old.dispositions.is_empty());
     assert_eq!(old.ops[0].inputs, None);
-    // And nothing new is written for them.
     let written = serde_json::to_value(&old).unwrap();
-    assert!(written.get("dispositions").is_none());
     assert!(written["ops"][0].get("inputs").is_none());
-    // A v2 answer reads with both.
-    let new: DoppelOps = serde_json::from_str(
+    // An answer to a prompt that still asked for decisions: they are
+    // ignored, its ops are read.
+    let decided: DoppelOps = serde_json::from_str(
         r#"{"dispositions": {"j41": "new_card"}, "ops": [{"op": "add", "inputs": ["j41"]}]}"#,
     )
     .unwrap();
-    assert_eq!(new.dispositions["j41"], "new_card");
-    assert_eq!(new.ops[0].inputs.as_deref(), Some(&["j41".to_string()][..]));
+    assert_eq!(
+        decided.ops[0].inputs.as_deref(),
+        Some(&["j41".to_string()][..])
+    );
+    assert!(
+        serde_json::to_value(&decided)
+            .unwrap()
+            .get("dispositions")
+            .is_none()
+    );
 }
 
 #[test]
-fn only_a_followed_turn_without_a_duty_waits_for_its_claim() {
-    let journal = [turn(41), turn(42), turn(43)];
+fn only_a_turn_followed_on_a_claim_alone_waits_for_it() {
+    let journal = [turn(41), turn(42), turn(43), turn(44)];
     let mut inputs = look_inputs(&[], &journal, &[], &Ledger::default());
     // Plan 60 sets this: a duty already follows the turn.
     inputs[2].followed_by = Some("d1".into());
-    let ops = answer(
-        &[("j41", "followed"), ("42", "done"), ("[j43]", "followed")],
-        Vec::new(),
-    );
-    assert_eq!(decision(&ops, &inputs[1]), Some(Disposition::Done));
+    let ops = answer(vec![
+        op("verify", Some("j41"), &[]),
+        op("verify", Some("[j43]"), &[]),
+        op("verify", Some("j44"), &[]),
+        op("add", None, &["j44"]),
+    ]);
+    // j41 a claim alone; j42 nothing; j43 a duty; j44 a card.
     assert_eq!(followed_on_a_claim(&inputs, &ops), vec![41]);
 }

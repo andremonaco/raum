@@ -36,11 +36,10 @@ use raum_core::doppel::harness::{HARNESSES, ModelTier, harness_for};
 use raum_core::doppel::headless::{SCRUBBED_ENV, describe_exit};
 use raum_core::doppel::knowledge::{ops_commands, output_digest};
 use raum_core::doppel::look::{
-    LookInput, check_dispositions, drop_unoffered, fill_from_inputs, followed_on_a_claim,
-    look_schema,
+    LookInput, drop_unoffered, fill_from_inputs, followed_on_a_claim, look_schema,
 };
 use raum_core::doppel::prompt::{
-    OutsideContext, any_working, build_outside_prompt, look_inputs_of, outside_spec,
+    OutsideContext, build_outside_prompt, look_inputs_of, outside_spec,
 };
 use raum_core::doppel::understanding::study::{
     GapPass, StudyReport, directed_pass, hints_from, next_gap_pass, pass_stages,
@@ -3411,7 +3410,7 @@ impl DoppelService {
         let checked_root = plan.job.spec.reads_repo.then(|| plan.job.spec.cwd.clone());
         let mut verify_ops = Vec::new();
         let mut followed = Vec::new();
-        let result = result.and_then(|out| {
+        let result = result.map(|out| {
             let cfg = {
                 let state: tauri::State<'_, AppHandleState> = app.state();
                 state
@@ -3421,17 +3420,10 @@ impl DoppelService {
                     .and_then(|s| s.read_config().ok())
                     .unwrap_or_default()
             };
-            let taken = take_look_answer(
-                out,
-                &plan.inputs,
-                plan.any_working,
-                &cfg,
-                checked_root.as_deref(),
-                slug,
-            )?;
+            let taken = take_look_answer(out, &plan.inputs, &cfg, checked_root.as_deref(), slug);
             verify_ops = taken.verify_ops;
             followed = taken.followed;
-            Ok(taken.out)
+            taken.out
         });
         let record = RunRecord {
             at_ms: now_ms(),
@@ -4097,7 +4089,6 @@ impl DoppelService {
             outside_from: authority::outside_from(&ledger),
             verify: verifying,
             inputs: request.inputs,
-            any_working: request.any_working,
             fact_keys: shown().filter_map(|e| e.key.clone()).collect(),
             shown_subjects: shown_subjects(&ledger, shown().filter_map(|e| e.key.as_deref())),
             elective: selection.is_some(),
@@ -4826,11 +4817,8 @@ struct RunPlan {
     outside_from: u64,
     /// The finished turns it is shown, for their `verify` claims.
     verify: verify::Verifying,
-    /// What it must decide, as "# To decide" lists it and its schema
-    /// requires it.
+    /// What it is shown under "# To decide", the ids its ops may name.
     inputs: Vec<LookInput>,
-    /// A session of the project works now: an input may be `covered`.
-    any_working: bool,
     /// The look is shown text written outside the project.
     outside_input: bool,
     /// Keys of the watch reports this look is shown.
@@ -4855,15 +4843,14 @@ struct RunPlan {
     source_stages: std::collections::BTreeMap<String, raum_core::doppel::Stage>,
 }
 
-/// What a look is sent besides its system prompt, and what code checks its
-/// answer against: the inputs "# To decide" lists are the ids its schema
-/// requires (plan 20 §3.5), derived once.
+/// What a look is sent besides its system prompt, and what code reads its
+/// answer with: the inputs "# To decide" lists are the ids its schema
+/// allows (plan 20 §3.5), derived once.
 #[derive(Debug)]
 pub(super) struct LookRequest {
     pub(super) prompt: String,
     pub(super) schema: serde_json::Value,
     pub(super) inputs: Vec<LookInput>,
-    pub(super) any_working: bool,
     /// What the prompt's text gives the run (plan 70 §3.2), computed where
     /// it was rendered.
     pub(super) authority: raum_core::doppel::authority::RunAuthority,
@@ -4871,13 +4858,11 @@ pub(super) struct LookRequest {
 
 pub(super) fn look_request(ctx: &ObserverContext<'_>) -> LookRequest {
     let inputs = look_inputs_of(ctx);
-    let working = any_working(ctx.sessions);
     let rendered = build_look(ctx);
     LookRequest {
         prompt: rendered.prompt,
-        schema: look_schema(&inputs, ctx.may_research || ctx.may_fix, working),
+        schema: look_schema(&inputs, ctx.may_research || ctx.may_fix),
         inputs,
-        any_working: working,
         authority: rendered.authority,
     }
 }
@@ -4888,27 +4873,23 @@ struct TakenAnswer {
     out: HeadlessOutput,
     /// Its claims about finished turns, for the duties doppel follows.
     verify_ops: Vec<raum_core::doppel::DoppelOp>,
-    /// Turns it decided `followed` on the strength of those claims alone.
+    /// Turns it follows on the strength of those claims alone.
     followed: Vec<u64>,
 }
 
-/// Take a look's parsed answer (plan 20 §3.5): refused whole when a
-/// decision is missing, not one its input allows, or not backed by its op,
-/// so the failure path holds the journal cursor; otherwise ops it was not
-/// offered are dropped, what code derives
-/// from the decisions is filled in, adds from a watch switched off
-/// everywhere are dropped, the `verify` ops go to the duties instead of the
-/// ledger, and a look that could read the repository (`checked_root`) loses
-/// adds whose file pointers point at nothing.
+/// Take a look's parsed answer (plan 20 §3.5): ops it was not offered are
+/// dropped, what code derives from the inputs they name is filled in, adds
+/// from a watch switched off everywhere are dropped, the `verify` ops go to
+/// the duties instead of the ledger, and a look that could read the
+/// repository (`checked_root`) loses adds whose file pointers point at
+/// nothing.
 fn take_look_answer(
     mut out: HeadlessOutput,
     inputs: &[LookInput],
-    any_working: bool,
     cfg: &raum_core::config::Config,
     checked_root: Option<&Path>,
     slug: &str,
-) -> Result<TakenAnswer, String> {
-    check_dispositions(inputs, &out.ops, any_working)?;
+) -> TakenAnswer {
     drop_unoffered(&mut out.ops);
     fill_from_inputs(inputs, &mut out.ops);
     let followed = followed_on_a_claim(inputs, &out.ops);
@@ -4924,11 +4905,11 @@ fn take_look_answer(
             );
         }
     }
-    Ok(TakenAnswer {
+    TakenAnswer {
         out,
         verify_ops,
         followed,
-    })
+    }
 }
 
 /// `<key>#<digest>` of each fact key a look is shown that the ledger holds:
@@ -7457,7 +7438,6 @@ mod tests {
             ..DoppelOp::default()
         };
         let mut look = DoppelOps {
-            dispositions: Default::default(),
             reply: None,
             ops: vec![add(Some(WATCH_IDEAS)), add(None)],
         };
@@ -8102,9 +8082,7 @@ mod tests {
         let job = triage(&request);
         let (stdout, last) = execute(&job, RUN_TIMEOUT).await.expect("triage run");
         let mut out = HeadlessOutput::parse(kind, &stdout, last.as_deref()).expect("triage output");
-        // It decided every input, and code takes what it decided.
-        check_dispositions(&request.inputs, &out.ops, request.any_working)
-            .expect("every input decided");
+        // Code takes what its ops name.
         fill_from_inputs(&request.inputs, &mut out.ops);
         let report = ledger.apply_ops(&out.ops, LedgerLimits::default(), now_ms());
         eprintln!(

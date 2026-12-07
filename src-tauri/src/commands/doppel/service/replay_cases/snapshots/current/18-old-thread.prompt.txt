@@ -59,14 +59,7 @@ Only the standing instructions above still hold; each line here was said at the 
 - #7 developer, 9 days ago: leave the release branch alone this week, I'm cutting 0.5 from it
 
 # Your job
-Answer with `dispositions` and `ops`. Set every field you do not use to null.
-
-`dispositions` holds one decision for every id under "To decide"; raum refuses an answer that leaves one out. An entry [j…] is:
-- `new_card`: you add a card for it (an `add` whose `inputs` list the id).
-- `on_card`: a live card covers it. `resolve`, `reopen` or `retire` that card if this settles or changes it.
-- `done`: it shows the work finished (a passing check, a merged fix, an agent that verified its own change).
-- `no_work`: nothing follows from it.
-A landed card [c_…] is `verified` (you `resolve` it), `not_done` (you `reopen` it and say what is missing) or `cannot_tell` (raum asks again at the next look).
+Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
 
 | op | what it is for, and what it needs |
 |---|---|
@@ -82,17 +75,14 @@ A card's `kind` is `loose_end` (skipped, unchecked or left for later), `gap` (a 
 
 Two example answers (ids and text invented; op fields left out here are null):
 
-A. Two inputs, nothing to do:
-{"dispositions": {"j7": "done", "j8": "covered"}, "ops": []}
+A. Nothing to do:
+{"ops": []}
 
-B. A loose end and a landed card that is done:
-{"dispositions": {"j12": "new_card", "j13": "on_card", "c_4f2a91": "verified"},
- "ops": [
+B. A loose end, and a landed card whose work is done:
+{"ops": [
   {"op": "add", "title": "Make the refund tests pass again", "kind": "loose_end",
    "why": "The agent stopped with the refund tests failing and no session picked them up.",
    "evidence": ["src/refund.rs:88", "\"refund tests still fail, stopping here\""],
    "prompt": "Run the refund tests, find why they fail since the currency change, fix it.",
    "inputs": ["j12"]},
   {"op": "resolve", "id": "4f2a91", "note": "j13: the migration merged in a1b2c3d and its check passed"}]}
-
-When nothing is listed under "To decide", leave out `dispositions`.

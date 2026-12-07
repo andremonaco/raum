@@ -125,7 +125,7 @@ fn verify_op_in_schema() {
         "A turn whose checks you report this way is `followed`, or `done` when every check \
          passed. |\n"
     ));
-    let schema = crate::doppel::look::look_schema(&[], false, false);
+    let schema = crate::doppel::look::look_schema(&[], false);
     let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
         .as_array()
         .unwrap();

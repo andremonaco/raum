@@ -671,7 +671,7 @@ pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
     // The job is never cut: what is too long loses context from its end
     // instead.
     let mut tail = String::new();
-    job_section(&mut tail, ctx, live, &inputs);
+    job_section(&mut tail, ctx, live);
 
     let mut p = clip_within(&p, MAX_PROMPT_CHARS.saturating_sub(tail.chars().count()));
     p.push_str(&tail);
@@ -1066,8 +1066,9 @@ fn render_sessions(
 
 /// The inputs of the look `ctx` renders, in the order "# To decide" lists
 /// them ([`look::look_inputs`]). The service derives them with this same
-/// function for the look's schema and its checks, so the ids the model is
-/// shown, the ids the schema requires and the ids code checks are one list.
+/// function for the look's schema and for reading its ops, so the ids the
+/// model is shown, the ids the schema allows and the ids code reads are one
+/// list.
 #[must_use]
 pub fn look_inputs_of(ctx: &ObserverContext<'_>) -> Vec<LookInput> {
     look::look_inputs(
@@ -1076,13 +1077,6 @@ pub fn look_inputs_of(ctx: &ObserverContext<'_>) -> Vec<LookInput> {
         ctx.urgent_journal,
         ctx.ledger,
     )
-}
-
-/// Whether a session of the project is working now: only then can an
-/// input be `covered`.
-#[must_use]
-pub fn any_working(sessions: &[ActiveSession]) -> bool {
-    sessions.iter().any(|s| s.covered)
 }
 
 /// "# To decide": every input of the look with its id, how long ago, and
@@ -1165,20 +1159,13 @@ fn ops_table(ctx: &ObserverContext<'_>) -> String {
     p
 }
 
-/// `# Your job`: the decision per input, the ops, what a card holds and two
-/// example answers. Last in the prompt so the model reads it right before
-/// it answers; never cut. What doppel already follows comes right before
-/// it, in the same uncut tail.
-fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize, inputs: &[LookInput]) {
+/// `# Your job`: the ops, what a card holds and two example answers. Last
+/// in the prompt so the model reads it right before it answers; never cut.
+/// What doppel already follows comes right before it, in the same uncut
+/// tail.
+fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize) {
     p.push_str(&followed_lines(ctx));
-    let _ = writeln!(p, "\n{}", block!(LOOK, "job"));
-    if any_working(ctx.sessions) {
-        let _ = writeln!(p, "{}", block!(LOOK, "decide.covered"));
-    }
-    if look::offers_followed(inputs) {
-        let _ = writeln!(p, "{}", block!(LOOK, "decide.followed"));
-    }
-    let _ = write!(p, "{}\n\n{}\n", block!(LOOK, "decide.rest"), ops_table(ctx));
+    let _ = write!(p, "\n{}\n\n{}\n", block!(LOOK, "job"), ops_table(ctx));
     let repo_evidence = if ctx.can_read_repo {
         block!(LOOK, "cards.repo")
     } else {
@@ -2539,9 +2526,10 @@ sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9 was in the log. {}",
         }
         assert!(!p.contains("`reply`"), "{p}");
         // Nor does its schema offer what only the developer's message may do.
-        let ops = crate::doppel::look::look_schema(&[], true, false)["properties"]["ops"]["items"]
-            ["properties"]["op"]["enum"]
-            .clone();
+        let ops =
+            crate::doppel::look::look_schema(&[], true)["properties"]["ops"]["items"]["properties"]
+                ["op"]["enum"]
+                .clone();
         for gone in ["rule", "unrule", "ask"] {
             assert!(!ops.as_array().unwrap().iter().any(|o| o == gone), "{gone}");
         }
@@ -3081,7 +3069,7 @@ unnecessary, stop and say so instead of forcing it."
         let job = p.rfind("\n# Your job\n").expect("the job is kept");
         assert!(p[job..].contains("\n| `verify` | "));
         let last = p.trim_end().lines().last().unwrap();
-        assert!(last.ends_with("leave out `dispositions`."), "{last}");
+        assert!(last.ends_with("and its check passed\"}]}"), "{last}");
     }
 
     fn picked(rung: crate::doppel::Rung, guess: bool) -> Selection {

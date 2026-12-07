@@ -78,8 +78,8 @@ pub(super) struct Verifying {
     /// Kept turns the journal no longer has.
     gone: Vec<u64>,
     ops: Vec<DoppelOp>,
-    /// Turns the answer decided `followed` on the strength of these ops
-    /// alone (`look::followed_on_a_claim`).
+    /// Turns the answer follows on the strength of these ops alone
+    /// (`look::followed_on_a_claim`).
     followed: Vec<u64>,
 }
 
@@ -137,7 +137,7 @@ impl Verifying {
         self
     }
 
-    /// The turns its answer decided `followed` on a claim alone.
+    /// The turns its answer follows on a claim alone.
     pub(super) fn with_followed(mut self, seqs: Vec<u64>) -> Self {
         self.followed = seqs;
         self
@@ -145,7 +145,7 @@ impl Verifying {
 
     /// The run answered: open or settle a duty for each claim that holds,
     /// then forget the turns it was shown (and those the journal no longer
-    /// has). A turn decided `followed` whose claims all failed to hold or be
+    /// has). A turn followed on claims that all failed to hold or be
     /// written is not judged: it is kept, and the next look is shown it
     /// again (plan 20 §3.5). Called inside the look's ledger mutation,
     /// before its other ops.
@@ -182,7 +182,7 @@ impl Verifying {
             info!(
                 project = slug,
                 turns = ?pending,
-                "doppel: turns decided followed without an applied claim kept for the next look"
+                "doppel: turns followed without an applied claim kept for the next look"
             );
         }
         applied
