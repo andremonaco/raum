@@ -370,7 +370,6 @@ pub struct EntryView {
     pub origin: Origin,
     /// Code or the developer can stand behind it ([`Entry::confirmed`]).
     pub verified: bool,
-    pub stale: bool,
 }
 
 /// One sight of [`StageView`].
@@ -462,7 +461,6 @@ fn entry_view(e: &Entry, now: u64, offset_min: i32) -> EntryView {
             .collect(),
         origin: e.origin,
         verified: e.confirmed(),
-        stale: e.stale,
     }
 }
 

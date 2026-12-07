@@ -836,17 +836,6 @@ pub fn listing_without_git(root: &Path) -> String {
 /// The blob id of a file listed without git.
 pub const NO_BLOB: &str = "-";
 
-/// A file's lines now, as the survey keeps them (redacted, values blanked,
-/// one per line of the file): what the freshness check looks for a moved
-/// quote in. `None` for a file that cannot or must not be read.
-pub fn current_lines(root: &Path, rel: &str) -> Option<Vec<String>> {
-    if is_secret_path(Path::new(rel)) {
-        return None;
-    }
-    let bytes = read_project_file(root, Path::new(rel))?;
-    clean_lines(rel, &String::from_utf8_lossy(&bytes))
-}
-
 /// `  41| name: 'web-ai'` lines, `…` between windows, within `max_chars`.
 pub fn excerpt(m: &Material, max_chars: usize) -> String {
     let mut out = String::new();

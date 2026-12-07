@@ -57,9 +57,9 @@ pub const MAX_ENTRIES: usize = 160;
 pub const MAX_PER_SLOT: usize = 4;
 /// The longest an entry's sentence may be.
 pub const MAX_ENTRY_CHARS: usize = 240;
-/// An entry seen only in chats this old is no longer trusted.
-pub const CHAT_CITE_STALE_MS: u64 = 120 * DAY_MS;
-/// How often code checks whether cited files changed.
+/// An entry only chats say goes when the newest of them is this old.
+pub const CHAT_ONLY_KEPT_MS: u64 = 120 * DAY_MS;
+/// How often code checks whether the material of a stage changed.
 pub const FRESHNESS_EVERY_MS: u64 = DAY_MS;
 /// Later check questions come at most this often.
 pub const UPDATE_QUESTION_GAP_MS: u64 = 7 * DAY_MS;
@@ -652,10 +652,8 @@ pub struct Entry {
     pub part: Option<Part>,
     pub origin: Origin,
     pub at_ms: u64,
-    /// Last confirmed by a pass or the freshness check.
+    /// Last written by a pass.
     pub seen_ms: u64,
-    /// A cited line changed and was not found again.
-    pub stale: bool,
 }
 
 impl Entry {
@@ -664,21 +662,20 @@ impl Entry {
         format!("{}.{}", self.stage.key(), self.slot)
     }
 
-    /// Code or the developer can stand behind it: not stale, not from an
-    /// unknown or outside source, and cited in a file or a message (or said
-    /// by code or the developer).
+    /// Code or the developer can stand behind it: not from an unknown or
+    /// outside source, and cited in a file or a message (or said by code or
+    /// the developer).
     pub fn confirmed(&self) -> bool {
-        !self.stale
-            && self.origin.vouched()
+        self.origin.vouched()
             && (self.cites.iter().any(Cite::is_firm)
                 || self.origin == Origin::ObservedByCode
                 || self.origin.is_developers())
     }
 
-    /// Its part's name and scope come from a file, a lookup or the owner,
-    /// and it is not stale. A part named only in a chat is not.
+    /// Its part's name and scope come from a file, a lookup or the owner.
+    /// A part named only in a chat is not.
     pub fn part_verified(&self) -> bool {
-        self.part.is_some() && !self.stale && self.cites.iter().any(Cite::is_firm)
+        self.part.is_some() && self.cites.iter().any(Cite::is_firm)
     }
 }
 
@@ -762,7 +759,7 @@ pub struct Understanding {
     pub unknown: Vec<Unknown>,
     /// Stage key → digest of its material.
     pub material: BTreeMap<String, String>,
-    /// Last freshness check.
+    /// Last daily check.
     pub fresh_at_ms: u64,
     pub round: StudyRound,
     pub overview: Overview,
@@ -777,7 +774,7 @@ pub struct Understanding {
     pub last_gap_question_ms: u64,
     /// Entry id → what the developer called wrong.
     pub rejected: BTreeMap<String, Rejected>,
-    /// Stages the last freshness check wants studied again
+    /// Stages the daily check wants studied again
     /// ([`study::Freshen::restudy`]); cleared by the study that does.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub restudy: BTreeSet<LifeStage>,
@@ -1024,9 +1021,6 @@ impl Understanding {
         }
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == p.id) {
             e.seen_ms = now;
-            if p.cites.iter().any(|c| matches!(c, Cite::File { .. })) || origin.is_developers() {
-                e.stale = false;
-            }
             for cite in p.cites {
                 if !e.cites.contains(&cite) {
                     e.cites.push(cite);
@@ -1078,7 +1072,6 @@ impl Understanding {
             origin,
             at_ms: now,
             seen_ms: now,
-            stale: false,
         });
         Ok(p.id)
     }

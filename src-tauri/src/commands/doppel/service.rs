@@ -44,7 +44,7 @@ use raum_core::doppel::prompt::{
 };
 use raum_core::doppel::understanding::study::{FilesPass, PassScope, StudyReport};
 use raum_core::doppel::understanding::survey::{
-    self as survey, NO_BLOB, Survey, current_lines, listing_without_git,
+    self as survey, NO_BLOB, Survey, listing_without_git,
 };
 use raum_core::doppel::understanding::{LifeStage, StageSight, listed};
 use raum_core::doppel::{
@@ -2096,9 +2096,9 @@ impl DoppelService {
             .ok()
             .and_then(|m| m.get(slug).copied())
             .is_some_and(|t| t.elapsed() < STUDY_RETRY);
-        // Keep the model current: once a day code compares what it cites
-        // with the files as they are (no model). Stages that changed are
-        // studied again, at most once a day.
+        // Keep the model current: once a day code compares each stage's
+        // material with what the last files pass read (no model). Stages
+        // that changed are studied again, at most once a day.
         if scheduled
             && !self.hydration_claimed(slug)
             && before.understanding.freshness_due(now_ms())
@@ -2844,33 +2844,15 @@ impl DoppelService {
         Ok(())
     }
 
-    /// The daily freshness check (plan 25 §3.8), code only: cites move with
-    /// their quote or go stale, entries whose files are gone go, and the
-    /// stages whose material changed are marked to study again. Outside
-    /// git there is nothing to compare; it waits a day.
+    /// The daily check (review 3 F2), code only: the stages whose material
+    /// changed are marked to study again, and entries only old chats say
+    /// go. Outside git there is no material to compare.
     async fn check_freshness(&self, slug: &str, root: &Path) {
         let (svc, owned, root) = (self.clone(), slug.to_string(), root.to_path_buf());
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            let Some(survey) = freshness_survey(&root) else {
-                svc.mutate(&owned, |ledger, now| {
-                    ledger.understanding.fresh_at_ms = now;
-                    true
-                });
-                return;
-            };
-            // Read what must be read before taking the ledger.
-            let lines: BTreeMap<String, Vec<String>> = svc
-                .ledger(&owned)
-                .understanding
-                .cited_and_changed(&survey)
-                .into_iter()
-                .filter_map(|rel| current_lines(&root, &rel).map(|l| (rel, l)))
-                .collect();
+            let survey = freshness_survey(&root);
             svc.mutate(&owned, |ledger, now| {
-                let fresh =
-                    ledger
-                        .understanding
-                        .freshen(&survey, |rel| lines.get(rel).cloned(), now);
+                let fresh = ledger.understanding.freshen(survey.as_ref(), now);
                 debug!(project = %owned, ?fresh, "doppel: freshness checked");
                 ledger.understanding.restudy.extend(fresh.restudy);
                 true

@@ -973,7 +973,6 @@ export interface DoppelEntryView {
   origin: DoppelKnowledgeOrigin;
   /** Code or the developer can stand behind it. */
   verified: boolean;
-  stale: boolean;
 }
 
 /** Something doppel looks at for a stage, and whether it can. */

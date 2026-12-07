@@ -230,13 +230,6 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
         Origin::ModelFromOutsideText,
         vec![file_cite(4)],
     );
-    let stale = model_part(&mut l, "fly", "stale-one", &[]);
-    l.understanding
-        .entries
-        .iter_mut()
-        .find(|e| e.id == stale)
-        .unwrap()
-        .stale = true;
     assert!(wanted_checks(&l).is_empty());
     assert_eq!(open_check_question(&mut l, false, NOW), None);
     // From the developer's own words it may.
@@ -250,7 +243,7 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
     );
     let wanted = wanted_checks(&l);
     // Its status check, and counting its errors (plan 60 P6.10); none for
-    // the three parts above.
+    // the two parts above.
     assert_eq!(wanted.len(), 2);
     assert!(wanted.iter().all(|w| w.part == id));
     assert_eq!(wanted[0].command, "fly status -a shop-web");

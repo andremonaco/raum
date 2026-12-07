@@ -70,12 +70,10 @@ fn note_refused(refusal: Refusal, slot: &str) -> String {
     }
 }
 
-/// An entry as Undo compares it: without what the freshness check changes
-/// on its own.
+/// An entry as Undo compares it: without when a pass last wrote it.
 fn settled(entry: &Entry) -> Entry {
     Entry {
         seen_ms: 0,
-        stale: false,
         ..entry.clone()
     }
 }

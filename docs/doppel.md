@@ -861,13 +861,15 @@ a note takes it out again, and only while it is still as you left it. A
 message never allows a check: a part you name gets checks only through the
 next question, answered with a click.
 
-**Staying current.** Once a day code compares the files the notes cite with
-what is there now. A quote that moved is followed (within 20 lines), one
-that is gone marks its note stale, and a note whose files are all gone is
-removed. Your own notes are never changed by code. An area whose files
-changed (a new workflow, a new manifest) is studied again: the files run
-reads that area's files and answers its questions again, at most once a
-day. When nothing changed, no model runs.
+**Staying current.** Once a day code compares each area's files with the
+ones the last study read. An area whose files changed (a new workflow, a
+new manifest, an edited README) is studied again, at most once a day: the
+files run reads that area's files and answers its questions again, and
+raum checks every note that cites a changed file against the new lines. A
+note whose words are no longer there, or whose file is gone, is removed,
+unless the run writes it again. A note that only chats back is removed
+when the newest of them is 120 days old. Your own notes are never changed
+by code. When nothing changed, no model runs.
 
 **raum reads; the model only sees what raum hands it.** raum does all the
 reading itself, skips credential files, and redacts every text before it

@@ -687,7 +687,6 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
             cites: ["fly.toml:1"],
             origin: "model_from_project",
             verified: true,
-            stale: false,
           },
           {
             id: "e2",
@@ -698,7 +697,6 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
             cites: ["a Codex chat on 3 Dec"],
             origin: "model_from_project",
             verified: false,
-            stale: false,
           },
         ],
         now: ["last deployed to `production` on 1 Dec"],
@@ -727,7 +725,6 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
             cites: ["README.md:9"],
             origin: "model_from_project",
             verified: true,
-            stale: true,
           },
         ],
         now: [],
@@ -768,7 +765,7 @@ describe("<DoppelProjectKnowledge> how doppel understands the project", () => {
       "Not found yet: which environments there are",
     );
     expect(within(release!).getByTestId("doppel-understanding-entry").textContent).toBe(
-      "how it is released: none here, it is deployed from main, not released (README.md:9) (the file changed since)",
+      "how it is released: none here, it is deployed from main, not released (README.md:9)",
     );
     // Read-only: nothing to switch or click.
     expect(within(panel).queryAllByRole("switch")).toEqual([]);

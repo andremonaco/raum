@@ -10,9 +10,10 @@
 //!   shown; `know` (chats only, recent work) and fact `forget` go to
 //!   [`Ledger::apply_ops`]. What code refuses is said in
 //!   [`StudyReport::reasons`], for the follow-up pass or the log.
-//! - [`Understanding::freshen`]: the daily check by code that moves cites
-//!   whose lines moved, marks stale what changed and says which stages to
-//!   study again.
+//! - [`Understanding::freshen`]: the daily check by code: which stages'
+//!   material changed (those are studied again), and which entries only old
+//!   chats say. After a files pass, `reverify` checks the cites into files
+//!   that changed against what the pass was shown (review 3 F2).
 //! - [`Ledger::retire_model_topics`]: at the overview, the facts the model
 //!   now holds leave the knowledge (the developer's become entries).
 
@@ -21,9 +22,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::survey::{Material, Shown, Survey, parse_cite, verify, verify_value};
+use super::survey::{Material, RawCite, Shown, Survey, parse_cite, verify, verify_value};
 use super::{
-    CHAT_CITE_STALE_MS, Cite, EntryDraft, FRESHNESS_EVERY_MS, LifeStage, Part, ScopeFrom,
+    CHAT_ONLY_KEPT_MS, Cite, Entry, EntryDraft, FRESHNESS_EVERY_MS, LifeStage, Part, ScopeFrom,
     ScopeValue, Slot, Understanding, find_provider, parse_slot, scope_value_ok,
 };
 use crate::doppel::hydrate::HydrationPhase;
@@ -33,8 +34,6 @@ use crate::doppel::model::{DoppelOp, DoppelOps, Ledger, Refusal};
 use crate::doppel::origin::Origin;
 use crate::doppel::situation::clip;
 
-/// How far a quote may have moved in a changed file and still count.
-pub const QUOTE_MOVE_LINES: u32 = 20;
 /// Reasons for refused entries handed to the follow-up pass.
 pub const MAX_REASONS: usize = 12;
 /// The longest reason.
@@ -120,6 +119,9 @@ pub struct StudyReport {
     pub reasons: Vec<String>,
     /// Entries taken out.
     pub forgotten: Vec<String>,
+    /// Entries that went because none of their cites checked out again in
+    /// the files that changed.
+    pub dropped: Vec<String>,
     /// What the `know` and fact `forget` ops did.
     pub facts: ApplyReport,
 }
@@ -129,6 +131,7 @@ impl StudyReport {
         !self.entries.is_empty()
             || !self.unknown.is_empty()
             || !self.forgotten.is_empty()
+            || !self.dropped.is_empty()
             || self.facts.changed()
     }
 
@@ -396,18 +399,14 @@ fn study_part(
     })
 }
 
-/// What the daily freshness check found.
+/// What the daily check found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Freshen {
-    /// Stages to study again: their material changed, or an entry went
-    /// stale.
+    /// Stages to study again: their material changed.
     pub restudy: BTreeSet<LifeStage>,
-    /// Cites moved to where their quote is now.
-    pub moved: usize,
-    /// Entries that went stale.
-    pub stale: Vec<String>,
-    /// Entries removed because no cite was left.
-    pub removed: Vec<String>,
+    /// Entries that went: only chats said them, the newest older than
+    /// [`CHAT_ONLY_KEPT_MS`].
+    pub expired: Vec<String>,
 }
 
 impl Understanding {
@@ -419,32 +418,14 @@ impl Understanding {
         }
     }
 
-    /// The daily freshness check is due: the model was studied, and the
-    /// last check is [`FRESHNESS_EVERY_MS`] old.
+    /// The daily check is due: the model was studied, and the last check is
+    /// [`FRESHNESS_EVERY_MS`] old.
     pub fn freshness_due(&self, now: u64) -> bool {
         !self.material.is_empty() && now.saturating_sub(self.fresh_at_ms) >= FRESHNESS_EVERY_MS
     }
 
-    /// The files whose cites the freshness check must read again: cited by
-    /// a model entry, and their blob changed.
-    pub fn cited_and_changed(&self, survey: &Survey) -> BTreeSet<String> {
-        self.entries
-            .iter()
-            .filter(|e| !e.origin.is_developers())
-            .flat_map(|e| &e.cites)
-            .filter_map(|c| match c {
-                Cite::File { path, blob, .. }
-                    if survey.blobs.get(path).is_some_and(|now| now != blob) =>
-                {
-                    Some(path.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// A pass was shown the material of `stages`: remember its digests,
-    /// what the freshness check compares against.
+    /// what the daily check compares against.
     pub fn record_material(&mut self, survey: &Survey, stages: &[LifeStage]) {
         for stage in stages {
             let digest = survey.digests.get(stage).cloned().unwrap_or_default();
@@ -452,93 +433,22 @@ impl Understanding {
         }
     }
 
-    /// The freshness check (plan 25 §3.8), code only. `lines_of` reads a
-    /// file's current lines as the survey shows them (redacted, values
-    /// blanked). Never touches the developer's entries.
-    pub fn freshen(
-        &mut self,
-        survey: &Survey,
-        lines_of: impl Fn(&str) -> Option<Vec<String>>,
-        now: u64,
-    ) -> Freshen {
+    /// The daily check (review 3 F2), code only. The stages whose material
+    /// changed since a files pass read it are to be studied again; that
+    /// pass checks the cites into what changed (`reverify`). An entry that
+    /// only chats say, the newest older than [`CHAT_ONLY_KEPT_MS`], goes.
+    /// `survey` is `None` where there is nothing to compare (outside git).
+    /// Never touches the developer's entries.
+    pub fn freshen(&mut self, survey: Option<&Survey>, now: u64) -> Freshen {
         let mut out = Freshen::default();
-        for entry in &mut self.entries {
-            if entry.origin.is_developers() {
-                continue;
+        self.entries.retain(|e| {
+            let keep = e.origin.is_developers() || !said_only_in_old_chats(e, now);
+            if !keep {
+                out.expired.push(e.id.clone());
             }
-            let mut lost = false;
-            let mut kept = Vec::with_capacity(entry.cites.len());
-            for cite in std::mem::take(&mut entry.cites) {
-                let Cite::File {
-                    path,
-                    line,
-                    quote,
-                    blob,
-                } = cite
-                else {
-                    kept.push(cite);
-                    continue;
-                };
-                // A file that is gone takes its cite with it.
-                let Some(now_blob) = survey.blobs.get(&path) else {
-                    continue;
-                };
-                if *now_blob == blob || blob.is_empty() {
-                    kept.push(Cite::File {
-                        path,
-                        line,
-                        quote,
-                        blob: now_blob.clone(),
-                    });
-                    continue;
-                }
-                match lines_of(&path).and_then(|lines| find_quote(&lines, &quote, line)) {
-                    Some(at) => {
-                        out.moved += usize::from(at != line);
-                        kept.push(Cite::File {
-                            path,
-                            line: at,
-                            quote,
-                            blob: now_blob.clone(),
-                        });
-                    }
-                    None => {
-                        lost = true;
-                        kept.push(Cite::File {
-                            path,
-                            line,
-                            quote,
-                            blob,
-                        });
-                    }
-                }
-            }
-            entry.cites = kept;
-            let newest_chat = entry
-                .cites
-                .iter()
-                .filter_map(|c| match c {
-                    Cite::Chat { at_ms, .. } => Some(*at_ms),
-                    _ => None,
-                })
-                .max();
-            let chats_old = !entry.cites.iter().any(Cite::is_firm)
-                && newest_chat.is_some_and(|at| now.saturating_sub(at) > CHAT_CITE_STALE_MS);
-            if (lost || chats_old) && !entry.stale {
-                entry.stale = true;
-                out.stale.push(entry.id.clone());
-                out.restudy.insert(entry.stage);
-            }
-        }
-        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.entries)
-            .into_iter()
-            .partition(|e| !e.origin.is_developers() && e.cites.is_empty());
-        self.entries = left;
-        for e in gone {
-            out.restudy.insert(e.stage);
-            out.removed.push(e.id);
-        }
-        if !self.material.is_empty() {
+            keep
+        });
+        if let Some(survey) = survey.filter(|_| !self.material.is_empty()) {
             for stage in LifeStage::ALL {
                 let now_digest = survey.digests.get(&stage).map_or("", String::as_str);
                 let then = self.material.get(stage.key()).map_or("", String::as_str);
@@ -550,27 +460,73 @@ impl Understanding {
         self.fresh_at_ms = now;
         out
     }
+
+    /// After a files pass (review 3 F2): each file cite of an entry code or
+    /// a model wrote is checked again where its file changed since. A cite
+    /// into a file that is gone goes; one into a file this pass was shown
+    /// must still find its quote there ([`verify`]), else it goes. A cite
+    /// into a changed file the pass was not shown waits for a pass that is.
+    /// An entry with no cite left goes: the pass did not write it again.
+    /// Returns the ids of the entries that went.
+    fn reverify(&mut self, shown: &Shown, survey: &Survey) -> Vec<String> {
+        let mut gone = Vec::new();
+        self.entries.retain_mut(|entry| {
+            if entry.origin.is_developers() {
+                return true;
+            }
+            let mut kept: Vec<Cite> = Vec::with_capacity(entry.cites.len());
+            for cite in std::mem::take(&mut entry.cites) {
+                let checked = match &cite {
+                    Cite::File {
+                        path,
+                        line,
+                        quote,
+                        blob,
+                    } => match shown.blobs.get(path).or_else(|| survey.blobs.get(path)) {
+                        None => None,
+                        Some(now)
+                            if now == blob
+                                || blob.is_empty()
+                                || !shown.files.contains_key(path) =>
+                        {
+                            Some(cite)
+                        }
+                        Some(_) => verify(
+                            &RawCite::File {
+                                path: path.clone(),
+                                line: *line,
+                                quote: quote.clone(),
+                            },
+                            shown,
+                        ),
+                    },
+                    _ => Some(cite),
+                };
+                if let Some(c) = checked.filter(|c| !kept.contains(c)) {
+                    kept.push(c);
+                }
+            }
+            entry.cites = kept;
+            if entry.cites.is_empty() {
+                gone.push(entry.id.clone());
+                return false;
+            }
+            true
+        });
+        gone
+    }
 }
 
-/// The line within [`QUOTE_MOVE_LINES`] of `line` that holds `quote`
-/// (whitespace-normalised), the nearest first.
-fn find_quote(lines: &[String], quote: &str, line: u32) -> Option<u32> {
-    let quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
-    if quote.is_empty() {
-        return None;
-    }
-    let from = line.saturating_sub(QUOTE_MOVE_LINES).max(1);
-    let to = line.saturating_add(QUOTE_MOVE_LINES);
-    (from..=to)
-        .filter(|n| {
-            lines.get(*n as usize - 1).is_some_and(|l| {
-                l.split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .contains(&quote)
-            })
-        })
-        .min_by_key(|n| n.abs_diff(line))
+/// Only chats say it, and the newest of them is older than
+/// [`CHAT_ONLY_KEPT_MS`].
+fn said_only_in_old_chats(e: &Entry, now: u64) -> bool {
+    let mut chats = e.cites.iter().map(|c| match c {
+        Cite::Chat { at_ms, .. } => Some(*at_ms),
+        _ => None,
+    });
+    let newest = chats.clone().flatten().max();
+    chats.all(|c| c.is_some())
+        && newest.is_some_and(|at| now.saturating_sub(at) > CHAT_ONLY_KEPT_MS)
 }
 
 /// The slot a fact of a model topic belongs in, for the developer's own
@@ -590,10 +546,11 @@ fn slot_of_topic(topic: &str) -> Option<&'static Slot> {
 
 impl Ledger {
     /// Fold one study pass's answer in (plan 25 §3.7): its ops as
-    /// [`apply_study_ops`] takes them, and the material of the pass's
-    /// stages as seen when it was shown files. The first files pass answers
-    /// the checklist of its stages again, so what was unknown about them
-    /// before is forgotten first.
+    /// [`apply_study_ops`] takes them, then on a files pass the cites into
+    /// files that changed are checked again (`reverify`), and the
+    /// material of the pass's stages is remembered as seen. The first files
+    /// pass answers the checklist of its stages again, so what was unknown
+    /// about them before is forgotten first.
     pub fn fold_study_pass(
         &mut self,
         scope: PassScope<'_>,
@@ -607,8 +564,9 @@ impl Ledger {
                 .unknown
                 .retain(|u| !scope.stages.contains(&u.stage));
         }
-        let report = apply_study_ops(self, ops, shown, scope, Origin::ModelFromProject, now);
+        let mut report = apply_study_ops(self, ops, shown, scope, Origin::ModelFromProject, now);
         if !shown.files.is_empty() {
+            report.dropped = self.understanding.reverify(shown, survey);
             self.understanding.record_material(survey, scope.stages);
         }
         report

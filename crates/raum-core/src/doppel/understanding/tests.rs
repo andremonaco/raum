@@ -437,23 +437,6 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
         .note_from_owner("observe.monitoring", "Sentry project web", Some(said), 9, 2)
         .unwrap();
     let from_owner = change.target;
-    let stale = model
-        .add(
-            with_part(
-                "deploy.registry",
-                part("ghcr", "raum"),
-                vec![file("ci.yml", 4)],
-            ),
-            MODEL,
-            1,
-        )
-        .unwrap();
-    model
-        .entries
-        .iter_mut()
-        .find(|e| e.id == stale)
-        .unwrap()
-        .stale = true;
 
     let verified = |id: &str| {
         model
@@ -465,7 +448,6 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
     assert_eq!(verified(&from_file), Some(true));
     assert_eq!(verified(&from_chat), Some(false));
     assert_eq!(verified(&from_owner), Some(true));
-    assert_eq!(verified(&stale), Some(false));
     let refs = model.parts();
     let fly = refs.iter().find(|p| p.id == from_file).unwrap();
     assert_eq!(

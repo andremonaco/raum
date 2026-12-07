@@ -534,100 +534,161 @@ fn with_blobs(blobs: &[(&str, &str)]) -> Survey {
     }
 }
 
-#[test]
-fn freshness_moves_a_line_when_the_quote_moved() {
+fn entry_saying(slot: &str, text: &str, cites: Vec<Cite>, origin: Origin) -> Entry {
     let mut model = Understanding::default();
-    model.entries.push(entry_citing(
-        "fly.toml",
-        1,
-        "app = \"shop-web\"",
-        "b1",
-        MODEL,
-    ));
-    let moved_down = |path: &str| {
-        (path == "fly.toml").then(|| {
-            vec![
-                "# the web app".to_string(),
-                String::new(),
-                "kill_signal = \"SIGINT\"".to_string(),
-                String::new(),
-                "app =   \"shop-web\"".to_string(),
-            ]
-        })
-    };
-    let f = model.freshen(&with_blobs(&[("fly.toml", "b2")]), moved_down, NOW);
-    assert_eq!(f.moved, 1);
-    assert!(f.stale.is_empty() && f.restudy.is_empty() && f.removed.is_empty());
-    let e = &model.entries[0];
-    assert!(!e.stale);
-    assert_eq!(
-        e.cites,
-        [Cite::File {
-            path: "fly.toml".into(),
-            line: 5,
-            quote: "app = \"shop-web\"".into(),
-            blob: "b2".into(),
-        }]
-    );
-    assert_eq!(model.fresh_at_ms, NOW);
+    let id = model
+        .add(
+            EntryDraft {
+                slot: parse_slot(slot).unwrap(),
+                text: text.into(),
+                absent: false,
+                cites,
+                part: None,
+            },
+            origin,
+            NOW - 30 * DAY,
+        )
+        .unwrap();
+    model.entries.into_iter().find(|e| e.id == id).unwrap()
 }
 
 #[test]
-fn freshness_marks_stale_when_the_quote_is_gone() {
-    let mut model = Understanding::default();
-    model.entries.push(entry_citing(
-        "fly.toml",
-        1,
-        "app = \"shop-web\"",
-        "b1",
-        MODEL,
-    ));
-    let gone = entry_citing("render.yaml", 3, "name: shop", "b9", MODEL);
-    let gone_id = gone.id.clone();
-    model.entries.push(gone);
+fn a_files_pass_checks_the_cites_into_changed_files_again() {
+    let mut ledger = Ledger::default();
+    let model = &mut ledger.understanding;
+    // Its line moved by two: found again where it is now.
+    let app = entry_citing("fly.toml", 1, "app = \"shop-web\"", "b1", MODEL);
+    // Its line is gone from the file.
+    let mut region = entry_citing("fly.toml", 2, "primary_region = \"ams\"", "b1", MODEL);
+    region.id = "uregion".into();
+    region.slot = "environments".into();
+    // Its file is gone.
+    let mut render = entry_citing("render.yaml", 3, "name: shop", "b9", MODEL);
+    render.id = "urender".into();
+    // Its file changed, but this pass was not shown it.
+    let mut readme = entry_citing("README.md", 4, "deployed to Fly", "b1", MODEL);
+    readme.id = "ureadme".into();
+    // The developer's: never touched by code.
     let mut developers = entry_citing(
         "fly.toml",
-        1,
-        "app = \"shop-web\"",
+        2,
+        "primary_region = \"ams\"",
         "b1",
         Origin::DeveloperTyped,
     );
     developers.id = "udev001".into();
-    developers.slot = "environments".into();
-    model.entries.push(developers);
-    let rewritten = |_: &str| Some(vec!["app = \"shop-api\"".to_string()]);
-    let f = model.freshen(&with_blobs(&[("fly.toml", "b2")]), rewritten, NOW);
-    // The fly entry is stale; the one whose file is gone is removed; the
-    // developer's is never touched by code.
-    assert_eq!(f.stale.len(), 1);
-    assert_eq!(f.removed, [gone_id]);
-    assert_eq!(f.restudy, BTreeSet::from([LifeStage::Deploy]));
-    assert!(model.entries.iter().any(|e| e.stale && e.origin == MODEL));
-    let dev = model.entries.iter().find(|e| e.id == "udev001").unwrap();
-    assert!(!dev.stale);
-    assert!(matches!(&dev.cites[0], Cite::File { blob, .. } if blob == "b1"));
+    developers.slot = "rollout".into();
+    let app_id = app.id.clone();
+    model.entries = vec![app, region, render, readme, developers];
 
-    // Only old chats say so: stale too.
-    let mut chatty = Understanding::default();
-    chatty
-        .add(
-            EntryDraft {
-                slot: parse_slot("observe.monitoring").unwrap(),
-                text: "Errors go to Sentry".into(),
-                absent: false,
-                cites: vec![Cite::Chat {
-                    harness: "Codex".into(),
-                    at_ms: NOW - CHAT_CITE_STALE_MS - DAY,
-                }],
-                part: None,
+    let mut seen = Shown::default();
+    seen.files.insert(
+        "fly.toml".into(),
+        lines(&[
+            (1, "# the web app"),
+            (2, "kill_signal = \"SIGINT\""),
+            (3, "app = \"shop-web\""),
+            (4, "primary_region = \"fra\""),
+        ]),
+    );
+    seen.blobs.insert("fly.toml".into(), "b2".into());
+    let survey = with_blobs(&[("fly.toml", "b2"), ("README.md", "b2")]);
+    let report = ledger.fold_study_pass(files(), &ops(vec![]), &seen, &survey, NOW);
+    assert_eq!(report.dropped, ["uregion", "urender"]);
+    assert!(report.changed());
+    let model = &ledger.understanding;
+    let ids: Vec<&str> = model.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, [app_id.as_str(), "ureadme", "udev001"]);
+    assert_eq!(
+        model.entries[0].cites,
+        [Cite::File {
+            path: "fly.toml".into(),
+            line: 3,
+            quote: "app = \"shop-web\"".into(),
+            blob: "b2".into(),
+        }]
+    );
+    assert!(matches!(&model.entries[1].cites[0], Cite::File { blob, .. } if blob == "b1"));
+    assert!(matches!(&model.entries[2].cites[0], Cite::File { blob, .. } if blob == "b1"));
+
+    // Written again by the pass, an entry stays with its new cite.
+    let mut ledger = Ledger::default();
+    let region = entry_saying(
+        "deploy.environments",
+        "One region, fra",
+        vec![Cite::File {
+            path: "fly.toml".into(),
+            line: 2,
+            quote: "primary_region = \"ams\"".into(),
+            blob: "b1".into(),
+        }],
+        MODEL,
+    );
+    ledger.understanding.entries = vec![region];
+    let again = op(
+        "entry",
+        "deploy.environments",
+        "One region, fra",
+        &[r#"fly.toml:4 "primary_region = "fra"""#],
+    );
+    let report = ledger.fold_study_pass(files(), &ops(vec![again]), &seen, &survey, NOW);
+    assert!(report.dropped.is_empty());
+    assert_eq!(ledger.understanding.entries.len(), 1);
+    assert!(matches!(
+        &ledger.understanding.entries[0].cites[..],
+        [Cite::File { line: 4, blob, .. }] if blob == "b2"
+    ));
+}
+
+#[test]
+fn the_daily_check_compares_material_and_lets_old_chat_only_entries_go() {
+    let chat = |days: u64| Cite::Chat {
+        harness: "Codex".into(),
+        at_ms: NOW - days * DAY,
+    };
+    let old = entry_saying(
+        "observe.monitoring",
+        "Errors go to Sentry",
+        vec![chat(121)],
+        MODEL,
+    );
+    let recent = entry_saying(
+        "observe.alerts",
+        "Alerts go to Slack",
+        vec![chat(121), chat(30)],
+        MODEL,
+    );
+    let filed = entry_saying(
+        "deploy.targets",
+        "Runs on Fly.io",
+        vec![
+            chat(200),
+            Cite::File {
+                path: "fly.toml".into(),
+                line: 1,
+                quote: "app = \"shop-web\"".into(),
+                blob: "b1".into(),
             },
-            MODEL,
-            NOW,
-        )
-        .unwrap();
-    let f = chatty.freshen(&Survey::default(), |_| None, NOW);
-    assert_eq!(f.restudy, BTreeSet::from([LifeStage::Observe]));
-    assert!(chatty.entries[0].stale);
+        ],
+        MODEL,
+    );
+    let developers = entry_saying(
+        "observe.logs",
+        "Logs go to Axiom",
+        vec![chat(400)],
+        Origin::DeveloperTyped,
+    );
+    let gone = old.id.clone();
+    let mut model = Understanding {
+        entries: vec![old, recent, filed, developers],
+        ..Understanding::default()
+    };
+    // Outside git there is no material to compare; old chats still go.
+    let f = model.freshen(None, NOW);
+    assert_eq!(f.expired, [gone]);
+    assert!(f.restudy.is_empty());
+    assert_eq!(model.entries.len(), 3);
+    assert_eq!(model.fresh_at_ms, NOW);
 }
 
 fn digests(list: &[(LifeStage, &str)]) -> Survey {
@@ -643,7 +704,7 @@ fn a_new_workflow_restudies_only_its_stage() {
     let mut model = Understanding::default();
     model.record_material(&before, &LifeStage::ALL);
     let after = digests(&[(LifeStage::Workflow, "w2"), (LifeStage::Build, "b1")]);
-    let f = model.freshen(&after, |_| None, NOW);
+    let f = model.freshen(Some(&after), NOW);
     assert_eq!(f.restudy, BTreeSet::from([LifeStage::Workflow]));
     // A stage that had no material and has some now is new material too.
     let grown = digests(&[
@@ -651,7 +712,7 @@ fn a_new_workflow_restudies_only_its_stage() {
         (LifeStage::Build, "b1"),
         (LifeStage::Deploy, "d1"),
     ]);
-    let f = model.freshen(&grown, |_| None, NOW);
+    let f = model.freshen(Some(&grown), NOW);
     assert_eq!(f.restudy, BTreeSet::from([LifeStage::Deploy]));
 }
 
@@ -669,9 +730,7 @@ fn nothing_changed_runs_no_model() {
     ledger.understanding.record_material(&same, &LifeStage::ALL);
     let mut survey = same.clone();
     survey.blobs.insert("fly.toml".into(), "b1".into());
-    let f = ledger
-        .understanding
-        .freshen(&survey, |_| panic!("nothing to re-read"), NOW);
+    let f = ledger.understanding.freshen(Some(&survey), NOW);
     assert_eq!(f, Freshen::default());
     ledger.understanding.restudy = f.restudy;
     ledger.knowledge.hydration.state = HydrationState::Done;
