@@ -89,24 +89,17 @@ fn failed() -> Result<DoppelOps, String> {
 }
 
 /// One look over what the journal holds after the cursor, as `run_turn`
-/// runs it: the inputs `plan` derives (a duty already follows the turns in
-/// `followed_by`, as plan 60 will say), the answer taken by
+/// runs it: the inputs `plan` derives, the answer taken by
 /// `take_look_answer`, then applied inside the ledger mutation. Returns the
 /// ledger's report, `None` when the look failed.
 fn run_look(
     svc: &DoppelService,
-    followed_by: &[u64],
     answer: Result<DoppelOps, String>,
 ) -> Option<raum_core::doppel::ApplyReport> {
     let ledger = svc.ledger(SLUG);
     let journal = svc.store().journal_since(SLUG, ledger.journal_cursor);
     let verifying = Verifying::new(svc.store(), SLUG, ROOT, &ledger, &journal);
-    let mut inputs = look_inputs(&verifying.unjudged, &journal, &[], &ledger);
-    for input in &mut inputs {
-        if input.seq.is_some_and(|s| followed_by.contains(&s)) {
-            input.followed_by = Some("d1".into());
-        }
-    }
+    let inputs = look_inputs(&verifying.unjudged, &journal, &[], &ledger);
     let (mut verify_ops, mut followed) = (Vec::new(), Vec::new());
     let result = answer.map(|ops| {
         let taken = take_look_answer(
@@ -271,7 +264,7 @@ fn a_look_that_names_one_input_is_applied_and_moves_the_cursor() {
     append(&svc, JournalKind::Prompt, "move the parser");
     let turn = finished_turn(&svc);
     // Nothing is said about the prompt: the card is still applied.
-    let report = run_look(&svc, &[], answer(vec![add_for(&format!("j{turn}"))])).expect("applied");
+    let report = run_look(&svc, answer(vec![add_for(&format!("j{turn}"))])).expect("applied");
     assert_eq!(report.added, 1);
     let ledger = svc.ledger(SLUG);
     assert_eq!(ledger.journal_cursor, turn);
@@ -284,13 +277,13 @@ fn a_failed_look_three_times_in_a_row_keeps_its_finished_turns() {
     let (_dir, svc) = service();
     let seq = finished_turn(&svc);
     for _ in 0..2 {
-        assert!(run_look(&svc, &[], failed()).is_none());
+        assert!(run_look(&svc, failed()).is_none());
         let ledger = svc.ledger(SLUG);
         assert_eq!(ledger.journal_cursor, 0);
         assert!(ledger.unjudged_turns.is_empty());
     }
     // The third failure moves the cursor past the turn and keeps it.
-    assert!(run_look(&svc, &[], failed()).is_none());
+    assert!(run_look(&svc, failed()).is_none());
     let ledger = svc.ledger(SLUG);
     assert_eq!(ledger.journal_cursor, seq);
     assert!(ledger.unjudged_turns.contains_key(&seq));
@@ -310,7 +303,7 @@ fn a_failed_look_three_times_in_a_row_keeps_its_finished_turns() {
         [format!("j{seq}")]
     );
     // A look that answers, even with nothing, judges it.
-    run_look(&svc, &[], answer(Vec::new())).expect("applied");
+    run_look(&svc, answer(Vec::new())).expect("applied");
     assert!(svc.ledger(SLUG).unjudged_turns.is_empty());
 }
 
@@ -322,7 +315,6 @@ fn a_turn_followed_on_a_claim_that_holds_is_judged() {
     // The claim's quote is in the turn's message.
     run_look(
         &svc,
-        &[],
         answer(vec![verify_op(
             turn,
             "I did not run cargo test",
@@ -344,7 +336,6 @@ fn an_unproven_claim_keeps_the_turn_unjudged() {
     // A claim that names no check opens nothing: the turn is not followed.
     run_look(
         &svc,
-        &[],
         answer(vec![verify_op(turn, "I did not run cargo test", "  ")]),
     )
     .expect("the answer is applied");
@@ -365,7 +356,6 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
     // The quote is not in the turn's final message: the claim is dropped.
     run_look(
         &svc,
-        &[],
         answer(vec![verify_op(
             turn,
             "cargo test was skipped on purpose",
@@ -392,7 +382,6 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
     // A claim that holds this time settles it.
     run_look(
         &svc,
-        &[],
         answer(vec![verify_op(
             turn,
             "I did not run cargo test",
@@ -402,14 +391,4 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
     .expect("applied");
     assert!(svc.ledger(SLUG).unjudged_turns.is_empty());
     assert_eq!(svc.store().duties(SLUG, DutyFilter::Live).len(), 1);
-}
-
-#[test]
-fn a_turn_a_live_duty_follows_is_judged_without_a_claim() {
-    let (_dir, svc) = service();
-    let turn = finished_turn(&svc);
-    run_look(&svc, &[turn], answer(Vec::new())).expect("applied");
-    let ledger = svc.ledger(SLUG);
-    assert!(ledger.unjudged_turns.is_empty());
-    assert_eq!(ledger.journal_cursor, turn);
 }

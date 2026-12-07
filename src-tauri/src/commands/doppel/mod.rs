@@ -385,13 +385,8 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             .count(),
         strong_runs_today: todays.iter().filter(|r| r.strong).count(),
         cost_today_usd: (!costs.is_empty()).then(|| costs.iter().sum()),
-        // This project's share of the shared budget, by what it has going.
-        daily_run_cap: raum_core::doppel::budget_share(
-            cfg.daily_run_cap,
-            ledger.budget_weight(now),
-            &svc.weights(state, now),
-            3,
-        ),
+        // This project's daily cap of looks, the same for every project.
+        daily_run_cap: DoppelService::look_cap(state, &cfg),
         daily_strong_cap: cfg.daily_strong_cap,
         dispatched_tokens_today: ledger
             .items
@@ -1104,6 +1099,7 @@ fn capability_text(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "start investigations",
         Capability::Fix => "start fixes in a new worktree",
+        Capability::Push => "push reviewed fixes and open their pull requests",
         Capability::Observe => "run the read-only health checks I propose",
     }
 }
@@ -1444,9 +1440,7 @@ pub fn doppel_configure<R: Runtime>(
         cfg.heartbeat_minutes = patch
             .heartbeat_minutes
             .map_or(cfg.heartbeat_minutes, |v| v.min(24 * 60));
-        cfg.daily_run_cap = patch.daily_run_cap.map_or(cfg.daily_run_cap, |v| {
-            v.min(u32::MAX / raum_core::doppel::situation::MAX_WEIGHT)
-        });
+        cfg.daily_run_cap = patch.daily_run_cap.unwrap_or(cfg.daily_run_cap);
         cfg.daily_strong_cap = patch.daily_strong_cap.unwrap_or(cfg.daily_strong_cap);
         cfg.daily_scout_cap = patch.daily_scout_cap.unwrap_or(cfg.daily_scout_cap);
         cfg.plan_ceiling_percent = patch

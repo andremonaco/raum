@@ -1649,8 +1649,11 @@ async fn a_start_that_fails_marks_the_effect_failed() {
     assert_eq!(f.env.started.lock().unwrap().len(), 1);
 }
 
+/// Stopping an aim has its own button (Not right, beside the aim in the
+/// project's settings), and an aim runs out by itself: a message changes
+/// nothing, and the answer is told where the button is.
 #[tokio::test]
-async fn stopping_a_focus_applies_at_once_and_undo_brings_it_back() {
+async fn saying_an_aim_is_done_leaves_it_and_the_answer_says_where_the_button_is() {
     let f = Fixture::new();
     let m = f.send(
         "I'm getting the 2.0 release out",
@@ -1665,67 +1668,27 @@ async fn stopping_a_focus_applies_at_once_and_undo_brings_it_back() {
     f.turn(m.seq).await;
     let focus = f.svc.ledger(SLUG).situation.focus.clone().unwrap();
 
-    // Typed by the developer, it makes doppel do less: it applies without a
-    // question, says so in a receipt and can be undone.
     let m = f.send("forget the release, it's done", MessageScope::Project, None);
     f.answer(RunKind::Ingest, vec![op("unfocus")], None);
-    f.turn(m.seq).await;
-    let effect = f.svc.store().effects_for(SLUG, m.seq).remove(0);
-    assert_eq!(
-        (effect.kind(), effect.state),
-        ("unfocus".to_string(), EffectState::Applied)
-    );
-    assert_eq!(f.svc.ledger(SLUG).situation.focus, None);
-    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
-    assert_eq!(effect.receipt_seq, Some(receipt.seq));
-    assert!(
-        receipt
-            .text
-            .contains("you are no longer working toward \"Get the 2.0 release out\""),
-        "{}",
-        receipt.text
-    );
-
-    let view = f.svc.undo_effect(&f.env, SLUG, effect.id).unwrap();
-    assert_eq!(
-        (view.state, view.outcome.as_deref()),
-        (EffectState::Undone, Some("Undone."))
-    );
-    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus));
-}
-
-#[tokio::test]
-async fn stopping_a_focus_from_pasted_text_waits_for_a_click() {
-    let f = Fixture::new();
-    let m = f.send(
-        "I'm getting the 2.0 release out",
-        MessageScope::Project,
-        None,
-    );
     f.answer(
-        RunKind::Ingest,
-        vec![noted("focus", "Get the 2.0 release out")],
-        None,
+        RunKind::Reply,
+        Vec::new(),
+        Some("Click Not right beside it in the project's settings."),
     );
     f.turn(m.seq).await;
-    let focus = f.svc.ledger(SLUG).situation.focus.clone().unwrap();
-
-    let pasted = format!("forget the release, it's done\n{}", "log line\n".repeat(12));
-    let m = f.send(&pasted, MessageScope::Project, None);
-    f.answer(RunKind::Ingest, vec![op("unfocus")], None);
-    f.turn(m.seq).await;
-    let effect = f.svc.store().effects_for(SLUG, m.seq).remove(0);
-    assert_eq!(effect.state, EffectState::Awaiting);
-    // Asked, not done.
+    assert!(f.svc.store().effects_for(SLUG, m.seq).is_empty());
     assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus));
-    let view = f
-        .svc
-        .confirm(&f.env, SLUG, effect.id, Choice::Accept)
-        .await
-        .unwrap();
-    assert_eq!(view.state, EffectState::Applied);
-    assert_eq!(f.svc.ledger(SLUG).situation.focus, None);
-    assert!(view.undo_label.is_some());
+    let ran = f.ran();
+    let reply = ran.last().unwrap();
+    assert_eq!(reply.kind, RunKind::Reply);
+    assert!(
+        reply.text.contains(
+            "An aim: Not right, in the ⋯ menu beside it in the project's settings, doppel, \
+             Where this project stands"
+        ),
+        "{}",
+        reply.text
+    );
 }
 
 #[tokio::test]
@@ -2181,9 +2144,10 @@ async fn a_page_returns_older_messages_with_their_effects() {
     );
 }
 
-/// Plan 50, P5.10: a note, a check left out and an entry called wrong, each
-/// from a message the ingestion read; none of them allows a check or opens
-/// a question.
+/// Plan 50, P5.10: a note and an entry called wrong, each from a message
+/// the ingestion read, and a check the message cannot leave out (that is
+/// the question's button); none of them allows a check or opens a
+/// question.
 #[tokio::test]
 async fn the_owner_corrects_the_model_through_the_chat() {
     use raum_core::doppel::knowledge::ProbeStatus;
@@ -2298,7 +2262,9 @@ async fn the_owner_corrects_the_model_through_the_chat() {
         "{shown}"
     );
     assert!(shown.contains(&format!("- [{fly}] Where it runs: It runs as shop-web")));
-    assert!(shown.contains(&format!("- [{}] {}", az_item.key, az_item.label)));
+    // The open check question has its own buttons: its checks are not
+    // listed for a message to leave out.
+    assert!(!shown.contains(&format!("- [{}] ", az_item.key)), "{shown}");
     let effects = f.svc.store().effects_for(SLUG, m.seq);
     assert_eq!(
         effects
@@ -2327,7 +2293,8 @@ async fn the_owner_corrects_the_model_through_the_chat() {
     assert!(receipt.text.contains("(Sentry `web`)"), "{}", receipt.text);
     untouched(&f);
 
-    // "not the az one": struck from the open question at once.
+    // "not the az one": Leave out is a button on the question; the message
+    // changes nothing, and the answer says where that button is.
     let m = f.send("not the az one", MessageScope::Project, None);
     f.answer(
         RunKind::Ingest,
@@ -2337,27 +2304,25 @@ async fn the_owner_corrects_the_model_through_the_chat() {
         }],
         None,
     );
+    f.answer(
+        RunKind::Reply,
+        Vec::new(),
+        Some("Use Leave out on my question."),
+    );
     f.turn(m.seq).await;
-    let effects = f.svc.store().effects_for(SLUG, m.seq);
-    assert_eq!(
-        effects
-            .iter()
-            .map(|e| (e.kind(), e.state))
-            .collect::<Vec<_>>(),
-        vec![("leave_out".to_string(), EffectState::Applied)]
-    );
+    assert!(f.svc.store().effects_for(SLUG, m.seq).is_empty());
     let q = f.svc.ledger(SLUG).understanding.question.unwrap();
+    let az = q.items.iter().find(|i| i.key == az_item.key).unwrap();
+    assert!(!az.left_out);
+    let ran = f.ran();
+    let reply = ran.last().unwrap();
+    assert_eq!(reply.kind, RunKind::Reply);
     assert!(
-        q.items
-            .iter()
-            .find(|i| i.key == az_item.key)
-            .unwrap()
-            .left_out
-    );
-    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
-    assert_eq!(
-        receipt.text,
-        format!("Left out of the checks I asked about: {}.", az_item.label)
+        reply.text.contains(
+            "A check: Leave out, in the ⋯ menu of doppel's message asking about the checks."
+        ),
+        "{}",
+        reply.text
     );
     untouched(&f);
 
@@ -2477,7 +2442,6 @@ fn duty_row(f: &Fixture, kind: raum_core::doppel::DutyKind) -> (String, u64) {
                 result: Some("I suggest merging it.".into()),
                 origin: Origin::ModelFromProject,
                 run_cap: 3,
-                cost_cap_micros: 100_000,
                 ..NewDuty::default()
             },
             now_ms(),
@@ -2601,17 +2565,10 @@ async fn a_reply_on_a_duty_row_decides_the_duty_and_starts_nothing() {
     assert!(f.env.started.lock().unwrap().is_empty());
     let d = duty(&f);
     assert_eq!(
-        (
-            d.origin,
-            d.run_cap,
-            d.cost_cap_micros,
-            d.runs,
-            d.spent_micros
-        ),
+        (d.origin, d.run_cap, d.runs, d.spent_micros),
         (
             before.origin,
             before.run_cap,
-            before.cost_cap_micros,
             before.runs,
             before.spent_micros
         )

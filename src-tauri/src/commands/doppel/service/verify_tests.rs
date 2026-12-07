@@ -147,6 +147,7 @@ fn unjudged_turns_survive_cursor_skip() {
     let follows = raum_core::doppel::prompt::Follows {
         unjudged: &next.verify.unjudged,
         owed: &[],
+        checks: &[],
     };
     let prompt = build_prompt(&ObserverContext {
         project_name: "p",
@@ -259,5 +260,63 @@ fn a_claim_left_failing_is_told_after_the_mutation() {
     assert_eq!(
         posted[0].duty_id.as_deref(),
         Some(outcome.tells[0].duty_id.as_str())
+    );
+}
+
+#[test]
+fn a_look_names_the_run_that_covers_a_check_and_code_settles_it() {
+    use raum_core::doppel::duty::engine::{self, CiRun, Look, Seen};
+    let (_dir, svc) = service();
+    let seq = finished_turn(&svc);
+    apply(
+        &svc,
+        &look(&svc, vec![skipped(seq.to_string())]),
+        &answered(Vec::new()),
+    );
+    let duty = svc.store().duties(SLUG, DutyFilter::Live).remove(0);
+    // The beat keeps the branch's runs next to it, with `gh` alone.
+    let mut seen = Seen {
+        now_ms: now_ms(),
+        ..Seen::default()
+    };
+    seen.ci.insert(
+        "main".into(),
+        Look::Seen(vec![CiRun {
+            workflow: "CI".into(),
+            head_sha: HEAD.into(),
+            status: "completed".into(),
+            conclusion: "success".into(),
+            url: "https://github.com/o/r/actions/runs/7".into(),
+            event: "push".into(),
+        }]),
+    );
+    engine::advance(svc.store(), SLUG, &svc.ledger(SLUG), &seen).unwrap();
+    // The next look is shown the check with its run, and names it.
+    let naming = look(
+        &svc,
+        vec![DoppelOp {
+            op: "verify".into(),
+            id: Some(duty.id.clone()),
+            kind: Some("covered".into()),
+            note: Some("7".into()),
+            ..DoppelOp::default()
+        }],
+    );
+    assert_eq!(
+        naming.verify.check_lines[1],
+        "  run 7: CI, success, at a1b2c3d (this commit)"
+    );
+    let outcome = apply(&svc, &naming, &answered(Vec::new()));
+    assert!(outcome.tells.is_empty());
+    let done = svc
+        .store()
+        .duties(SLUG, DutyFilter::All)
+        .into_iter()
+        .find(|d| d.id == duty.id)
+        .unwrap();
+    assert_eq!(done.state, DutyState::Done);
+    assert_eq!(
+        done.result.as_deref(),
+        Some("CI ran cargo test on a1b2c3d: CI passed.")
     );
 }

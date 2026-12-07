@@ -1,155 +1,23 @@
-//! raum's publisher (plan 70): no fix pushes itself. A fix session runs in a
-//! sandbox that can commit but never reach a remote
+//! raum's publisher: no fix pushes itself. A fix session runs in a sandbox
+//! that can commit but never reach a remote
 //! ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags));
-//! raum sends the commit a review passed to the destination recorded when
-//! the fix started.
+//! once its commit passed the project's review gate (when that is on),
+//! doppel asks once in the chat whether to push it, and Allow makes raum
+//! push exactly that commit to the destination recorded when the fix
+//! started and open the pull request. Where the developer let doppel push
+//! on its own (`[doppel] push = "auto"`, offered by [`super::trust`]), raum
+//! pushes a reviewed commit without asking, except a fix whose brief came
+//! from outside text, or one that changes how the project is built,
+//! published or instructed ([`asks_first`]): those always ask.
 //!
 //! This file holds the pure parts: where a fix's commit goes
-//! ([`Destination`]), which changes wait for the developer's click
-//! ([`held_paths`], [`secret_shaped`]), and the sentences the publisher
-//! says. The pushing is
-//! `commands/doppel/publish.rs`; the held push is a duty
-//! ([`super::duty::publish`]).
+//! ([`Destination`]), which changes always ask, and the sentences the
+//! publisher says. The pushing is `commands/doppel/publish.rs`; the question
+//! is a duty ([`super::duty::publish`]).
 
 use serde::{Deserialize, Serialize};
 
 use super::secrets::redact_text;
-
-/// Why a commit waits for the developer's click before raum pushes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HeldReason {
-    Ci,
-    Publishing,
-    AgentInstructions,
-    GitHooks,
-    DoppelSettings,
-    SecretShaped,
-    OutsideText,
-}
-
-impl HeldReason {
-    /// What the question says the fix changes.
-    #[must_use]
-    pub fn phrase(self) -> &'static str {
-        match self {
-            Self::Ci => "how CI runs",
-            Self::Publishing => "how releases are published",
-            Self::AgentInstructions => "instructions your agents read",
-            Self::GitHooks => "git hooks",
-            Self::DoppelSettings => "doppel's own settings",
-            Self::SecretShaped => "something that looks like a secret",
-            Self::OutsideText => "work based on text from outside the project",
-        }
-    }
-}
-
-/// Paths whose change waits for a click, with why. Matched against the
-/// repository-relative paths a fix changes, ignoring case (a checkout on
-/// macOS reads `claude.md` as `CLAUDE.md`): `*` within one directory,
-/// `**/` any number of directories, a trailing `/**` everything below.
-pub const HELD_PATHS: &[(&str, HeldReason)] = &[
-    (".github/workflows/**", HeldReason::Ci),
-    (".github/actions/**", HeldReason::Ci),
-    (".github/dependabot.yml", HeldReason::Ci),
-    (".gitlab-ci.yml", HeldReason::Ci),
-    (".circleci/**", HeldReason::Ci),
-    (".buildkite/**", HeldReason::Ci),
-    ("azure-pipelines.yml", HeldReason::Ci),
-    ("release-plz.toml", HeldReason::Publishing),
-    (".goreleaser.*", HeldReason::Publishing),
-    ("**/.npmrc", HeldReason::Publishing),
-    ("fly.toml", HeldReason::Publishing),
-    ("vercel.json", HeldReason::Publishing),
-    ("netlify.toml", HeldReason::Publishing),
-    ("render.yaml", HeldReason::Publishing),
-    ("**/Dockerfile", HeldReason::Publishing),
-    ("**/AGENTS.md", HeldReason::AgentInstructions),
-    ("**/CLAUDE.md", HeldReason::AgentInstructions),
-    (".claude/**", HeldReason::AgentInstructions),
-    (".codex/**", HeldReason::AgentInstructions),
-    ("opencode.json", HeldReason::AgentInstructions),
-    (".opencode/**", HeldReason::AgentInstructions),
-    (".mcp.json", HeldReason::AgentInstructions),
-    ("DOPPEL.md", HeldReason::DoppelSettings),
-    (".raum/**", HeldReason::DoppelSettings),
-    (".raum.toml", HeldReason::DoppelSettings),
-    (".githooks/**", HeldReason::GitHooks),
-    (".husky/**", HeldReason::GitHooks),
-    ("lefthook.yml", HeldReason::GitHooks),
-    (".pre-commit-config.yaml", HeldReason::GitHooks),
-    ("prek.toml", HeldReason::GitHooks),
-];
-
-/// The changed paths that wait for a click, each with its first reason,
-/// in the order given.
-#[must_use]
-pub fn held_paths(changed: &[String]) -> Vec<(String, HeldReason)> {
-    changed
-        .iter()
-        .filter_map(|path| {
-            HELD_PATHS
-                .iter()
-                .find(|(glob, _)| glob_matches(glob, path))
-                .map(|(_, why)| (path.clone(), *why))
-        })
-        .collect()
-}
-
-/// `glob` matches the repository-relative `path`, ignoring case.
-fn glob_matches(glob: &str, path: &str) -> bool {
-    let glob = glob.to_lowercase();
-    let path = path.trim_start_matches("./").to_lowercase();
-    let globs: Vec<&str> = glob.split('/').collect();
-    let parts: Vec<&str> = path.split('/').collect();
-    segments_match(&globs, &parts)
-}
-
-fn segments_match(globs: &[&str], parts: &[&str]) -> bool {
-    match globs.split_first() {
-        None => parts.is_empty(),
-        // A trailing `**`: everything below, at least one more segment.
-        Some((&"**", [])) => !parts.is_empty(),
-        Some((&"**", rest)) => (0..=parts.len()).any(|skip| segments_match(rest, &parts[skip..])),
-        Some((glob, rest)) => parts.split_first().is_some_and(|(part, parts)| {
-            segment_matches(glob.as_bytes(), part.as_bytes()) && segments_match(rest, parts)
-        }),
-    }
-}
-
-/// One path segment against one glob segment: `*` any run, `?` one byte.
-fn segment_matches(glob: &[u8], text: &[u8]) -> bool {
-    match glob.split_first() {
-        None => text.is_empty(),
-        Some((b'*', rest)) => (0..=text.len()).any(|skip| segment_matches(rest, &text[skip..])),
-        Some((b'?', rest)) => !text.is_empty() && segment_matches(rest, &text[1..]),
-        Some((c, rest)) => text.first() == Some(c) && segment_matches(rest, &text[1..]),
-    }
-}
-
-/// The files of a unified `diff` that add a line [`redact_text`] would
-/// change: a key, a token, a password, any long opaque word. Removed lines
-/// and the diff's own headers do not count.
-#[must_use]
-pub fn secret_shaped_paths(diff: &str) -> Vec<String> {
-    let mut file = String::new();
-    let mut found: Vec<String> = Vec::new();
-    for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("+++ ") {
-            file = path.strip_prefix("b/").unwrap_or(path).to_string();
-        } else if let Some(added) = line.strip_prefix('+') {
-            if redact_text(added) != added && !found.contains(&file) {
-                found.push(file.clone());
-            }
-        }
-    }
-    found
-}
-
-/// The diff adds something [`redact_text`] would redact.
-#[must_use]
-pub fn secret_shaped(diff: &str) -> bool {
-    !secret_shaped_paths(diff).is_empty()
-}
 
 /// The first seven characters of a commit.
 #[must_use]
@@ -157,35 +25,89 @@ pub fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// The question a held push asks: what the fix changes and where raum would
-/// push it. `reasons` in any order and with repeats; `paths` at most ten,
-/// then "and {n} more", in parentheses: after a colon the thread's own
-/// redaction would read "secret: src/cfg.rs" as a credential and hide it.
+/// What a fix can change that raum always asks about before pushing it,
+/// whatever the developer let doppel do on its own: `(path, what it
+/// changes)`. A path ending in `/` covers everything below it, one starting
+/// with `*/` is a file of that name in any directory, anything else is one
+/// file at the root. Compared ignoring case: macOS reads `claude.md` as
+/// `CLAUDE.md`.
+const ASKS_FIRST: &[(&str, &str)] = &[
+    (".github/workflows/", "CI"),
+    (".github/actions/", "CI"),
+    (".github/dependabot.yml", "CI"),
+    (".gitlab-ci.yml", "CI"),
+    (".circleci/", "CI"),
+    (".buildkite/", "CI"),
+    ("azure-pipelines.yml", "CI"),
+    ("release-plz.toml", "how releases are published"),
+    (".goreleaser.yml", "how releases are published"),
+    (".goreleaser.yaml", "how releases are published"),
+    ("*/.npmrc", "how releases are published"),
+    ("*/dockerfile", "how releases are published"),
+    ("fly.toml", "how releases are published"),
+    ("vercel.json", "how releases are published"),
+    ("netlify.toml", "how releases are published"),
+    ("render.yaml", "how releases are published"),
+    ("*/agents.md", "what agents read"),
+    ("*/claude.md", "what agents read"),
+    (".claude/", "what agents read"),
+    (".codex/", "what agents read"),
+    (".opencode/", "what agents read"),
+    ("opencode.json", "what agents read"),
+    (".mcp.json", "what agents read"),
+    (".githooks/", "git hooks"),
+    (".husky/", "git hooks"),
+    ("lefthook.yml", "git hooks"),
+    (".pre-commit-config.yaml", "git hooks"),
+    ("prek.toml", "git hooks"),
+    ("doppel.md", "doppel's own instructions"),
+    (".raum.toml", "doppel's own instructions"),
+];
+
+/// Why a fix changing `changed` (repository-relative paths) is asked about
+/// even where doppel may push on its own: one clause for the question ("it
+/// changes CI and git hooks"), or `None` when nothing in it needs that.
 #[must_use]
-pub fn hold_question(
+pub fn asks_first(changed: &[String]) -> Option<String> {
+    let touches = |rule: &str, path: &str| match (rule.strip_prefix("*/"), rule.ends_with('/')) {
+        (Some(name), _) => path == name || path.ends_with(&format!("/{name}")),
+        (None, true) => path.starts_with(rule),
+        (None, false) => path == rule,
+    };
+    let mut what: Vec<&str> = Vec::new();
+    for path in changed {
+        let path = path.trim_start_matches("./").to_lowercase();
+        for (rule, changes) in ASKS_FIRST {
+            if touches(rule, &path) && !what.contains(changes) {
+                what.push(changes);
+            }
+        }
+    }
+    let (last, rest) = what.split_last()?;
+    Some(match rest {
+        [] => format!("it changes {last}"),
+        _ => format!("it changes {} and {last}", rest.join(", ")),
+    })
+}
+
+/// The one question before raum pushes a fix: what is committed where,
+/// and whether to push it. `files`: how many files the commit changes
+/// against its base; `why`: [`asks_first`]'s clause, when it has one.
+#[must_use]
+pub fn push_question(
     title: &str,
-    reasons: &[HeldReason],
-    paths: &[String],
-    sha: &str,
     branch: &str,
-    repo: &str,
+    sha: &str,
+    files: usize,
+    why: Option<&str>,
 ) -> String {
-    let mut reasons = reasons.to_vec();
-    reasons.sort();
-    reasons.dedup();
-    let phrases: Vec<&str> = reasons.iter().map(|r| r.phrase()).collect();
-    let what = match phrases.split_last() {
-        None => "something raum asks you about first".to_string(),
-        Some((last, [])) => (*last).to_string(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    let files = match files {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
     };
-    let listed = match paths.len() {
-        0 => String::new(),
-        n if n <= 10 => format!(" ({})", paths.join(", ")),
-        n => format!(" ({} and {} more)", paths[..10].join(", "), n - 10),
-    };
+    let why = why.map(|why| format!(", and {why}")).unwrap_or_default();
     format!(
-        "The fix for \"{title}\" changes {what}{listed}. Push commit {} to `{branch}` on {repo} and open the pull request?",
+        "The fix for \"{title}\" is committed on `{branch}` (commit {}, {files}){why}. Push it and open the pull request?",
         short_sha(sha)
     )
 }
@@ -198,16 +120,16 @@ pub fn handed_over(branch: &str, worktree: &str, reason: &str) -> String {
 
 /// The developer typed into the fix session (or another session sent to it).
 pub const TAKEN_OVER: &str = "You took over the fix; push it yourself when it is ready.";
-/// No review gate, no push.
-pub const GATE_OFF: &str = "The review gate is off, so raum does not push doppel's fixes.";
+/// `[doppel] push = "off"` for the project.
+pub const PUSH_OFF: &str = "Pushing doppel's fixes is off for this project.";
+/// The fix's branch is the branch its pull request would target.
+pub const DEFAULT_BRANCH: &str = "The fix is on the default branch, and raum never pushes to that.";
 /// The project has nowhere to push.
 pub const NO_REMOTE: &str = "This project has no remote to push to.";
-/// Reviewers changed the fix again and again.
-pub const REVIEW_ROUNDS: &str =
-    "The reviewers kept changing it, so raum stopped; look at it before you push it.";
-/// The branch on the remote has commits that are not the fix's.
-pub const REMOTE_MOVED: &str =
-    "The branch on the remote has commits raum did not review, so raum did not push.";
+/// The fix's branch is on the remote already, at another commit than the
+/// one raum would push: someone else pushed it.
+pub const ON_THE_REMOTE: &str =
+    "The branch is already on the remote, so raum did not push over it.";
 /// The fix's base could not be found, so what it changes is unknown.
 pub const UNKNOWN_CHANGE: &str = "raum could not tell what the fix changes, so it did not push.";
 
@@ -265,7 +187,7 @@ pub fn pr_body(why: &str, evidence: &[String], commits: &str, sha: &str) -> Stri
     }
     body.push_str("Prepared by doppel in a session that could not push; raum pushed commit ");
     body.push_str(short_sha(sha));
-    body.push_str(" after it was reviewed.");
+    body.push('.');
     redact_text(&body)
 }
 
@@ -357,109 +279,111 @@ mod tests {
         assert_eq!(strip_userinfo("/srv/git/r.git"), "/srv/git/r.git");
     }
 
-    fn paths(list: &[&str]) -> Vec<String> {
-        list.iter().map(|p| (*p).to_string()).collect()
-    }
-
     #[test]
-    fn held_paths_cover_ci_publishing_instructions_hooks_settings() {
-        let cases = [
-            (".github/workflows/ci.yml", Some(HeldReason::Ci)),
-            (".github/actions/setup/action.yml", Some(HeldReason::Ci)),
-            (".github/dependabot.yml", Some(HeldReason::Ci)),
-            (".gitlab-ci.yml", Some(HeldReason::Ci)),
-            (".circleci/config.yml", Some(HeldReason::Ci)),
-            ("release-plz.toml", Some(HeldReason::Publishing)),
-            (".goreleaser.yaml", Some(HeldReason::Publishing)),
-            ("web/.npmrc", Some(HeldReason::Publishing)),
-            (".npmrc", Some(HeldReason::Publishing)),
-            ("services/api/Dockerfile", Some(HeldReason::Publishing)),
-            ("fly.toml", Some(HeldReason::Publishing)),
-            ("AGENTS.md", Some(HeldReason::AgentInstructions)),
-            ("crates/x/CLAUDE.md", Some(HeldReason::AgentInstructions)),
-            ("docs/claude.md", Some(HeldReason::AgentInstructions)),
-            (".claude/settings.json", Some(HeldReason::AgentInstructions)),
-            (".codex/config.toml", Some(HeldReason::AgentInstructions)),
-            (".mcp.json", Some(HeldReason::AgentInstructions)),
-            ("opencode.json", Some(HeldReason::AgentInstructions)),
-            ("DOPPEL.md", Some(HeldReason::DoppelSettings)),
-            (".raum.toml", Some(HeldReason::DoppelSettings)),
-            (".raum/watches.toml", Some(HeldReason::DoppelSettings)),
-            (".githooks/pre-push", Some(HeldReason::GitHooks)),
-            (".husky/pre-commit", Some(HeldReason::GitHooks)),
-            ("lefthook.yml", Some(HeldReason::GitHooks)),
-            (".pre-commit-config.yaml", Some(HeldReason::GitHooks)),
-            ("prek.toml", Some(HeldReason::GitHooks)),
-            // Ordinary code and paths that only look similar.
-            ("src/main.rs", None),
-            ("docs/workflows.md", None),
-            ("sub/.github/workflows/ci.yml", None),
-            ("docs/DOPPEL.md", None),
-            ("Dockerfile.md", None),
-            (".github/workflows", None),
-            ("my.raum.toml", None),
-        ];
-        for (path, want) in cases {
-            let got = held_paths(&paths(&[path]));
-            assert_eq!(got.first().map(|(_, r)| *r), want, "{path}");
-        }
-        let got = held_paths(&paths(&["src/a.rs", ".husky/pre-push", "AGENTS.md"]));
-        assert_eq!(
-            got,
-            vec![
-                (".husky/pre-push".to_string(), HeldReason::GitHooks),
-                ("AGENTS.md".to_string(), HeldReason::AgentInstructions),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_secret_shaped_diff_is_held() {
-        let diff = "diff --git a/src/cfg.rs b/src/cfg.rs\nindex 4b825dc642cb6eb9a060e54bf8d69288fbee4904..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 100644\n--- a/src/cfg.rs\n+++ b/src/cfg.rs\n@@ -1 +1,2 @@\n fn main() {}\n+const KEY: &str = \"ghp_0123456789abcdefghijklmnopqrstuvwxyzAB\";\n";
-        assert!(secret_shaped(diff));
-        assert_eq!(secret_shaped_paths(diff), vec!["src/cfg.rs".to_string()]);
-        // Headers and an ordinary change are not; nor is a removed secret.
-        let plain = "diff --git a/src/a.rs b/src/a.rs\nindex 4b825dc642cb6eb9a060e54bf8d69288fbee4904..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n-let password = \"hunter2hunter2\";\n+let total = items.len() + 1;\n";
-        assert!(!secret_shaped(plain));
-        assert!(!secret_shaped(""));
-    }
-
-    #[test]
-    fn the_hold_question_says_what_and_where() {
-        let q = hold_question(
+    fn the_push_question_says_what_where_and_which_commit() {
+        let q = push_question(
             "Fix the flaky test",
-            &[HeldReason::GitHooks, HeldReason::Ci, HeldReason::Ci],
-            &paths(&[".github/workflows/ci.yml", ".husky/pre-push"]),
-            "0123456789abcdef",
             "doppel/fix-aa0001",
-            "github.com/o/r",
+            "0123456789abcdef",
+            2,
+            None,
         );
         assert_eq!(
             q,
-            "The fix for \"Fix the flaky test\" changes how CI runs and git hooks (.github/workflows/ci.yml, .husky/pre-push). Push commit 0123456 to `doppel/fix-aa0001` on github.com/o/r and open the pull request?"
+            "The fix for \"Fix the flaky test\" is committed on `doppel/fix-aa0001` (commit 0123456, 2 files). Push it and open the pull request?"
         );
-        let many: Vec<String> = (0..13).map(|i| format!("f{i}")).collect();
-        let q = hold_question("t", &[HeldReason::OutsideText], &many, "abc", "b", "r");
+        assert!(push_question("t", "b", "abc", 1, None).contains("(commit abc, 1 file)."));
+        // A change that always asks says why, in one clause.
+        let ci = push_question("t", "b", "abc", 1, Some("it changes CI"));
         assert!(
-            q.contains(" (f0, f1, f2, f3, f4, f5, f6, f7, f8, f9 and 3 more)."),
-            "{q}"
+            ci.ends_with(
+                "(commit abc, 1 file), and it changes CI. Push it and open the pull request?"
+            ),
+            "{ci}"
         );
-        let q = hold_question("t", &[HeldReason::OutsideText], &[], "abc", "b", "r");
-        assert!(
-            q.contains("changes work based on text from outside the project. Push"),
-            "{q}"
+        for q in [q, ci] {
+            assert!(!q.contains('\u{2014}'), "no em dash: {q}");
+            // What the thread keeps of it is what was asked.
+            assert_eq!(redact_text(&q), q);
+        }
+    }
+
+    /// The one rule for what always asks before a push: CI, publishing,
+    /// what agents read, git hooks and doppel's own files, by plain path.
+    #[test]
+    fn a_change_to_how_the_project_is_built_published_or_instructed_always_asks() {
+        let ci = Some("it changes CI");
+        let publishing = Some("it changes how releases are published");
+        let agents = Some("it changes what agents read");
+        let hooks = Some("it changes git hooks");
+        let doppel = Some("it changes doppel's own instructions");
+        let table: &[(&str, Option<&str>)] = &[
+            (".github/workflows/ci.yml", ci),
+            ("./.github/workflows/release.yml", ci),
+            (".github/actions/setup/action.yml", ci),
+            (".github/dependabot.yml", ci),
+            (".gitlab-ci.yml", ci),
+            (".circleci/config.yml", ci),
+            (".buildkite/pipeline.yml", ci),
+            ("azure-pipelines.yml", ci),
+            ("release-plz.toml", publishing),
+            (".goreleaser.yaml", publishing),
+            (".npmrc", publishing),
+            ("packages/web/.npmrc", publishing),
+            ("Dockerfile", publishing),
+            ("services/api/Dockerfile", publishing),
+            ("fly.toml", publishing),
+            ("vercel.json", publishing),
+            ("netlify.toml", publishing),
+            ("render.yaml", publishing),
+            ("AGENTS.md", agents),
+            ("crates/core/AGENTS.md", agents),
+            ("claude.md", agents),
+            (".claude/settings.json", agents),
+            (".codex/config.toml", agents),
+            (".opencode/agent/x.md", agents),
+            ("opencode.json", agents),
+            (".mcp.json", agents),
+            (".githooks/pre-push", hooks),
+            (".husky/pre-commit", hooks),
+            ("lefthook.yml", hooks),
+            (".pre-commit-config.yaml", hooks),
+            ("prek.toml", hooks),
+            ("DOPPEL.md", doppel),
+            (".raum.toml", doppel),
+            // Everything else is the fix's own business.
+            ("src/cache.rs", None),
+            ("README.md", None),
+            ("docs/ci.md", None),
+            (".github/workflows-old/ci.yml", None),
+            ("src/.github/workflows/ci.yml", None),
+            ("Dockerfile.dev", None),
+            ("my-agents.md", None),
+            ("docs/DOPPEL.md", None),
+            ("sub/.raum.toml", None),
+            ("vendor/fly.toml", None),
+        ];
+        for (path, want) in table {
+            assert_eq!(
+                asks_first(&[(*path).to_string()]).as_deref(),
+                *want,
+                "{path}"
+            );
+        }
+        assert_eq!(asks_first(&[]), None);
+        // Several reasons, each once, in one clause.
+        let changed = [
+            "src/a.rs",
+            ".github/workflows/ci.yml",
+            "AGENTS.md",
+            ".github/workflows/release.yml",
+            ".husky/pre-commit",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            asks_first(&changed).as_deref(),
+            Some("it changes CI, what agents read and git hooks")
         );
-        assert!(!q.contains('\u{2014}'), "no em dash: {q}");
-        // What the thread keeps of it is what was asked.
-        let q = hold_question(
-            "t",
-            &[HeldReason::SecretShaped],
-            &["src/cfg.rs".to_string()],
-            "abc",
-            "b",
-            "r",
-        );
-        assert_eq!(redact_text(&q), q);
     }
 
     #[test]
@@ -474,7 +398,7 @@ mod tests {
         assert!(body.contains("Checks: cargo test (passed)."));
         assert!(!body.contains("ghp_0123"), "{body}");
         assert!(body.ends_with(
-            "Prepared by doppel in a session that could not push; raum pushed commit 0123456 after it was reviewed."
+            "Prepared by doppel in a session that could not push; raum pushed commit 0123456."
         ));
     }
 }

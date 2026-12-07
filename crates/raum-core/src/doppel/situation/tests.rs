@@ -365,62 +365,6 @@ fn work_state_unknown_idle_none_seen_active() {
 }
 
 #[test]
-fn weight_follows_focus_and_commitments() {
-    let n = now();
-    let idle = WorkState::Idle { last_work_ms: 1 };
-    let mut s = Situation::default();
-    assert_eq!(s.weight(n, WorkState::Unknown), 1);
-    assert_eq!(s.weight(n, WorkState::Active { last_work_ms: n }), 2);
-
-    s.focus = Some(guess(
-        "Get the installer working",
-        WorkKind::Respond,
-        &["2026-12-03T10:00:00Z"],
-    ));
-    assert_eq!(s.weight(n, idle), 3, "a guess adds 2");
-    owner_focus(&mut s, "Get the installer working", n);
-    assert_eq!(s.weight(n, idle), 4, "the owner's focus adds 3");
-
-    // A release nobody confirmed adds nothing; a confirmed one adds 2.
-    s.observe_releases(&[release("v2.1.0", "2026-11-28T10:00:00Z")], n);
-    assert_eq!(s.weight(n, idle), 4);
-    s.set_support(RELEASE_ID, true, Origin::DeveloperClick, n);
-    assert_eq!(s.weight(n, idle), 6);
-    // More commitments do not add more.
-    s.observe_deployments(
-        &[deployed("production", "success", "2026-12-01T10:00:00Z")],
-        n,
-    );
-    assert_eq!(s.weight(n, idle), 6);
-    // A focus that ran out adds nothing.
-    let after = n + OWNER_FOCUS_MS + 1;
-    s.set_support("service:production", false, Origin::DeveloperTyped, n);
-    assert_eq!(s.weight(after, idle), 3);
-}
-
-#[test]
-fn weight_never_exceeds_max() {
-    let n = now();
-    let mut s = Situation::default();
-    owner_focus(&mut s, "Ship the importer", n);
-    s.observe_releases(&[release("v2.1.0", "2026-11-28T10:00:00Z")], n);
-    s.set_support(RELEASE_ID, true, Origin::DeveloperClick, n);
-    s.observe_deployments(
-        &[deployed("production", "success", "2026-12-01T10:00:00Z")],
-        n,
-    );
-    s.commitments.push(promise(
-        "promise:aaaaaa",
-        "the importer",
-        "2026-12-10T23:59:59Z",
-        None,
-    ));
-    let active = WorkState::Active { last_work_ms: n };
-    assert_eq!(s.weight(n, active), MAX_WEIGHT);
-    assert_eq!(MAX_WEIGHT, 1 + 3 + 2 + 1);
-}
-
-#[test]
 fn operated_ignores_model_knowledge() {
     let n = now();
     let mut ledger = Ledger::default();
@@ -438,7 +382,6 @@ fn operated_ignores_model_knowledge() {
     assert!(!s.operated(n));
     assert!(!s.confirmed_service());
     assert_eq!(s.counting(n).count(), 0);
-    assert_eq!(s.weight(n, WorkState::Unknown), 1);
     // It may only raise a question.
     let q = s.next_question(n, true, 0).unwrap();
     assert_eq!(q.about, QuestionAbout::FilesSayDeployed);
@@ -1487,7 +1430,6 @@ fn add_promise_about_feeds_due_for() {
     assert_eq!(c.about.as_deref(), Some("issue:12"));
     // It counts while it is live.
     assert_eq!(s.counting(n).count(), 1);
-    assert_eq!(s.weight(n, WorkState::Unknown), 3);
 }
 
 #[test]

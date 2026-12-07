@@ -1,27 +1,33 @@
 //! A check a session left open, followed per check, worktree and revision
-//! to its own receipt or a CI workflow known to run it.
+//! until code confirms the CI run a look names for it.
 //!
 //! A look reports, per finished turn, what its final message says about
 //! the checks for that change (`verify` ops). Code keeps a claim only when
 //! the turn was shown and the quote is really in its final message
-//! ([`verify_claims`]), opens one duty per check, worktree and revision
-//! ([`apply_verify_claims`]), and from then on follows it without a model
-//! ([`step`]): until the change is committed, then until a later session
-//! ran the same check on that work or a workflow known to run it finished
-//! at that commit. Running out of time ends on the developer, never green.
+//! ([`verify_claims`]), and opens one duty per check, worktree and revision
+//! ([`apply_verify_claims`]). A beat follows it without a model ([`step`]):
+//! until the change is committed, then it keeps the branch's newest CI runs
+//! next to the check ([`VerifyDetail::runs`]). The next look is shown them
+//! ([`check_lines`]) and says which run covers the check, or that none does
+//! (`verify` with the check's id, [`apply_run_answers`]). Code settles the check
+//! only when that run was shown with it, passed, and is at the commit or at
+//! one that contains it (one ancestry question at the next beat, [`pair`]);
+//! the run failing there hands it to the developer. Nothing covering it
+//! after a day hands it to the developer too, in the session's words.
+//! Running out of time ends on the developer, never green.
 //!
 //! The turns three failed looks in a row read without judging are kept on
 //! the ledger (`Ledger::unjudged_turns`) and shown to the next look.
 
-use std::collections::BTreeMap;
-
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tracing::{info, warn};
 
 use super::engine::{CiRun, Look, Reads, Seen};
 use super::{
     Actor, COMMIT_WAIT_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, GIVE_UP_MS,
-    NewDuty, Opened, Revision, Step, Tell, UNJUDGED_KEEP_MS, check_key, claim_prefix, one_line,
-    tell, turn_claimed, verify_subject,
+    NewDuty, Opened, Revision, Step, Tell, UNJUDGED_KEEP_MS, claim_prefix, one_line, tell,
+    turn_claimed, verify_subject,
 };
 use crate::doppel::model::{DoppelOp, JournalEntry, JournalKind, Ledger};
 use crate::doppel::origin::Origin;
@@ -31,8 +37,6 @@ use crate::doppel::store::{DoppelStore, DutyFilter};
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod workflow_tests;
 
 /// The op a look reports a finished turn's checks with.
 pub const VERIFY_OP: &str = "verify";
@@ -44,12 +48,16 @@ const MIN_QUOTE_CHARS: usize = 8;
 const MAX_QUOTE_SHOWN: usize = 160;
 /// Longest check name put into a title.
 const MAX_CHECK_SHOWN: usize = 60;
-/// Commits a duty asks about per beat, for runs and receipts on others.
-const MAX_PAIRS_PER_DUTY: usize = 12;
+/// Runs kept next to a check, newest first: what a look is shown of them.
+pub const MAX_RUNS_SHOWN: usize = 6;
+/// Checks one look is shown with their runs.
+pub const MAX_CHECKS_SHOWN: usize = 5;
+/// Longest workflow name shown.
+const MAX_WORKFLOW_SHOWN: usize = 80;
 
 /// Waiting for the change to be committed.
 pub const STEP_COMMIT: &str = "commit";
-/// Waiting for a workflow known to run the check, or a later receipt.
+/// Committed: waiting for a CI run a look names for it.
 pub const STEP_CI: &str = "ci";
 /// Nothing to follow (not a git repository): only the developer settles it.
 pub const STEP_NONE: &str = "none";
@@ -91,27 +99,25 @@ pub struct VerifyClaim {
     pub kind: ClaimKind,
     /// The check as the message names it.
     pub check: String,
-    pub check_key: String,
+    /// The check as said, lowercase on one line: one duty per turn and
+    /// check, part of its subject.
+    pub key: String,
     /// The quote from the final message, without its marks, redacted and
     /// clipped for a result line.
     pub quote: String,
 }
 
 impl VerifyClaim {
-    /// `"{session}#{seq}#{check key}"`: what the duty's evidence keeps, so
-    /// the turn is never applied twice.
+    /// `"{session}#{seq}#{key}"`: what the duty's evidence keeps, so the
+    /// turn is never applied twice.
     #[must_use]
     pub fn id(&self) -> String {
-        format!(
-            "{}{}",
-            claim_prefix(&self.session, self.seq),
-            self.check_key
-        )
+        format!("{}{}", claim_prefix(&self.session, self.seq), self.key)
     }
 
     #[must_use]
     pub fn subject(&self) -> String {
-        verify_subject(&self.worktree, self.revision.as_ref(), &self.check_key)
+        verify_subject(&self.worktree, self.revision.as_ref(), &self.key)
     }
 }
 
@@ -146,7 +152,7 @@ pub fn verify_claims(shown: &[JournalEntry], ops: &[DoppelOp], root: &str) -> Ve
         };
         if claims
             .iter()
-            .any(|c| c.seq == claim.seq && c.check_key == claim.check_key)
+            .any(|c| c.seq == claim.seq && c.key == claim.key)
         {
             continue;
         }
@@ -162,7 +168,8 @@ fn claim(shown: &[JournalEntry], op: &DoppelOp, root: &str) -> Option<VerifyClai
         .find(|e| e.seq == seq && e.kind == JournalKind::Completed)?;
     let kind = ClaimKind::parse(op.kind.as_deref()?)?;
     let check = op.note.as_deref().map(one_line).unwrap_or_default();
-    let key = check_key(&check);
+    let key: String = squash(&check).chars().take(MAX_CHECK_SHOWN).collect();
+    let key = key.trim_end().to_string();
     if key.is_empty() {
         return None;
     }
@@ -183,7 +190,7 @@ fn claim(shown: &[JournalEntry], op: &DoppelOp, root: &str) -> Option<VerifyClai
         revision: entry.revision.clone(),
         kind,
         check: clip(&check, MAX_CHECK_SHOWN),
-        check_key: key,
+        key,
         quote: clip(&redact_text(&one_line(quote)), MAX_QUOTE_SHOWN),
     })
 }
@@ -374,11 +381,9 @@ fn new_duty(claim: &VerifyClaim, evidence: Evidence) -> NewDuty {
         next_actor,
         step: follow.to_string(),
         anchor: super::Anchor {
-            session: Some(claim.session.clone()),
             worktree: Some(claim.worktree.clone()),
             revision: claim.revision.clone(),
             check: Some(claim.check.clone()),
-            check_key: Some(claim.check_key.clone()),
             ..super::Anchor::default()
         },
         evidence: vec![evidence],
@@ -409,26 +414,82 @@ fn title(check: &str, revision: Option<&Revision>) -> String {
 
 // ---- following -----------------------------------------------------------
 
-/// The settled verify duties a later session's own words closed: done,
-/// their last evidence from a session. Each is a receipt for live duties
-/// of the same check and worktree at a revision it includes.
-#[must_use]
-pub fn receipts(duties: &[Duty]) -> Vec<Duty> {
-    duties
-        .iter()
-        .filter(|d| d.kind == DutyKind::Verify && d.state == DutyState::Done)
-        .filter(|d| {
-            d.evidence
-                .last()
-                .is_some_and(|e| e.source == EvidenceSource::Session)
+/// One finished CI run as a look is shown it next to a check.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShownRun {
+    /// GitHub's number for the run, the last part of its address.
+    pub id: u64,
+    pub workflow: String,
+    pub head: String,
+    pub conclusion: String,
+    pub url: String,
+}
+
+impl ShownRun {
+    /// `None` for a run still going, or whose address carries no number:
+    /// it cannot be named.
+    fn of(run: &CiRun) -> Option<Self> {
+        if run.status != "completed" {
+            return None;
+        }
+        let id = run.url.rsplit('/').next()?.parse().ok()?;
+        Some(Self {
+            id,
+            workflow: run.workflow.clone(),
+            head: run.head_sha.clone(),
+            conclusion: run.conclusion.clone(),
+            url: run.url.clone(),
         })
-        .cloned()
-        .collect()
+    }
+
+    fn passed(&self) -> bool {
+        self.conclusion == "success"
+    }
+
+    fn failed(&self) -> bool {
+        matches!(
+            self.conclusion.as_str(),
+            "failure" | "timed_out" | "startup_failure"
+        )
+    }
+
+    fn short(&self) -> &str {
+        self.head.get(..7).unwrap_or(&self.head)
+    }
+}
+
+/// A verify duty's runs (its `detail`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VerifyDetail {
+    /// The branch's newest finished runs as the last beat read them, at
+    /// most [`MAX_RUNS_SHOWN`]: what a look is shown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<ShownRun>,
+    /// The run a look named at another commit: settled or ruled out at the
+    /// next beat that learns whether it contains this one ([`pair`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named: Option<ShownRun>,
+    /// Runs a look named whose commit does not contain this one: never
+    /// shown again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ruled_out: Vec<u64>,
+}
+
+impl VerifyDetail {
+    #[must_use]
+    pub fn of(duty: &Duty) -> Self {
+        serde_json::from_value(duty.detail.clone()).unwrap_or_default()
+    }
+
+    fn write(&self, duty: &mut Duty) {
+        duty.detail = serde_json::to_value(self).unwrap_or(Value::Null);
+    }
 }
 
 /// What a verify duty needs read this beat: its worktree while the change
-/// is not committed; the branch's runs and the workflow files at the
-/// commit after.
+/// is not committed; the branch's runs after.
 pub fn reads(duty: &Duty, reads: &mut Reads) {
     if !duty.state.is_live() {
         return;
@@ -440,91 +501,37 @@ pub fn reads(duty: &Duty, reads: &mut Reads) {
             }
         }
         STEP_CI => {
-            if let Some(r) = &duty.anchor.revision {
-                if !r.branch.is_empty() {
-                    reads.branches.insert(r.branch.clone());
-                }
-                reads.workflow_heads.insert(r.head.clone());
+            if let Some(r) = &duty.anchor.revision
+                && !r.branch.is_empty()
+            {
+                reads.branches.insert(r.branch.clone());
             }
         }
         _ => {}
     }
 }
 
-/// The `(base, head)` pairs whose ancestry a live verify duty needs: its
-/// commit against the commits of the branch's runs (step `ci`) and, for a
-/// committed revision, against the receipts of the same check.
+/// The one `(base, head)` pair a live verify duty needs: its commit against
+/// the commit of the run a look named for it.
 #[must_use]
-pub fn pairs(
-    duty: &Duty,
-    ci: &BTreeMap<String, Look<Vec<CiRun>>>,
-    receipts: &[Duty],
-) -> Vec<(String, String)> {
-    let Some(rev) = duty
-        .anchor
-        .revision
-        .as_ref()
-        .filter(|_| duty.state.is_live())
-    else {
-        return Vec::new();
-    };
-    let mut heads: Vec<String> = Vec::new();
-    let mut add = |head: &str| {
-        if !head.is_empty() && head != rev.head && !heads.iter().any(|h| h == head) {
-            heads.push(head.to_string());
-        }
-    };
-    if !rev.dirty {
-        for receipt in receipts.iter().filter(|r| same_check(duty, r)) {
-            if let Some(r) = &receipt.anchor.revision {
-                add(&r.head);
-            }
-        }
+pub fn pair(duty: &Duty) -> Option<(String, String)> {
+    if !duty.state.is_live() || duty.step != STEP_CI {
+        return None;
     }
-    if duty.step == STEP_CI
-        && let Some(Look::Seen(runs)) = ci.get(&rev.branch)
-    {
-        for run in runs {
-            add(&run.head_sha);
-        }
-    }
-    heads
-        .into_iter()
-        .take(MAX_PAIRS_PER_DUTY)
-        .map(|h| (rev.head.clone(), h))
-        .collect()
+    let rev = duty.anchor.revision.as_ref()?;
+    let named = VerifyDetail::of(duty).named?;
+    (named.head != rev.head).then(|| (rev.head.clone(), named.head))
 }
 
-fn same_check(duty: &Duty, other: &Duty) -> bool {
-    other.id != duty.id
-        && other.anchor.worktree.is_some()
-        && other.anchor.worktree == duty.anchor.worktree
-        && other.anchor.check_key.is_some()
-        && other.anchor.check_key == duty.anchor.check_key
-}
-
-/// Whether `head` includes `base`: the same commit, or the beat saw it.
-pub(super) fn includes(seen: &Seen, base: &str, head: &str) -> bool {
-    base == head
-        || seen
-            .contains
-            .get(&(base.to_string(), head.to_string()))
-            .copied()
-            .unwrap_or(false)
-}
-
-/// One verify duty's step. First a receipt: a later session ran the same
-/// check in the same worktree on a revision that includes this one. Then,
-/// step `commit`: the worktree's head moved (follow the new commit), the
-/// worktree is gone, or the change is still not committed after
-/// [`COMMIT_WAIT_MS`]. Step `ci`: the workflows known to run the check at
-/// the commit, and their newest finished runs on the branch at that commit
-/// or one that includes it. A blocked duty only ever moves to done.
+/// One verify duty's step. Step `commit`: the worktree's head moved
+/// (follow the new commit), the worktree is gone, or the change is still
+/// not committed after [`COMMIT_WAIT_MS`]. Step `ci`: the run a look named
+/// at another commit, once the beat knows whether that commit contains
+/// this one; then the branch's runs, kept for the next look, and after
+/// [`GIVE_UP_MS`] without a covering run, the developer. A blocked duty
+/// only ever moves to done.
 #[must_use]
-pub fn step(duty: &Duty, _ledger: &Ledger, seen: &Seen, receipts: &[Duty]) -> Step {
-    if let Some(receipt) = receipt_for(duty, seen, receipts) {
-        return settled_by_receipt(duty, receipt, seen.now_ms);
-    }
+pub fn step(duty: &Duty, _ledger: &Ledger, seen: &Seen) -> Step {
     match duty.step.as_str() {
         STEP_COMMIT => commit_step(duty, seen),
         STEP_CI => ci_step(duty, seen),
@@ -532,52 +539,18 @@ pub fn step(duty: &Duty, _ledger: &Ledger, seen: &Seen, receipts: &[Duty]) -> St
     }
 }
 
-fn receipt_for<'a>(duty: &Duty, seen: &Seen, receipts: &'a [Duty]) -> Option<&'a Duty> {
-    let rev = duty.anchor.revision.as_ref()?;
-    receipts.iter().filter(|r| same_check(duty, r)).find(|r| {
-        let Some(theirs) = &r.anchor.revision else {
-            return false;
-        };
-        if theirs.head == rev.head {
-            // Uncommitted work is only vouched for by a run on the same
-            // uncommitted work.
-            theirs.dirty || !rev.dirty
-        } else {
-            !rev.dirty && includes(seen, &rev.head, &theirs.head)
-        }
-    })
-}
-
-fn settled_by_receipt(duty: &Duty, receipt: &Duty, now: u64) -> Step {
-    let quote = receipt
-        .evidence
-        .iter()
-        .rev()
-        .find(|e| e.source == EvidenceSource::Session)
-        .map(|e| e.text.clone())
-        .unwrap_or_default();
-    let mut d = duty.clone();
-    d.state = DutyState::Done;
-    d.next_actor = Actor::Doppel;
-    d.result = Some(format!("A later session ran it: “{quote}”."));
-    d.retry_at_ms = None;
-    d.evidence.push(Evidence {
-        source: EvidenceSource::Session,
-        revision: receipt.anchor.revision.as_ref().map(|r| r.head.clone()),
-        at_ms: now,
-        text: quote,
-        ..Evidence::default()
-    });
-    Step::To(Box::new(d))
-}
-
 /// Hand it to the developer with `result`, once: a duty already blocked on
-/// them stays as it is.
-fn block(duty: &Duty, now: u64, result: String, source: EvidenceSource, url: Option<&str>) -> Step {
-    if duty.state == DutyState::Blocked && duty.next_actor == Actor::Developer {
-        return Step::Stay;
+/// them stays as it is. Whether it changed.
+fn hand_over(
+    d: &mut Duty,
+    now: u64,
+    result: String,
+    source: EvidenceSource,
+    url: Option<&str>,
+) -> bool {
+    if d.state == DutyState::Blocked && d.next_actor == Actor::Developer {
+        return false;
     }
-    let mut d = duty.clone();
     d.state = DutyState::Blocked;
     d.next_actor = Actor::Developer;
     d.evidence.push(Evidence {
@@ -585,11 +558,20 @@ fn block(duty: &Duty, now: u64, result: String, source: EvidenceSource, url: Opt
         revision: d.anchor.revision.as_ref().map(|r| r.head.clone()),
         at_ms: now,
         text: result.clone(),
-        url: url.map(str::to_owned),
+        url: url.filter(|u| !u.is_empty()).map(str::to_owned),
         claim: None,
     });
     d.result = Some(result);
-    Step::To(Box::new(d))
+    true
+}
+
+fn block(duty: &Duty, now: u64, result: String, source: EvidenceSource, url: Option<&str>) -> Step {
+    let mut d = duty.clone();
+    if hand_over(&mut d, now, result, source, url) {
+        Step::To(Box::new(d))
+    } else {
+        Step::Stay
+    }
 }
 
 fn commit_step(duty: &Duty, seen: &Seen) -> Step {
@@ -632,247 +614,304 @@ fn commit_step(duty: &Duty, seen: &Seen) -> Step {
     }
 }
 
-/// A run's result for the check.
-enum Verdict<'a> {
-    Passed(&'a CiRun),
-    Failed(&'a CiRun),
-}
-
-fn ci_step(duty: &Duty, seen: &Seen) -> Step {
-    let now = seen.now_ms;
-    let (Some(rev), Some(key)) = (&duty.anchor.revision, &duty.anchor.check_key) else {
-        return Step::Stay;
+/// `run` covers the check at its commit or one that contains it: done when
+/// it passed, on the developer when it failed. Whether it changed.
+fn covered(d: &mut Duty, run: &ShownRun, now: u64) -> bool {
+    let Some(short) = d.anchor.revision.as_ref().map(|r| r.short().to_string()) else {
+        return false;
     };
-    let check = duty.anchor.check.as_deref().unwrap_or(key);
-    let short = rev.short();
-    let files = match seen.workflows.get(&rev.head) {
-        None | Some(Look::NotAsked) => return Step::Stay,
-        Some(Look::Blind(why)) => return Step::Blind(why.clone()),
-        Some(Look::Gone) => {
-            return block(
-                duty,
-                now,
-                format!("Commit {short} is no longer in the repository."),
-                EvidenceSource::Code,
-                None,
-            );
-        }
-        Some(Look::Seen(files)) => files,
-    };
-    let known = workflows_running(key, files);
-    if known.is_empty() {
-        return block(
-            duty,
-            now,
-            format!("No CI workflow is known to run {check}."),
-            EvidenceSource::Code,
-            None,
-        );
-    }
-    if rev.branch.is_empty() {
-        return Step::Blind("the worktree is not on a branch".to_string());
-    }
-    let runs = match seen.ci.get(&rev.branch) {
-        None | Some(Look::NotAsked) => return Step::Stay,
-        Some(Look::Blind(why)) => return Step::Blind(why.clone()),
-        Some(Look::Gone) => return Step::Blind(format!("no runs listed for {}", rev.branch)),
-        Some(Look::Seen(runs)) => runs,
-    };
-    let mut verdicts: Vec<Verdict<'_>> = Vec::new();
-    let mut running = false;
-    for workflow in &known {
-        // Newest first: the newest finished run at this commit or a later
-        // one decides; a cancelled or skipped run is no result.
-        for run in runs
-            .iter()
-            .filter(|r| &r.workflow == workflow && includes(seen, &rev.head, &r.head_sha))
-        {
-            if run.status != "completed" {
-                running = true;
-                continue;
-            }
-            match run.conclusion.as_str() {
-                "success" => {
-                    verdicts.push(Verdict::Passed(run));
-                    break;
-                }
-                "failure" | "timed_out" | "startup_failure" => {
-                    verdicts.push(Verdict::Failed(run));
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(Verdict::Failed(run)) = verdicts.iter().find(|v| matches!(v, Verdict::Failed(_))) {
-        return block(
-            duty,
-            now,
-            format!("CI failed on {short}: {}.", run.workflow),
-            EvidenceSource::Ci,
-            Some(&run.url),
-        );
-    }
-    if let Some(Verdict::Passed(run)) = verdicts.first() {
-        let mut d = duty.clone();
+    let mut detail = VerifyDetail::of(d);
+    detail.named = None;
+    if run.passed() {
+        let check = d.anchor.check.clone().unwrap_or_default();
         let result = format!("CI ran {check} on {short}: {} passed.", run.workflow);
+        detail.write(d);
         d.state = DutyState::Done;
         d.next_actor = Actor::Doppel;
         d.retry_at_ms = None;
         d.evidence.push(Evidence {
             source: EvidenceSource::Ci,
-            revision: Some(run.head_sha.clone()),
+            revision: Some(run.head.clone()),
             at_ms: now,
             text: result.clone(),
             url: Some(run.url.clone()).filter(|u| !u.is_empty()),
             claim: None,
         });
         d.result = Some(result);
-        return Step::To(Box::new(d));
-    }
-    if now.saturating_sub(duty.step_since_ms) >= GIVE_UP_MS {
-        return block(
-            duty,
+        true
+    } else if run.failed() {
+        detail.write(d);
+        hand_over(
+            d,
             now,
-            format!("No run of {} for {short} in a day.", known.join(" or ")),
+            format!("CI failed on {short}: {}.", run.workflow),
             EvidenceSource::Ci,
+            Some(&run.url),
+        )
+    } else {
+        false
+    }
+}
+
+/// What the session said about the check, as its claim quoted it.
+fn session_words(duty: &Duty) -> String {
+    duty.evidence
+        .iter()
+        .find(|e| e.source == EvidenceSource::Session && !e.text.trim().is_empty())
+        .map(|e| e.text.clone())
+        .or_else(|| duty.anchor.check.clone())
+        .unwrap_or_default()
+}
+
+fn ci_step(duty: &Duty, seen: &Seen) -> Step {
+    let now = seen.now_ms;
+    let Some(rev) = duty
+        .anchor
+        .revision
+        .as_ref()
+        .filter(|_| duty.state != DutyState::Blocked)
+    else {
+        // Told already: the developer settles it.
+        return Step::Stay;
+    };
+    let mut d = duty.clone();
+    let mut detail = VerifyDetail::of(duty);
+    let mut changed = false;
+    // The run a look named at another commit: its one ancestry question.
+    if let Some(named) = detail.named.clone()
+        && let Some(&contains) = seen.contains.get(&(rev.head.clone(), named.head.clone()))
+    {
+        if contains {
+            covered(&mut d, &named, now);
+            return Step::To(Box::new(d));
+        }
+        detail.named = None;
+        detail.ruled_out.push(named.id);
+        d.evidence.push(Evidence {
+            source: EvidenceSource::Code,
+            revision: Some(named.head.clone()),
+            at_ms: now,
+            text: format!(
+                "Run {} ({}) is at {}, which does not contain {}.",
+                named.id,
+                named.workflow,
+                named.short(),
+                rev.short()
+            ),
+            url: Some(named.url.clone()).filter(|u| !u.is_empty()),
+            claim: None,
+        });
+        changed = true;
+    }
+    if rev.branch.is_empty() {
+        return Step::Blind("the worktree is not on a branch".to_string());
+    }
+    let shown: Vec<ShownRun> = match seen.ci.get(&rev.branch) {
+        None | Some(Look::NotAsked) => detail.runs.clone(),
+        Some(Look::Blind(why)) => return Step::Blind(why.clone()),
+        Some(Look::Gone) => return Step::Blind(format!("no runs listed for {}", rev.branch)),
+        Some(Look::Seen(runs)) => {
+            let mut shown: Vec<ShownRun> = Vec::new();
+            for run in runs.iter().filter_map(ShownRun::of) {
+                if !detail.ruled_out.contains(&run.id) && !shown.iter().any(|r| r.id == run.id) {
+                    shown.push(run);
+                }
+            }
+            shown.truncate(MAX_RUNS_SHOWN);
+            shown
+        }
+    };
+    // A day without a run confirmed for it, a named one whose commit git
+    // could not place included.
+    if now.saturating_sub(duty.step_since_ms) >= GIVE_UP_MS {
+        detail.named = None;
+        detail.runs = shown;
+        detail.write(&mut d);
+        hand_over(
+            &mut d,
+            now,
+            format!(
+                "No CI run was confirmed for it in a day. The session said: “{}”.",
+                session_words(duty)
+            ),
+            EvidenceSource::Code,
             None,
         );
-    }
-    if running && duty.state != DutyState::Blocked && duty.state != DutyState::Waiting {
-        let mut d = duty.clone();
-        d.state = DutyState::Waiting;
-        d.next_actor = Actor::Outside;
         return Step::To(Box::new(d));
     }
-    Step::Stay
+    if shown != detail.runs {
+        detail.runs = shown;
+        changed = true;
+    }
+    if !changed {
+        return Step::Stay;
+    }
+    detail.write(&mut d);
+    Step::To(Box::new(d))
 }
 
-// ---- which workflows run a check -----------------------------------------
+// ---- what a look says about the runs --------------------------------------
 
-/// Words too common to name a check on their own in a command line.
-const GENERIC_WORDS: &[&str] = &["test", "check", "build", "ci"];
-
-/// The workflows (their top-level `name:`, else their path, as `gh run
-/// list` names them) known to run the check `check_key`, from their files
-/// as `(path, text)`. A line scan, no YAML parser:
-///
-/// - a key of two words or more ("cargo test") matches a `run:` line, or a
-///   line of a `run: |` block, that contains it;
-/// - a one-word key ("e2e") matches a job id or a job or step `name:` equal
-///   to it (a trailing "s" aside), and a `run:` line holding it as a whole
-///   word, unless it is one of `test`, `check`, `build`, `ci`.
-///
-/// No match means unknown, never a guess.
+/// The checks a look is shown with their runs: live, committed (step
+/// `ci`), not handed to the developer yet, no named run waiting for its
+/// ancestry question, at least one run; the oldest first, at most
+/// [`MAX_CHECKS_SHOWN`].
 #[must_use]
-pub fn workflows_running(check_key: &str, files: &[(String, String)]) -> Vec<String> {
-    let key = squash(check_key);
-    if key.is_empty() {
-        return Vec::new();
-    }
-    let mut names: Vec<String> = Vec::new();
-    for (path, text) in files {
-        if runs_check(&key, text) {
-            let name = workflow_name(text).unwrap_or_else(|| path.clone());
-            if !names.contains(&name) {
-                names.push(name);
-            }
+pub fn open_checks(duties: &[Duty]) -> Vec<Duty> {
+    let mut checks: Vec<Duty> = duties
+        .iter()
+        .filter(|d| {
+            d.kind == DutyKind::Verify
+                && d.state.is_live()
+                && d.state != DutyState::Blocked
+                && d.step == STEP_CI
+                && d.anchor.revision.is_some()
+        })
+        .filter(|d| {
+            let detail = VerifyDetail::of(d);
+            detail.named.is_none() && !detail.runs.is_empty()
+        })
+        .cloned()
+        .collect();
+    checks.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then(a.id.cmp(&b.id)));
+    checks.truncate(MAX_CHECKS_SHOWN);
+    checks
+}
+
+/// The lines a look is shown for `checks` ([`open_checks`]): each check
+/// with its id and the session's words, then its runs with their number,
+/// workflow, result and commit.
+#[must_use]
+pub fn check_lines(checks: &[Duty]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for duty in checks {
+        let Some(rev) = &duty.anchor.revision else {
+            continue;
+        };
+        lines.push(format!(
+            "[{}] {} — the session said: “{}”",
+            duty.id,
+            one_line(&duty.title),
+            one_line(&redact_text(&session_words(duty)))
+        ));
+        for run in VerifyDetail::of(duty).runs {
+            let here = if run.head == rev.head {
+                " (this commit)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  run {}: {}, {}, at {}{here}",
+                run.id,
+                clip(&one_line(&redact_text(&run.workflow)), MAX_WORKFLOW_SHOWN),
+                one_line(&run.conclusion),
+                run.short()
+            ));
         }
     }
-    names
+    lines
 }
 
-fn indent(line: &str) -> usize {
-    line.len() - line.trim_start().len()
-}
-
-/// A YAML scalar without its quotes and trailing comment.
-fn scalar(value: &str) -> &str {
-    let value = value.trim();
-    let value = if value.starts_with(['"', '\'']) {
-        value
-    } else {
-        value.split(" #").next().unwrap_or(value).trim()
-    };
-    value.trim_matches(['"', '\'']).trim()
-}
-
-/// The workflow's own top-level `name:`.
-fn workflow_name(text: &str) -> Option<String> {
-    text.lines()
-        .filter(|l| indent(l) == 0)
-        .find_map(|l| l.strip_prefix("name:"))
-        .map(scalar)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-}
-
-fn runs_check(key: &str, text: &str) -> bool {
-    let one_word = !key.contains(' ');
-    let names_it = |name: &str| {
-        let name = squash(name);
-        name == key || name.strip_suffix('s') == Some(key) || key.strip_suffix('s') == Some(&name)
-    };
-    let in_command = |line: &str| {
-        let line = squash(line);
-        if one_word {
-            !GENERIC_WORDS.contains(&key)
-                && line
-                    .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-                    .any(|w| w == key)
-        } else {
-            line.contains(key)
-        }
-    };
-    let mut in_jobs = false;
-    let mut job_indent: Option<usize> = None;
-    let mut block_at: Option<usize> = None;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+/// Apply what a look said about the checks it was shown (`shown`, as it
+/// rendered them): a `verify` op with a check's id, `kind` `covered` and the
+/// run's number in `note`, or `kind` `none`; the first per check. A named
+/// run counts only when it is one of the runs shown with that check and it
+/// passed or failed: at the check's commit it settles the check now when it
+/// passed and hands it to the developer when it failed; at another commit
+/// it waits for the next beat's ancestry question ([`pair`]). Any other
+/// run, and `none`, change nothing. Returns how many ops were about a shown check, and what the
+/// developer must be told.
+pub fn apply_run_answers(
+    store: &DoppelStore,
+    slug: &str,
+    shown: &[Duty],
+    ops: &[DoppelOp],
+    now_ms: u64,
+) -> (usize, Vec<Tell>) {
+    let mut answered: Vec<&str> = Vec::new();
+    let mut tells = Vec::new();
+    for op in ops
+        .iter()
+        .filter(|op| op.op.trim().eq_ignore_ascii_case(VERIFY_OP))
+    {
+        let id = op
+            .id
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches(['[', ']']);
+        let Some(check) = shown
+            .iter()
+            .find(|d| d.id == id && !answered.contains(&d.id.as_str()))
+        else {
+            continue;
+        };
+        answered.push(&check.id);
+        if !op
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("covered"))
+        {
             continue;
         }
-        let at = indent(line);
-        if let Some(run_at) = block_at {
-            if at > run_at {
-                if in_command(trimmed) {
-                    return true;
-                }
-                continue;
-            }
-            block_at = None;
-        }
-        if at == 0 {
-            in_jobs = trimmed.trim_end() == "jobs:";
-            job_indent = None;
+        let number: String = op
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        // A cancelled or skipped run says nothing about the check.
+        let Some(run) = VerifyDetail::of(check)
+            .runs
+            .into_iter()
+            .find(|r| number.parse() == Ok(r.id) && (r.passed() || r.failed()))
+        else {
+            info!(project = slug, duty = %check.id, "doppel: a look named no run it was shown");
             continue;
-        }
-        if in_jobs {
-            let indent_of_jobs = *job_indent.get_or_insert(at);
-            if at == indent_of_jobs
-                && let Some(id) = trimmed.trim_end().strip_suffix(':')
-                && one_word
-                && names_it(scalar(id))
-            {
-                return true;
+        };
+        let mut before = None;
+        let written = store.update_duty(slug, &check.id, now_ms, |d| {
+            before = Some(d.clone());
+            let Some(rev) = d.anchor.revision.clone().filter(|_| {
+                d.state.is_live()
+                    && d.state != DutyState::Blocked
+                    && d.step == STEP_CI
+                    && d.anchor.revision == check.anchor.revision
+            }) else {
+                return false;
+            };
+            if run.head == rev.head {
+                return covered(d, &run, now_ms);
             }
-        }
-        let item = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-        if let Some(name) = item.strip_prefix("name:") {
-            if one_word && names_it(scalar(name)) {
-                return true;
-            }
-        } else if let Some(command) = item.strip_prefix("run:") {
-            let command = command.trim();
-            if command.starts_with(['|', '>']) {
-                // The block's lines are indented past the `run:` key.
-                block_at = Some(at + (trimmed.len() - item.len()));
-            } else if in_command(command) {
-                return true;
+            let mut detail = VerifyDetail::of(d);
+            detail.named = Some(run.clone());
+            detail.write(d);
+            d.retry_at_ms = None;
+            d.evidence.push(Evidence {
+                source: EvidenceSource::Model,
+                revision: Some(run.head.clone()),
+                at_ms: now_ms,
+                text: format!(
+                    "A look named run {} ({}) at {}.",
+                    run.id,
+                    run.workflow,
+                    run.short()
+                ),
+                url: Some(run.url.clone()).filter(|u| !u.is_empty()),
+                claim: None,
+            });
+            true
+        });
+        match written {
+            Ok(Some(after)) => tells.extend(tell(before.as_ref(), &after, now_ms)),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(project = slug, duty = %check.id, %e, "doppel: a named run was not written");
             }
         }
     }
-    false
+    (answered.len(), tells)
 }
 
 // ---- turns a failed look skipped -----------------------------------------

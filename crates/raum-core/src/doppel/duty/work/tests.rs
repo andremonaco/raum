@@ -1,10 +1,12 @@
 use super::*;
+use crate::doppel::duty::DAY_MS;
 use crate::doppel::duty::{ACTION_DONE, ACTION_DROP};
 use crate::doppel::effects::VerdictKind;
 use crate::doppel::origin::Origin;
 use crate::doppel::select::{SelectInput, rank_work};
 use crate::doppel::situation::{Action, Commitment, CommitmentKind};
 use crate::doppel::sources::builtin_source;
+use crate::doppel::tempo::Pace;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
 
@@ -21,8 +23,7 @@ fn duty(id: &str, kind: DutyKind, subject: &str) -> Duty {
         updated_at_ms: NOW - HOUR_MS,
         actor_since_ms: NOW - 2 * DAY_MS,
         origin: Origin::ObservedByCode,
-        run_cap: spec(kind).map_or(0, |s| s.run_cap),
-        cost_cap_micros: spec(kind).map_or(0, |s| s.cost_cap_micros),
+        run_cap: spec(kind).map_or(0, |_| RUNS_PER_DUTY),
         ..Duty::default()
     }
 }
@@ -31,7 +32,6 @@ fn budget() -> Budget {
     Budget {
         spent: false,
         pace: Pace::Full,
-        frees_at_ms: None,
     }
 }
 
@@ -40,15 +40,11 @@ fn gate(duty: &Duty) -> GateInput<'_> {
         duty,
         spec: spec(duty.kind).unwrap(),
         budget: budget(),
-        estimate_micros: Some(10_000),
         paused: false,
         muted: false,
-        backing_off: false,
         session_working: false,
-        kind_runs_today: 0,
-        oldest_kind_run_ms: None,
         look_runs_today: 0,
-        look_share: 10,
+        look_cap: 10,
         strong_runs_today: 0,
         strong_cap: 2,
         research_auto: true,
@@ -79,17 +75,10 @@ fn every_kind_has_a_spec_and_a_registered_source() {
         assert!(work_kind(kind).is_some(), "{kind:?}");
         // The picker lifts what is due; a kind's home is never Due.
         assert_ne!(spec.rung, Rung::Due, "{kind:?}");
-        // An unpriced step is bounded by its run cap, a priced one also by
-        // its money cap.
-        assert!(spec.run_cap > 0 && spec.cost_cap_micros > 0, "{kind:?}");
-        assert!(spec.daily_runs > 0, "{kind:?}");
-        // What a sync opens carries the kind's caps: a duty without them
-        // may not spend at all.
+        // What a sync opens carries the one number of runs per duty: a duty
+        // without runs may not spend at all.
         let new = new_duty(kind, "s:1", "S", NOW).unwrap();
-        assert_eq!(
-            (new.run_cap, new.cost_cap_micros, new.step.as_str()),
-            (spec.run_cap, spec.cost_cap_micros, ASK_STEP)
-        );
+        assert_eq!((new.run_cap, new.step.as_str()), (RUNS_PER_DUTY, ASK_STEP));
         assert_eq!(
             (new.state, new.next_actor),
             (DutyState::Open, Actor::Doppel)
@@ -118,140 +107,120 @@ fn every_kind_has_a_spec_and_a_registered_source() {
 }
 
 #[test]
-fn pace_needs_follow_the_budget() {
-    use PaceNeed::{Optional, Routine, Urgent};
-    let table = [
-        (Pace::Full, [true, true, true]),
-        (Pace::Saving, [true, true, false]),
-        (Pace::Low, [true, false, false]),
-        (Pace::Spent, [false, false, false]),
-    ];
-    for (pace, [urgent, routine, optional]) in table {
-        assert_eq!(pace_allows(Urgent, pace), urgent, "urgent at {pace:?}");
-        assert_eq!(pace_allows(Routine, pace), routine, "routine at {pace:?}");
-        assert_eq!(
-            pace_allows(Optional, pace),
-            optional,
-            "optional at {pace:?}"
-        );
+fn only_exploring_and_tidying_wait_for_plenty_of_the_budget() {
+    // The pace table's promise: from half of the budget on, no exploring
+    // and no tidy pass; the other kinds run while a fifth is left.
+    for kind in MINE {
+        let optional = matches!(kind, DutyKind::Tidy | DutyKind::Evolve);
+        assert_eq!(spec(kind).unwrap().optional, optional, "{kind:?}");
     }
-    // Through the gate: an error in a log still runs at Low, a tidy pass
-    // only with plenty left.
-    let operate = duty("d1", DutyKind::Operate, "logs:web:ab12");
-    let tidy = duty("d2", DutyKind::Tidy, "tidy:2026-12-04");
-    let low = Budget {
-        pace: Pace::Low,
-        ..budget()
-    };
-    assert_eq!(
-        step_gate(&GateInput {
-            budget: low,
-            ..gate(&operate)
-        }),
-        Ok(())
-    );
-    assert!(
-        step_gate(&GateInput {
-            budget: Budget {
-                pace: Pace::Saving,
-                ..budget()
-            },
-            ..gate(&tidy)
-        })
-        .is_err()
-    );
-    assert_eq!(step_gate(&gate(&tidy)), Ok(()));
+    let table = [
+        (Pace::Full, true, true),
+        (Pace::Saving, true, false),
+        (Pace::Low, false, false),
+        (Pace::Spent, false, false),
+    ];
+    let respond = spec(DutyKind::Respond).unwrap();
+    let tidy = spec(DutyKind::Tidy).unwrap();
+    for (pace, routine, optional) in table {
+        let b = Budget { spent: false, pace };
+        assert_eq!(budget_allows(respond, b), routine, "routine at {pace:?}");
+        assert_eq!(budget_allows(tidy, b), optional, "optional at {pace:?}");
+    }
+    // A spent dollar budget stops every kind, whatever the pace says.
+    for kind in MINE {
+        let spent = Budget {
+            spent: true,
+            pace: Pace::Full,
+        };
+        assert!(!budget_allows(spec(kind).unwrap(), spent), "{kind:?}");
+    }
 }
 
 #[test]
-fn a_step_waits_for_the_budget_and_says_until_when() {
+fn the_budget_bounds_every_paid_step_and_it_waits_an_hour() {
+    for kind in MINE {
+        let mut d = duty("d1", kind, "s:1");
+        if kind == DutyKind::Evolve {
+            d.detail = serde_json::json!({"run": "strong"});
+        }
+        assert_eq!(step_gate(&gate(&d)), Ok(()), "{kind:?}");
+        for budget in [
+            Budget {
+                spent: true,
+                pace: Pace::Full,
+            },
+            Budget {
+                spent: false,
+                pace: Pace::Spent,
+            },
+            Budget {
+                spent: false,
+                pace: Pace::Low,
+            },
+        ] {
+            let deferral = step_gate(&GateInput { budget, ..gate(&d) }).unwrap_err();
+            assert_eq!(
+                deferral,
+                Deferral {
+                    why: BUDGET_WAIT.into(),
+                    retry_at_ms: Some(NOW + HOUR_MS),
+                    block: false,
+                },
+                "{kind:?} at {budget:?}"
+            );
+        }
+    }
+
+    // Written once: the next try, and the why as evidence, never twice in
+    // a row.
     let d = duty("d1", DutyKind::Respond, "issue:12");
-    // A dollar budget that frees up at 14:00.
-    let frees = NOW + 2 * HOUR_MS;
     let spent = Budget {
         spent: true,
         pace: Pace::Spent,
-        frees_at_ms: Some(frees),
     };
     let deferral = step_gate(&GateInput {
         budget: spent,
         ..gate(&d)
     })
     .unwrap_err();
-    assert_eq!(
-        deferral,
-        Deferral {
-            why: "Waiting for the budget".into(),
-            retry_at_ms: Some(frees),
-            block: false,
-        }
-    );
-    // A share of the plan says no time: an hour.
-    let unknown = step_gate(&GateInput {
-        budget: Budget {
-            frees_at_ms: None,
-            ..spent
-        },
-        ..gate(&d)
-    })
-    .unwrap_err();
-    assert_eq!(unknown.retry_at_ms, Some(NOW + HOUR_MS));
-    assert!(!unknown.block);
-
-    // Written once: the next try, and the why as evidence, never twice in
-    // a row.
     let mut written = d.clone();
     assert!(apply_deferral(&mut written, &deferral, NOW));
     assert!(apply_deferral(&mut written, &deferral, NOW + 1));
-    assert_eq!(written.retry_at_ms, Some(frees));
+    assert_eq!(written.retry_at_ms, Some(NOW + HOUR_MS));
     assert_eq!(written.state, DutyState::Open);
-    // The line reads "waiting for the budget until 14:00" from this.
+    // The line reads "waiting for the budget" from this.
     assert_eq!(written.result.as_deref(), Some(BUDGET_WAIT));
-    assert_eq!(deferral.why, BUDGET_WAIT);
     assert_eq!(
         written
             .evidence
             .iter()
-            .filter(|e| e.text == "Waiting for the budget")
+            .filter(|e| e.text == BUDGET_WAIT)
             .count(),
         1
     );
     // No longer wanted until then.
     assert!(!wants_step(&written, NOW));
-    assert!(wants_step(&written, frees));
+    assert!(wants_step(&written, NOW + HOUR_MS));
 
-    // The other waits say until when too.
+    // The other waits are an hour too.
     let later = |g: GateInput<'_>| step_gate(&g).unwrap_err();
-    let going_easy = later(GateInput {
-        backing_off: true,
-        ..gate(&d)
-    });
-    assert_eq!(
-        (going_easy.why.as_str(), going_easy.retry_at_ms),
-        ("doppel is going easy", Some(NOW + HOUR_MS))
-    );
-    // Another wait, or a failed run, no longer says it waits for the
-    // budget.
-    let mut other = written.clone();
-    assert!(apply_deferral(&mut other, &going_easy, frees));
-    assert_eq!(other.result, None);
-    let mut failed = written.clone();
-    step_failed(&mut failed, "codex timed out", frees);
-    assert_eq!(failed.result, None);
     let its_share = later(GateInput {
-        kind_runs_today: 6,
-        oldest_kind_run_ms: Some(NOW - 20 * HOUR_MS),
+        look_runs_today: 10,
         ..gate(&d)
     });
     assert_eq!(
         (its_share.why.as_str(), its_share.retry_at_ms),
-        ("Had its share today", Some(NOW + 4 * HOUR_MS))
+        ("Had its share today", Some(NOW + HOUR_MS))
     );
-    let looks = later(GateInput {
-        look_runs_today: 10,
-        ..gate(&d)
-    });
-    assert_eq!(looks.why, "Had its share today");
+    // Another wait, or a failed run, no longer says it waits for the
+    // budget.
+    let mut other = written.clone();
+    assert!(apply_deferral(&mut other, &its_share, NOW + HOUR_MS));
+    assert_eq!(other.result, None);
+    let mut failed = written.clone();
+    step_failed(&mut failed, "codex timed out", NOW + HOUR_MS);
+    assert_eq!(failed.result, None);
     let working = later(GateInput {
         session_working: true,
         ..gate(&d)
@@ -280,19 +249,12 @@ fn a_step_waits_for_the_budget_and_says_until_when() {
 }
 
 #[test]
-fn a_duty_never_starts_past_its_run_cap_even_when_unpriced() {
+fn a_duty_never_starts_past_its_runs_or_three_tries() {
     let mut d = duty("d1", DutyKind::Respond, "issue:12");
-    // Codex reports no price: the run cap still binds.
-    let unpriced = |d: &Duty| {
-        step_gate(&GateInput {
-            estimate_micros: None,
-            ..gate(d)
-        })
-    };
-    d.runs = 2;
-    assert_eq!(unpriced(&d), Ok(()));
-    d.runs = 3;
-    let refused = unpriced(&d).unwrap_err();
+    d.runs = RUNS_PER_DUTY - 1;
+    assert_eq!(step_gate(&gate(&d)), Ok(()));
+    d.runs = RUNS_PER_DUTY;
+    let refused = step_gate(&gate(&d)).unwrap_err();
     assert_eq!(
         refused,
         Deferral {
@@ -312,18 +274,19 @@ fn a_duty_never_starts_past_its_run_cap_even_when_unpriced() {
         Some("Had its share; waiting for you.")
     );
     assert!(!wants_step(&written, NOW + DAY_MS));
-
-    // A priced step that would pass the money cap is refused as well.
-    let mut priced = duty("d2", DutyKind::Respond, "issue:13");
-    priced.spent_micros = 200_000;
-    assert!(
-        step_gate(&GateInput {
-            estimate_micros: Some(60_000),
-            ..gate(&priced)
-        })
-        .unwrap_err()
-        .block
-    );
+    // An older row keeps the runs it was opened with; one without any may
+    // not spend at all.
+    let mut older = duty("d2", DutyKind::Tidy, "tidy:2026-12-01");
+    older.run_cap = 2;
+    older.runs = 2;
+    assert!(step_gate(&gate(&older)).unwrap_err().block);
+    older.run_cap = 0;
+    older.runs = 0;
+    assert!(step_gate(&gate(&older)).unwrap_err().block);
+    // What a step cost earlier does not stop it: the budget does.
+    let mut costly = duty("d4", DutyKind::Maintain, "update:serde");
+    costly.spent_micros = 5_000_000;
+    assert_eq!(step_gate(&gate(&costly)), Ok(()));
     // Three failed tries stop it too, and say so.
     let mut failing = duty("d3", DutyKind::Respond, "issue:14");
     for at in 0..3 {
@@ -782,16 +745,9 @@ fn a_reply_never_starts_work_or_grants_anything() {
             // runs stay, and it never sits at a step that runs by itself.
             assert_eq!(d.origin, before.origin, "{kind:?} {verdict:?}");
             assert_eq!(
-                (
-                    d.run_cap,
-                    d.cost_cap_micros,
-                    d.runs,
-                    d.spent_micros,
-                    d.attempts
-                ),
+                (d.run_cap, d.runs, d.spent_micros, d.attempts),
                 (
                     before.run_cap,
-                    before.cost_cap_micros,
                     before.runs,
                     before.spent_micros,
                     before.attempts

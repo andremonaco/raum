@@ -13,9 +13,8 @@ use crate::doppel::model::{Ledger, MessageScope, Refusal, Rule, ThreadMessage};
 use crate::doppel::origin::Origin;
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{
-    Change, Commitment, EvidenceKind, FOCUS_ID, Focus, FocusEvidence, PromiseRefusal,
+    Change, Commitment, EvidenceKind, Focus, FocusEvidence, PromiseRefusal,
 };
-use crate::doppel::understanding::checks::{CheckItem, leave_out};
 use crate::doppel::understanding::{Entry, MAX_PER_SLOT, Slot, parse_slot};
 use crate::usage::time::local_day_label;
 
@@ -24,15 +23,12 @@ pub const UNDO_CHANGED: &str = "It changed since; nothing was undone.";
 /// Undo of an effect that changed nothing, or that cannot be taken back (a
 /// run that was started).
 pub const NOTHING_TO_UNDO: &str = "There is nothing to undo here.";
-pub const FOCUS_CHANGED: &str = "That focus changed since; nothing was dropped.";
 pub const EMPTY_AFTER_REDACTION: &str =
     "Not saved: nothing was left of that once secrets were removed.";
 pub const TOO_MANY_COMMITMENTS: &str =
     "Not saved: this project has too many commitments. Remove one in its doppel settings.";
 /// A focus's evidence keeps this much of the message.
 pub const EXCERPT_CHARS: usize = 160;
-/// Leaving a check out of a question answered since.
-pub const QUESTION_ANSWERED: &str = "That question was answered since; nothing was left out.";
 /// Saying a note is wrong that is gone already.
 pub const NOTE_GONE: &str = "That note is gone already; nothing was forgotten.";
 
@@ -233,16 +229,6 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 take_change(e, change, now_ms);
             }
         }
-        Effect::Unfocus { focus_id, .. } => {
-            let live = ledger
-                .situation
-                .live_focus(now_ms)
-                .is_some_and(|f| f.id == focus_id);
-            match live.then(|| ledger.situation.forget(FOCUS_ID)).flatten() {
-                Some(change) => take_change(e, change, now_ms),
-                None => refuse(e, FOCUS_CHANGED, now_ms),
-            }
-        }
         Effect::Promise {
             text,
             due_ms,
@@ -285,12 +271,6 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 &format!("doppel no longer sees {subject}; nothing was noted."),
                 now_ms,
             ),
-        },
-        Effect::LeaveOut {
-            question_id, key, ..
-        } => match leave_out(ledger, &question_id, &key) {
-            Ok(change) => take_change(e, change, now_ms),
-            Err(_) => refuse(e, QUESTION_ANSWERED, now_ms),
         },
         Effect::Note { slot, text, part } => {
             match ledger
@@ -405,7 +385,7 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
         Effect::Task { item_id, .. } => item_id
             .as_deref()
             .is_some_and(|id| ledger.remove_requested(id, now_ms)),
-        Effect::Focus { .. } | Effect::Unfocus { .. } => {
+        Effect::Focus { .. } => {
             let focus = ledger.situation.focus.as_ref();
             if still_after(e, focus) {
                 let before: Option<Focus> = parse(e.before.as_ref());
@@ -447,25 +427,6 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
                 // "It runs somewhere" created the commitment: take it away.
                 (Some(at), None) if e.before.is_none() && still_after(e, current) => {
                     ledger.situation.commitments.remove(at);
-                    true
-                }
-                _ => false,
-            }
-        }
-        Effect::LeaveOut {
-            question_id, key, ..
-        } => {
-            let before: Option<CheckItem> = parse(e.before.as_ref());
-            let after = e.after.clone();
-            let item = ledger
-                .understanding
-                .question
-                .as_mut()
-                .filter(|q| q.id == *question_id)
-                .and_then(|q| q.items.iter_mut().find(|i| i.key == *key));
-            match (item, before) {
-                (Some(item), Some(before)) if json(&*item) == after => {
-                    *item = before;
                     true
                 }
                 _ => false,

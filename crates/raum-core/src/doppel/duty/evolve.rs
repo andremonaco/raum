@@ -36,6 +36,7 @@ use super::{
 use crate::config::Autonomy;
 use crate::doppel::origin::Origin;
 use crate::doppel::prompt::nothing_warranted;
+use crate::doppel::prompts::{block, fill};
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{EvidenceKind, Focus, FocusSource, Situation, WorkState, day_label};
 use crate::doppel::tempo::Pace;
@@ -135,11 +136,7 @@ pub struct EvolveDetail {
 impl EvolveDetail {
     #[must_use]
     pub fn of(duty: &Duty) -> Self {
-        serde_json::from_value(duty.detail.clone()).unwrap_or_default()
-    }
-
-    fn write(&self, duty: &mut Duty) {
-        duty.detail = serde_json::to_value(self).unwrap_or(Value::Null);
+        duty.detail_as()
     }
 }
 
@@ -306,12 +303,11 @@ pub fn opens(
         }
         .to_string(),
     );
-    new.detail = serde_json::to_value(EvolveDetail {
+    new.set_detail(&EvolveDetail {
         run,
         focus: focus.map(|f| snap(f, offset_min, now_ms)),
         ..EvolveDetail::default()
-    })
-    .unwrap_or(Value::Null);
+    });
     Some(new)
 }
 
@@ -382,18 +378,6 @@ pub fn seed_done(work: &mut WorkMemory, last_ideas_ms: u64) -> bool {
     true
 }
 
-/// Settle an exploration that no longer stands, quietly.
-pub fn replaced(duty: &mut Duty, why: &str) {
-    duty.state = DutyState::Dropped;
-    duty.result = Some(why.to_string());
-    duty.retry_at_ms = None;
-}
-
-/// `ideas` was switched off: the exploration ends, quietly.
-pub fn drop_muted(duty: &mut Duty) {
-    replaced(duty, "You switched exploring off.");
-}
-
 // ---- the step ------------------------------------------------------------
 
 /// What an exploration's step is shown besides its duty, read by code.
@@ -445,9 +429,11 @@ fn brief_head(
     let _ = write!(p, "Project: {} — {}\n\n{this_run}\n", m.project, m.root);
     let _ = writeln!(
         p,
-        "# The task\nExplore one direction for this project and bring back what you found. You \
-         can read the code{}; you change nothing.\n",
-        if web { " and the web" } else { "" }
+        "# The task\n{}\n",
+        fill(
+            block!(DUTY, "evolve.task"),
+            &[("web", if web { " and the web" } else { "" })]
+        )
     );
     let _ = writeln!(p, "# The direction\n{}", direction(d, m.offset_min, now_ms));
     for line in &m.commitments {
@@ -465,13 +451,7 @@ fn brief_head(
 /// answers in [`explore_schema`].
 fn explore_job(d: &EvolveDetail, this_run: &str, m: &ExploreMaterial, now_ms: u64) -> StepJob {
     let mut p = brief_head(d, this_run, m, false, now_ms);
-    p.push_str(
-        "# Your job\nFind at most three concrete things that would move the project in this \
-         direction, with the best value for the effort. For each, in `findings`: a one-line \
-         `title`, `why` it helps in this direction, the `files` it touches (`path:line`), and a \
-         rough `size` (hours or days).\nIf nothing is worth the developer's time, leave \
-         `findings` empty and say why in `nothing`. That is a complete answer.\n",
-    );
+    let _ = writeln!(p, "# Your job\n{}", block!(DUTY, "evolve.explore"));
     p.push_str(&m.memory);
     p.push_str(&m.playbook);
     StepJob {
@@ -488,13 +468,7 @@ fn explore_job(d: &EvolveDetail, this_run: &str, m: &ExploreMaterial, now_ms: u6
 pub fn explore_brief(duty: &Duty, m: &ExploreMaterial, now_ms: u64) -> String {
     let d = EvolveDetail::of(duty);
     let mut p = brief_head(&d, &super::work::this_run(None), m, true, now_ms);
-    p.push_str(
-        "# Your job\nFind at most three concrete things that would move the project in this \
-         direction, with the best value for the effort. For each: a one-line title, why it helps \
-         in this direction, the files it touches (`path:line`), and a rough size (hours or \
-         days).\nIf nothing is worth the developer's time, answer with the single line\n\
-         `NOTHING WARRANTED: <reason>`. That is a complete answer.\nUnder 400 words.\n",
-    );
+    let _ = writeln!(p, "# Your job\n{}", block!(DUTY, "evolve.brief"));
     p.push_str(&m.memory);
     p.push_str(&m.playbook);
     p
@@ -531,10 +505,15 @@ fn offer_job(d: &EvolveDetail, this_run: &str, m: &ExploreMaterial, now_ms: u64)
     };
     StepJob {
         prompt: format!(
-            "{this_run}\n# The task\nThe developer seems to be working toward: {focus} ({origin}; \
-             from: {sources}).\nSuggest ONE question worth exploring toward it, which a stronger \
-             agent could answer in one read-only run over the code and the web. If nothing is \
-             worth it, return `question: null`.\n"
+            "{this_run}\n# The task\n{}\n",
+            fill(
+                block!(DUTY, "evolve.offer"),
+                &[
+                    ("focus", &focus),
+                    ("origin", &origin),
+                    ("sources", &sources)
+                ]
+            )
         ),
         schema: offer_schema(),
         tool_less: true,
@@ -663,23 +642,21 @@ pub fn apply_answer(
             d.why = text(answer, "why", MAX_TEXT_CHARS);
             duty.retry_at_ms = None;
             let Some(q) = d.question.clone() else {
-                d.write(duty);
+                duty.set_detail(&d);
                 duty.state = DutyState::Done;
                 duty.step = STEP_EXPLORED.to_string();
                 duty.result = Some("No question worth exploring this time.".to_string());
                 return Ok(Vec::new());
             };
-            d.write(duty);
+            duty.set_detail(&d);
             duty.state = DutyState::Waiting;
             duty.next_actor = Actor::Developer;
             duty.step = STEP_OFFERED.to_string();
             duty.result = Some(format!("I could look into “{q}”"));
-            Ok(vec![Tell {
-                duty_id: duty.id.clone(),
-                item_id: None,
-                text: offer_line(&d, &q, m.offset_min, now_ms),
-                urgent: false,
-            }])
+            Ok(vec![Tell::of(
+                duty,
+                offer_line(&d, &q, m.offset_min, now_ms),
+            )])
         }
         EvolveRun::Strong => {
             let findings: Vec<ExploreFinding> = answer
@@ -744,21 +721,14 @@ fn settle_explored(
         ));
         Some(findings_message(&d, offset_min, now_ms))
     };
-    d.write(duty);
+    duty.set_detail(&d);
     duty.evidence.push(Evidence {
         source: EvidenceSource::Research,
         at_ms: now_ms,
         text: duty.result.clone().unwrap_or_default(),
         ..Evidence::default()
     });
-    text.map(|text| Tell {
-        duty_id: duty.id.clone(),
-        item_id: None,
-        text,
-        urgent: false,
-    })
-    .into_iter()
-    .collect()
+    text.map(|text| Tell::of(duty, text)).into_iter().collect()
 }
 
 // ---- a click on Explore ----------------------------------------------------
@@ -803,12 +773,7 @@ pub fn explored(duty: &mut Duty, report: &str, offset_min: i32, now_ms: u64) -> 
     d.nothing = None;
     let head = heading(&d, offset_min, now_ms);
     let mut tells = settle_explored(duty, d, offset_min, now_ms, true);
-    tells.push(Tell {
-        duty_id: duty.id.clone(),
-        item_id: None,
-        text: format!("{head}:\n{}", report.trim()),
-        urgent: false,
-    });
+    tells.push(Tell::of(duty, format!("{head}:\n{}", report.trim())));
     tells
 }
 
@@ -925,7 +890,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.
-pub(super) fn reason(duty: &Duty) -> (String, String) {
+pub(super) fn reason(duty: &Duty, _now_ms: u64) -> (String, String) {
     let d = EvolveDetail::of(duty);
     match (&d.focus, d.run) {
         (Some(f), EvolveRun::Offer) => (

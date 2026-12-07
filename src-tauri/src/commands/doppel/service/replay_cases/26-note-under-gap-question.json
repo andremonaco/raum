@@ -119,11 +119,9 @@
         "ask",
         "verdict",
         "focus",
-        "unfocus",
         "promise",
         "relied_on",
-        "wrong",
-        "leave_out"
+        "wrong"
       ],
       "mustMatch": {
         "note": [

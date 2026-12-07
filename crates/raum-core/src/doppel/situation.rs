@@ -38,8 +38,6 @@ pub(crate) const DAY_MS: u64 = 24 * HOUR_MS;
 /// Commitments kept per project: observations and promises stop here (the
 /// owner's own "it is live" is kept even then).
 pub const MAX_COMMITMENTS: usize = 12;
-/// The most a project weighs when the daily budget is split.
-pub const MAX_WEIGHT: u32 = 7;
 /// An observed deployment counts as "runs for others" this long.
 pub const DEPLOYMENT_COUNTS_MS: u64 = 30 * DAY_MS;
 /// A drafted focus runs out this long after the newest line it cites.
@@ -459,7 +457,7 @@ impl Commitment {
             }
     }
 
-    /// Counts for weight and selection.
+    /// Counts for selection.
     pub fn counts(&self, now_ms: u64) -> bool {
         match self.kind {
             CommitmentKind::Service => self.operated(now_ms),
@@ -501,7 +499,7 @@ impl Situation {
             .is_some_and(|c| matches!(c.support, Support::Confirmed { .. }))
     }
 
-    /// Commitments that count for weight and selection: operated services,
+    /// Commitments that count for selection: operated services,
     /// a confirmed release, promises until 7 days past their date.
     pub fn counting(&self, now_ms: u64) -> impl Iterator<Item = &Commitment> {
         self.commitments.iter().filter(move |c| c.counts(now_ms))
@@ -594,25 +592,6 @@ impl Situation {
             WorkState::Unknown => "Work: could not tell".to_string(),
         });
         lines
-    }
-
-    /// The project's weight when the daily budget is split: 1, plus 3 for a
-    /// focus the owner set or 2 for a guess, plus 2 if anything counts, plus
-    /// 1 when it is being worked on. At most [`MAX_WEIGHT`].
-    pub fn weight(&self, now_ms: u64, state: WorkState) -> u32 {
-        let mut weight = 1;
-        weight += match self.live_focus(now_ms) {
-            Some(f) if f.set_by == FocusSource::Owner => 3,
-            Some(_) => 2,
-            None => 0,
-        };
-        if self.counting(now_ms).next().is_some() {
-            weight += 2;
-        }
-        if matches!(state, WorkState::Active { .. }) {
-            weight += 1;
-        }
-        weight.min(MAX_WEIGHT)
     }
 
     /// Dependencies researched per heartbeat: 2 when people rely on the

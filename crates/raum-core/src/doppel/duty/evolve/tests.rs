@@ -76,7 +76,6 @@ fn opened(run: EvolveRun, focus: Option<&Focus>) -> Duty {
         result: new.result,
         detail: new.detail,
         run_cap: new.run_cap,
-        cost_cap_micros: new.cost_cap_micros,
         created_at_ms: NOW,
         actor_since_ms: NOW,
         step_since_ms: NOW,
@@ -311,17 +310,12 @@ fn a_failed_or_refused_run_is_not_counted_as_done() {
         budget: Budget {
             spent: false,
             pace: Pace::Full,
-            frees_at_ms: None,
         },
-        estimate_micros: Some(10_000),
         paused: false,
         muted: false,
-        backing_off: false,
         session_working: false,
-        kind_runs_today: 0,
-        oldest_kind_run_ms: None,
         look_runs_today: 0,
-        look_share: 10,
+        look_cap: 10,
         strong_runs_today: 0,
         strong_cap: 2,
         research_auto: false,
@@ -534,7 +528,7 @@ fn a_muted_ideas_source_stops_evolve() {
         );
     }
     let mut d = opened(EvolveRun::Strong, Some(&owner));
-    drop_muted(&mut d);
+    crate::doppel::duty::work::drop_muted(&mut d);
     assert_eq!(d.state, DutyState::Dropped);
     assert_eq!(d.result.as_deref(), Some("You switched exploring off."));
     // The gate stops a step of a muted source too.
@@ -549,17 +543,12 @@ fn a_muted_ideas_source_stops_evolve() {
         budget: Budget {
             spent: false,
             pace: Pace::Full,
-            frees_at_ms: None,
         },
-        estimate_micros: None,
         paused: false,
         muted: true,
-        backing_off: false,
         session_working: false,
-        kind_runs_today: 0,
-        oldest_kind_run_ms: None,
         look_runs_today: 0,
-        look_share: 10,
+        look_cap: 10,
         strong_runs_today: 0,
         strong_cap: 2,
         research_auto: true,
@@ -635,7 +624,7 @@ fn explore_after_a_click_keeps_the_web() {
     let mut d = opened(EvolveRun::Offer, Some(&owner_focus()));
     let mut detail = EvolveDetail::of(&d);
     detail.question = Some("What makes the first install slow?".into());
-    detail.write(&mut d);
+    d.set_detail(&detail);
     let brief = explore_brief(&d, &material(), NOW);
     for &h in HARNESSES {
         assert!(

@@ -47,9 +47,6 @@ impl HeadlessHarness for Codex {
             // sandbox test (`isolated_worker_is_set_only_where_the_sandbox_test_passes`)
             // proves it.
             isolated_worker: true,
-            // The read profile (`REVIEW_GATE_FLAGS`) extends `:read-only`:
-            // no writes, no network.
-            isolated_review: true,
         }
     }
 
@@ -220,36 +217,20 @@ impl HeadlessHarness for Codex {
     fn worker_flags(&self, worktree: &Path, git_dirs: &[String]) -> Option<String> {
         let mut args: Vec<String> = vec!["--ask-for-approval".into(), "on-request".into()];
         args.extend(worker_profile(git_dirs));
-        args.extend(no_extensions(&[read_config(), project_config(worktree)]));
-        Some(shell_args(&args))
-    }
-
-    /// `codex exec` has no `--ask-for-approval`: the run never asks
-    /// (`approval_policy="never"`), so what the sandbox refuses fails.
-    /// Ship: the worker's profile. Review: the read profile, its network
-    /// switched off by name like the worker's.
-    fn gate_isolated_flags(
-        &self,
-        role: GateRole,
-        worktree: &Path,
-        git_dirs: &[String],
-    ) -> Option<String> {
-        let mut args: Vec<String> = match role {
-            GateRole::Ship => worker_profile(git_dirs),
-            GateRole::Review => {
-                let mut read = read_profile();
-                read.extend([
-                    "-c".to_string(),
-                    format!("permissions.{READ_PROFILE}.network.enabled=false"),
-                    "-c".to_string(),
-                    "web_search=\"disabled\"".to_string(),
-                ]);
-                read
-            }
-        };
-        args.extend(["-c".to_string(), "approval_policy=\"never\"".to_string()]);
-        args.extend(no_extensions(&[read_config(), project_config(worktree)]));
-        Some(shell_args(&args))
+        let configs = [read_config(), project_config(worktree)];
+        args.extend(no_extensions(&configs));
+        Some(
+            args.iter()
+                .map(|arg| {
+                    if arg.starts_with('-') {
+                        arg.clone()
+                    } else {
+                        shell_single_quote(arg)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
     }
 
     /// Ship: a linked worktree's git dir is outside the checkout, so without
@@ -271,14 +252,62 @@ impl HeadlessHarness for Codex {
         }
     }
 
-    /// `codex exec <flags> '<prompt + contract>'`
+    /// `codex exec <flags> '<prompt + contract>'`; a read-only reviewer on
+    /// raum's flags also gets [`review_extras`] for its checkout.
     fn gate_command(&self, run: &GateRun<'_>) -> String {
+        let extras = if run.role == GateRole::Review && run.custom_flags().is_none() {
+            format!(" {}", review_extras(run.cwd))
+        } else {
+            String::new()
+        };
         format!(
-            "codex exec{} {}",
+            "codex exec{}{extras} {}",
             run.flags_for(self),
             run.prompt_with_contract()
         )
     }
+}
+
+/// What a read-only gate reviewer gets on top of the read profile, so
+/// nothing in the checkout it reviews (the branch's own files) widens it:
+/// the profile's network switched off by name, no web search, never asking,
+/// no apps or plugins, the user's MCP servers off (all of these run outside
+/// the sandbox), and `cwd` with every directory above it untrusted, so a
+/// `.codex/config.toml` committed on the branch (MCP servers, hooks, rules,
+/// a network switch for the profile) does not load, as for doppel's own
+/// read-only runs ([`HeadlessHarness::spec`]). Shell-quoted, ready to
+/// append.
+fn review_extras(cwd: &str) -> String {
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        format!("permissions.{READ_PROFILE}.network.enabled=false"),
+        "-c".into(),
+        "web_search=\"disabled\"".into(),
+        "-c".into(),
+        "approval_policy=\"never\"".into(),
+    ];
+    for feature in ["apps", "plugins", "view_image"] {
+        args.extend(["-c".to_string(), format!("features.{feature}=false")]);
+    }
+    for server in mcp_servers(&read_config()) {
+        args.extend([
+            "-c".to_string(),
+            format!("mcp_servers.{server}.enabled=false"),
+        ]);
+    }
+    if !cwd.trim().is_empty() {
+        args.extend(["-c".to_string(), untrusted_projects(Path::new(cwd))]);
+    }
+    args.iter()
+        .map(|arg| {
+            if arg == "-c" {
+                arg.clone()
+            } else {
+                shell_single_quote(arg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `projects={…}` marking the project root and every directory above it
@@ -373,20 +402,6 @@ fn filesystem_table(paths: &[(String, &str)]) -> String {
         workspace.join(","),
         top.join(",")
     )
-}
-
-/// `args` as one shell string: flags as they are, every value quoted.
-fn shell_args(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.starts_with('-') {
-                arg.clone()
-            } else {
-                shell_single_quote(arg)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// The permission profile a fix session runs under ([`worker_profile`]).

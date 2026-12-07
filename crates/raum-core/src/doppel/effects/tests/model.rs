@@ -658,81 +658,9 @@ fn undoing_a_note_goes_through_unnote_entry() {
 }
 
 #[test]
-fn leaving_out_a_check_applies_at_once_and_undo_puts_it_back_while_the_question_is_open() {
-    let mut l = converged();
-    fly_part(&mut l);
-    let q = open_check_question(&mut l, false, now()).expect("a question");
-    let item = q.items[0].clone();
-    let text = "not the fly one";
-
-    let r = ingest(vec![naming("leave_out", &item.key)], text, &l);
-    assert_eq!(states(&r), [EffectState::Applied], "no click needed");
-    let mut e = r.effects[0].clone();
-    assert_eq!(
-        e.effect,
-        Effect::LeaveOut {
-            question_id: q.id.clone(),
-            key: item.key.clone(),
-            label: item.label.clone(),
-        }
-    );
-    apply_to(&mut e, &mut l, false);
-    assert_eq!(e.state, EffectState::Applied);
-    let left = |l: &Ledger| l.understanding.question.as_ref().unwrap().items[0].left_out;
-    assert!(left(&l));
-    assert_eq!(
-        line(&e),
-        format!("Left out of the checks I asked about: {}.", item.label)
-    );
-    assert_eq!(
-        view(&e, "shop", |_| None, 0).undo_label,
-        Some(format!("Undo: ask about {} again", item.label))
-    );
-    undo(&mut e, &mut l, now()).unwrap();
-    assert!(!left(&l), "back in the question");
-
-    // Once the question is answered, Undo is refused.
-    let mut e = ingest(vec![naming("leave_out", &item.key)], text, &l).effects[0].clone();
-    apply_to(&mut e, &mut l, false);
-    answer_checks(&mut l, &q.id, CheckAnswer::NotThese, now()).unwrap();
-    assert_eq!(undo(&mut e, &mut l, now()), Err(UNDO_CHANGED.to_string()));
-
-    // A question answered between the reading and the commit.
-    let mut l = converged();
-    fly_part(&mut l);
-    let q = open_check_question(&mut l, false, now()).unwrap();
-    let mut e = ingest(vec![naming("leave_out", &q.items[0].key)], text, &l).effects[0].clone();
-    answer_checks(&mut l, &q.id, CheckAnswer::Allow, now()).unwrap();
-    apply_to(&mut e, &mut l, false);
-    assert_eq!(e.state, EffectState::Refused);
-    assert_eq!(e.note.as_deref(), Some(QUESTION_ANSWERED));
-    assert_eq!(line(&e), QUESTION_ANSWERED);
-}
-
-#[test]
-fn leave_out_and_wrong_name_only_what_was_listed() {
+fn wrong_names_only_what_was_listed() {
     let mut l = converged();
     let id = fly_part(&mut l);
-    // No open question.
-    let r = ingest(vec![naming("leave_out", "c1")], "not that one", &l);
-    assert!(r.effects.is_empty());
-    assert!(r.wants_reply);
-
-    let q = open_check_question(&mut l, false, now()).unwrap();
-    // A key the question does not have.
-    let r = ingest(vec![naming("leave_out", "c-unknown")], "not that one", &l);
-    assert!(r.effects.is_empty());
-    assert!(r.wants_reply);
-    // One already left out.
-    l.understanding.question.as_mut().unwrap().items[0].left_out = true;
-    let r = ingest(
-        vec![naming("leave_out", &q.items[0].key)],
-        "not that one",
-        &l,
-    );
-    assert!(r.effects.is_empty());
-    assert!(r.wants_reply);
-
     // An entry that is not there.
     let r = ingest(vec![naming("wrong", "u000000")], "that is wrong", &l);
     assert!(r.effects.is_empty());
@@ -806,7 +734,6 @@ fn no_chat_effect_allows_a_check_opens_a_question_or_starts_a_study() {
             &[],
         ),
         naming("wrong", &id),
-        naming("leave_out", &q.items[0].key),
         DoppelOp {
             kind: Some("less".into()),
             note: Some("stop flagging lint".into()),
@@ -834,7 +761,6 @@ fn no_chat_effect_allows_a_check_opens_a_question_or_starts_a_study() {
     for kind in [
         "note",
         "wrong",
-        "leave_out",
         "instruction",
         "task",
         "start",

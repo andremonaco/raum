@@ -797,10 +797,9 @@ fn focused() -> Situation {
 }
 
 #[test]
-fn stopping_a_focus_and_nobody_relies_on_it_ask_only_when_pasted() {
+fn nobody_relies_on_it_asks_only_when_pasted() {
     let ops = || {
         vec![
-            op("unfocus"),
             DoppelOp {
                 id: Some("release".into()),
                 kind: Some("no".into()),
@@ -819,7 +818,7 @@ fn stopping_a_focus_and_nobody_relies_on_it_ask_only_when_pasted() {
     };
     assert_eq!(
         states(&ingest(ops(), &typed)),
-        vec![EffectState::Applied; 3]
+        vec![EffectState::Applied; 2]
     );
     let g = Given {
         situation: focused(),
@@ -827,15 +826,7 @@ fn stopping_a_focus_and_nobody_relies_on_it_ask_only_when_pasted() {
         ..Given::default()
     };
     let r = ingest(ops(), &g);
-    assert_eq!(states(&r), vec![EffectState::Awaiting; 3]);
-    let focus_id = g.situation.focus.as_ref().unwrap().id.clone();
-    assert_eq!(
-        r.effects[0].effect,
-        Effect::Unfocus {
-            focus_id,
-            text: "Ship the importer".into(),
-        }
-    );
+    assert_eq!(states(&r), vec![EffectState::Awaiting; 2]);
     let asked: Vec<(String, Vec<String>)> = r
         .effects
         .iter()
@@ -851,10 +842,6 @@ fn stopping_a_focus_and_nobody_relies_on_it_ask_only_when_pasted() {
         asked,
         vec![
             (
-                "Stop treating \"Ship the importer\" as what you are working toward?".to_string(),
-                vec!["Stop".to_string(), "Keep it".to_string()]
-            ),
-            (
                 "Note that nobody relies on v1.2.0 yet? \
                  Problems in it would then wait behind other work."
                     .to_string(),
@@ -866,9 +853,30 @@ fn stopping_a_focus_and_nobody_relies_on_it_ask_only_when_pasted() {
             ),
         ]
     );
-    // Without a focus there is nothing to stop: it wants an answer.
-    let r = ingest(vec![op("unfocus")], &Given::default());
-    assert!(r.effects.is_empty() && r.wants_reply);
+}
+
+/// Stopping an aim and leaving a check out have their own buttons (Not
+/// right beside the aim, Leave out on the check question): a message
+/// records neither, and its answer says where the button is
+/// (`chat_prompt::build_chat_prompt`).
+#[test]
+fn stopping_an_aim_or_leaving_a_check_out_is_no_effect_of_a_message() {
+    let g = Given {
+        situation: focused(),
+        message: "I stopped working on the importer; not the az one".into(),
+        ..Given::default()
+    };
+    let r = ingest(
+        vec![
+            op("unfocus"),
+            DoppelOp {
+                id: Some("c1".into()),
+                ..op("leave_out")
+            },
+        ],
+        &g,
+    );
+    assert!(r.effects.is_empty(), "{r:?}");
 }
 
 #[test]
@@ -1081,8 +1089,7 @@ fn direction_and_model_effects_need_a_project() {
         message: "it's monitored in Sentry, project web; that is wrong; not the az one".into(),
         ..Given::default()
     };
-    let mut ops = direction_ops();
-    ops.insert(1, op("unfocus"));
+    let ops = direction_ops();
     let model = vec![
         DoppelOp {
             kind: Some("observe.monitoring".into()),
@@ -1092,16 +1099,12 @@ fn direction_and_model_effects_need_a_project() {
             id: Some("u1a2b3c".into()),
             ..op("wrong")
         },
-        DoppelOp {
-            id: Some("c1".into()),
-            ..op("leave_out")
-        },
     ];
     // Four effects a message at most: the model kinds in a second one.
     let r = ingest(ops, &g);
-    assert_eq!(states(&r), vec![EffectState::Refused; 4]);
+    assert_eq!(states(&r), vec![EffectState::Refused; 3]);
     let m = ingest(model, &g);
-    assert_eq!(states(&m), vec![EffectState::Refused; 3]);
+    assert_eq!(states(&m), vec![EffectState::Refused; 2]);
     assert!(
         m.effects
             .iter()
@@ -1165,40 +1168,6 @@ fn undoing_direction_restores_what_was_there() {
         Err(UNDO_CHANGED.to_string())
     );
     assert_eq!(l.situation.focus, latest);
-
-    // Stopping a focus is undone by keeping it.
-    let live = latest.unwrap();
-    let stop = MessageEffect::new(
-        SEQ,
-        Effect::Unfocus {
-            focus_id: live.id.clone(),
-            text: live.text.clone(),
-        },
-        EffectState::Awaiting,
-        now(),
-    );
-    let mut stop = applied(stop, &mut l, true);
-    assert_eq!(stop.state, EffectState::Applied);
-    assert_eq!(l.situation.focus, None);
-    assert_eq!(
-        view(&stop, "shop", |_| None, 0).undo_label.as_deref(),
-        Some("Undo: keep working toward \"Write the docs\"")
-    );
-    undo(&mut stop, &mut l, now()).unwrap();
-    assert_eq!(l.situation.focus.as_ref(), Some(&live));
-    // A stop for a focus that changed since drops nothing.
-    let stale = MessageEffect::new(
-        SEQ,
-        Effect::Unfocus {
-            focus_id: "000000".into(),
-            text: "Something older".into(),
-        },
-        EffectState::Awaiting,
-        now(),
-    );
-    let stale = applied(stale, &mut l, true);
-    assert_eq!(stale.note.as_deref(), Some(FOCUS_CHANGED));
-    assert!(l.situation.focus.is_some());
 
     // A promise and what people rely on.
     l.situation.commitments.push(release());
@@ -1355,7 +1324,6 @@ fn every_applied_effect_has_an_undo_label() {
             },
         ],
         vec![
-            op("unfocus"),
             with("focus", "Write the docs"),
             DoppelOp {
                 due: Some("2026-12-11".into()),
@@ -1384,7 +1352,6 @@ fn every_applied_effect_has_an_undo_label() {
             "Undo: forget \"Raise more about tests\"",
             "Undo: bring back \"Stop watching CI\"",
             "Undo: remove the card",
-            "Undo: keep working toward \"Ship the importer\"",
             "Undo: forget this aim",
             "Undo: forget this promise",
             "Undo: forget what you said about v1.2.0",

@@ -28,6 +28,7 @@ pub(crate) const FOCUS: &str = prompt_file!("focus.md");
 pub(crate) const SCOUT: &str = prompt_file!("scout.md");
 pub(crate) const RESEARCH: &str = prompt_file!("research.md");
 pub(crate) const FIX: &str = prompt_file!("fix.md");
+pub(crate) const DUTY: &str = prompt_file!("duty.md");
 
 /// `block!(LOOK, "job")`: [`block_of`] one of the files above, evaluated
 /// at compile time wherever it is used.
@@ -215,6 +216,7 @@ mod tests {
             SCOUT,
             RESEARCH,
             FIX,
+            DUTY,
         ] {
             assert!(file.contains("\n<!-- "), "{file}");
             for line in file.lines().filter(|l| l.contains("<!--")) {

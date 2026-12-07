@@ -78,7 +78,6 @@
         "task",
         "ask",
         "focus",
-        "unfocus",
         "promise",
         "relied_on"
       ],

@@ -1,16 +1,19 @@
 //! Where a look meets the checks finished turns left open (plan 40, P4.3):
 //! the revision a turn ended at, the finished turns a run is shown (the
-//! ones earlier looks never judged first), the `verify` claims of its
-//! answer applied to the duties inside the look's own ledger mutation, and
-//! the turns a third failed look in a row read, kept for the next one.
+//! ones earlier looks never judged first), the checks it is shown with
+//! their CI runs, the `verify` ops of its answer applied to the duties
+//! inside the look's own ledger mutation, and the turns a third failed
+//! look in a row read, kept for the next one.
 
 use std::path::PathBuf;
 
 use raum_core::config::TrackedSession;
-use raum_core::doppel::duty::verify::{Applied, apply_verify_claims, verify_claims};
+use raum_core::doppel::duty::verify::{
+    Applied, apply_run_answers, apply_verify_claims, check_lines, open_checks, verify_claims,
+};
 use raum_core::doppel::duty::{DutyKind, Revision, owed_lines, parse_revision};
 use raum_core::doppel::{
-    DoppelOp, DoppelOps, DoppelStore, DutyFilter, JournalEntry, JournalKind, Ledger,
+    DoppelOp, DoppelOps, DoppelStore, Duty, DutyFilter, JournalEntry, JournalKind, Ledger,
     MAX_JOURNAL_ENTRIES,
 };
 use tauri::{AppHandle, Manager, Runtime};
@@ -75,6 +78,10 @@ pub(super) struct Verifying {
     pub(super) unjudged: Vec<JournalEntry>,
     /// Every finished turn the run is shown: those, then the new ones.
     completed: Vec<JournalEntry>,
+    /// The checks it is shown with their runs, as they were then.
+    checks: Vec<Duty>,
+    /// Their lines in the prompt.
+    pub(super) check_lines: Vec<String>,
     /// Kept turns the journal no longer has.
     gone: Vec<u64>,
     ops: Vec<DoppelOp>,
@@ -120,11 +127,14 @@ impl Verifying {
             .chain(journal.iter().filter(|e| e.kind == JournalKind::Completed))
             .cloned()
             .collect();
+        let checks = open_checks(&store.duties(slug, DutyFilter::Live));
         Self {
             store: Some(store.clone()),
             root: root.to_string(),
             unjudged,
             completed,
+            check_lines: check_lines(&checks),
+            checks,
             gone,
             ops: Vec::new(),
             followed: Vec::new(),
@@ -144,8 +154,9 @@ impl Verifying {
     }
 
     /// The run answered: open or settle a duty for each claim that holds,
-    /// then forget the turns it was shown (and those the journal no longer
-    /// has). A turn followed on claims that all failed to hold or be
+    /// take what it said about the runs of the checks it was shown, then
+    /// forget the turns it was shown (and those the journal no longer has).
+    /// A turn followed on claims that all failed to hold or be
     /// written is not judged: it is kept, and the next look is shown it
     /// again (plan 20 §3.5). Called inside the look's ledger mutation,
     /// before its other ops.
@@ -153,14 +164,18 @@ impl Verifying {
         let applied = match &self.store {
             Some(store) if !self.ops.is_empty() => {
                 let claims = verify_claims(&self.completed, &self.ops, &self.root);
-                if claims.len() < self.ops.len() {
+                let mut applied = apply_verify_claims(store, slug, &claims, now);
+                let (answered, tells) =
+                    apply_run_answers(store, slug, &self.checks, &self.ops, now);
+                applied.tells.extend(tells);
+                if claims.len() + answered < self.ops.len() {
                     info!(
                         project = slug,
-                        dropped = self.ops.len() - claims.len(),
-                        "doppel: verify claims that did not hold"
+                        dropped = self.ops.len() - claims.len() - answered,
+                        "doppel: verify ops that did not hold"
                     );
                 }
-                apply_verify_claims(store, slug, &claims, now)
+                applied
             }
             _ => Applied::default(),
         };

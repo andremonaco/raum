@@ -253,7 +253,7 @@ describe("<DoppelProjectKnowledge> setup", () => {
     expect(called("doppel_lesson_forget")).toEqual([{ projectSlug: "p", id: "l2" }]);
   });
 
-  it("a lesson row is its text and Forget: how it stands and the counts are said in the chat", () => {
+  it("a lesson row is its text and Forget: the counts are said in the chat", () => {
     setup(
       view({
         lessons: [
@@ -263,7 +263,6 @@ describe("<DoppelProjectKnowledge> setup", () => {
             kind: "habit",
             createdAtMs: 1,
             updatedAtMs: 1,
-            state: "candidate",
             evidence: ["P1", "P2"],
           },
           {
@@ -272,7 +271,6 @@ describe("<DoppelProjectKnowledge> setup", () => {
             kind: "values",
             createdAtMs: 1,
             updatedAtMs: 1,
-            state: "confirmed",
             evidence: ["E3"],
           },
         ],
@@ -283,7 +281,7 @@ describe("<DoppelProjectKnowledge> setup", () => {
       "acts on Keeps CI green firstforget",
     ]);
     const lessons = screen.getByTestId("doppel-lessons").textContent ?? "";
-    for (const internal of ["not confirmed yet", "kept", "things you said", "So far"]) {
+    for (const internal of ["said 2 times", "seen once", "things you said", "So far"]) {
       expect(lessons).not.toContain(internal);
     }
   });

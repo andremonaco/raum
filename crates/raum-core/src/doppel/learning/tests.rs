@@ -144,67 +144,52 @@ fn only(ledger: &Ledger, text: &str) -> Lesson {
 }
 
 #[test]
-fn a_habit_needs_two_typed_prompts_or_messages_from_different_sessions_or_days() {
+fn a_lesson_rests_on_something_the_developer_did_and_a_habit_on_their_words() {
     let mut l = Ledger::default();
     let r = run(
         &mut l,
         vec![
-            // Twice in one session on one day is one occasion.
-            lesson("Run the tests first", "habit", &["P1", "P2"]),
-            // Once is no lesson.
-            lesson("Use pnpm", "habit", &["P1"]),
+            // Nothing from thin air.
+            lesson("Use pnpm", "habit", &[]),
             // A click says nothing about how they want work done.
             lesson("Keep the old parser", "habit", &["P1", "E6"]),
-        ],
-    );
-    assert_eq!(r.rejected, 3);
-    assert!(l.lessons.is_empty());
-    let r = run(
-        &mut l,
-        vec![
-            // Two sessions on one day, or one session and a message on
-            // another day.
-            lesson("Run the tests first", "habit", &["P1", "P3"]),
-            lesson("Answer in German", "habit", &["P2", "S4"]),
-        ],
-    );
-    assert_eq!(r.rejected, 0, "{:?}", r.outcomes);
-    for text in ["Run the tests first", "Answer in German"] {
-        let lesson = only(&l, text);
-        assert_eq!(lesson.state, LessonState::Candidate);
-        assert_eq!(lesson.origin, Origin::DeveloperTyped);
-        assert!(!lesson.delivery_only);
-        assert_eq!(lesson.scope, LessonScope::Project);
-        assert_eq!(lesson.history.len(), 1);
-    }
-    assert_eq!(
-        only(&l, "Answer in German").evidence,
-        [Cited::Prompt(2), Cited::Said(4)]
-    );
-    // A kind, a scope and a sentence are needed.
-    let mut no_mode = lesson("Squash merges", "habit", &["P7", "P9"]);
-    no_mode.mode = None;
-    let r = run(
-        &mut l,
-        vec![
-            no_mode,
+            // A kind and a sentence are needed.
             lesson("Squash merges", "chore", &["P7", "P9"]),
             lesson("", "habit", &["P7", "P9"]),
         ],
     );
-    assert_eq!(r.rejected, 3);
-    // Developer scope is kept as such.
-    let mut anywhere = lesson("Prefers small commits", "habit", &["P7", "P9"]);
-    anywhere.mode = Some("developer".into());
-    run(&mut l, vec![anywhere]);
-    assert_eq!(
-        only(&l, "Prefers small commits").scope,
-        LessonScope::Developer
+    assert_eq!(r.rejected, 4, "{:?}", r.outcomes);
+    assert_eq!(r.outcomes[0].result, Err(Refusal::NoEvidence));
+    assert_eq!(r.outcomes[1].result, Err(Refusal::NoEvidence));
+    assert!(l.lessons.is_empty());
+    // How often, and on how many days, is the reflection's to weigh: code
+    // takes one remark, twice in one session, or words and a message.
+    let mut no_mode = lesson("Answer in German", "habit", &["P2", "S4"]);
+    no_mode.mode = None;
+    let r = run(
+        &mut l,
+        vec![
+            lesson("Run the tests first", "habit", &["P1", "P2"]),
+            lesson("Use pnpm", "habit", &["P9"]),
+            no_mode,
+        ],
     );
+    assert_eq!(r.rejected, 0, "{:?}", r.outcomes);
+    for text in ["Run the tests first", "Use pnpm", "Answer in German"] {
+        let lesson = only(&l, text);
+        assert_eq!(lesson.origin, Origin::DeveloperTyped);
+        assert_eq!(lesson.created_at_ms, NOW + 10 * DAY_MS);
+        assert!(lesson.reaches_runs());
+    }
+    let german = only(&l, "Answer in German");
+    assert_eq!(german.evidence, [Cited::Prompt(2), Cited::Said(4)]);
+    // Last borne out when the newest thing it cites happened.
+    assert_eq!(german.updated_at_ms, NOW + DAY_MS);
+    assert_eq!(r.changed.len(), 3);
 }
 
 #[test]
-fn click_only_lessons_are_delivery_only() {
+fn a_lesson_from_clicks_says_so_in_its_origin() {
     let mut l = Ledger::default();
     let r = run(
         &mut l,
@@ -214,13 +199,14 @@ fn click_only_lessons_are_delivery_only() {
         ],
     );
     assert_eq!(r.rejected, 0, "{:?}", r.outcomes);
-    let clicks = only(&l, "Acts on CI failures");
-    assert!(clicks.delivery_only);
-    assert_eq!(clicks.origin, Origin::DeveloperClick);
-    let mixed = only(&l, "Turns down refactor ideas");
-    assert!(!mixed.delivery_only);
+    assert_eq!(
+        only(&l, "Acts on CI failures").origin,
+        Origin::DeveloperClick
+    );
     // Any click among its evidence: the developer clicked, not typed.
+    let mixed = only(&l, "Turns down refactor ideas");
     assert_eq!(mixed.origin, Origin::DeveloperClick);
+    assert!(mixed.reaches_runs() && !mixed.may_reach_writing_run());
 }
 
 #[test]
@@ -256,159 +242,78 @@ fn ops_citing_ids_not_shown_are_rejected() {
             .iter()
             .all(|o| o.result == Err(Refusal::NotFound))
     );
-    // A look's op is not a reflection's.
+    // A look's op is not a reflection's, nor are the old lesson states.
     let r = run(
         &mut l,
-        vec![op("add", None, "Fix CI", "gap", &["P1", "P3"])],
+        vec![
+            op("add", None, "Fix CI", "gap", &["P1", "P3"]),
+            op("confirm", None, "", "", &["P1"]),
+        ],
     );
-    assert_eq!(r.outcomes[0].result, Err(Refusal::NotHere));
+    assert!(r.outcomes.iter().all(|o| o.result == Err(Refusal::NotHere)));
 }
 
 #[test]
-fn confirm_reaches_confirmed_only_at_three_cited_ids_in_two_sessions() {
+fn a_lesson_with_an_id_is_borne_out_again_or_rewritten() {
     let mut l = Ledger::default();
-    // One session, two days.
     run(
         &mut l,
-        vec![lesson("Run the tests first", "habit", &["P1", "P7"])],
+        vec![
+            lesson("Run the tests first", "habit", &["P1", "P3"]),
+            lesson("Acts on CI failures", "values", &["E5"]),
+        ],
     );
     let id = only(&l, "Run the tests first").id;
-    // A third thing from the same session: three cited, one session.
-    let r = run(&mut l, vec![op("confirm", Some(&id), "", "", &["P8"])]);
-    assert_eq!(r.changed, [(id.clone(), LessonState::Candidate)]);
-    // Nothing new is no confirmation.
-    let r = run(
-        &mut l,
-        vec![op("confirm", Some(&id), "", "", &["P1", "P8"])],
-    );
+    let grow = |note: &str, evidence: &[&str]| op("lesson", Some(&id), note, "", evidence);
+    // Nothing it does not cite yet, or a click behind a habit: refused.
+    let r = run(&mut l, vec![grow("", &["P1"])]);
     assert_eq!(r.outcomes[0].result, Err(Refusal::NoEvidence));
-    // A habit is confirmed only by their words.
-    let r = run(&mut l, vec![op("confirm", Some(&id), "", "", &["E5"])]);
-    assert_eq!(r.rejected, 1);
-    // Another session: confirmed. The id may be written as the prompt
-    // shows it.
+    let r = run(&mut l, vec![grow("", &["E5"])]);
+    assert_eq!(r.outcomes[0].result, Err(Refusal::NoEvidence));
+    // Borne out again; the id may be written as the prompt shows it.
     let r = run(
         &mut l,
-        vec![op("confirm", Some(&format!("L{id}")), "", "", &["P9"])],
+        vec![op("lesson", Some(&format!("L{id}")), "", "", &["P9"])],
     );
-    assert_eq!(r.changed, [(id.clone(), LessonState::Confirmed)]);
+    assert_eq!(r.changed, std::slice::from_ref(&id));
     let lesson = only(&l, "Run the tests first");
+    assert_eq!(lesson.evidence.len(), 3);
+    assert_eq!(lesson.updated_at_ms, NOW + 3 * DAY_MS);
+    assert!(l.unlearned.is_empty());
+    // Rewritten: the old sentence is kept for the weekly message, with
+    // what changed it.
+    let r = run(&mut l, vec![grow("Run the unit tests first", &["P7"])]);
+    assert_eq!(r.changed, std::slice::from_ref(&id));
+    let lesson = only(&l, "Run the unit tests first");
+    assert_eq!(lesson.id, id);
     assert_eq!(lesson.evidence.len(), 4);
-    assert_eq!(lesson.history.len(), 3);
+    // The newest thing it rests on stays the newest.
+    assert_eq!(lesson.updated_at_ms, NOW + 3 * DAY_MS);
+    assert_eq!(
+        l.unlearned,
+        [Unlearned {
+            id: id.clone(),
+            text: "Run the tests first".into(),
+            at_ms: NOW + 10 * DAY_MS,
+            because: vec![Cited::Prompt(7)],
+        }]
+    );
+    // Not to a sentence another lesson has.
+    let r = run(&mut l, vec![grow("acts on CI failures!", &["P8"])]);
+    assert_eq!(r.outcomes[0].result, Err(Refusal::Duplicate));
     // At most one op per lesson in a run.
     let r = run(
         &mut l,
         vec![
-            op("confirm", Some(&id), "", "", &["P3"]),
-            op("contradict", Some(&id), "", "", &["S4"]),
+            grow("", &["P8"]),
+            op("unlesson", Some(&id), "", "", &["S4"]),
         ],
     );
     assert_eq!(r.outcomes[1].result, Err(Refusal::Duplicate));
-    assert_eq!(
-        only(&l, "Run the tests first").state,
-        LessonState::Confirmed
-    );
-}
-
-#[test]
-fn contradicted_lessons_reach_no_run() {
-    let mut l = Ledger::default();
-    run(
-        &mut l,
-        vec![lesson("Run the tests first", "habit", &["P1", "P3"])],
-    );
-    let id = only(&l, "Run the tests first").id;
-    assert!(only(&l, "Run the tests first").reaches_runs());
-    assert!(crate::doppel::lessons_section(&l).contains("Run the tests first"));
-    let r = run(&mut l, vec![op("contradict", Some(&id), "", "", &["S4"])]);
-    assert_eq!(r.changed, [(id.clone(), LessonState::Contradicted)]);
-    let lesson = only(&l, "Run the tests first");
-    assert_eq!(lesson.against, [Cited::Said(4)]);
-    assert!(!lesson.reaches_runs() && !lesson.may_reach_writing_run());
-    assert!(crate::doppel::lessons_section(&l).is_empty());
-    // More evidence does not lift a contradiction.
-    run(
-        &mut l,
-        vec![op("confirm", Some(&id), "", "", &["P7", "P9"])],
-    );
-    assert_eq!(
-        only(&l, "Run the tests first").state,
-        LessonState::Contradicted
-    );
-}
-
-#[test]
-fn narrow_keeps_history() {
-    let mut l = Ledger::default();
-    run(
-        &mut l,
-        vec![lesson("Run the tests first", "habit", &["P1", "P3"])],
-    );
-    let id = only(&l, "Run the tests first").id;
-    // Narrowing needs new evidence.
-    let r = run(
-        &mut l,
-        vec![op(
-            "narrow",
-            Some(&id),
-            "Run the unit tests first",
-            "",
-            &["P1"],
-        )],
-    );
-    assert_eq!(r.outcomes[0].result, Err(Refusal::NoEvidence));
-    run(
-        &mut l,
-        vec![op(
-            "narrow",
-            Some(&id),
-            "Run the unit tests first",
-            "",
-            &["P7"],
-        )],
-    );
-    let lesson = only(&l, "Run the unit tests first");
-    assert_eq!(lesson.state, LessonState::Narrowed);
-    let texts: Vec<_> = lesson.history.iter().map(|c| c.text.as_str()).collect();
-    assert_eq!(texts, ["Run the tests first", "Run the unit tests first"]);
-    assert_eq!(lesson.history[1].evidence, [Cited::Prompt(7)]);
-    // A lesson from before history: its old text is kept first.
-    l.lessons.push(Lesson {
-        id: "abc123".into(),
-        text: "Acts on CI".into(),
-        kind: "values".into(),
-        created_at_ms: 5,
-        ..Lesson::default()
-    });
-    run(
-        &mut l,
-        vec![op(
-            "narrow",
-            Some("abc123"),
-            "Acts on CI on main",
-            "",
-            &["E5"],
-        )],
-    );
-    let narrowed = only(&l, "Acts on CI on main");
-    assert_eq!(narrowed.history[0].text, "Acts on CI");
-    assert_eq!(narrowed.history[0].at_ms, 5);
-    // Narrowing cites a click: it still rests on nobody it can name, so
-    // it stays as unknown as it was.
-    assert_eq!(narrowed.origin, Origin::Unknown);
-    // History stays short.
-    let mut long = only(&l, "Run the unit tests first");
-    for n in 0..20 {
-        remember(
-            &mut long,
-            LessonChange {
-                at_ms: n,
-                ..LessonChange::default()
-            },
-        );
-    }
-    assert_eq!(long.history.len(), MAX_HISTORY);
-    assert_eq!(long.history.last().unwrap().at_ms, 19);
+    assert!(l.lessons.iter().any(|x| x.id == id));
+    // An unknown id.
+    let r = run(&mut l, vec![op("lesson", Some("ffffff"), "", "", &["P3"])]);
+    assert_eq!(r.outcomes[0].result, Err(Refusal::NotFound));
 }
 
 #[test]
@@ -425,14 +330,15 @@ fn a_lesson_the_developer_says_is_wrong_is_dropped_or_rewritten() {
     let squash = only(&l, "Prefers squash merges").id;
     let tests = only(&l, "Run the tests first").id;
     let ci = only(&l, "Acts on CI failures").id;
-    // Their answer to the weekly message (S4): one lesson stops reaching
-    // runs, one is rewritten from it, one is dropped.
+    // Their answer to the weekly message (S4): one lesson is dropped
+    // because of it, one rewritten from it, one dropped as nothing bears it
+    // out any more.
     let r = run(
         &mut l,
         vec![
-            op("contradict", Some(&squash), "", "", &["S4"]),
+            op("unlesson", Some(&squash), "", "", &["S4"]),
             op(
-                "narrow",
+                "lesson",
                 Some(&tests),
                 "Run the tests first, only in the API",
                 "",
@@ -442,13 +348,27 @@ fn a_lesson_the_developer_says_is_wrong_is_dropped_or_rewritten() {
         ],
     );
     assert!(r.outcomes.iter().all(|o| o.result.is_ok()), "{r:?}");
-    assert!(!only(&l, "Prefers squash merges").reaches_runs());
+    assert_eq!(r.dropped, [squash.clone(), ci.clone()]);
+    assert_eq!(r.changed, std::slice::from_ref(&tests));
+    assert!(l.lessons.iter().all(|x| x.id != squash && x.id != ci));
+    assert!(only(&l, "Run the tests first, only in the API").reaches_runs());
+    let why: Vec<(&str, &[Cited])> = l
+        .unlearned
+        .iter()
+        .map(|u| (u.text.as_str(), u.because.as_slice()))
+        .collect();
     assert_eq!(
-        only(&l, "Run the tests first, only in the API").state,
-        LessonState::Narrowed
+        why,
+        [
+            ("Prefers squash merges", &[Cited::Said(4)][..]),
+            ("Run the tests first", &[Cited::Said(4)][..]),
+            ("Acts on CI failures", &[][..]),
+        ]
     );
-    assert_eq!(r.dropped, std::slice::from_ref(&ci));
-    assert!(l.lessons.iter().all(|x| x.id != ci));
+    // What it cites must have been shown, also to drop one.
+    let r = run(&mut l, vec![op("unlesson", Some(&tests), "", "", &["S99"])]);
+    assert_eq!(r.outcomes[0].result, Err(Refusal::NotFound));
+    assert!(l.lessons.iter().any(|x| x.id == tests));
 }
 
 #[test]
@@ -499,15 +419,14 @@ fn may_reach_writing_run_only_for_typed_evidence() {
 }
 
 #[test]
-fn legacy_lessons_load_as_unconfirmed_with_unknown_origin_and_never_reach_a_writing_run() {
+fn legacy_lessons_load_with_unknown_origin_and_never_reach_a_writing_run() {
     let old: Lesson = serde_json::from_value(serde_json::json!({
         "id": "a1b2c3", "text": "Prefers small commits", "kind": "habit",
         "createdAtMs": 1, "updatedAtMs": 1
     }))
     .unwrap();
-    assert_eq!(old.state, LessonState::Candidate);
     assert_eq!(old.origin, Origin::Unknown);
-    assert!(old.evidence.is_empty() && old.history.is_empty());
+    assert!(old.evidence.is_empty());
     assert!(!old.reaches_runs() && !old.may_reach_writing_run());
     // A whole old ledger loads with its lessons, and none reaches a run.
     let ledger: Ledger = serde_json::from_value(serde_json::json!({
@@ -516,16 +435,59 @@ fn legacy_lessons_load_as_unconfirmed_with_unknown_origin_and_never_reach_a_writ
     .unwrap();
     assert_eq!(ledger.lessons.len(), 1);
     assert!(crate::doppel::lessons_section(&ledger).is_empty());
-    // A reflection confirming it with typed words does not make it theirs.
+    // Bearing it out with typed words does not make it theirs.
     let mut l = ledger;
     run(
         &mut l,
-        vec![op("confirm", Some("a1b2c3"), "", "", &["P1", "P3", "P9"])],
+        vec![op("lesson", Some("a1b2c3"), "", "", &["P1", "P3", "P9"])],
     );
-    let confirmed = only(&l, "Prefers small commits");
-    assert_eq!(confirmed.state, LessonState::Confirmed);
-    assert_eq!(confirmed.origin, Origin::Unknown);
-    assert!(!confirmed.may_reach_writing_run());
+    let grown = only(&l, "Prefers small commits");
+    assert_eq!(grown.evidence.len(), 3);
+    assert_eq!(grown.origin, Origin::Unknown);
+    assert!(!grown.may_reach_writing_run());
+}
+
+#[test]
+fn lessons_stored_with_states_load_and_a_contradicted_one_is_dropped() {
+    let change =
+        serde_json::json!({"atMs": 5, "state": "candidate", "text": "x", "evidence": ["P1"]});
+    let ledger: Ledger = serde_json::from_value(serde_json::json!({
+        "lessons": [
+            {"id": "aaaaaa", "text": "Runs everything with bun", "kind": "habit",
+             "createdAtMs": 5, "updatedAtMs": 9, "scope": "developer", "state": "confirmed",
+             "origin": "developer_typed", "evidence": ["P1", "P2", "S3"],
+             "sessions": ["s:a", "d1"], "deliveryOnly": false, "history": [change],
+             "keptAtMs": 7, "credit": {"checked": 1, "differed": 0}},
+            {"id": "bbbbbb", "text": "Acts on CI", "kind": "values", "state": "candidate",
+             "origin": "developer_click", "evidence": ["E4"], "deliveryOnly": true},
+            {"id": "cccccc", "text": "Wants tests for the API", "kind": "habit",
+             "state": "narrowed", "origin": "developer_typed", "evidence": ["P1"]},
+            {"id": "dddddd", "text": "Ignores lint", "kind": "avoids", "state": "contradicted",
+             "origin": "developer_click", "evidence": ["E1"], "against": ["S9"]}
+        ]
+    }))
+    .unwrap();
+    let ids: Vec<&str> = ledger.lessons.iter().map(|l| l.id.as_str()).collect();
+    assert_eq!(ids, ["aaaaaa", "bbbbbb", "cccccc"]);
+    let bun = &ledger.lessons[0];
+    assert_eq!(
+        (bun.origin, bun.evidence.len(), bun.updated_at_ms),
+        (Origin::DeveloperTyped, 3, 9)
+    );
+    assert!(bun.may_reach_writing_run());
+    assert!(ledger.lessons.iter().all(Lesson::reaches_runs));
+    // Written back without the old fields.
+    let json = serde_json::to_string(&ledger.lessons).unwrap();
+    for gone in [
+        "state",
+        "scope",
+        "sessions",
+        "history",
+        "deliveryOnly",
+        "against",
+    ] {
+        assert!(!json.contains(gone), "{gone}: {json}");
+    }
 }
 
 #[test]
@@ -541,20 +503,19 @@ fn stored_lesson_text_is_redacted() {
     );
     let lesson = &l.lessons[0];
     assert!(!lesson.text.contains(KEY), "{}", lesson.text);
-    assert!(lesson.history.iter().all(|c| !c.text.contains(KEY)));
     let id = lesson.id.clone();
     run(
         &mut l,
         vec![op(
-            "narrow",
+            "lesson",
             Some(&id),
             &format!("Pastes {KEY} only into tests"),
             "",
             &["P7"],
         )],
     );
-    assert!(l.lessons[0].history.iter().all(|c| !c.text.contains(KEY)));
     assert!(!l.lessons[0].text.contains(KEY));
+    assert!(l.unlearned.iter().all(|u| !u.text.contains(KEY)));
 }
 
 #[test]
@@ -601,9 +562,7 @@ fn look_runs_still_cannot_write_lessons() {
     let ops = DoppelOps {
         ops: vec![
             lesson("Run the tests first", "habit", &["P1", "P3"]),
-            op("confirm", Some("abc123"), "", "", &["P1"]),
-            op("narrow", Some("abc123"), "x", "", &["P1"]),
-            op("contradict", Some("abc123"), "", "", &["P1"]),
+            op("lesson", Some("abc123"), "x", "", &["P1"]),
             op("unlesson", Some("abc123"), "", "", &[]),
         ],
         ..DoppelOps::default()
@@ -616,7 +575,7 @@ fn look_runs_still_cannot_write_lessons() {
     });
     let before = l.lessons.clone();
     let r = l.apply_ops(&ops, LedgerLimits::default(), NOW);
-    assert_eq!(r.rejected, 5);
+    assert_eq!(r.rejected, 3);
     assert_eq!(l.lessons, before);
 }
 
@@ -637,6 +596,26 @@ fn the_lessons_stay_few() {
     );
     assert_eq!(r.outcomes[0].result, Err(Refusal::Full));
     assert_eq!(l.lessons.len(), MAX_LESSONS);
+    // So does what was taken back, newest kept.
+    for n in 0..MAX_LESSONS {
+        run(
+            &mut l,
+            vec![op("unlesson", Some(&format!("{n:06x}")), "", "", &[])],
+        );
+    }
+    assert!(l.lessons.is_empty());
+    assert_eq!(l.unlearned.len(), MAX_LESSONS);
+    for n in 0..5 {
+        unlearn(
+            &mut l,
+            Unlearned {
+                id: format!("x{n}"),
+                ..Unlearned::default()
+            },
+        );
+    }
+    assert_eq!(l.unlearned.len(), MAX_LESSONS);
+    assert_eq!(l.unlearned.last().unwrap().id, "x4");
     // The same thing again is not a second lesson.
     let mut l = Ledger::default();
     run(
@@ -728,7 +707,7 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
     );
     assert!(
         p.contains(&format!(
-            "- L{id} [habit, this project, unconfirmed] Run the tests first (from P1, P3)\n"
+            "- L{id} [habit] Run the tests first (from P1, P3)\n"
         )),
         "{p}"
     );
@@ -746,10 +725,14 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
     // The developer's own instruction, never doppel's learned mute.
     assert!(p.contains("# Standing instructions they gave you\n- Answer in German\n"));
     assert!(!p.contains("Dependabot"), "{p}");
-    // An answer corrects a lesson in the same run.
+    // The two ops, then the rules; how to weigh them is in the system prompt.
     assert!(crate::doppel::REFLECT_SYSTEM_PROMPT.ends_with(block!(REFLECT, "system")));
     assert!(
-        p.ends_with(&format!("{}\n", block!(REFLECT, "rules"))),
+        p.ends_with(&format!(
+            "{}\n\n{}\n",
+            block!(REFLECT, "job"),
+            block!(REFLECT, "rules")
+        )),
         "{p}"
     );
 }
@@ -859,27 +842,18 @@ fn weekly(l: &Ledger, since: u64) -> Option<WeeklyEntry> {
     weekly_entry(l, since, &when, &day_of)
 }
 
-fn changed(at: u64, state: LessonState, text: &str) -> LessonChange {
-    LessonChange {
-        at_ms: at,
-        state,
-        text: text.into(),
-        evidence: vec![Cited::Prompt(9)],
-    }
-}
-
 #[test]
 fn nothing_changed_no_message() {
     let since = NOW + 7 * DAY_MS;
     assert!(weekly(&Ledger::default(), since).is_none());
-    // Lessons from before the week: nothing new.
+    // A lesson from before the week, borne out again: nothing new.
     let l = Ledger {
         lessons: vec![Lesson {
             id: "old".into(),
             text: "Old lesson".into(),
-            state: LessonState::Confirmed,
             created_at_ms: NOW,
-            history: vec![changed(NOW + DAY_MS, LessonState::Confirmed, "Old lesson")],
+            updated_at_ms: since + DAY_MS,
+            evidence: vec![Cited::Prompt(9)],
             ..Lesson::default()
         }],
         ..Ledger::default()
@@ -888,54 +862,45 @@ fn nothing_changed_no_message() {
 }
 
 #[test]
-fn the_message_lists_new_confirmed_narrowed_dropped() {
+fn the_message_lists_what_is_new_and_what_was_dropped_and_why() {
     let since = NOW + 7 * DAY_MS;
     let at = since + DAY_MS;
+    let gone = |id: &str, text: &str, because: Vec<Cited>| Unlearned {
+        id: id.into(),
+        text: text.into(),
+        at_ms: at,
+        because,
+    };
     let l = Ledger {
         lessons: vec![
             Lesson {
                 id: "new".into(),
                 text: "Runs everything with bun".into(),
-                evidence: vec![Cited::Prompt(8), Cited::Prompt(9), Cited::Prompt(8)],
+                evidence: vec![Cited::Prompt(8), Cited::Prompt(9), Cited::Said(8)],
                 created_at_ms: at,
                 ..Lesson::default()
             },
+            // Rewritten this week: its new sentence is new.
             Lesson {
-                id: "conf".into(),
-                text: "Keeps CI green first".into(),
-                state: LessonState::Confirmed,
-                created_at_ms: NOW,
-                history: vec![
-                    changed(NOW, LessonState::Candidate, "Keeps CI green first"),
-                    changed(at, LessonState::Confirmed, "Keeps CI green first"),
-                ],
-                ..Lesson::default()
-            },
-            Lesson {
-                id: "narrow".into(),
+                id: "rew".into(),
                 text: "Wants tests for backend changes".into(),
-                state: LessonState::Narrowed,
+                evidence: vec![Cited::Prompt(9), Cited::Episode(3)],
                 created_at_ms: NOW,
-                history: vec![
-                    changed(NOW, LessonState::Candidate, "Wants tests for every change"),
-                    changed(at, LessonState::Narrowed, "Wants tests for backend changes"),
-                ],
                 ..Lesson::default()
             },
             Lesson {
-                id: "drop".into(),
-                text: "Ignores frontend refactors".into(),
-                state: LessonState::Contradicted,
-                created_at_ms: NOW,
-                against: vec![Cited::Said(10)],
-                history: vec![LessonChange {
-                    at_ms: at,
-                    state: LessonState::Contradicted,
-                    text: "Ignores frontend refactors".into(),
-                    evidence: vec![Cited::Said(10)],
-                }],
+                id: "clk".into(),
+                text: "Acts on CI failures".into(),
+                evidence: vec![Cited::Episode(3)],
+                created_at_ms: at,
                 ..Lesson::default()
             },
+        ],
+        unlearned: vec![
+            gone("rew", "Wants tests for every change", vec![Cited::Said(10)]),
+            gone("drop", "Ignores frontend refactors", vec![Cited::Said(10)]),
+            gone("idle", "Acts on lint warnings", vec![]),
+            gone("click", "Turns down refactors", vec![Cited::Episode(4)]),
         ],
         ..Ledger::default()
     };
@@ -943,11 +908,18 @@ fn the_message_lists_new_confirmed_narrowed_dropped() {
     assert_eq!(
         entry.text,
         "What I picked up this week:\n\
-         - New, not confirmed yet: Runs everything with bun (from what you typed on day8, day9)\n\
-         - Confirmed: Keeps CI green first\n\
-         - Narrowed: Wants tests for backend changes (was: Wants tests for every change)\n\
-         - Dropped: Ignores frontend refactors; you said otherwise on day10"
+         - New: Runs everything with bun (from what you typed on day8, day9)\n\
+         - New: Wants tests for backend changes (from what you typed and how you handled my \
+         reports on day9)\n\
+         - New: Acts on CI failures\n\
+         - Dropped: Wants tests for every change; you said otherwise on day10\n\
+         - Dropped: Ignores frontend refactors; you said otherwise on day10\n\
+         - Dropped: Acts on lint warnings; nothing bore it out any more\n\
+         - Dropped: Turns down refactors; you did otherwise"
     );
-    assert_eq!(entry.lesson_ids, vec!["new", "conf", "narrow", "drop"]);
+    assert_eq!(
+        entry.lesson_ids,
+        vec!["new", "rew", "clk", "drop", "idle", "click"]
+    );
     assert!(!entry.text.contains('—'));
 }

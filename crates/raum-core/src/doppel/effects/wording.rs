@@ -55,6 +55,7 @@ fn verb(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "investigate",
         Capability::Fix => "start fixes",
+        Capability::Push => "push fixes",
         Capability::Observe => "run health checks",
     }
 }
@@ -151,9 +152,6 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
             ),
             None => format!("Noted: you are working toward \"{text}\"."),
         },
-        Effect::Unfocus { text, .. } => {
-            format!("Noted: you are no longer working toward \"{text}\".")
-        }
         Effect::Promise { text, due_ms, .. } => {
             format!("Noted: you promised \"{text}\" by {}.", w.date(*due_ms))
         }
@@ -181,9 +179,6 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
             Supported::Files => "Noted: it does not run anywhere people use yet.".to_string(),
             _ => format!("Noted: nobody relies on {subject} yet."),
         },
-        Effect::LeaveOut { label, .. } => {
-            format!("Left out of the checks I asked about: {label}.")
-        }
         Effect::Note { slot, text, part } => format!(
             "Noted for {}, {}: \"{text}\"{}",
             w.project,
@@ -313,9 +308,6 @@ fn question<F: Fn(&str) -> Option<String>>(
             }
         }
         Effect::Focus { text, .. } => format!("Note that you are working toward \"{text}\"?"),
-        Effect::Unfocus { text, .. } => {
-            format!("Stop treating \"{text}\" as what you are working toward?")
-        }
         Effect::Promise { text, due_ms, .. } => {
             format!("Note that you promised \"{text}\" by {}?", w.date(*due_ms))
         }
@@ -359,8 +351,7 @@ fn question<F: Fn(&str) -> Option<String>>(
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Verdict { .. }
-        | Effect::Learned { .. }
-        | Effect::LeaveOut { .. } => return None,
+        | Effect::Learned { .. } => return None,
     })
 }
 
@@ -421,7 +412,6 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
             mode: EscalationMode::Fix,
             ..
         } => pair("Fix it", "Not now"),
-        Effect::Unfocus { .. } => pair("Stop", "Keep it"),
         Effect::Focus { .. }
         | Effect::Promise { .. }
         | Effect::Support { .. }
@@ -431,8 +421,7 @@ pub fn choices(e: &MessageEffect, project_name: &str) -> Vec<EffectChoice> {
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Verdict { .. }
-        | Effect::Learned { .. }
-        | Effect::LeaveOut { .. } => Vec::new(),
+        | Effect::Learned { .. } => Vec::new(),
     }
 }
 
@@ -452,7 +441,6 @@ fn undo_label(e: &MessageEffect) -> Option<String> {
         Effect::WebOff { .. } => "Undo: let it search the web on its own again".to_string(),
         Effect::Learned { watch, .. } => format!("Undo: keep raising {}", source_label(watch)),
         Effect::Focus { .. } => "Undo: forget this aim".to_string(),
-        Effect::Unfocus { text, .. } => format!("Undo: keep working toward \"{text}\""),
         Effect::Promise { .. } => "Undo: forget this promise".to_string(),
         Effect::Support {
             commitment_id,
@@ -462,7 +450,6 @@ fn undo_label(e: &MessageEffect) -> Option<String> {
             Supported::Files => "Undo: forget what you said about where it runs".to_string(),
             _ => format!("Undo: forget what you said about {subject}"),
         },
-        Effect::LeaveOut { label, .. } => format!("Undo: ask about {label} again"),
         Effect::Note { text, .. } => format!("Undo: forget \"{text}\""),
         Effect::Wrong { text, .. } => format!("Undo: bring back \"{text}\""),
         Effect::Start { .. } | Effect::Verdict { .. } => return None,

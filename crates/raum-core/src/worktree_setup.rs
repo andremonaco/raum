@@ -184,6 +184,7 @@ pub fn render_setup_command(
         contract: SETUP_CONTRACT,
         flags: Some(&flags),
         git_dir: "",
+        cwd: "",
     }))
 }
 

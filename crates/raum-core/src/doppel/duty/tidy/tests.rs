@@ -1,7 +1,12 @@
+use std::path::Path;
+
 use serde_json::json;
 
 use super::*;
 use crate::doppel::duty::work::{self, Material, wants_step};
+use crate::doppel::harness::HARNESSES;
+use crate::doppel::headless::{HeadlessMode, headless_spec};
+use crate::doppel::secrets::SECRET_PATH_GLOBS;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
 
@@ -18,52 +23,10 @@ fn stored(new: NewDuty) -> Duty {
         result: new.result,
         origin: new.origin,
         run_cap: new.run_cap,
-        cost_cap_micros: new.cost_cap_micros,
         detail: new.detail,
         created_at_ms: NOW,
         ..Duty::default()
     }
-}
-
-fn finding(tool: &str, path: &str, line: usize, symbol: &str) -> Finding {
-    Finding::new(
-        FindingKind::UnusedCode,
-        tool,
-        path,
-        line,
-        symbol,
-        &format!("`{symbol}` is unused"),
-    )
-}
-
-fn collected_pass(findings: Vec<Finding>, branches: Vec<MergedBranch>) -> Duty {
-    let mut duty = stored(opens(NOW, NOW).unwrap());
-    let told = collected(
-        &mut duty,
-        Collected {
-            findings,
-            branches,
-            checked: vec!["cargo machete".into(), "git".into()],
-            not_checked: vec!["Python (no vulture)".into()],
-            ..Collected::default()
-        },
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-        NOW,
-    );
-    let _ = told;
-    duty
-}
-
-fn material_for(duty: &Duty) -> TidyMaterial {
-    let detail = TidyDetail::of(duty);
-    let excerpts: BTreeMap<String, String> = detail
-        .findings
-        .iter()
-        .map(|f| (f.id.clone(), format!("    1  {}\n", f.symbol)))
-        .collect();
-    let ids = listed(&detail, &excerpts);
-    TidyMaterial { excerpts, ids }
 }
 
 #[test]
@@ -119,65 +82,6 @@ fn tidy_is_due_by_activity_deployment_or_never() {
     };
     assert_eq!(tidy_due(&parked, NOW), None);
     assert_eq!(subject(NOW), "tidy:2026-12-04");
-}
-
-#[test]
-fn cargo_machete_tsc_vulture_and_staticcheck_output_parse() {
-    let machete = "Analyzing dependencies of crates in this directory...\n\
-        cargo-machete found the following unused dependencies in this directory:\n\
-        raum-core -- ./crates/raum-core/Cargo.toml:\n\tserde_yaml\n\tlibc\n\
-        app -- ./Cargo.toml:\n\tanyhow\n\n\
-        If you believe cargo-machete has detected an unused dependency incorrectly,\n\
-        [package.metadata.cargo-machete]\nignored = [\"prost\"]\nDone!\n";
-    let got = parse_machete(machete);
-    let short: Vec<(&str, &str)> = got
-        .iter()
-        .map(|f| (f.path.as_str(), f.symbol.as_str()))
-        .collect();
-    assert_eq!(
-        short,
-        [
-            ("crates/raum-core/Cargo.toml", "serde_yaml"),
-            ("crates/raum-core/Cargo.toml", "libc"),
-            ("Cargo.toml", "anyhow"),
-        ]
-    );
-    assert_eq!(got[0].what, "unused dependency `serde_yaml` of raum-core");
-    assert_eq!(got[0].kind, FindingKind::UnusedDependency);
-
-    let tsc = "src/a.ts(12,5): error TS6133: 'helper' is declared but its value is never read.\n\
-        src/b.ts(3,1): error TS2322: Type 'string' is not assignable to type 'number'.\n\
-        src/c.ts(7,10): error TS6196: 'Shape' is declared but never used.\n";
-    let got = parse_tsc(tsc, "frontend");
-    assert_eq!(got.len(), 2);
-    assert_eq!(
-        (got[0].place(), got[0].symbol.as_str(), got[0].tool.as_str()),
-        ("frontend/src/a.ts:12".to_string(), "helper", "tsc")
-    );
-    assert_eq!(got[1].symbol, "Shape");
-
-    let vulture = "app/util.py:12: unused function 'parse_old' (60% confidence)\n\
-        app/x.py:3: unused import 'os' (90% confidence)\nnot a finding\n";
-    let got = parse_vulture(vulture);
-    assert_eq!(got.len(), 2);
-    assert_eq!(got[0].place(), "app/util.py:12");
-    assert_eq!(got[0].symbol, "parse_old");
-    assert_eq!(got[0].what, "unused function 'parse_old'");
-
-    let sc = "pkg/x.go:12:6: func helper is unused (U1000)\n\
-        pkg/y.go:4:2: field count is unused (U1000)\npkg/z.go:1:1: something else (SA1000)\n";
-    let got = parse_staticcheck(sc);
-    assert_eq!(got.len(), 2);
-    assert_eq!(
-        (got[0].place(), got[0].symbol.as_str()),
-        ("pkg/x.go:12".to_string(), "helper")
-    );
-    assert_eq!(got[1].symbol, "count");
-
-    // A path that leaves the project or is a credential file is never kept.
-    assert!(parse_vulture("../etc/x.py:1: unused function 'a' (60% confidence)").is_empty());
-    assert!(parse_vulture("/etc/x.py:1: unused function 'a' (60% confidence)").is_empty());
-    assert!(parse_vulture(".env:1: unused variable 'a' (60% confidence)").is_empty());
 }
 
 #[test]
@@ -308,77 +212,121 @@ fn todos_count_only_when_yours_and_30_to_180_days_old() {
     blames.insert("src/a.rs".to_string(), parse_blame(&blame_a));
     blames.insert("src/b.rs".to_string(), parse_blame(&blame_b));
     blames.insert("src/c.rs".to_string(), parse_blame(&blame_c));
-    let got = todo_findings(&hits, &blames, "me@example.com", NOW);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].place(), "src/a.rs:10");
-    assert_eq!(got[0].kind, FindingKind::Todo);
+    let got = todo_lines(&hits, &blames, "me@example.com", NOW);
     assert_eq!(
-        got[0].what,
-        "TODO: drop the old parser (yours, 60 days old)"
+        got,
+        ["src/a.rs:10: TODO: drop the old parser (yours, 60 days old)"]
     );
-    assert!(todo_findings(&hits, &blames, "", NOW).is_empty());
+    assert!(todo_lines(&hits, &blames, "", NOW).is_empty());
 }
 
-#[test]
-fn a_finding_keeps_its_identity_when_its_line_moves() {
-    let a = parse_vulture("app/util.py:12: unused function 'parse_old' (60% confidence)");
-    let b = parse_vulture("app/util.py:40: unused function 'parse_old' (60% confidence)");
-    assert_eq!(a[0].id, b[0].id);
-    assert_ne!(a[0].place(), b[0].place());
-    let other = parse_vulture("app/other.py:12: unused function 'parse_old' (60% confidence)");
-    assert_ne!(a[0].id, other[0].id);
-    assert_eq!(a[0].id.len(), 8);
-}
+const MACHETE: &str = "Analyzing dependencies of crates in this directory...\n\
+    cargo-machete found the following unused dependencies in this directory:\n\
+    raum-core -- ./crates/raum-core/Cargo.toml:\n\tserde_yaml\n";
 
-#[test]
-fn kept_findings_are_not_judged_again() {
-    let keep = finding("tsc", "src/a.ts", 3, "legacyExport");
-    let fresh = finding("tsc", "src/a.ts", 9, "oldHelper");
-    let in_card = finding("tsc", "src/b.ts", 2, "carded");
-    let mut kept = BTreeMap::new();
-    assert!(remember_kept(
-        &mut kept,
-        std::slice::from_ref(&keep.id),
-        NOW - DAY_MS
-    ));
-    let cards: BTreeSet<String> = [in_card.id.clone()].into();
+/// A pass that collected `flagged` and one merged branch.
+fn collected_pass(flagged: Vec<Flagged>) -> Duty {
     let mut duty = stored(opens(NOW, NOW).unwrap());
     let told = collected(
         &mut duty,
         Collected {
-            findings: vec![keep.clone(), fresh.clone(), in_card, fresh.clone()],
-            ..Collected::default()
+            flagged,
+            branches: vec![MergedBranch {
+                name: "feat/someone-elses-branch".into(),
+                tip: "bbbb".into(),
+                pr: Some(7),
+            }],
+            worktrees: vec![OldWorktree {
+                path: "/p/.raum/old-worktree".into(),
+                branch: None,
+            }],
+            checked: vec!["cargo machete".into(), "git".into()],
+            not_checked: vec!["Python (no vulture)".into()],
         },
-        &kept,
-        &cards,
         NOW,
     );
-    assert!(!told, "nothing is said before the judge");
-    let detail = TidyDetail::of(&duty);
-    let ids: Vec<&str> = detail.findings.iter().map(|f| f.id.as_str()).collect();
-    assert_eq!(ids, [fresh.id.as_str()]);
-    assert!(wants_step(&duty, NOW));
+    assert!(!told, "nothing is said before the closer look");
+    duty
+}
 
-    // Kept is remembered 180 days, at most 300.
-    let mut many: BTreeMap<String, u64> = (0..310).map(|i| (format!("k{i:03}"), NOW - i)).collect();
-    assert!(remember_kept(&mut many, &[], NOW));
-    assert_eq!(many.len(), KEPT_MAX);
-    assert!(many.contains_key("k000") && !many.contains_key("k309"));
-    let mut old: BTreeMap<String, u64> = [("x".to_string(), NOW - 181 * DAY_MS)].into();
-    assert!(remember_kept(&mut old, &[], NOW));
-    assert!(old.is_empty());
+fn machete() -> Flagged {
+    Flagged::new("cargo-machete --skip-target-dir", MACHETE).unwrap()
+}
 
-    // Nothing to judge and nothing to delete: done, with its line.
+/// What the runner does with an answer: code counts the lines of every
+/// file it names that is in the project (`files`), before it is taken.
+fn confirmed(answer: &Value, files: &[&str]) -> TidyMaterial {
+    let mut material = Material::Tidy(Box::default());
+    for path in material.paths_to_confirm(answer) {
+        let lines = files.contains(&path.as_str()).then_some(10);
+        material.confirm(&path, lines);
+    }
+    let Material::Tidy(m) = material else {
+        unreachable!()
+    };
+    *m
+}
+
+#[test]
+fn flagged_output_is_kept_as_said_redacted_and_clipped() {
+    let f = Flagged::new(
+        "vulture . --min-confidence 80",
+        "\n\napp/x.py:3: unused import 'os' (90% confidence)\n\
+         app/y.py:1: unused variable 'token' ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\n",
+    )
+    .unwrap();
+    assert!(
+        f.text.starts_with("app/x.py:3: unused import 'os'"),
+        "{}",
+        f.text
+    );
+    assert!(!f.text.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+    assert!(!f.text.ends_with('\n'));
+    // Nothing said: nothing flagged.
+    assert!(Flagged::new("tsc", " \n\n").is_none());
+    // A long output is cut at whole lines, and says how much is left.
+    let long: Vec<String> = (0..2_000)
+        .map(|i| format!("src/a.ts({i},1): unused"))
+        .collect();
+    let f = Flagged::new("tsc", &long.join("\n")).unwrap();
+    assert!(f.text.len() <= MAX_OUTPUT_CHARS + 40);
+    assert!(
+        f.text.ends_with(" more lines"),
+        "{}",
+        &f.text[f.text.len() - 40..]
+    );
+    // Of many tools, the pass keeps what fits.
+    let mut duty = stored(opens(NOW, NOW).unwrap());
+    let many: Vec<Flagged> = (0..10)
+        .map(|i| Flagged::new(&format!("tool {i}"), &long.join("\n")).unwrap())
+        .collect();
+    collected(
+        &mut duty,
+        Collected {
+            flagged: many,
+            ..Collected::default()
+        },
+        NOW,
+    );
+    let kept = TidyDetail::of(&duty).flagged;
+    assert!(!kept.is_empty() && kept.len() < 10);
+    assert!(
+        kept.iter()
+            .map(|f| f.source.len() + f.text.len())
+            .sum::<usize>()
+            <= MAX_FLAGGED_CHARS
+    );
+}
+
+#[test]
+fn a_pass_with_nothing_flagged_is_settled_at_once() {
     let mut empty = stored(opens(NOW, NOW).unwrap());
     let told = collected(
         &mut empty,
         Collected {
-            findings: vec![keep],
             checked: vec!["git".into()],
             ..Collected::default()
         },
-        &kept,
-        &BTreeSet::new(),
         NOW,
     );
     assert!(told);
@@ -387,82 +335,199 @@ fn kept_findings_are_not_judged_again() {
         empty.result.as_deref(),
         Some("Tidy pass: nothing to clean up in the code. Checked git.")
     );
+    // Something flagged: the pass asks for its step.
+    let duty = collected_pass(vec![machete()]);
+    assert!(wants_step(&duty, NOW));
 }
 
+/// R2 F3: one read-only run in the project. It reads the project with the
+/// harness's reading tools, so it can look up how each thing is used; the
+/// harness enforces read-only and the credential-file denies, as for a
+/// look. Branch and worktree names stay out of it: a local branch can
+/// carry a name someone outside chose.
 #[test]
-fn the_judge_must_answer_every_finding_once() {
-    let a = finding("tsc", "src/a.ts", 3, "a");
-    let b = finding("tsc", "src/a.ts", 9, "b");
-    let mut duty = collected_pass(vec![a.clone(), b.clone()], Vec::new());
-    let material = material_for(&duty);
-    assert_eq!(material.ids, [a.id.clone(), b.id.clone()]);
-    // Skipped one.
-    duty.runs = 1;
-    let skipped = json!({ "verdicts": [{ "id": a.id, "verdict": "remove", "reason": null }],
-                          "proposals": [] });
-    let err = apply_answer(&mut duty, &skipped, &material, NOW).unwrap_err();
-    assert_eq!(err, "the judge skipped findings");
-    // Repeated one.
-    let twice = json!({ "verdicts": [
-        { "id": a.id, "verdict": "remove", "reason": null },
-        { "id": a.id, "verdict": "keep", "reason": "x" }], "proposals": [] });
-    assert!(apply_answer(&mut duty, &twice, &material, NOW).is_err());
-    // One it was not shown.
-    let unknown = json!({ "verdicts": [
-        { "id": a.id, "verdict": "remove", "reason": null },
-        { "id": "zzzzzzzz", "verdict": "remove", "reason": null }], "proposals": [] });
-    assert!(apply_answer(&mut duty, &unknown, &material, NOW).is_err());
+fn the_run_reads_the_project_and_has_no_write_tool_on_any_harness() {
+    let duty = collected_pass(vec![machete()]);
+    let job = work::job(
+        &duty,
+        &work::this_run(None),
+        &Material::Tidy(Box::default()),
+        NOW,
+    )
+    .unwrap();
+    assert!(!job.tool_less);
+    assert!(matches!(job.mode(), HeadlessMode::Triage { .. }));
     assert!(
-        work::still_asking(&duty),
-        "a refused answer leaves the pass asking"
+        job.prompt
+            .starts_with("# This run\nThe developer asked for this.\n")
     );
-    // On its last run the pass is blocked instead.
-    duty.runs = 2;
-    let told = apply_answer(&mut duty, &skipped, &material, NOW).unwrap();
-    assert_eq!(duty.state, DutyState::Blocked);
-    assert_eq!(duty.next_actor, Actor::Developer);
-    assert_eq!(
-        told[0].text,
-        "Tidy pass: the judge skipped findings; waiting for you."
-    );
+    assert!(job.prompt.contains(
+        "These are things the project's own tools and git flagged as left over. Check how each \
+         is used before you call it removable. Propose at most three small cleanups a coding \
+         agent could do in one pull request each, with the files. Nothing worth cleaning is a \
+         complete answer."
+    ));
+    assert!(job.prompt.contains(
+        "## cargo-machete --skip-target-dir\nAnalyzing dependencies of crates in this \
+         directory...\n"
+    ));
+    assert!(job.prompt.contains("\tserde_yaml"));
+    assert!(!job.prompt.contains("someone-elses-branch"));
+    assert!(!job.prompt.contains("old-worktree"));
+    // Without its material the step does not run.
+    assert!(work::job(&duty, "", &Material::None, NOW).is_none());
+
+    // Every tool a harness has that writes, runs a shell or edits.
+    const WRITES: &[&str] = &[
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "Bash",
+        "acceptEdits",
+        "bypassPermissions",
+        "workspace-write",
+        "danger-full-access",
+        "\"edit\":\"allow\"",
+        "\"write\":\"allow\"",
+        "\"bash\":\"allow\"",
+        "\"patch\":\"allow\"",
+        "\"edit\":{\"*\":\"allow\"",
+        "\"write\":{\"*\":\"allow\"",
+        "\"bash\":{\"*\":\"allow\"",
+    ];
+    for h in HARNESSES {
+        let caps = h.capabilities();
+        let spec = headless_spec(
+            h.kind(),
+            job.mode(),
+            None,
+            work::DUTY_SYSTEM_PROMPT,
+            &job.prompt,
+            Path::new("/repo"),
+            Path::new("/state/doppel/p/runs/1"),
+        )
+        .unwrap();
+        assert_eq!(spec.cwd, Path::new("/repo"), "{:?}", h.kind());
+        assert_eq!(spec.reads_repo, caps.reads_repo, "{:?}", h.kind());
+        // The command as given, without the prompts it carries.
+        let granted: String = spec
+            .args
+            .iter()
+            .chain(spec.env.iter().map(|(_, v)| v))
+            .filter(|a| !a.contains(&job.prompt) && !a.contains(work::DUTY_SYSTEM_PROMPT))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(' ', "");
+        for writer in WRITES {
+            assert!(
+                !granted.contains(&writer.replace(' ', "")),
+                "{:?} grants {writer}: {granted}",
+                h.kind()
+            );
+        }
+        if caps.denies_secret_paths {
+            for glob in SECRET_PATH_GLOBS {
+                let file = glob.trim_start_matches("**/").trim_end_matches("/**");
+                assert!(
+                    granted.contains(file),
+                    "{:?}: nothing denies {glob}",
+                    h.kind()
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn proposals_may_only_cover_findings_judged_remove() {
-    let a = finding("cargo machete", "Cargo.toml", 0, "serde_yaml");
-    let b = finding("tsc", "src/a.ts", 9, "oldHelper");
-    let c = finding("tsc", "src/a.ts", 12, "publicApi");
-    let mut duty = collected_pass(
-        vec![a.clone(), b.clone(), c.clone()],
-        vec![MergedBranch {
-            name: "feat/done".into(),
-            tip: "bbbb".into(),
-            pr: None,
-        }],
+fn at_most_three_cleanups_are_taken() {
+    let mut duty = collected_pass(vec![machete()]);
+    let five: Vec<Value> = (0..5)
+        .map(|i| json!({ "title": format!("Cleanup {i}"), "what": "x", "files": [format!("src/{i}.rs")] }))
+        .collect();
+    let answer = json!({ "proposals": five });
+    let all = ["src/0.rs", "src/1.rs", "src/2.rs", "src/3.rs", "src/4.rs"];
+    let material = confirmed(&answer, &all);
+    // Only the first three are looked at, so only their files are read.
+    assert_eq!(
+        material.files.keys().collect::<Vec<_>>(),
+        ["src/0.rs", "src/1.rs", "src/2.rs"]
     );
-    let material = material_for(&duty);
-    let verdicts = json!([
-        { "id": a.id, "verdict": "remove", "reason": null },
-        { "id": b.id, "verdict": "remove", "reason": null },
-        { "id": c.id, "verdict": "keep", "reason": "Exported for plugins." },
-    ]);
-    let bad = json!({ "verdicts": verdicts, "proposals": [
-        { "title": "Remove unused code", "findings": [b.id, c.id] }] });
-    let err = apply_answer(&mut duty, &bad, &material, NOW).unwrap_err();
-    assert!(err.contains("not judged `remove`"), "{err}");
-    let good = json!({ "verdicts": verdicts, "proposals": [
-        { "title": "Remove unused serde_yaml", "findings": [a.id] },
-        { "title": "Delete the dead helper", "findings": [b.id] }] });
-    let told = apply_answer(&mut duty, &good, &material, NOW).unwrap();
+    apply_answer(&mut duty, &answer, &material, NOW).unwrap();
+    let titles: Vec<String> = TidyDetail::of(&duty)
+        .proposals
+        .into_iter()
+        .map(|p| p.title)
+        .collect();
+    assert_eq!(titles, ["Cleanup 0", "Cleanup 1", "Cleanup 2"]);
+}
+
+#[test]
+fn a_named_file_that_does_not_exist_drops_the_cleanup() {
+    let mut duty = collected_pass(vec![machete()]);
+    let answer = json!({ "proposals": [
+        { "title": "Remove unused serde_yaml", "what": "Drop it from the manifest.",
+          "files": ["./crates/raum-core/Cargo.toml"] },
+        { "title": "Delete the old parser", "what": "Unused since the rewrite.",
+          "files": ["src/old_parser.rs:12", "src/gone.rs"] },
+        { "title": "Read the secrets", "what": "x", "files": [".env"] },
+    ]});
+    let material = confirmed(
+        &answer,
+        &["crates/raum-core/Cargo.toml", "src/old_parser.rs"],
+    );
+    let told = apply_answer(&mut duty, &answer, &material, NOW).unwrap();
+    let detail = TidyDetail::of(&duty);
+    assert_eq!(
+        detail.proposals,
+        [Proposal {
+            title: "Remove unused serde_yaml".into(),
+            what: "Drop it from the manifest.".into(),
+            files: vec!["crates/raum-core/Cargo.toml".into()],
+        }]
+    );
     assert_eq!(duty.state, DutyState::Waiting);
     assert_eq!(duty.next_actor, Actor::Developer);
     assert_eq!(duty.origin, Origin::ModelFromProject);
     assert_eq!(
         told[0].text,
-        "Tidy pass: 2 cleanups ready: Remove unused serde_yaml; Delete the dead helper. \
-         1 merged branch can go. Checked cargo machete, git; not checked: Python (no vulture)."
+        "Tidy pass: 1 cleanup ready: Remove unused serde_yaml. 1 merged branch and 1 old \
+         worktree can go. Checked cargo machete, git; not checked: Python (no vulture)."
     );
-    assert_eq!(kept_ids(&duty), std::slice::from_ref(&c.id));
+    assert_eq!(
+        duty.evidence.last().unwrap().text,
+        "Proposed 1 cleanup. Left out 2 others: no title, or a file it names is not in the \
+         project."
+    );
+    // Code reads only project files: nothing outside it, no credential file.
+    let named = named_paths(&json!({ "proposals": [
+        { "files": ["../other/x.rs", "/etc/hosts", ".env", "keys/id_ed25519", "`src/a.rs:3`"] },
+    ]}));
+    assert_eq!(named, ["src/a.rs"]);
+    // No list of cleanups: a failed try. An empty one: nothing to clean.
+    let mut again = collected_pass(vec![machete()]);
+    assert!(apply_answer(&mut again, &json!({}), &TidyMaterial::default(), NOW).is_err());
+    assert!(work::still_asking(&again));
+    let nothing = json!({ "proposals": [] });
+    apply_answer(&mut again, &nothing, &TidyMaterial::default(), NOW).unwrap();
+    assert_eq!(
+        again.result.as_deref(),
+        Some(
+            "Tidy pass: nothing to clean up in the code. 1 merged branch and 1 old worktree can \
+             go. Checked cargo machete, git; not checked: Python (no vulture)."
+        )
+    );
+}
+
+#[test]
+fn a_cleanup_becomes_a_card_only_on_a_click() {
+    let mut duty = collected_pass(vec![machete()]);
+    let answer = json!({ "proposals": [
+        { "title": "Remove unused serde_yaml.", "what": "Nothing imports it.",
+          "files": ["crates/raum-core/Cargo.toml", "Cargo.lock"] },
+    ]});
+    let material = confirmed(&answer, &["crates/raum-core/Cargo.toml", "Cargo.lock"]);
+    apply_answer(&mut duty, &answer, &material, NOW).unwrap();
     assert_eq!(
         duty.actions(),
         [
@@ -472,91 +537,44 @@ fn proposals_may_only_cover_findings_judged_remove() {
             ACTION_DROP
         ]
     );
-    // The card for the second proposal lists only its finding.
-    let card = cleanup_card(&duty, 1).unwrap();
-    assert_eq!(card.title, "Delete the dead helper");
-    assert_eq!(card.evidence, ["src/a.ts:9"]);
-    assert_eq!(card.sources, [card_source(&b.id)]);
+    let ledger = crate::doppel::model::Ledger::default();
+    let cleanup = |duty: &Duty, cleanup: usize| {
+        let input = work::CardInput {
+            ledger: &ledger,
+            default_branch: "",
+            cleanup,
+        };
+        work::card_from(duty, &input)
+    };
+    let card = cleanup(&duty, 0).unwrap();
+    assert_eq!(card.watch, "tidy");
+    assert!(!card.per_duty, "a pass has one card per cleanup");
+    assert_eq!(card.title, "Remove unused serde_yaml.");
+    assert_eq!(card.evidence, ["crates/raum-core/Cargo.toml", "Cargo.lock"]);
+    assert_eq!(
+        card.sources,
+        [card_source(&[
+            "Cargo.lock".to_string(),
+            "crates/raum-core/Cargo.toml".to_string()
+        ])]
+    );
     assert_eq!(
         card.prompt,
-        "Clean up in this project, and only what is listed:\n\
-         - src/a.ts:9 — `oldHelper` is unused (tsc)\n\
-         Remove each listed item. If one turns out to be used after all, leave it and say so in \
-         the pull request. Run the project's checks before you commit."
+        "Clean up in this project, and only this: Remove unused serde_yaml.\n\
+         Nothing imports it.\nFiles:\n- crates/raum-core/Cargo.toml\n- Cargo.lock\n\
+         If something turns out to be used after all, leave it and say so in the pull request. \
+         Run the project's checks before you commit."
     );
-    assert!(cleanup_card(&duty, 2).is_none());
-    assert!(findings_text(&duty).contains("branch feat/done (merged)"));
-}
-
-#[test]
-fn the_judge_is_tool_less_and_sees_no_branch_or_worktree() {
-    let a = finding("tsc", "src/a.ts", 3, "a");
-    let mut duty = collected_pass(
-        vec![a.clone()],
-        vec![MergedBranch {
-            name: "feat/secret-branch".into(),
-            tip: "bbbb".into(),
-            pr: None,
-        }],
-    );
-    let mut detail = TidyDetail::of(&duty);
-    detail.worktrees.push(OldWorktree {
-        path: "/p/.raum/old-worktree".into(),
-        branch: None,
-    });
-    detail.write(&mut duty);
-    let material = material_for(&duty);
-    let job = work::job(
-        &duty,
-        &work::this_run(None),
-        &Material::Tidy(Box::new(material.clone())),
-        NOW,
-    )
-    .unwrap();
-    assert!(job.tool_less);
-    assert!(
-        job.prompt
-            .starts_with("# This run\nThe developer asked for this.\n")
-    );
-    assert!(
-        job.prompt
-            .contains(&format!("[{}] `a` is unused — src/a.ts:3 (tsc)", a.id))
-    );
-    assert!(!job.prompt.contains("secret-branch"));
-    assert!(!job.prompt.contains("old-worktree"));
-    // Shown no findings, the step cannot run.
-    assert!(work::job(&duty, "", &Material::None, NOW).is_none());
-
-    // Findings past the text budget are left for the next pass.
-    let big = "x".repeat(MAX_FINDINGS_CHARS / 2);
-    let mut excerpts = BTreeMap::new();
-    let many: Vec<Finding> = (0..5)
-        .map(|i| finding("tsc", "src/a.ts", i + 1, &format!("s{i}")))
-        .collect();
-    for f in &many {
-        excerpts.insert(f.id.clone(), big.clone());
-    }
-    let detail = TidyDetail {
-        findings: many,
-        ..TidyDetail::default()
-    };
-    assert_eq!(listed(&detail, &excerpts).len(), 1);
-}
-
-#[test]
-fn excerpts_are_numbered_redacted_and_found_by_name() {
-    let text = "[dependencies]\nserde = \"1\"\nserde_yaml = \"0.9\"\nkey = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\"\n";
-    let e = excerpt(text, 0, "serde_yaml").unwrap();
-    assert!(e.contains("    3  serde_yaml = \"0.9\""), "{e}");
-    assert!(
-        !e.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
-        "{e}"
-    );
-    assert!(excerpt(text, 0, "missing").is_none());
-    assert!(excerpt(text, 99, "x").is_none());
-    assert!(
-        excerpt(text, 1, "x")
-            .unwrap()
-            .starts_with("    1  [dependencies]")
-    );
+    assert_eq!(cleanup(&duty, 1), Err("That cleanup is no longer offered."));
+    let shown = findings_text(&duty);
+    assert!(shown.starts_with(
+        "cleanup: Remove unused serde_yaml. (crates/raum-core/Cargo.toml, Cargo.lock)\n\
+         cargo-machete --skip-target-dir:\n  Analyzing dependencies"
+    ));
+    assert!(shown.contains("branch feat/someone-elses-branch (merged with #7)"));
+    assert!(shown.ends_with("worktree /p/.raum/old-worktree"));
+    // An older pass's cleanup named findings, not files: no card.
+    let mut old = duty.clone();
+    old.detail = json!({ "proposals": [{ "title": "Old", "findings": ["ab12cd34"] }] });
+    assert!(cleanup(&old, 0).is_err());
 }

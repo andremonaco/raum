@@ -120,6 +120,7 @@ fn rules_no_code_enforces_stay_in_their_prompt() {
             block!(CHAT_REPLY, "job"),
             "only if it is listed under \"Recorded for this message\"",
         ),
+        (block!(CHAT_REPLY, "job"), "tell them where the button is"),
         (
             block!(CHAT_REPLY, "ops.probe"),
             "Only for infrastructure you know this project uses.",
@@ -138,6 +139,11 @@ fn rules_no_code_enforces_stay_in_their_prompt() {
             block!(REFLECT, "system"),
             "their answer outranks every count",
         ),
+        (
+            block!(REFLECT, "system"),
+            "more than once, on different days",
+        ),
+        (block!(REFLECT, "system"), "One remark is not a lesson"),
         (block!(REFLECT, "rules"), "Silence is not agreement."),
         (block!(REFLECT, "rules"), "never restate one as a lesson"),
         (block!(STUDY, "job"), "Never guess a name or a value."),
@@ -145,6 +151,14 @@ fn rules_no_code_enforces_stay_in_their_prompt() {
         (
             block!(FOCUS, "job"),
             "No dates, no deadlines, no names of people.",
+        ),
+        (
+            block!(DUTY, "respond.answer"),
+            "Never put file contents, keys, settings",
+        ),
+        (
+            block!(DUTY, "tidy.task"),
+            "Check how each is used before you call it removable.",
         ),
     ] {
         assert!(text.contains(rule), "{rule}");

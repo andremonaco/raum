@@ -197,9 +197,7 @@ export interface GithubDeploymentTransitionPayload {
  *  keep the pull request from merging. */
 export type GateStatus = "running" | "passed" | "failed" | "error" | "overridden" | "exempt";
 
-/** `skipped`: in a review of doppel's fix, a reviewer whose harness cannot be
- *  kept from pushing; it neither passes nor blocks. */
-export type ReviewerStatus = "queued" | "running" | "passed" | "failed" | "error" | "skipped";
+export type ReviewerStatus = "queued" | "running" | "passed" | "failed" | "error";
 
 /** Harnesses a reviewer can run on (`AgentKind` minus the shell). */
 export type ReviewerHarness = "claude-code" | "codex" | "opencode";
@@ -232,9 +230,6 @@ export interface ReviewGate {
   startedAt: number;
   finishedAt: number | null;
   reviewers: ReviewerRun[];
-  /** `isolated` on a branch doppel's fix runs on: raum's flags only, no
-   *  reviewer can push. Absent in older records. */
-  posture?: "normal" | "isolated";
 }
 
 /** `github-review-gate-changed` */

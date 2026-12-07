@@ -1,10 +1,22 @@
-//! raum's publisher (plan 70, package A4): no fix pushes itself. A fix
-//! session, and every reviewer that checks it, runs in a sandbox that can
-//! commit but never reach a remote. raum pushes exactly the commit a
-//! finished, passing, isolated review covered, to the destination recorded
-//! when the fix started, and opens the pull request; when the commit changes
-//! something the developer decides on it asks first (a `publish` duty), and
-//! Allow pushes that one commit. Every step is code; no model takes part.
+//! raum's publisher: no fix pushes itself. A fix session runs in a sandbox
+//! that can commit but never reach a remote. Once the fix's commit passed
+//! the review gate (when it is on, as `gh pr create` would wait for it; a
+//! reviewer's own commit on top counts as reviewed, as there), doppel asks
+//! once whether to push it (a `publish` duty), and Allow
+//! makes raum push exactly that commit to the destination recorded when the
+//! fix started and open the pull request. Where the developer let doppel
+//! push on its own (`[doppel] push = "auto"`, offered by `trust` after
+//! their Allows), a reviewed commit is pushed without the question, except
+//! a fix whose brief came from outside text, or one that changes CI,
+//! publishing, what agents read, git hooks or doppel's own files
+//! ([`rules::asks_first`]): those always ask. Every step is code; no model
+//! takes part, and no model output can raise, answer or redirect the
+//! question.
+//!
+//! Nothing pushes a fix's branch before that: the fix session cannot reach a
+//! remote, and while a fix waits for its question the review gate runs only
+//! read-only reviewers on it ([`awaits_push`]). Should the branch be on the
+//! remote anyway, raum does not push over it.
 //!
 //! Triggered when the fix's session finishes a turn
 //! (`DoppelService::on_turn_end`) and when a review of a doppel branch
@@ -23,11 +35,10 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use raum_core::config::Autonomy;
 use raum_core::doppel::duty::publish as hold;
 use raum_core::doppel::duty::{DutyKind, DutyState, Opened, Tell};
-use raum_core::doppel::publish::{
-    self as rules, Destination, HeldReason, held_paths, secret_shaped_paths, short_sha,
-};
+use raum_core::doppel::publish::{self as rules, Destination, short_sha};
 use raum_core::doppel::{DutyFilter, ItemStatus, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{info, warn};
@@ -35,22 +46,17 @@ use tracing::{info, warn};
 use super::DoppelService;
 use super::service::now_ms;
 use crate::commands::github::review_gate::{
-    GateStatus, ReviewGate, covers, git_common_dir, passed_exactly, service_handle,
+    GateStatus, ReviewGate, covers, git_common_dir, service_handle,
 };
 use crate::state::AppHandleState;
-
-/// A diff larger than this is not read for secrets: it is held instead.
-const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
-/// Reviews of a reviewer's own commit on top of the fix before raum stops.
-const MAX_REVIEW_ROUNDS: u32 = 2;
 
 /// What one publish attempt came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PublishOutcome {
     /// Pushed (or already on the remote) with this pull request open.
     Opened(u64),
-    /// This commit waits for the developer's answer.
-    Held(String),
+    /// doppel asked whether to push this commit; it waits for the answer.
+    Asked(String),
     /// This commit is being reviewed; the review's end calls back.
     Reviewing(String),
     /// Left to the developer, and why (said once on the card).
@@ -64,12 +70,15 @@ pub(crate) enum PublishOutcome {
 /// What the publisher needs from the rest of raum: the review gate and the
 /// pull request. The app's is [`AppEnv`]; tests give their own.
 pub(crate) trait PublishEnv: Send + Sync {
+    /// `[doppel] push` in force for project `slug`.
+    fn push_autonomy(&self, slug: &str) -> Autonomy;
     /// The review gate is switched on.
     fn gate_active(&self) -> bool;
     /// The newest review record of `branch` in the repository whose shared
     /// git directory is `common`, worktree `path`.
     fn review(&self, common: &str, path: &str, branch: &str) -> Option<ReviewGate>;
-    /// Start an isolated review of exactly `head` in the worktree at `path`.
+    /// Ask the review gate to review `head` in the worktree at `path`, as
+    /// `gh pr create` there would.
     fn request_review(
         &self,
         path: &str,
@@ -96,14 +105,14 @@ pub(crate) enum PublishKind {
 }
 
 impl PublishKind {
-    /// What a held push names (`<item id>`), and the lock key.
+    /// What a push question names (`<item id>`), and the lock key.
     pub(crate) fn target(&self) -> String {
         match self {
             Self::Fix(id) => id.clone(),
         }
     }
 
-    /// The kind a held push's target names.
+    /// The kind a push question's target names.
     fn from_target(target: &str) -> Self {
         Self::Fix(target.to_string())
     }
@@ -113,7 +122,7 @@ impl PublishKind {
 #[derive(Debug, Clone)]
 struct Subject {
     kind: PublishKind,
-    /// The card, for a fix: what its posts and held push hang on.
+    /// The card, for a fix: what its posts and push question hang on.
     item_id: Option<String>,
     /// The card's title.
     title: String,
@@ -124,7 +133,6 @@ struct Subject {
     taken_over: bool,
     live: bool,
     pushed: Option<String>,
-    review_rounds: u32,
     outside_input: bool,
     why: String,
     evidence: Vec<String>,
@@ -147,7 +155,6 @@ impl Subject {
                     taken_over: item.fix_taken_over,
                     live: item.status.is_live(),
                     pushed: item.fix_pushed.clone(),
-                    review_rounds: item.fix_review_rounds,
                     // Its own text, or an investigation that read web
                     // pages, which its fix brief carries (plan 70 A7).
                     outside_input: item.outside_input || item.research_is_outside(),
@@ -158,9 +165,19 @@ impl Subject {
         }
     }
 
-    /// The held push's subject target.
+    /// The push question's subject target.
     fn target(&self) -> String {
         self.kind.target()
+    }
+
+    /// raum has yet to ask about it or push it: a fix that recorded where
+    /// it goes, its card live, not pushed and not left to the developer.
+    fn awaits_push(&self) -> bool {
+        self.destination.is_some()
+            && self.live
+            && self.pushed.is_none()
+            && !self.handed_over
+            && !self.taken_over
     }
 
     /// Change the ledger's record of it; `f` says whether it changed.
@@ -168,15 +185,11 @@ impl Subject {
         &self,
         svc: &DoppelService,
         slug: &str,
-        f: impl FnOnce(&mut bool, &mut u32, &mut Option<String>) -> bool,
+        f: impl FnOnce(&mut bool, &mut Option<String>) -> bool,
     ) {
         svc.mutate(slug, |ledger, now| match &self.kind {
             PublishKind::Fix(id) => ledger.item_mut(id).is_some_and(|i| {
-                let changed = f(
-                    &mut i.fix_handed_over,
-                    &mut i.fix_review_rounds,
-                    &mut i.fix_pushed,
-                );
+                let changed = f(&mut i.fix_handed_over, &mut i.fix_pushed);
                 if changed {
                     i.updated_at_ms = now;
                 }
@@ -217,6 +230,32 @@ pub(crate) fn after_review<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &
             publish_and_tell(&app, &svc, &slug, kind).await;
         }
     });
+}
+
+/// Whether `branch`, checked out at `path`, is a fix of doppel's that raum
+/// has yet to ask about or push. Nothing may push it before the developer's
+/// Allow, so the review gate reviews it with read-only reviewers only
+/// (`review::gate::read_only_reviewers`). Called when a review starts.
+pub(crate) fn awaits_push<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &str) -> bool {
+    let Some(svc) = app.try_state::<DoppelService>().map(|s| s.inner().clone()) else {
+        return false;
+    };
+    let Some(common) = git_common_dir(path) else {
+        return false;
+    };
+    awaits_push_in(&svc, &common, branch, &projects(app))
+}
+
+/// [`awaits_push`] without the app.
+fn awaits_push_in(
+    svc: &DoppelService,
+    common: &str,
+    branch: &str,
+    projects: &[(String, PathBuf)],
+) -> bool {
+    svc.published_on_branch(common, branch, projects)
+        .iter()
+        .any(|(slug, kind)| Subject::load(svc, slug, kind).is_some_and(|s| s.awaits_push()))
 }
 
 /// The fix of card `item_id` finished a turn: publish it. Returns at once.
@@ -281,8 +320,9 @@ pub(crate) async fn publish_fix(
     publish(svc, env, slug, &PublishKind::Fix(item_id.to_string())).await
 }
 
-/// Publish a fix: steps 1–8 of plan 70's publisher, all code. See
-/// [`PublishOutcome`].
+/// Publish a fix, all code: what there is to push, where, whether the
+/// review gate passed it, then the question (or, where doppel may push on
+/// its own, the push). See [`PublishOutcome`].
 pub(crate) async fn publish(
     svc: &DoppelService,
     env: &impl PublishEnv,
@@ -321,11 +361,19 @@ pub(crate) async fn publish(
     if subject.pushed.as_deref() == Some(head.as_str()) {
         return PublishOutcome::Skipped("already pushed");
     }
-    // 8. Nowhere to push.
+    // One question per fix: once its pull request is open, what lands on
+    // the branch is the pull request's, reviewed as any other.
+    if subject.pushed.is_some() {
+        return PublishOutcome::Skipped("its pull request is open");
+    }
+    // Nowhere to push, or only to the branch the pull request targets.
     if dest.url.trim().is_empty() {
         return hand_over(svc, slug, &subject, rules::NO_REMOTE);
     }
-    // 2. Taken over: from the delivery records, never the prompt's text.
+    if dest.branch.trim().is_empty() || dest.branch == dest.base {
+        return hand_over(svc, slug, &subject, rules::DEFAULT_BRANCH);
+    }
+    // Taken over: from the delivery records, never the prompt's text.
     if subject.taken_over {
         return hand_over(svc, slug, &subject, rules::TAKEN_OVER);
     }
@@ -335,126 +383,86 @@ pub(crate) async fn publish(
     let Some(merge_base) = merge_base(&common, &head, &base) else {
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
-    // 4. Review.
-    if !env.gate_active() {
-        return hand_over(svc, slug, &subject, rules::GATE_OFF);
+    let autonomy = env.push_autonomy(slug);
+    if autonomy == Autonomy::Off {
+        return hand_over(svc, slug, &subject, rules::PUSH_OFF);
     }
-    let record = env
-        .review(&common, &worktree, &dest.branch)
-        .filter(|g| !g.interrupted());
-    match record {
-        Some(gate) if passed_exactly(&gate, &head) => {}
-        Some(gate) if covers(&gate, &head) => match gate.status {
-            GateStatus::Running => return PublishOutcome::Reviewing(head),
-            GateStatus::Failed | GateStatus::Error => {
+    // The review gate, when it is on: the question waits for it, decided
+    // as the `gh` wrapper decides for `gh pr create`.
+    let reviewed = env.gate_active();
+    if reviewed {
+        match env.review(&common, &worktree, &dest.branch) {
+            // Whatever it reviews: a shipping reviewer may just have
+            // committed the head it will vouch for.
+            Some(gate) if gate.status == GateStatus::Running => {
+                return PublishOutcome::Reviewing(head);
+            }
+            Some(gate) if vouches(&gate, &head) => {}
+            Some(gate) if covers(&gate, &head) && !gate.interrupted() => {
                 let reason = review_reason(&gate);
                 return hand_over(svc, slug, &subject, &reason);
             }
-            // A reviewer's own commit on top: the new head is reviewed again,
-            // at most twice.
-            GateStatus::Passed => {
-                if subject.review_rounds >= MAX_REVIEW_ROUNDS {
-                    return hand_over(svc, slug, &subject, rules::REVIEW_ROUNDS);
-                }
-                subject.update(svc, slug, |_, rounds, _| {
-                    *rounds += 1;
-                    true
-                });
+            // None yet, one cut off by quitting, or one of an earlier
+            // commit.
+            _ => {
                 env.request_review(&worktree, &dest.branch, &head, &dest.base)
                     .await;
                 return PublishOutcome::Reviewing(head);
             }
-            GateStatus::Overridden | GateStatus::Exempt => {
-                env.request_review(&worktree, &dest.branch, &head, &dest.base)
-                    .await;
-                return PublishOutcome::Reviewing(head);
-            }
-        },
-        _ => {
-            env.request_review(&worktree, &dest.branch, &head, &dest.base)
-                .await;
-            return PublishOutcome::Reviewing(head);
         }
     }
-    // 5. Hold what the developer decides on.
-    let Some((reasons, paths)) = holds(&common, &merge_base, &head, &subject) else {
+    let Some(changed) = changed_files(&common, &merge_base, &head) else {
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
-    if !reasons.is_empty() {
-        return hold_for_answer(
-            svc, slug, &subject, &dest, &worktree, &head, &reasons, &paths,
-        );
+    // On its own only where the developer let it, only after a review, and
+    // never for a fix whose brief came from outside text or that changes how
+    // the project is built, published or instructed.
+    let why = rules::asks_first(&changed);
+    if autonomy == Autonomy::Auto && reviewed && !subject.outside_input && why.is_none() {
+        return push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await;
     }
-    // 6–7. Push and open the pull request.
-    push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await
+    ask(svc, slug, &subject, &dest, &worktree, &head, &changed)
 }
 
-/// Why the commit waits for a click, and the paths that say so; `None` when
-/// what it changes could not be read.
-fn holds(
-    common: &str,
-    merge_base: &str,
-    head: &str,
-    subject: &Subject,
-) -> Option<(Vec<HeldReason>, Vec<String>)> {
+/// The review gate lets `head` through, as it would let `gh pr create`
+/// through: a verdict that passed (or that the developer skipped, or a pull
+/// request from before the gate) and speaks for that commit (it started
+/// there, or its own reviewer committed it).
+pub(crate) fn vouches(gate: &ReviewGate, head: &str) -> bool {
+    covers(gate, head)
+        && matches!(
+            gate.status,
+            GateStatus::Passed | GateStatus::Overridden | GateStatus::Exempt
+        )
+}
+
+/// The files `merge_base..head` changes; `None` when git cannot say.
+fn changed_files(common: &str, merge_base: &str, head: &str) -> Option<Vec<String>> {
     let range = format!("{merge_base}..{head}");
     let names = git_at(
         common,
         &["diff", "--name-only", "--no-renames", "-z", &range],
-    )?;
-    let changed: Vec<String> = String::from_utf8_lossy(&names.stdout)
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect();
-    let diff = git_at(
-        common,
-        &[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            &range,
-        ],
-    )?;
-    let held = held_paths(&changed);
-    let mut reasons = Vec::new();
-    let mut paths = Vec::new();
-    for (path, why) in held {
-        reasons.push(why);
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    if diff.stdout.len() > MAX_DIFF_BYTES {
-        reasons.push(HeldReason::SecretShaped);
-    } else {
-        for path in secret_shaped_paths(&String::from_utf8_lossy(&diff.stdout)) {
-            reasons.push(HeldReason::SecretShaped);
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    if subject.outside_input {
-        reasons.push(HeldReason::OutsideText);
-    }
-    Some((reasons, paths))
+    )
+    .filter(|out| out.status.success())?;
+    Some(
+        String::from_utf8_lossy(&names.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
-/// Open the held push for `head` (dropping the older ones of the same card)
-/// and ask, once.
-#[allow(clippy::too_many_arguments)]
-fn hold_for_answer(
+/// Ask whether to push `head` (dropping the older questions of the same
+/// card), once.
+fn ask(
     svc: &DoppelService,
     slug: &str,
     subject: &Subject,
     dest: &Destination,
     worktree: &str,
     head: &str,
-    reasons: &[HeldReason],
-    paths: &[String],
+    changed: &[String],
 ) -> PublishOutcome {
     let now = now_ms();
     let store = svc.store();
@@ -481,18 +489,18 @@ fn hold_for_answer(
         dest,
         worktree,
         head,
-        paths,
+        changed,
         now,
     );
     match store.open_duty(slug, new, now) {
         Ok(Opened::New(duty)) => {
-            let text = rules::hold_question(
+            let why = rules::asks_first(changed);
+            let text = rules::push_question(
                 &subject.title,
-                reasons,
-                paths,
-                head,
                 &dest.branch,
-                &repo_name(&dest.url),
+                head,
+                changed.len(),
+                why.as_deref(),
             );
             svc.post_tell(
                 slug,
@@ -503,16 +511,19 @@ fn hold_for_answer(
                     urgent: false,
                 },
             );
-            PublishOutcome::Held(head.to_string())
+            PublishOutcome::Asked(head.to_string())
         }
-        Ok(Opened::Existing(_)) => PublishOutcome::Held(head.to_string()),
+        Ok(Opened::Existing(_)) => PublishOutcome::Asked(head.to_string()),
         Ok(Opened::Refused(why)) => {
-            warn!(project = slug, target, why, "doppel: held push not opened");
-            PublishOutcome::Skipped("the held push could not be recorded")
+            warn!(
+                project = slug,
+                target, why, "doppel: push question not opened"
+            );
+            PublishOutcome::Skipped("the push question could not be recorded")
         }
         Err(e) => {
-            warn!(project = slug, target, error = %e, "doppel: held push not opened");
-            PublishOutcome::Skipped("the held push could not be recorded")
+            warn!(project = slug, target, error = %e, "doppel: push question not opened");
+            PublishOutcome::Skipped("the push question could not be recorded")
         }
     }
 }
@@ -552,14 +563,14 @@ async fn push_and_open(
         }
     };
     let mut first = false;
-    subject.update(svc, slug, |_, _, pushed| {
+    subject.update(svc, slug, |_, pushed| {
         first = pushed.as_deref() != Some(sha);
         *pushed = Some(sha.to_string());
         first
     });
     if first {
         let text = format!(
-            "raum pushed {} to `{}` after its review passed and opened pull request #{number}.",
+            "raum pushed {} to `{}` and opened pull request #{number}.",
             short_sha(sha),
             dest.branch
         );
@@ -569,17 +580,20 @@ async fn push_and_open(
 }
 
 /// Push exactly `sha` to the recorded destination, never forced, without
-/// hooks. Checks the remote branch before (absent, `sha` itself, or an
-/// ancestor of it) and after (`sha`). `Err`: why nothing (more) is pushed.
+/// hooks. Checks the remote branch before and after: before, it must not
+/// exist (or already be `sha`, a push raum's quit cut off): a fix's branch
+/// exists nowhere else until raum pushes it, so any other commit there was
+/// pushed by someone else, and raum does not push over it. After, it must be
+/// `sha`. `Err`: why nothing (more) is pushed.
 fn push(common: &str, dest: &Destination, sha: &str) -> Result<(), String> {
+    if dest.branch.trim().is_empty() || dest.branch == dest.base {
+        return Err(rules::DEFAULT_BRANCH.to_string());
+    }
     let refname = format!("refs/heads/{}", dest.branch);
-    let before = ls_remote(common, &dest.url, &refname)?;
-    match before.as_deref() {
+    match ls_remote(common, &dest.url, &refname)?.as_deref() {
         Some(remote) if remote == sha => return Ok(()),
-        Some(remote) if !is_ancestor(common, remote, sha) => {
-            return Err(rules::REMOTE_MOVED.to_string());
-        }
-        _ => {}
+        Some(_) => return Err(rules::ON_THE_REMOTE.to_string()),
+        None => {}
     }
     let spec = format!("{sha}:{refname}");
     let out = git_at(
@@ -622,8 +636,8 @@ fn ls_remote(common: &str, url: &str, refname: &str) -> Result<Option<String>, S
 
 // ---- the answer -------------------------------------------------------------
 
-/// The developer's answer to a held push. The commit and the destination
-/// come from the duty, never from the caller.
+/// The developer's answer to doppel's push question. The commit and the
+/// destination come from the duty, never from the caller.
 #[tauri::command]
 pub async fn doppel_publish_answer<R: Runtime>(
     app: AppHandle<R>,
@@ -667,7 +681,7 @@ pub(crate) async fn answer(
     ) else {
         return Err("This question is missing what it was about.".to_string());
     };
-    // A fix's held push names its card.
+    // A fix's push question names its card.
     let PublishKind::Fix(id) = &kind;
     if duty.item_id.as_deref() != Some(id.as_str()) {
         return Err("This question is missing what it was about.".to_string());
@@ -681,6 +695,16 @@ pub(crate) async fn answer(
     };
     let subject = Subject::load(svc, slug, &kind);
     super::learning::clicked_on_card(svc, slug, id, verdict);
+    // What `trust` counts before it offers to push on its own.
+    svc.mutate(slug, |ledger, _| {
+        let count = if allow {
+            &mut ledger.pushes_allowed
+        } else {
+            &mut ledger.pushes_declined
+        };
+        *count = count.saturating_add(1);
+        true
+    });
     let settle = |state: DutyState, result: &str| {
         let _ = svc.store().update_duty(slug, duty_id, now_ms(), |d| {
             if !d.state.is_live() {
@@ -692,8 +716,10 @@ pub(crate) async fn answer(
         });
     };
     if !allow {
-        let result = hold::declined(&sha);
+        let worktree = duty.anchor.worktree.as_deref().unwrap_or_default();
+        let result = hold::declined(&sha, &dest.branch, worktree);
         settle(DutyState::Dropped, &result);
+        svc.post(slug, ThreadRole::Event, &result, Some(id));
         svc.mutate(slug, |ledger, now| {
             ledger.item_mut(id).is_some_and(|i| {
                 if i.status.is_live() {
@@ -724,13 +750,17 @@ pub(crate) async fn answer(
     let Some(common) = subject.worktree.as_deref().and_then(git_common_dir) else {
         return not_pushed("the fix's worktree is gone.");
     };
+    if env.push_autonomy(slug) == Autonomy::Off {
+        return not_pushed("pushing doppel's fixes is off for this project.");
+    }
     let worktree = subject.worktree.clone().unwrap_or_default();
-    let passed = env
-        .review(&common, &worktree, &dest.branch)
-        .is_some_and(|g| passed_exactly(&g, &sha));
+    let passed = !env.gate_active()
+        || env
+            .review(&common, &worktree, &dest.branch)
+            .is_some_and(|g| vouches(&g, &sha));
     if !passed {
         return not_pushed(&format!(
-            "the review that passed commit {} no longer stands.",
+            "the review gate has not passed commit {}.",
             short_sha(&sha)
         ));
     }
@@ -771,7 +801,7 @@ fn hand_over(svc: &DoppelService, slug: &str, subject: &Subject, reason: &str) -
 /// Mark it handed over; whether it was not already.
 fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
     let mut first = false;
-    subject.update(svc, slug, |handed, _, _| {
+    subject.update(svc, slug, |handed, _| {
         first = !*handed;
         *handed = true;
         first
@@ -795,14 +825,6 @@ fn review_reason(gate: &ReviewGate) -> String {
             .iter()
             .any(|r| r.status == ReviewerStatus::Failed);
     rules::review_not_passed(failed, detail, &logs)
-}
-
-/// `host/owner/repo` of a remote URL, or the URL as it is.
-fn repo_name(url: &str) -> String {
-    crate::commands::github::gh::parse_remote_url(url).map_or_else(
-        || url.to_string(),
-        |r| format!("{}/{}/{}", r.host, r.owner, r.repo),
-    )
 }
 
 fn first_line(text: &str) -> String {
@@ -893,6 +915,17 @@ impl<R: Runtime> AppEnv<R> {
 }
 
 impl<R: Runtime> PublishEnv for AppEnv<R> {
+    /// Unreadable settings ask: never `auto` by default.
+    fn push_autonomy(&self, slug: &str) -> Autonomy {
+        let Some(state) = self.app.try_state::<AppHandleState>() else {
+            return Autonomy::Ask;
+        };
+        let Ok(store) = state.config_store.lock() else {
+            return Autonomy::Ask;
+        };
+        super::config_for_project(&store, slug).push
+    }
+
     fn gate_active(&self) -> bool {
         self.gate().is_some_and(|g| g.is_active())
     }
@@ -917,7 +950,7 @@ impl<R: Runtime> PublishEnv for AppEnv<R> {
         );
         async move {
             if let Some(gate) = gate {
-                gate.request_publish_review(&path, &branch, &head, &base)
+                gate.request_pre_pr(&path, &branch, &head, Some(&base))
                     .await;
             }
         }

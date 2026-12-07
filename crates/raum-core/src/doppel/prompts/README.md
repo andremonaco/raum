@@ -29,6 +29,4 @@ without touching them.
 | `scout.md` | A scout about one dependency (`prompt::build_scout_prompt`); not doppel itself. |
 | `research.md` | The stronger agent investigating one card (`prompt::build_research_prompt`); not doppel itself. |
 | `fix.md` | How a fix session's brief ends (`prompt::build_fix_prompt`); not doppel itself. |
-
-A duty step's own text is still in `duty/` (`duty::work::DUTY_SYSTEM_PROMPT`
-and each kind's step); it opens with `identity.md` too.
+| `duty.md` | A duty step (`duty::work::job`): its system prompt, each work kind's task, choices and `summary`, a tidy pass's task, an exploration's task and job (`evolve.brief` is the clicked exploration's brief, a research run, not doppel itself). |

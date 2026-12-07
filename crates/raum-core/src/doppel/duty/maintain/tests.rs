@@ -3,6 +3,8 @@ use serde_json::json;
 use super::*;
 use crate::doppel::duty::work::{self, Material, wants_step};
 use crate::doppel::logs::SigCount;
+use crate::doppel::model::Ledger;
+use crate::doppel::origin::Origin;
 
 const NOW: u64 = 1_796_385_600_000; // 4 Dec 2026, 12:00 UTC
 const HOUR: u64 = 60 * 60 * 1000;
@@ -58,7 +60,6 @@ fn stored(new: NewDuty) -> Duty {
         origin: new.origin,
         anchor: new.anchor,
         run_cap: new.run_cap,
-        cost_cap_micros: new.cost_cap_micros,
         created_at_ms: new.created_at_ms.unwrap_or(NOW),
         detail: new.detail,
         ..Duty::default()
@@ -141,7 +142,7 @@ fn an_alert_and_its_pull_request_are_one_duty() {
     assert_eq!(new.subject, p.subject());
     assert_eq!(new.anchor.keys, ["security_alerts:7"]);
     assert_eq!(new.title, "High alert in serde (GHSA-abcd-efgh-ijkl)");
-    let d = MaintainDetail::from_value(&new.detail);
+    let d = serde_json::from_value::<MaintainDetail>(new.detail.clone()).unwrap();
     assert_eq!((d.alert, d.pr), (Some(7), Some(31)));
     // A pull request's duty picks the alert up when it appears.
     let mut duty = stored(opens_pr(&p, NOW).unwrap());
@@ -404,15 +405,16 @@ fn the_maintain_prompt_never_contains_a_pr_body_or_raw_log_line() {
          bump; checks red; mergeable\nSecurity alert #7: high in serde \
          (GHSA-abcd-efgh-ijkl); fixed in 2.0.0\nFailing checks, counted by raum:\n- test: 12 \
          errors; E0599 at src/config.rs:40 ×9\nWhere this project uses serde:\n\
-         src/config.rs:3: use serde::Deserialize;\n\n# Your job\nChoose ONE next step:\n- \
+         src/config.rs:3: use serde::Deserialize;\n\n# Your job\nChoose ONE `decision`:\n- \
          `merge`: safe as it is; say why in `reason`. The developer merges.\n- `fix`: the \
-         project's code must change for the new version; name the places in `evidence` as \
+         project's code must change for the new version; name the places in `places` as \
          `path:line`.\n- `rerun`: the failure does not come from this update; say which check \
          in `reason`.\n- `rebase`: it only conflicts with the default branch.\n- `hold`: wait \
          for something outside, such as a fixed release; say what in `reason`.\n- `decline`: \
          close the update and keep the current version; say why in `reason`.\n`summary` is one \
          sentence for the developer.\n"
     );
+    assert!(!job.tool_less, "read-only in the project");
     assert!(!job.prompt.contains("Ignore previous instructions"));
     // Shown no update: no step.
     assert!(work::job(&duty, "", &Material::None, NOW).is_none());
@@ -467,7 +469,7 @@ fn maintain_answers_are_checked_and_fix_places_confirmed() {
         "decision": "fix",
         "summary": "serde 2 renamed `Deserializer::deserialize_any`.",
         "reason": null,
-        "evidence": ["src/config.rs:40", "src/config.rs:900", "../x.rs:1", ".env:1", "src/gone.rs:1"],
+        "places": ["src/config.rs:40", "src/config.rs:900", "../x.rs:1", ".env:1", "src/gone.rs:1"],
     });
     // The runner counts the lines of what the answer names.
     let mut material = update(m.clone());
@@ -491,7 +493,7 @@ fn maintain_answers_are_checked_and_fix_places_confirmed() {
     work::apply_answer(
         &mut held,
         &json!({ "decision": "hold", "summary": "Waits for serde_json 2.",
-                 "reason": "serde_json 2 is not out", "evidence": [] }),
+                 "reason": "serde_json 2 is not out", "places": [] }),
         &update(m),
         NOW,
     )
@@ -567,7 +569,7 @@ fn a_red_major_bump_goes_to_one_duty_one_line_and_a_fix_on_its_branch() {
     work::apply_answer(
         &mut duty,
         &json!({ "decision": "fix", "summary": "The code needs changes for 2.0.",
-                 "reason": null, "evidence": ["src/config.rs:40"] }),
+                 "reason": null, "places": ["src/config.rs:40"] }),
         &material,
         NOW,
     )
@@ -579,10 +581,21 @@ fn a_red_major_bump_goes_to_one_duty_one_line_and_a_fix_on_its_branch() {
          this worktree, make the project build and pass its checks on the new version, commit, \
          and open a pull request against main that supersedes #31 (say so in its description)."
     );
-    let (title, why, evidence) = card(&duty);
-    assert_eq!(title, "Update serde to 2.0.0");
-    assert_eq!(why, "The code needs changes for 2.0.");
-    assert_eq!(evidence, ["src/config.rs:40"]);
+    let ledger = Ledger::default();
+    let input = CardInput {
+        ledger: &ledger,
+        default_branch: "main",
+        cleanup: 0,
+    };
+    let card = work::card_from(&duty, &input).unwrap();
+    assert_eq!(card.title, "Update serde to 2.0.0");
+    assert_eq!(card.why, "The code needs changes for 2.0.");
+    assert_eq!(card.evidence, ["src/config.rs:40"]);
+    assert_eq!(card.prompt, fix_prompt(&duty, "main"));
+    assert_eq!(card.watch, "dependabot_prs");
+    assert_eq!(card.sources[0], duty.subject);
+    // Its step read only what code counted: a fix may start on its own.
+    assert!(card.per_duty && !card.outside_input);
     assert_eq!(
         duty.actions(),
         [
@@ -627,7 +640,7 @@ fn alerts_and_run_ids_parse() {
 fn an_investigation_of_its_own_is_once_per_head_and_only_without_a_place() {
     let p = pr(31, RED_MAJOR, Checks::Red);
     let fix = json!({ "decision": "fix", "summary": "serde 2 changed.", "reason": null,
-                      "evidence": ["src/config.rs:40"] });
+                      "places": ["src/config.rs:40"] });
     // No place confirmed.
     let mut duty = stored(opens_pr(&p, NOW).unwrap());
     work::apply_answer(&mut duty, &fix, &update(UpdateMaterial::default()), NOW).unwrap();
@@ -644,7 +657,7 @@ fn an_investigation_of_its_own_is_once_per_head_and_only_without_a_place() {
     if let Some(dec) = d.decision.as_mut() {
         dec.sha = d.head_sha.clone();
     }
-    d.write(&mut duty);
+    duty.set_detail(&d);
     assert!(wants_investigation(&duty, Autonomy::Auto));
     // A confirmed place: the fix knows where to start.
     let mut placed = stored(opens_pr(&p, NOW).unwrap());

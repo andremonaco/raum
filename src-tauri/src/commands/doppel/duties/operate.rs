@@ -25,10 +25,9 @@ use std::time::Duration;
 
 use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::operate::{
-    self, ACTION_FIX, ACTION_INVESTIGATE, ACTION_SAMPLES, JudgeInput, LogMaterial, LogVerdict,
-    OperateDetail,
+    self, ACTION_SAMPLES, JudgeInput, LogMaterial, LogVerdict, OperateDetail,
 };
-use raum_core::doppel::duty::work::Material;
+use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::knowledge::{
     DEFAULT_TAIL, FAILING_AFTER, LogProvider, LogTarget, WORKSPACE_NOT_FOUND, check_lookup,
@@ -37,17 +36,12 @@ use raum_core::doppel::knowledge::{
 use raum_core::doppel::logs::{self, LogDigest, LogFormat};
 use raum_core::doppel::store::LOG_WINDOW_KEEP_MS;
 use raum_core::doppel::understanding::not_watched_lines;
-use raum_core::doppel::{
-    DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, JournalEntry, JournalKind, LedgerLimits,
-    WATCH_LOGS,
-};
+use raum_core::doppel::{Duty, DutyFilter, DutyKind, JournalEntry, JournalKind, WATCH_LOGS};
 use raum_core::usage::time::parse_rfc3339_ms;
 use serde_json::Value;
-use tauri::{AppHandle, Runtime};
 use tracing::{debug, warn};
 
-use super::super::dispatch::{FixOrigin, dispatch_fix};
-use super::super::service::{DoppelService, Research, now_ms};
+use super::super::service::{DoppelService, now_ms};
 use super::super::watch::{self, gh_json, run_bounded_raw};
 use super::maintain::{class_known, in_repo};
 use crate::commands::github::gh;
@@ -65,7 +59,7 @@ static READING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static FAILED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 /// Why reads stopped for a project, said on the duties they end.
-pub(super) const MUTED: &str = "You switched error counts from logs off.";
+pub(super) use raum_core::doppel::duty::operate::MUTED;
 pub(super) const OBSERVE_OFF: &str = "doppel no longer checks what runs in this project.";
 const REMOVED: &str = "That log target was removed.";
 
@@ -313,7 +307,7 @@ pub(super) async fn sync<L: LogReader>(
         });
         if let Some(why) = why {
             let after = store.update_duty(slug, &duty.id, now, |d| {
-                operate::drop_with(d, why);
+                work::drop(d, why);
                 true
             });
             match after {
@@ -689,101 +683,12 @@ pub(in super::super) fn samples(
 
 // ---- clicks ------------------------------------------------------------------
 
-/// The developer picked one of an error's ⋯ entries. Investigate and Fix
-/// work on a card marked outside input: the explanation came from log
-/// lines, so neither ever starts on its own.
-pub(super) async fn act<R: Runtime>(
-    app: &AppHandle<R>,
-    svc: &DoppelService,
-    slug: &str,
-    duty: &Duty,
-    action: &str,
-) -> Result<String, String> {
+/// The developer picked one of an error's own ⋯ entries other than
+/// Investigate and Fix (`work::act`): Show examples opens from the
+/// message's menu, not here.
+pub(super) fn act(duty: &Duty, action: &str) -> Result<String, String> {
     match action {
-        ACTION_FIX => {
-            let item = card(svc, slug, duty)?;
-            dispatch_fix(app, slug, &item, FixOrigin::User).await?;
-            Ok("Started a fix in a worktree.".to_string())
-        }
-        ACTION_INVESTIGATE => {
-            let item = card(svc, slug, duty)?;
-            let (svc, handle, slug) = (svc.clone(), app.clone(), slug.to_string());
-            tauri::async_runtime::spawn(async move {
-                if let Err(skip) = svc
-                    .research(&handle, &slug, Research::Item(item), true)
-                    .await
-                {
-                    debug!(?skip, "doppel: investigation of an error did not start");
-                }
-            });
-            Ok("Asked a stronger agent to look into this.".to_string())
-        }
         ACTION_SAMPLES => Err("The examples open from the message's menu.".to_string()),
         _ => Err(duty.settle_refusal().to_string()),
     }
-}
-
-/// The card a fix or an investigation of the error works on: the one it
-/// already led to, else a new one marked as outside input.
-fn card(svc: &DoppelService, slug: &str, duty: &Duty) -> Result<String, String> {
-    let ledger = svc.ledger(slug);
-    let existing = ledger
-        .items
-        .iter()
-        .find(|i| {
-            i.status.is_live()
-                && (duty.item_id.as_deref() == Some(i.id.as_str())
-                    || i.sources.contains(&duty.subject))
-        })
-        .map(|i| i.id.clone());
-    let id = if let Some(id) = existing {
-        id
-    } else {
-        let d = OperateDetail::of(duty);
-        let label = ledger
-            .knowledge
-            .log_targets
-            .iter()
-            .find(|t| t.id == d.target)
-            .map_or_else(|| "the service".to_string(), |t| t.label.clone());
-        let (title, why, mut evidence, prompt) = operate::card(duty, &label);
-        if evidence.is_empty() {
-            evidence.push(duty.subject.clone());
-        }
-        let op = DoppelOp {
-            op: "add".to_string(),
-            title: Some(title),
-            why: Some(why),
-            kind: Some("next".to_string()),
-            evidence: Some(evidence),
-            prompt: Some(prompt),
-            watch: Some(WATCH_LOGS.to_string()),
-            sources: Some(vec![duty.subject.clone()]),
-            ..DoppelOp::default()
-        };
-        let mut added = None;
-        svc.mutate(slug, |ledger, now| {
-            let limits = LedgerLimits {
-                // The developer asked for it: doppel's own cap on open
-                // cards does not stop a click.
-                max_open: usize::MAX,
-                outside_input: true,
-                ..LedgerLimits::default()
-            };
-            let ops = DoppelOps {
-                ops: vec![op],
-                ..DoppelOps::default()
-            };
-            let report = ledger.apply_ops(&ops, limits, now);
-            added = report.added_ids.first().cloned();
-            added.is_some()
-        });
-        added.ok_or_else(|| "doppel could not make a card for this.".to_string())?
-    };
-    let _ = svc.store().update_duty(slug, &duty.id, now_ms(), |d| {
-        let changed = d.item_id.as_deref() != Some(id.as_str());
-        d.item_id = Some(id.clone());
-        changed
-    });
-    Ok(id)
 }

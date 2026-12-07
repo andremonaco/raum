@@ -11,22 +11,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use raum_core::doppel::duty::respond::{
-    self, ACTION_COPY_REPLY, ACTION_FIX, ACTION_INVESTIGATE, ACTION_SCHEDULE, Excerpt,
-    IssueMaterial, IssueView, RespondDetail,
+    self, ACTION_COPY_REPLY, ACTION_SCHEDULE, Excerpt, IssueMaterial, IssueView, RespondDetail,
 };
-use raum_core::doppel::duty::work::Material;
+use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::headless::SCRUBBED_ENV;
-use raum_core::doppel::{
-    DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, LedgerLimits, ThreadRole, WATCH_ISSUES,
-    is_secret_path,
-};
+use raum_core::doppel::{Duty, DutyFilter, DutyKind, ThreadRole, WATCH_ISSUES, is_secret_path};
 use serde_json::Value;
-use tauri::{AppHandle, Runtime};
 use tracing::{debug, warn};
 
-use super::super::dispatch::{FixOrigin, dispatch_fix};
-use super::super::service::{DoppelService, Research, now_ms};
+use super::super::service::{DoppelService, now_ms};
 use super::super::watch::{WatchReport, gh_json};
 use crate::commands::github::gh;
 
@@ -110,10 +104,10 @@ pub(super) async fn sync(
     if muted {
         for duty in &live {
             if let Ok(Some(after)) = store.update_duty(slug, &duty.id, now, |d| {
-                respond::drop_muted(d);
+                work::drop_muted(d);
                 true
             }) {
-                tells.push(respond::tell(&after));
+                tells.push(work::tell(&after));
             }
         }
         return tells;
@@ -190,7 +184,7 @@ pub(super) async fn sync(
                 true
             });
             match written {
-                Ok(Some(after)) if told => tells.push(respond::tell(&after)),
+                Ok(Some(after)) if told => tells.push(work::tell(&after)),
                 Ok(_) => {}
                 Err(e) => warn!(error = %e, project = slug, "doppel: issue duty not saved"),
             }
@@ -204,7 +198,7 @@ pub(super) async fn sync(
             Ok(Opened::New(duty)) => {
                 room -= 1;
                 seen.remove(&number);
-                tells.push(respond::tell(&duty));
+                tells.push(work::tell(&duty));
             }
             Ok(_) => {}
             Err(e) => warn!(error = %e, project = slug, "doppel: issue duty not opened"),
@@ -330,10 +324,10 @@ async fn grep(root: &Path, name: &str) -> Vec<(String, usize)> {
 
 // ---- the developer's clicks ----------------------------------------------
 
-/// A click on one of a respond duty's own ⋯ entries. Returns the sentence
-/// the hint line shows (for `copy_reply`, the draft to copy).
-pub(super) async fn act<R: Runtime>(
-    app: &AppHandle<R>,
+/// A click on one of a respond duty's own ⋯ entries other than
+/// Investigate and Fix (`work::act`). Returns the sentence the hint line
+/// shows (for `copy_reply`, the draft to copy).
+pub(super) fn act(
     svc: &DoppelService,
     slug: &str,
     duty: &Duty,
@@ -354,92 +348,8 @@ pub(super) async fn act<R: Runtime>(
             .decision
             .and_then(|d| d.draft)
             .ok_or_else(|| "There is no draft reply.".to_string()),
-        ACTION_FIX => {
-            let item = card(svc, slug, duty)?;
-            dispatch_fix(app, slug, &item, FixOrigin::User).await?;
-            Ok("Started a fix in a worktree.".to_string())
-        }
-        ACTION_INVESTIGATE => {
-            let item = card(svc, slug, duty)?;
-            let (svc, handle, slug) = (svc.clone(), app.clone(), slug.to_string());
-            tauri::async_runtime::spawn(async move {
-                if let Err(skip) = svc
-                    .research(&handle, &slug, Research::Item(item), true)
-                    .await
-                {
-                    debug!(?skip, "doppel: investigation of an issue did not start");
-                }
-            });
-            Ok("Asked a stronger agent to look into this.".to_string())
-        }
         _ => Err(duty.settle_refusal().to_string()),
     }
-}
-
-/// The card a fix or an investigation of the issue works on: the one it
-/// already led to, else a new one marked as outside input, so doppel never
-/// starts a fix of it on its own. The duty remembers it.
-pub(super) fn card(svc: &DoppelService, slug: &str, duty: &Duty) -> Result<String, String> {
-    let ledger = svc.ledger(slug);
-    let existing = ledger
-        .items
-        .iter()
-        .find(|i| {
-            i.status.is_live()
-                && (duty.item_id.as_deref() == Some(i.id.as_str())
-                    || i.sources.contains(&duty.subject))
-        })
-        .map(|i| i.id.clone());
-    let id = match existing {
-        Some(id) => id,
-        None => {
-            let (title, why, mut evidence) = respond::card(duty);
-            let url = RespondDetail::of(duty).url;
-            if evidence.is_empty() {
-                // Where to look: the issue itself.
-                evidence.push(if url.is_empty() {
-                    duty.subject.clone()
-                } else {
-                    url
-                });
-            }
-            let op = DoppelOp {
-                op: "add".to_string(),
-                title: Some(title),
-                why: Some(why),
-                kind: Some("next".to_string()),
-                evidence: Some(evidence),
-                prompt: Some(respond::fix_prompt(duty)),
-                watch: Some(WATCH_ISSUES.to_string()),
-                sources: Some(vec![duty.subject.clone()]),
-                ..DoppelOp::default()
-            };
-            let mut added = None;
-            svc.mutate(slug, |ledger, now| {
-                let limits = LedgerLimits {
-                    // The developer asked for it: doppel's own cap on open
-                    // cards does not stop a click.
-                    max_open: usize::MAX,
-                    outside_input: true,
-                    ..LedgerLimits::default()
-                };
-                let ops = DoppelOps {
-                    ops: vec![op],
-                    ..DoppelOps::default()
-                };
-                let report = ledger.apply_ops(&ops, limits, now);
-                added = report.added_ids.first().cloned();
-                added.is_some()
-            });
-            added.ok_or_else(|| "doppel could not make a card for this.".to_string())?
-        }
-    };
-    let _ = svc.store().update_duty(slug, &duty.id, now_ms(), |d| {
-        let changed = d.item_id.as_deref() != Some(id.as_str());
-        d.item_id = Some(id.clone());
-        changed
-    });
-    Ok(id)
 }
 
 #[cfg(test)]

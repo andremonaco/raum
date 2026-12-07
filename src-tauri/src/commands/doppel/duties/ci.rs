@@ -1,7 +1,9 @@
-//! What the verify duties read from CI and git: a branch's workflow runs,
-//! whether one commit includes another, a worktree's revision, and the
-//! workflow files at a commit. Only `git` and `gh`, bounded in time; what
-//! is read here goes to code only, never into a prompt.
+//! What the verify and fix duties read from CI and git: a branch's
+//! workflow runs, whether one commit includes another, and a worktree's
+//! revision. Only `git` and `gh`, bounded in time. A run's workflow name,
+//! result and commit are kept next to a check a session left open and shown
+//! to the next look (`duty::verify::check_lines`); the rest goes to code
+//! only.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -18,16 +20,12 @@ use crate::commands::github::gh;
 const RUNS_LISTED: &str = "20";
 /// One `git` call may take this long.
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
-/// Workflow files read per commit, and bytes kept of each.
-const MAX_WORKFLOW_FILES: usize = 20;
-const MAX_WORKFLOW_BYTES: usize = 64 * 1024;
 /// Ancestry questions GitHub is asked per beat, for commits the clone does
 /// not have.
 const MAX_REMOTE_COMPARES: usize = 6;
 
 /// Read what the duties stepped this beat asked for into `seen`: each
-/// branch's runs, each worktree's revision, the workflow files at each
-/// commit (read in the project root: worktrees share its objects).
+/// branch's runs and each worktree's revision.
 pub(super) async fn gather(root: &Path, reads: &Reads, seen: &mut Seen) {
     for branch in &reads.branches {
         seen.ci.insert(branch.clone(), runs(root, branch).await);
@@ -35,10 +33,6 @@ pub(super) async fn gather(root: &Path, reads: &Reads, seen: &mut Seen) {
     for worktree in &reads.worktrees {
         seen.worktrees
             .insert(worktree.clone(), revision(Path::new(worktree)).await);
-    }
-    for head in &reads.workflow_heads {
-        seen.workflows
-            .insert(head.clone(), workflow_files(root, head).await);
     }
 }
 
@@ -152,48 +146,6 @@ pub(super) async fn revision(path: &Path) -> Look<Revision> {
         Some(revision) => Look::Seen(revision),
         None => Look::Blind(format!("{} has no commit", path.display())),
     }
-}
-
-/// The workflow files (`.github/workflows/*.yml`, `*.yaml`) at `head`, as
-/// `(path, text)`: at most [`MAX_WORKFLOW_FILES`], each cut at
-/// [`MAX_WORKFLOW_BYTES`]. [`Look::Gone`] when the commit is not in the
-/// repository (rebased or amended away).
-pub(super) async fn workflow_files(cwd: &Path, head: &str) -> Look<Vec<(String, String)>> {
-    let commit = format!("{head}^{{commit}}");
-    match git_status(cwd, &["cat-file", "-e", &commit]).await {
-        Some(0) => {}
-        Some(_) => return Look::Gone,
-        None => return Look::Blind("git did not answer".to_string()),
-    }
-    let Some((Some(0), listed)) =
-        git(cwd, &["ls-tree", "--name-only", head, ".github/workflows/"]).await
-    else {
-        return Look::Blind(format!("git could not list the workflows at {head}"));
-    };
-    let listed = String::from_utf8_lossy(&listed);
-    let paths: Vec<&str> = listed
-        .lines()
-        .map(str::trim)
-        .filter(|p| {
-            Path::new(p)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
-        })
-        .take(MAX_WORKFLOW_FILES)
-        .collect();
-    let mut files = Vec::new();
-    for path in paths {
-        let object = format!("{head}:{path}");
-        let Some((Some(0), mut text)) = git(cwd, &["show", &object]).await else {
-            return Look::Blind(format!("git could not read {path} at {head}"));
-        };
-        text.truncate(MAX_WORKFLOW_BYTES);
-        files.push((
-            path.to_string(),
-            String::from_utf8_lossy(&text).into_owned(),
-        ));
-    }
-    Look::Seen(files)
 }
 
 /// `git` in `cwd`: its exit code and stdout. `None` when it could not be

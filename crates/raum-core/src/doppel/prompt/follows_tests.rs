@@ -121,10 +121,9 @@ fn verify_op_in_schema() {
         ),
         "{p}"
     );
-    assert!(p.contains(
-        "A turn whose checks you report this way is `followed`, or `done` when every check \
-         passed. |\n"
-    ));
+    // What a turn's verify ops make of it is code's to read, not the model's.
+    assert!(p.contains("One `verify` per check. |\n"), "{p}");
+    assert!(!p.contains("`done` when every check"), "{p}");
     let schema = crate::doppel::look::look_schema(&[], false);
     let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
         .as_array()
@@ -195,4 +194,42 @@ fn followed_checks_reach_a_look_and_what_is_owed_a_chat_answer() {
         "before the job"
     );
     assert!(!chat.contains("already follows (not new cards)"));
+}
+
+#[test]
+fn a_look_is_shown_the_checks_with_their_runs_and_how_to_answer() {
+    let ledger = Ledger::default();
+    let mut c = ctx(&ledger, &[]);
+    let p = build_prompt(&c);
+    assert!(
+        !p.contains("# Checks and their CI runs"),
+        "none: no section"
+    );
+    assert!(!p.contains("When you are later shown the CI runs"), "{p}");
+    let checks = [
+        "[d1a2b3c4d5e] cargo test not confirmed on main at a1b2c3d — the session said: “I did \
+         not run cargo test”"
+            .to_string(),
+        "  run 7: CI, success, at a1b2c3d (this commit)".to_string(),
+    ];
+    c.follows.checks = &checks;
+    let p = build_prompt(&c);
+    let section = p
+        .find(
+            "# Checks and their CI runs\n\
+             [d1a2b3c4d5e] cargo test not confirmed on main at a1b2c3d — the session said: \
+             “I did not run cargo test”\n  run 7: CI, success, at a1b2c3d (this commit)\n",
+        )
+        .expect("the section");
+    assert!(section < p.find("\n# Your job\n").unwrap(), "{p}");
+    assert!(
+        p.contains(
+            "\n| `verify` for a check | When you are later shown the CI runs for a check's \
+             commit, say which run covers the check, or that none does. Never call a check \
+             settled without a run you can name; if nothing covers it after a day, the developer \
+             is told once. Needs, for each check under \"Checks and their CI runs\": `id` (the \
+             check's id, `d…`), `kind` `covered` with `note` the run's number, or `kind` `none`. |\n"
+        ),
+        "{p}"
+    );
 }

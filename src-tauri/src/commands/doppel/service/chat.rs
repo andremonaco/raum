@@ -19,7 +19,7 @@ use std::future::Future;
 use raum_core::doppel::chat_prompt::{
     CHAT_OPS, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt, build_ingest_prompt,
     chat_schema, chat_system_prompt, ingest_focus, ingest_schema, offered_commitments,
-    offered_entries, open_checks, recorded_lines, today_line, watch_choices,
+    offered_entries, recorded_lines, today_line, watch_choices,
 };
 use raum_core::doppel::context::gather_context;
 use raum_core::doppel::duty::work;
@@ -334,8 +334,7 @@ struct IngestPrep {
     offset_min: i32,
     about: Option<String>,
     /// The project's model and checks, read with the situation (empty under
-    /// all projects): what a note, `wrong` and `leave_out` are checked
-    /// against. The commit applies them to the ledger loaded then.
+    /// all projects): what a note and `wrong` are checked against. The commit applies them to the ledger loaded then.
     understanding: Understanding,
     probes: Vec<Probe>,
     /// The duty the row they chose Reply on tells of (no card): what a
@@ -393,6 +392,7 @@ fn own_autonomy(store: &ConfigStore, slug: &str, capability: Capability) -> Opti
     match capability {
         Capability::Research => overlay.research,
         Capability::Fix => overlay.fix,
+        Capability::Push => overlay.push,
         Capability::Observe => overlay.observe,
     }
 }
@@ -913,7 +913,6 @@ impl DoppelService {
             MessageScope::All => (Understanding::default(), Vec::new()),
         };
         let entries = offered_entries(&understanding, &message.text);
-        let checks = open_checks(&understanding);
         let today = today_line(now, offset_min);
         let prompt = build_ingest_prompt(&IngestInput {
             project_name: &project.name,
@@ -932,7 +931,6 @@ impl DoppelService {
             focus,
             offered: &offered,
             entries: &entries,
-            checks: &checks,
         });
         let scratch = self.run_dir(slug);
         // No tools, in its own empty directory: it sees only the prompt.
@@ -1376,6 +1374,7 @@ impl DoppelService {
             follows: raum_core::doppel::prompt::Follows {
                 unjudged: &[],
                 owed: &owed,
+                checks: &[],
             },
             cfg: Some(&cfg),
         };

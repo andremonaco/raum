@@ -369,7 +369,7 @@ export const DoppelFixToast: Component<{ started: DoppelFixStartedEvent; toastId
           {item()?.title ?? "a card"}
         </span>
         <span class="truncate font-mono text-[11px] text-muted-foreground">
-          in the background on {props.started.branch}; it opens a pull request for you to review
+          in the background on {props.started.branch}; raum pushes it only after its review
         </span>
       </span>
       <div class="flex gap-1.5">

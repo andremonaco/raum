@@ -17,7 +17,6 @@ use raum_core::provenance::PromptAuthor;
 use super::*;
 use crate::commands::doppel::dispatch::auto_fix_refusal;
 use crate::commands::github::review_gate::{ReviewerRun, ReviewerStatus, pre_pr_key};
-use raum_core::review::gate::GatePosture;
 
 const SLUG: &str = "p";
 const ITEM: &str = "aa0001";
@@ -44,6 +43,8 @@ fn block_on<F: Future>(f: F) -> F::Output {
 #[derive(Default)]
 struct Env {
     off: bool,
+    /// `[doppel] push`; `ask` by default.
+    push: Autonomy,
     record: Mutex<Option<ReviewGate>>,
     requested: Mutex<Vec<String>>,
     prs: Mutex<Vec<String>>,
@@ -54,6 +55,13 @@ impl Env {
         let env = Self::default();
         env.set(record);
         env
+    }
+    /// The developer let doppel push on its own here.
+    fn auto(record: ReviewGate) -> Self {
+        Self {
+            push: Autonomy::Auto,
+            ..Self::with(record)
+        }
     }
     fn set(&self, record: ReviewGate) {
         *self.record.lock().unwrap() = Some(record);
@@ -67,6 +75,10 @@ impl Env {
 }
 
 impl PublishEnv for Env {
+    fn push_autonomy(&self, slug: &str) -> Autonomy {
+        assert_eq!(slug, SLUG);
+        self.push
+    }
     fn gate_active(&self) -> bool {
         !self.off
     }
@@ -101,7 +113,7 @@ impl PublishEnv for Env {
 }
 
 /// A review record of `head` in `status`.
-fn record(head: &str, status: GateStatus, posture: GatePosture) -> ReviewGate {
+fn record(head: &str, status: GateStatus) -> ReviewGate {
     ReviewGate {
         key: pre_pr_key("/repo/.git", BRANCH),
         number: 0,
@@ -113,12 +125,11 @@ fn record(head: &str, status: GateStatus, posture: GatePosture) -> ReviewGate {
         started_at: 1,
         finished_at: (status != GateStatus::Running).then_some(2),
         reviewers: Vec::new(),
-        posture,
     }
 }
 
 fn passed(head: &str) -> ReviewGate {
-    record(head, GateStatus::Passed, GatePosture::Isolated)
+    record(head, GateStatus::Passed)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -328,33 +339,31 @@ impl Fixture {
     }
 }
 
+/// The publisher reads a review as the `gh` wrapper does for `gh pr
+/// create`: a pass (or the developer's skip, or a pull request from before
+/// the gate) that speaks for the commit, never another commit's.
 #[test]
-fn passed_exactly_needs_a_finished_isolated_pass_on_that_sha() {
+fn a_review_vouches_for_a_commit_as_it_would_for_gh_pr_create() {
     let sha = "a".repeat(40);
-    assert!(passed_exactly(&passed(&sha), &sha));
-    let not = |gate: ReviewGate| assert!(!passed_exactly(&gate, &sha), "{gate:?}");
     for status in [
-        GateStatus::Running,
-        GateStatus::Failed,
-        GateStatus::Error,
+        GateStatus::Passed,
         GateStatus::Overridden,
         GateStatus::Exempt,
     ] {
-        not(record(&sha, status, GatePosture::Isolated));
+        assert!(vouches(&record(&sha, status), &sha), "{status:?}");
     }
-    // Passed, but not finished; not isolated; another sha; a reviewer
-    // commit on top.
-    not(ReviewGate {
-        finished_at: None,
-        ..passed(&sha)
-    });
-    not(record(&sha, GateStatus::Passed, GatePosture::Normal));
-    not(passed(&"b".repeat(40)));
-    not(ReviewGate {
+    for status in [GateStatus::Running, GateStatus::Failed, GateStatus::Error] {
+        assert!(!vouches(&record(&sha, status), &sha), "{status:?}");
+    }
+    assert!(!vouches(&passed(&"b".repeat(40)), &sha));
+    assert!(!vouches(&passed(""), ""));
+    // A shipping reviewer's own commit on top is what it vouches for.
+    let on_top = ReviewGate {
         reviewed_sha: Some("c".repeat(40)),
         ..passed(&sha)
-    });
-    assert!(!passed_exactly(&passed(""), ""));
+    };
+    assert!(vouches(&on_top, &"c".repeat(40)));
+    assert!(!vouches(&on_top, &"d".repeat(40)));
 }
 
 #[test]
@@ -371,25 +380,19 @@ fn nothing_is_pushed_while_the_review_runs() {
         );
         assert_eq!(env.requested(), std::slice::from_ref(&head));
         // It runs: nothing more is asked, nothing pushed.
-        env.set(record(&head, GateStatus::Running, GatePosture::Isolated));
+        env.set(record(&head, GateStatus::Running));
         assert_eq!(
             f.publish(&env).await,
             PublishOutcome::Reviewing(head.clone())
         );
         assert_eq!(env.requested().len(), 1);
-        // A normal review, a skipped one, an exempt one: none counts.
-        for status in [GateStatus::Overridden, GateStatus::Exempt] {
-            env.set(record(&head, status, GatePosture::Isolated));
-            assert_eq!(
-                f.publish(&env).await,
-                PublishOutcome::Reviewing(head.clone())
-            );
-        }
-        env.set(record(&head, GateStatus::Passed, GatePosture::Normal));
+        // A pass of another commit does not count: this one is reviewed.
+        env.set(passed(&"b".repeat(40)));
         assert_eq!(
             f.publish(&env).await,
             PublishOutcome::Reviewing(head.clone())
         );
+        assert_eq!(env.requested().len(), 2);
         assert_eq!(f.remote_head(&f.bare), None);
         assert_eq!(env.prs(), 0);
         assert!(f.events().is_empty(), "{:?}", f.events());
@@ -407,13 +410,45 @@ fn a_fix_with_no_commit_has_nothing_to_push() {
     });
 }
 
+/// The owner's decision D1: a committed, reviewed fix is one question, and
+/// nothing reaches the remote before its Allow.
 #[test]
-fn a_passed_commit_is_pushed_and_its_pull_request_opened() {
+fn a_reviewed_commit_is_one_question_before_anything_is_pushed() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
         let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
         let env = Env::with(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        assert_eq!(
+            f.questions(),
+            [rules::push_question(
+                "Key the cache by tenant",
+                BRANCH,
+                &head,
+                1,
+                None
+            )]
+        );
+        assert_eq!(f.remote_head(&f.bare), None);
+        assert_eq!(env.prs(), 0);
+        assert!(f.events().is_empty(), "{:?}", f.events());
+        let duty = f.publish_duties().remove(0);
+        assert_eq!(duty.state, DutyState::Waiting);
+        assert_eq!(duty.evidence[0].text, "src/cache.rs");
+    });
+}
+
+/// Where the developer let doppel push on its own (`push = "auto"`, after
+/// the trust model's offer), a commit the review gate passed is pushed and
+/// its pull request opened without the question.
+#[test]
+fn under_push_auto_a_passed_commit_is_pushed_and_its_pull_request_opened() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::auto(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
         assert_eq!(f.remote_head(&f.bare).as_deref(), Some(head.as_str()));
         assert_eq!(*env.prs.lock().unwrap(), ["Key the cache by tenant"]);
@@ -431,7 +466,7 @@ fn idempotent_after_success() {
     block_on(async {
         let f = Fixture::new();
         let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
-        let env = Env::with(passed(&head));
+        let env = Env::auto(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
         assert_eq!(
             f.publish(&env).await,
@@ -454,7 +489,7 @@ fn a_review_cut_off_by_quitting_is_asked_for_again() {
         let f = Fixture::new();
         let head = f.commit("src/cache.rs", "fn key() {}\n");
         let file = f.dir.join("review-gates.json");
-        let running = vec![record(&head, GateStatus::Running, GatePosture::Isolated)];
+        let running = vec![record(&head, GateStatus::Running)];
         std::fs::write(&file, serde_json::to_string(&running).unwrap()).unwrap();
         let loaded = crate::commands::github::review_gate::load_records(&file)
             .into_values()
@@ -489,7 +524,7 @@ fn a_push_the_quit_cut_off_is_finished_without_pushing_twice() {
         );
         assert_eq!(f.pushes(), 1);
         assert_eq!(f.item().fix_pushed, None);
-        let env = Env::with(passed(&head));
+        let env = Env::auto(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
         assert_eq!(f.pushes(), 1, "the bare remote's reflog shows one push");
         assert_eq!(env.prs(), 1);
@@ -497,55 +532,55 @@ fn a_push_the_quit_cut_off_is_finished_without_pushing_twice() {
     });
 }
 
+/// A shipping reviewer's own commit on top counts as reviewed, as for `gh
+/// pr create`: it is the commit asked about, with no second review.
 #[test]
-fn a_reviewer_commit_means_a_new_review_of_the_new_sha() {
+fn a_reviewer_commit_on_top_counts_as_reviewed() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
-        let mut handed = f.commit("src/cache.rs", "fn key() {}\n");
-        let env = Env::default();
-        for round in 1..=2 {
-            // The isolated ship reviewer committed on top of what it was handed.
-            let on_top = f.commit("src/cache.rs", &format!("fn key() {{ {round} }}\n"));
-            env.set(ReviewGate {
-                reviewed_sha: Some(on_top.clone()),
-                ..passed(&handed)
-            });
-            assert_eq!(
-                f.publish(&env).await,
-                PublishOutcome::Reviewing(on_top.clone())
-            );
-            assert_eq!(env.requested().last(), Some(&on_top));
-            assert_eq!(f.item().fix_review_rounds, round);
-            handed = on_top;
-        }
-        // A third reviewer commit: raum stops and hands it over, once.
-        let on_top = f.commit("src/cache.rs", "fn key() { 3 }\n");
+        let handed = f.commit("src/cache.rs", "fn key() {}\n");
+        let on_top = f.commit("src/cache.rs", "fn key() { 1 }\n");
+        let gate = ReviewGate {
+            reviewed_sha: Some(on_top.clone()),
+            ..passed(&handed)
+        };
+        let env = Env::with(gate.clone());
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(on_top.clone()));
+        assert!(env.requested().is_empty());
+        // Where doppel may push on its own, that commit is pushed.
+        let env = Env::auto(gate);
+        let f2 = Fixture::new();
+        let handed = f2.commit("src/cache.rs", "fn key() {}\n");
+        let on_top = f2.commit("src/cache.rs", "fn key() { 1 }\n");
         env.set(ReviewGate {
             reviewed_sha: Some(on_top.clone()),
             ..passed(&handed)
         });
-        assert_eq!(
-            f.publish(&env).await,
-            PublishOutcome::HandedOver(rules::REVIEW_ROUNDS.into())
-        );
-        assert_eq!(f.remote_head(&f.bare), None);
-        assert_eq!(f.events().len(), 1);
-        // The review of the reviewer's commit itself is what pushes.
+        assert_eq!(f2.publish(&env).await, PublishOutcome::Opened(7));
+        assert_eq!(f2.remote_head(&f2.bare), Some(on_top));
+        assert!(env.requested().is_empty());
+    });
+}
+
+/// One question per fix: once its pull request is open, a later commit on
+/// the branch is the pull request's, and raum asks nothing more.
+#[test]
+fn after_its_pull_request_opened_a_later_commit_is_not_asked_about() {
+    let _path = path_lock();
+    block_on(async {
         let f = Fixture::new();
-        let handed = f.commit("src/cache.rs", "fn key() {}\n");
-        let on_top = f.commit("src/cache.rs", "fn key() { 1 }\n");
-        let env = Env::with(ReviewGate {
-            reviewed_sha: Some(on_top.clone()),
-            ..passed(&handed)
-        });
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::auto(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
+        let later = f.commit("src/cache.rs", "fn key(tenant: u64) {}\n");
+        env.set(passed(&later));
         assert_eq!(
             f.publish(&env).await,
-            PublishOutcome::Reviewing(on_top.clone())
+            PublishOutcome::Skipped("its pull request is open")
         );
-        env.set(passed(&on_top));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
-        assert_eq!(f.remote_head(&f.bare), Some(on_top));
+        assert_eq!(f.pushes(), 1);
+        assert!(f.publish_duties().is_empty());
     });
 }
 
@@ -556,7 +591,7 @@ fn gate_failed_pushes_nothing() {
         for status in [GateStatus::Failed, GateStatus::Error] {
             let f = Fixture::new();
             let head = f.commit("src/cache.rs", "fn key() {}\n");
-            let mut gate = record(&head, status, GatePosture::Isolated);
+            let mut gate = record(&head, status);
             gate.reviewers = vec![ReviewerRun {
                 id: "codex-review".into(),
                 label: "Codex review".into(),
@@ -592,22 +627,77 @@ fn gate_failed_pushes_nothing() {
     });
 }
 
+/// With no review gate there is no review to wait for: doppel asks, even
+/// where it may push on its own, and Allow pushes.
 #[test]
-fn the_gate_switched_off_hands_over() {
+fn with_the_gate_off_it_always_asks() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
         let head = f.commit("src/cache.rs", "fn key() {}\n");
         let env = Env {
             off: true,
-            ..Env::with(passed(&head))
+            ..Env::auto(record(&head, GateStatus::Failed))
+        };
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        assert!(env.requested().is_empty());
+        assert_eq!(f.remote_head(&f.bare), None);
+        let duty = f.publish_duties().remove(0);
+        let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+        assert_eq!(said, hold::pushed(&head, 7));
+        assert_eq!(f.remote_head(&f.bare), Some(head));
+    });
+}
+
+/// `[doppel] push = "off"`: raum pushes none of doppel's fixes there, and
+/// says so once.
+#[test]
+fn push_off_hands_over() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        f.commit("src/cache.rs", "fn key() {}\n");
+        let env = Env {
+            push: Autonomy::Off,
+            ..Env::default()
         };
         assert_eq!(
             f.publish(&env).await,
-            PublishOutcome::HandedOver(rules::GATE_OFF.into())
+            PublishOutcome::HandedOver(rules::PUSH_OFF.into())
         );
-        assert_eq!(f.remote_head(&f.bare), None);
-        assert!(f.events()[0].ends_with(rules::GATE_OFF));
+        assert!(env.requested().is_empty());
+        assert!(f.publish_duties().is_empty());
+        assert!(f.events()[0].ends_with(rules::PUSH_OFF));
+    });
+}
+
+/// raum never pushes to the branch the pull request would target.
+#[test]
+fn never_to_the_default_branch() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let head = f.commit("src/cache.rs", "fn key() {}\n");
+        f.svc.mutate(SLUG, |ledger, _| {
+            let dest = ledger.item_mut(ITEM).unwrap().fix_destination.as_mut();
+            dest.unwrap().branch = "main".into();
+            true
+        });
+        let env = Env::auto(passed(&head));
+        assert_eq!(
+            f.publish(&env).await,
+            PublishOutcome::HandedOver(rules::DEFAULT_BRANCH.into())
+        );
+        let common = git_common_dir(&f.wt.to_string_lossy()).unwrap();
+        let main = Destination {
+            branch: "main".into(),
+            ..f.dest()
+        };
+        assert_eq!(
+            push(&common, &main, &head),
+            Err(rules::DEFAULT_BRANCH.to_string())
+        );
+        assert_eq!(f.pushes(), 0);
     });
 }
 
@@ -624,7 +714,7 @@ fn push_goes_to_the_recorded_url_not_the_remote_name() {
             &f.wt,
             &["remote", "set-url", "origin", decoy.to_str().unwrap()],
         );
-        let env = Env::with(passed(&head));
+        let env = Env::auto(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
         assert_eq!(f.remote_head(&f.bare), Some(head));
         assert_eq!(f.remote_head(&decoy), None);
@@ -667,10 +757,10 @@ fn no_force_push() {
         git(&other, &["push", "-q", "origin", BRANCH]);
         let theirs = f.remote_head(&f.bare).unwrap();
         let head = f.commit("src/cache.rs", "fn key() {}\n");
-        let env = Env::with(passed(&head));
+        let env = Env::auto(passed(&head));
         assert_eq!(
             f.publish(&env).await,
-            PublishOutcome::HandedOver(rules::REMOTE_MOVED.into())
+            PublishOutcome::HandedOver(rules::ON_THE_REMOTE.into())
         );
         assert_eq!(f.remote_head(&f.bare), Some(theirs));
         assert_eq!(env.prs(), 0);
@@ -699,10 +789,9 @@ fn the_push_runs_no_hook_the_fix_wrote() {
         )
         .unwrap();
         let env = Env::with(passed(&head));
-        // A changed git hook waits for the developer …
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duty = f.publish_duties().remove(0);
-        // … and Allow pushes without running it.
+        // Allow pushes without running it.
         let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
         assert_eq!(said, hold::pushed(&head, 7));
         assert_eq!(f.remote_head(&f.bare), Some(head));
@@ -711,57 +800,184 @@ fn the_push_runs_no_hook_the_fix_wrote() {
 }
 
 #[test]
-fn a_held_commit_is_one_publish_duty_and_a_replay_is_existing() {
+fn a_question_is_one_publish_duty_and_a_replay_is_existing() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
         let head = f.commit(".github/workflows/ci.yml", "on: push\n");
         let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duties = f.publish_duties();
         assert_eq!(duties.len(), 1);
         assert_eq!(duties[0].subject, hold::subject(ITEM, &head));
         assert_eq!(duties[0].state, DutyState::Waiting);
         assert_eq!(duties[0].item_id.as_deref(), Some(ITEM));
-        let questions = f.questions();
-        assert_eq!(questions.len(), 1, "{questions:?}");
-        assert!(
-        questions[0].starts_with(
-            "The fix for \"Key the cache by tenant\" changes how CI runs (.github/workflows/ci.yml). Push commit"
-        ),
-        "{questions:?}"
-    );
+        assert_eq!(f.questions().len(), 1, "{:?}", f.questions());
         assert_eq!(f.remote_head(&f.bare), None);
         assert_eq!(env.prs(), 0);
-        // A secret-shaped line and outside input are held too.
-        let f = Fixture::new();
-        let head = f.commit(
-            "src/cfg.rs",
-            "const KEY: &str = \"ghp_0123456789abcdefghijklmnopqrstuvwxyzAB\";\n",
-        );
-        let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head));
-        let questions = f.questions();
-        assert!(
-            questions[0].contains("something that looks like a secret (src/cfg.rs)."),
-            "{questions:?}"
-        );
+    });
+}
+
+/// A fix whose brief came from outside text always asks, whatever the
+/// developer let doppel do on its own.
+#[test]
+fn outside_text_always_asks_even_under_push_auto() {
+    let _path = path_lock();
+    block_on(async {
         let f = Fixture::new();
         f.svc.mutate(SLUG, |ledger, _| {
             ledger.item_mut(ITEM).unwrap().outside_input = true;
             true
         });
         let head = f.commit("src/cache.rs", "fn key() {}\n");
+        let env = Env::auto(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head));
+        assert_eq!(f.remote_head(&f.bare), None);
+        assert_eq!(env.prs(), 0);
+    });
+}
+
+/// A fix that changes how the project is built, published or instructed
+/// asks even where doppel may push on its own, and the question says why.
+#[test]
+fn under_push_auto_a_change_to_ci_publishing_or_instructions_still_asks_and_says_why() {
+    let _path = path_lock();
+    block_on(async {
+        for (path, why) in [
+            (".github/workflows/ci.yml", "it changes CI"),
+            ("Dockerfile", "it changes how releases are published"),
+            ("docs/AGENTS.md", "it changes what agents read"),
+            (".husky/pre-commit", "it changes git hooks"),
+            ("DOPPEL.md", "it changes doppel's own instructions"),
+        ] {
+            let f = Fixture::new();
+            let head = f.commit(path, "changed\n");
+            let env = Env::auto(passed(&head));
+            assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+            assert_eq!(
+                f.questions(),
+                [rules::push_question(
+                    "Key the cache by tenant",
+                    BRANCH,
+                    &head,
+                    1,
+                    Some(why)
+                )],
+                "{path}"
+            );
+            assert_eq!(f.remote_head(&f.bare), None, "{path}");
+            assert_eq!(env.prs(), 0);
+            // Allow pushes it, as for any question.
+            let duty = f.publish_duties().remove(0);
+            let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+            assert_eq!(said, hold::pushed(&head, 7));
+            assert_eq!(f.remote_head(&f.bare), Some(head));
+        }
+    });
+}
+
+/// A fix's branch exists nowhere else until raum pushes it. Found on the
+/// remote at another commit, someone else pushed it: raum does not push
+/// over it, even a commit that would only add to it, and says so once.
+#[test]
+fn a_branch_already_on_the_remote_is_not_pushed_over() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let first = f.commit("src/cache.rs", "fn key() {}\n");
+        // Fixture setup: something pushed the fix's first commit.
+        let spec = format!("{first}:refs/heads/{BRANCH}");
+        git(
+            &f.dir.join("repo"),
+            &["push", "-q", f.bare.to_str().unwrap(), &spec],
+        );
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
         let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head));
-        assert!(f.questions()[0].contains("work based on text from outside the project"));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        let duty = f.publish_duties().remove(0);
+        let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+        assert_eq!(said, rules::ON_THE_REMOTE);
+        assert_eq!(f.remote_head(&f.bare), Some(first.clone()));
+        assert_eq!(f.pushes(), 1, "only the fixture's push");
+        assert_eq!(env.prs(), 0);
+        let told: Vec<String> = f
+            .events()
+            .into_iter()
+            .filter(|e| e.contains(rules::ON_THE_REMOTE))
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with(&format!("The fix is committed on `{BRANCH}` in ")));
+        // Left to the developer: nothing more is pushed or said.
+        assert_eq!(
+            f.publish(&env).await,
+            PublishOutcome::Skipped("left to the developer")
+        );
+        assert_eq!(f.remote_head(&f.bare), Some(first));
+    });
+}
+
+/// While a fix waits for its question (or for raum to push it under
+/// `auto`), the review gate gives it read-only reviewers only; once it is
+/// pushed, or left to the developer, its branch is reviewed like any other.
+#[test]
+fn a_fix_awaiting_its_push_is_reviewed_read_only() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let common = git_common_dir(&f.wt.to_string_lossy()).unwrap();
+        let projects = vec![(SLUG.to_string(), f.dir.join("repo"))];
+        let awaits = |f: &Fixture, branch: &str| awaits_push_in(&f.svc, &common, branch, &projects);
+        assert!(awaits(&f, BRANCH));
+        assert!(!awaits(&f, "feature/mine"), "another branch");
+        assert!(
+            !awaits_push_in(&f.svc, &common, BRANCH, &[]),
+            "a project doppel does not know"
+        );
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::with(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        assert!(awaits(&f, BRANCH), "the question waits");
+        let duty = f.publish_duties().remove(0);
+        answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+        assert!(!awaits(&f, BRANCH), "pushed: its pull request's now");
+
+        // Left to the developer, or taken over: theirs.
+        let f = Fixture::new();
+        let common = git_common_dir(&f.wt.to_string_lossy()).unwrap();
+        let projects = vec![(SLUG.to_string(), f.dir.join("repo"))];
+        f.commit("src/cache.rs", "fn key() {}\n");
+        let off = Env {
+            push: Autonomy::Off,
+            ..Env::default()
+        };
+        assert!(matches!(
+            f.publish(&off).await,
+            PublishOutcome::HandedOver(_)
+        ));
+        assert!(!awaits_push_in(&f.svc, &common, BRANCH, &projects));
+        f.svc.mutate(SLUG, |ledger, _| {
+            let item = ledger.item_mut(ITEM).unwrap();
+            item.fix_handed_over = false;
+            item.fix_taken_over = true;
+            true
+        });
+        assert!(!awaits_push_in(&f.svc, &common, BRANCH, &projects));
+        // A fix raum does not publish (no destination) is the developer's.
+        f.svc.mutate(SLUG, |ledger, _| {
+            let item = ledger.item_mut(ITEM).unwrap();
+            item.fix_taken_over = false;
+            item.fix_destination = None;
+            true
+        });
+        assert!(!awaits_push_in(&f.svc, &common, BRANCH, &projects));
     });
 }
 
 /// Plan 70 A7: an investigation that read web pages makes its card's fix
 /// brief outside text. doppel starts no fix for it on its own, a session
-/// working on it is outside, and a commit for it waits for a click.
+/// working on it is outside, and a commit for it waits for a click even
+/// where doppel may push on its own.
 #[test]
 fn a_web_informed_report_blocks_an_automatic_fix_and_holds_the_push() {
     let _path = path_lock();
@@ -800,24 +1016,24 @@ fn a_web_informed_report_blocks_an_automatic_fix_and_holds_the_push() {
         ));
         // And its commit waits for the developer.
         let head = f.commit("src/cache.rs", "fn key() {}\n");
-        let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head));
-        assert!(f.questions()[0].contains("work based on text from outside the project"));
+        let env = Env::auto(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head));
+        assert_eq!(f.questions().len(), 1);
         assert_eq!(f.remote_head(&f.bare), None);
     });
 }
 
 #[test]
-fn a_newer_held_commit_drops_the_older_hold() {
+fn a_newer_commit_replaces_the_older_question() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
         let first = f.commit(".github/workflows/ci.yml", "on: push\n");
         let env = Env::with(passed(&first));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(first.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(first.clone()));
         let second = f.commit(".github/workflows/ci.yml", "on: [push, pull_request]\n");
         env.set(passed(&second));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(second.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(second.clone()));
         let duties = f.publish_duties();
         let older = duties
             .iter()
@@ -837,13 +1053,13 @@ fn a_newer_held_commit_drops_the_older_hold() {
 }
 
 #[test]
-fn allow_on_a_hold_pushes_that_commit_only() {
+fn allow_pushes_that_commit_only_and_counts_toward_trust() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
         let head = f.commit("AGENTS.md", "Be careful.\n");
         let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duty = f.publish_duties().remove(0);
         let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
         assert_eq!(said, hold::pushed(&head, 7));
@@ -866,6 +1082,9 @@ fn allow_on_a_hold_pushes_that_commit_only() {
                 .episodes_since(SLUG, 0, &[raum_core::doppel::EpisodeKind::Click], 10);
         assert_eq!(clicks.len(), 1);
         assert_eq!(clicks[0].verdict.as_deref(), Some("publish_allowed"));
+        // And counted toward the offer to push on its own (`trust`).
+        let ledger = f.svc.ledger(SLUG);
+        assert_eq!((ledger.pushes_allowed, ledger.pushes_declined), (1, 0));
     });
 }
 
@@ -876,7 +1095,7 @@ fn pushes_exactly_the_passed_sha_even_if_the_worktree_moved() {
         let f = Fixture::new();
         let held = f.commit("CLAUDE.md", "Use tabs.\n");
         let env = Env::with(passed(&held));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(held.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(held.clone()));
         let duty = f.publish_duties().remove(0);
         // The worktree moves on after the question was asked.
         let later = f.commit("src/later.rs", "fn later() {}\n");
@@ -908,7 +1127,7 @@ fn the_answer_reads_the_sha_and_destination_from_the_duty_not_the_caller() {
         let f = Fixture::new();
         let held = f.commit(".mcp.json", "{}\n");
         let env = Env::with(passed(&held));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(held.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(held.clone()));
         let duty = f.publish_duties().remove(0);
         assert_eq!(hold::sha(&duty), Some(held.as_str()));
         assert_eq!(hold::destination(&duty), Some(f.dest()));
@@ -925,7 +1144,7 @@ fn allow_is_bound_to_the_destination() {
         let f = Fixture::new();
         let head = f.commit(".raum.toml", "[doppel]\n");
         let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duty = f.publish_duties().remove(0);
         // The card's destination changed after the question was asked.
         let elsewhere = f.dir.join("elsewhere.git");
@@ -953,33 +1172,38 @@ fn allow_is_bound_to_the_destination() {
         let f = Fixture::new();
         let head = f.commit(".raum.toml", "[doppel]\n");
         let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duty = f.publish_duties().remove(0);
-        env.set(record(&head, GateStatus::Running, GatePosture::Isolated));
+        env.set(record(&head, GateStatus::Running));
         let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
-        assert!(said.contains("no longer stands"), "{said}");
+        assert!(said.contains("the review gate has not passed"), "{said}");
         assert_eq!(f.remote_head(&f.bare), None);
     });
 }
 
 #[test]
-fn not_this_one_reopens_and_blocks_an_automatic_retry() {
+fn not_this_one_leaves_the_branch_local_says_where_and_blocks_an_automatic_retry() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
         let head = f.commit(".github/dependabot.yml", "version: 2\n");
         let env = Env::with(passed(&head));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Held(head.clone()));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duty = f.publish_duties().remove(0);
         let said = answer(&f.svc, &env, SLUG, &duty.id, false).await.unwrap();
-        assert_eq!(said, hold::declined(&head));
+        let declined = hold::declined(&head, BRANCH, &f.wt.to_string_lossy());
+        assert_eq!(said, declined);
+        assert!(said.contains(&format!("`{BRANCH}` in {}", f.wt.display())));
+        assert_eq!(f.events(), std::slice::from_ref(&declined));
         let duty = f.publish_duties().remove(0);
         assert_eq!(duty.state, DutyState::Dropped);
-        assert_eq!(duty.result.as_deref(), Some(hold::declined(&head).as_str()));
+        assert_eq!(duty.result.as_deref(), Some(declined.as_str()));
         let item = f.item();
         assert_eq!(item.status, ItemStatus::Open);
-        assert_eq!(item.note.as_deref(), Some(hold::declined(&head).as_str()));
+        assert_eq!(item.note.as_deref(), Some(declined.as_str()));
         assert!(item.fix_declined);
+        // One "Not this one" means doppel keeps asking (`trust`).
+        assert_eq!(f.svc.ledger(SLUG).pushes_declined, 1);
         assert_eq!(f.remote_head(&f.bare), None);
         assert_eq!(env.prs(), 0);
         // No automatic attempt starts on it again.
@@ -1034,7 +1258,7 @@ fn doppels_launch_brief_and_raum_text_do_not_hand_over() {
         );
         f.prompt(PromptAuthor::Raum, "The command finished:\n0 failed");
         assert!(!f.item().fix_taken_over);
-        let env = Env::with(passed(&head));
+        let env = Env::auto(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
     });
 }
@@ -1099,8 +1323,8 @@ fn an_unknown_author_in_the_worker_session_hands_over() {
 fn the_publisher_is_called_when_a_review_of_a_doppel_branch_ends() {
     let gate = include_str!("../github/review_gate.rs");
     let call = ["publish::", "after_review("].concat();
-    // At a run's end and when no reviewer could run at all.
-    assert_eq!(gate.matches(call.as_str()).count(), 2);
+    // At every run's end; the publisher leaves other branches alone.
+    assert_eq!(gate.matches(call.as_str()).count(), 1);
     let service = include_str!("service.rs");
     assert!(service.contains(&["publish::", "after_turn("].concat()));
 }

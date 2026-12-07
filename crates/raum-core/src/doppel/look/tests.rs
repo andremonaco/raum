@@ -90,11 +90,7 @@ fn look_inputs_number_journal_and_landed_cards_and_skip_user_messages() {
     assert_eq!(inputs[0].fact_key, None);
     assert_eq!(inputs[4].kind, InputKind::Landed);
     assert_eq!(inputs[4].item_id.as_deref(), Some("ab12cd"));
-    assert!(
-        inputs
-            .iter()
-            .all(|i| i.followed_by.is_none() && !i.unjudged)
-    );
+    assert!(inputs.iter().all(|i| !i.unjudged));
 
     // The windows are the prompt's.
     let many: Vec<JournalEntry> = (1..=60).map(turn).collect();
@@ -168,13 +164,6 @@ fn what_a_look_did_is_read_from_its_ops() {
             ("c_ef34ab", Some(Disposition::NotDone)),
             ("c_0a0b0c", None),
         ]
-    );
-    // A live duty follows an entry whatever the ops say.
-    let mut followed = inputs[3].clone();
-    followed.followed_by = Some("d1".into());
-    assert_eq!(
-        disposition(&DoppelOps::default(), &followed),
-        Some(Disposition::Followed)
     );
     // Another op on the card, or a resolve of another card, is no verdict.
     let other = answer(vec![
@@ -396,15 +385,13 @@ fn answers_with_or_without_decisions_parse() {
 #[test]
 fn only_a_turn_followed_on_a_claim_alone_waits_for_it() {
     let journal = [turn(41), turn(42), turn(43), turn(44)];
-    let mut inputs = look_inputs(&[], &journal, &[], &Ledger::default());
-    // Plan 60 sets this: a duty already follows the turn.
-    inputs[2].followed_by = Some("d1".into());
+    let inputs = look_inputs(&[], &journal, &[], &Ledger::default());
     let ops = answer(vec![
         op("verify", Some("j41"), &[]),
         op("verify", Some("[j43]"), &[]),
         op("verify", Some("j44"), &[]),
         op("add", None, &["j44"]),
     ]);
-    // j41 a claim alone; j42 nothing; j43 a duty; j44 a card.
-    assert_eq!(followed_on_a_claim(&inputs, &ops), vec![41]);
+    // j41 and j43 a claim alone; j42 nothing; j44 a card.
+    assert_eq!(followed_on_a_claim(&inputs, &ops), vec![41, 43]);
 }

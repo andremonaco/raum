@@ -1,9 +1,14 @@
 //! tidy: a recurring pass over what has piled up (plan 60 §3.3). Code finds
 //! first: git (merged branches, old worktrees, the developer's own forgotten
-//! TODOs) and the dead-code tools the project already has (`cargo machete`,
-//! the project's own `tsc`, `vulture`, `staticcheck`). The model only judges
-//! the code findings, in one tool-less run that sees nothing but what raum
-//! quoted; branches and worktrees are listed by code and never judged.
+//! TODOs) and the dead-code tools the project already has (`cargo-machete`,
+//! the project's own `tsc`, `vulture`, `staticcheck`). What the tools and git
+//! flagged goes as they said it, redacted and clipped, to one read-only run
+//! in the project, which checks how each thing is used and proposes at most
+//! three cleanups with their files; code keeps a cleanup only when every file
+//! it names is in the project. Branches and worktrees are listed by code and
+//! never shown to the run: a local branch can carry a name someone outside
+//! chose (a fork's branch checked out), and a run with tools reads no
+//! outside text.
 //!
 //! Its subject is `tidy:<due date>`, its rung upkeep: it never preempts
 //! anything above it, and pacing silences it first. A pass is due every 14
@@ -11,10 +16,10 @@
 //! deployed or has a commitment, never while it is parked; the first comes 7
 //! days after doppel first saw the project, once it was studied.
 //!
-//! The pure parts live here: when a pass is due, the parsers of every finder,
-//! which findings count, the judge's prompt and the checks on its answer, the
-//! line the developer reads and what a cleanup card asks for. The runners are
-//! in `commands/doppel/duties/tidy.rs`.
+//! The pure parts live here: when a pass is due, what git's output says,
+//! what the run is shown and the checks on its answer, the line the
+//! developer reads and what a cleanup card asks for. The runners are in
+//! `commands/doppel/duties/tidy.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -22,14 +27,16 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::work::{ASK_STEP, StepJob, clip, new_duty};
+use super::work::{ASK_STEP, Card, CardInput, StepJob, clip, new_duty};
 use super::{
     ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, NewDuty, Tell,
-    one_line,
+    one_line, path_ok,
 };
+use crate::doppel::WATCH_TIDY;
 use crate::doppel::logs::sha8;
 use crate::doppel::origin::Origin;
-use crate::doppel::secrets::{is_secret_path, redact_text};
+use crate::doppel::prompts::block;
+use crate::doppel::secrets::redact_text;
 use crate::usage::time::local_day_label;
 
 /// A pass while the developer works on the project.
@@ -40,13 +47,11 @@ pub const EVERY_DEPLOYED_MS: u64 = 30 * DAY_MS;
 pub const ACTIVE_WITHIN_MS: u64 = 14 * DAY_MS;
 /// The first pass, after doppel first saw the project.
 pub const FIRST_AFTER_MS: u64 = 7 * DAY_MS;
-/// Findings one judge sees, and how much text they may take.
-pub const MAX_JUDGED: usize = 40;
-pub const MAX_FINDINGS_CHARS: usize = 30_000;
-/// Lines shown above and below a finding.
-pub const EXCERPT_RADIUS: usize = 6;
-/// Findings kept per tool.
-pub const TOOL_CAP: usize = 60;
+/// What the run is shown of one tool's output, of all of them, and of one
+/// line.
+pub const MAX_OUTPUT_CHARS: usize = 6_000;
+pub const MAX_FLAGGED_CHARS: usize = 30_000;
+const MAX_LINE_CHARS: usize = 300;
 /// `git grep` hits and files read for TODOs, and the TODOs kept.
 pub const TODO_HITS_CAP: usize = 500;
 pub const TODO_FILES_CAP: usize = 40;
@@ -54,19 +59,17 @@ pub const TODOS_KEPT: usize = 20;
 /// A TODO counts when it is this old, and not older.
 pub const TODO_MIN_AGE_MS: u64 = 30 * DAY_MS;
 pub const TODO_MAX_AGE_MS: u64 = 180 * DAY_MS;
-/// Findings judged worth keeping are remembered this long, at most this
-/// many.
-pub const KEPT_FOR_MS: u64 = 180 * DAY_MS;
-pub const KEPT_MAX: usize = 300;
 /// A worktree counts as old when its last commit is this old and no raum
 /// session used it for [`WORKTREE_SESSION_MS`].
 pub const WORKTREE_OLD_MS: u64 = 14 * DAY_MS;
 pub const WORKTREE_SESSION_MS: u64 = 7 * DAY_MS;
-/// Cleanups one pass proposes.
+/// Cleanups one pass proposes, and files one cleanup names.
 pub const MAX_PROPOSALS: usize = 3;
+pub const MAX_FILES: usize = 20;
 const MAX_TITLE_CHARS: usize = 70;
-const MAX_REASON_CHARS: usize = 300;
-const MAX_WHAT_CHARS: usize = 160;
+const MAX_WHAT_CHARS: usize = 300;
+/// Lines of each tool's output Show findings lists.
+const SHOWN_LINES: usize = 20;
 
 /// tidy's own ⋯ entries. `cleanup` takes the proposal's index as its
 /// argument.
@@ -74,15 +77,10 @@ pub const ACTION_CLEANUP: &str = "cleanup";
 pub const ACTION_DELETE_BRANCHES: &str = "delete_branches";
 pub const ACTION_SHOW_FINDINGS: &str = "show_findings";
 
-/// Opened and waiting for code to collect the findings.
+/// Opened and waiting for code to collect what the tools and git flag.
 pub const STEP_COLLECT: &str = "collect";
-/// Judged (or nothing to judge); what it found waits for the developer.
+/// Looked at (or nothing to look at); what it found waits for the developer.
 pub const STEP_JUDGED: &str = "judged";
-
-/// What `tsc --noUnusedLocals --noUnusedParameters` says about unused code.
-const TS_UNUSED: &[&str] = &[
-    "TS6133", "TS6138", "TS6192", "TS6196", "TS6198", "TS6199", "TS6205",
-];
 
 // ---- when a pass is due --------------------------------------------------
 
@@ -132,241 +130,49 @@ pub fn subject(due_ms: u64) -> String {
     )
 }
 
-// ---- findings ------------------------------------------------------------
+// ---- what was flagged ------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingKind {
-    #[default]
-    UnusedDependency,
-    UnusedCode,
-    Todo,
-}
-
-/// One thing a tool or git found in the code. Its id does not depend on the
-/// line, so a moved line keeps it.
+/// What one tool, or git, flagged: its output as it said it, redacted and
+/// clipped by code ([`MAX_OUTPUT_CHARS`], lines at [`MAX_LINE_CHARS`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct Finding {
-    pub id: String,
-    pub kind: FindingKind,
-    /// `cargo machete`, `tsc`, `vulture`, `staticcheck`, `git`.
-    pub tool: String,
-    /// Relative to the project root.
-    pub path: String,
-    /// 0 when the tool gives none.
-    pub line: usize,
-    pub symbol: String,
-    /// One line for the developer and the judge, redacted.
-    pub what: String,
+pub struct Flagged {
+    /// What ran, as the run is told: `cargo-machete --skip-target-dir`.
+    pub source: String,
+    pub text: String,
 }
 
-impl Finding {
+impl Flagged {
+    /// `None` when `output` has no line with text.
     #[must_use]
-    pub fn new(
-        kind: FindingKind,
-        tool: &str,
-        path: &str,
-        line: usize,
-        symbol: &str,
-        what: &str,
-    ) -> Self {
-        Self {
-            id: finding_id(tool, path, symbol),
-            kind,
-            tool: tool.to_string(),
-            path: path.to_string(),
-            line,
-            symbol: symbol.to_string(),
-            what: clip(&one_line(&redact_text(what)), MAX_WHAT_CHARS),
-        }
-    }
-
-    /// `path:line`, or the path alone when the line is unknown.
-    #[must_use]
-    pub fn place(&self) -> String {
-        if self.line > 0 {
-            format!("{}:{}", self.path, self.line)
-        } else {
-            self.path.clone()
-        }
-    }
-}
-
-/// `sha8(tool|path|symbol)`.
-#[must_use]
-pub fn finding_id(tool: &str, path: &str, symbol: &str) -> String {
-    sha8(&format!("{tool}|{path}|{symbol}"))
-}
-
-/// A path a finder printed, relative to the project: `./` dropped, joined
-/// to the folder the tool ran in. `None` for anything that leaves the
-/// project or is a credential file.
-fn project_path(dir: &str, path: &str) -> Option<String> {
-    let path = path.trim().trim_start_matches("./");
-    let joined = if dir.is_empty() {
-        path.to_string()
-    } else {
-        format!("{}/{path}", dir.trim_end_matches('/'))
-    };
-    let ok = !joined.is_empty()
-        && !joined.starts_with('/')
-        && !joined
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-        && !is_secret_path(std::path::Path::new(&joined));
-    ok.then_some(joined)
-}
-
-/// The first name in single quotes: `'foo' is declared …` → `foo`.
-fn quoted(text: &str) -> Option<&str> {
-    let start = text.find('\'')? + 1;
-    let len = text[start..].find('\'')?;
-    Some(&text[start..start + len]).filter(|s| !s.is_empty())
-}
-
-/// `cargo machete` output: a `name -- ./path/Cargo.toml:` header, then one
-/// tab-indented unused dependency per line.
-#[must_use]
-pub fn parse_machete(out: &str) -> Vec<Finding> {
-    let mut found = Vec::new();
-    let mut current: Option<(String, String)> = None;
-    for line in out.lines() {
-        if let Some(dep) = line.strip_prefix('\t') {
-            let dep = dep.trim();
-            if let Some((krate, path)) = &current
-                && !dep.is_empty()
-                && dep.chars().all(|c| c.is_alphanumeric() || "-_".contains(c))
-            {
-                found.push(Finding::new(
-                    FindingKind::UnusedDependency,
-                    "cargo machete",
-                    path,
-                    0,
-                    dep,
-                    &format!("unused dependency `{dep}` of {krate}"),
-                ));
+    pub fn new(source: &str, output: &str) -> Option<Self> {
+        let redacted = redact_text(output);
+        let lines: Vec<&str> = redacted
+            .lines()
+            .map(str::trim_end)
+            .skip_while(|l| l.trim().is_empty())
+            .collect();
+        let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+        let mut text = String::new();
+        for (i, line) in lines[..end].iter().enumerate() {
+            let line = clip(line, MAX_LINE_CHARS);
+            if !text.is_empty() && text.len() + line.len() + 1 > MAX_OUTPUT_CHARS {
+                let _ = write!(text, "\n… and {} more lines", end - i);
+                break;
             }
-            continue;
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&line);
         }
-        current = line
-            .trim_end()
-            .strip_suffix(':')
-            .and_then(|l| l.split_once(" -- "))
-            .and_then(|(krate, path)| Some((krate.trim().to_string(), project_path("", path)?)));
+        Some(Self {
+            source: source.to_string(),
+            text,
+        })
     }
-    found.truncate(TOOL_CAP);
-    found
 }
 
-/// `tsc --pretty false` output from the folder `dir`:
-/// `src/a.ts(12,5): error TS6133: 'x' is declared but its value is never
-/// read.` Only the unused-code codes count.
-#[must_use]
-pub fn parse_tsc(out: &str, dir: &str) -> Vec<Finding> {
-    let mut found = Vec::new();
-    for line in out.lines() {
-        let Some((at, rest)) = line.split_once("): error ") else {
-            continue;
-        };
-        let Some((code, msg)) = rest.split_once(": ") else {
-            continue;
-        };
-        if !TS_UNUSED.contains(&code.trim()) {
-            continue;
-        }
-        let Some((file, pos)) = at.rsplit_once('(') else {
-            continue;
-        };
-        let line_no = pos
-            .split(',')
-            .next()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
-        let Some(path) = project_path(dir, file) else {
-            continue;
-        };
-        let symbol = quoted(msg).unwrap_or(msg);
-        found.push(Finding::new(
-            FindingKind::UnusedCode,
-            "tsc",
-            &path,
-            line_no,
-            symbol,
-            msg,
-        ));
-    }
-    found.truncate(TOOL_CAP);
-    found
-}
-
-/// `vulture` output: `app/x.py:12: unused function 'foo' (60% confidence)`.
-#[must_use]
-pub fn parse_vulture(out: &str) -> Vec<Finding> {
-    let mut found = Vec::new();
-    for line in out.lines() {
-        let mut parts = line.splitn(3, ':');
-        let (Some(file), Some(n), Some(msg)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let (Ok(line_no), Some(path)) = (n.trim().parse::<usize>(), project_path("", file)) else {
-            continue;
-        };
-        let msg = msg.trim();
-        let msg = msg.rsplit_once(" (").map_or(msg, |(m, _)| m);
-        let Some(symbol) = quoted(msg) else {
-            continue;
-        };
-        found.push(Finding::new(
-            FindingKind::UnusedCode,
-            "vulture",
-            &path,
-            line_no,
-            symbol,
-            msg,
-        ));
-    }
-    found.truncate(TOOL_CAP);
-    found
-}
-
-/// `staticcheck -checks U1000 -f text` output:
-/// `pkg/x.go:12:6: func foo is unused (U1000)`.
-#[must_use]
-pub fn parse_staticcheck(out: &str) -> Vec<Finding> {
-    let mut found = Vec::new();
-    for line in out.lines() {
-        let Some(msg_end) = line.strip_suffix(" (U1000)") else {
-            continue;
-        };
-        let mut parts = msg_end.splitn(4, ':');
-        let (Some(file), Some(n), Some(_col), Some(msg)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let (Ok(line_no), Some(path)) = (n.trim().parse::<usize>(), project_path("", file)) else {
-            continue;
-        };
-        let msg = msg.trim();
-        let Some(symbol) = msg
-            .strip_suffix(" is unused")
-            .and_then(|m| m.split_whitespace().last())
-        else {
-            continue;
-        };
-        found.push(Finding::new(
-            FindingKind::UnusedCode,
-            "staticcheck",
-            &path,
-            line_no,
-            symbol,
-            msg,
-        ));
-    }
-    found.truncate(TOOL_CAP);
-    found
-}
+// ---- the developer's own TODOs ---------------------------------------------
 
 /// One `git grep -n` hit: path, line, text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,17 +193,19 @@ pub fn parse_grep(out: &str) -> Vec<GrepHit> {
         let (Some(file), Some(n), Some(text)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        let (Ok(line_no), Some(path)) = (n.parse::<usize>(), project_path("", file)) else {
+        // Nothing that leaves the project, and no credential file.
+        let path = file.trim().trim_start_matches("./");
+        let (Ok(line_no), true) = (n.parse::<usize>(), path_ok(path)) else {
             continue;
         };
-        if !files.contains(&path) {
+        if !files.contains(path) {
             if files.len() >= TODO_FILES_CAP {
                 continue;
             }
-            files.insert(path.clone());
+            files.insert(path.to_string());
         }
         hits.push(GrepHit {
-            path,
+            path: path.to_string(),
             line: line_no,
             text: text.to_string(),
         });
@@ -451,20 +259,21 @@ fn todo_words(text: &str) -> String {
 }
 
 /// The developer's own TODOs written 30 to 180 days ago, the oldest first,
-/// at most [`TODOS_KEPT`]. `blames`: per path, [`parse_blame`]'s answer;
-/// `email`: `git config user.email`.
+/// at most [`TODOS_KEPT`], one line each: `src/a.rs:10: TODO: drop the old
+/// parser (yours, 60 days old)`. `blames`: per path, [`parse_blame`]'s
+/// answer; `email`: `git config user.email`.
 #[must_use]
-pub fn todo_findings(
+pub fn todo_lines(
     hits: &[GrepHit],
     blames: &BTreeMap<String, BTreeMap<usize, (String, u64)>>,
     email: &str,
     now_ms: u64,
-) -> Vec<Finding> {
+) -> Vec<String> {
     let email = email.trim().to_lowercase();
     if email.is_empty() {
         return Vec::new();
     }
-    let mut kept: Vec<(u64, Finding)> = hits
+    let mut kept: Vec<(u64, &str, String, String)> = hits
         .iter()
         .filter_map(|h| {
             let (mail, at) = blames.get(&h.path)?.get(&h.line)?;
@@ -473,16 +282,23 @@ pub fn todo_findings(
                 return None;
             }
             let words = todo_words(&h.text);
-            let what = format!("{words} (yours, {} days old)", age / DAY_MS);
-            Some((
-                *at,
-                Finding::new(FindingKind::Todo, "git", &h.path, h.line, &words, &what),
-            ))
+            let line = format!(
+                "{}:{}: {words} (yours, {} days old)",
+                h.path,
+                h.line,
+                age / DAY_MS
+            );
+            Some((*at, h.path.as_str(), words, line))
         })
         .collect();
-    kept.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
-    kept.dedup_by(|a, b| a.1.id == b.1.id);
-    kept.into_iter().take(TODOS_KEPT).map(|(_, f)| f).collect()
+    kept.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)).then(a.2.cmp(&b.2)));
+    // The same words twice in one file are one TODO.
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    kept.into_iter()
+        .filter(|(_, path, words, _)| seen.insert(((*path).to_string(), words.clone())))
+        .take(TODOS_KEPT)
+        .map(|(_, _, _, line)| redact_text(&line))
+        .collect()
 }
 
 // ---- branches and worktrees ------------------------------------------------
@@ -678,23 +494,16 @@ pub fn old_worktrees(facts: &[WorktreeFacts], now_ms: u64) -> Vec<OldWorktree> {
 
 // ---- the pass --------------------------------------------------------------
 
-/// One judgement of the judge.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Verdict {
-    pub id: String,
-    /// `remove`, `keep` or `unsure`.
-    pub verdict: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// One small cleanup the judge proposes: a card on a click.
+/// One small cleanup the run proposes: a card on a click.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Proposal {
     pub title: String,
-    pub findings: Vec<String>,
+    /// What to remove, as the run said it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub what: String,
+    /// The project files it changes, each one code found.
+    pub files: Vec<String>,
 }
 
 /// What a tidy pass remembers, on `Duty.detail`.
@@ -703,25 +512,21 @@ pub struct Proposal {
 pub struct TidyDetail {
     pub due_ms: u64,
     pub collected_ms: u64,
-    /// The code findings the judge is shown (never branches or worktrees).
-    pub findings: Vec<Finding>,
+    /// What the tools and git flagged, as the run is shown it (never
+    /// branches or worktrees).
+    pub flagged: Vec<Flagged>,
     pub branches: Vec<MergedBranch>,
     pub worktrees: Vec<OldWorktree>,
     /// The tools that ran, and the languages no tool checked (with why).
     pub checked: Vec<String>,
     pub not_checked: Vec<String>,
-    pub verdicts: Vec<Verdict>,
     pub proposals: Vec<Proposal>,
 }
 
 impl TidyDetail {
     #[must_use]
     pub fn of(duty: &Duty) -> Self {
-        serde_json::from_value(duty.detail.clone()).unwrap_or_default()
-    }
-
-    fn write(&self, duty: &mut Duty) {
-        duty.detail = serde_json::to_value(self).unwrap_or(Value::Null);
+        duty.detail_as()
     }
 }
 
@@ -732,83 +537,72 @@ pub fn opens(due_ms: u64, now_ms: u64) -> Option<NewDuty> {
     new.state = DutyState::Waiting;
     new.step = STEP_COLLECT.to_string();
     new.result = Some("Collecting what the project's tools and git find.".to_string());
-    new.detail = serde_json::to_value(TidyDetail {
+    new.set_detail(&TidyDetail {
         due_ms,
         ..TidyDetail::default()
-    })
-    .unwrap_or(Value::Null);
+    });
     Some(new)
 }
 
 /// What code collected for one pass.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Collected {
-    pub findings: Vec<Finding>,
+    pub flagged: Vec<Flagged>,
     pub branches: Vec<MergedBranch>,
     pub worktrees: Vec<OldWorktree>,
     pub checked: Vec<String>,
     pub not_checked: Vec<String>,
 }
 
-/// Take what code collected onto the pass. Findings judged worth keeping
-/// before (`kept`) and those an open cleanup card already covers
-/// (`in_cards`) are left out; at most [`MAX_JUDGED`] go to the judge. With
-/// findings the pass waits for its step; without, it is settled now (or
-/// waits for the developer when branches or worktrees can go). Returns
-/// whether the developer is told.
-pub fn collected(
-    duty: &mut Duty,
-    c: Collected,
-    kept: &BTreeMap<String, u64>,
-    in_cards: &BTreeSet<String>,
-    now_ms: u64,
-) -> bool {
+/// Take what code collected onto the pass: what was flagged, in order,
+/// while it fits [`MAX_FLAGGED_CHARS`]. With something flagged the pass
+/// waits for its step; without, it is settled now (or waits for the
+/// developer when branches or worktrees can go). Returns whether the
+/// developer is told.
+pub fn collected(duty: &mut Duty, c: Collected, now_ms: u64) -> bool {
     let mut detail = TidyDetail::of(duty);
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    detail.findings = c
-        .findings
+    let mut used = 0usize;
+    detail.flagged = c
+        .flagged
         .into_iter()
-        .filter(|f| !kept.contains_key(&f.id) && !in_cards.contains(&f.id))
-        .filter(|f| seen.insert(f.id.clone()))
-        .take(MAX_JUDGED)
+        .take_while(|f| {
+            used += f.source.len() + f.text.len();
+            used <= MAX_FLAGGED_CHARS
+        })
         .collect();
     detail.branches = c.branches;
     detail.worktrees = c.worktrees;
     detail.checked = c.checked;
     detail.not_checked = c.not_checked;
     detail.collected_ms = now_ms;
-    detail.verdicts.clear();
     detail.proposals.clear();
     duty.retry_at_ms = None;
     duty.evidence.push(Evidence {
         source: EvidenceSource::Code,
         at_ms: now_ms,
         text: format!(
-            "Found {} in the code, {} merged branches, {} old worktrees.",
-            detail.findings.len(),
+            "{} flagged something; {} merged branches, {} old worktrees.",
+            count(detail.flagged.len(), "check", "checks"),
             detail.branches.len(),
             detail.worktrees.len()
         ),
         ..Evidence::default()
     });
-    let judge = !detail.findings.is_empty();
-    detail.write(duty);
-    if judge {
+    let ask = !detail.flagged.is_empty();
+    duty.set_detail(&detail);
+    if ask {
         duty.state = DutyState::Open;
         duty.next_actor = Actor::Doppel;
         duty.step = ASK_STEP.to_string();
-        duty.result = Some(format!(
-            "Found {} things to look at; judging them next.",
-            detail.findings.len()
-        ));
+        duty.result = Some("Found things to check; a closer look comes next.".to_string());
         return false;
     }
     settle_judged(duty, &detail);
     true
 }
 
-/// After judging (or with nothing to judge): waits for the developer while
-/// a cleanup, a branch or a worktree is on offer, else done.
+/// After the closer look (or with nothing to look at): waits for the
+/// developer while a cleanup, a branch or a worktree is on offer, else done.
 fn settle_judged(duty: &mut Duty, detail: &TidyDetail) {
     duty.step = STEP_JUDGED.to_string();
     duty.result = Some(line(detail));
@@ -864,160 +658,77 @@ pub fn line(d: &TidyDetail) -> String {
     out
 }
 
-/// The developer switched tidying off: the pass is no longer owed.
-pub fn drop_muted(duty: &mut Duty) {
-    duty.state = DutyState::Dropped;
-    duty.retry_at_ms = None;
-    duty.result = Some("You switched tidying off.".to_string());
-}
-
 /// The next pass is due: the last one is settled as it stands (one never
-/// judged says so).
+/// looked at says so).
 pub fn replaced(duty: &mut Duty) {
     duty.state = DutyState::Done;
     duty.retry_at_ms = None;
     if duty.step != STEP_JUDGED {
-        duty.result = Some("Tidy pass: replaced by the next pass before it was judged.".into());
+        duty.result = Some("Tidy pass: replaced by the next pass before it was looked at.".into());
     }
 }
 
+/// What a pass's message says: its own line, which names the pass.
 #[must_use]
 pub fn tell(duty: &Duty) -> Tell {
-    Tell {
-        duty_id: duty.id.clone(),
-        item_id: duty.item_id.clone(),
-        text: duty
-            .result
+    Tell::of(
+        duty,
+        duty.result
             .clone()
             .unwrap_or_else(|| super::work::line(duty)),
-        urgent: false,
-    }
-}
-
-// ---- the judge ---------------------------------------------------------------
-
-/// What the judge is shown: per finding id its excerpt (read by raum,
-/// redacted, credential files skipped), and the ids listed, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TidyMaterial {
-    pub excerpts: BTreeMap<String, String>,
-    /// Exactly the findings the prompt lists; the answer must judge each
-    /// once.
-    pub ids: Vec<String>,
-}
-
-/// An excerpt of `text` around `line` (1-based), ±[`EXCERPT_RADIUS`],
-/// numbered and redacted. With no line, the first line naming `symbol`.
-#[must_use]
-pub fn excerpt(text: &str, line: usize, symbol: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let at = if line > 0 {
-        line
-    } else {
-        1 + lines.iter().position(|l| {
-            let t = l.trim_start();
-            t.starts_with(symbol) && t[symbol.len()..].trim_start().starts_with(['=', '.', '{'])
-        })?
-    };
-    if at == 0 || at > lines.len() {
-        return None;
-    }
-    let from = at.saturating_sub(EXCERPT_RADIUS).max(1);
-    let to = (at + EXCERPT_RADIUS).min(lines.len());
-    let mut out = String::new();
-    for (n, l) in lines.iter().enumerate().take(to).skip(from - 1) {
-        let _ = writeln!(out, "{:>5}  {}", n + 1, clip(l, 200));
-    }
-    Some(redact_text(&out))
-}
-
-/// The ids of the findings the prompt lists: in order, while their text
-/// fits [`MAX_FINDINGS_CHARS`].
-#[must_use]
-pub fn listed(detail: &TidyDetail, excerpts: &BTreeMap<String, String>) -> Vec<String> {
-    let mut used = 0usize;
-    let mut ids = Vec::new();
-    for f in &detail.findings {
-        let size = finding_block(f, excerpts.get(&f.id)).len();
-        if used + size > MAX_FINDINGS_CHARS && !ids.is_empty() {
-            break;
-        }
-        used += size;
-        ids.push(f.id.clone());
-    }
-    ids
-}
-
-fn finding_block(f: &Finding, excerpt: Option<&String>) -> String {
-    format!(
-        "[{}] {} — {} ({})\n{}",
-        f.id,
-        f.what,
-        f.place(),
-        f.tool,
-        excerpt.map_or("(no excerpt)\n", String::as_str)
     )
 }
 
-/// The judge (`build_tidy_prompt`, plan 60 §3.6): tool-less, it sees only
-/// the findings and raum's excerpts.
+// ---- the closer look -------------------------------------------------------
+
+/// What code read for the run's answer: the line count of each file it
+/// names, read after the run (`Material::paths_to_confirm`); a path that is
+/// no file or folder of the project is not there.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TidyMaterial {
+    pub files: BTreeMap<String, usize>,
+}
+
+/// The run (R2 F3): read-only in the project, so it can look up how each
+/// flagged thing is used; shown what the tools and git flagged.
 #[must_use]
-pub fn job(duty: &Duty, this_run: &str, material: &TidyMaterial) -> StepJob {
+pub fn job(duty: &Duty, this_run: &str) -> StepJob {
     let detail = TidyDetail::of(duty);
     let mut p = String::with_capacity(8 * 1024);
     p.push_str(this_run);
-    p.push_str(
-        "\n# The task\nJudge the findings below. This project's own tools and its git history \
-         found them; you do not\nlook for more, and you cannot open files: everything there is \
-         to see is quoted here.\n\nFor EVERY finding give one verdict:\n- `remove`: safe to \
-         delete or clean up as it is.\n- `keep`: used in a way the tool cannot see, public API, \
-         or intentional; say why in `reason`.\n- `unsure`: you cannot tell from what is \
-         quoted.\nThen group `remove` findings into at most 3 proposals, each one small pull \
-         request a coding agent\ncould make: a `title` (imperative, under 70 characters) and \
-         the finding ids it covers. Fewer is\nfine; none is fine.\n\n# Findings\n",
+    let _ = write!(
+        p,
+        "\n# The task\n{}\n\n# What was flagged\n",
+        block!(DUTY, "tidy.task")
     );
-    for id in &material.ids {
-        if let Some(f) = detail.findings.iter().find(|f| &f.id == id) {
-            p.push_str(&finding_block(f, material.excerpts.get(id)));
-        }
+    for f in &detail.flagged {
+        let _ = write!(p, "## {}\n{}\n\n", f.source, f.text);
     }
     StepJob {
         prompt: p,
         schema: schema(),
-        tool_less: true,
+        tool_less: false,
     }
 }
 
-/// The judge's answer (`tidy_schema`).
+/// The run's answer.
 #[must_use]
 pub fn schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["verdicts", "proposals"],
+        "required": ["proposals"],
         "properties": {
-            "verdicts": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id", "verdict", "reason"],
-                    "properties": {
-                        "id": { "type": "string" },
-                        "verdict": { "type": "string", "enum": ["remove", "keep", "unsure"] },
-                        "reason": { "type": ["string", "null"] },
-                    },
-                },
-            },
             "proposals": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["title", "findings"],
+                    "required": ["title", "what", "files"],
                     "properties": {
                         "title": { "type": "string" },
-                        "findings": { "type": "array", "items": { "type": "string" } },
+                        "what": { "type": "string" },
+                        "files": { "type": "array", "items": { "type": "string" } },
                     },
                 },
             },
@@ -1025,166 +736,116 @@ pub fn schema() -> Value {
     })
 }
 
-/// The judge's answer, checked: every listed finding judged exactly once,
-/// and proposals only of findings judged `remove`.
-fn check_answer(answer: &Value, ids: &[String]) -> Result<(Vec<Verdict>, Vec<Proposal>), String> {
-    let mut verdicts: Vec<Verdict> = Vec::new();
-    for v in answer
-        .get("verdicts")
-        .and_then(Value::as_array)
-        .ok_or("the answer has no verdicts")?
-    {
-        let id = v
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        let verdict = v
-            .get("verdict")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if !ids.iter().any(|i| i == id) {
-            return Err(format!("the judge named a finding it was not shown ({id})"));
-        }
-        if verdicts.iter().any(|x| x.id == id) {
-            return Err(format!("the judge judged {id} twice"));
-        }
-        if !["remove", "keep", "unsure"].contains(&verdict) {
-            return Err(format!("the judge gave {id} no verdict doppel knows"));
-        }
-        let reason = v
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(|r| clip(&one_line(&redact_text(r.trim())), MAX_REASON_CHARS))
-            .filter(|r| !r.is_empty());
-        verdicts.push(Verdict {
-            id: id.to_string(),
-            verdict: verdict.to_string(),
-            reason,
-        });
-    }
-    if verdicts.len() != ids.len() {
-        return Err("the judge skipped findings".to_string());
-    }
-    let removable = |id: &str| verdicts.iter().any(|v| v.id == id && v.verdict == "remove");
-    let mut proposals: Vec<Proposal> = Vec::new();
-    for p in answer
+/// The cleanups an answer proposes, at most [`MAX_PROPOSALS`], as given.
+fn proposed(answer: &Value) -> impl Iterator<Item = &Value> {
+    answer
         .get("proposals")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-    {
-        let mut findings: Vec<String> = Vec::new();
-        for f in p
-            .get("findings")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-        {
-            if !removable(f) {
-                return Err(format!(
-                    "a proposal covers {f}, which was not judged `remove`"
-                ));
-            }
-            if !findings.iter().any(|x| x == f) {
-                findings.push(f.to_string());
-            }
-        }
-        let title = clip(
-            &one_line(&redact_text(
-                p.get("title").and_then(Value::as_str).unwrap_or_default(),
-            )),
-            MAX_TITLE_CHARS,
-        );
-        if findings.is_empty() || title.is_empty() {
-            continue;
-        }
-        proposals.push(Proposal { title, findings });
-    }
-    proposals.truncate(MAX_PROPOSALS);
-    Ok((verdicts, proposals))
+        .take(MAX_PROPOSALS)
 }
 
-/// Take the judge's answer. An answer that skips or repeats a finding, or
-/// proposes one not judged `remove`, is refused (a failed try); on the
-/// pass's last run it blocks the pass instead: "The judge skipped
-/// findings". `keep` verdicts are remembered by the runner
-/// ([`kept_ids`]), so they are not judged again.
+/// The files one proposal names, as project paths: `./` and a `:line`
+/// dropped, at most [`MAX_FILES`].
+fn files_of(proposal: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in proposal
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_FILES)
+    {
+        let f = f.trim().trim_matches('`').trim_start_matches("./");
+        let f = match f.rsplit_once(':') {
+            Some((p, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => p,
+            _ => f,
+        };
+        let f = f.trim_end_matches('/').to_string();
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// The files an answer names that code must find before it is taken.
+#[must_use]
+pub fn named_paths(answer: &Value) -> Vec<String> {
+    let mut out: Vec<String> = proposed(answer)
+        .flat_map(files_of)
+        .filter(|p| path_ok(p))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn text(v: &Value, key: &str, max: usize) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(|s| clip(&redact_text(&one_line(s)), max))
+        .unwrap_or_default()
+}
+
+/// Take the run's answer: at most [`MAX_PROPOSALS`] cleanups, each kept
+/// only with a title and files that are all in the project
+/// ([`TidyMaterial::files`]); text redacted and clipped. An answer with no
+/// list of cleanups is refused (a failed try); an empty list is a complete
+/// answer.
 pub fn apply_answer(
     duty: &mut Duty,
     answer: &Value,
     material: &TidyMaterial,
     now_ms: u64,
 ) -> Result<Vec<Tell>, String> {
-    let (verdicts, proposals) = match check_answer(answer, &material.ids) {
-        Ok(checked) => checked,
-        Err(why) => {
-            if duty.run_cap > 0 && duty.runs >= duty.run_cap {
-                duty.state = DutyState::Blocked;
-                duty.next_actor = Actor::Developer;
-                duty.retry_at_ms = None;
-                duty.result =
-                    Some("Tidy pass: the judge skipped findings; waiting for you.".to_string());
-                duty.evidence.push(Evidence {
-                    source: EvidenceSource::Code,
-                    at_ms: now_ms,
-                    text: why,
-                    ..Evidence::default()
-                });
-                return Ok(vec![tell(duty)]);
-            }
-            return Err(why);
+    if answer.get("proposals").and_then(Value::as_array).is_none() {
+        return Err("the answer has no list of cleanups".to_string());
+    }
+    let mut proposals: Vec<Proposal> = Vec::new();
+    let mut left_out = 0usize;
+    for p in proposed(answer) {
+        let title = text(p, "title", MAX_TITLE_CHARS);
+        let files = files_of(p);
+        let found = !files.is_empty()
+            && files
+                .iter()
+                .all(|f| path_ok(f) && material.files.contains_key(f));
+        if title.is_empty() || !found {
+            left_out += 1;
+            continue;
         }
-    };
+        proposals.push(Proposal {
+            title,
+            what: text(p, "what", MAX_WHAT_CHARS),
+            files,
+        });
+    }
     let mut detail = TidyDetail::of(duty);
-    detail.verdicts = verdicts;
     detail.proposals = proposals;
-    detail.write(duty);
+    duty.set_detail(&detail);
     duty.origin = Origin::ModelFromProject;
+    let mut said = format!(
+        "Proposed {}.",
+        count(detail.proposals.len(), "cleanup", "cleanups")
+    );
+    if left_out > 0 {
+        let _ = write!(
+            said,
+            " Left out {}: no title, or a file it names is not in the project.",
+            count(left_out, "other", "others")
+        );
+    }
     duty.evidence.push(Evidence {
         source: EvidenceSource::Model,
         at_ms: now_ms,
-        text: format!(
-            "Judged {} findings; proposed {}.",
-            detail.verdicts.len(),
-            detail.proposals.len()
-        ),
+        text: said,
         ..Evidence::default()
     });
     settle_judged(duty, &detail);
     Ok(vec![tell(duty)])
-}
-
-/// The findings the judge said to keep.
-#[must_use]
-pub fn kept_ids(duty: &Duty) -> Vec<String> {
-    TidyDetail::of(duty)
-        .verdicts
-        .into_iter()
-        .filter(|v| v.verdict == "keep")
-        .map(|v| v.id)
-        .collect()
-}
-
-/// Remember `ids` as kept at `now_ms`; forget what is older than
-/// [`KEPT_FOR_MS`], and keep at most [`KEPT_MAX`], the newest.
-pub fn remember_kept(kept: &mut BTreeMap<String, u64>, ids: &[String], now_ms: u64) -> bool {
-    let before = kept.clone();
-    for id in ids {
-        kept.insert(id.clone(), now_ms);
-    }
-    kept.retain(|_, at| now_ms.saturating_sub(*at) <= KEPT_FOR_MS);
-    if kept.len() > KEPT_MAX {
-        let mut by_age: Vec<(u64, String)> = kept.iter().map(|(k, v)| (*v, k.clone())).collect();
-        by_age.sort();
-        for (_, id) in by_age.into_iter().take(kept.len() - KEPT_MAX) {
-            kept.remove(&id);
-        }
-    }
-    *kept != before
 }
 
 // ---- the developer's clicks ----------------------------------------------------
@@ -1204,7 +865,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
         if !d.branches.is_empty() {
             out.push(ACTION_DELETE_BRANCHES);
         }
-        if !d.findings.is_empty() || !d.branches.is_empty() || !d.worktrees.is_empty() {
+        if !d.flagged.is_empty() || !d.branches.is_empty() || !d.worktrees.is_empty() {
             out.push(ACTION_SHOW_FINDINGS);
         }
     }
@@ -1212,78 +873,67 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
     out
 }
 
-/// The source key a cleanup card carries for each finding it covers, so a
-/// later pass leaves it out while the card is open.
+/// The source key a cleanup card carries: its files, so a second click on
+/// the same cleanup opens the card the first one made.
 #[must_use]
-pub fn card_source(finding_id: &str) -> String {
-    format!("tidy:{finding_id}")
+pub fn card_source(files: &[String]) -> String {
+    let mut files = files.to_vec();
+    files.sort();
+    format!("tidy:{}", sha8(&files.join("\n")))
 }
 
-/// A cleanup card, as a ledger item takes it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CleanupCard {
-    pub title: String,
-    pub why: String,
-    /// `path:line` of each finding it covers.
-    pub evidence: Vec<String>,
-    /// Plan 60 §3.3, exact.
-    pub prompt: String,
-    /// [`card_source`] of each finding it covers.
-    pub sources: Vec<String>,
-}
-
-/// The card for proposal `index`. `None` for an index the pass does not
-/// have.
-#[must_use]
-pub fn cleanup_card(duty: &Duty, index: usize) -> Option<CleanupCard> {
+/// The card for cleanup `input.cleanup`: the files it changes are where
+/// to look, and its key is [`card_source`] of them. None for an index the
+/// pass does not have, or a proposal with no files.
+pub(super) fn card(duty: &Duty, input: &CardInput) -> Result<Card, &'static str> {
     let d = TidyDetail::of(duty);
-    let p = d.proposals.get(index)?;
-    let covered: Vec<&Finding> = p
-        .findings
-        .iter()
-        .filter_map(|id| d.findings.iter().find(|f| &f.id == id))
-        .collect();
-    if covered.is_empty() {
-        return None;
-    }
-    let list: Vec<String> = covered
-        .iter()
-        .map(|f| format!("- {} — {} ({})", f.place(), f.what, f.tool))
-        .collect();
+    let p = d
+        .proposals
+        .get(input.cleanup)
+        .filter(|p| !p.files.is_empty())
+        .ok_or("That cleanup is no longer offered.")?;
+    let what = if p.what.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", p.what)
+    };
+    let files: Vec<String> = p.files.iter().map(|f| format!("- {f}")).collect();
     let prompt = format!(
-        "Clean up in this project, and only what is listed:\n{}\nRemove each listed item. If one \
-         turns out to be used after all, leave it and say so in the pull request. Run the \
-         project's checks before you commit.",
-        list.join("\n")
+        "Clean up in this project, and only this: {}.\n{what}Files:\n{}\nIf something turns \
+         out to be used after all, leave it and say so in the pull request. Run the project's \
+         checks before you commit.",
+        p.title.trim_end_matches('.'),
+        files.join("\n")
     );
-    let why = format!(
-        "A tidy pass found {} that can go.",
-        count(covered.len(), "thing", "things")
-    );
-    let evidence = covered.iter().map(|f| f.place()).collect();
-    let sources = covered.iter().map(|f| card_source(&f.id)).collect();
-    Some(CleanupCard {
+    Ok(Card {
         title: p.title.clone(),
-        why,
-        evidence,
+        why: "A tidy pass found this can go.".to_string(),
+        evidence: p.files.clone(),
         prompt,
-        sources,
+        watch: WATCH_TIDY,
+        sources: vec![card_source(&p.files)],
+        ..Card::default()
     })
 }
 
-/// What ⋯ Show findings says: every finding with its verdict, then the
-/// branches and worktrees.
+/// What ⋯ Show findings says: the cleanups with their files, what each
+/// tool flagged (its first lines), then the branches and worktrees.
 #[must_use]
 pub fn findings_text(duty: &Duty) -> String {
     let d = TidyDetail::of(duty);
     let mut out = String::new();
-    for f in &d.findings {
-        let verdict = d
-            .verdicts
-            .iter()
-            .find(|v| v.id == f.id)
-            .map_or("not judged", |v| v.verdict.as_str());
-        let _ = writeln!(out, "{} ({}): {} [{verdict}]", f.place(), f.tool, f.what);
+    for p in &d.proposals {
+        let _ = writeln!(out, "cleanup: {} ({})", p.title, p.files.join(", "));
+    }
+    for f in &d.flagged {
+        let _ = writeln!(out, "{}:", f.source);
+        let lines: Vec<&str> = f.text.lines().collect();
+        for l in lines.iter().take(SHOWN_LINES) {
+            let _ = writeln!(out, "  {l}");
+        }
+        if lines.len() > SHOWN_LINES {
+            let _ = writeln!(out, "  … and {} more lines", lines.len() - SHOWN_LINES);
+        }
     }
     for b in &d.branches {
         match b.pr {
@@ -1306,13 +956,13 @@ pub fn findings_text(duty: &Duty) -> String {
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.
-pub(super) fn reason(duty: &Duty) -> (String, String) {
-    let n = TidyDetail::of(duty).findings.len();
-    let found = count(n, "finding", "findings");
-    (
-        format!("a tidy pass of this project has {found} to judge"),
-        format!("a tidy pass of this project has {found} to judge"),
-    )
+pub(super) fn reason(duty: &Duty, _now_ms: u64) -> (String, String) {
+    let n = TidyDetail::of(duty).flagged.len();
+    let why = format!(
+        "a tidy pass of this project has what {} flagged to check",
+        count(n, "check", "checks")
+    );
+    (why.clone(), why)
 }
 
 #[cfg(test)]

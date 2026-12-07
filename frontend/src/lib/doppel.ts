@@ -165,15 +165,10 @@ export interface DoppelLesson {
    *  `habit` (how they work). */
   kind: "values" | "avoids" | "habit";
   createdAtMs: number;
+  /** When the newest thing it rests on happened. */
   updatedAtMs: number;
-  /** True of the developer anywhere, or of this project. */
-  scope?: "project" | "developer";
-  /** `candidate`: not confirmed yet. */
-  state?: "candidate" | "confirmed" | "contradicted" | "narrowed";
   /** What it rests on: `P<seq>`, `S<seq>`, `E<id>`. */
   evidence?: string[];
-  /** Rests only on how reports were handled. */
-  deliveryOnly?: boolean;
 }
 
 /** How a lesson's kind is shown next to it. */
@@ -468,7 +463,7 @@ export type DoppelPace = "full" | "saving" | "low" | "spent";
 
 /** Mirror of `doppel::trust::Capability`: what waits for a click until the
  *  user lets doppel do it on its own. */
-export type DoppelCapability = "research" | "fix" | "observe";
+export type DoppelCapability = "research" | "fix" | "push" | "observe";
 export interface DoppelPermissionOffer {
   capability: DoppelCapability;
   /** How often the user did it themselves. */
@@ -479,6 +474,7 @@ export interface DoppelPermissionOffer {
 export const DOPPEL_CAPABILITY_LABEL: Record<DoppelCapability, string> = {
   research: "start investigations",
   fix: "start fixes in a new worktree",
+  push: "push reviewed fixes and open their pull requests",
   observe: "run the read-only health checks it proposes",
 };
 
@@ -793,9 +789,10 @@ export interface DoppelDuty {
   cleanups?: string[];
 }
 
-/** The result a step waiting for the budget leaves (`duty::spend_gate`, written by
- * `duty::work::apply_deferral`). The same text as `raum_core::doppel::duty::work::BUDGET_WAIT`;
- * a Rust test (`the_budget_wait_is_the_text_the_frontend_reads`) checks that they match. */
+/** The result a step waiting for the budget leaves (`duty::work::step_gate`, written by
+ * `duty::work::apply_deferral`; it is tried again in an hour). The same text as
+ * `raum_core::doppel::duty::work::BUDGET_WAIT`; a Rust test
+ * (`the_budget_wait_is_the_text_the_frontend_reads`) checks that they match. */
 export const DOPPEL_BUDGET_WAIT = "Waiting for the budget";
 
 export const doppelDutyLive = (d: Pick<DoppelDuty, "state">): boolean =>
@@ -839,10 +836,7 @@ export function doppelDutyLine(d: DoppelDuty, now: number): string {
     case "developer":
       return `${d.title} — ${d.result ?? "waiting on you"}${due}`;
     case "doppel": {
-      if (d.result === DOPPEL_BUDGET_WAIT) {
-        const until = d.retryAtMs != null ? ` until ${doppelWhen(d.retryAtMs, now)}` : "";
-        return `${d.title} — waiting for the budget${until}${due}`;
-      }
+      if (d.result === DOPPEL_BUDGET_WAIT) return `${d.title} — waiting for the budget${due}`;
       const next =
         d.retryAtMs != null && d.retryAtMs > now
           ? ` · next try ${doppelWhen(d.retryAtMs, now)}`
@@ -924,9 +918,9 @@ export async function doppelDutySettle(
   await invoke("doppel_duty_settle", { projectSlug: slug, dutyId: id, how });
 }
 
-/** A live held push (plan 70): a reviewed commit of doppel's fix that waits
- *  for the user's Allow before raum pushes it. Its message asks the
- *  question; only `answerDoppelPublish` settles it. */
+/** A live push question: a committed fix of doppel's that waits for the
+ *  user's Allow before raum pushes it. Its message asks the question; only
+ *  `answerDoppelPublish` settles it. */
 export const doppelPublishQuestion = (duty: DoppelDuty | undefined): boolean =>
   duty !== undefined && duty.kind === "publish" && doppelDutyLive(duty);
 

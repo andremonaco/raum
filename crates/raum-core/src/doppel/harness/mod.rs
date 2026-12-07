@@ -149,23 +149,6 @@ pub trait HeadlessHarness: Sync {
         None
     }
 
-    /// Flags for a gate reviewer of `role` on a branch doppel's fix runs on
-    /// ([`GatePosture::Isolated`](crate::review::gate::GatePosture::Isolated)),
-    /// for [`Self::gate_command`]: **ship** gets the sandbox of
-    /// [`Self::worker_flags`] (commits, never pushes; no one to ask, so
-    /// nothing outside it runs), **review** the read-only sandbox, both
-    /// without network, MCP servers or plugins and none of the reviewer's
-    /// own flags. `None` where the harness cannot
-    /// ([`Capabilities::isolated_worker`], [`Capabilities::isolated_review`]).
-    fn gate_isolated_flags(
-        &self,
-        _role: GateRole,
-        _worktree: &Path,
-        _git_dirs: &[String],
-    ) -> Option<String> {
-        None
-    }
-
     /// Flags for a [`Self::gate_command`] line that deny the run's reading
     /// tools the [`SECRET_PATH_GLOBS`](super::secrets::SECRET_PATH_GLOBS)
     /// files, shell-quoted, ready to append. `Some` exactly when
@@ -363,6 +346,12 @@ pub struct GateRun<'a> {
     pub flags: Option<&'a str>,
     /// The repository's shared git directory, for `{git-dir}`.
     pub git_dir: &'a str,
+    /// The checkout the run works in; empty when there is none to name.
+    /// The reviewed checkout is the branch's own, so a read-only reviewer
+    /// with raum's flags does not load the agent settings committed there
+    /// (hooks, MCP servers, plugins, wider permissions): see each
+    /// harness's [`HeadlessHarness::gate_command`].
+    pub cwd: &'a str,
 }
 
 impl GateRun<'_> {
@@ -432,9 +421,6 @@ pub struct Capabilities {
     /// cleared environment variables do not count: credential files stay
     /// reachable without a sandbox.
     pub isolated_worker: bool,
-    /// Its read-only review-gate reviewer ([`HeadlessHarness::gate_flags`]
-    /// for `Review`) runs in such a sandbox too: no network, no writes.
-    pub isolated_review: bool,
 }
 
 impl Capabilities {

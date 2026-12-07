@@ -1,10 +1,10 @@
-//! A held push (plan 70, package A4): a commit a review passed that changes
-//! something the developer decides on (CI, publishing, what agents read,
-//! git hooks, doppel's settings, something secret-shaped, or work based on
-//! outside text). It waits for their click and never spends: only
-//! `doppel_publish_answer` settles it, Allow pushing exactly the commit and
-//! destination recorded here. The engine only drops it when its card is
-//! closed or gone.
+//! The question before raum pushes a fix: one per committed fix (a newer
+//! commit replaces it). It waits for the developer's click and never
+//! spends: only `doppel_publish_answer` settles it, Allow pushing exactly
+//! the commit and destination recorded here, "Not this one" leaving the
+//! branch where it is. Code opens it from stored state; no model output
+//! can raise it, answer it or change where it pushes. The engine only
+//! drops it when its card is closed or gone.
 
 use super::engine::Seen;
 use super::{Actor, Anchor, Duty, DutyKind, DutyState, Evidence, EvidenceSource, NewDuty};
@@ -14,16 +14,16 @@ use crate::doppel::origin::Origin;
 use crate::doppel::publish::{Destination, short_sha};
 use crate::doppel::secrets::redact_text;
 
-/// The step a held push waits in.
+/// The step the question waits in.
 pub const STEP_HELD: &str = "held";
-/// Why a held push was dropped on its own.
+/// Why a question was dropped on its own.
 pub const CARD_CLOSED: &str = "The card was closed.";
 pub const REPLACED: &str = "A newer commit replaced this one.";
 /// Longest evidence line (the changed paths).
 const MAX_PATHS_TEXT: usize = 200;
 
 /// `publish:<item id>@<sha>`. With the
-/// sha in it, a new held commit for the same card is a new row and a replay
+/// sha in it, a newer commit of the same card is a new row and a replay
 /// of the same commit is not.
 #[must_use]
 pub fn subject(target: &str, sha: &str) -> String {
@@ -37,10 +37,10 @@ pub fn target(subject: &str) -> Option<&str> {
     rest.split_once('@').map(|(target, _)| target)
 }
 
-/// The `NewDuty` for a held push: waiting on the developer, never spending
-/// (`cost_cap_micros` and `run_cap` 0), observed by code, with the changed
-/// paths as its evidence, the worktree and commit as its anchor and the
-/// destination in `detail`, so the answer is bound to them.
+/// The `NewDuty` for the question: waiting on the developer, never
+/// spending (`run_cap` 0), observed by code, with the changed paths as its
+/// evidence, the worktree and commit as its anchor and the destination in
+/// `detail`, so the answer is bound to them.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn new_hold(
@@ -82,7 +82,6 @@ pub fn new_hold(
         }],
         item_id: item_id.map(str::to_string),
         origin: Origin::ObservedByCode,
-        cost_cap_micros: 0,
         run_cap: 0,
         detail: serde_json::json!({ "destination": dest }),
         observed_at_ms: now_ms,
@@ -90,7 +89,7 @@ pub fn new_hold(
     }
 }
 
-/// The commit a held push would push.
+/// The commit Allow would push.
 #[must_use]
 pub fn sha(duty: &Duty) -> Option<&str> {
     duty.anchor
@@ -100,7 +99,7 @@ pub fn sha(duty: &Duty) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Where a held push would push it.
+/// Where Allow would push it.
 #[must_use]
 pub fn destination(duty: &Duty) -> Option<Destination> {
     serde_json::from_value(duty.detail.get("destination")?.clone()).ok()
@@ -112,10 +111,13 @@ pub fn pushed(sha: &str, pr: u64) -> String {
     format!("Pushed {}; pull request #{pr}.", short_sha(sha))
 }
 
-/// The result of "Not this one".
+/// The result of "Not this one": the branch stays local, and where.
 #[must_use]
-pub fn declined(sha: &str) -> String {
-    format!("Not pushed: you said no to commit {}.", short_sha(sha))
+pub fn declined(sha: &str, branch: &str, worktree: &str) -> String {
+    format!(
+        "Not pushed: you said no to commit {}. The fix stays on `{branch}` in {worktree}.",
+        short_sha(sha)
+    )
 }
 
 /// The duty dropped with `why`.
@@ -127,7 +129,7 @@ pub fn dropped(duty: &Duty, why: &str) -> Duty {
     duty
 }
 
-/// Engine step. Never settles the push: only the developer's click does.
+/// Engine step. Never answers the question: only the developer's click does.
 /// Drops the row when its card is closed or gone ("The card was closed."),
 /// a row without a card too; otherwise [`Step::Stay`].
 #[must_use]
@@ -172,7 +174,6 @@ mod tests {
     fn a_publish_duty_costs_nothing_and_waits_on_the_developer() {
         let new = hold();
         assert_eq!(new.kind, DutyKind::Publish);
-        assert_eq!(new.cost_cap_micros, 0);
         assert_eq!(new.run_cap, 0);
         assert_eq!(new.state, DutyState::Waiting);
         assert_eq!(new.next_actor, Actor::Developer);
@@ -199,7 +200,7 @@ mod tests {
         let mut ledger = Ledger::default();
         // Gone.
         let Step::To(after) = step(&duty, &ledger, &seen) else {
-            panic!("a held push of a card that is gone is dropped");
+            panic!("the question of a card that is gone is dropped");
         };
         assert_eq!(after.state, DutyState::Dropped);
         assert_eq!(after.result.as_deref(), Some(CARD_CLOSED));

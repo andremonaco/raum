@@ -22,8 +22,8 @@ use super::learning::LESSONS_SHOWN;
 use super::ledger::claim_marker;
 use super::look::{self, InputKind, LookInput};
 use super::model::{
-    DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Lesson, LessonState, Reported,
-    Response, Rule, ThreadMessage, ThreadRole, redact_fact_key,
+    DoppelItem, ItemStatus, JournalEntry, JournalKind, Ledger, Lesson, Reported, Response, Rule,
+    ThreadMessage, ThreadRole, redact_fact_key,
 };
 use super::origin::{Origin, PromptAuthor};
 use super::prompts::{as_doppel, block, fill};
@@ -54,21 +54,13 @@ const MAX_THREAD_TEXT_CHARS: usize = 600;
 /// How much of an investigation's report an open card shows the look.
 const MAX_RESEARCH_SHOWN: usize = 600;
 
-/// `prompts/identity.md`, as a literal: a macro so a system prompt can
-/// `concat!` it (a duty step's).
-macro_rules! identity {
-    () => {
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/doppel/prompts/identity.md"
-        ))
-    };
-}
-pub(crate) use identity;
-
-/// Opens every system prompt doppel writes as itself (look, chat, and the
-/// reflection once plan 70 rewrites it): `prompts/identity.md`.
-pub const IDENTITY: &str = identity!().trim_ascii_end();
+/// Opens every system prompt doppel writes as itself ([`super::prompts::as_doppel`]):
+/// `prompts/identity.md`.
+pub const IDENTITY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/doppel/prompts/identity.md"
+))
+.trim_ascii_end();
 
 /// A look's system prompt: who doppel is and what this run can do.
 /// Replaces the harness's own (large) system prompt where the harness lets
@@ -78,8 +70,10 @@ pub fn look_system_prompt() -> String {
     as_doppel!(block!(LOOK, "system")).to_string()
 }
 
-/// The reflection's system prompt (plan 70 §3.1): who doppel is, then the
-/// run, a digest with no tools on what raum hands it.
+/// The reflection's system prompt (plan 70 §3.1, review 4 F4 and §4): who
+/// doppel is, then the run, a digest with no tools on what raum hands it.
+/// How often a lesson was borne out is the model's to weigh; code checks
+/// only that what it cites was shown as something the developer did.
 pub const REFLECT_SYSTEM_PROMPT: &str = as_doppel!(block!(REFLECT, "system"));
 
 /// System prompt of the stronger, read-only research agent.
@@ -188,6 +182,10 @@ pub struct Follows<'a> {
     /// owed in this project"; in a look only the checks and fixes, after
     /// the first rule.
     pub owed: &'a [String],
+    /// `duty::verify::check_lines`: in a look, the checks doppel follows
+    /// with the CI runs on their branch, under "# Checks and their CI
+    /// runs"; the look says which run covers each.
+    pub checks: &'a [String],
 }
 
 /// File a project can keep to tell doppel what to watch for and how to
@@ -213,59 +211,87 @@ notes how the project works.\n{}\n",
 }
 
 /// What doppel has concluded about this developer, for any run's brief
-/// (plan 70 §3.1): at most [`LESSONS_SHOWN`], confirmed (and narrowed)
-/// first, then candidates by how much they rest on; never a contradicted
-/// one, nor one nobody can vouch for that the developer has not kept
+/// (plan 70 §3.1): at most [`LESSONS_SHOWN`], those resting on most first,
+/// each with how often it was borne out and when last ([`lesson_line`]), so
+/// the run weighs it; only those resting on the developer
 /// ([`Lesson::reaches_runs`]). Grouped by where they come from: the
-/// developer's own words, how they handled reports (only about how to tell
-/// them), and what is not confirmed yet. Empty when it has learned nothing.
+/// developer's own words, or how they handled reports (only about how to
+/// tell them). Empty when it has learned nothing.
 pub fn lessons_section(ledger: &Ledger) -> String {
     let shown = shown_lessons(ledger);
     if shown.is_empty() {
         return String::new();
     }
-    let candidate = |l: &Lesson| l.state == LessonState::Candidate;
-    let line = |l: &Lesson| format!("- [L{}] {}\n", l.id, one_line(&l.text, REFLECT_RULE_CHARS));
-    let mut work = String::new();
-    let mut interrupting = String::new();
-    let mut unconfirmed = String::new();
+    let mut words = String::new();
+    let mut handling = String::new();
     for l in shown {
-        if candidate(l) {
-            unconfirmed.push_str(&line(l));
-        } else if l.delivery_only {
-            interrupting.push_str(&line(l));
+        if l.origin == Origin::DeveloperTyped {
+            words.push_str(&lesson_line(l));
         } else {
-            work.push_str(&line(l));
+            handling.push_str(&lesson_line(l));
         }
     }
     let mut out = String::from("\n# What you have learned about this developer\n");
-    if !work.is_empty() {
+    if !words.is_empty() {
         out.push_str("How they want work done (from their own words):\n");
-        out.push_str(&work);
+        out.push_str(&words);
     }
-    if !interrupting.is_empty() {
+    if !handling.is_empty() {
         out.push_str(
             "What is worth interrupting them for (from how they handled your reports; it says \
 nothing\nabout what work is worth doing):\n",
         );
-        out.push_str(&interrupting);
-    }
-    if !unconfirmed.is_empty() {
-        out.push_str("Not confirmed yet (one or two signs):\n");
-        out.push_str(&unconfirmed);
+        out.push_str(&handling);
     }
     out
+}
+
+/// `- [Lab12cd] Prefers squash merges (said 4 times, last on 2026-12-02)`:
+/// "said" for their own words, "seen" for their clicks.
+fn lesson_line(l: &Lesson) -> String {
+    let verb = if l.origin == Origin::DeveloperTyped {
+        "said"
+    } else {
+        "seen"
+    };
+    let mut how = match l.evidence.len() {
+        0 => Vec::new(),
+        1 => vec![format!("{verb} once")],
+        n => vec![format!("{verb} {n} times")],
+    };
+    if l.updated_at_ms > 0 {
+        let at = i64::try_from(l.updated_at_ms).unwrap_or(i64::MAX);
+        how.push(format!(
+            "last on {}",
+            crate::usage::time::local_day_label(at, 0)
+        ));
+    }
+    let how = if how.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", how.join(", "))
+    };
+    format!(
+        "- [L{}] {}{how}\n",
+        l.id,
+        one_line(&l.text, REFLECT_RULE_CHARS)
+    )
+}
+
+/// Those resting on most first, then the most recent.
+fn by_weight(lessons: &mut [&Lesson]) {
+    lessons.sort_by_key(|l| {
+        (
+            std::cmp::Reverse(l.evidence.len()),
+            std::cmp::Reverse(l.updated_at_ms),
+        )
+    });
 }
 
 /// The lessons [`lessons_section`] shows, in its order.
 fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
     let mut shown: Vec<&Lesson> = ledger.lessons.iter().filter(|l| l.reaches_runs()).collect();
-    shown.sort_by_key(|l| {
-        (
-            l.state == LessonState::Candidate,
-            std::cmp::Reverse(l.evidence.len()),
-        )
-    });
+    by_weight(&mut shown);
     shown.truncate(LESSONS_SHOWN);
     shown
 }
@@ -273,7 +299,7 @@ fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
 /// What the developer wants of work in this project, for a fix brief only:
 /// the `habit` lessons that may reach a run that writes code
 /// ([`Lesson::may_reach_writing_run`]: their own typed words), at most
-/// [`LESSONS_SHOWN`]. Empty when there are none.
+/// [`LESSONS_SHOWN`], each as [`lesson_line`]. Empty when there are none.
 pub fn writing_lessons_section(ledger: &Ledger) -> String {
     let mut habits: Vec<&Lesson> = ledger
         .lessons
@@ -283,23 +309,13 @@ pub fn writing_lessons_section(ledger: &Ledger) -> String {
     if habits.is_empty() {
         return String::new();
     }
-    habits.sort_by_key(|l| {
-        (
-            l.state == LessonState::Candidate,
-            std::cmp::Reverse(l.evidence.len()),
-        )
-    });
+    by_weight(&mut habits);
     let mut out = String::from(
         "\nHow this developer wants work done here (from their own words; follow these unless the \
 task\nsays otherwise):\n",
     );
     for l in habits.into_iter().take(LESSONS_SHOWN) {
-        let _ = writeln!(
-            out,
-            "- [L{}] {}",
-            l.id,
-            one_line(&l.text, REFLECT_RULE_CHARS)
-        );
+        out.push_str(&lesson_line(l));
     }
     out
 }
@@ -344,7 +360,7 @@ const REFLECT_TITLE_CHARS: usize = 160;
 const REFLECT_RULE_CHARS: usize = 240;
 
 /// The ops a reflection may return.
-pub const REFLECT_OPS: [&str; 5] = ["lesson", "confirm", "contradict", "narrow", "unlesson"];
+pub const REFLECT_OPS: [&str; 2] = ["lesson", "unlesson"];
 
 /// The reflection's output schema: [`REFLECT_OPS`] only.
 #[must_use]
@@ -409,7 +425,6 @@ fn verdict_words(verdict: crate::doppel::effects::VerdictKind) -> &'static str {
 /// the `REFLECT_*_SHOWN` caps and the clip of each line.
 #[must_use]
 pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
-    use crate::doppel::{LessonScope, LessonState};
     let ledger = i.ledger;
     let mut p = format!(
         "# Project\n{}\n\n{}\n",
@@ -425,19 +440,9 @@ pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
         .iter()
         .take(crate::doppel::learning::MAX_LESSONS)
     {
-        let scope = match lesson.scope {
-            LessonScope::Developer => "this developer",
-            LessonScope::Project => "this project",
-        };
-        let state = match lesson.state {
-            LessonState::Candidate => "unconfirmed",
-            LessonState::Confirmed => "confirmed",
-            LessonState::Narrowed => "narrowed",
-            LessonState::Contradicted => "contradicted",
-        };
         let _ = write!(
             p,
-            "- L{} [{}, {scope}, {state}] {}",
+            "- L{} [{}] {}",
             lesson.id,
             one_line(&lesson.kind, 20),
             one_line(&redact_text(&lesson.text), REFLECT_TEXT_CHARS)
@@ -640,6 +645,7 @@ pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
     // overall prompt cap cannot cut an input.
     let inputs = look_inputs_of(ctx);
     render_inputs(&mut p, &inputs, ctx);
+    render_checks(&mut p, ctx);
     let mut authority = render_shared(&mut p, ctx, OutsideText::AsReferences);
     let cfg = ctx.doppel_cfg();
     if ctx
@@ -1108,9 +1114,6 @@ fn render_inputs(p: &mut String, inputs: &[LookInput], ctx: &ObserverContext<'_>
                 if input.unjudged {
                     when.push_str(" (earlier, not judged yet)");
                 }
-                if input.followed_by.is_some() {
-                    when.push_str(" (already followed by doppel)");
-                }
                 let _ = writeln!(p, "[{}] {when} — {}", input.id, entry_text(e));
             }
             InputKind::Landed => {
@@ -1135,10 +1138,28 @@ fn render_inputs(p: &mut String, inputs: &[LookInput], ctx: &ObserverContext<'_>
     p.push('\n');
 }
 
-/// The ops a look can use, as a table: one row each, `escalate` only when
-/// this look may hand a card on.
+/// "# Checks and their CI runs": the checks doppel follows, each with the
+/// runs a look may name for it (`verify`, [`ops_table`]). Nothing when there
+/// are none.
+fn render_checks(p: &mut String, ctx: &ObserverContext<'_>) {
+    if ctx.follows.checks.is_empty() {
+        return;
+    }
+    p.push_str("# Checks and their CI runs\n");
+    for line in ctx.follows.checks {
+        let _ = writeln!(p, "{line}");
+    }
+    p.push('\n');
+}
+
+/// The ops a look can use, as a table: one row each, how to answer for a
+/// check's CI runs only while checks are shown, `escalate` only when this
+/// look may hand a card on.
 fn ops_table(ctx: &ObserverContext<'_>) -> String {
     let mut p = format!("{}\n", block!(LOOK, "ops"));
+    if !ctx.follows.checks.is_empty() {
+        let _ = writeln!(p, "{}", block!(LOOK, "ops.verify.runs"));
+    }
     let escalate = match (ctx.may_research, ctx.may_fix) {
         (true, true) => "`research` or `fix`",
         (true, false) => "`research`",
@@ -1993,9 +2014,9 @@ mod tests {
         c.now_ms = 1000;
         c.playbook = "Check that every migration has a rollback.";
         let p = build_prompt(&c);
-        assert!(p.contains(
-            "Not confirmed yet (one or two signs):\n- [Ll1] Acts on backend reliability\n"
-        ));
+        assert!(
+            p.contains("about what work is worth doing):\n- [Ll1] Acts on backend reliability\n")
+        );
         assert!(p.contains("1 acted on, 0 turned down or left alone, 1 wrong"));
         assert!(p.contains("- [sessions] Add a webhook timeout"));
         assert!(p.contains("# DOPPEL.md"));
@@ -3197,53 +3218,34 @@ unnecessary, stop and say so instead of forcing it."
 
     // Lessons in other runs (plan 70, L6).
 
-    fn taught(id: &str, kind: &str, state: LessonState, origin: Origin, n: usize) -> Lesson {
+    /// 2026-12-02, 10:00 UTC.
+    const DEC_2: u64 = 1_796_205_600_000;
+
+    fn taught(id: &str, kind: &str, origin: Origin, n: usize) -> Lesson {
         Lesson {
             id: id.into(),
             text: format!("Lesson {id}"),
             kind: kind.into(),
-            state,
             origin,
-            delivery_only: origin == Origin::DeveloperClick,
+            updated_at_ms: DEC_2,
             evidence: (0..n as u64).map(crate::doppel::Cited::Prompt).collect(),
             ..Lesson::default()
         }
     }
 
     #[test]
-    fn look_prompt_groups_lessons_by_origin_and_hides_contradicted() {
+    fn look_prompt_shows_lessons_with_their_counts_grouped_by_origin() {
+        assert_eq!(
+            crate::usage::time::local_day_label(i64::try_from(DEC_2).unwrap(), 0),
+            "2026-12-02"
+        );
         let ledger = Ledger {
             lessons: vec![
-                taught(
-                    "c1",
-                    "values",
-                    LessonState::Candidate,
-                    Origin::DeveloperClick,
-                    1,
-                ),
-                taught(
-                    "h1",
-                    "habit",
-                    LessonState::Confirmed,
-                    Origin::DeveloperTyped,
-                    3,
-                ),
-                taught(
-                    "v1",
-                    "values",
-                    LessonState::Confirmed,
-                    Origin::DeveloperClick,
-                    4,
-                ),
-                taught(
-                    "x1",
-                    "habit",
-                    LessonState::Contradicted,
-                    Origin::DeveloperTyped,
-                    5,
-                ),
+                taught("c1", "values", Origin::DeveloperClick, 1),
+                taught("h1", "habit", Origin::DeveloperTyped, 3),
+                taught("v1", "values", Origin::DeveloperClick, 4),
                 // Nobody can vouch for it.
-                taught("u1", "habit", LessonState::Confirmed, Origin::Unknown, 6),
+                taught("u1", "habit", Origin::Unknown, 6),
             ],
             ..Ledger::default()
         };
@@ -3252,25 +3254,19 @@ unnecessary, stop and say so instead of forcing it."
             section,
             "\n# What you have learned about this developer\n\
              How they want work done (from their own words):\n\
-             - [Lh1] Lesson h1\n\
+             - [Lh1] Lesson h1 (said 3 times, last on 2026-12-02)\n\
              What is worth interrupting them for (from how they handled your reports; it says \
              nothing\nabout what work is worth doing):\n\
-             - [Lv1] Lesson v1\n\
-             Not confirmed yet (one or two signs):\n\
-             - [Lc1] Lesson c1\n"
+             - [Lv1] Lesson v1 (seen 4 times, last on 2026-12-02)\n\
+             - [Lc1] Lesson c1 (seen once, last on 2026-12-02)\n"
         );
         let p = build_prompt(&ctx(&ledger, &[], &[]));
         assert!(p.contains(&section));
-        assert!(!p.contains("Lesson x1") && !p.contains("Lesson u1"));
+        assert!(!p.contains("Lesson u1"));
+        assert!(!p.contains("Not confirmed yet"));
         // Nothing that may be shown: the look says there is none.
         let none = Ledger {
-            lessons: vec![taught(
-                "x1",
-                "habit",
-                LessonState::Contradicted,
-                Origin::DeveloperTyped,
-                5,
-            )],
+            lessons: vec![taught("u1", "habit", Origin::Unknown, 5)],
             ..Ledger::default()
         };
         assert!(lessons_section(&none).is_empty());
@@ -3279,23 +3275,13 @@ unnecessary, stop and say so instead of forcing it."
     #[test]
     fn at_most_ten_lessons_are_shown() {
         let mut lessons: Vec<Lesson> = (0..14)
-            .map(|i| {
-                taught(
-                    &format!("c{i:02}"),
-                    "habit",
-                    LessonState::Candidate,
-                    Origin::DeveloperTyped,
-                    i,
-                )
-            })
+            .map(|i| taught(&format!("c{i:02}"), "habit", Origin::DeveloperTyped, i))
             .collect();
-        lessons.push(taught(
-            "k1",
-            "habit",
-            LessonState::Confirmed,
-            Origin::DeveloperTyped,
-            0,
-        ));
+        // As borne out as c04, but more recent: shown before it.
+        lessons.push(Lesson {
+            updated_at_ms: DEC_2 + 1,
+            ..taught("k1", "habit", Origin::DeveloperTyped, 4)
+        });
         let ledger = Ledger {
             lessons,
             ..Ledger::default()
@@ -3305,9 +3291,9 @@ unnecessary, stop and say so instead of forcing it."
             section.matches("- [L").count(),
             crate::doppel::learning::LESSONS_SHOWN
         );
-        // Confirmed first, then the candidates that rest on most.
-        assert!(section.contains("- [Lk1]"));
+        // Those that rest on most first, then the most recent.
         assert!(section.contains("- [Lc13]") && section.contains("- [Lc05]"));
+        assert!(section.contains("- [Lk1]"));
         assert!(!section.contains("- [Lc04]") && !section.contains("- [Lc00]"));
     }
 
@@ -3320,52 +3306,24 @@ unnecessary, stop and say so instead of forcing it."
         };
         let ledger = Ledger {
             lessons: vec![
-                taught(
-                    "h1",
-                    "habit",
-                    LessonState::Confirmed,
-                    Origin::DeveloperTyped,
-                    3,
-                ),
-                taught(
-                    "h2",
-                    "habit",
-                    LessonState::Candidate,
-                    Origin::DeveloperTyped,
-                    1,
-                ),
+                taught("h1", "habit", Origin::DeveloperTyped, 3),
+                Lesson {
+                    updated_at_ms: 0,
+                    ..taught("h2", "habit", Origin::DeveloperTyped, 1)
+                },
                 // From clicks: only about how to tell them.
-                taught(
-                    "v1",
-                    "values",
-                    LessonState::Confirmed,
-                    Origin::DeveloperClick,
-                    4,
-                ),
-                taught(
-                    "h3",
-                    "habit",
-                    LessonState::Confirmed,
-                    Origin::DeveloperClick,
-                    4,
-                ),
-                taught(
-                    "x1",
-                    "habit",
-                    LessonState::Contradicted,
-                    Origin::DeveloperTyped,
-                    5,
-                ),
-                taught("k1", "habit", LessonState::Confirmed, Origin::Unknown, 1),
+                taught("v1", "values", Origin::DeveloperClick, 4),
+                taught("h3", "habit", Origin::DeveloperClick, 4),
+                taught("k1", "habit", Origin::Unknown, 1),
             ],
             ..Ledger::default()
         };
         let p = build_fix_prompt(&item, &ledger);
         let section = "\nHow this developer wants work done here (from their own words; follow \
-                       these unless the task\nsays otherwise):\n- [Lh1] Lesson h1\n- [Lh2] Lesson \
-                       h2\n";
+                       these unless the task\nsays otherwise):\n- [Lh1] Lesson h1 (said 3 times, \
+                       last on 2026-12-02)\n- [Lh2] Lesson h2 (said once)\n";
         assert!(p.contains(section), "{p}");
-        for hidden in ["Lesson v1", "Lesson h3", "Lesson x1", "Lesson k1"] {
+        for hidden in ["Lesson v1", "Lesson h3", "Lesson k1"] {
             assert!(!p.contains(hidden), "{hidden}");
         }
         // Before how every brief ends.

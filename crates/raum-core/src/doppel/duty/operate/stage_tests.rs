@@ -5,8 +5,10 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::doppel::duty::work::{Material, StepJob};
 use crate::doppel::knowledge::{FAILING_AFTER, TargetOrigin};
 use crate::doppel::model::{DoppelOp, DoppelOps, Ledger};
+use crate::doppel::origin::Origin;
 use crate::doppel::understanding::checks::{
     CheckAnswer, CheckKind, answer_checks, open_check_question, wanted_checks,
 };
@@ -543,6 +545,15 @@ fn the_explain_prompt_names_its_part_and_what_is_not_watched() {
     // Nothing to say: the section is left out.
     let plain = job_without_place();
     assert!(!plain.contains("# Where it runs"));
+}
+
+fn job(this_run: &str, m: &LogMaterial) -> StepJob {
+    let duty = Duty {
+        kind: DutyKind::Operate,
+        ..Duty::default()
+    };
+    crate::doppel::duty::work::job(&duty, this_run, &Material::Logs(Box::new(m.clone())), 0)
+        .unwrap()
 }
 
 fn job_without_place() -> String {

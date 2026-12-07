@@ -10,8 +10,8 @@
 //! The record is stored in the `duties` table ([`DoppelStore::open_duty`],
 //! [`DoppelStore::update_duty`], [`DoppelStore::duties`]); this module holds
 //! the types and the pure rules: subjects and ids, the revision of a
-//! worktree, check keys, when a duty tells the developer, and the spending
-//! gate for paid steps. [`engine`] steps the live duties once a beat;
+//! worktree, when a duty tells the developer, and the budget a paid step's
+//! gate reads. [`engine`] steps the live duties once a beat;
 //! [`condition`] keeps the standing failures (gap 1); [`verify`], [`fix`]
 //! and [`decision`] are the per-kind steps. [`work`] holds what the five
 //! kinds beyond them share (an issue, a hard dependency update, a tidy
@@ -80,8 +80,6 @@ const BACKOFF_FIRST_MS: u64 = 30 * MINUTE_MS;
 const BACKOFF_MAX_MS: u64 = 6 * HOUR_MS;
 /// Paid attempts after which a duty step is no longer started.
 const MAX_ATTEMPTS: u32 = 3;
-/// Longest check key.
-const MAX_CHECK_KEY: usize = 60;
 
 /// What kind of thing is owed. Later packages add kinds as variants plus a
 /// step of their own; a row of a kind this build does not know loads as
@@ -110,8 +108,8 @@ pub enum DutyKind {
     Evolve,
     /// An error a log the developer allowed keeps showing.
     Operate,
-    /// A reviewed commit of doppel's that waits for the developer's click
-    /// before raum pushes it (plan 70): free, settled only by their answer.
+    /// A committed fix of doppel's that waits for the developer's click
+    /// before raum pushes it: free, settled only by their answer.
     Publish,
     /// Written by a newer raum. Also the default, which the store refuses
     /// to open: every duty names its kind.
@@ -303,30 +301,32 @@ impl Revision {
     }
 }
 
-/// What a duty is tied to. Which fields a kind uses is said on each.
+/// What a duty is tied to: what code reads to settle it. Which fields a
+/// kind uses is said on each; a work kind keeps its own state in `detail`.
+/// A row written before a field was removed still loads (the field is
+/// ignored).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Anchor {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// The path whose revision is read.
+    /// Verify, publish: the path whose revision is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+    /// Verify, publish, fix: the revision the work was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+    /// Fix: the pull request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
+    /// Fix: the merge commit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_sha: Option<String>,
-    /// Fix: the reports that must be gone. Condition: its key.
+    /// Fix: the reports that must be gone. Condition: its key. Maintain:
+    /// the update's pull request and alert.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<String>,
     /// Verify: the one check, as the session named it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
-    /// Verify: [`check_key`] of `check`, part of the subject.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check_key: Option<String>,
     /// Fix: where a deployment is owed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub environments: Vec<String>,
@@ -365,10 +365,9 @@ pub struct Duty {
     /// change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,
-    /// With `run_cap` 0: this duty may not spend at all.
-    pub cost_cap_micros: u64,
+    /// What its paid steps cost, in millionths of a dollar.
     pub spent_micros: u64,
-    /// Paid runs allowed; binds where a harness reports no price.
+    /// Paid runs allowed (`work::RUNS_PER_DUTY`); 0: it may not spend.
     pub run_cap: u32,
     pub runs: u32,
     pub created_at_ms: u64,
@@ -444,6 +443,18 @@ impl Duty {
             | DutyKind::Operate => work::settle_refusal(self).unwrap_or(NOT_OFFERED),
             DutyKind::Verify | DutyKind::Fix | DutyKind::Decision => NOT_OFFERED,
         }
+    }
+
+    /// The kind's own state, read from `detail`: the default when there is
+    /// none or it does not read.
+    #[must_use]
+    pub fn detail_as<T: serde::de::DeserializeOwned + Default>(&self) -> T {
+        serde_json::from_value(self.detail.clone()).unwrap_or_default()
+    }
+
+    /// Write the kind's own state into `detail`, its one home.
+    pub fn set_detail<T: Serialize>(&mut self, detail: &T) {
+        self.detail = serde_json::to_value(detail).unwrap_or(serde_json::Value::Null);
     }
 
     /// The link to show with it: the newest evidence that has one.
@@ -538,7 +549,6 @@ pub struct NewDuty {
     pub item_id: Option<String>,
     pub origin: Origin,
     pub due_ms: Option<u64>,
-    pub cost_cap_micros: u64,
     pub run_cap: u32,
     pub detail: serde_json::Value,
     /// When it started, if before now (a condition: when its fact was
@@ -549,6 +559,11 @@ pub struct NewDuty {
 }
 
 impl NewDuty {
+    /// Write the kind's own state into `detail` ([`Duty::set_detail`]).
+    pub fn set_detail<T: Serialize>(&mut self, detail: &T) {
+        self.detail = serde_json::to_value(detail).unwrap_or(serde_json::Value::Null);
+    }
+
     /// The record as first written, before the store gives it an id.
     pub(crate) fn into_duty(self, id: String, now_ms: u64) -> Duty {
         let closed = !self.state.is_live();
@@ -561,7 +576,6 @@ impl NewDuty {
             due_ms: self.due_ms,
             evidence: self.evidence,
             result: self.result,
-            cost_cap_micros: self.cost_cap_micros,
             run_cap: self.run_cap,
             created_at_ms: self.created_at_ms.unwrap_or(now_ms),
             updated_at_ms: now_ms,
@@ -613,6 +627,19 @@ pub struct Tell {
     pub text: String,
     /// It is about to miss its date: the one case that interrupts.
     pub urgent: bool,
+}
+
+impl Tell {
+    /// `text` about `duty`, not urgent.
+    #[must_use]
+    pub fn of(duty: &Duty, text: impl Into<String>) -> Self {
+        Self {
+            duty_id: duty.id.clone(),
+            item_id: duty.item_id.clone(),
+            text: text.into(),
+            urgent: false,
+        }
+    }
 }
 
 /// A duty for the frontend (the chat, the project picture, the briefing).
@@ -695,15 +722,15 @@ pub fn duty_id(kind: DutyKind, subject: &str, now_ms: u64) -> String {
 }
 
 /// One obligation per check, worktree and revision:
-/// `verify:<worktree>@<head>[+dirty]#<check key>`, or `@unknown` outside
-/// git.
+/// `verify:<worktree>@<head>[+dirty]#<check>`, or `@unknown` outside git;
+/// `check` as the session said it (`verify::VerifyClaim::key`).
 #[must_use]
-pub fn verify_subject(worktree: &str, revision: Option<&Revision>, check_key: &str) -> String {
+pub fn verify_subject(worktree: &str, revision: Option<&Revision>, check: &str) -> String {
     let at = revision.map_or_else(
         || "unknown".to_string(),
         |r| format!("{}{}", r.head, if r.dirty { "+dirty" } else { "" }),
     );
-    format!("verify:{worktree}@{at}#{check_key}")
+    format!("verify:{worktree}@{at}#{check}")
 }
 
 /// A fix is owed once per dispatch.
@@ -769,40 +796,6 @@ pub fn parse_revision(porcelain_v2: &str) -> Option<Revision> {
     })
 }
 
-/// One key for one check however a session words it: lowercase, letters,
-/// digits and `:._/-` kept, any other mark a space, spaces collapsed, a
-/// leading "the" and a trailing "tests", "suite" or "checks" dropped while
-/// other words remain, at most 60 characters. "The E2E tests" and "e2e" are
-/// one key; a command ("cargo test") stays as it is. A wording it does not
-/// join leaves two keys, so a receipt for one never settles the other.
-#[must_use]
-pub fn check_key(note: &str) -> String {
-    let cleaned: String = note
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, ':' | '.' | '_' | '/' | '-') {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let mut words: Vec<&str> = cleaned.split_whitespace().collect();
-    if words.len() > 1 && words[0] == "the" {
-        words.remove(0);
-    }
-    if words.len() > 1 && matches!(words[words.len() - 1], "tests" | "suite" | "checks") {
-        words.pop();
-    }
-    let key = words.join(" ");
-    key.chars()
-        .take(MAX_CHECK_KEY)
-        .collect::<String>()
-        .trim_end()
-        .to_string()
-}
-
 // ---- telling the developer ---------------------------------------------
 
 /// The message a change of a duty owes the developer, if any: when it
@@ -845,121 +838,15 @@ pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
 
 // ---- spending ------------------------------------------------------------
 
-/// How badly a paid step needs to run now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaceNeed {
-    /// Runs on anything but a spent budget.
-    Urgent,
-    /// Runs while the pace allows routine work.
-    Routine,
-    /// Runs only with plenty of the budget left.
-    Optional,
-}
-
-/// A step that costs model time. `estimate_micros`: `None` when the harness
-/// reports no price; it is gated like a priced one, never taken as free.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Paid {
-    pub estimate_micros: Option<u64>,
-    pub need: PaceNeed,
-}
-
-/// The day's budget as the gate sees it.
+/// The budget as the gate of a paid step sees it: everything doppel starts
+/// on its own waits while the day's budget is spent
+/// (`DoppelService::budget_spent`) or the pace does not allow it
+/// (`DoppelService::pace`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     /// `DoppelService::budget_spent`.
     pub spent: bool,
     pub pace: Pace,
-    /// When enough of today's spending ages out to run again
-    /// ([`budget_frees_at`]); `None` when unknown.
-    pub frees_at_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpendGate {
-    Go,
-    /// Not now: try again at `retry_at_ms` (unknown: the next poll).
-    Defer {
-        retry_at_ms: Option<u64>,
-        why: String,
-    },
-    /// Never for this duty.
-    Refuse {
-        why: String,
-    },
-}
-
-/// Whether a step of `duty` may start. Only a step marked not paid
-/// (`paid == None`, `git` and `gh`) is free: it goes whatever the budget. A
-/// paid step is refused when the duty may not spend at all (no caps), would
-/// pass its money cap, has used its runs, or was tried three times; an
-/// unpriced step needs a run cap, because a money cap cannot bound it. It
-/// is deferred while the budget is spent or the pace does not allow its
-/// need.
-#[must_use]
-pub fn spend_gate(duty: &Duty, paid: Option<Paid>, budget: Budget) -> SpendGate {
-    let Some(paid) = paid else {
-        return SpendGate::Go;
-    };
-    let refuse = |why: &str| SpendGate::Refuse {
-        why: why.to_string(),
-    };
-    if duty.cost_cap_micros == 0 && duty.run_cap == 0 {
-        return refuse("This may not spend.");
-    }
-    if duty.cost_cap_micros > 0
-        && let Some(estimate) = paid.estimate_micros
-        && duty.spent_micros.saturating_add(estimate) > duty.cost_cap_micros
-    {
-        return refuse("Over what this may cost.");
-    }
-    if duty.cost_cap_micros > 0 && duty.spent_micros >= duty.cost_cap_micros {
-        return refuse("Over what this may cost.");
-    }
-    if duty.run_cap > 0 && duty.runs >= duty.run_cap {
-        return refuse("Over what this may cost.");
-    }
-    if paid.estimate_micros.is_none() && duty.run_cap == 0 {
-        return refuse("doppel cannot tell what this would cost.");
-    }
-    if duty.attempts >= MAX_ATTEMPTS {
-        return refuse("Tried three times.");
-    }
-    if budget.spent || !work::pace_allows(paid.need, budget.pace) {
-        return SpendGate::Defer {
-            retry_at_ms: budget.frees_at_ms,
-            why: work::BUDGET_WAIT.to_string(),
-        };
-    }
-    SpendGate::Go
-}
-
-/// When a spent dollar budget frees up again: today's spends (`(at_ms,
-/// micros)`, the last 24 hours) are dropped oldest first until the rest is
-/// under `budget_micros`; the last one dropped ages out 24 hours after it
-/// was spent. `None` with no budget or when it is not spent.
-#[must_use]
-pub fn budget_frees_at(spends: &[(u64, u64)], budget_micros: u64, now_ms: u64) -> Option<u64> {
-    if budget_micros == 0 {
-        return None;
-    }
-    let mut today: Vec<(u64, u64)> = spends
-        .iter()
-        .copied()
-        .filter(|(at, _)| at.saturating_add(DAY_MS) > now_ms)
-        .collect();
-    today.sort_unstable();
-    let mut total: u64 = today.iter().map(|(_, m)| m).sum();
-    if total < budget_micros {
-        return None;
-    }
-    for (at, micros) in today {
-        total -= micros;
-        if total < budget_micros {
-            return Some(at + DAY_MS);
-        }
-    }
-    None
 }
 
 /// How long a step that could not see its result waits before the next

@@ -14,7 +14,7 @@ use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::evolve::{
     self, ACTION_EXPLORE, EvolveDetail, EvolveInput, EvolveRun, ExploreMaterial,
 };
-use raum_core::doppel::duty::work::Material;
+use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Duty, Opened};
 use raum_core::doppel::{
     DutyFilter, DutyKind, JournalEntry, JournalKind, Ledger, Pace, WATCH_IDEAS,
@@ -54,7 +54,7 @@ pub(super) fn sync(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, pace: Pa
     if muted(&ledger, cfg) {
         for duty in live {
             let _ = store.update_duty(slug, &duty.id, now, |d| {
-                evolve::drop_muted(d);
+                work::drop_muted(d);
                 true
             });
         }
@@ -82,7 +82,7 @@ pub(super) fn sync(svc: &DoppelService, slug: &str, cfg: &DoppelConfig, pace: Pa
         match evolve::stale(duty, focus, eligible, cfg.ideas_days, now) {
             Some(why) => {
                 let _ = store.update_duty(slug, &duty.id, now, |d| {
-                    evolve::replaced(d, why);
+                    work::drop(d, why);
                     true
                 });
             }

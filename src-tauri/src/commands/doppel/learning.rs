@@ -137,7 +137,9 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
     let cited: Vec<Cited> = ledger
         .lessons
         .iter()
-        .flat_map(|l| l.evidence.iter().chain(&l.against).copied())
+        .flat_map(|l| &l.evidence)
+        .chain(ledger.unlearned.iter().flat_map(|u| &u.because))
+        .copied()
         .collect();
     let times: HashMap<Cited, u64> = cited_views(svc.store(), slug, &cited)
         .into_iter()
@@ -155,6 +157,8 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
     let entry = learning::weekly_entry(&ledger, since, &|c| times.get(&c).copied(), &day);
     svc.mutate(slug, |ledger, _| {
         ledger.last_weekly_ms = now;
+        // Said now.
+        ledger.unlearned.retain(|u| u.at_ms > now);
         true
     });
     let Some(entry) = entry else {

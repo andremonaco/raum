@@ -5,13 +5,13 @@
 //! first) and start **at most one** thing that nothing new asked for.
 //!
 //! A look goes through its gates here: the cap on looks started this way
-//! (`select::elective_cap`), the pace, the project's look gap and share of
-//! the budget, no session working there, and no other such look in flight
+//! (`select::elective_cap`), the pace, the project's look gap and daily cap
+//! of looks, no session working there, and no other such look in flight
 //! anywhere. A duty's model step (plan 60) comes back with its duty id
 //! untouched and goes through its own gate (`duties::work::check_step`:
-//! the same budget, the kind's caps); at most one step runs across the
-//! app. A step that must wait says until when on its duty, and the walk
-//! goes on to the next entry.
+//! the same budget, three tries, the duty's runs); at most one step runs
+//! across the app. A step that must wait is tried again in an hour, and the
+//! walk goes on to the next entry.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ use raum_core::doppel::select::{
     self, LookCheck, ProjectRanking, SelectInput, elective_cap, look_allowed, pick_order,
 };
 use raum_core::doppel::situation::Action;
-use raum_core::doppel::{Ledger, Pace, Rung, Selection, budget_share};
+use raum_core::doppel::{Ledger, Pace, Rung, Selection, project_share};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info};
 
@@ -113,7 +113,7 @@ struct ProjectGate {
     backing_off: bool,
     budget_spent: bool,
     pace: Pace,
-    /// Its looks in the last 24 hours, and its share of the daily runs.
+    /// Its looks in the last 24 hours, and its daily cap of them.
     looks_today: usize,
     share: u32,
     /// Looks the picker started in the last 24 hours across all projects,
@@ -213,7 +213,7 @@ pub(super) fn understood_only(ranked: Vec<Selection>, ready: bool) -> Vec<Select
 }
 
 /// What one pick chose, and the projects where a duty step that must wait
-/// said until when on its duty.
+/// wrote when it is tried again.
 #[derive(Debug, Default)]
 pub(super) struct Picked {
     pub chosen: Option<(String, Selection)>,
@@ -228,6 +228,7 @@ pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> 
     if projects.is_empty() {
         return Picked::default();
     }
+    let project_count = projects.len();
     let ledgers: Vec<(String, DoppelConfig, Ledger)> = projects
         .into_iter()
         .map(|(slug, _, cfg)| {
@@ -275,7 +276,6 @@ pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> 
         .and_then(|store| store.read_sessions().ok())
         .map(|s| s.sessions)
         .unwrap_or_default();
-    let weights = svc.weights(state, now);
     // Read once per project, and only for projects the walk reaches.
     let gates: RefCell<HashMap<String, ProjectGate>> = RefCell::new(HashMap::new());
     let gate_of = |slug: &str| -> Option<ProjectGate> {
@@ -303,7 +303,7 @@ pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> 
             budget_spent: svc.budget_spent(state, cfg),
             pace: svc.pace(state, cfg, observer),
             looks_today: runs_today(ledger, false),
-            share: budget_share(cfg.daily_run_cap, ledger.budget_weight(now), &weights, 3),
+            share: project_share(cfg.daily_run_cap, project_count),
             elective_24h,
             cap: elective_cap(cfg.daily_run_cap),
             session_working: working,
@@ -330,17 +330,11 @@ pub(super) fn pick_in(svc: &DoppelService, state: &AppHandleState, now: u64) -> 
                 budget: Budget {
                     spent: gate.budget_spent,
                     pace: gate.pace,
-                    frees_at_ms: if gate.budget_spent {
-                        svc.budget_frees_at(state, cfg)
-                    } else {
-                        None
-                    },
                 },
-                backing_off: gate.backing_off,
                 session_working: gate.session_working,
                 look_running: gate.running,
                 look_runs_today: u32::try_from(gate.looks_today).unwrap_or(u32::MAX),
-                look_share: gate.share,
+                look_cap: gate.share,
             };
             match check_step(svc, slug, ledger, cfg, duty_id, &project, now) {
                 StepCheck::Go => true,

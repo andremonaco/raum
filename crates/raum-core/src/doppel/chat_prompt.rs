@@ -27,19 +27,17 @@ use crate::usage::time::{MS_PER_DAY, local_day_label};
 
 /// The ops a message's ingest may return: the changes code knows how to
 /// make, and `question` for everything that wants words.
-pub const INGEST_OPS: [&str; 13] = [
+pub const INGEST_OPS: [&str; 11] = [
     "instruction",
     "unrule",
     "task",
     "ask",
     "verdict",
     "focus",
-    "unfocus",
     "promise",
     "relied_on",
     "note",
     "wrong",
-    "leave_out",
     "question",
 ];
 /// The ops a chat answer may return.
@@ -99,9 +97,6 @@ pub struct IngestInput<'a> {
     /// What doppel noted about how the project works: entry id, line
     /// ([`offered_entries`]). Empty under `scope == All`.
     pub entries: &'a [(String, String)],
-    /// The open check question's items not left out: key, label
-    /// ([`open_checks`]). Empty under `scope == All`.
-    pub checks: &'a [(String, String)],
 }
 
 /// "Friday, 2026-12-04": today, local, as the ingest run reads it so it can
@@ -229,17 +224,6 @@ pub fn offered_entries(u: &Understanding, message: &str) -> Vec<(String, String)
         .collect()
 }
 
-/// The open check question's items a message may leave out: key, label.
-#[must_use]
-pub fn open_checks(u: &Understanding) -> Vec<(String, String)> {
-    u.question
-        .iter()
-        .flat_map(|q| &q.items)
-        .filter(|i| !i.left_out)
-        .map(|i| (i.key.clone(), i.label.clone()))
-        .collect()
-}
-
 /// The project-model sections of the ingest prompt (project scope only).
 fn render_model_sections(i: &IngestInput<'_>, p: &mut String) {
     if !i.entries.is_empty() {
@@ -247,12 +231,6 @@ fn render_model_sections(i: &IngestInput<'_>, p: &mut String) {
     }
     for (id, line) in i.entries {
         let _ = writeln!(p, "- [{id}] {line}");
-    }
-    if !i.checks.is_empty() {
-        p.push_str("\n# The checks doppel is asking to run (the question is still open)\n");
-        for (key, label) in i.checks {
-            let _ = writeln!(p, "- [{key}] {}", one_line(label, 200));
-        }
     }
     p.push_str("\n# Where a note can go\n");
     for slot in SLOTS {

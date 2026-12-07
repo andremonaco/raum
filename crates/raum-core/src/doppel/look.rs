@@ -50,9 +50,6 @@ pub struct LookInput {
     pub fact_key: Option<String>,
     /// Watch reports: the watch that reported it.
     pub watch: Option<String>,
-    /// The live duty that already follows this entry. Plan 60's
-    /// `duty::work::followed_by` sets it; until then it is always `None`.
-    pub followed_by: Option<String>,
     /// A finished agent turn: `verify` may report on it.
     pub finished_turn: bool,
     /// A finished turn an earlier look read but never judged
@@ -70,7 +67,6 @@ impl LookInput {
             item_id: None,
             fact_key: e.key.clone().filter(|_| fact),
             watch: fact.then(|| e.session.clone()),
-            followed_by: None,
             finished_turn: e.kind == JournalKind::Completed,
             unjudged,
         }
@@ -84,7 +80,6 @@ impl LookInput {
             item_id: Some(item_id.to_string()),
             fact_key: None,
             watch: None,
-            followed_by: None,
             finished_turn: false,
             unjudged: false,
         }
@@ -266,10 +261,7 @@ pub fn disposition(ops: &DoppelOps, input: &LookInput) -> Option<Disposition> {
         InputKind::Landed if targets(ops, "reopen", input) => Some(Disposition::NotDone),
         InputKind::Landed => None,
         InputKind::Journal if added_for(ops, input) => Some(Disposition::NewCard),
-        InputKind::Journal
-            if input.followed_by.is_some()
-                || (input.finished_turn && targets(ops, "verify", input)) =>
-        {
+        InputKind::Journal if input.finished_turn && targets(ops, "verify", input) => {
             Some(Disposition::Followed)
         }
         InputKind::Journal => None,
@@ -277,14 +269,13 @@ pub fn disposition(ops: &DoppelOps, input: &LookInput) -> Option<Disposition> {
 }
 
 /// The finished turns `ops` follows on the strength of its `verify` ops
-/// alone (no live duty follows them, no card was added for them). Such a
-/// turn counts as judged only once one of its claims is applied; until then
-/// it is kept unjudged and shown to the next look again.
+/// alone (no card was added for them). Such a turn counts as judged only
+/// once one of its claims is applied; until then it is kept unjudged and
+/// shown to the next look again.
 #[must_use]
 pub fn followed_on_a_claim(inputs: &[LookInput], ops: &DoppelOps) -> Vec<u64> {
     inputs
         .iter()
-        .filter(|i| i.followed_by.is_none())
         .filter(|i| disposition(ops, i) == Some(Disposition::Followed))
         .filter_map(|i| i.seq)
         .collect()

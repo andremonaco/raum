@@ -222,17 +222,12 @@ async fn an_error_after_a_release_is_followed_until_the_logs_stop_showing_it() {
         budget: Budget {
             spent: true,
             pace: Pace::Spent,
-            frees_at_ms: Some(now + 4 * HOUR),
         },
-        estimate_micros: None,
         paused: false,
         muted: false,
-        backing_off: false,
         session_working: false,
-        kind_runs_today: 0,
-        oldest_kind_run_ms: None,
         look_runs_today: 0,
-        look_share: 10,
+        look_cap: 10,
         strong_runs_today: 0,
         strong_cap: 2,
         research_auto: false,
@@ -336,8 +331,7 @@ async fn samples_never_enter_the_thread() {
     assert!(job.tool_less);
     assert!(job.prompt.contains("cannot read 'id' of undefined"));
     assert!(!job.prompt.contains("bob@example.com"), "redacted");
-    let answer =
-        json!({ "what": "The user lookup fails for new accounts.", "where": null, "kind": "bug" });
+    let answer = json!({ "decision": "bug", "summary": "The user lookup fails for new accounts.", "places": [] });
     for tell in work::apply_answer(&mut after, &answer, &material, at(1, 10, 5)).unwrap() {
         svc.post_tell(SLUG, &tell);
     }

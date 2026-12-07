@@ -17,7 +17,6 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use super::engine::{CiRun, Deployed, Look, Reads, Seen};
-use super::verify::includes;
 use super::{
     Actor, Anchor, DEPLOY_WAIT_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, GIVE_UP_MS,
     NewDuty, Opened, Step, fix_subject,
@@ -462,7 +461,7 @@ fn main_ci_step(duty: &Duty, seen: &Seen) -> Step {
         // that includes it decides; a cancelled or skipped run is no result.
         for run in runs
             .iter()
-            .filter(|r| &r.workflow == workflow && includes(seen, sha, &r.head_sha))
+            .filter(|r| &r.workflow == workflow && seen.includes(sha, &r.head_sha))
             .filter(|r| r.status == "completed")
         {
             match run.conclusion.as_str() {
@@ -598,7 +597,7 @@ fn deploy_step(duty: &Duty, seen: &Seen) -> Step {
         let newest = deployed
             .iter()
             .find(|x| &x.environment == environment)
-            .filter(|x| includes(seen, sha, &x.sha));
+            .filter(|x| seen.includes(sha, &x.sha));
         match newest {
             Some(x) if x.state == "success" => reached.push(x),
             Some(x) if matches!(x.state.as_str(), "failure" | "error") => {

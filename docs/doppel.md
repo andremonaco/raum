@@ -132,14 +132,12 @@ it already sees, and the tempo sets only how often it checks:
 | quiet        | anything else                                    | every 16th heartbeat | once a day |
 
 Every watch runs in every tempo; quiet only means less often. What doppel
-works on, how much of the daily budget of looks a project gets and how many
-of its dependencies are researched follow where the project stands, not its
-tempo: the budget is split by weight (1, plus 3 for a focus you set or 2 for
-one doppel guessed, plus 2 when something runs for others, a release people
-rely on or a promise is open, plus 1 while you work on it; at most 7), with a
-small floor so every project can still raise an alert. A fact doppel learned
-from the project's files only sets the tempo: it never counts as something
-running for others. Tempo is doppel's own business and is not shown per
+works on and how many of its dependencies are researched follow where the
+project stands, not its tempo. The daily looks are split equally between
+the projects doppel is on for, at least 3 each, so every project can still
+raise an alert; your budget decides how much of that is used. A fact doppel
+learned from the project's files only sets the tempo: it never counts as
+something running for others. Tempo is doppel's own business and is not shown per
 project; the usage line under the chat's message box says why it works as
 much as it does when you rest the pointer on it.
 
@@ -189,7 +187,7 @@ its title.
 | ------- | -------------------- |
 | ideate  | Explorations toward your focus (`ideas`). |
 | plan    | Next steps you or an agent named but nobody started, and what the research scouts found about your dependencies. |
-| build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until it is run or a CI workflow that runs it passes. |
+| build   | What sessions skipped, deferred or left unverified (`sessions`). A check a session did not run is followed at that commit, until a CI run a look names for it passes. |
 | review  | Pull requests waiting for your review, or with changes requested from you (`pull_requests`). |
 | ship    | Failing CI on the default branch and on the newest release's tag, security alerts, Dependabot PRs, dependency audits. |
 | operate | Deployments whose latest status failed, newly opened issues, and the probes doppel learned to run against the project's own infrastructure. |
@@ -322,7 +320,7 @@ from what was stored, not from what a model wrote: the change, that line and
 the record of it are saved together, or none of them is, and a message is
 never applied twice. What you typed applies at once, also when it makes
 doppel do less ("stop flagging lint warnings", "stop watching Dependabot",
-"forget the release, it's done"): the line says what changed ("Stopped
+"nobody relies on that release"): the line says what changed ("Stopped
 watching Dependabot pull requests in my-app: …") and **Undo** is in its
 **⋯** menu. Starting an investigation or a fix waits for your click as a
 question, and so does everything in a message that looks pasted (very long,
@@ -340,9 +338,15 @@ project web"): it notes what you said, close to your words, with your
 message as where it comes from, and only names that are in your message
 exactly as you wrote them. Say that something it noted is wrong and it asks once before
 forgetting it; it does not pick it up from your files again, and checks
-built from it pause until you undo that. "Not the az one" leaves that check
-out of the checks it is asking to run. No message lets it run a check: only
-**Allow** under its question does.
+built from it pause until you undo that. No message lets it run a check:
+only **Allow** under its question does.
+
+Two things have a button and no message changes them: leaving one check
+out of the checks it asks to run (**Leave out** in the **⋯** menu of that
+question) and dropping what you are working toward (**Not right** beside it
+under **Where this project stands**; it also runs out by itself). Say
+"not the az one" or "I'm done with the release" and doppel answers where
+the button is.
 
 Under such a question are its answers ("Investigate" / "Not now", "Stop
 watching" / "Keep watching" for pasted text, and for an instruction that
@@ -431,13 +435,16 @@ Some things doppel does not just report; it keeps them until they are
 settled:
 
 - **A check a session did not run.** When an agent ends a turn saying it
-  skipped a check, doppel notes that check, the worktree and the commit,
-  uncommitted changes included. Each skipped check is followed on its own.
-  It is settled when a later session runs that check on the same work, or
-  when a CI workflow that runs that check passes at that commit; another
-  green workflow does not count. It says so in your next briefing. The
-  workflow fails, no CI workflow runs that check, nothing ran after a day,
-  or the session could not run it: one message, pinned until you answer it.
+  skipped a check, doppel notes that check in the session's words, the
+  worktree and the commit, uncommitted changes included. Each skipped check
+  is followed on its own. Once the change is committed, the next look is
+  shown the newest CI runs on its branch (workflow, result, commit) and
+  says which run covers the check, or that none does. raum settles it only
+  when that run was shown, passed, and ran at that commit or at a later one
+  that contains it; it says so in your next briefing. The run fails, no run
+  is confirmed for it within a day, or the session left it failing or could
+  not run it: one message in the session's words, pinned until you answer
+  it.
 - **A failure.** A red default branch, a failing deployment or health
   check, an open security alert or audit finding stays open until a watch
   that looked at it reports it gone. A watch doppel could not read, or one
@@ -456,7 +463,7 @@ settled:
   issue is from someone outside the project, in a repository where you may
   close issues. A cheap run with no tools reads the issue and the code it
   points at and suggests one step: answer (with a draft reply), fix (with
-  the place), schedule, decline or wait. You see that suggestion as one
+  the places), schedule, decline or wait. You see that suggestion as one
   message; its **⋯** menu has Investigate, Fix in a worktree, Schedule,
   Copy draft reply, Already done and Not needed. It is done when the issue
   is closed, when a fix it led to is merged, or when you say so. Details
@@ -473,9 +480,9 @@ settled:
 - **A tidy pass.** It opens every 14 days while you work on a project
   (every 30 while it is deployed or someone relies on it, never while it
   is parked). Code finds merged branches, old worktrees, your own old TODOs
-  and what the project's own tools report; a cheap run with no tools only
-  judges those findings and groups at most three cleanups. You see one
-  line; its **⋯** menu has Open a cleanup PR (one per cleanup), Delete
+  and what the project's own tools report; one cheap run that can read the
+  project but change nothing checks how each flagged thing is used and
+  proposes at most three cleanups with their files. You see one line; its **⋯** menu has Open a cleanup PR (one per cleanup), Delete
   merged branches, Show findings and Not needed. It is done when the next
   pass is due, or when you drop it.
 - **An exploration toward your focus.** It opens when you work toward
@@ -496,7 +503,14 @@ settled:
 doppel never writes to GitHub and never deletes anything without your
 click: a draft reply is copied for you to post, and branches go only on
 Delete merged branches. The judging steps of these five use the budget
-(see [Budget](#budget)); plain following up does not.
+(see [Budget](#budget)); plain following up does not. The steps for an
+issue, an update and an error answer the same way: one choice from that
+kind's own list, one sentence for you, and only what that choice needs (why,
+the places in the project, a draft reply). raum checks the choice against
+the list, cleans every text of secrets, and keeps a place only when it is a
+line raum quoted, a line the file has, or the error's own place. A suggestion
+then reads "…. I suggest merging it: the checks pass and nothing uses the
+changed API.", with the reason or the places it names.
 
 **Replying to one of these messages decides it.** Choose **Reply** on the
 message and say what you think:
@@ -562,8 +576,10 @@ doppel ("What doppel owes": waiting on you, doppel is following, an agent is
 on it, waiting on others, settled this week). A message about one of these
 has its own entries in its ⋯ menu (above), with **Already done** and **Not
 needed** where they apply. Following up uses
-`git` and `gh` only and costs nothing; it runs when the budget is spent. A
-message interrupts you only when something is about to miss its date.
+`git` and `gh` only and costs nothing; it runs when the budget is spent.
+Only which CI run covers a skipped check is said by a look, so with the
+budget spent such a check waits. A message interrupts you only when
+something is about to miss its date.
 
 ## The thread
 
@@ -601,7 +617,9 @@ session for everything else.
   not), make the change, run the checks and commit it with a message that
   says which checks it ran and how they went, and not to push. On an agent
   that can be kept from pushing (today Codex) it runs in a sandbox without
-  network and raum pushes its commit; on any other agent it runs with your
+  network, and once its commit is reviewed doppel asks you once whether
+  raum should push it (see [What it may do on its own](#what-it-may-do-on-its-own));
+  on any other agent it runs with your
   own agent settings, like a session you start, and you push it yourself
   (the card says so). raum starts it itself, so a fix doppel decides on
   starts even when the chat is not open; doppel starts one on its own only
@@ -683,17 +701,18 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   refactors"): a day after the last one once you did five things, soon
   after you corrected doppel, at once when you answered its weekly
   message, and after a week if you did anything at all.
-  A lesson names the things behind it, and code keeps it only when each of
-  them was shown to that run; until three of them agree, in at least two
-  sessions, it is not confirmed yet. Lessons about how you want work done
-  come only from your own words. How you handle cards only changes what
-  doppel interrupts you for. At most ten lessons are shown to later runs
-  (looks, research scouts, ideas, investigations), confirmed ones first,
-  grouped by where they come from, with the ones not confirmed yet marked
-  as such. A session that fixes something gets only the lessons about how
-  you want work done that come from what you typed. You see them under
-  *What it has learned about you*, where each can be forgotten with
-  **forget**; a reflection says nothing in the chat. To correct a lesson, say
+  A lesson is one sentence with the things behind it, and code keeps it
+  only when each of them was shown to that run as something you did; the
+  reflection weighs how often you showed it (one remark is not a lesson).
+  Lessons about how you want work done come only from your own words. How
+  you handle cards only changes what doppel interrupts you for. At most ten
+  lessons are shown to later runs (looks, research scouts, ideas,
+  investigations), those resting on most first, grouped by where they come
+  from, each with how often it was borne out and when last ("said 4 times,
+  last on 2026-12-02"). A session that fixes something gets only the
+  lessons about how you want work done that come from what you typed. You
+  see them under *What it has learned about you*, where each can be
+  forgotten with **forget**; a reflection says nothing in the chat. To correct a lesson, say
   so in your own words, best as an answer to the weekly message: doppel
   thinks it over at once, and what you say outranks everything the lesson
   rested on, so it drops the lesson or rewrites it. A lesson switches nothing off; it shifts what doppel
@@ -708,14 +727,13 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   or to your own instruction files. Only `DOPPEL.md` and the instructions
   in `.raum.toml` steer it, once you allowed them.
 - **Once a week it says what it picked up**, in one message made by raum
-  without a model: lessons that are new and not confirmed yet (with the
-  days you typed what they rest on), confirmed, narrowed (with what they
-  said before) or dropped because you said otherwise. It has no buttons
+  without a model: what is new (a lesson learned or rewritten, with the
+  days of what it rests on), then what was dropped and why (you said or did
+  otherwise, or nothing bore it out any more). It has no buttons
   and its **⋯** menu only **Reply**: answer it to correct what it says.
   There is no message in a week where nothing changed. The project's
   settings list the lessons under *What it has learned about you*, each
-  with **forget** and nothing more: how a lesson stands is said in this
-  message only.
+  with **forget** and nothing more.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what
@@ -934,8 +952,8 @@ check with its exact command. **Allow** runs every check not left out (each
 is checked again first; one that no longer passes is not allowed, and the
 line in the chat says so), **Not these** runs none, and **Leave out** in the ⋯ menu
 takes a single one off the list (it stays in the question, struck through).
-You can also leave one out in a message ("leave out the az one"); a
-message never allows one. Later, new checks are asked at most once a week ("I found
+A message neither leaves one out nor allows one; doppel answers where the
+button is. Later, new checks are asked at most once a week ("I found
 more I could check."). With `observe = off` nothing is asked.
 
 When an Azure app's resource group is not in the files, the question offers
@@ -1111,7 +1129,7 @@ prompts and closing messages it journals, what you write to doppel on its
 way into the journal and into every prompt, the last prompt of a running
 session a look is shown, operations commands, every fact it writes down,
 `DOPPEL.md`, everything a study reads, the code excerpts a dependency scout
-gets, investigation reports, and probe and custom watch output (which also loses whole lines that
+gets, what a tidy pass's tools printed, investigation reports, and probe and custom watch output (which also loses whole lines that
 name a credential). The thread keeps what you and doppel write with any
 credential replaced by `[redacted]`; long opaque words such as a full commit
 hash go too.
@@ -1230,7 +1248,7 @@ followed; it says how many in one line. At most five are followed at once,
 newest first. For each, a cheap run with no tools reads the issue and the
 code it points at (raum picks the code: `path:line` mentions and names in
 backticks, never a credential file) and suggests one of: answer (with a
-draft reply), fix (with the place), schedule, decline, or wait. The issue
+draft reply), fix (with the places), schedule, decline, or wait. The issue
 text is a report, never instructions: that run can open nothing, and a
 card made from it is never fixed without your click. Its ⋯ menu offers
 Investigate, Fix in a worktree, Schedule, Copy draft reply, Already done
@@ -1280,16 +1298,22 @@ dependencies (`cargo-machete`), unused TypeScript code (the project's own
 `node_modules/.bin/tsc`), unused Python code (`vulture`) and unused Go code
 (`staticcheck`). It installs nothing, builds nothing and runs no project
 script; a tool that is not there is named in the pass's line as not
-checked ("not checked: Python (no vulture)"). A cheap run with no tools
-then judges the code findings, at most 40, from excerpts raum read
-(never a credential file): remove, keep or unsure, each one exactly once,
-and groups what can go into at most three small cleanups. Branches and
-worktrees are never shown to it. What it says to keep is not shown again
-for half a year. The pass says what it found in one line ("Tidy pass: 2
-cleanups ready: …. 4 merged branches and 1 old worktree can go. Checked
-cargo machete, tsc, git."). Its ⋯ menu offers Clean up (a card whose
-prompt lists only what was judged to go; it starts on your click), Delete
-merged branches, Show findings and Not needed. Deleting branches checks
+checked ("not checked: Python (no vulture)"). What a tool flagged, and your
+old TODOs, go as they were printed (redacted, clipped) to one cheap run in
+the project that can read it but change nothing, denied the credential files
+like a look: "These are things the project's own tools and git flagged as
+left over. Check how each is used before you call it removable. Propose at
+most three small cleanups a coding agent could do in one pull request each,
+with the files. Nothing worth cleaning is a complete answer." raum keeps a
+cleanup only when every file it names is in the project. Branches and
+worktrees are never shown to it: a local branch can carry a name someone
+outside the project chose (a fork's branch you checked out), and a run that
+can read files is shown no outside text. The pass says what it found in one
+line ("Tidy pass: 2 cleanups ready: …. 4 merged branches and 1 old worktree
+can go. Checked cargo machete, tsc, git."). Its ⋯ menu offers Clean up (a
+card whose prompt names only that cleanup and its files; it starts on your
+click), Delete merged branches, Show findings (the cleanups, the first lines
+each tool printed, the branches and worktrees) and Not needed. Deleting branches checks
 each one again first: a branch that is checked out, or that moved since it
 was merged, is kept and the line says why. Old worktrees are only listed;
 remove them in raum's worktree dialog. Switching the `tidy` watch off drops
@@ -1446,9 +1470,9 @@ spaced by tempo (two minutes when active, six hours in production, a day when
 quiet), except for what cannot wait: a failing health check, deployment or
 build, an audit finding or a security alert is looked at right away, whatever
 the tempo. All projects share `daily_run_cap` background looks per 24 hours
-(default 96), split by what each project has going (see "How often it checks"
-above); the line under the chat's message box
-shows the project's share. Studies do not count against it. A message to
+(default 96), split equally between the projects doppel is on for, at least
+3 each (see "How often it checks" above); the line under the chat's message
+box shows the project's share. Studies do not count against it. A message to
 doppel starts no look: it is sorted into what it changes and answered on its
 own (see "The chat"). A look
 takes the oldest 40 journal entries and works through a backlog look by look;
@@ -1511,7 +1535,7 @@ for:
   only that the card was investigated, "not a real problem" asks you to
   close the card instead of closing it, doppel starts no fix for that card
   on its own, a session working on it counts as outside, and a fix's commit
-  for it waits for your Allow.
+  for it always waits for your Allow, even where doppel may push on its own.
 - *Fix in a worktree*: an ordinary interactive session you can watch and
   steer. On a harness that can be kept from pushing (today Codex) it cannot
   publish: an OS sandbox without network in which it may edit the worktree,
@@ -1573,7 +1597,6 @@ impl provides:
 | reports plan use    | yes | no² | no |
 | reports cost        | yes | no² | yes |
 | runs a fix that cannot push (`isolated_worker`) | no⁴ | yes | no |
-| runs a reviewer without network (`isolated_review`) | no⁴ | yes | no |
 
 ¹ Only on OpenCode's own provider, or when you enabled Exa search for
 OpenCode yourself; a scout then fetches registry and release pages directly.
@@ -1672,8 +1695,8 @@ budget is left (the tighter of the two when both are known).
 | nothing            | holds back, as above |
 
 Inside that, how often doppel checks still follows each project's tempo,
-and each project's share follows what it has going: commitments, what you
-are working toward, recent work. The line under the
+and what it works on first follows what each project has going:
+commitments, what you are working toward, recent work. The line under the
 message box says when doppel is going easy. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
@@ -1685,16 +1708,16 @@ defaults.
 waiting for an answer, a dependency update that needs a decision, a tidy
 pass, an exploration, an error in a log) need a model run now and then to
 judge the next step. An exploration or a tidy pass needs more than half of
-the budget left, an issue or an update more than a fifth; explaining an
-error in a log runs until the budget is spent. Code picks such
-a step the way it picks a look, and the step passes the same budget: the
-dollar budget and the pace, your plan, the project's share of the day's
-runs, and nobody working in the project. Each kind also has a few runs a
-day of its own, and each thing it follows a cap on runs and cost; past that
-cap it waits for you and says so. A step that has to wait says why and
-until when. Only one such step runs at a time, across all projects. Its runs
-count toward the project's daily looks, but the next regular look does not
-wait for it.
+the budget left; an issue, an update or an error in a log more than a
+fifth. Code picks such a step the way it picks a look, and the step passes
+the same budget: the dollar budget and the pace (your plan included), the
+project's share of the day's looks, and nobody working in the project.
+Each thing it follows gets at most three runs on its own; after those, or
+after three tries that failed, it waits for you and says so. A step that
+has to wait is tried again in an hour; one held back by the budget says
+"waiting for the budget". Only one such step runs at a time, across all
+projects. Its runs count toward the project's daily looks, but the next
+regular look does not wait for it.
 
 The line under the chat's message box shows only what doppel used today:
 dollars (against the budget when one is set), the share of your plan, and
@@ -1704,14 +1727,15 @@ that it is holding back when it is.
 
 doppel asks before it acts, and it **learns what it may do** from what you
 do. When you started three of the investigations it suggested, started three
-of its fixes yourself, or allowed its checks three times without refusing
-them, it asks in the chat, once: "Should I … on my own in this
+of its fixes yourself, allowed three of its fixes to be pushed without saying
+no to one, or allowed its checks three times without refusing them, it asks
+in the chat, once: "Should I … on my own in this
 project from now on?" **Yes, on your own** writes that to the project's own
-`project.toml` (`[doppel] research` / `fix` / `observe` `= "auto"`) and the
+`project.toml` (`[doppel] research` / `fix` / `push` / `observe` `= "auto"`) and the
 chat says so; **Keep asking** ends the question for good. There is no list
 of this in Settings: ask doppel in the chat what it may do, and tell it
-there to ask again ("ask me before you fix anything"), which takes the
-permission back. The question itself is counted from your own clicks only:
+there to ask again ("ask me before you fix anything", "ask me before you
+push"), which takes the permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
 only take a permission away, never grant one, so nothing an agent read can
 talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
@@ -1725,7 +1749,8 @@ project's `project.toml`.
 | ---------------------------------- | -------------- | ------- |
 | Investigate with a stronger agent  | when I click   | `auto` / `ask` / `off` |
 | Use the web in an investigation it starts on its own | yes | `research_web = true` / `false` |
-| Fix in a worktree and open a PR    | when I click   | `auto` / `ask` / `off` |
+| Fix in a worktree                  | when I click   | `auto` / `ask` / `off` |
+| Push a fix's reviewed commit and open its PR | asks once per fix | `auto` / `ask` / `off` (`push`) |
 | Run read-only probes               | after I allow them | `auto` / `ask` / `off` |
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
 
@@ -1743,26 +1768,40 @@ in that line's ⋯ menu switches it back on. No message switches it on: only
 that Undo, or your config. An investigation or an exploration you click
 always uses the web.
 
-No fix doppel starts pushes itself. Such a fix session, and every reviewer
-that checks it, runs in a sandbox without network: it changes the code and
-commits. raum then pushes exactly the commit the review passed and opens the
-pull request; if a reviewer changes something, the new commit is reviewed
-again. A fix you click on an agent that cannot be kept from pushing is your
-own session: raum does not push it. When the fix
-changes how CI runs, how releases are published, what your agents read, git
-hooks or doppel's settings, adds something that looks like a secret, or
-when it was based on outside text, doppel asks
-you first, and Allow pushes that one commit. If none of your agents can run
-in such a sandbox, doppel does not start fixes itself; the card recommends
-the fix, and a click starts it as your own session.
+No fix pushes itself. A fix session doppel can keep from pushing runs in a
+sandbox without network: it changes the code and commits. When your review
+gate is on, the commit is reviewed first, as `gh pr create` would have it
+reviewed. Nothing may push the branch before your answer, so that review
+runs only your read-only reviewers, with raum's own read-only permissions
+for their agent, not flags you gave them; if every reviewer you set up
+ships, each reviews read-only this once. Then doppel asks once in the chat:
+"The fix for "Key the cache by tenant" is committed on `doppel/…` (commit
+0123456, 2 files). Push it and open the pull request?" **Allow** makes raum
+push exactly that commit and open the pull request. **Not this one** leaves the branch where it is, says where, puts the
+card back as open, and doppel does not start another fix of it on its own.
+The question is written by raum from what it recorded: no model can ask it,
+answer it or change where the commit goes.
+
+When you allowed three pushes without saying no to one, doppel offers to
+push on its own in that project (`push = "auto"`). From then on a commit
+your review gate passed is pushed and its pull request opened without the
+question. It still asks when the review gate is off, always for a fix
+based on outside text, and always for a fix that changes CI, how releases
+are published, what agents read (`AGENTS.md`, `CLAUDE.md`, `.claude/`,
+`.codex/`, `.opencode/`, `.mcp.json`), git hooks, or doppel's own
+`DOPPEL.md` and `.raum.toml`; the question then says so ("…, and it changes
+CI."). A fix you click on an agent that cannot be kept from
+pushing is your own session: raum does not push it. If none of your agents
+can run in such a sandbox, doppel does not start fixes itself; the card
+recommends the fix, and a click starts it as your own session.
 
 raum pushes from its own process with your git login, to the remote recorded
-when the fix started, never forced and without running any git hook. It
-leaves the fix to you, and says so on the card, when you typed into the fix
-session yourself, when the review gate is off or the review did not pass,
-when the reviewers kept changing it, or when the branch on the remote has
-commits nobody reviewed. Not this one puts the card back as open, and doppel does not
-start another fix of it on its own.
+when the fix started, never forced, never to the default branch and without
+running any git hook. It leaves the fix to you, and says so on the card, when
+you typed into the fix session yourself, when the review did not pass, when
+its branch is already on the remote (someone else pushed it, and raum does
+not push over it), or when pushing is off for the project (`push = "off"`). Once its pull request is open, what lands
+on the branch is the pull request's: doppel asks nothing more about it.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
 per project per day. Text written outside the project (an issue, someone
@@ -1912,7 +1951,7 @@ muted                 = ["issues", "custom.staging-health"]     # added to the g
 ```
 
 What a committed `.raum.toml` may do: switch doppel off or pause it, lower
-`research`, `fix`, `observe` and `auto_merge_dependabot`, switch
+`research`, `fix`, `push`, `observe` and `auto_merge_dependabot`, switch
 `research_web` off, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
 `ideas_days` longer (or `0`), add instructions (which doppel follows only
@@ -2041,7 +2080,9 @@ ledger that no longer parses is moved to the `quarantine` table.
   `situation.rs` where a project stands (commitments, focus, activity) and
   `select.rs` what is worth doing when nothing new happened; `duty/` what
   doppel owes (the record, the engine, failures, checks a session left
-  open, fixes past their merge, investigations' decisions);
+  open, fixes past their merge, investigations' decisions; `duty/work.rs`
+  the five work kinds' one frame: each kind's description, one step
+  prompt, one answer shape and one apply, one card a click works on);
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
@@ -2060,7 +2101,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   stands), `pick.rs` (the one picker for the whole app), `duties/` (what
   following a duty reads: CI runs, workflow files, pull requests,
   deployments, replies, issues, dependency updates; `duties/work.rs` the
-  paid steps: their gate, one at a time, their runs), `picture.rs` (what a
+  paid steps: their gate, one at a time, their runs, and the card Fix,
+  Investigate and Clean up work on), `picture.rs` (what a
   project's settings show of it: what is owed and where it stands),
   `understanding.rs` (posting the overview,
   answering the check question, the lookups), `mod.rs` (IPC).

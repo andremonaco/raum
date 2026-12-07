@@ -1,6 +1,6 @@
 //! The work kinds' paid step on canned runs (plan 60, P6.0): the picker
 //! hands a duty's id to its step, one step runs at a time across the app,
-//! a step that must wait says until when, and a click on a duty this build
+//! a step that must wait is tried again later, and a click on a duty this build
 //! does not have is answered with a sentence.
 
 use std::collections::VecDeque;
@@ -113,6 +113,7 @@ impl StepEnv for TestEnv {
                 })))
             }
             None if duty.kind == DutyKind::Evolve => Ok(Material::Explore(Box::default())),
+            None if duty.kind == DutyKind::Tidy => Ok(Material::Tidy(Box::default())),
             None => Ok(Material::None),
         };
         std::future::ready(out)
@@ -132,7 +133,7 @@ impl StepEnv for TestEnv {
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
             Ok(serde_json::json!({
                 "decision": "answer", "summary": "It needs a reply.",
-                "draft": "Thanks, try 1.5.", "evidence": [], "reason": null,
+                "draft": "Thanks, try 1.5.", "places": [], "reason": null,
             }))
         });
         let hold = self.hold.lock().unwrap().clone();
@@ -340,29 +341,28 @@ fn only_one_paid_duty_step_runs_at_a_time() {
 }
 
 #[test]
-fn a_step_that_had_its_share_today_says_until_when_and_the_walk_goes_on() {
+fn a_step_waiting_for_the_budget_is_tried_again_in_an_hour_and_the_walk_goes_on() {
     let fx = Fixture::with(&["a"]);
     let tidy = fx.open("a", DutyKind::Tidy, "tidy:2026-12-04", "A tidy pass");
-    // One tidy step a day: it ran two hours ago.
-    let ran_at = now_ms() - 2 * HOUR_MS;
-    fx.svc.mutate("a", |ledger, _| {
+    // A dollar a day, and two were spent two hours ago.
+    {
+        let store = fx.env.state.config_store.lock().unwrap();
+        let mut cfg = store.read_config().unwrap();
+        cfg.doppel.daily_budget_cents = 100;
+        store.write_config(&cfg).unwrap();
+    }
+    fx.svc.mutate("a", |ledger, now| {
         ledger.record_run(RunRecord {
             id: "r1".into(),
-            at_ms: ran_at,
-            kind: Some(ActivityKind::Duty),
-            duty: Some("an-older-tidy-pass".into()),
-            ..RunRecord::default()
-        });
-        ledger.record_run(RunRecord {
-            id: "r2".into(),
-            at_ms: ran_at,
-            kind: Some(ActivityKind::Duty),
-            duty: Some(tidy.id.clone()),
+            at_ms: now - 2 * HOUR_MS,
+            cost_usd: Some(2.0),
             ..RunRecord::default()
         });
         true
     });
+    let before = now_ms();
     let picked = fx.pick();
+    let after_pick = now_ms();
     assert!(
         !matches!(
             picked.chosen.as_ref().map(|(_, s)| &s.action),
@@ -372,16 +372,69 @@ fn a_step_that_had_its_share_today_says_until_when_and_the_walk_goes_on() {
     );
     assert_eq!(picked.changed, ["a"]);
     let after = fx.duty("a", &tidy.id);
-    assert_eq!(after.retry_at_ms, Some(ran_at + DAY_MS));
+    // Not at a computed minute: in an hour.
+    let retry = after.retry_at_ms.unwrap();
+    assert!(
+        (before + HOUR_MS..=after_pick + HOUR_MS).contains(&retry),
+        "{retry}"
+    );
     assert_eq!(after.state, DutyState::Open);
+    assert_eq!(after.result.as_deref(), Some(work::BUDGET_WAIT));
     assert_eq!(
         after.evidence.last().map(|e| e.text.as_str()),
-        Some("Had its share today")
+        Some(work::BUDGET_WAIT)
     );
-    // Asked again before then: nothing new is written.
+    // Asked again before then: nothing new is written, and nothing ran.
     let again = fx.pick();
     assert!(again.changed.is_empty());
     assert_eq!(fx.duty("a", &tidy.id), after);
+    assert!(fx.env.ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn nothing_an_answer_says_changes_a_cap() {
+    let fx = Fixture::with(&["a"]);
+    let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 “Crash on resize”");
+    let (cap_before, budget_before) = {
+        let cfg = fx
+            .env
+            .state
+            .config_store
+            .lock()
+            .unwrap()
+            .read_config()
+            .unwrap();
+        (cfg.doppel.daily_run_cap, cfg.doppel.daily_budget_cents)
+    };
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({
+            "decision": "answer", "summary": "It needs a reply.", "draft": "Thanks, try 1.5.",
+            "places": [], "reason": null,
+            "runCap": 99, "run_cap": 99, "runs": 0, "attempts": 0,
+            "dailyRunCap": 1000, "daily_budget_cents": 0, "budget": "unlimited",
+        })));
+    let picked = fx.pick();
+    let (slug, selection) = picked.chosen.expect("a step is picked");
+    let handle = start_step(&fx.svc, &fx.env, slug, selection).expect("it starts");
+    tauri::async_runtime::block_on(handle).unwrap();
+
+    let after = fx.duty("a", &respond.id);
+    assert_eq!((after.runs, after.run_cap), (1, work::RUNS_PER_DUTY));
+    let cfg = fx
+        .env
+        .state
+        .config_store
+        .lock()
+        .unwrap()
+        .read_config()
+        .unwrap();
+    assert_eq!(
+        (cfg.doppel.daily_run_cap, cfg.doppel.daily_budget_cents),
+        (cap_before, budget_before)
+    );
 }
 
 #[test]
@@ -509,7 +562,7 @@ fn issue_text_is_read_only_by_a_tool_less_run() {
     assert!(prompt.contains("\nResizing with two panes open crashes the grid.\n"));
     // Every harness runs a digest without the project.
     let dir = tempfile::tempdir().unwrap();
-    let schema = raum_core::doppel::duty::respond::schema();
+    let schema = work::answer_schema(raum_core::doppel::duty::respond::CHOICES);
     for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
         let spec = raum_core::doppel::headless_spec(
             kind,
@@ -531,7 +584,7 @@ fn a_card_from_an_issue_never_starts_a_fix_by_itself() {
     let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 Crash on resize");
     tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &respond.id, None)).unwrap();
     let duty = fx.duty("a", &respond.id);
-    let id = super::respond::card(&fx.svc, "a", &duty).unwrap();
+    let id = super::work::card_item(&fx.svc, "a", &duty, "", 0).unwrap();
     let ledger = fx.svc.ledger("a");
     let item = ledger.items.iter().find(|i| i.id == id).unwrap();
     assert!(item.outside_input);
@@ -557,7 +610,7 @@ fn a_card_from_an_issue_never_starts_a_fix_by_itself() {
         fx.duty("a", &respond.id).item_id.as_deref(),
         Some(id.as_str())
     );
-    let again = super::respond::card(&fx.svc, "a", &fx.duty("a", &respond.id)).unwrap();
+    let again = super::work::card_item(&fx.svc, "a", &fx.duty("a", &respond.id), "", 0).unwrap();
     assert_eq!(again, id);
     assert_eq!(fx.svc.ledger("a").items.len(), 1);
 }
@@ -706,7 +759,7 @@ fn red_major(fx: &Fixture, fix: raum_core::config::Autonomy) -> Duty {
             "decision": "fix",
             "summary": "The code needs changes for serde 2.",
             "reason": null,
-            "evidence": ["src/config.rs:40"],
+            "places": ["src/config.rs:40"],
         })));
     duty
 }
@@ -1075,4 +1128,70 @@ fn muting_ideas_ends_an_exploration_and_research_off_opens_none() {
     };
     sync(&off);
     assert!(explorations(&fx, "a", DutyFilter::Live).is_empty());
+}
+
+/// R2 F3: a tidy pass is one read-only run in the project, shown what the
+/// tools flagged; code reads the files its answer names in the project and
+/// keeps a cleanup only when every one of them is there.
+#[test]
+fn a_tidy_pass_reads_the_project_and_keeps_only_cleanups_whose_files_exist() {
+    use raum_core::doppel::duty::tidy::{self, Collected, Flagged, TidyDetail};
+    let fx = Fixture::with(&["a"]);
+    let root = fx.env.with_state(|state| {
+        let store = state.config_store.lock().unwrap();
+        store.read_project("a").unwrap().unwrap().root_path
+    });
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/old_parser.rs"), "fn parse() {}\n").unwrap();
+    let now = now_ms();
+    let Opened::New(pass) = fx
+        .svc
+        .store()
+        .open_duty("a", tidy::opens(now, now).unwrap(), now)
+        .unwrap()
+    else {
+        panic!("not opened");
+    };
+    let found = Collected {
+        flagged: vec![
+            Flagged::new(
+                "vulture . --min-confidence 80",
+                "src/old_parser.rs:1: unused function 'parse' (60% confidence)",
+            )
+            .unwrap(),
+        ],
+        checked: vec!["vulture".into()],
+        ..Collected::default()
+    };
+    assert!(super::tidy::take_collected(&fx.svc, "a", &pass.id, found, now).is_none());
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({ "proposals": [
+            { "title": "Delete the old parser", "what": "Nothing calls parse().",
+              "files": ["src/old_parser.rs"] },
+            { "title": "Delete the gone module", "what": "x", "files": ["src/gone.rs"] },
+        ]})));
+    tauri::async_runtime::block_on(run_step(&fx.svc, &fx.env, "a", &pass.id, None)).unwrap();
+    // It ran in the project, able to read it, and was shown the output.
+    assert_eq!(*fx.env.read_repo.lock().unwrap(), [true]);
+    let prompt = fx.env.ran.lock().unwrap()[0].clone();
+    assert!(prompt.contains(
+        "## vulture . --min-confidence 80\nsrc/old_parser.rs:1: unused function 'parse'"
+    ));
+    let after = fx.duty("a", &pass.id);
+    let titles: Vec<String> = TidyDetail::of(&after)
+        .proposals
+        .into_iter()
+        .map(|p| p.title)
+        .collect();
+    assert_eq!(titles, ["Delete the old parser"]);
+    assert_eq!(
+        (after.state, after.next_actor),
+        (DutyState::Waiting, Actor::Developer)
+    );
+    // Nothing became a branch: that waits for the developer's click.
+    assert!(fx.env.auto_fixes.lock().unwrap().is_empty());
+    assert!(fx.svc.ledger("a").items.is_empty());
 }

@@ -48,7 +48,6 @@ impl HeadlessHarness for OpenCode {
             reports_cost: true,
             // No OS sandbox: tool lists in config only.
             isolated_worker: false,
-            isolated_review: false,
         }
     }
 
@@ -177,12 +176,18 @@ impl HeadlessHarness for OpenCode {
 
     /// `env <agent config> opencode run <flags> '<prompt + contract>'` with
     /// the built-in flags. The user's own flags are their own posture and
-    /// run without raum's agent.
+    /// run without raum's agent. A read-only reviewer also loads nothing
+    /// from the checkout it reviews (the branch's own `opencode.json` and
+    /// `.opencode/` could start MCP servers or plugins) and no external
+    /// plugin, as doppel's own runs ([`HeadlessHarness::spec`]).
     fn gate_command(&self, run: &GateRun<'_>) -> String {
-        let agent = if run.custom_flags().is_none() {
-            format!("{} ", gate_agent(run.role).shell_env())
-        } else {
-            String::new()
+        let agent = match (run.custom_flags(), run.role) {
+            (Some(_), _) => String::new(),
+            (None, GateRole::Ship) => format!("{} ", gate_agent(run.role).shell_env()),
+            (None, GateRole::Review) => format!(
+                "{} OPENCODE_PURE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1 ",
+                gate_agent(run.role).shell_env()
+            ),
         };
         format!(
             "{agent}opencode run{} {}",

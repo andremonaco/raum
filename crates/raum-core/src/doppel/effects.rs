@@ -34,9 +34,8 @@ mod ingest;
 mod wording;
 
 pub use apply::{
-    ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, FOCUS_CHANGED, NOTE_GONE, NOTHING_TO_UNDO,
-    QUESTION_ANSWERED, TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, slot_missing, undo,
-    writes_config,
+    ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, NOTE_GONE, NOTHING_TO_UNDO,
+    TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, slot_missing, undo, writes_config,
 };
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
@@ -152,8 +151,6 @@ pub enum Effect {
         work: Option<WorkKind>,
         due_ms: Option<u64>,
     },
-    /// They said they stopped working toward the current focus.
-    Unfocus { focus_id: String, text: String },
     /// They promised something by a date. `about` is set by code, never by
     /// the model; `commitment_id` once it is stored.
     Promise {
@@ -167,14 +164,6 @@ pub enum Effect {
         commitment_id: String,
         subject: String,
         relied_on: bool,
-    },
-    /// They took one check out of the open check question. A take-back.
-    /// `question_id` and `label` are copied by code from the open question,
-    /// never from the model.
-    LeaveOut {
-        question_id: String,
-        key: String,
-        label: String,
     },
     /// They said how the project works. `text` is their own words, cut from
     /// their message by code; `part` only on a part slot, with a name and
@@ -208,10 +197,8 @@ impl Effect {
             Self::Verdict { .. } => "verdict",
             Self::Learned { .. } => "learned",
             Self::Focus { .. } => "focus",
-            Self::Unfocus { .. } => "unfocus",
             Self::Promise { .. } => "promise",
             Self::Support { .. } => "support",
-            Self::LeaveOut { .. } => "leave_out",
             Self::Note { .. } => "note",
             Self::Wrong { .. } => "wrong",
         }
@@ -367,6 +354,7 @@ pub fn doing(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "investigating",
         Capability::Fix => "starting fixes",
+        Capability::Push => "pushing fixes",
         Capability::Observe => "running health checks",
     }
 }
