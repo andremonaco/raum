@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use super::*;
 use crate::doppel::model::Ledger;
 use crate::doppel::runtime::{KEY_ALIVE, KEY_QUIT};
-use crate::doppel::store::{DB_FILE, MIGRATIONS};
+use crate::doppel::store::{DB_FILE, MIGRATIONS, RELEASED_VERSION};
 
 const NOW: u64 = 1_796_000_000_000;
 const HOUR: u64 = 60 * 60 * 1000;
@@ -109,8 +109,8 @@ fn runtime_rows_are_not_project_data() {
 
 #[test]
 fn old_databases_load_and_gain_the_runtime_tables() {
-    // Every earlier version, the log tables' 8 among them.
-    for version in 1..MIGRATIONS.len() {
+    // Every version raum shipped.
+    for version in 1..=RELEASED_VERSION {
         let dir = tempfile::tempdir().unwrap();
         {
             let conn = raw(dir.path());

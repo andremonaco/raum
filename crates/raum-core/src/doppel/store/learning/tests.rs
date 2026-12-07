@@ -4,7 +4,7 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::doppel::duty::Actor;
-use crate::doppel::store::{DB_FILE, MIGRATIONS};
+use crate::doppel::store::{DB_FILE, MIGRATIONS, RELEASED_VERSION};
 
 const NOW: u64 = 1_796_000_000_000;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -364,7 +364,7 @@ fn a_reflection_input_lists_exactly_the_typed_prompts_of_the_last_30_days() {
 
 #[test]
 fn an_old_database_gains_the_episodes_table() {
-    for version in 1..MIGRATIONS.len() {
+    for version in 1..=RELEASED_VERSION {
         let dir = tempfile::tempdir().unwrap();
         {
             let conn = raw(dir.path());
@@ -382,7 +382,7 @@ fn an_old_database_gains_the_episodes_table() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(now, MIGRATIONS.len() as i64);
-        // Lane 2's log tables (migration 8) are there too.
+        // The log tables are there too.
         let tables: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' \

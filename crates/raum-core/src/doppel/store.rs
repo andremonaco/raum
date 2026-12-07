@@ -28,7 +28,8 @@
 //!
 //! Every row keeps the whole record as JSON in `body`; the other columns are
 //! an index over it, so a field added to a model type needs no migration.
-//! Schema changes are numbered `MIGRATIONS` tracked in `PRAGMA user_version`.
+//! Schema changes are numbered `MIGRATIONS` tracked in `PRAGMA user_version`;
+//! `PRAGMA application_id` marks the numbering (see `migrate`).
 //!
 //! Thread text is redacted before it is written ([`ThreadMessage::scrub`]).
 //! The journal keeps what the developer typed to their agents for
@@ -203,16 +204,33 @@ const MIGRATIONS: &[&str] = &[
         retired INTEGER NOT NULL DEFAULT 0
      ) WITHOUT ROWID;
      CREATE INDEX removed_projects_by_root ON removed_projects (root, removed_at_ms);",
-    // 3: reply binding, run ids, prompt authors. Existing rows are brought
-    // up to it by `upgrade_rows` (see `ROWS_UPGRADED_AT`).
-    "ALTER TABLE thread ADD COLUMN reply_to INTEGER;
-     ALTER TABLE thread ADD COLUMN reply_certainty TEXT;
-     ALTER TABLE thread ADD COLUMN run_id TEXT;
-     CREATE INDEX thread_by_run ON thread (project, run_id) WHERE run_id IS NOT NULL;
-     ALTER TABLE journal ADD COLUMN author TEXT;
-     CREATE INDEX journal_by_author ON journal (project, author, id);",
-    // 4: what each chat message changed (`commit_turn`).
-    "CREATE TABLE message_effects (
+    // 3: everything since the released schema: reply binding, run ids and
+    // prompt authors (their columns are `COLUMNS_ADDED_AT_3`), what each chat
+    // message changed (`commit_turn`), what doppel owes (`store/duties.rs`),
+    // the chat transcript's reads and its full-text index, what the
+    // developer clicked and what doppel or an agent did on its own
+    // (`store/learning.rs`), log targets' windows and signatures (counts,
+    // and per signature at most three redacted samples, never a raw line),
+    // and when doppel was not running (`store/runtime.rs`, app-wide).
+    //
+    // Every statement is `IF NOT EXISTS`: a database written while this
+    // migration was still seven (numbered 3 to 9) reaches the same schema
+    // by running it again (`migrate`).
+    //
+    // Duties: `body` holds the whole record as JSON; the other columns index
+    // it and are rewritten from it on every write. Episodes are cited by id
+    // by lessons and conventions; typed prompts are cited by journal seq,
+    // messages to doppel by thread seq.
+    //
+    // No JSON is read in the search triggers: every JSON read is behind
+    // `typeof(body) = 'text' AND json_valid(body)` inside a CASE (evaluated
+    // lazily, unlike AND in a WHERE clause), so a body that does not parse is
+    // skipped, never an error and never indexed. The rows already stored are
+    // indexed by `fill_thread_fts`.
+    "CREATE INDEX IF NOT EXISTS thread_by_run ON thread (project, run_id)
+        WHERE run_id IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS journal_by_author ON journal (project, author, id);
+     CREATE TABLE IF NOT EXISTS message_effects (
         id INTEGER PRIMARY KEY,
         project TEXT NOT NULL,
         message_seq INTEGER NOT NULL,
@@ -226,12 +244,11 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL,
         UNIQUE (project, message_seq, ord)
      );
-     CREATE INDEX message_effects_by_receipt ON message_effects (project, receipt_seq);
-     CREATE INDEX message_effects_pending ON message_effects (project) WHERE pending_write = 1;",
-    // 5: what doppel owes, one row per duty. `body` holds the whole record
-    // as JSON; the other columns index it and are rewritten from it on every
-    // write.
-    "CREATE TABLE duties (
+     CREATE INDEX IF NOT EXISTS message_effects_by_receipt
+        ON message_effects (project, receipt_seq);
+     CREATE INDEX IF NOT EXISTS message_effects_pending
+        ON message_effects (project) WHERE pending_write = 1;
+     CREATE TABLE IF NOT EXISTS duties (
         project TEXT NOT NULL,
         id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -245,26 +262,20 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL,
         PRIMARY KEY (project, id)
      ) WITHOUT ROWID;
-     CREATE INDEX duties_by_subject ON duties (project, kind, subject, created_at_ms);
-     CREATE INDEX duties_by_update ON duties (project, updated_at_ms);
-     CREATE UNIQUE INDEX duties_live ON duties (project, kind, subject)
-        WHERE state IN ('open', 'waiting', 'blocked');",
-    // 6: chat transcript. Who a message is for and how far it got, reads by
-    // role and reply, effects by kind, and the full-text index of what the
-    // developer and doppel said. No JSON is read here: every JSON read in a
-    // trigger is behind `typeof(body) = 'text' AND json_valid(body)` inside
-    // a CASE (evaluated lazily, unlike AND in a WHERE clause), so a body
-    // that does not parse is skipped, never an error and never indexed. The
-    // rows already stored are indexed by `fill_thread_fts` (`FTS_FILLED_AT`).
-    "ALTER TABLE thread ADD COLUMN scope TEXT NOT NULL DEFAULT 'project';
-     ALTER TABLE thread ADD COLUMN ingest TEXT;
-     CREATE INDEX thread_by_role ON thread (project, role, seq);
-     CREATE INDEX thread_by_reply ON thread (project, reply_to) WHERE reply_to IS NOT NULL;
-     CREATE INDEX message_effects_by_kind ON message_effects (project, kind, created_at_ms);
-     CREATE VIRTUAL TABLE thread_fts USING fts5(
+     CREATE INDEX IF NOT EXISTS duties_by_subject
+        ON duties (project, kind, subject, created_at_ms);
+     CREATE INDEX IF NOT EXISTS duties_by_update ON duties (project, updated_at_ms);
+     CREATE UNIQUE INDEX IF NOT EXISTS duties_live ON duties (project, kind, subject)
+        WHERE state IN ('open', 'waiting', 'blocked');
+     CREATE INDEX IF NOT EXISTS thread_by_role ON thread (project, role, seq);
+     CREATE INDEX IF NOT EXISTS thread_by_reply ON thread (project, reply_to)
+        WHERE reply_to IS NOT NULL;
+     CREATE INDEX IF NOT EXISTS message_effects_by_kind
+        ON message_effects (project, kind, created_at_ms);
+     CREATE VIRTUAL TABLE IF NOT EXISTS thread_fts USING fts5(
         text, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2'
      );
-     CREATE TRIGGER thread_fts_insert AFTER INSERT ON thread
+     CREATE TRIGGER IF NOT EXISTS thread_fts_insert AFTER INSERT ON thread
         WHEN new.role IN ('user', 'doppel')
          AND (CASE WHEN typeof(new.body) = 'text' AND json_valid(new.body)
                    THEN json_type(new.body, '$.text') END) = 'text'
@@ -273,10 +284,10 @@ const MIGRATIONS: &[&str] = &[
             SELECT new.id, json_extract(new.body, '$.text')
             WHERE json_extract(new.body, '$.text') <> '';
         END;
-     CREATE TRIGGER thread_fts_delete AFTER DELETE ON thread
+     CREATE TRIGGER IF NOT EXISTS thread_fts_delete AFTER DELETE ON thread
         WHEN old.role IN ('user', 'doppel')
         BEGIN DELETE FROM thread_fts WHERE rowid = old.id; END;
-     CREATE TRIGGER thread_fts_update AFTER UPDATE OF body ON thread
+     CREATE TRIGGER IF NOT EXISTS thread_fts_update AFTER UPDATE OF body ON thread
         WHEN old.role IN ('user', 'doppel') OR new.role IN ('user', 'doppel')
         BEGIN
           DELETE FROM thread_fts WHERE rowid = old.id;
@@ -287,12 +298,8 @@ const MIGRATIONS: &[&str] = &[
                         THEN json_type(new.body, '$.text') END) = 'text'
               AND (CASE WHEN typeof(new.body) = 'text' AND json_valid(new.body)
                         THEN json_extract(new.body, '$.text') END) <> '';
-        END;",
-    // 7: what the developer clicked, and what doppel or an agent did on its
-    // own (`store/learning.rs`). Kept by age. Lessons and conventions cite
-    // these rows by id; typed prompts are cited by journal seq, messages to
-    // doppel by thread seq.
-    "CREATE TABLE episodes (
+        END;
+     CREATE TABLE IF NOT EXISTS episodes (
         id INTEGER PRIMARY KEY,
         project TEXT NOT NULL,
         at_ms INTEGER NOT NULL,
@@ -302,11 +309,9 @@ const MIGRATIONS: &[&str] = &[
         subject TEXT,
         body TEXT NOT NULL
      );
-     CREATE INDEX episodes_by_project ON episodes (project, at_ms);
-     CREATE INDEX episodes_by_subject ON episodes (project, subject);",
-    // 8: log targets' windows and signatures (plan 60 §3.5): counts, and
-    // per signature at most three redacted samples, never a raw line.
-    "CREATE TABLE log_windows (
+     CREATE INDEX IF NOT EXISTS episodes_by_project ON episodes (project, at_ms);
+     CREATE INDEX IF NOT EXISTS episodes_by_subject ON episodes (project, subject);
+     CREATE TABLE IF NOT EXISTS log_windows (
         project TEXT NOT NULL,
         target TEXT NOT NULL,
         start_ms INTEGER NOT NULL,
@@ -316,7 +321,7 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL,
         PRIMARY KEY (project, target, start_ms)
      ) WITHOUT ROWID;
-     CREATE TABLE log_signatures (
+     CREATE TABLE IF NOT EXISTS log_signatures (
         project TEXT NOT NULL,
         target TEXT NOT NULL,
         id TEXT NOT NULL,
@@ -324,31 +329,48 @@ const MIGRATIONS: &[&str] = &[
         last_seen_ms INTEGER NOT NULL,
         body TEXT NOT NULL,
         PRIMARY KEY (project, target, id)
-     ) WITHOUT ROWID;",
-    // 9: when doppel was not running, and what was cut off when it
-    // stopped (`store/runtime.rs`). App-wide, not per project.
-    "CREATE TABLE runtime_state (
+     ) WITHOUT ROWID;
+     CREATE TABLE IF NOT EXISTS runtime_state (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
      ) WITHOUT ROWID;
-     CREATE TABLE runtime_gaps (
+     CREATE TABLE IF NOT EXISTS runtime_gaps (
         id INTEGER PRIMARY KEY,
         from_ms INTEGER NOT NULL,
         to_ms INTEGER NOT NULL,
         clean INTEGER NOT NULL,
         body TEXT NOT NULL
      );
-     CREATE INDEX runtime_gaps_by_end ON runtime_gaps (to_ms);",
+     CREATE INDEX IF NOT EXISTS runtime_gaps_by_end ON runtime_gaps (to_ms);",
 ];
 
-/// The migration after which the rows already stored are upgraded once, in
-/// the same transaction: thread text redacted.
-const ROWS_UPGRADED_AT: usize = 3;
+/// The schema raum shipped: migrations 1 and 2. A database above it without
+/// [`SCHEMA_MARK`] was written while migration 3 was still seven, numbered 3
+/// to 9; `migrate` runs migration 3 on it again.
+const RELEASED_VERSION: usize = 2;
 
-/// The migration after which the developer's and doppel's stored messages
-/// are indexed for search once, in the same transaction
+/// Migration 3, after which the rows already stored are upgraded once in the
+/// same transaction: thread text redacted ([`upgrade_rows`]), then the
+/// developer's and doppel's messages indexed for search
 /// ([`fill_thread_fts`]).
-const FTS_FILLED_AT: usize = 6;
+const UPGRADE_AT: usize = 3;
+
+/// The columns migration 3 adds to tables raum shipped, as `(table, column,
+/// type)`. SQLite has no `ADD COLUMN IF NOT EXISTS`, so each is added only
+/// where it is missing.
+const COLUMNS_ADDED_AT_3: &[(&str, &str, &str)] = &[
+    ("thread", "reply_to", "INTEGER"),
+    ("thread", "reply_certainty", "TEXT"),
+    ("thread", "run_id", "TEXT"),
+    ("thread", "scope", "TEXT NOT NULL DEFAULT 'project'"),
+    ("thread", "ingest", "TEXT"),
+    ("journal", "author", "TEXT"),
+];
+
+/// `PRAGMA application_id` of a database migrated to 3 or later by this
+/// numbering, so one written under the old numbering, with the same
+/// `user_version`, is told apart.
+const SCHEMA_MARK: i32 = 0x646f_7070;
 
 /// Cheap to clone; clones share one connection.
 #[derive(Debug, Clone)]
@@ -1674,9 +1696,20 @@ fn open_db(path: &Path) -> Result<Connection, DbError> {
 fn migrate(conn: &mut Connection) -> Result<(), DbError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let Ok(applied) = usize::try_from(version) else {
+    let mark: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let Ok(mut applied) = usize::try_from(version) else {
         return Err(DbError::Unusable(format!("schema version {version}")));
     };
+    if applied > RELEASED_VERSION && mark != SCHEMA_MARK {
+        // Written while migration 3 was still seven, numbered 3 to 9 (a
+        // development build): run migration 3 again. It creates only what
+        // is missing and keeps every row.
+        info!(
+            version,
+            "doppel: database from a development build; bringing it to migration 3"
+        );
+        applied = RELEASED_VERSION;
+    }
     if applied > MIGRATIONS.len() {
         // Written by a newer raum. Migrations only add, so the tables this
         // version knows are still there.
@@ -1688,6 +1721,16 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
         return Ok(());
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(applied) {
+        // An error in the row upgrade is an ordinary one: the transaction
+        // rolls back, the database stays at its old version and the next
+        // open retries.
+        let index_missing = if i + 1 == UPGRADE_AT {
+            add_missing_columns(&tx)?;
+            upgrade_rows(&tx)?;
+            !table_exists(&tx, "thread_fts")?
+        } else {
+            false
+        };
         tx.execute_batch(sql).map_err(|e| {
             // A plain SQL error here means the tables are not what this
             // schema version expects (`table ... already exists`).
@@ -1697,23 +1740,42 @@ fn migrate(conn: &mut Connection) -> Result<(), DbError> {
                 e.into()
             }
         })?;
-        // An error here is an ordinary one: the transaction rolls back, the
-        // database stays at its old version and the next open retries.
-        if i + 1 == ROWS_UPGRADED_AT {
-            upgrade_rows(&tx)?;
-        }
-        if i + 1 == FTS_FILLED_AT {
+        if index_missing {
             fill_thread_fts(&tx)?;
         }
     }
     if applied < MIGRATIONS.len() {
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+        tx.pragma_update(None, "application_id", SCHEMA_MARK)?;
     }
     tx.commit()?;
     Ok(())
 }
 
-/// Bring rows written before migration [`ROWS_UPGRADED_AT`] up to it: thread
+/// Add each of [`COLUMNS_ADDED_AT_3`] its table does not have yet.
+fn add_missing_columns(tx: &Transaction<'_>) -> Result<(), DbError> {
+    for (table, column, ty) in COLUMNS_ADDED_AT_3 {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty};"))?;
+        }
+    }
+    Ok(())
+}
+
+fn table_exists(tx: &Transaction<'_>, name: &str) -> Result<bool, DbError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Bring rows written before migration [`UPGRADE_AT`] up to it: thread
 /// text redacted. A body that is not text, does not decode or does not
 /// encode again is skipped and counted, its bytes left as they are for
 /// salvage: no row's content can fail the migration. Journal rows are not
@@ -1767,9 +1829,8 @@ fn text_bodies(tx: &Transaction<'_>, sql: &str) -> Result<Vec<(i64, Option<Strin
 }
 
 /// Index the developer's and doppel's stored messages for search, once,
-/// right after migration [`FTS_FILLED_AT`]. Only bodies that are text and
-/// decode are indexed, and only with their text scrubbed again (rows an
-/// older build wrote after the row upgrade may still hold a credential).
+/// when migration [`UPGRADE_AT`] created the index. Only bodies that are
+/// text and decode are indexed, and only with their text scrubbed again.
 /// Writes no `thread` row, so no trigger fires; an error rolls the
 /// migration back like any other and the next open retries.
 fn fill_thread_fts(tx: &Transaction<'_>) -> Result<(), DbError> {
@@ -3130,7 +3191,7 @@ mod tests {
         assert_eq!(author, None);
     }
 
-    /// A database as raum wrote it before migration 3.
+    /// A database as released raum wrote it, at schema 2.
     fn v2_database(dir: &Path) {
         let conn = raw(dir);
         conn.execute_batch(MIGRATIONS[0]).unwrap();
@@ -3205,10 +3266,7 @@ mod tests {
         assert_eq!(thread[1].text, "Got it.");
 
         let conn = raw(dir.path());
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, MIGRATIONS.len() as i64);
+        assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
         // Journal rows are not touched: no prompt's author is guessed.
         let authors: Vec<Option<String>> = conn
             .prepare("SELECT author FROM journal WHERE project = 'p' ORDER BY seq")
@@ -3237,11 +3295,21 @@ mod tests {
         assert_eq!(snapshot(&conn), before);
     }
 
-    /// A database at schema `version` (at most 2, the version before the row
-    /// upgrade) with good rows for projects `a` and `b` and rows no reader
-    /// can parse: truncated JSON, valid JSON of the wrong shape, a BLOB.
-    /// Only columns every later version still has are written.
+    /// `user_version` and `application_id` of a database.
+    fn schema(conn: &Connection) -> (i64, i32) {
+        (
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap(),
+            conn.query_row("PRAGMA application_id", [], |r| r.get(0))
+                .unwrap(),
+        )
+    }
+
+    /// A database at the released schema `version` (1 or 2) with good rows
+    /// for projects `a` and `b` and rows no reader can parse: truncated JSON,
+    /// valid JSON of the wrong shape, a BLOB.
     fn old_database_with_malformed_rows(dir: &Path, version: usize) {
+        assert!(version <= RELEASED_VERSION, "raum never shipped {version}");
         let conn = raw(dir);
         for sql in &MIGRATIONS[..version] {
             conn.execute_batch(sql).unwrap();
@@ -3335,10 +3403,7 @@ mod tests {
         let b = store.read_thread("b", 10);
         assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
         let conn = raw(dir.path());
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(version, MIGRATIONS.len() as i64);
+        assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
 
         // The valid rows of both projects are there, redacted.
         assert_eq!(seqs(&a), vec![1, 2]);
@@ -3375,8 +3440,8 @@ mod tests {
         assert_eq!(snapshot(&conn), before);
         assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
 
-        // Search (migration 6) finds the valid rows of both projects, none
-        // of the bad ones, and not the credential.
+        // Search finds the valid rows of both projects, none of the bad
+        // ones, and not the credential.
         let found = |slug: &str, query: &str| -> Vec<(String, u64)> {
             again
                 .search_thread(slug, query, 10)
@@ -3435,7 +3500,7 @@ mod tests {
 
     #[test]
     fn an_old_database_gains_message_effects() {
-        for version in [2, 3] {
+        for version in [1, 2] {
             let dir = tempfile::tempdir().unwrap();
             old_database_with_malformed_rows(dir.path(), version);
             let store = DoppelStore::new(dir.path());
@@ -3444,10 +3509,7 @@ mod tests {
             assert_eq!(seqs(&store.read_thread("b", 10)), vec![1, 2], "{version}");
             assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
             let conn = raw(dir.path());
-            let version_now: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(version_now, MIGRATIONS.len() as i64);
+            assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
             assert_eq!(count(&conn, "message_effects", "a"), 0);
             let indexes: Vec<String> = conn
                 .prepare(
@@ -3460,7 +3522,6 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            // `message_effects_by_kind` is migration 6's.
             assert_eq!(
                 indexes,
                 vec![
@@ -3492,7 +3553,7 @@ mod tests {
 
     #[test]
     fn an_old_database_gains_duties() {
-        for version in [2, 3, 4] {
+        for version in [1, 2] {
             let dir = tempfile::tempdir().unwrap();
             old_database_with_malformed_rows(dir.path(), version);
             let store = DoppelStore::new(dir.path());
@@ -3502,10 +3563,7 @@ mod tests {
             assert_eq!(store.read_journal("b").len(), 1, "{version}");
             assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
             let conn = raw(dir.path());
-            let version_now: i64 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(version_now, MIGRATIONS.len() as i64);
+            assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
             assert!(store.duties("a", DutyFilter::All).is_empty());
             let indexes: Vec<String> = conn
                 .prepare(
@@ -3527,6 +3585,113 @@ mod tests {
             assert!(matches!(opened, Opened::New(_)), "{version}");
             assert_eq!(store.duties("a", DutyFilter::Live).len(), 1);
         }
+    }
+
+    /// Every table migration 3 creates.
+    const TABLES_AT_3: &[&str] = &[
+        "duties",
+        "episodes",
+        "log_signatures",
+        "log_windows",
+        "message_effects",
+        "runtime_gaps",
+        "runtime_state",
+        "thread_fts",
+    ];
+
+    fn missing_tables(conn: &Connection) -> Vec<&'static str> {
+        TABLES_AT_3
+            .iter()
+            .copied()
+            .filter(|table| {
+                !conn
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                        [table],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_development_database_numbered_the_old_way_reaches_migration_3() {
+        // Written while migration 3 was seven: its last one (9), and lane 2's
+        // 7 (log tables, no episodes). Every row stays, and the search index
+        // is not filled twice.
+        for (version, dropped) in [(9, None), (7, Some("episodes"))] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = DoppelStore::new(dir.path());
+                let said = ThreadMessage {
+                    role: ThreadRole::User,
+                    ..message("the parser crashes")
+                };
+                store.append_thread("p", said).unwrap();
+                store.open_duty("p", duty_row("ci:build"), 5).unwrap();
+            }
+            {
+                let conn = raw(dir.path());
+                if let Some(table) = dropped {
+                    conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
+                }
+                conn.pragma_update(None, "user_version", version).unwrap();
+                conn.pragma_update(None, "application_id", 0).unwrap();
+            }
+            let store = DoppelStore::new(dir.path());
+            assert_eq!(seqs(&store.read_thread("p", 10)), vec![1], "{version}");
+            assert_eq!(store.duties("p", DutyFilter::Live).len(), 1, "{version}");
+            assert_eq!(store.search_thread("p", "parser", 10).len(), 1, "{version}");
+            store.append_episode("p", &episode("dismiss")).unwrap();
+            assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
+            let conn = raw(dir.path());
+            assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
+            assert!(missing_tables(&conn).is_empty(), "{version}");
+        }
+
+        // Its 3: the released tables with two of the new columns, rows with
+        // a credential in them, and no search index yet. The same number as
+        // migration 3 today; only the mark tells them apart.
+        let dir = tempfile::tempdir().unwrap();
+        v2_database(dir.path());
+        {
+            let conn = raw(dir.path());
+            conn.execute_batch(
+                "ALTER TABLE thread ADD COLUMN reply_to INTEGER;
+                 ALTER TABLE journal ADD COLUMN author TEXT;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let store = DoppelStore::new(dir.path());
+        let thread = store.read_thread("p", 10);
+        assert_eq!(seqs(&thread), vec![1, 2]);
+        assert!(!thread[0].text.contains(KEY), "{}", thread[0].text);
+        assert_eq!(store.search_thread("p", "key", 10).len(), 1);
+        assert!(
+            store
+                .search_thread("p", "abcdefghijklmnop1234", 10)
+                .is_empty()
+        );
+        let conn = raw(dir.path());
+        assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
+        assert!(missing_tables(&conn).is_empty());
+        let scopes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM thread WHERE scope = 'project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scopes, 3);
+
+        // Opening it again changes nothing.
+        let before = snapshot(&conn);
+        drop(store);
+        let again = DoppelStore::new(dir.path());
+        assert_eq!(again.read_thread("p", 10), thread);
+        assert_eq!(snapshot(&conn), before);
     }
 
     fn duty_row(subject: &str) -> NewDuty {

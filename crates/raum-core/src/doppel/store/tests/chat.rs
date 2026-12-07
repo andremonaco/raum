@@ -1,5 +1,6 @@
-//! The chat transcript (plan 50, P5.1): what migration 6 adds, retention by
-//! role, search, the message's ingest state and the effect reads and writes.
+//! The chat transcript (plan 50, P5.1): what migration 3 adds for it,
+//! retention by role, search, the message's ingest state and the effect
+//! reads and writes.
 
 use super::*;
 use crate::doppel::effects::{SaidVerdict, VerdictKind};
@@ -52,7 +53,7 @@ const KEY_TOKEN: &str = "abcdefghijklmnop1234";
 
 #[test]
 fn old_databases_gain_the_chat_columns_and_index_existing_messages() {
-    for version in [2, 3, 4, 5] {
+    for version in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
         old_database_with_malformed_rows(dir.path(), version);
         {
@@ -82,10 +83,7 @@ fn old_databases_gain_the_chat_columns_and_index_existing_messages() {
         );
         assert!(names_starting(dir.path(), "doppel.db.bad-").is_empty());
         let conn = raw(dir.path());
-        let now: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(now, MIGRATIONS.len() as i64);
+        assert_eq!(schema(&conn), (MIGRATIONS.len() as i64, SCHEMA_MARK));
 
         // doppel's and the developer's rows are found; the activity line is
         // not.
@@ -125,10 +123,14 @@ fn old_databases_gain_the_chat_columns_and_index_existing_messages() {
 
 #[test]
 fn the_index_holds_only_redacted_text() {
-    // At version 5 the row upgrade has run: the fixture's rows stand for
-    // ones an older build wrote after it, with a credential in them.
+    // A development build's database at its old 5, where the row upgrade
+    // had run: the fixture's rows stand for ones it wrote after it, with a
+    // credential in them, and there is no search index yet.
     let dir = tempfile::tempdir().unwrap();
-    old_database_with_malformed_rows(dir.path(), 5);
+    old_database_with_malformed_rows(dir.path(), 2);
+    raw(dir.path())
+        .pragma_update(None, "user_version", 5)
+        .unwrap();
     let store = DoppelStore::new(dir.path());
     assert_eq!(found(&store, "b", "key"), vec![("b".into(), 2)]);
     assert!(found(&store, "b", KEY_TOKEN).is_empty());

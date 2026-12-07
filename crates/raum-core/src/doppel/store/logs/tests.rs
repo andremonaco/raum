@@ -113,8 +113,8 @@ fn log_windows_and_signatures_load_trim_and_move_with_a_readded_project() {
 
 #[test]
 fn an_old_database_upgrades_with_the_new_tables() {
-    // 7 is the episodes table (the main line's); the log tables are 8.
-    for version in [5, 6, 7] {
+    // Every version raum shipped.
+    for version in [1, 2] {
         let dir = tempfile::tempdir().unwrap();
         {
             let conn = raw(dir.path());
@@ -141,8 +141,6 @@ fn an_old_database_upgrades_with_the_new_tables() {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(applied, i64::try_from(MIGRATIONS.len()).unwrap());
-        // The log tables are migration 8; later ones follow.
-        assert!(MIGRATIONS[7].contains("CREATE TABLE log_windows"));
         let tables: i64 = raw(dir.path())
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
