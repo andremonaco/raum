@@ -155,6 +155,57 @@ fn the_ingest_prompt_holds_only_the_message_the_answer_and_the_instructions() {
 }
 
 #[test]
+fn an_ingest_row_is_offered_only_with_the_section_it_names() {
+    // Every op has its row, in the schema's order.
+    let names: Vec<&str> = INGEST_ROWS.iter().map(|(op, _)| *op).collect();
+    assert_eq!(names, INGEST_OPS);
+    for (op, row) in INGEST_ROWS {
+        assert!(row.starts_with(&format!("| `{op}` |")), "{op}");
+    }
+    let rows = |p: &str| -> Vec<String> {
+        INGEST_ROWS
+            .iter()
+            .filter(|(_, row)| p.contains(row))
+            .map(|(op, _)| (*op).to_string())
+            .collect()
+    };
+    let always = [
+        "instruction",
+        "task",
+        "ask",
+        "focus",
+        "promise",
+        "relied_on",
+        "question",
+    ];
+    // No instructions, no answered message, nothing noted.
+    let p = build_ingest_prompt(&input(&[], &[], &[]));
+    assert_eq!(
+        rows(&p),
+        [&always[..4], &always[4..6], &["note"][..], &always[6..]].concat()
+    );
+    // Each section brings its row.
+    let rules = [rule("ci0001", "no CI please", Some("ci"), false)];
+    let item = card();
+    let entries = [("u000001".to_string(), "Where it runs: Fly".to_string())];
+    let p = build_ingest_prompt(&IngestInput {
+        answered: Some(("New: Fix the flaky parser test", Some(&item))),
+        certainty: Some(ReplyCertainty::Explicit),
+        entries: &entries,
+        ..input(&rules, &[], &[])
+    });
+    assert_eq!(rows(&p), INGEST_OPS);
+    // Under @all nothing of the model is shown, so neither row about it.
+    let p = build_ingest_prompt(&IngestInput {
+        scope: MessageScope::All,
+        entries: &entries,
+        ..input(&rules, &[], &[])
+    });
+    assert!(!rows(&p).iter().any(|op| op == "note" || op == "wrong"));
+    assert!(rows(&p).iter().any(|op| op == "unrule"));
+}
+
+#[test]
 fn a_long_message_is_cut_and_the_ingest_prompt_stays_small() {
     let rules: Vec<Rule> = (0..8)
         .map(|n| {

@@ -19,7 +19,10 @@ The rest of this message still gets its usual look.
 
 <!-- job -->
 # Your job
-Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
+Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null.
+
+<!-- job.landed -->
+ A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
 
 <!-- ops -->
 | op | what it is for, and what it needs |

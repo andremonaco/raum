@@ -115,7 +115,8 @@ that something new started, chat turns and your clicks work as before.
 
 Every look and chat turn is told how the project works (what it is, what it
 is built with, how it is built, released, run and watched), and what of that
-nobody has found yet. That picture is the one place doppel keeps what a
+nobody has found yet; while nothing is found at all, one sentence says so,
+and what doppel cannot see is still named. That picture is the one place doppel keeps what a
 project is and how it runs: a look, a chat turn or a scout notes no such
 facts, and whether the files say the project runs somewhere comes from it.
 What a look is told about where the project stands adds only what code saw

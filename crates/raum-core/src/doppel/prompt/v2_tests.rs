@@ -133,8 +133,11 @@ fn rules_no_code_enforces_stay_in_their_prompt() {
             block!(CHAT_INGEST, "job"),
             "leave it out and add `question`",
         ),
-        (block!(CHAT_INGEST, "job"), "never guess a date"),
-        (block!(CHAT_INGEST, "job"), "Never guess a name or a value."),
+        (block!(CHAT_INGEST, "op.promise"), "never guess a date"),
+        (
+            block!(CHAT_INGEST, "op.note"),
+            "Never guess a name or a value.",
+        ),
         (
             block!(REFLECT, "system"),
             "their answer outranks every count",
@@ -163,6 +166,27 @@ fn rules_no_code_enforces_stay_in_their_prompt() {
     ] {
         assert!(text.contains(rule), "{rule}");
     }
+}
+
+#[test]
+fn the_verdict_on_a_landed_card_is_asked_only_when_one_is_listed() {
+    let verdict = block!(LOOK, "job.landed");
+    let journal = [entry(
+        42,
+        JournalKind::UserMessage,
+        "",
+        "how are the deploys?",
+    )];
+    let landed = landed_ledger();
+    let p = build_prompt(&ctx(&landed, &[], &journal));
+    assert!(p.contains("LANDED: session s1 finished"), "{p}");
+    assert!(
+        p.contains(&format!("{}{verdict}\n", block!(LOOK, "job"))),
+        "{p}"
+    );
+    let p = build_prompt(&ctx(&Ledger::default(), &[], &journal));
+    assert!(p.contains(&format!("{}\n", block!(LOOK, "job"))), "{p}");
+    assert!(!p.contains(verdict.trim()), "{p}");
 }
 
 #[test]

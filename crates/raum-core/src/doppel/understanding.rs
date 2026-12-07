@@ -1369,7 +1369,13 @@ impl Understanding {
         for slot in stage_slots(stage) {
             pieces.extend(self.in_slot(slot).map(|e| piece(e, voice)));
             if voice == Voice::Prompt && self.unknown_of(slot).is_some() {
-                pieces.push(format!("{}: not found", slot.missing));
+                // "Where it runs: not found", not "Where it runs: where it
+                // runs: not found".
+                if slot.missing.eq_ignore_ascii_case(stage.label()) {
+                    pieces.push("not found".to_string());
+                } else {
+                    pieces.push(format!("{}: not found", slot.missing));
+                }
             }
         }
         pieces
@@ -1403,7 +1409,10 @@ impl Understanding {
 
     /// The "# How this project works" block below its heading (plan 25
     /// §3.14): what it is, one line per stage, what doppel can and cannot
-    /// see; at most [`MODEL_PROMPT_CHARS`] with the heading.
+    /// see; at most [`MODEL_PROMPT_CHARS`] with the heading. With no entry
+    /// and no unknown yet, one sentence stands for the nine stages; what
+    /// doppel can and cannot see is kept either way, so a part it could not
+    /// look at never reads as fine.
     pub fn prompt_lines(&self, sights: &[StageSight]) -> Vec<String> {
         let seen: Vec<&Sight> = sights.iter().flat_map(|s| &s.sights).collect();
         let can: Vec<&str> = seen
@@ -1422,6 +1431,17 @@ impl Understanding {
         }
         if !cannot.is_empty() {
             tail.push(format!("- doppel cannot see: {}", cannot.join(", ")));
+        }
+        if self.entries.is_empty() && self.unknown.is_empty() {
+            let nothing = if self.ready() {
+                "Nothing about how this project works has been found yet, which does not mean it \
+                 is not there."
+            } else {
+                "doppel has not studied this project yet, so nothing about how it works is known."
+            };
+            return std::iter::once(nothing.to_string())
+                .chain(tail.iter().map(|l| clip(l, 240)))
+                .collect();
         }
         let intro = if self.ready() {
             "From its files and chats. \"not found\" means nobody has found it yet, not that it \

@@ -6,16 +6,7 @@ acme-api — {{root}}
 - Work: could not tell
 
 # How this project works
-doppel is still reading this project; much below is not known yet.
-- What it is: not found
-- Built with: not found
-- Building and testing: not found
-- How work flows: not found
-- Releases: not found
-- Where it runs: not found
-- How it is watched: not found
-- Dependencies: not found
-- Security: not found (names only)
+doppel has not studied this project yet, so nothing about how it works is known.
 
 # To decide
 [j40] 1 h ago — session acme-claude-1 (claude) — developer prompt:
@@ -45,7 +36,7 @@ doppel is still reading this project; much below is not known yet.
 9a0e7d3 5 hours ago  feat: export invoices as CSV
 
 # Your job
-Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
+Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null.
 
 | op | what it is for, and what it needs |
 |---|---|

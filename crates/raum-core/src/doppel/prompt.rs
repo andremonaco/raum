@@ -644,6 +644,7 @@ pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
     // What this look decides, ahead of the variable-size context, so the
     // overall prompt cap cannot cut an input.
     let inputs = look_inputs_of(ctx);
+    let landed = inputs.iter().any(|i| i.kind == InputKind::Landed);
     render_inputs(&mut p, &inputs, ctx);
     render_checks(&mut p, ctx);
     let mut authority = render_shared(&mut p, ctx, OutsideText::AsReferences);
@@ -669,7 +670,7 @@ pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
     // The job is never cut: what is too long loses context from its end
     // instead.
     let mut tail = String::new();
-    job_section(&mut tail, ctx, live);
+    job_section(&mut tail, ctx, live, landed);
 
     let mut p = clip_within(&p, MAX_PROMPT_CHARS.saturating_sub(tail.chars().count()));
     p.push_str(&tail);
@@ -1171,10 +1172,21 @@ fn ops_table(ctx: &ObserverContext<'_>) -> String {
 /// `# Your job`: the ops, what a card holds and two example answers. Last
 /// in the prompt so the model reads it right before it answers; never cut.
 /// What doppel already follows comes right before it, in the same uncut
-/// tail.
-fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize) {
+/// tail. The verdict on a landed card is asked for only when "# To decide"
+/// lists one.
+fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize, landed: bool) {
     p.push_str(&followed_lines(ctx));
-    let _ = write!(p, "\n{}\n\n{}\n", block!(LOOK, "job"), ops_table(ctx));
+    let verdict = if landed {
+        block!(LOOK, "job.landed")
+    } else {
+        ""
+    };
+    let _ = write!(
+        p,
+        "\n{}{verdict}\n\n{}\n",
+        block!(LOOK, "job"),
+        ops_table(ctx)
+    );
     let repo_evidence = if ctx.can_read_repo {
         block!(LOOK, "cards.repo")
     } else {
@@ -1882,13 +1894,12 @@ mod tests {
         let context = p.find("\n# Git\n").unwrap();
         assert!(stands < works && works < context, "{p}");
         assert!(
-            p.contains(
-                "# How this project works\ndoppel is still reading this project; much below is \
-                 not known yet.\n- What it is: "
-            ),
+            p.contains(&format!(
+                "# How this project works\n{}\n",
+                understanding.join("\n")
+            )),
             "{p}"
         );
-        assert!(p.contains("\n- Security: "), "{p}");
         // No lines, no section.
         let p = build_prompt(&ctx(&ledger, &[], &[]));
         assert!(!p.contains("# How this project works"), "{p}");

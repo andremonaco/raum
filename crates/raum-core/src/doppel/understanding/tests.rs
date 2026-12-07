@@ -845,26 +845,55 @@ fn put_back_needs_the_entry_as_it_was_left() {
 #[test]
 fn prompt_lines_say_not_found_and_stay_under_the_cap() {
     let mut model = Understanding::default();
+    let not_seen = [StageSight {
+        stage: LifeStage::Deploy,
+        now: vec![],
+        sights: vec![Sight {
+            what: "Fly.io app `web`".into(),
+            status: SightStatus::NotPossible {
+                why: "you said no".into(),
+            },
+            part: None,
+        }],
+    }];
+    // Nothing studied yet: one sentence instead of nine stages, and what
+    // doppel cannot see is still said.
+    let lines = model.prompt_lines(&not_seen);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("not studied"), "{}", lines[0]);
+    assert_eq!(
+        lines[1],
+        "- doppel cannot see: Fly.io app `web` (you said no)"
+    );
+    model.overview.shown_ms = 1;
+    let lines = model.prompt_lines(&[]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].contains("not studied"), "{}", lines[0]);
+    model.overview.shown_ms = 0;
+    // What the study could not answer is named, and a stage's label is
+    // not said twice.
+    model
+        .note_unknown(slot("deploy.targets"), "no platform named", vec![], 1)
+        .unwrap();
+    model
+        .note_unknown(slot("observe.monitoring"), "no service named", vec![], 1)
+        .unwrap();
     let lines = model.prompt_lines(&[]);
     assert_eq!(
         lines[0],
         "doppel is still reading this project; much below is not known yet."
     );
     assert_eq!(lines.len(), 1 + LifeStage::ALL.len());
+    assert_eq!(lines[1], "- What it is: not found");
     assert_eq!(lines[6], "- Where it runs: not found");
-    assert!(lines[9].ends_with("(names only)"), "{}", lines[9]);
-    // What the study could not answer is named.
-    model
-        .note_unknown(slot("deploy.targets"), "no platform named", vec![], 1)
-        .unwrap();
-    let lines = model.prompt_lines(&[]);
     assert_eq!(
-        lines[6],
+        lines[7],
         format!(
-            "- Where it runs: {}: not found",
-            slot("deploy.targets").missing
+            "- How it is watched: {}: not found",
+            slot("observe.monitoring").missing
         )
     );
+    assert!(lines[9].ends_with("(names only)"), "{}", lines[9]);
     model.unknown.clear();
 
     model

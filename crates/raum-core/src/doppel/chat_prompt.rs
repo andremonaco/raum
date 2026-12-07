@@ -40,6 +40,20 @@ pub const INGEST_OPS: [&str; 11] = [
     "wrong",
     "question",
 ];
+/// Each ingest op with its row of the job's table, in [`INGEST_OPS`] order.
+const INGEST_ROWS: [(&str, &str); 11] = [
+    ("instruction", block!(CHAT_INGEST, "op.instruction")),
+    ("unrule", block!(CHAT_INGEST, "op.unrule")),
+    ("task", block!(CHAT_INGEST, "op.task")),
+    ("ask", block!(CHAT_INGEST, "op.ask")),
+    ("verdict", block!(CHAT_INGEST, "op.verdict")),
+    ("focus", block!(CHAT_INGEST, "op.focus")),
+    ("promise", block!(CHAT_INGEST, "op.promise")),
+    ("relied_on", block!(CHAT_INGEST, "op.relied_on")),
+    ("note", block!(CHAT_INGEST, "op.note")),
+    ("wrong", block!(CHAT_INGEST, "op.wrong")),
+    ("question", block!(CHAT_INGEST, "op.question")),
+];
 /// The ops a chat answer may return.
 pub const CHAT_OPS: [&str; 2] = ["know", "probe"];
 /// The message, at most, as the ingest run reads it.
@@ -376,8 +390,36 @@ pub fn build_ingest_prompt(i: &IngestInput<'_>) -> String {
     }
 
     // The job last, so it is read right before the answer.
-    let _ = writeln!(p, "\n{}", block!(CHAT_INGEST, "job"));
+    let _ = writeln!(
+        p,
+        "\n{}",
+        fill(
+            block!(CHAT_INGEST, "job"),
+            &[("ops", &ingest_rows(i).join("\n"))]
+        )
+    );
     p
+}
+
+/// The rows of the ingest job's table: an op that names a section of the
+/// prompt is offered only when that section is there (the standing
+/// instructions for `unrule`, the answered message for `verdict`, where a
+/// note can go for `note`, what doppel noted for `wrong`). Code still
+/// refuses such an op without its target; this only keeps the table to
+/// what the prompt shows.
+fn ingest_rows(i: &IngestInput<'_>) -> Vec<&'static str> {
+    let project = i.scope == MessageScope::Project;
+    INGEST_ROWS
+        .iter()
+        .filter(|(op, _)| match *op {
+            "unrule" => !i.rules.is_empty(),
+            "verdict" => i.answered.is_some(),
+            "note" => project,
+            "wrong" => project && !i.entries.is_empty(),
+            _ => true,
+        })
+        .map(|(_, row)| *row)
+        .collect()
 }
 
 /// The ingest run's answer: only [`INGEST_OPS`], and `due` for a focus or

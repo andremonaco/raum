@@ -6,16 +6,7 @@ acme-api — {{root}}
 - Work: could not tell
 
 # How this project works
-doppel is still reading this project; much below is not known yet.
-- What it is: not found
-- Built with: not found
-- Building and testing: not found
-- How work flows: not found
-- Releases: not found
-- Where it runs: not found
-- How it is watched: not found
-- Dependencies: not found
-- Security: not found (names only)
+doppel has not studied this project yet, so nothing about how it works is known.
 
 # To decide
 [j91] 1 h ago — session acme-claude-7 (claude) — doppel's own launch prompt (not the developer's words):
