@@ -17,7 +17,7 @@ use raum_core::doppel::duty::maintain::{
     self, ACTION_FIX, ACTION_HOLD, ACTION_INVESTIGATE, AlertRow, Checks, ClosedPr, MaintainDetail,
     Seen, UpdateMaterial, UpdatePr,
 };
-use raum_core::doppel::duty::work::Material;
+use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::logs::{self, LogDigest, LogFormat};
@@ -89,14 +89,14 @@ pub(super) async fn sync(
         .collect();
     let mut tells: Vec<Tell> = Vec::new();
     let mut push = |written: Result<Option<Duty>, _>, told: bool| match written {
-        Ok(Some(after)) if told => tells.push(maintain::tell(&after)),
+        Ok(Some(after)) if told => tells.push(work::tell(&after)),
         Ok(_) => {}
         Err(e) => warn!(error = %e, project = slug, "doppel: update duty not saved"),
     };
     if muted_prs && muted_alerts {
         for duty in &live {
             let written = store.update_duty(slug, &duty.id, now, |d| {
-                maintain::drop_muted(d);
+                work::drop_muted(d);
                 true
             });
             push(written, true);

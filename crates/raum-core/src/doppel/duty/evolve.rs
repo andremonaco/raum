@@ -135,11 +135,7 @@ pub struct EvolveDetail {
 impl EvolveDetail {
     #[must_use]
     pub fn of(duty: &Duty) -> Self {
-        serde_json::from_value(duty.detail.clone()).unwrap_or_default()
-    }
-
-    fn write(&self, duty: &mut Duty) {
-        duty.detail = serde_json::to_value(self).unwrap_or(Value::Null);
+        duty.detail_as()
     }
 }
 
@@ -306,12 +302,11 @@ pub fn opens(
         }
         .to_string(),
     );
-    new.detail = serde_json::to_value(EvolveDetail {
+    new.set_detail(&EvolveDetail {
         run,
         focus: focus.map(|f| snap(f, offset_min, now_ms)),
         ..EvolveDetail::default()
-    })
-    .unwrap_or(Value::Null);
+    });
     Some(new)
 }
 
@@ -380,18 +375,6 @@ pub fn seed_done(work: &mut WorkMemory, last_ideas_ms: u64) -> bool {
     }
     work.evolve_done_ms = Some(last_ideas_ms);
     true
-}
-
-/// Settle an exploration that no longer stands, quietly.
-pub fn replaced(duty: &mut Duty, why: &str) {
-    duty.state = DutyState::Dropped;
-    duty.result = Some(why.to_string());
-    duty.retry_at_ms = None;
-}
-
-/// `ideas` was switched off: the exploration ends, quietly.
-pub fn drop_muted(duty: &mut Duty) {
-    replaced(duty, "You switched exploring off.");
 }
 
 // ---- the step ------------------------------------------------------------
@@ -663,23 +646,21 @@ pub fn apply_answer(
             d.why = text(answer, "why", MAX_TEXT_CHARS);
             duty.retry_at_ms = None;
             let Some(q) = d.question.clone() else {
-                d.write(duty);
+                duty.set_detail(&d);
                 duty.state = DutyState::Done;
                 duty.step = STEP_EXPLORED.to_string();
                 duty.result = Some("No question worth exploring this time.".to_string());
                 return Ok(Vec::new());
             };
-            d.write(duty);
+            duty.set_detail(&d);
             duty.state = DutyState::Waiting;
             duty.next_actor = Actor::Developer;
             duty.step = STEP_OFFERED.to_string();
             duty.result = Some(format!("I could look into “{q}”"));
-            Ok(vec![Tell {
-                duty_id: duty.id.clone(),
-                item_id: None,
-                text: offer_line(&d, &q, m.offset_min, now_ms),
-                urgent: false,
-            }])
+            Ok(vec![Tell::of(
+                duty,
+                offer_line(&d, &q, m.offset_min, now_ms),
+            )])
         }
         EvolveRun::Strong => {
             let findings: Vec<ExploreFinding> = answer
@@ -744,21 +725,14 @@ fn settle_explored(
         ));
         Some(findings_message(&d, offset_min, now_ms))
     };
-    d.write(duty);
+    duty.set_detail(&d);
     duty.evidence.push(Evidence {
         source: EvidenceSource::Research,
         at_ms: now_ms,
         text: duty.result.clone().unwrap_or_default(),
         ..Evidence::default()
     });
-    text.map(|text| Tell {
-        duty_id: duty.id.clone(),
-        item_id: None,
-        text,
-        urgent: false,
-    })
-    .into_iter()
-    .collect()
+    text.map(|text| Tell::of(duty, text)).into_iter().collect()
 }
 
 // ---- a click on Explore ----------------------------------------------------
@@ -803,12 +777,7 @@ pub fn explored(duty: &mut Duty, report: &str, offset_min: i32, now_ms: u64) -> 
     d.nothing = None;
     let head = heading(&d, offset_min, now_ms);
     let mut tells = settle_explored(duty, d, offset_min, now_ms, true);
-    tells.push(Tell {
-        duty_id: duty.id.clone(),
-        item_id: None,
-        text: format!("{head}:\n{}", report.trim()),
-        urgent: false,
-    });
+    tells.push(Tell::of(duty, format!("{head}:\n{}", report.trim())));
     tells
 }
 
@@ -925,7 +894,7 @@ pub fn actions(duty: &Duty) -> Vec<&'static str> {
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.
-pub(super) fn reason(duty: &Duty) -> (String, String) {
+pub(super) fn reason(duty: &Duty, _now_ms: u64) -> (String, String) {
     let d = EvolveDetail::of(duty);
     match (&d.focus, d.run) {
         (Some(f), EvolveRun::Offer) => (

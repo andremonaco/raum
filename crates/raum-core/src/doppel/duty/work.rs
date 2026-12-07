@@ -13,20 +13,28 @@
 //! one at a time across the app. A duty wants its step while it is open,
 //! doppel acts next and its step is [`ASK_STEP`] ([`wants_step`]).
 //!
-//! This module holds what the five share: their specs ([`KINDS`]), the
-//! gate, the candidates the picker ranks, the opening of every step's
-//! prompt ([`this_run`]), the ⋯ actions, and which journal fact a duty
-//! already follows ([`covers`]).
+//! This module holds what the five share. A kind is a description
+//! ([`KindSpec`] in [`KINDS`]: what it follows, what mutes it, what its
+//! step is told and may decide, why its step is worth a run, its ⋯
+//! entries) plus its own opener and closer in its module. Around them one
+//! frame: the gate, the candidates the picker ranks, one step prompt
+//! ([`job`]: [`this_run`], the task, what code read, the choices), one
+//! answer shape ([`Decision`]) taken by one apply ([`apply_answer`]), and
+//! which journal fact a duty already follows ([`covers`]). A tidy pass and an exploration keep their
+//! own answers (lists of cleanups or findings, an exploration's question):
+//! they are not one decision.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::engine::watch_of;
 use super::{
     Actor, Budget, Duty, DutyKind, DutyState, Evidence, EvidenceSource, HOUR_MS, MAX_ATTEMPTS,
-    NewDuty, Tell, backoff_ms, evolve, maintain, one_line, operate, respond, tidy, work_title,
+    NewDuty, Tell, backoff_ms, evolve, maintain, one_line, operate, path_ok, respond, tidy,
+    work_title,
 };
 use crate::doppel::effects::VerdictKind;
 use crate::doppel::headless::HeadlessMode;
@@ -59,6 +67,17 @@ pub const RUNS_PER_DUTY: u32 = 3;
 
 /// Longest summary a step's answer leaves on its duty.
 pub(super) const MAX_SUMMARY_CHARS: usize = 300;
+/// Longest reason and draft reply an answer keeps.
+const MAX_REASON_CHARS: usize = 300;
+const MAX_DRAFT_CHARS: usize = 1_200;
+/// Places an answer keeps, each one code confirmed.
+pub const MAX_PLACES: usize = 5;
+/// The step a decided duty sits at, waiting for whoever acts next.
+pub const PROPOSED_STEP: &str = "proposed";
+/// ⋯ entries every kind that leads to a card shares: a stronger agent
+/// looks into it, or a fix starts in a worktree. Both are clicks.
+pub const ACTION_INVESTIGATE: &str = "investigate";
+pub const ACTION_FIX: &str = "fix";
 
 /// The system prompt of every duty step: who doppel is, then that this run
 /// does one piece of work and changes nothing.
@@ -80,8 +99,69 @@ pub enum Tier {
     Strong,
 }
 
-/// What one kind is and when the budget lets it run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One choice a step may make, in the one answer shape ([`Decision`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Choice {
+    /// The `decision` it is answered as.
+    pub id: &'static str,
+    /// What the step is told it means.
+    pub means: &'static str,
+    /// The sentence the duty's line proposes it with ("I suggest merging
+    /// it"); empty when the answer only explains and the line stays.
+    pub suggest: &'static str,
+    /// Who acts next once it is chosen.
+    pub next: Actor,
+    /// Which of the answer's other fields it keeps.
+    pub reason: bool,
+    pub draft: bool,
+    pub places: bool,
+}
+
+impl Choice {
+    /// A choice that keeps only the decision and its summary.
+    #[must_use]
+    pub const fn new(
+        id: &'static str,
+        next: Actor,
+        means: &'static str,
+        suggest: &'static str,
+    ) -> Self {
+        Self {
+            id,
+            means,
+            suggest,
+            next,
+            reason: false,
+            draft: false,
+            places: false,
+        }
+    }
+
+    /// It keeps `reason` too.
+    #[must_use]
+    pub const fn with_reason(mut self) -> Self {
+        self.reason = true;
+        self
+    }
+
+    /// It keeps a `draft` reply too.
+    #[must_use]
+    pub const fn with_draft(mut self) -> Self {
+        self.draft = true;
+        self
+    }
+
+    /// It keeps the `places` code confirms too.
+    #[must_use]
+    pub const fn with_places(mut self) -> Self {
+        self.places = true;
+        self
+    }
+}
+
+/// What one kind is: what it follows, what its step is told and may
+/// decide, and when the budget lets it run.
+#[derive(Debug, Clone, Copy)]
 pub struct KindSpec {
     pub kind: DutyKind,
     /// What its duties follow, inside a sentence: "issues waiting for an
@@ -102,6 +182,20 @@ pub struct KindSpec {
     /// lines): it runs with no tools at all, and what it decides only
     /// proposes.
     pub outside_text: bool,
+    /// The line a live duty is left with when its source is switched off.
+    pub muted: &'static str,
+    /// What its step is told the task is.
+    pub task: &'static str,
+    /// What its step decides between; empty for a kind whose answer is its
+    /// own list (a tidy pass's cleanups, an exploration's findings).
+    pub choices: &'static [Choice],
+    /// What the step is told `summary` (and `places`) are.
+    pub summary: &'static str,
+    /// Why its step is worth a run: `(the developer's voice, the prompt's)`,
+    /// made by code.
+    pub reason: fn(&Duty, u64) -> (String, String),
+    /// The ⋯ entries of a live duty of the kind, in the order they show.
+    pub actions: fn(&Duty) -> Vec<&'static str>,
 }
 
 /// The five kinds (plan 60 §3.0).
@@ -114,6 +208,12 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: false,
         outside_text: true,
+        muted: "You switched off following issues.",
+        task: respond::TASK,
+        choices: respond::CHOICES,
+        summary: respond::SUMMARY,
+        reason: respond::reason,
+        actions: respond::actions,
     },
     KindSpec {
         kind: DutyKind::Maintain,
@@ -123,6 +223,12 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: false,
         outside_text: false,
+        muted: "You switched off following dependency updates.",
+        task: maintain::TASK,
+        choices: maintain::CHOICES,
+        summary: maintain::SUMMARY,
+        reason: maintain::reason,
+        actions: maintain::actions,
     },
     KindSpec {
         kind: DutyKind::Tidy,
@@ -132,6 +238,12 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: true,
         outside_text: false,
+        muted: "You switched tidying off.",
+        task: "",
+        choices: &[],
+        summary: "",
+        reason: tidy::reason,
+        actions: tidy::actions,
     },
     KindSpec {
         kind: DutyKind::Evolve,
@@ -141,6 +253,12 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Strong,
         optional: true,
         outside_text: false,
+        muted: "You switched exploring off.",
+        task: "",
+        choices: &[],
+        summary: "",
+        reason: evolve::reason,
+        actions: evolve::actions,
     },
     KindSpec {
         kind: DutyKind::Operate,
@@ -150,6 +268,12 @@ pub const KINDS: &[KindSpec] = &[
         tier: Tier::Cheap,
         optional: false,
         outside_text: true,
+        muted: operate::MUTED,
+        task: operate::TASK,
+        choices: operate::CHOICES,
+        summary: operate::SUMMARY,
+        reason: operate::reason,
+        actions: operate::actions,
     },
 ];
 
@@ -404,31 +528,10 @@ pub fn candidates(duties: &[Duty], situation: &Situation, now_ms: u64) -> Vec<Ca
             } else {
                 spec.rung
             };
-            let (reason, because) = reasons(d, now_ms);
+            let (reason, because) = (spec.reason)(d, now_ms);
             Some(d.candidate(rung, kind, reason, because))
         })
         .collect()
-}
-
-/// The kind's reason for a step on `duty`: `(the developer's voice, the
-/// prompt's voice)`.
-fn reasons(duty: &Duty, now_ms: u64) -> (String, String) {
-    match duty.kind {
-        DutyKind::Respond => respond::reason(duty, now_ms),
-        DutyKind::Maintain => maintain::reason(duty),
-        DutyKind::Tidy => tidy::reason(duty),
-        DutyKind::Evolve => evolve::reason(duty),
-        DutyKind::Operate => operate::reason(duty),
-        DutyKind::Verify
-        | DutyKind::Condition
-        | DutyKind::Fix
-        | DutyKind::Decision
-        | DutyKind::Publish
-        | DutyKind::Other => {
-            let title = work_title(duty);
-            (title.clone(), title)
-        }
-    }
 }
 
 /// How every step's prompt opens: what the picker chose it for and why, in
@@ -504,12 +607,12 @@ pub enum Material {
 
 impl Material {
     /// The files an answer names that code must count lines of before the
-    /// answer is taken (maintain's `fix` places, an exploration's files, a
+    /// answer is taken (an update's `places`, an exploration's files, a
     /// cleanup's files); empty for other kinds.
     #[must_use]
     pub fn paths_to_confirm(&self, answer: &Value) -> Vec<String> {
         match self {
-            Self::Update(_) => maintain::named_paths(answer),
+            Self::Update(_) => place_paths(answer),
             Self::Explore(_) => evolve::named_paths(answer),
             Self::Tidy(_) => tidy::named_paths(answer),
             Self::None | Self::Issue(_) | Self::Logs(_) => Vec::new(),
@@ -518,75 +621,284 @@ impl Material {
 
     /// Record a file's line count (`None`: not a file of the project).
     pub fn confirm(&mut self, path: &str, lines: Option<usize>) {
-        match (self, lines) {
-            (Self::Update(m), Some(n)) => {
-                m.files.insert(path.to_string(), n);
-            }
-            (Self::Explore(m), Some(n)) => {
-                m.files.insert(path.to_string(), n);
-            }
-            (Self::Tidy(m), Some(n)) => {
-                m.files.insert(path.to_string(), n);
-            }
-            _ => {}
+        let files = match self {
+            Self::Update(m) => &mut m.files,
+            Self::Explore(m) => &mut m.files,
+            Self::Tidy(m) => &mut m.files,
+            Self::None | Self::Issue(_) | Self::Logs(_) => return,
+        };
+        if let Some(n) = lines {
+            files.insert(path.to_string(), n);
         }
+    }
+
+    /// A place an answer names, kept only when code confirms it: a line of
+    /// the code raum quoted for an issue, a line of a project file code
+    /// counted for an update, the error group's own place.
+    fn confirm_place(&self, place: &str) -> Option<String> {
+        let place = place.trim().trim_matches('`');
+        let at = || {
+            let (path, line) = place.rsplit_once(':')?;
+            Some((path, line.parse::<usize>().ok().filter(|n| *n > 0)?))
+        };
+        let kept = match self {
+            Self::Issue(m) => {
+                at().is_some_and(|(path, line)| m.excerpts.iter().any(|e| e.holds(path, line)))
+            }
+            Self::Update(m) => at().is_some_and(|(path, line)| {
+                path_ok(path) && m.files.get(path).is_some_and(|n| line <= *n)
+            }),
+            Self::Logs(m) => m.location.as_deref().is_some_and(|loc| {
+                loc == place || loc.rsplit_once(':').is_some_and(|(path, _)| path == place)
+            }),
+            Self::None | Self::Tidy(_) | Self::Explore(_) => false,
+        };
+        kept.then(|| place.to_string())
     }
 }
 
-/// The step `duty` runs, its prompt opening with `this_run`. `None` for a
-/// kind that is not one of the five, or material that is not the kind's.
+/// The relative paths of an answer's `places` (`path:line`), for code to
+/// count lines of.
+fn place_paths(answer: &Value) -> Vec<String> {
+    answer
+        .get("places")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|e| e.trim().rsplit_once(':').map(|(p, _)| p.to_string()))
+        .filter(|p| path_ok(p))
+        .take(MAX_PLACES * 2)
+        .collect()
+}
+
+/// The step `duty` runs, its prompt opening with `this_run`: the kind's
+/// task, what code read for it, and its choices. A tidy pass and an
+/// exploration write their own. A step that reads outside text runs with
+/// no tools. `None` for a kind that is not one of the five, or material
+/// that is not the kind's.
 #[must_use]
 pub fn job(duty: &Duty, this_run: &str, material: &Material, now_ms: u64) -> Option<StepJob> {
-    spec(duty.kind)?;
-    match (duty.kind, material) {
-        (DutyKind::Respond, Material::Issue(issue)) => {
-            Some(respond::job(duty, this_run, issue, now_ms))
+    let spec = spec(duty.kind)?;
+    let shown = match (duty.kind, material) {
+        (DutyKind::Tidy, Material::Tidy(_)) => return Some(tidy::job(duty, this_run)),
+        (DutyKind::Evolve, Material::Explore(m)) => {
+            return Some(evolve::job(duty, this_run, m, now_ms));
         }
-        (DutyKind::Respond, _) => None,
-        (DutyKind::Maintain, Material::Update(update)) => {
-            Some(maintain::job(duty, this_run, update))
-        }
-        (DutyKind::Maintain, _) => None,
-        (DutyKind::Tidy, Material::Tidy(_)) => Some(tidy::job(duty, this_run)),
-        (DutyKind::Tidy, _) => None,
-        (DutyKind::Operate, Material::Logs(logs)) => Some(operate::job(this_run, logs)),
-        (DutyKind::Operate, _) => None,
-        (DutyKind::Evolve, Material::Explore(m)) => Some(evolve::job(duty, this_run, m, now_ms)),
-        _ => None,
+        (DutyKind::Respond, Material::Issue(m)) => respond::shown(duty, m, now_ms),
+        (DutyKind::Maintain, Material::Update(m)) => maintain::shown(duty, m),
+        (DutyKind::Operate, Material::Logs(m)) => operate::shown(m),
+        _ => return None,
+    };
+    let mut prompt = format!(
+        "{this_run}\n# The task\n{}\n\n{shown}\n# Your job\nChoose ONE `decision`:\n",
+        spec.task
+    );
+    for c in spec.choices {
+        let _ = writeln!(prompt, "- `{}`: {}", c.id, c.means);
     }
+    let _ = writeln!(prompt, "{}", spec.summary);
+    Some(StepJob {
+        prompt,
+        schema: answer_schema(spec.choices),
+        tool_less: spec.outside_text,
+    })
+}
+
+/// The one answer shape's schema, with only the fields `choices` use.
+#[must_use]
+pub fn answer_schema(choices: &[Choice]) -> Value {
+    let text = json!({ "type": ["string", "null"] });
+    let ids: Vec<&str> = choices.iter().map(|c| c.id).collect();
+    let mut properties = serde_json::Map::new();
+    let mut required: Vec<&str> = vec!["decision", "summary"];
+    properties.insert("decision".into(), json!({ "type": "string", "enum": ids }));
+    properties.insert("summary".into(), json!({ "type": "string" }));
+    if choices.iter().any(|c| c.reason) {
+        required.push("reason");
+        properties.insert("reason".into(), text.clone());
+    }
+    if choices.iter().any(|c| c.places) {
+        required.push("places");
+        properties.insert(
+            "places".into(),
+            json!({ "type": "array", "items": { "type": "string" } }),
+        );
+    }
+    if choices.iter().any(|c| c.draft) {
+        required.push("draft");
+        properties.insert("draft".into(), text);
+    }
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": required,
+        "properties": properties,
+    })
+}
+
+/// What a step decided, in the one answer shape, as code took it: the
+/// decision from the kind's list, one line for the developer, why, the
+/// places code confirmed, a draft reply.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Decision {
+    /// The choice's id: `answer`, `merge`, `bug`, ….
+    pub kind: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `path:line` (or a path), each one code confirmed. An older row's
+    /// single `place` reads as one.
+    #[serde(
+        alias = "place",
+        deserialize_with = "places_of",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub places: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    /// Who wrote it: a run that read outside text, or the project only.
+    pub origin: Origin,
+    /// What it was decided at, where that matters (an update's head).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sha: String,
+}
+
+/// `places` as a list, a single place, or nothing.
+fn places_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => vec![s],
+        Value::Array(a) => a
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Check an answer against the kind's choices: a decision from its list,
+/// a summary, and only the fields that choice keeps, each redacted and
+/// clipped; places only where code confirms them.
+fn decide(
+    spec: &KindSpec,
+    answer: &Value,
+    material: &Material,
+) -> Result<(Decision, &'static Choice), String> {
+    let id = answer
+        .get("decision")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let choice: &'static Choice = spec
+        .choices
+        .iter()
+        .find(|c| Some(c.id) == id)
+        .ok_or_else(|| "the answer has no decision doppel knows".to_string())?;
+    let text = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let line = |key: &str, max: usize| text(key).map(|s| clip(&one_line(&redact_text(s)), max));
+    let summary = line("summary", MAX_SUMMARY_CHARS)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "the answer has no summary".to_string())?;
+    let mut places: Vec<String> = Vec::new();
+    if choice.places {
+        for place in answer
+            .get("places")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|p| material.confirm_place(p))
+        {
+            if !places.contains(&place) && places.len() < MAX_PLACES {
+                places.push(place);
+            }
+        }
+    }
+    let decision = Decision {
+        kind: choice.id.to_string(),
+        summary,
+        reason: choice
+            .reason
+            .then(|| line("reason", MAX_REASON_CHARS))
+            .flatten(),
+        places,
+        draft: choice
+            .draft
+            .then(|| text("draft").map(|s| clip(&redact_text(s), MAX_DRAFT_CHARS)))
+            .flatten(),
+        origin: if spec.outside_text {
+            Origin::ModelFromOutsideText
+        } else {
+            Origin::ModelFromProject
+        },
+        sha: String::new(),
+    };
+    Ok((decision, choice))
+}
+
+/// "{summary}. I suggest fixing it (src/a.rs:3)." or "{summary}. I suggest
+/// declining it: {reason}."
+fn proposal(d: &Decision, choice: &Choice) -> String {
+    let mut out = format!("{}. {}", d.summary.trim_end_matches('.'), choice.suggest);
+    if !d.places.is_empty() {
+        let _ = write!(out, " ({})", d.places.join(", "));
+    } else if let Some(reason) = &d.reason {
+        let _ = write!(out, ": {}", reason.trim_end_matches('.'));
+    }
+    out.push('.');
+    out
 }
 
 /// Take a step's answer onto its duty: code checks it first, and an answer
-/// it cannot use is an error (counted as a failed try). Returns what the
-/// developer must be told.
+/// it cannot use is an error (counted as a failed try). One apply for every
+/// kind that decides: the decision checked against the kind's list, every
+/// text redacted and clipped, places kept only when code confirms them,
+/// who acts next set by the choice, the origin by what the step read; the
+/// kind then keeps what is its own. A tidy pass and an exploration take
+/// their own answers. Returns what the developer must be told.
 pub fn apply_answer(
     duty: &mut Duty,
     answer: &Value,
     material: &Material,
     now_ms: u64,
 ) -> Result<Vec<Tell>, String> {
-    if spec(duty.kind).is_none() {
-        return Err("doppel cannot take that answer".to_string());
-    }
+    let spec = spec(duty.kind).ok_or_else(|| "doppel cannot take that answer".to_string())?;
     match (duty.kind, material) {
-        (DutyKind::Respond, Material::Issue(issue)) => {
-            respond::apply_answer(duty, answer, issue, now_ms)
+        (DutyKind::Tidy, Material::Tidy(m)) => return tidy::apply_answer(duty, answer, m, now_ms),
+        (DutyKind::Evolve, Material::Explore(m)) => {
+            return evolve::apply_answer(duty, answer, m, now_ms);
         }
-        (DutyKind::Respond, _) => Err("the step was shown no issue".to_string()),
-        (DutyKind::Maintain, Material::Update(update)) => {
-            maintain::apply_answer(duty, answer, update, now_ms)
-        }
-        (DutyKind::Maintain, _) => Err("the step was shown no update".to_string()),
-        (DutyKind::Tidy, Material::Tidy(tidy)) => tidy::apply_answer(duty, answer, tidy, now_ms),
-        (DutyKind::Tidy, _) => Err("the step's files were not read".to_string()),
-        (DutyKind::Operate, Material::Logs(logs)) => {
-            operate::apply_answer(duty, answer, logs, now_ms)
-        }
-        (DutyKind::Operate, _) => Err("the step was shown no error lines".to_string()),
-        (DutyKind::Evolve, Material::Explore(m)) => evolve::apply_answer(duty, answer, m, now_ms),
-        (DutyKind::Evolve, _) => Err("the step was shown nothing to explore from".to_string()),
-        _ => Err("doppel cannot take that answer".to_string()),
+        (DutyKind::Respond, Material::Issue(_))
+        | (DutyKind::Maintain, Material::Update(_))
+        | (DutyKind::Operate, Material::Logs(_)) => {}
+        _ => return Err("the step was not shown what it needs".to_string()),
     }
+    let (decision, choice) = decide(spec, answer, material)?;
+    duty.evidence.push(Evidence {
+        source: EvidenceSource::Model,
+        at_ms: now_ms,
+        text: decision.summary.clone(),
+        ..Evidence::default()
+    });
+    duty.origin = decision.origin;
+    duty.state = DutyState::Waiting;
+    duty.next_actor = choice.next;
+    duty.step = PROPOSED_STEP.to_string();
+    duty.retry_at_ms = None;
+    if !choice.suggest.is_empty() {
+        duty.result = Some(proposal(&decision, choice));
+    }
+    Ok(match duty.kind {
+        DutyKind::Respond => respond::decided(duty, decision, now_ms),
+        DutyKind::Maintain => maintain::decided(duty, decision, now_ms),
+        _ => operate::decided(duty, decision, now_ms),
+    })
 }
 
 /// The duty still waits for the step that was started: live, doppel acting
@@ -726,27 +1038,36 @@ pub fn line(duty: &Duty) -> String {
     }
 }
 
-/// The ⋯ entries a live duty of the five kinds offers. An issue or an
-/// update can be marked done or not needed; a tidy pass or an exploration
-/// only not needed; an error in a log neither: it closes when the logs stop
-/// showing it. Each kind adds its own as it is built.
+/// The ⋯ entries a live duty of the five kinds offers ([`KindSpec`]'s
+/// `actions`). An issue or an update can be marked done or not needed; a
+/// tidy pass or an exploration only not needed; an error in a log neither:
+/// it closes when the logs stop showing it.
 #[must_use]
 pub fn actions(duty: &Duty) -> Vec<&'static str> {
-    if !duty.state.is_live() {
-        return Vec::new();
+    match spec(duty.kind) {
+        Some(spec) if duty.state.is_live() => (spec.actions)(duty),
+        _ => Vec::new(),
     }
-    match duty.kind {
-        DutyKind::Respond => respond::actions(duty),
-        DutyKind::Maintain => maintain::actions(duty),
-        DutyKind::Tidy => tidy::actions(duty),
-        DutyKind::Evolve => evolve::actions(duty),
-        DutyKind::Operate => operate::actions(duty),
-        DutyKind::Verify
-        | DutyKind::Condition
-        | DutyKind::Fix
-        | DutyKind::Decision
-        | DutyKind::Publish
-        | DutyKind::Other => Vec::new(),
+}
+
+/// What a duty's message says: its line ([`line`]).
+#[must_use]
+pub fn tell(duty: &Duty) -> Tell {
+    Tell::of(duty, line(duty))
+}
+
+/// The duty is no longer owed, quietly: dropped with `why` as its line.
+pub fn drop(duty: &mut Duty, why: &str) {
+    duty.state = DutyState::Dropped;
+    duty.retry_at_ms = None;
+    duty.result = Some(why.to_string());
+}
+
+/// The developer switched the kind's source off: dropped with the kind's
+/// line for it.
+pub fn drop_muted(duty: &mut Duty) {
+    if let Some(spec) = spec(duty.kind) {
+        drop(duty, spec.muted);
     }
 }
 

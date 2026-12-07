@@ -19,17 +19,17 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::work::{ASK_STEP, MAX_SUMMARY_CHARS, StepJob, clip, new_duty};
+pub use super::work::{ACTION_FIX, ACTION_INVESTIGATE};
+use super::work::{ASK_STEP, Choice, Decision, PROPOSED_STEP, clip, new_duty, tell};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
-    NewDuty, Tell, one_line, path_ok, str_at, work_title,
+    NewDuty, Tell, one_line, str_at, work_title,
 };
 use crate::config::Autonomy;
 use crate::doppel::WATCH_SECURITY_ALERTS;
 use crate::doppel::logs::LogDigest;
-use crate::doppel::origin::Origin;
 use crate::doppel::secrets::redact_text;
 use crate::usage::time::parse_rfc3339_ms;
 
@@ -46,17 +46,12 @@ pub const MAX_USAGE_LINES: usize = 20;
 pub const NO_FIX_RETRY_MS: u64 = 7 * DAY_MS;
 
 /// maintain's own ⋯ entries.
-pub const ACTION_INVESTIGATE: &str = "investigate";
-pub const ACTION_FIX: &str = "fix";
 pub const ACTION_HOLD: &str = "hold";
 
-const STEP_PROPOSED: &str = "proposed";
 const STEP_HELD: &str = "held";
 const STEP_MERGED: &str = "merged";
 const STEP_CHECKS: &str = "checks";
 const STEP_NO_FIX: &str = "no_fix";
-const MAX_REASON_CHARS: usize = 300;
-const MAX_PLACES: usize = 5;
 const SIGNATURES_PER_CHECK: usize = 3;
 
 // ---- what a title says ---------------------------------------------------
@@ -369,22 +364,6 @@ pub fn classify(pr: &UpdatePr, now_ms: u64) -> Option<HardReason> {
     }
 }
 
-/// What doppel decided about the update, last.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct MaintainDecision {
-    /// `merge`, `fix`, `rerun`, `rebase`, `hold` or `decline`.
-    pub kind: String,
-    pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// For `fix`: project places code confirmed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub places: Vec<String>,
-    /// The head it was decided for.
-    pub sha: String,
-}
-
 /// What a maintain duty remembers, on `Duty.detail`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -408,7 +387,8 @@ pub struct MaintainDetail {
     pub patched: String,
     /// What it was held on (`head|patched`); a change wakes it.
     pub held_on: String,
-    pub decision: Option<MaintainDecision>,
+    /// What doppel decided last (`sha`: the head it was decided for).
+    pub decision: Option<Decision>,
     pub decided_ms: u64,
     /// The head an investigation doppel started on its own was for (plan
     /// 60 P6.3): at most one per head.
@@ -419,16 +399,7 @@ pub struct MaintainDetail {
 impl MaintainDetail {
     #[must_use]
     pub fn of(duty: &Duty) -> Self {
-        Self::from_value(&duty.detail)
-    }
-
-    #[must_use]
-    pub fn from_value(detail: &Value) -> Self {
-        serde_json::from_value(detail.clone()).unwrap_or_default()
-    }
-
-    fn write(&self, duty: &mut Duty) {
-        duty.detail = serde_json::to_value(self).unwrap_or(Value::Null);
+        duty.detail_as()
     }
 
     fn take_pr(&mut self, pr: &UpdatePr, now_ms: u64) {
@@ -509,7 +480,7 @@ pub fn opens_pr(pr: &UpdatePr, now_ms: u64) -> Option<NewDuty> {
     new.result = Some(reason.line().to_string());
     new.anchor.pr = Some(pr.number);
     new.created_at_ms = Some(pr.created_ms).filter(|t| *t > 0);
-    new.detail = serde_json::to_value(&detail).unwrap_or(Value::Null);
+    new.set_detail(&detail);
     Some(new)
 }
 
@@ -540,7 +511,7 @@ pub fn opens_alert(alert: &AlertRow, pr: Option<&UpdatePr>, now_ms: u64) -> Opti
         new.next_actor = Actor::Outside;
         new.step = STEP_NO_FIX.to_string();
     }
-    new.detail = serde_json::to_value(&detail).unwrap_or(Value::Null);
+    new.set_detail(&detail);
     Some(new)
 }
 
@@ -741,7 +712,7 @@ fn finish(
     before: &(DutyState, String, Option<String>),
     now_ms: u64,
 ) -> bool {
-    detail.write(duty);
+    duty.set_detail(detail);
     let told = (duty.state, &duty.step, &duty.result) != (before.0, &before.1, &before.2);
     if told {
         duty.evidence.push(Evidence {
@@ -754,18 +725,11 @@ fn finish(
     told
 }
 
-/// Both watches are switched off: nothing of it is followed any more.
-pub fn drop_muted(duty: &mut Duty) {
-    duty.state = DutyState::Dropped;
-    duty.retry_at_ms = None;
-    duty.result = Some("You switched off following dependency updates.".into());
-}
-
 /// The developer holds it until it changes (a new head, a fixed version).
 pub fn hold(duty: &mut Duty) {
     let mut detail = MaintainDetail::of(duty);
     detail.held_on = detail.held_key();
-    detail.write(duty);
+    duty.set_detail(&detail);
     set(
         duty,
         DutyState::Waiting,
@@ -773,16 +737,6 @@ pub fn hold(duty: &mut Duty) {
         STEP_HELD,
         "On hold until it changes.".into(),
     );
-}
-
-#[must_use]
-pub fn tell(duty: &Duty) -> Tell {
-    Tell {
-        duty_id: duty.id.clone(),
-        item_id: duty.item_id.clone(),
-        text: super::work::line(duty),
-        urgent: false,
-    }
 }
 
 // ---- the step ----------------------------------------------------------------
@@ -839,14 +793,65 @@ pub fn signature_line(check: &str, digest: Option<&LogDigest>) -> String {
     line
 }
 
-/// The step's job (`build_maintain_prompt`, plan 60 §3.6). Code-made input
-/// only.
+/// What the step is told the task is.
+pub const TASK: &str = "Follow up one dependency update to a decision.";
+
+/// What the step decides between.
+pub const CHOICES: &[Choice] = &[
+    Choice::new(
+        "merge",
+        Actor::Developer,
+        "safe as it is; say why in `reason`. The developer merges.",
+        "I suggest merging it",
+    )
+    .with_reason(),
+    Choice::new(
+        "fix",
+        Actor::Developer,
+        "the project's code must change for the new version; name the places in `places` \
+         as `path:line`.",
+        "I suggest a fix",
+    )
+    .with_places(),
+    Choice::new(
+        "rerun",
+        Actor::Developer,
+        "the failure does not come from this update; say which check in `reason`.",
+        "I suggest re-running its checks",
+    )
+    .with_reason(),
+    Choice::new(
+        "rebase",
+        Actor::Developer,
+        "it only conflicts with the default branch.",
+        "I suggest rebasing it",
+    ),
+    Choice::new(
+        "hold",
+        Actor::Outside,
+        "wait for something outside, such as a fixed release; say what in `reason`.",
+        "I suggest holding it",
+    )
+    .with_reason(),
+    Choice::new(
+        "decline",
+        Actor::Developer,
+        "close the update and keep the current version; say why in `reason`.",
+        "I suggest declining it",
+    )
+    .with_reason(),
+];
+
+/// What the step is told `summary` is.
+pub const SUMMARY: &str = "`summary` is one sentence for the developer.";
+
+/// What the step is shown (`build_maintain_prompt`, plan 60 §3.6): code-made
+/// input only.
 #[must_use]
-pub fn job(duty: &Duty, this_run: &str, material: &UpdateMaterial) -> StepJob {
+pub fn shown(duty: &Duty, material: &UpdateMaterial) -> String {
     let d = MaintainDetail::of(duty);
     let mut p = String::with_capacity(4 * 1024);
-    p.push_str(this_run);
-    p.push_str("\n# The task\nFollow up one dependency update to a decision.\n\n# The update\n");
+    p.push_str("# The update\n");
     if let Some(n) = d.pr {
         let what = if d.package.is_empty() {
             "a grouped or unparsed update".to_string()
@@ -895,157 +900,22 @@ pub fn job(duty: &Duty, this_run: &str, material: &UpdateMaterial) -> StepJob {
             let _ = writeln!(p, "{u}");
         }
     }
-    p.push_str(
-        "\n# Your job\n\
-         Choose ONE next step:\n\
-         - `merge`: safe as it is; say why in `reason`. The developer merges.\n\
-         - `fix`: the project's code must change for the new version; name the places in \
-         `evidence` as `path:line`.\n\
-         - `rerun`: the failure does not come from this update; say which check in `reason`.\n\
-         - `rebase`: it only conflicts with the default branch.\n\
-         - `hold`: wait for something outside, such as a fixed release; say what in `reason`.\n\
-         - `decline`: close the update and keep the current version; say why in `reason`.\n\
-         `summary` is one sentence for the developer.\n",
-    );
-    StepJob {
-        prompt: p,
-        schema: schema(),
-        tool_less: false,
-    }
+    p
 }
 
-/// The step's answer (`maintain_schema`).
-#[must_use]
-pub fn schema() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["decision", "summary", "reason", "evidence"],
-        "properties": {
-            "decision": {
-                "type": "string",
-                "enum": ["merge", "fix", "rerun", "rebase", "hold", "decline"],
-            },
-            "summary": { "type": "string" },
-            "reason": { "type": ["string", "null"] },
-            "evidence": { "type": "array", "items": { "type": "string" } },
-        },
-    })
-}
-
-/// The `path:line` entries of an answer's `evidence` whose path the runner
-/// should count lines for (relative, not a credential file).
-#[must_use]
-pub fn named_paths(answer: &Value) -> Vec<String> {
-    answer
-        .get("evidence")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter_map(|e| e.trim().rsplit_once(':').map(|(p, _)| p.to_string()))
-        .filter(|p| path_ok(p))
-        .take(MAX_PLACES * 2)
-        .collect()
-}
-
-/// Take the step's answer: the decision checked, every text redacted and
-/// capped, a fix's places kept only where the file has that line.
-pub fn apply_answer(
-    duty: &mut Duty,
-    answer: &Value,
-    material: &UpdateMaterial,
-    now_ms: u64,
-) -> Result<Vec<Tell>, String> {
-    let kind = answer
-        .get("decision")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|k| ["merge", "fix", "rerun", "rebase", "hold", "decline"].contains(k))
-        .ok_or_else(|| "the answer has no decision doppel knows".to_string())?
-        .to_string();
-    let summary = answer
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(|s| clip(&one_line(&redact_text(s.trim())), MAX_SUMMARY_CHARS))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "the answer has no summary".to_string())?;
-    let reason = answer
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(|s| clip(&one_line(&redact_text(s.trim())), MAX_REASON_CHARS))
-        .filter(|s| !s.is_empty() && kind != "fix" && kind != "rebase");
-    let places: Vec<String> = if kind == "fix" {
-        answer
-            .get("evidence")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|e| {
-                e.rsplit_once(':').is_some_and(|(path, line)| {
-                    path_ok(path)
-                        && line.parse::<usize>().is_ok_and(|line| {
-                            line > 0 && material.files.get(path).is_some_and(|n| line <= *n)
-                        })
-                })
-            })
-            .map(str::to_string)
-            .take(MAX_PLACES)
-            .collect()
-    } else {
-        Vec::new()
-    };
+/// What is the kind's own once the one apply took the answer: the head it
+/// was decided for, and a hold waits until the update changes.
+pub(super) fn decided(duty: &mut Duty, mut decision: Decision, now_ms: u64) -> Vec<Tell> {
     let mut detail = MaintainDetail::of(duty);
-    let suggestion = match kind.as_str() {
-        "merge" => "I suggest merging it.".to_string(),
-        "fix" if places.is_empty() => "I suggest a fix.".to_string(),
-        "fix" => format!("I suggest a fix ({}).", places.join(", ")),
-        "rebase" => "I suggest rebasing it.".to_string(),
-        other => {
-            let verb = match other {
-                "rerun" => "re-running its checks",
-                "hold" => "holding it",
-                _ => "declining it",
-            };
-            match &reason {
-                Some(r) => format!("I suggest {verb}: {}.", r.trim_end_matches('.')),
-                None => format!("I suggest {verb}."),
-            }
-        }
-    };
-    let result = format!("{}. {suggestion}", summary.trim_end_matches('.'));
-    duty.evidence.push(Evidence {
-        source: EvidenceSource::Model,
-        at_ms: now_ms,
-        text: summary.clone(),
-        ..Evidence::default()
-    });
-    if kind == "hold" {
+    decision.sha.clone_from(&detail.head_sha);
+    if decision.kind == "hold" {
         detail.held_on = detail.held_key();
-        set(duty, DutyState::Waiting, Actor::Outside, STEP_HELD, result);
-    } else {
-        set(
-            duty,
-            DutyState::Waiting,
-            Actor::Developer,
-            STEP_PROPOSED,
-            result,
-        );
+        duty.step = STEP_HELD.to_string();
     }
     detail.decided_ms = now_ms;
-    detail.decision = Some(MaintainDecision {
-        kind,
-        summary,
-        reason,
-        places,
-        sha: detail.head_sha.clone(),
-    });
-    detail.write(duty);
-    // Code-made input only: the answer is the project's, not a stranger's.
-    duty.origin = Origin::ModelFromProject;
-    Ok(vec![tell(duty)])
+    detail.decision = Some(decision);
+    duty.set_detail(&detail);
+    vec![tell(duty)]
 }
 
 /// Whether the last answer asked for a fix of the head it was decided for.
@@ -1053,7 +923,7 @@ pub fn apply_answer(
 pub fn wants_fix(duty: &Duty) -> bool {
     let d = MaintainDetail::of(duty);
     duty.state.is_live()
-        && duty.step == STEP_PROPOSED
+        && duty.step == PROPOSED_STEP
         && d.decision
             .is_some_and(|dec| dec.kind == "fix" && dec.sha == d.head_sha)
 }
@@ -1079,7 +949,7 @@ pub fn mark_investigated(duty: &mut Duty) -> bool {
         return false;
     }
     d.investigated_sha.clone_from(&d.head_sha);
-    d.write(duty);
+    duty.set_detail(&d);
     true
 }
 
@@ -1199,7 +1069,7 @@ pub fn card(duty: &Duty) -> (String, String, Vec<String>) {
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.
-pub(super) fn reason(duty: &Duty) -> (String, String) {
+pub(super) fn reason(duty: &Duty, _now_ms: u64) -> (String, String) {
     let title = work_title(duty);
     (
         format!("{title} needs a decision from you"),

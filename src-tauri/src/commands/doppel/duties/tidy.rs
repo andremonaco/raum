@@ -19,7 +19,7 @@ use raum_core::doppel::duty::tidy::{
     self, ACTION_CLEANUP, ACTION_DELETE_BRANCHES, ACTION_SHOW_FINDINGS, Cadence, Collected,
     Flagged, MergedBranch, STEP_COLLECT, TidyDetail, WorktreeFacts,
 };
-use raum_core::doppel::duty::{Opened, Tell};
+use raum_core::doppel::duty::{Opened, Tell, work};
 use raum_core::doppel::{
     DoppelOp, DoppelOps, Duty, DutyFilter, DutyKind, LedgerLimits, WATCH_TIDY,
 };
@@ -106,7 +106,7 @@ pub(super) fn sync(
     if muted {
         for duty in &live {
             let _ = store.update_duty(slug, &duty.id, now, |d| {
-                tidy::drop_muted(d);
+                work::drop_muted(d);
                 true
             });
         }

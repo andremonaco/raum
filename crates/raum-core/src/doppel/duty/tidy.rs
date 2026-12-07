@@ -524,11 +524,7 @@ pub struct TidyDetail {
 impl TidyDetail {
     #[must_use]
     pub fn of(duty: &Duty) -> Self {
-        serde_json::from_value(duty.detail.clone()).unwrap_or_default()
-    }
-
-    fn write(&self, duty: &mut Duty) {
-        duty.detail = serde_json::to_value(self).unwrap_or(Value::Null);
+        duty.detail_as()
     }
 }
 
@@ -539,11 +535,10 @@ pub fn opens(due_ms: u64, now_ms: u64) -> Option<NewDuty> {
     new.state = DutyState::Waiting;
     new.step = STEP_COLLECT.to_string();
     new.result = Some("Collecting what the project's tools and git find.".to_string());
-    new.detail = serde_json::to_value(TidyDetail {
+    new.set_detail(&TidyDetail {
         due_ms,
         ..TidyDetail::default()
-    })
-    .unwrap_or(Value::Null);
+    });
     Some(new)
 }
 
@@ -592,7 +587,7 @@ pub fn collected(duty: &mut Duty, c: Collected, now_ms: u64) -> bool {
         ..Evidence::default()
     });
     let ask = !detail.flagged.is_empty();
-    detail.write(duty);
+    duty.set_detail(&detail);
     if ask {
         duty.state = DutyState::Open;
         duty.next_actor = Actor::Doppel;
@@ -661,13 +656,6 @@ pub fn line(d: &TidyDetail) -> String {
     out
 }
 
-/// The developer switched tidying off: the pass is no longer owed.
-pub fn drop_muted(duty: &mut Duty) {
-    duty.state = DutyState::Dropped;
-    duty.retry_at_ms = None;
-    duty.result = Some("You switched tidying off.".to_string());
-}
-
 /// The next pass is due: the last one is settled as it stands (one never
 /// looked at says so).
 pub fn replaced(duty: &mut Duty) {
@@ -678,17 +666,15 @@ pub fn replaced(duty: &mut Duty) {
     }
 }
 
+/// What a pass's message says: its own line, which names the pass.
 #[must_use]
 pub fn tell(duty: &Duty) -> Tell {
-    Tell {
-        duty_id: duty.id.clone(),
-        item_id: duty.item_id.clone(),
-        text: duty
-            .result
+    Tell::of(
+        duty,
+        duty.result
             .clone()
             .unwrap_or_else(|| super::work::line(duty)),
-        urgent: false,
-    }
+    )
 }
 
 // ---- the closer look -------------------------------------------------------
@@ -840,7 +826,7 @@ pub fn apply_answer(
     }
     let mut detail = TidyDetail::of(duty);
     detail.proposals = proposals;
-    detail.write(duty);
+    duty.set_detail(&detail);
     duty.origin = Origin::ModelFromProject;
     let mut said = format!(
         "Proposed {}.",
@@ -977,7 +963,7 @@ pub fn findings_text(duty: &Duty) -> String {
 }
 
 /// Why its step is worth a run: `(the developer's voice, the prompt's)`.
-pub(super) fn reason(duty: &Duty) -> (String, String) {
+pub(super) fn reason(duty: &Duty, _now_ms: u64) -> (String, String) {
     let n = TidyDetail::of(duty).flagged.len();
     let why = format!(
         "a tidy pass of this project has what {} flagged to check",

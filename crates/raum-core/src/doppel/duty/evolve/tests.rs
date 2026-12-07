@@ -528,7 +528,7 @@ fn a_muted_ideas_source_stops_evolve() {
         );
     }
     let mut d = opened(EvolveRun::Strong, Some(&owner));
-    drop_muted(&mut d);
+    crate::doppel::duty::work::drop_muted(&mut d);
     assert_eq!(d.state, DutyState::Dropped);
     assert_eq!(d.result.as_deref(), Some("You switched exploring off."));
     // The gate stops a step of a muted source too.
@@ -624,7 +624,7 @@ fn explore_after_a_click_keeps_the_web() {
     let mut d = opened(EvolveRun::Offer, Some(&owner_focus()));
     let mut detail = EvolveDetail::of(&d);
     detail.question = Some("What makes the first install slow?".into());
-    detail.write(&mut d);
+    d.set_detail(&detail);
     let brief = explore_brief(&d, &material(), NOW);
     for &h in HARNESSES {
         assert!(

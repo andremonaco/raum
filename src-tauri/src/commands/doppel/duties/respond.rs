@@ -14,7 +14,7 @@ use raum_core::doppel::duty::respond::{
     self, ACTION_COPY_REPLY, ACTION_FIX, ACTION_INVESTIGATE, ACTION_SCHEDULE, Excerpt,
     IssueMaterial, IssueView, RespondDetail,
 };
-use raum_core::doppel::duty::work::Material;
+use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::{
@@ -110,10 +110,10 @@ pub(super) async fn sync(
     if muted {
         for duty in &live {
             if let Ok(Some(after)) = store.update_duty(slug, &duty.id, now, |d| {
-                respond::drop_muted(d);
+                work::drop_muted(d);
                 true
             }) {
-                tells.push(respond::tell(&after));
+                tells.push(work::tell(&after));
             }
         }
         return tells;
@@ -190,7 +190,7 @@ pub(super) async fn sync(
                 true
             });
             match written {
-                Ok(Some(after)) if told => tells.push(respond::tell(&after)),
+                Ok(Some(after)) if told => tells.push(work::tell(&after)),
                 Ok(_) => {}
                 Err(e) => warn!(error = %e, project = slug, "doppel: issue duty not saved"),
             }
@@ -204,7 +204,7 @@ pub(super) async fn sync(
             Ok(Opened::New(duty)) => {
                 room -= 1;
                 seen.remove(&number);
-                tells.push(respond::tell(&duty));
+                tells.push(work::tell(&duty));
             }
             Ok(_) => {}
             Err(e) => warn!(error = %e, project = slug, "doppel: issue duty not opened"),

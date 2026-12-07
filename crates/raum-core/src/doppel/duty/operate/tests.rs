@@ -8,6 +8,7 @@ use crate::doppel::duty::work::{self, Material, wants_step};
 use crate::doppel::duty::{ACTION_DONE, ACTION_DROP, Opened};
 use crate::doppel::knowledge::{LogProvider, ProbeStatus};
 use crate::doppel::logs::{LogFormat, reduce};
+use crate::doppel::origin::Origin;
 use crate::doppel::store::DoppelStore;
 
 const MIN: u64 = 60 * 1000;
@@ -540,9 +541,9 @@ fn the_explain_answer_is_outside_derived_and_never_starts_work() {
         .into_duty("d1".into(), at(1, 9, 30));
     let m = Material::Logs(Box::new(material()));
     let answer = json!({
-        "what": "The user endpoint reads a field that is missing for new accounts.",
-        "where": "src/api/user.ts",
-        "kind": "bug",
+        "decision": "bug",
+        "summary": "The user endpoint reads a field that is missing for new accounts.",
+        "places": ["src/api/user.ts"],
     });
     let tells = work::apply_answer(&mut duty, &answer, &m, now).unwrap();
     assert_eq!(
@@ -572,12 +573,12 @@ fn the_explain_answer_is_outside_derived_and_never_starts_work() {
     // A place that is not the group's own is dropped; a kind doppel does
     // not know is refused; `client` says nothing.
     let mut other = duty.clone();
-    let answer = json!({ "what": "x", "where": "/etc/passwd", "kind": "bug" });
+    let answer = json!({ "decision": "bug", "summary": "x", "places": ["/etc/passwd"] });
     work::apply_answer(&mut other, &answer, &m, now).unwrap();
     assert_eq!(OperateDetail::of(&other).explained.unwrap().place, None);
-    let answer = json!({ "what": "x", "where": null, "kind": "fix it now" });
+    let answer = json!({ "decision": "fix it now", "summary": "x", "places": [] });
     assert!(work::apply_answer(&mut other, &answer, &m, now).is_err());
-    let answer = json!({ "what": "bots probing", "where": null, "kind": "client" });
+    let answer = json!({ "decision": "client", "summary": "bots probing", "places": [] });
     assert!(
         work::apply_answer(&mut other, &answer, &m, now)
             .unwrap()

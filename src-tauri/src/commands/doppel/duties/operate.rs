@@ -28,7 +28,7 @@ use raum_core::doppel::duty::operate::{
     self, ACTION_FIX, ACTION_INVESTIGATE, ACTION_SAMPLES, JudgeInput, LogMaterial, LogVerdict,
     OperateDetail,
 };
-use raum_core::doppel::duty::work::Material;
+use raum_core::doppel::duty::work::{self, Material};
 use raum_core::doppel::duty::{Opened, Tell};
 use raum_core::doppel::knowledge::{
     DEFAULT_TAIL, FAILING_AFTER, LogProvider, LogTarget, WORKSPACE_NOT_FOUND, check_lookup,
@@ -65,7 +65,7 @@ static READING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static FAILED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 /// Why reads stopped for a project, said on the duties they end.
-pub(super) const MUTED: &str = "You switched error counts from logs off.";
+pub(super) use raum_core::doppel::duty::operate::MUTED;
 pub(super) const OBSERVE_OFF: &str = "doppel no longer checks what runs in this project.";
 const REMOVED: &str = "That log target was removed.";
 
@@ -313,7 +313,7 @@ pub(super) async fn sync<L: LogReader>(
         });
         if let Some(why) = why {
             let after = store.update_duty(slug, &duty.id, now, |d| {
-                operate::drop_with(d, why);
+                work::drop(d, why);
                 true
             });
             match after {

@@ -456,7 +456,7 @@ settled:
   issue is from someone outside the project, in a repository where you may
   close issues. A cheap run with no tools reads the issue and the code it
   points at and suggests one step: answer (with a draft reply), fix (with
-  the place), schedule, decline or wait. You see that suggestion as one
+  the places), schedule, decline or wait. You see that suggestion as one
   message; its **⋯** menu has Investigate, Fix in a worktree, Schedule,
   Copy draft reply, Already done and Not needed. It is done when the issue
   is closed, when a fix it led to is merged, or when you say so. Details
@@ -496,7 +496,14 @@ settled:
 doppel never writes to GitHub and never deletes anything without your
 click: a draft reply is copied for you to post, and branches go only on
 Delete merged branches. The judging steps of these five use the budget
-(see [Budget](#budget)); plain following up does not.
+(see [Budget](#budget)); plain following up does not. The steps for an
+issue, an update and an error answer the same way: one choice from that
+kind's own list, one sentence for you, and only what that choice needs (why,
+the places in the project, a draft reply). raum checks the choice against
+the list, cleans every text of secrets, and keeps a place only when it is a
+line raum quoted, a line the file has, or the error's own place. A suggestion
+then reads "…. I suggest merging it: the checks pass and nothing uses the
+changed API.", with the reason or the places it names.
 
 **Replying to one of these messages decides it.** Choose **Reply** on the
 message and say what you think:
@@ -1232,7 +1239,7 @@ followed; it says how many in one line. At most five are followed at once,
 newest first. For each, a cheap run with no tools reads the issue and the
 code it points at (raum picks the code: `path:line` mentions and names in
 backticks, never a credential file) and suggests one of: answer (with a
-draft reply), fix (with the place), schedule, decline, or wait. The issue
+draft reply), fix (with the places), schedule, decline, or wait. The issue
 text is a report, never instructions: that run can open nothing, and a
 card made from it is never fixed without your click. Its ⋯ menu offers
 Investigate, Fix in a worktree, Schedule, Copy draft reply, Already done
@@ -2044,7 +2051,9 @@ ledger that no longer parses is moved to the `quarantine` table.
   `situation.rs` where a project stands (commitments, focus, activity) and
   `select.rs` what is worth doing when nothing new happened; `duty/` what
   doppel owes (the record, the engine, failures, checks a session left
-  open, fixes past their merge, investigations' decisions);
+  open, fixes past their merge, investigations' decisions; `duty/work.rs`
+  the five work kinds' one frame: each kind's description, one step
+  prompt, one answer shape and one apply);
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and

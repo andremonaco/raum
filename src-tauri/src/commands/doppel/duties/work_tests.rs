@@ -133,7 +133,7 @@ impl StepEnv for TestEnv {
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or_else(|| {
             Ok(serde_json::json!({
                 "decision": "answer", "summary": "It needs a reply.",
-                "draft": "Thanks, try 1.5.", "evidence": [], "reason": null,
+                "draft": "Thanks, try 1.5.", "places": [], "reason": null,
             }))
         });
         let hold = self.hold.lock().unwrap().clone();
@@ -412,7 +412,7 @@ fn nothing_an_answer_says_changes_a_cap() {
         .unwrap()
         .push_back(Ok(serde_json::json!({
             "decision": "answer", "summary": "It needs a reply.", "draft": "Thanks, try 1.5.",
-            "evidence": [], "reason": null,
+            "places": [], "reason": null,
             "runCap": 99, "run_cap": 99, "runs": 0, "attempts": 0,
             "dailyRunCap": 1000, "daily_budget_cents": 0, "budget": "unlimited",
         })));
@@ -562,7 +562,7 @@ fn issue_text_is_read_only_by_a_tool_less_run() {
     assert!(prompt.contains("\nResizing with two panes open crashes the grid.\n"));
     // Every harness runs a digest without the project.
     let dir = tempfile::tempdir().unwrap();
-    let schema = raum_core::doppel::duty::respond::schema();
+    let schema = work::answer_schema(raum_core::doppel::duty::respond::CHOICES);
     for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
         let spec = raum_core::doppel::headless_spec(
             kind,
@@ -759,7 +759,7 @@ fn red_major(fx: &Fixture, fix: raum_core::config::Autonomy) -> Duty {
             "decision": "fix",
             "summary": "The code needs changes for serde 2.",
             "reason": null,
-            "evidence": ["src/config.rs:40"],
+            "places": ["src/config.rs:40"],
         })));
     duty
 }

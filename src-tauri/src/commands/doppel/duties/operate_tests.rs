@@ -331,8 +331,7 @@ async fn samples_never_enter_the_thread() {
     assert!(job.tool_less);
     assert!(job.prompt.contains("cannot read 'id' of undefined"));
     assert!(!job.prompt.contains("bob@example.com"), "redacted");
-    let answer =
-        json!({ "what": "The user lookup fails for new accounts.", "where": null, "kind": "bug" });
+    let answer = json!({ "decision": "bug", "summary": "The user lookup fails for new accounts.", "places": [] });
     for tell in work::apply_answer(&mut after, &answer, &material, at(1, 10, 5)).unwrap() {
         svc.post_tell(SLUG, &tell);
     }

@@ -440,6 +440,18 @@ impl Duty {
         }
     }
 
+    /// The kind's own state, read from `detail`: the default when there is
+    /// none or it does not read.
+    #[must_use]
+    pub fn detail_as<T: serde::de::DeserializeOwned + Default>(&self) -> T {
+        serde_json::from_value(self.detail.clone()).unwrap_or_default()
+    }
+
+    /// Write the kind's own state into `detail`, its one home.
+    pub fn set_detail<T: Serialize>(&mut self, detail: &T) {
+        self.detail = serde_json::to_value(detail).unwrap_or(serde_json::Value::Null);
+    }
+
     /// The link to show with it: the newest evidence that has one.
     #[must_use]
     pub fn link(&self) -> Option<&str> {
@@ -542,6 +554,11 @@ pub struct NewDuty {
 }
 
 impl NewDuty {
+    /// Write the kind's own state into `detail` ([`Duty::set_detail`]).
+    pub fn set_detail<T: Serialize>(&mut self, detail: &T) {
+        self.detail = serde_json::to_value(detail).unwrap_or(serde_json::Value::Null);
+    }
+
     /// The record as first written, before the store gives it an id.
     pub(crate) fn into_duty(self, id: String, now_ms: u64) -> Duty {
         let closed = !self.state.is_live();
@@ -605,6 +622,19 @@ pub struct Tell {
     pub text: String,
     /// It is about to miss its date: the one case that interrupts.
     pub urgent: bool,
+}
+
+impl Tell {
+    /// `text` about `duty`, not urgent.
+    #[must_use]
+    pub fn of(duty: &Duty, text: impl Into<String>) -> Self {
+        Self {
+            duty_id: duty.id.clone(),
+            item_id: duty.item_id.clone(),
+            text: text.into(),
+            urgent: false,
+        }
+    }
 }
 
 /// A duty for the frontend (the chat, the project picture, the briefing).
