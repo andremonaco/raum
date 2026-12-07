@@ -8,11 +8,10 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, json, scope_ok, scope_value_ok};
+use super::{Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, scope_ok, scope_value_ok};
 use crate::doppel::duty::operate::{OperateWay, observe, target_item};
 use crate::doppel::knowledge::{LogTarget, MAX_LOG_TARGETS, ProbeStatus, validate_probe};
 use crate::doppel::model::{Ledger, Refusal};
-use crate::doppel::origin::Origin;
 use crate::doppel::situation::Change;
 
 /// What an item of the question runs.
@@ -853,93 +852,43 @@ pub fn finish_lookup(
 }
 
 impl Ledger {
-    /// The developer says entry `id` is wrong (plan 25 §3.12): it goes,
-    /// recorded as rejected, and what was built from its part with it:
-    /// its items leave the open question, its allowed checks are paused,
-    /// its pending lookups dropped.
-    pub fn wrong_entry(&mut self, id: &str, by: Origin, now: u64) -> Result<Change, Refusal> {
-        let change = self.understanding.forget_entry(id, by, now)?;
+    /// The developer says entry `id` is wrong (message `seq`; plan 25
+    /// §3.12, review 3 F3): their correction takes its place
+    /// ([`Understanding::called_wrong`](super::Understanding::called_wrong)),
+    /// and what was built from its part goes with it: its items leave the
+    /// open question, its allowed checks are paused, its pending lookups
+    /// dropped.
+    pub fn wrong_entry(&mut self, id: &str, seq: u64, now: u64) -> Result<Change, Refusal> {
+        let change = self.understanding.called_wrong(id, seq, now)?;
         self.take_out_built_from(id, |_| true);
         Ok(change)
     }
 
-    /// The Undo of [`Self::wrong_entry`]: the entry is back, and exactly
-    /// the checks paused because it was called wrong run again. Nothing
-    /// taken out of a question is put back; the next question asks again.
-    pub fn restore_entry(&mut self, entry: Entry) -> Result<Change, Refusal> {
-        let id = entry.id.clone();
-        let change = self.understanding.restore_entry(entry)?;
-        for probe in &mut self.knowledge.probes {
-            if probe.part.as_deref() == Some(id.as_str())
-                && probe.paused.as_deref() == Some(PART_WRONG_PAUSED)
-            {
-                probe.paused = None;
+    /// Undo of the developer's note or correction: `after` goes and
+    /// `before` comes back
+    /// ([`Understanding::put_back`](super::Understanding::put_back)). A part
+    /// that leaves takes what was built from it, as for
+    /// [`Self::wrong_entry`]; a part that comes back runs the checks paused
+    /// because it was called wrong again. Nothing taken out of a question
+    /// is put back; the next question asks again.
+    pub fn put_back_entry(&mut self, after: &Entry, before: Option<Entry>) -> Result<(), Refusal> {
+        let live = |e: &Entry| e.part.is_some() && !e.absent;
+        let back = before.as_ref().filter(|b| live(b)).map(|b| b.id.clone());
+        let stays = back.as_deref() == Some(after.id.as_str()) && live(after);
+        self.understanding.put_back(after, before)?;
+        if live(after) && !stays {
+            self.take_out_built_from(&after.id, |_| true);
+        }
+        if let Some(id) = back.filter(|_| !stays) {
+            for probe in &mut self.knowledge.probes {
+                if probe.part.as_deref() == Some(id.as_str())
+                    && probe.paused.as_deref() == Some(PART_WRONG_PAUSED)
+                {
+                    probe.paused = None;
+                }
             }
         }
-        Ok(change)
-    }
-
-    /// The Undo of a note the developer gave in the chat (plan 25 §3.12).
-    /// `noted` is the entry as the note left it; `before` the entry it
-    /// merged into, if any. With `before` the entry is put back, and when
-    /// that takes scope values away, the part's open items leave the
-    /// question and allowed checks holding one of those values are paused.
-    /// Without, the developer's entry goes and what was built from its
-    /// part as for [`Self::wrong_entry`]. No rejection is recorded.
-    /// `WrongState` when the entry changed since the note.
-    pub fn unnote_entry(
-        &mut self,
-        noted: &Entry,
-        before: Option<Entry>,
-    ) -> Result<Change, Refusal> {
-        let id = noted.id.clone();
-        let at = self
-            .understanding
-            .entries
-            .iter()
-            .position(|e| e.id == id)
-            .ok_or(Refusal::NotFound)?;
-        if self.understanding.entries[at] != *noted {
-            return Err(Refusal::WrongState);
-        }
-        let scope = |e: &Entry| e.part.as_ref().map(|p| p.scope.clone()).unwrap_or_default();
-        let line = format!("Took back: {}", noted.text);
-        let after = match before {
-            Some(before) => {
-                if before.id != id {
-                    return Err(Refusal::Invalid);
-                }
-                let (now_scope, then_scope) = (scope(noted), scope(&before));
-                self.understanding.entries[at] = before.clone();
-                if now_scope != then_scope {
-                    let added: Vec<String> = now_scope
-                        .iter()
-                        .filter(|(k, v)| then_scope.get(*k).is_none_or(|t| t.value != v.value))
-                        .map(|(_, v)| v.value.clone())
-                        .collect();
-                    self.take_out_built_from(&id, |command| {
-                        added
-                            .iter()
-                            .any(|v| command.split_whitespace().any(|w| w.contains(v.as_str())))
-                    });
-                }
-                Some(json(&before))
-            }
-            None => {
-                if !noted.origin.is_developers() {
-                    return Err(Refusal::Protected);
-                }
-                self.understanding.entries.remove(at);
-                self.take_out_built_from(&id, |_| true);
-                None
-            }
-        };
-        Ok(Change {
-            target: id,
-            before: Some(json(noted)),
-            after,
-            line,
-        })
+        Ok(())
     }
 
     /// What was built from part `id`: its items leave the open question

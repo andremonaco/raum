@@ -10,9 +10,11 @@
 //! Everything here is pure. Code checks what an entry cites and the names a
 //! part gives; what is missing is what the study said it could not find,
 //! plus every stage with nothing found at all ([`Understanding::gaps`]).
-//! What the developer called wrong stays out
-//! ([`Understanding::forget_entry`]), and nothing elective starts before
-//! the first overview was shown ([`Understanding::ready`]).
+//! The developer's word stands: what they said, and what they called
+//! wrong, are their own entries, shown to every study, and no other entry
+//! replaces or sits beside one for the same part or the same question
+//! (review 3 F3). Nothing elective starts before the first overview was
+//! shown ([`Understanding::ready`]).
 //!
 //! The model is how the project works, not what is happening: it never
 //! opens a duty, sets a commitment or ranks work. State comes from watches,
@@ -85,8 +87,6 @@ const MAX_PIECE_CHARS: usize = 160;
 const PIECES_PER_STAGE: usize = 3;
 /// What the prompt may say about what doppel cannot see.
 const MAX_NOT_SEEN: usize = 5;
-/// A rejected entry's cited line still counts this many lines away.
-const REJECTED_LINE_SLACK: u32 = 3;
 
 /// One of the nine lifecycle stages. Not [`super::model::Stage`], which
 /// belongs to the watch registry.
@@ -679,29 +679,6 @@ impl Entry {
     }
 }
 
-/// Where a rejected entry was cited: a draft citing the same unchanged
-/// lines is the same claim again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CitedLine {
-    pub path: String,
-    pub line: u32,
-    pub blob: String,
-}
-
-/// What the developer called wrong.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Rejected {
-    /// `stage.slot`.
-    pub slot: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    pub at_ms: u64,
-    /// The entry's file cites.
-    pub cites: Vec<CitedLine>,
-}
-
 /// How far studying the project came.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -772,8 +749,6 @@ pub struct Understanding {
     /// `stage.slot` → when a gap question asked about it.
     pub gap_asked: BTreeMap<String, u64>,
     pub last_gap_question_ms: u64,
-    /// Entry id → what the developer called wrong.
-    pub rejected: BTreeMap<String, Rejected>,
     /// Stages the daily check wants studied again
     /// ([`study::Freshen::restudy`]); cleared by the study that does.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -887,34 +862,6 @@ fn clean_part(slot: &Slot, part: Part) -> Result<Part, Refusal> {
     })
 }
 
-fn file_lines(cites: &[Cite]) -> Vec<CitedLine> {
-    cites
-        .iter()
-        .filter_map(|c| match c {
-            Cite::File {
-                path, line, blob, ..
-            } => Some(CitedLine {
-                path: path.clone(),
-                line: *line,
-                blob: blob.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Every file line of `cites` is one `rejected` cited: the same claim again.
-fn same_lines(files: &[CitedLine], rejected: &Rejected) -> bool {
-    !files.is_empty()
-        && files.iter().all(|f| {
-            rejected.cites.iter().any(|r| {
-                r.path == f.path
-                    && r.blob == f.blob
-                    && r.line.abs_diff(f.line) <= REJECTED_LINE_SLACK
-            })
-        })
-}
-
 pub(crate) fn json(entry: &Entry) -> Value {
     serde_json::to_value(entry).unwrap_or(Value::Null)
 }
@@ -986,37 +933,52 @@ impl Understanding {
         })
     }
 
-    /// The developer called this, or the same claim on the same lines,
-    /// wrong. A part never comes back; a text entry comes back only on new
-    /// evidence (a file that changed at those lines, or other lines).
-    fn turned_down(&self, p: &Prepared) -> bool {
-        let files = file_lines(&p.cites);
-        if let Some(rejected) = self.rejected.get(&p.id) {
-            if p.part.is_some() || files.is_empty() || same_lines(&files, rejected) {
-                return true;
-            }
-        }
-        let slot = p.slot.kind();
-        self.rejected
-            .values()
-            .any(|r| r.slot == slot && same_lines(&files, r))
+    /// The developer's own entries cover this draft (review 3 F3): one
+    /// names the same part and they said it is wrong, or one answers the
+    /// same question, unless both name parts (another part of where it
+    /// runs may sit beside theirs). Their entry with the same id takes
+    /// what it adds (cites, scope), unless they said it is wrong.
+    fn owner_said(&self, p: &Prepared) -> bool {
+        self.entries
+            .iter()
+            .filter(|o| o.origin.is_developers())
+            .any(|o| {
+                if o.id == p.id {
+                    return o.absent;
+                }
+                covers(o, p.slot, p.part.as_ref())
+            })
+    }
+
+    /// The developer's entry `id` was just written: what is not theirs and
+    /// it covers goes.
+    fn make_way(&mut self, id: &str) {
+        let Some(owner) = self.entry(id).cloned() else {
+            return;
+        };
+        self.entries.retain(|e| {
+            e.origin.is_developers()
+                || e.id == owner.id
+                || parse_slot(&e.kind()).is_none_or(|slot| !covers(&owner, slot, e.part.as_ref()))
+        });
     }
 
     /// Note what `origin` stands behind. Returns the entry's id.
     ///
     /// Refuses empty text and a part that does not fit the slot or whose
     /// name fails [`scope_value_ok`] (`Invalid`), anything not the
-    /// developer's without a cite (`NoEvidence`), what the developer called
-    /// wrong (`TurnedDown`), and a slot full of the developer's or code's
-    /// entries (`Full`). A duplicate refreshes the entry, merges its cites
-    /// and scope and takes the better origin.
+    /// developer's without a cite (`NoEvidence`), anything not the
+    /// developer's where their own entries cover it (`TurnedDown`), and a
+    /// slot full of the developer's or code's entries (`Full`). A duplicate
+    /// refreshes the entry, merges its cites and scope and takes the better
+    /// origin.
     pub fn add(&mut self, d: EntryDraft, origin: Origin, now: u64) -> Result<String, Refusal> {
         let p = Self::prepare(d, origin)?;
         self.insert(p, origin, now)
     }
 
     fn insert(&mut self, p: Prepared, origin: Origin, now: u64) -> Result<String, Refusal> {
-        if !origin.is_developers() && self.turned_down(&p) {
+        if !origin.is_developers() && self.owner_said(&p) {
             return Err(Refusal::TurnedDown);
         }
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == p.id) {
@@ -1076,44 +1038,18 @@ impl Understanding {
         Ok(p.id)
     }
 
-    /// Forget the entry `id` on behalf of `by`. A model run may forget only
-    /// model entries (one that read outside text only what such runs
-    /// wrote), code only code's; the developer any, and then it is recorded
-    /// as wrong so the same claim is not added again.
-    pub fn forget_entry(&mut self, id: &str, by: Origin, now: u64) -> Result<Change, Refusal> {
+    /// Forget the entry `id` on behalf of `by`: the developer's entries only
+    /// on their own behalf.
+    pub fn forget_entry(&mut self, id: &str, by: Origin) -> Result<Change, Refusal> {
         let at = self
             .entries
             .iter()
             .position(|e| e.id == id)
             .ok_or(Refusal::NotFound)?;
-        let of = self.entries[at].origin;
-        let allowed = if by.is_developers() {
-            true
-        } else if by == Origin::ObservedByCode {
-            of == Origin::ObservedByCode
-        } else if by == Origin::ModelFromOutsideText {
-            // Who wrote it, not whether it is vouched for: outside text
-            // removes only what outside text wrote, never one of unknown
-            // origin.
-            of == Origin::ModelFromOutsideText
-        } else {
-            is_model(of)
-        };
-        if !allowed {
+        if self.entries[at].origin.is_developers() && !by.is_developers() {
             return Err(Refusal::Protected);
         }
         let entry = self.entries.remove(at);
-        if by.is_developers() {
-            self.rejected.insert(
-                entry.id.clone(),
-                Rejected {
-                    slot: entry.kind(),
-                    provider: entry.part.as_ref().map(|p| p.provider.clone()),
-                    at_ms: now,
-                    cites: file_lines(&entry.cites),
-                },
-            );
-        }
         Ok(Change {
             target: entry.id.clone(),
             before: Some(json(&entry)),
@@ -1122,44 +1058,91 @@ impl Understanding {
         })
     }
 
-    /// Put back an entry the developer called wrong (the Undo of "wrong"):
-    /// the rejection is cleared and the entry is back as it was. Refuses
-    /// `Full` rather than dropping another entry, and `WrongState` when a
-    /// different entry holds its id by now. Putting back what is there is a
-    /// no-op.
-    pub fn restore_entry(&mut self, entry: Entry) -> Result<Change, Refusal> {
-        let slot = parse_slot(&entry.kind()).ok_or(Refusal::Invalid)?;
-        let value = json(&entry);
-        if let Some(current) = self.entry(&entry.id) {
-            if *current != entry {
+    /// The developer said entry `id` is wrong (message `seq`; review 3 F3):
+    /// it goes, and their correction is their own entry in its place, "Not
+    /// …" in that question. For a part it names the part and does not
+    /// apply, so no check is built from it and the part is not noted again
+    /// by anyone else. `before` is the entry, `after` the correction.
+    pub fn called_wrong(&mut self, id: &str, seq: u64, now: u64) -> Result<Change, Refusal> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(Refusal::NotFound)?;
+        let slot = parse_slot(&self.entries[at].kind()).ok_or(Refusal::Invalid)?;
+        let wrong = self.entries.remove(at);
+        let (text, part) = match &wrong.part {
+            Some(part) => (
+                format!("Not {}", part_label(part)),
+                Some(Part {
+                    provider: part.provider.clone(),
+                    name: part.name.clone(),
+                    ..Part::default()
+                }),
+            ),
+            None => (format!("Not \"{}\"", wrong.text), None),
+        };
+        let draft = EntryDraft {
+            slot,
+            text,
+            absent: part.is_some(),
+            cites: vec![Cite::Message { seq }],
+            part,
+        };
+        let added = Self::prepare(draft, Origin::DeveloperTyped)
+            .and_then(|p| self.insert(p, Origin::DeveloperTyped, now));
+        let id = match added {
+            Ok(id) => id,
+            Err(e) => {
+                self.entries.insert(at, wrong);
+                return Err(e);
+            }
+        };
+        self.make_way(&id);
+        let after = self.entry(&id).map(json);
+        Ok(Change {
+            target: wrong.id.clone(),
+            before: Some(json(&wrong)),
+            after,
+            line: format!("Taken out: {}", wrong.text),
+        })
+    }
+
+    /// Undo of the developer's note or correction (review 3 F3): `after`
+    /// must still be there as it was left (apart from when a pass last
+    /// wrote it); it goes, and `before` comes back. `WrongState` when it
+    /// changed since or another entry holds `before`'s id, `NotFound` when
+    /// it is gone.
+    pub fn put_back(&mut self, after: &Entry, before: Option<Entry>) -> Result<(), Refusal> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.id == after.id)
+            .ok_or(Refusal::NotFound)?;
+        let settled = |e: &Entry| Entry {
+            seen_ms: 0,
+            ..e.clone()
+        };
+        if settled(&self.entries[at]) != settled(after) {
+            return Err(Refusal::WrongState);
+        }
+        if let Some(b) = &before {
+            if b.id != after.id && self.entry(&b.id).is_some() {
                 return Err(Refusal::WrongState);
             }
-            self.rejected.remove(&entry.id);
-            return Ok(Change {
-                target: entry.id.clone(),
-                before: Some(value.clone()),
-                after: Some(value),
-                line: format!("Already there: {}", entry.text),
-            });
         }
-        if self.in_slot(slot).count() >= MAX_PER_SLOT || self.entries.len() >= MAX_ENTRIES {
-            return Err(Refusal::Full);
+        match before {
+            Some(b) => self.entries[at] = b,
+            None => {
+                self.entries.remove(at);
+            }
         }
-        self.rejected.remove(&entry.id);
-        let line = format!("Put back: {}", entry.text);
-        let target = entry.id.clone();
-        self.entries.push(entry);
-        Ok(Change {
-            target,
-            before: None,
-            after: Some(value),
-            line,
-        })
+        Ok(())
     }
 
     /// What the developer said in the chat (message `seq`) about `slot`
     /// (`stage.slot`): typed by them, citing their message, scope values
-    /// from it. Clears a rejection of the same entry.
+    /// from it. What is not theirs and it covers goes.
     pub fn note_from_owner(
         &mut self,
         slot: &str,
@@ -1185,7 +1168,7 @@ impl Understanding {
         let p = Self::prepare(draft, Origin::DeveloperTyped)?;
         let before = self.entry(&p.id).map(json);
         let id = self.insert(p, Origin::DeveloperTyped, now)?;
-        self.rejected.remove(&id);
+        self.make_way(&id);
         let entry = self.entry(&id).cloned().unwrap_or_default();
         Ok(Change {
             target: id,
@@ -1443,6 +1426,16 @@ fn is_model(origin: Origin) -> bool {
     !origin.is_developers() && origin != Origin::ObservedByCode
 }
 
+/// The developer's entry `owner` covers an entry in `slot` naming `part`:
+/// it names the same part and does not apply (they said it is wrong), or
+/// it answers the same question and not both name parts.
+fn covers(owner: &Entry, slot: &Slot, part: Option<&Part>) -> bool {
+    let same_part = matches!((&owner.part, part), (Some(a), Some(b))
+        if a.provider == b.provider && a.name.eq_ignore_ascii_case(&b.name));
+    let same_slot = owner.stage == slot.stage && owner.slot == slot.key;
+    (same_part && owner.absent) || (same_slot && !(owner.part.is_some() && part.is_some()))
+}
+
 /// "Fly.io app `raum-web`".
 pub(crate) fn part_label(part: &Part) -> String {
     let label = find_provider(&part.provider).map_or(part.provider.as_str(), |p| p.label);
@@ -1452,7 +1445,12 @@ pub(crate) fn part_label(part: &Part) -> String {
 /// An entry in a stage line.
 fn piece(e: &Entry, voice: Voice) -> String {
     if e.absent {
-        return format!("None: {}", e.text);
+        // "Not Fly.io app `shop-web`": the developer said it is wrong.
+        return if e.part.is_some() {
+            e.text.clone()
+        } else {
+            format!("None: {}", e.text)
+        };
     }
     let mut out = match &e.part {
         Some(part) => format!("{}: {}", part_label(part), e.text),

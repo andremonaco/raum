@@ -43,7 +43,7 @@ use super::prompt::render_knowledge;
 use super::secrets::{is_secret_path, redact_text};
 use super::understanding::study::{FilesPass, pass_max_entries};
 use super::understanding::survey::{Material, Shown, Survey, excerpt};
-use super::understanding::{LifeStage, PROVIDERS, Slot, stage_slots};
+use super::understanding::{Entry, LifeStage, PROVIDERS, Slot, stage_slots};
 use crate::agent::AgentKind;
 use crate::review::transcript::SessionDigest;
 
@@ -1078,12 +1078,28 @@ fn file_block(m: &Material, left: usize) -> Option<(String, Material)> {
 /// recent work it noted, to forget what is done.
 pub fn render_model_for_study(ledger: &Ledger, recent_work: bool) -> String {
     let model = &ledger.understanding;
-    let mut p = String::from("# What you have noted\n");
-    if model.entries.is_empty() {
+    let mut p = String::new();
+    let theirs = |e: &&Entry| e.origin.is_developers();
+    if model.entries.iter().any(|e| theirs(&e)) {
+        p.push_str(DEVELOPER_SAID_HEAD);
+        for e in model.entries.iter().filter(theirs) {
+            let part = e.part.as_ref().map_or(String::new(), |part| {
+                format!(" (part: {}:{})", part.provider, part.name)
+            });
+            let _ = writeln!(p, "- `{}`: {}{part}", e.kind(), redact_text(&e.text));
+        }
+        p.push('\n');
+    }
+    p.push_str("# What you have noted\n");
+    if !model.entries.iter().any(|e| !theirs(&e)) {
         p.push_str("(nothing yet)\n");
     }
     for stage in LifeStage::ALL {
-        let entries: Vec<_> = model.entries.iter().filter(|e| e.stage == stage).collect();
+        let entries: Vec<_> = model
+            .entries
+            .iter()
+            .filter(|e| e.stage == stage && !theirs(e))
+            .collect();
         if entries.is_empty() {
             continue;
         }
@@ -1205,6 +1221,11 @@ const CHECKLIST: &str = "Answer every question below from the material. For each
 is not deployed), or `unknown` with what you would need to see. Any question may be answered \
 from any file you were shown. If a file names a service (Sentry, Application Insights) and you \
 cannot tell which one, say so in `unknown` and cite the line.";
+
+/// Before the developer's own entries (review 3 F3).
+const DEVELOPER_SAID_HEAD: &str = "# The developer said (never contradict, never restate)\n\
+These are theirs, true even where a file says otherwise. Note nothing else for a question they \
+answered, and never again a part they said is wrong (\"Not …\").\n";
 
 /// The rule of the chats pass: chats cannot confirm, so it answers only
 /// what they show.

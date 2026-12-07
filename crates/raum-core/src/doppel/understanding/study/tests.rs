@@ -985,3 +985,48 @@ fn a_pass_folds_in_verified_entries_and_records_its_material() {
     ledger.fold_study_pass(chats(), &ops(vec![]), &Shown::default(), &s, NOW);
     assert!(ledger.understanding.material.is_empty());
 }
+
+#[test]
+fn the_developers_entries_are_shown_to_every_study_as_theirs() {
+    let mut ledger = Ledger::default();
+    let fly = ledger
+        .understanding
+        .add(
+            EntryDraft {
+                slot: parse_slot("deploy.targets").unwrap(),
+                text: "Runs as shop-web".into(),
+                absent: false,
+                cites: vec![Cite::File {
+                    path: "fly.toml".into(),
+                    line: 1,
+                    quote: "app = \"shop-web\"".into(),
+                    blob: "b1".into(),
+                }],
+                part: Some(Part {
+                    provider: "fly".into(),
+                    name: "shop-web".into(),
+                    ..Part::default()
+                }),
+            },
+            MODEL,
+            NOW,
+        )
+        .unwrap();
+    ledger.understanding.called_wrong(&fly, 3, NOW).unwrap();
+    ledger
+        .understanding
+        .note_from_owner("observe.monitoring", "Sentry project web", None, 4, NOW)
+        .unwrap();
+    let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
+    assert!(
+        shown.starts_with(
+            "# The developer said (never contradict, never restate)\n\
+             These are theirs, true even where a file says otherwise. Note nothing else for a \
+             question they answered, and never again a part they said is wrong (\"Not …\").\n\
+             - `deploy.targets`: Not Fly.io app `shop-web` (part: fly:shop-web)\n\
+             - `observe.monitoring`: Sentry project web\n\n\
+             # What you have noted\n(nothing yet)\n"
+        ),
+        "{shown}"
+    );
+}

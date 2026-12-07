@@ -70,14 +70,6 @@ fn note_refused(refusal: Refusal, slot: &str) -> String {
     }
 }
 
-/// An entry as Undo compares it: without when a pass last wrote it.
-fn settled(entry: &Entry) -> Entry {
-    Entry {
-        seen_ms: 0,
-        ..entry.clone()
-    }
-}
-
 /// What [`apply`] needs besides the effect and the ledger.
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyCtx<'a> {
@@ -305,7 +297,7 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 *p = pauses;
             }
             // Always the developer's click: it only ever waits for one.
-            match ledger.wrong_entry(&entry_id, Origin::DeveloperClick, now_ms) {
+            match ledger.wrong_entry(&entry_id, e.message_seq, now_ms) {
                 Ok(change) => take_change(e, change, now_ms),
                 Err(Refusal::NotFound) => refuse(e, NOTE_GONE, now_ms),
                 Err(_) => refuse(e, CHANGED_SINCE, now_ms),
@@ -469,26 +461,14 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
                 _ => false,
             }
         }
-        Effect::Note { .. } => {
-            let noted: Option<Entry> = parse(e.after.as_ref());
+        // The developer's note or correction: `after` goes, `before` is
+        // back (review 3 F3).
+        Effect::Note { .. } | Effect::Wrong { .. } => {
+            let after: Option<Entry> = parse(e.after.as_ref());
             let before: Option<Entry> = parse(e.before.as_ref());
-            let current = noted
-                .as_ref()
-                .and_then(|n| ledger.understanding.entry(&n.id))
-                .filter(|c| noted.as_ref().is_some_and(|n| settled(c) == settled(n)))
-                .cloned();
-            match current {
-                Some(current) if e.before.is_none() || before.is_some() => {
-                    ledger.unnote_entry(&current, before).is_ok()
-                }
-                _ => false,
-            }
-        }
-        Effect::Wrong { entry_id, .. } => {
-            let before: Option<Entry> = parse(e.before.as_ref());
-            match before {
-                Some(before) if ledger.understanding.entry(entry_id).is_none() => {
-                    ledger.restore_entry(before).is_ok()
+            match after {
+                Some(after) if e.before.is_none() || before.is_some() => {
+                    ledger.put_back_entry(&after, before).is_ok()
                 }
                 _ => false,
             }

@@ -447,7 +447,9 @@ fn entry_view(e: &Entry, now: u64, offset_min: i32) -> EntryView {
         slot: e.slot.clone(),
         slot_label: parse_slot(&e.kind()).map_or("", |s| s.missing),
         text: e.text.clone(),
-        absent: e.absent,
+        // A part that does not apply is the developer's "Not …", which
+        // reads as its own sentence.
+        absent: e.absent && e.part.is_none(),
         cites: e
             .cites
             .iter()

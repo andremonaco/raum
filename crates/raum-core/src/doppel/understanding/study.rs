@@ -222,7 +222,7 @@ pub fn apply_study_ops(
                     .is_some_and(|id| id.trim().starts_with('u')) =>
             {
                 let id = op.id.as_deref().unwrap_or_default().trim();
-                match ledger.understanding.forget_entry(id, origin, now) {
+                match ledger.understanding.forget_entry(id, origin) {
                     Ok(_) => report.forgotten.push(id.to_string()),
                     Err(e) => report.refused.push((name, e)),
                 }
@@ -272,7 +272,11 @@ fn add_reason(op: &DoppelOp, slot: &Slot, e: Refusal) -> String {
     let what = what(op, slot);
     match e {
         Refusal::Empty => format!("{what}: the note was empty."),
-        Refusal::TurnedDown => format!("{what}: the developer said this is wrong."),
+        Refusal::TurnedDown => {
+            format!(
+                "{what}: the developer said what is true there; never contradict or restate it."
+            )
+        }
         Refusal::Full => format!("{what}: there is no room left for it."),
         _ => format!("{what}: raum could not take it."),
     }

@@ -249,12 +249,9 @@ fn the_same_entry_twice_keeps_its_id_and_takes_the_better_origin() {
 }
 
 #[test]
-fn a_full_slot_drops_the_oldest_model_entry_never_the_developers() {
+fn a_full_slot_drops_the_oldest_model_entry_never_codes() {
     let mut model = Understanding::default();
     let msg = || vec![Cite::Message { seq: 1 }];
-    let dev = model
-        .add(draft("product.what", "developer said", msg()), DEV, 0)
-        .unwrap();
     let code = model
         .add(
             draft("product.what", "code saw", vec![file("a", 1)]),
@@ -262,45 +259,44 @@ fn a_full_slot_drops_the_oldest_model_entry_never_the_developers() {
             1,
         )
         .unwrap();
-    let oldest = model
-        .add(
-            draft("product.what", "model one", vec![file("a", 1)]),
-            MODEL,
-            2,
-        )
-        .unwrap();
-    model
-        .add(
-            draft("product.what", "model two", vec![file("a", 1)]),
-            MODEL,
-            3,
-        )
-        .unwrap();
-    model
-        .add(
-            draft("product.what", "model three", vec![file("a", 1)]),
-            MODEL,
-            4,
-        )
-        .unwrap();
+    let mut ids = Vec::new();
+    for (n, text) in ["model one", "model two", "model three", "model four"]
+        .into_iter()
+        .enumerate()
+    {
+        ids.push(
+            model
+                .add(
+                    draft("product.what", text, vec![file("a", 1)]),
+                    MODEL,
+                    2 + n as u64,
+                )
+                .unwrap(),
+        );
+    }
     assert_eq!(model.entries.len(), MAX_PER_SLOT);
-    assert!(model.entry(&oldest).is_none());
-    assert!(model.entry(&dev).is_some() && model.entry(&code).is_some());
+    assert!(model.entry(&ids[0]).is_none());
+    assert!(model.entry(&code).is_some());
 
+    // The developer's never make way; nothing else sits beside them.
     let mut kept = Understanding::default();
     for n in 0..MAX_PER_SLOT {
         kept.add(draft("product.what", &format!("said {n}"), msg()), DEV, 0)
             .unwrap();
     }
     assert_eq!(
-        kept.add(draft("product.what", "model", vec![file("a", 1)]), MODEL, 5),
+        kept.add(draft("product.what", "said more", msg()), DEV, 5),
         Err(Refusal::Full)
+    );
+    assert_eq!(
+        kept.add(draft("product.what", "model", vec![file("a", 1)]), MODEL, 5),
+        Err(Refusal::TurnedDown)
     );
     assert_eq!(kept.entries.len(), MAX_PER_SLOT);
 }
 
 #[test]
-fn forget_entry_follows_origin() {
+fn forget_entry_keeps_the_developers_entries() {
     let mut model = Understanding::default();
     let dev = model
         .add(
@@ -328,29 +324,16 @@ fn forget_entry_follows_origin() {
         )
         .unwrap();
 
-    assert_eq!(model.forget_entry(&dev, MODEL, 2), Err(Refusal::Protected));
-    assert_eq!(model.forget_entry(&code, MODEL, 2), Err(Refusal::Protected));
-    assert_eq!(model.forget_entry(&dev, CODE, 2), Err(Refusal::Protected));
-    assert_eq!(
-        model.forget_entry(&by_model, CODE, 2),
-        Err(Refusal::Protected)
-    );
-    assert_eq!(
-        model.forget_entry("u000000", DEV, 2),
-        Err(Refusal::NotFound)
-    );
-
-    let change = model.forget_entry(&code, CODE, 2).unwrap();
+    // Two writers matter: the developer, and everyone else.
+    assert_eq!(model.forget_entry(&dev, MODEL), Err(Refusal::Protected));
+    assert_eq!(model.forget_entry(&dev, CODE), Err(Refusal::Protected));
+    assert_eq!(model.forget_entry("u000000", DEV), Err(Refusal::NotFound));
+    let change = model.forget_entry(&code, MODEL).unwrap();
     assert!(change.after.is_none() && change.before.is_some());
-    assert!(model.rejected.is_empty(), "code forgetting records nothing");
-    model.forget_entry(&by_model, MODEL, 2).unwrap();
-    assert!(model.rejected.is_empty());
-
-    let change = model.forget_entry(&dev, Origin::DeveloperClick, 3).unwrap();
+    model.forget_entry(&by_model, CODE).unwrap();
+    let change = model.forget_entry(&dev, Origin::DeveloperClick).unwrap();
     assert_eq!(change.target, dev);
     assert!(model.entries.is_empty());
-    assert_eq!(model.rejected[&dev].slot, "product.users");
-    assert_eq!(model.rejected[&dev].at_ms, 3);
 }
 
 #[test]
@@ -705,7 +688,7 @@ fn note_from_owner_is_typed_cites_the_message_and_round_trips_its_change() {
 }
 
 #[test]
-fn what_the_developer_called_wrong_is_not_added_again() {
+fn what_the_developer_said_stands() {
     let mut model = Understanding::default();
     let fly = || {
         with_part(
@@ -715,8 +698,18 @@ fn what_the_developer_called_wrong_is_not_added_again() {
         )
     };
     let id = model.add(fly(), MODEL, 1).unwrap();
-    model.forget_entry(&id, Origin::DeveloperClick, 2).unwrap();
-    // The same part, from the study, the survey and a look.
+    let change = model.called_wrong(&id, 9, 2).unwrap();
+    // Their correction takes its place: the part, which does not apply.
+    let said = model.entry(&id).unwrap();
+    assert_eq!(
+        (said.origin, said.absent, said.text.as_str()),
+        (DEV, true, "Not Fly.io app `raum-web`")
+    );
+    assert_eq!(said.cites, [Cite::Message { seq: 9 }]);
+    assert!(model.parts().is_empty(), "no check is built from it");
+    assert!(change.before.is_some() && change.after.is_some());
+    // The same part, from the study, the survey and outside text, even
+    // from a file that changed since: never again.
     for origin in [MODEL, CODE, Origin::ModelFromOutsideText] {
         assert_eq!(
             model.add(fly(), origin, 3),
@@ -724,72 +717,92 @@ fn what_the_developer_called_wrong_is_not_added_again() {
             "{origin:?}"
         );
     }
-    // Even with a file that changed since: a part never comes back.
     let changed = with_part(
         "deploy.targets",
         part("fly", "raum-web"),
         vec![file_at("fly.toml", 1, "app", "b2")],
     );
     assert_eq!(model.add(changed, MODEL, 3), Err(Refusal::TurnedDown));
-    // A text entry, rephrased, citing the same unchanged lines.
-    let pipeline = |text: &str, line: u32, blob: &str| {
+    // Another part may sit beside it; words without a part may not.
+    assert!(
+        model
+            .add(
+                with_part(
+                    "deploy.targets",
+                    part("render", "raum-web"),
+                    vec![file("render.yaml", 2)]
+                ),
+                MODEL,
+                3
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        model.add(
+            draft("deploy.targets", "Runs on Fly", vec![file("README.md", 3)]),
+            MODEL,
+            3
+        ),
+        Err(Refusal::TurnedDown)
+    );
+
+    // Words called wrong: nothing else is noted for that question.
+    let pipeline = |text: &str| {
         draft(
             "deploy.pipeline",
             text,
-            vec![file_at(
-                ".github/workflows/deploy.yml",
-                line,
-                "flyctl",
-                blob,
-            )],
+            vec![file(".github/workflows/deploy.yml", 10)],
         )
     };
     let id = model
-        .add(pipeline("Deploys with flyctl", 10, "b1"), MODEL, 4)
+        .add(pipeline("Deploys with flyctl"), MODEL, 4)
         .unwrap();
-    model.forget_entry(&id, DEV, 5).unwrap();
-    assert_eq!(
-        model.add(pipeline("Deploys with flyctl", 10, "b1"), MODEL, 6),
-        Err(Refusal::TurnedDown)
-    );
-    assert_eq!(
-        model.add(pipeline("Deployed by flyctl in CI", 12, "b1"), MODEL, 6),
-        Err(Refusal::TurnedDown)
-    );
-    // A line elsewhere in the file is other evidence.
+    model.called_wrong(&id, 10, 5).unwrap();
+    assert!(model.entry(&id).is_none());
     assert!(
         model
-            .add(pipeline("Deployed by CI", 40, "b1"), MODEL, 6)
-            .is_ok()
+            .entries
+            .iter()
+            .any(|e| e.text == "Not \"Deploys with flyctl\"" && e.origin == DEV)
     );
-    // The file changed at those lines: new evidence.
-    assert!(
-        model
-            .add(pipeline("Deployed by flyctl in CI", 12, "b2"), MODEL, 6)
-            .is_ok()
-    );
-    assert!(
-        model
-            .add(pipeline("Deploys with flyctl", 10, "b2"), MODEL, 6)
-            .is_ok()
-    );
+    for text in ["Deploys with flyctl", "Deployed by flyctl in CI"] {
+        assert_eq!(
+            model.add(pipeline(text), MODEL, 6),
+            Err(Refusal::TurnedDown)
+        );
+    }
 
-    // The developer saying it clears the rejection.
-    let change = model
-        .note_from_owner(
-            "deploy.targets",
-            "On Fly again",
-            Some(part("fly", "raum-web")),
-            9,
+    // What the developer notes makes way: nothing else stays beside it.
+    let what = model
+        .add(
+            draft("product.what", "A terminal", vec![file("README.md", 1)]),
+            MODEL,
             7,
         )
         .unwrap();
-    assert!(!model.rejected.contains_key(&change.target));
-    assert!(model.add(fly(), MODEL, 8).is_ok());
+    model
+        .note_from_owner("product.what", "A terminal for agents", None, 11, 8)
+        .unwrap();
+    assert!(model.entry(&what).is_none());
+    // Their part takes what a file adds to it.
+    let mut model = Understanding::default();
+    let change = model
+        .note_from_owner(
+            "deploy.targets",
+            "On Fly",
+            Some(part("fly", "raum-web")),
+            12,
+            9,
+        )
+        .unwrap();
+    assert_eq!(model.add(fly(), MODEL, 10), Ok(change.target.clone()));
+    let theirs = model.entry(&change.target).unwrap();
+    assert_eq!((theirs.origin, theirs.text.as_str()), (DEV, "On Fly"));
+    assert_eq!(theirs.cites.len(), 2);
 }
 
 #[test]
-fn restore_entry_clears_the_rejection_and_respects_the_caps() {
+fn put_back_needs_the_entry_as_it_was_left() {
     let mut model = Understanding::default();
     let id = model
         .add(
@@ -798,37 +811,28 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
             1,
         )
         .unwrap();
-    let wrong = model.forget_entry(&id, DEV, 2).unwrap();
-    let entry: Entry = serde_json::from_value(wrong.before.unwrap()).unwrap();
-    let change = model.restore_entry(entry.clone()).unwrap();
-    assert!(change.before.is_none() && change.after.is_some());
-    assert!(model.rejected.is_empty());
+    let before = model.entry(&id).cloned().unwrap();
+    let change = model
+        .note_from_owner("product.what", "A terminal for agents", None, 4, 2)
+        .unwrap();
+    let after: Entry = serde_json::from_value(change.after.unwrap()).unwrap();
+    // A pass writing it again since does not count.
+    model.entries.iter_mut().for_each(|e| e.seen_ms += 9);
+    model.put_back(&after, Some(before.clone())).unwrap();
+    assert_eq!(model.entries, std::slice::from_ref(&before));
+    // Gone, or changed since: refused.
     assert_eq!(
-        model.entry(&id).map(|e| e.text.as_str()),
-        Some("A terminal")
+        model.put_back(&after, Some(before.clone())),
+        Err(Refusal::NotFound)
     );
-    // Twice is a no-op.
-    assert!(model.restore_entry(entry.clone()).unwrap().is_noop());
-
-    // A slot filled since: refused rather than dropping another.
-    model.forget_entry(&id, DEV, 5).unwrap();
-    for n in 0..MAX_PER_SLOT {
-        model
-            .add(
-                draft(
-                    "product.what",
-                    &format!("said {n}"),
-                    vec![Cite::Message { seq: 1 }],
-                ),
-                DEV,
-                6,
-            )
-            .unwrap();
-    }
-    assert_eq!(model.restore_entry(entry), Err(Refusal::Full));
-    assert!(
-        model.rejected.contains_key(&id),
-        "a refused restore keeps the rejection"
+    let change = model
+        .note_from_owner("product.what", "A terminal for agents", None, 5, 3)
+        .unwrap();
+    let after: Entry = serde_json::from_value(change.after.unwrap()).unwrap();
+    model.entries.iter_mut().for_each(|e| e.text.push('!'));
+    assert_eq!(
+        model.put_back(&after, Some(before)),
+        Err(Refusal::WrongState)
     );
 }
 

@@ -338,8 +338,8 @@ You can also tell it how the project works ("it's monitored in Sentry,
 project web"): it notes what you said, close to your words, with your
 message as where it comes from, and only names that are in your message
 exactly as you wrote them. Say that something it noted is wrong and it asks once before
-forgetting it; it does not pick it up from your files again, and checks
-built from it pause until you undo that. "Not the az one" leaves that check
+forgetting it; it keeps that you said so, does not note it from your files again, and
+checks built from it pause until you undo that. "Not the az one" leaves that check
 out of the checks it is asking to run. No message lets it run a check: only
 **Allow** under its question does.
 
@@ -855,11 +855,16 @@ any message to the project, a reply or not (see
 web" becomes your own note, in your words, citing your message; a name or a
 value that is not in your message is not kept. When you pasted the text, or
 answered something written outside raum, it asks before noting it. "That is
-wrong, we left Fly" takes the note out once you confirm it, and pauses the
-checks built from it; Undo in the message's ⋯ menu puts both back. Undo of
-a note takes it out again, and only while it is still as you left it. A
-message never allows a check: a part you name gets checks only through the
-next question, answered with a click.
+wrong, we left Fly" takes the note out once you confirm it, puts your own
+note in its place ("Not Fly.io app `shop-web`"), and pauses the checks built
+from it; Undo in the message's ⋯ menu puts back the note and the checks.
+Undo of a note takes it out again, and puts back what it replaced, only
+while it is still as you left it. Your notes are shown to every later study
+as yours, never to contradict or repeat: while you have a note on a
+question, doppel notes nothing else for it (another running part beside
+yours excepted), and a part you said is wrong is not noted again. A message
+never allows a check: a part you name gets checks only through the next
+question, answered with a click.
 
 **Staying current.** Once a day code compares each area's files with the
 ones the last study read. An area whose files changed (a new workflow, a
