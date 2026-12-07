@@ -7,11 +7,10 @@
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
-    SHIP_DENIED, extract_ops, json_lines, schema_contract,
+    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, UnattendedRun, extract_ops,
+    json_lines, schema_contract,
 };
 use crate::agent::AgentKind;
-use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
 use crate::doppel::secrets::SECRET_PATH_GLOBS;
@@ -45,7 +44,6 @@ impl HeadlessHarness for OpenCode {
             // `OPENCODE_DB=:memory:`.
             ephemeral: true,
             reports_plan_use: false,
-            reports_cost: true,
             // No OS sandbox: tool lists in config only.
             isolated_worker: false,
         }
@@ -135,6 +133,7 @@ impl HeadlessHarness for OpenCode {
                 acc.output_tokens += n(tokens, "output") + n(tokens, "reasoning");
                 if let Some(cache) = tokens.get("cache") {
                     acc.cached_tokens += n(cache, "read") + n(cache, "write");
+                    acc.cache_write_tokens += n(cache, "write");
                 }
                 if let Some(cost) = part.get("cost").and_then(Value::as_f64) {
                     acc.cost_usd = Some(acc.cost_usd.unwrap_or(0.0) + cost);
@@ -164,83 +163,14 @@ impl HeadlessHarness for OpenCode {
     // raum-owned sandboxed agent exists for a fix session yet, so
     // `Capabilities::isolated_worker` stays false.
 
-    /// Permissions come from config, not flags: these select the role's
-    /// raum-owned agent ([`gate_agent`]), which [`Self::gate_command`]
-    /// defines for the run.
-    fn gate_flags(&self, role: GateRole) -> &'static str {
-        match role {
-            GateRole::Ship => "--agent raum-gate-ship",
-            GateRole::Review => "--agent raum-gate-review",
-        }
-    }
-
-    /// `env <agent config> opencode run <flags> '<prompt + contract>'` with
-    /// the built-in flags. The user's own flags are their own posture and
-    /// run without raum's agent. A read-only reviewer also loads nothing
-    /// from the checkout it reviews (the branch's own `opencode.json` and
-    /// `.opencode/` could start MCP servers or plugins) and no external
-    /// plugin, as doppel's own runs ([`HeadlessHarness::spec`]).
-    fn gate_command(&self, run: &GateRun<'_>) -> String {
-        let agent = match (run.custom_flags(), run.role) {
-            (Some(_), _) => String::new(),
-            (None, GateRole::Ship) => format!("{} ", gate_agent(run.role).shell_env()),
-            (None, GateRole::Review) => format!(
-                "{} OPENCODE_PURE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1 ",
-                gate_agent(run.role).shell_env()
-            ),
-        };
+    /// `opencode run <flags> '<prompt + contract>'`. OpenCode takes
+    /// permissions from config, so the run has the user's own posture.
+    fn unattended_command(&self, run: &UnattendedRun<'_>) -> String {
         format!(
-            "{agent}opencode run{} {}",
-            run.flags_for(self),
+            "opencode run{} {}",
+            run.flags_suffix(),
             run.prompt_with_contract()
         )
-    }
-}
-
-/// The raum-owned agent of a review-gate `role`, the same permissions the
-/// other harnesses get from their `gate_flags`: everything denied, then
-///
-/// * **Ship** — read files, edit them outside the git directory, run the
-///   [`SHIP_COMMANDS`] but none of the [`SHIP_DENIED`] (no merge, `gh api`
-///   only to read, no git option that runs another program);
-/// * **Review** — read files and run `git log/diff/show/status` and
-///   `gh pr view/diff`.
-///
-/// OpenCode checks every command of a compound line on its own, and the
-/// last matching rule wins, so the denials come after the allows.
-#[must_use]
-pub fn gate_agent(role: GateRole) -> InlineAgent {
-    const READ: [&str; 4] = ["read", "grep", "glob", "list"];
-    match role {
-        GateRole::Ship => {
-            let allow: Vec<String> = SHIP_COMMANDS.iter().map(|c| format!("{c}*")).collect();
-            let allow: Vec<&str> = allow.iter().map(String::as_str).collect();
-            InlineAgent::new(
-                "raum-gate-ship",
-                "raum review gate: ship the pull request, never merge it",
-                &READ,
-            )
-            // `.git/config` and `.git/hooks` would run commands later on.
-            .allow_matching("edit", &["*"], &[".git/*", "*/.git/*"])
-            .allow_matching("bash", &allow, SHIP_DENIED)
-        }
-        GateRole::Review => InlineAgent::new(
-            "raum-gate-review",
-            "raum review gate: read-only review",
-            &READ,
-        )
-        .allow_matching(
-            "bash",
-            &[
-                "git log*",
-                "git diff*",
-                "git show*",
-                "git status*",
-                "gh pr view*",
-                "gh pr diff*",
-            ],
-            &[],
-        ),
     }
 }
 

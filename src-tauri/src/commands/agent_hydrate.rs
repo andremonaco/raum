@@ -919,6 +919,8 @@ mod tests {
             label: None,
             project_slug: None,
             worktree_id: None,
+            command_route: None,
+            runs_for: None,
         };
         let cell =
             |id: &str, slug: &str, active: &str, tabs: Vec<ActiveLayoutTab>| ActiveLayoutCell {

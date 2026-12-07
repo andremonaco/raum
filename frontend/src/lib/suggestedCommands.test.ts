@@ -1,41 +1,48 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { toast } from "solid-sonner";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
+vi.mock("solid-sonner", () => ({ toast: { error: vi.fn() } }));
 
 import {
+  type CommandMenuRequest,
   type SuggestedCommand,
   type Suggestion,
   __resetSuggestedCommandsForTests,
-  __setRunnerShellForTests,
   agentRouteBlocker,
+  closeCommandMenu,
+  commandMenu,
+  commandRouteFrom,
   consumeRunSpawn,
-  clearSuggestion,
-  defaultRoute,
+  consumeRunSpawnFailure,
+  gridCommands,
   onAgentStateChanged,
-  onSessionRemoved,
-  runDefault,
-  runInAgent,
-  runInShell,
-  sendShellOutput,
-  setShellDone,
+  pressCommand,
+  runSuggested,
   setSuggestion,
-  suggestionCard,
-  toggleSelected,
 } from "./suggestedCommands";
 import { __resetAgentStoreForTests, updateSessionState } from "../stores/agentStore";
 import {
   __resetRuntimeLayoutForTests,
+  commandRouteOf,
+  commandRunnerTab,
+  flushActiveLayoutNow,
   runtimeLayoutStore,
+  setTabSessionId,
   splitPane,
 } from "../stores/runtimeLayoutStore";
 import { removeTerminal, upsertTerminal } from "../stores/terminalStore";
 
 const invokeMock = vi.mocked(invoke);
+const toastError = vi.mocked(toast.error);
+/** How often `name` was invoked (the layout's saves are invokes too). */
+const invoked = (name: string): number =>
+  invokeMock.mock.calls.filter(([called]) => called === name).length;
 
 function command(text: string, extra: Partial<SuggestedCommand> = {}): SuggestedCommand {
-  return { text, origin: "block", needs_tty: false, multiline: false, risky: false, ...extra };
+  return { text, origin: "block", needs_tty: false, multiline: false, ...extra };
 }
 
 function suggestion(commands: SuggestedCommand[], at_ms = 1, session_id = "agent-1"): Suggestion {
@@ -58,6 +65,25 @@ function placeAgentPane(): void {
   );
 }
 
+function runnerPanes() {
+  return Object.values(runtimeLayoutStore.panes).filter((p) => p.id !== "cell-agent");
+}
+
+/** The runner pane `runSuggested` opened, spawned as `shellId`: what
+ *  `surfaces.tsx` does once its shell session is up. */
+function spawnRunner(shellId: string): void {
+  const runner = runnerPanes().find((p) => p.tabs[0].pendingCommand !== undefined)!;
+  upsertTerminal({
+    session_id: shellId,
+    project_slug: "raum",
+    worktree_id: "/repo/wt",
+    kind: "shell",
+    created_unix: 1,
+  });
+  setTabSessionId(runner.id, runner.tabs[0].id, shellId);
+  consumeRunSpawn(runner.id, runner.tabs[0].id, shellId);
+}
+
 const target = {
   sessionId: "agent-1",
   cellId: "cell-agent",
@@ -65,10 +91,19 @@ const target = {
   worktreeId: "/repo/wt",
 };
 
+const at = (index: number): CommandMenuRequest => ({
+  target,
+  kind: "claude-code",
+  index,
+  x: 10,
+  y: 20,
+});
+
 describe("suggestedCommands", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(undefined);
+    toastError.mockReset();
     __resetSuggestedCommandsForTests();
     __resetAgentStoreForTests();
     __resetRuntimeLayoutForTests();
@@ -76,172 +111,268 @@ describe("suggestedCommands", () => {
 
   afterEach(() => {
     removeTerminal("shell-1");
+    removeTerminal("shell-2");
+    vi.useRealTimers();
   });
 
-  it("shows a card with every command selected, and drops it for a reply without any", () => {
-    setSuggestion(suggestion([command("make"), command("make test")]));
-    expect(suggestionCard("agent-1")?.selected).toEqual([true, true]);
-    expect(suggestionCard("agent-1")?.phase).toBe("ready");
-
-    toggleSelected("agent-1", 0);
-    // The same suggestion again (a reload's seed) keeps the selection.
-    setSuggestion(suggestion([command("make"), command("make test")]));
-    expect(suggestionCard("agent-1")?.selected).toEqual([false, true]);
+  it("hands the grid each command's first line, and drops them for a reply without any", () => {
+    setSuggestion(
+      suggestion([
+        command("make"),
+        command("\n  cat <<'EOF' > notes\nhi\nEOF", { multiline: true }),
+      ]),
+    );
+    expect(gridCommands("agent-1", "claude-code")).toEqual([
+      { index: 0, text: "make" },
+      { index: 1, text: "cat <<'EOF' > notes" },
+    ]);
+    expect(gridCommands("agent-2", "claude-code")).toBeUndefined();
 
     setSuggestion(suggestion([], 2));
-    expect(suggestionCard("agent-1")).toBeUndefined();
+    expect(gridCommands("agent-1", "claude-code")).toBeUndefined();
   });
 
-  it("says why the agent's shell escape cannot take a selection", () => {
-    expect(agentRouteBlocker([command("make")], "completed")).toBeNull();
-    expect(agentRouteBlocker([command("make")], "idle")).toBeNull();
-    expect(agentRouteBlocker([], "completed")).toMatch(/select/i);
-    expect(agentRouteBlocker([command("sudo make install", { needs_tty: true })], "idle")).toMatch(
-      /terminal/,
-    );
-    expect(
-      agentRouteBlocker([command("cat <<EOF\nhi\nEOF", { multiline: true })], "idle"),
-    ).toBeNull();
-    expect(agentRouteBlocker([command("make")], "working")).toMatch(/working/);
-    expect(agentRouteBlocker([command("make")], "waiting")).toMatch(/waiting/);
-  });
-
-  it("defaults to the agent when it can run them, else to a shell", () => {
-    setSuggestion(suggestion([command("make")]));
-    expect(defaultRoute(suggestionCard("agent-1")!, "completed")).toBe("agent");
-    setSuggestion(suggestion([command("sudo make install", { needs_tty: true })], 2));
-    expect(defaultRoute(suggestionCard("agent-1")!, "completed")).toBe("shell");
-  });
-
-  it("goes away when the agent works again, unless its commands still run in a shell", () => {
+  it("goes away when the agent works again", () => {
     setSuggestion(suggestion([command("make")]));
     onAgentStateChanged("agent-1", "working", true);
-    expect(suggestionCard("agent-1")).toBeDefined();
+    expect(gridCommands("agent-1", "claude-code")).toBeDefined();
     onAgentStateChanged("agent-1", "completed");
-    expect(suggestionCard("agent-1")).toBeDefined();
+    expect(gridCommands("agent-1", "claude-code")).toBeDefined();
     onAgentStateChanged("agent-1", "working");
-    expect(suggestionCard("agent-1")).toBeUndefined();
+    expect(gridCommands("agent-1", "claude-code")).toBeUndefined();
   });
 
-  it("runs the selected commands in the agent and clears the card", async () => {
+  it("opens the menu at the first press, one at a time, and runs nothing", () => {
+    placeAgentPane();
     setSuggestion(suggestion([command("make"), command("make test")]));
-    toggleSelected("agent-1", 1);
-    await runInAgent("agent-1");
-    expect(invokeMock).toHaveBeenCalledWith("agent_run_suggested", {
-      sessionId: "agent-1",
-      commands: [{ text: "make" }],
-    });
-    expect(suggestionCard("agent-1")).toBeUndefined();
+    pressCommand(at(1), false);
+    expect(commandMenu()?.index).toBe(1);
+    expect(gridCommands("agent-1", "claude-code")).toEqual([
+      { index: 0, text: "make" },
+      { index: 1, text: "make test", open: true },
+    ]);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(runnerPanes()).toHaveLength(0);
+
+    pressCommand(at(0), false);
+    expect(gridCommands("agent-1", "claude-code")?.map((c) => c.open)).toEqual([true, undefined]);
+    // No such command: nothing opens.
+    closeCommandMenu();
+    pressCommand(at(5), false);
+    expect(commandMenu()).toBeNull();
+
+    // A new reply, or the agent working again, closes it.
+    pressCommand(at(0), false);
+    setSuggestion(suggestion([command("ls")], 2));
+    expect(commandMenu()).toBeNull();
+    pressCommand(at(0), false);
+    onAgentStateChanged("agent-1", "working");
+    expect(commandMenu()).toBeNull();
   });
 
-  it("keeps the card with the reason when the agent refuses", async () => {
-    invokeMock.mockRejectedValueOnce("the agent's prompt box holds a draft");
-    setSuggestion(suggestion([command("make")]));
-    await runInAgent("agent-1");
-    expect(suggestionCard("agent-1")?.phase).toBe("ready");
-    expect(suggestionCard("agent-1")?.error).toMatch(/draft/);
+  it("says why the agent's ! cannot run a command", () => {
+    expect(agentRouteBlocker(command("make"), "completed")).toBeNull();
+    expect(agentRouteBlocker(command("make"), "idle")).toBeNull();
+    expect(agentRouteBlocker(command("make"), undefined)).toBeNull();
+    expect(agentRouteBlocker(command("sudo make install", { needs_tty: true }), "idle")).toMatch(
+      /terminal/,
+    );
+    expect(agentRouteBlocker(command("make"), "working")).toMatch(/working/);
+    expect(agentRouteBlocker(command("make"), "waiting")).toMatch(/waiting/);
   });
 
-  it("opens a runner shell below the agent and adopts it once it spawned", async () => {
+  it("keeps the agent's ! once chosen: a press runs there, a right-click asks again", async () => {
     placeAgentPane();
-    const focus = vi.fn();
-    window.addEventListener("terminal-focus-requested", focus);
-    setSuggestion(suggestion([command("sudo make install", { needs_tty: true })]));
-
-    await runInShell(target);
-
-    const runnerPane = Object.values(runtimeLayoutStore.panes).find((p) => p.id !== "cell-agent");
-    expect(runnerPane?.kind).toBe("shell");
-    expect(runnerPane?.worktreeId).toBe("/repo/wt");
-    const tab = runnerPane!.tabs[0];
-    expect(tab.pendingRun).toEqual({
-      agentSessionId: "agent-1",
-      runId: expect.any(String),
-      commands: [{ text: "sudo make install" }],
-    });
-    expect(suggestionCard("agent-1")?.phase).toBe("starting-shell");
-    expect(suggestionCard("agent-1")?.shellSessionId).toBeUndefined();
-
-    consumeRunSpawn(runnerPane!.id, tab.id, "shell-1");
-    expect(runtimeLayoutStore.panes[runnerPane!.id]?.tabs[0].pendingRun).toBeUndefined();
-    expect(suggestionCard("agent-1")?.shellSessionId).toBe("shell-1");
-    expect(focus).toHaveBeenCalledTimes(1);
-    window.removeEventListener("terminal-focus-requested", focus);
-  });
-
-  it("reuses a live runner shell, and opens another when it is busy", async () => {
-    placeAgentPane();
-    upsertTerminal({
-      session_id: "shell-1",
-      project_slug: "raum",
-      worktree_id: "/repo/wt",
-      kind: "shell",
-      created_unix: 1,
-    });
-    __setRunnerShellForTests("agent-1", "shell-1");
-    setSuggestion(suggestion([command("make")]));
-
-    await runInShell(target);
-    expect(invokeMock).toHaveBeenCalledWith("terminal_run_in_shell", {
-      sessionId: "shell-1",
-      run: { runId: expect.any(String), agentSessionId: "agent-1", commands: [{ text: "make" }] },
-    });
-    expect(suggestionCard("agent-1")?.shellSessionId).toBe("shell-1");
-    expect(Object.keys(runtimeLayoutStore.panes)).toHaveLength(1);
-
-    // The user dismissed the earlier run. A busy runner cannot take the next one.
-    clearSuggestion("agent-1");
-    setSuggestion(suggestion([command("make test")], 2));
-    invokeMock.mockRejectedValueOnce("the shell pane is busy with another run");
-    await runInShell(target);
-    expect(Object.keys(runtimeLayoutStore.panes)).toHaveLength(2);
-  });
-
-  it("sends the runner's output to the agent once it is done", async () => {
-    setSuggestion(suggestion([command("make")]));
-    __setRunnerShellForTests("agent-1", "shell-1");
-    upsertTerminal({
-      session_id: "shell-1",
-      project_slug: null,
-      worktree_id: null,
-      kind: "shell",
-      created_unix: 1,
-    });
-    await runInShell(target);
-    const runId = suggestionCard("agent-1")!.shellRunId!;
-    await sendShellOutput("agent-1");
-    expect(invokeMock).not.toHaveBeenCalledWith("agent_send_shell_output", expect.anything());
-    setShellDone("agent-1", runId);
-    await sendShellOutput("agent-1");
-    expect(invokeMock).toHaveBeenCalledWith("agent_send_shell_output", {
-      agentSessionId: "agent-1",
-      shellSessionId: "shell-1",
-      runId,
-    });
-    expect(suggestionCard("agent-1")).toBeUndefined();
-  });
-
-  it("forgets a runner that was closed", async () => {
-    placeAgentPane();
-    setSuggestion(suggestion([command("make")]));
-    await runInShell(target);
-    const runnerPane = Object.values(runtimeLayoutStore.panes).find((p) => p.id !== "cell-agent")!;
-    consumeRunSpawn(runnerPane.id, runnerPane.tabs[0].id, "shell-1");
-
-    onSessionRemoved("shell-1");
-    expect(suggestionCard("agent-1")?.phase).toBe("ready");
-    expect(suggestionCard("agent-1")?.shellSessionId).toBeUndefined();
-  });
-
-  it("runs the default action from the shortcut", async () => {
-    updateSessionState("agent-1", "claude-code", "completed", null);
-    setSuggestion(suggestion([command("make")]));
-    runDefault(target);
+    setSuggestion(
+      suggestion([
+        command("make"),
+        command("ls -la", { shell: "bash" }),
+        command("sudo make install", { needs_tty: true }),
+      ]),
+    );
+    runSuggested(target, 1, "agent");
     await vi.waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("agent_run_suggested", {
         sessionId: "agent-1",
-        commands: [{ text: "make" }],
+        command: { text: "ls -la", shell: "bash" },
       }),
     );
+    expect(commandRouteOf("agent-1")).toBe("agent");
+    expect(gridCommands("agent-1", "claude-code")?.map((c) => c.run)).toEqual([
+      "Run in Claude",
+      "Run in Claude",
+      // `!` cannot run it: a press opens the menu, which says why.
+      undefined,
+    ]);
+
+    invokeMock.mockClear();
+    pressCommand(at(0), false);
+    expect(commandMenu()).toBeNull();
+    expect(invokeMock).toHaveBeenCalledWith("agent_run_suggested", {
+      sessionId: "agent-1",
+      command: { text: "make" },
+    });
+
+    invokeMock.mockClear();
+    pressCommand(at(0), true);
+    expect(commandMenu()?.index).toBe(0);
+    closeCommandMenu();
+    pressCommand(at(2), false);
+    expect(commandMenu()?.index).toBe(2);
+    closeCommandMenu();
+    // Waiting for an answer, the agent takes no `!`: the press asks.
+    updateSessionState("agent-1", "claude-code", "waiting", null);
+    pressCommand(at(1), false);
+    expect(commandMenu()?.index).toBe(1);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("runs a double-click once", () => {
+    vi.useFakeTimers();
+    placeAgentPane();
+    setSuggestion(suggestion([command("make")]));
+    runSuggested(target, 0, "agent");
+    invokeMock.mockClear();
+    pressCommand(at(0), false);
+    pressCommand(at(0), false);
+    expect(invoked("agent_run_suggested")).toBe(1);
+    vi.advanceTimersByTime(700);
+    pressCommand(at(0), false);
+    expect(invoked("agent_run_suggested")).toBe(2);
+  });
+
+  it("says why the agent refused the command", async () => {
+    placeAgentPane();
+    setSuggestion(suggestion([command("make")]));
+    invokeMock.mockRejectedValueOnce("the agent's prompt box holds a draft");
+    runSuggested(target, 0, "agent");
+    await vi.waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Could not run the command", {
+        description: "the agent's prompt box holds a draft",
+      }),
+    );
+  });
+
+  it("opens a terminal below the agent and types the command once its shell is up", () => {
+    placeAgentPane();
+    const focus = vi.fn();
+    window.addEventListener("terminal-focus-requested", focus);
+    setSuggestion(suggestion([command("make"), command("git status", { shell: "zsh" })]));
+
+    runSuggested(target, 1, "terminal");
+    const [runner] = runnerPanes();
+    expect(runner?.kind).toBe("shell");
+    expect(runner?.worktreeId).toBe("/repo/wt");
+    expect(runner?.projectSlug).toBe("raum");
+    expect(runner!.tabs[0]).toMatchObject({ runsFor: "tab-agent", pendingCommand: "git status" });
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    spawnRunner("shell-1");
+    expect(runtimeLayoutStore.panes[runner!.id]?.tabs[0].pendingCommand).toBeUndefined();
+    expect(invokeMock).toHaveBeenCalledWith("terminal_run_command", {
+      sessionId: "shell-1",
+      text: "git status",
+      newShell: true,
+    });
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(commandRouteOf("agent-1")).toBe("terminal");
+    expect(commandRunnerTab("agent-1")?.sessionId).toBe("shell-1");
+    // The buttons stay, and now say where a click runs them.
+    expect(gridCommands("agent-1", "claude-code")?.map((c) => c.run)).toEqual([
+      "Run in a terminal",
+      "Run in a terminal",
+    ]);
+    window.removeEventListener("terminal-focus-requested", focus);
+  });
+
+  it("types the next command into the same terminal, and opens another when it is busy or gone", async () => {
+    placeAgentPane();
+    setSuggestion(suggestion([command("make"), command("make test"), command("ls")]));
+    runSuggested(target, 0, "terminal");
+    spawnRunner("shell-1");
+    invokeMock.mockClear();
+
+    pressCommand(at(1), false);
+    await vi.waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("terminal_run_command", {
+        sessionId: "shell-1",
+        text: "make test",
+        newShell: false,
+      }),
+    );
+    expect(runnerPanes()).toHaveLength(1);
+
+    // Busy with something else: the command gets a terminal of its own,
+    // which runs the agent's commands from then on.
+    vi.useFakeTimers();
+    invokeMock.mockRejectedValueOnce("the terminal is busy (npm)");
+    pressCommand(at(2), false);
+    await vi.waitFor(() => expect(runnerPanes()).toHaveLength(2));
+    expect(toastError).not.toHaveBeenCalled();
+    const fresh = runnerPanes().find((p) => p.tabs[0].pendingCommand === "ls")!;
+    expect(commandRunnerTab("agent-1")?.id).toBe(fresh.tabs[0].id);
+    expect(runnerPanes().filter((p) => p.tabs[0].runsFor)).toHaveLength(1);
+
+    // Still starting, it takes no second command.
+    vi.advanceTimersByTime(700);
+    pressCommand(at(2), false);
+    await vi.waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(runnerPanes()).toHaveLength(2);
+
+    // Its shell gone, the next press opens another again.
+    spawnRunner("shell-2");
+    vi.advanceTimersByTime(700);
+    invokeMock.mockRejectedValueOnce("the terminal is gone");
+    pressCommand(at(0), false);
+    await vi.waitFor(() => expect(runnerPanes()).toHaveLength(3));
+  });
+
+  it("says why a terminal run failed", async () => {
+    placeAgentPane();
+    setSuggestion(suggestion([command("make")]));
+    runSuggested(target, 0, "terminal");
+    spawnRunner("shell-1");
+    invokeMock.mockRejectedValueOnce("tmux is gone");
+    runSuggested(target, 0, "terminal");
+    await vi.waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError.mock.calls[0][1]).toEqual({ description: "tmux is gone" });
+
+    // A pane that is not in the grid has nowhere to open a terminal.
+    runSuggested({ sessionId: "agent-1" }, 0, "terminal");
+    removeTerminal("shell-1");
+    runSuggested({ sessionId: "agent-1" }, 0, "terminal");
+    await vi.waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+  });
+
+  it("reports a runner terminal that failed to spawn", () => {
+    placeAgentPane();
+    setSuggestion(suggestion([command("make")]));
+    runSuggested(target, 0, "terminal");
+    const [runner] = runnerPanes();
+    consumeRunSpawnFailure(runner!.id, runner!.tabs[0].id, "tmux is gone");
+    expect(toastError).toHaveBeenCalledWith("Could not run the command", {
+      description: "tmux is gone",
+    });
+  });
+
+  it("saves the choice and the runner's link with the layout, but not a pending command", async () => {
+    placeAgentPane();
+    setSuggestion(suggestion([command("make")]));
+    runSuggested(target, 0, "terminal");
+    invokeMock.mockClear();
+    await flushActiveLayoutNow();
+    const saved = invokeMock.mock.calls.find(([name]) => name === "active_layout_save")?.[1] as {
+      layout: { cells: { tabs: Record<string, unknown>[] }[] };
+    };
+    const tabs = saved.layout.cells.flatMap((c) => c.tabs);
+    expect(tabs.find((t) => t.id === "tab-agent")).toMatchObject({ command_route: "terminal" });
+    const runner = tabs.find((t) => t.id !== "tab-agent")!;
+    expect(runner.runs_for).toBe("tab-agent");
+    expect(Object.keys(runner)).not.toContain("pendingCommand");
+
+    expect(commandRouteFrom("agent")).toBe("agent");
+    expect(commandRouteFrom("terminal")).toBe("terminal");
+    expect(commandRouteFrom("elsewhere")).toBeUndefined();
+    expect(commandRouteFrom(undefined)).toBeUndefined();
   });
 });

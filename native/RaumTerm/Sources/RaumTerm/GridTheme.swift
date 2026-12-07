@@ -59,8 +59,9 @@ struct GridPalette: Equatable {
     var motion: PaneMotion
 
     /// `--pane-shadow` etc. of `raum-default-dark`.
-    static let defaultPaneShadow = "0 1px 2px rgb(0 0 0 / 0.5), 0 6px 14px -8px rgb(0 0 0 / 0.6)"
-    static let defaultPaneShadowFocused = "0 2px 4px rgb(0 0 0 / 0.5), 0 12px 24px -10px rgb(0 0 0 / 0.75)"
+    /// Panes lie flat: no shadow at rest or in focus, only in flight.
+    static let defaultPaneShadow = "none"
+    static let defaultPaneShadowFocused = "none"
     static let defaultPaneShadowLift = "0 4px 10px rgb(0 0 0 / 0.4), 0 28px 56px -18px rgb(0 0 0 / 0.7)"
 
     init(_ spec: GridThemeSpec) {
@@ -105,7 +106,7 @@ struct GridPalette: Equatable {
         headerDimOpacity = min(max(number("headerDimOpacity") ?? 0.6, 0), 1)
         bodyDimOpacity = min(max(number("bodyDimOpacity") ?? headerDimOpacity, 0), 1)
         headerControlsOpacity = min(max(number("headerControlsOpacity") ?? 0.45, 0), 1)
-        bodyInset = min(max(number("bodyInset") ?? 2, 0), 8)
+        bodyInset = min(max(number("bodyInset") ?? 1, 0), 8)
         // `color-mix(in oklab, var(--foreground) 3% | 7%, var(--terminal-bg))`.
         headerReviewLinked = color("headerReviewLink") ?? headerText.mixed(with: pane, weight: 0.03)
         headerReviewHovered = color("headerReviewLinkHover") ?? headerText.mixed(with: pane, weight: 0.07)

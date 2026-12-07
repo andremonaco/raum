@@ -21,7 +21,10 @@ extension GridView {
         terminal.view.onContextMenu = { [weak self] event in
             self?.terminalContextMenu(session: session, event: event)
         }
-        terminal.onViewport = { viewport in gridSessions.noteViewport(session, viewport) }
+        terminal.onViewport = { [weak self] viewport in
+            gridSessions.noteViewport(session, viewport)
+            self?.viewportMoved(session: session)
+        }
         terminal.onHistoryRequest = { [weak self] rows, maxRows in
             self?.emit(.historyRequest(sessionId: session, rows: rows, maxRows: maxRows))
         }
@@ -224,8 +227,9 @@ extension GridView {
     // MARK: Actions (`raum_grid_perform`)
 
     /// The six terminal actions of contract 7, `rename` (the web tab
-    /// menu's Rename…), plus the keyboard hand-off for web UI drawn over a
-    /// native terminal (the find bar, the body menu): `blur` gives the webview the keyboard and keeps it there until
+    /// menu's Rename…), `reference-copied` (the link button's copied tip),
+    /// plus the keyboard hand-off for web UI drawn over a native terminal
+    /// (the find bar, the body menu): `blur` gives the webview the keyboard and keeps it there until
     /// `focus` or a press in a pane (`KeyboardHandoff`); `focus` gives it
     /// back to the session's terminal if its pane is still the focused one,
     /// the terminal is shown and the window is key, and otherwise does
@@ -260,6 +264,13 @@ extension GridView {
             else { return }
             keyboard.pointerDown()
             view.beginRename()
+            return
+        case "reference-copied":
+            // The web copied the session's reference: a tip flashes under
+            // the link button of a pane showing it (no toast).
+            for pane in panes.values where pane.model.activeTab?.sessionId == session {
+                pane.headerView.showReferenceCopied(session: session)
+            }
             return
         default:
             break

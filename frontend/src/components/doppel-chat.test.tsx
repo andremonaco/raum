@@ -1266,6 +1266,8 @@ describe("<DoppelChat> what waits for you", () => {
       "You started the fixes I suggested 3 times here. Should I start fixes in a new worktree on my own in this project from now on?",
     );
     expect(offers[0]!.textContent).toContain("never merges");
+    // Starting fixes on its own is not pushing them: each still asks.
+    expect(offers[0]!.textContent).toContain("each one still asks you before raum pushes it");
     expect(offers[1]!.textContent).toContain(
       "You started the investigations I suggested 5 times here. Should I start investigations on my own in this project from now on?",
     );
@@ -1552,85 +1554,69 @@ describe("<DoppelChat> header and footer", () => {
     expect(screen.getByTestId("doppel-status").textContent).toBe("paused here");
   });
 
-  it("says under the message box what doppel used today, and opens its settings from there", async () => {
+  it("says under the message box what doppel used, and opens its settings from there", async () => {
     openDoppelInbox();
-    chat(
-      view({
-        tempo: "production",
-        runsToday: 3,
-        scoutsToday: 2,
-        tokensToday: 42_000,
-        costTodayUsd: 0.03,
-      }),
-    );
-    // Only what it used, not how often it looked.
+    chat(view({ tempo: "production", runsToday: 3, tokensToday: 42_000, costTodayUsd: 0.03 }));
     expect(screen.getByTestId("doppel-usage").textContent).toBe("$0.03 today");
-    const usage = screen.getByTestId("doppel-usage").closest("button")!;
-    // When it last looked, on what, and how often it checks.
-    expect(usage.getAttribute("title")).toContain("first check after your next finished turn");
-    expect(usage.getAttribute("title")).toContain("claude-haiku-5-5");
-    expect(usage.getAttribute("title")).toContain(
-      "It runs where people use it, so doppel checks it regularly.",
+    const meter = screen.getByTestId("doppel-meter");
+    expect(meter.getAttribute("title")).toBe(
+      "doppel and the sessions it started cost $0.03 in the last 24 hours. Click to set a budget.",
     );
-    const opened = await settingsOpened(() => fireEvent.click(usage));
+    const opened = await settingsOpened(() => fireEvent.click(meter));
     expect(opened).toEqual([{ section: "doppel" }]);
     expect(doppelInbox().open).toBe(false);
   });
 
-  it("says what is left of the daily budget, and when it is spent", () => {
-    chat(view({ runsToday: 3, dailyBudgetCents: 500, spentTodayUsd: 1.2, costTodayUsd: 0.4 }));
-    expect(screen.getByTestId("doppel-usage").textContent).toBe("$1.20 of $5.00 today");
-    cleanup();
-    chat(view({ runsToday: 3, dailyBudgetCents: 500, spentTodayUsd: 5, budgetSpent: true }));
-    expect(screen.getByTestId("doppel-usage").textContent).toBe(
-      "holding back — today's budget is spent · $5.00 of $5.00 today",
-    );
+  it("measures a dollar budget in dollars", () => {
+    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 1.25 }));
+    expect(screen.getByTestId("doppel-usage").textContent).toBe("$1.25 of $5.00 today");
+    const fill = screen.getByTestId("doppel-usage-fill");
+    expect([fill.style.width, screen.getByTestId("doppel-usage-meter").dataset.level]).toEqual([
+      "25%",
+      "ok",
+    ]);
+    // Only the plan has a window and a ceiling.
+    expect(screen.queryByTestId("doppel-usage-window")).toBeNull();
+    expect(screen.queryByTestId("doppel-usage-ceiling")).toBeNull();
   });
 
-  it("says how it paces itself with what is left of the budget", () => {
-    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 2.6, pace: "saving" }));
-    expect(screen.getByTestId("doppel-usage").textContent).toBe(
-      "going easy — half the budget is used · $2.60 of $5.00 today",
+  it("measures a subscription in its plan window: everyone's use, doppel's part, where it stops", () => {
+    chat(
+      view({
+        planShare: {
+          label: "5h",
+          usedPercent: 62,
+          doppelPercent: 3,
+          doppelUsd: 1.2,
+          resetsAtMs: null,
+        },
+      }),
     );
-    cleanup();
-    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 4.4, pace: "low" }));
-    expect(screen.getByTestId("doppel-usage").textContent).toBe(
-      "only what is urgent — little budget left · $4.40 of $5.00 today",
-    );
+    expect(screen.getByTestId("doppel-usage").textContent).toBe("3% of your 5h plan");
+    expect(screen.getByTestId("doppel-usage-window").style.width).toBe("62%");
+    expect(screen.getByTestId("doppel-usage-fill").style.width).toBe("3%");
+    expect(screen.getByTestId("doppel-usage-ceiling").style.left).toBe("85%");
   });
 
-  it("says how much of the plan is used, and tokens only when nothing else is known", () => {
-    chat(view({ planUsedPercent: 37, tokensToday: 42_000 }));
-    expect(screen.getByTestId("doppel-usage").textContent).toBe("plan 37% used");
-    cleanup();
+  it("says nothing it cannot measure as a bar", () => {
     chat(view({ tokensToday: 42_000 }));
     expect(screen.getByTestId("doppel-usage").textContent).toBe("42k tokens today");
-    cleanup();
-    chat();
-    expect(screen.getByTestId("doppel-usage").textContent).toBe("no usage yet today");
+    expect(screen.queryByTestId("doppel-usage-meter")).toBeNull();
   });
 
-  it("draws how much of the budget is used as a bar, and none without a budget or a plan", () => {
-    const meter = () => screen.getByTestId("doppel-usage-meter");
-    const filled = () => (meter().firstElementChild as HTMLElement).style.width;
-    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 1.25 }));
-    expect([filled(), meter().dataset.level]).toEqual(["25%", "ok"]);
+  it("measures once for every project, not for the one open", () => {
+    const shared = { dailyBudgetCents: 500 } as const;
+    const here = view({ ...shared, spentTodayUsd: 2.6, pace: "full" });
+    const there = view({ ...shared, projectSlug: "q", spentTodayUsd: 2.6, pace: "low" });
+    chat(here, { others: [{ project: OTHER, view: there }] });
+    const level = () => screen.getByTestId("doppel-usage-meter").dataset.level;
+    expect(level()).toBe("warn");
     cleanup();
-    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 4.4, pace: "low" }));
-    expect([filled(), meter().dataset.level]).toEqual(["88%", "warn"]);
-    cleanup();
-    // Never wider than the bar.
-    chat(view({ dailyBudgetCents: 500, spentTodayUsd: 7, budgetSpent: true }));
-    expect([filled(), meter().dataset.level]).toEqual(["100%", "over"]);
-    cleanup();
-    chat(view({ planUsedPercent: 43 }));
-    expect([filled(), meter().dataset.level]).toEqual(["43%", "ok"]);
-    cleanup();
-    chat(view({ planUsedPercent: 91, backingOff: true }));
-    expect([filled(), meter().dataset.level]).toEqual(["91%", "warn"]);
-    cleanup();
-    chat(view({ tokensToday: 42_000 }));
-    expect(screen.queryByTestId("doppel-usage-meter")).toBeNull();
+    chat(
+      { ...there, projectSlug: "p" },
+      { others: [{ project: OTHER, view: { ...here, projectSlug: "q" } }] },
+    );
+    expect(level()).toBe("warn");
   });
 
   it("has one button in its header: the gear to Settings → doppel", async () => {

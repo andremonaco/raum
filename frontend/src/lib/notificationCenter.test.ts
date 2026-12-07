@@ -52,6 +52,7 @@ import {
   ensureNotificationPermission,
   pendingPermissionCount,
   pendingPermissionForSession,
+  pendingRequestForSession,
   startNotificationCenter,
   syncDockBadge,
 } from "./notificationCenter";
@@ -185,11 +186,84 @@ describe("notification center", () => {
     const calls = sendCalls();
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
-      title: "◆ raum · Codex",
-      body: "cargo test",
+      title: "◆ raum",
+      body: "Codex wants to run a command\ncargo test",
       sessionId: "codex-1",
       requestId: "req-codex-1",
     });
+  });
+
+  it("words a plan to approve and leaves Allow / Deny off its banner", async () => {
+    seedProject("raum", "raum", "◆");
+    seedSession("claude-plan", "claude-code", "raum");
+    await __handleNotificationEventForTests({
+      harness: "claude-code",
+      event: "PermissionRequest",
+      session_id: "claude-plan",
+      request_id: "req-plan",
+      permission_key: "req-plan",
+      payload: {
+        tool_name: "ExitPlanMode",
+        tool_input: { plan: "# Plan: smarter notifications\n\n## Context" },
+      },
+    });
+    const calls = sendCalls();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      title: "◆ raum",
+      body: "Claude wants to exit plan mode\nPlan: smarter notifications",
+      sessionId: "claude-plan",
+      requestId: null,
+    });
+    // Still counted as waiting on the user, just not answerable from raum.
+    expect(pendingPermissionCount()).toBe(1);
+  });
+
+  it("words a question and leaves Allow / Deny off its banner", async () => {
+    seedSession("claude-ask", "claude-code", "raum");
+    await __handleNotificationEventForTests({
+      harness: "claude-code",
+      event: "PermissionRequest",
+      session_id: "claude-ask",
+      request_id: "req-ask",
+      permission_key: "req-ask",
+      payload: {
+        tool_name: "AskUserQuestion",
+        tool_input: { questions: [{ question: "Which layout?", header: "Layout", options: [] }] },
+      },
+    });
+    expect(sendCalls()[0]).toMatchObject({
+      body: "Claude has a question\nWhich layout?",
+      requestId: null,
+    });
+  });
+
+  it("shows what a session waits on even without a reply token", async () => {
+    await __handleNotificationEventForTests({
+      harness: "opencode",
+      event: "Notification",
+      source: "opencode-sse",
+      session_id: "s-question",
+      permission_key: "question:s-question",
+      payload: { questions: [{ question: "Deploy to staging?", header: "Deploy" }] },
+    });
+    expect(pendingPermissionForSession("s-question")).toBeUndefined();
+    expect(pendingRequestForSession("s-question")).toMatchObject({
+      permissionKey: "question:s-question",
+      requestId: null,
+    });
+    expect(sendCalls()[0]).toMatchObject({ body: "OpenCode has a question\nDeploy to staging?" });
+
+    // A replyable request outranks it: that is what Allow / Deny answer.
+    await __handleNotificationEventForTests({
+      harness: "opencode",
+      event: "PermissionRequest",
+      session_id: "s-question",
+      request_id: "per_1",
+      permission_key: "per_1",
+      payload: { permission: "bash", metadata: { command: "ls" } },
+    });
+    expect(pendingRequestForSession("s-question")?.permissionKey).toBe("per_1");
   });
 
   it("exposes the replyable pending request for the rail", async () => {

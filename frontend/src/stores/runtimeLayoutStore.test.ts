@@ -971,6 +971,24 @@ describe("layout undo (Contract B)", () => {
     expect(runtimeLayoutStore.cells[0].w).toBe(LAYOUT_UNIT);
   });
 
+  it("splits a chosen sibling and restores the original focus on undo", () => {
+    splitPane(pane("a"), null, "right");
+    splitPane(pane("b"), "a", "right");
+    setFocusedPaneId("a");
+    const previous = runtimeLayoutStore.cells.map(({ id, x, y, w, h }) => ({ id, x, y, w, h }));
+    splitFocusedOrRoot(pane("c"), "top", "b");
+    setFocusedPaneId("c");
+    expect(runtimeLayoutStore.cells.find((cell) => cell.id === "a")).toMatchObject(previous[0]);
+    expect(runtimeLayoutStore.cells.find((cell) => cell.id === "c")).toMatchObject({
+      x: LAYOUT_UNIT / 2,
+      y: 0,
+      h: LAYOUT_UNIT / 2,
+    });
+    undoLayout();
+    expect(focusedPaneId()).toBe("a");
+    expect(runtimeLayoutStore.cells).toMatchObject(previous);
+  });
+
   it("undo docks a pane that holds a session instead of hiding it", () => {
     // `b` is created after the snapshot undo restores. Its session must stay
     // reachable: out of the grid, but in the dock — never in neither.

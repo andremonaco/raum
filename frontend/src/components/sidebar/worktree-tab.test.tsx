@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: vi.fn(),
 }));
 
-import { WorktreeTab } from "./worktree-tab";
+import { WorktreeTab, worktreeNameIsBranch } from "./worktree-tab";
 import { WorktreeAccordion } from "./worktree-accordion";
 import { __resetGithubStoreForTests, applyPrChanged } from "../../stores/githubStore";
 import {
@@ -94,6 +94,74 @@ it("selects the root grid before opening the branch picker", () => {
   rootRow.click();
   expect(activeWorktreeStore.byProject.demo).toEqual({ mode: "worktree", path: root.path });
   expect(screen.queryByRole("menu", { name: "Switch branch" })).toBeNull();
+});
+
+describe("worktreeNameIsBranch", () => {
+  it("treats raum's own folder spellings of the branch as no name of its own", () => {
+    expect(worktreeNameIsBranch("fix-tmux-38-pause-fence", "fix/tmux-38-pause-fence")).toBe(true);
+    expect(worktreeNameIsBranch("tmux-38-pause-fence", "fix/tmux-38-pause-fence")).toBe(true);
+    expect(worktreeNameIsBranch("Feat_Dark.Mode", "feat/dark-mode")).toBe(true);
+    expect(worktreeNameIsBranch("doppel-lane2", "doppel/second-self-lane2")).toBe(false);
+    expect(worktreeNameIsBranch("hotfix", "fix/login-timeout")).toBe(false);
+  });
+});
+
+describe("<WorktreeTab> header", () => {
+  it("heads a worktree with a name of its own by that name, the branch beneath", () => {
+    render(() => (
+      <WorktreeTab
+        worktree={{
+          ...WT,
+          path: "/repo/.raum/doppel-lane2",
+          branch: "doppel/second-self-lane2",
+          baseBranch: "dev",
+        }}
+        projectSlug="demo"
+        isActive={false}
+        isOpen={false}
+        isMain={false}
+        mainBranchFallback="main"
+        onToggle={() => undefined}
+      />
+    ));
+
+    expect(screen.getByRole("button", { name: "doppel-lane2" })).toBeTruthy();
+    expect(screen.getByText("doppel/second-self-lane2")).toBeTruthy();
+    expect(screen.getByText("from dev")).toBeTruthy();
+  });
+
+  it("names the branch on its own line and the base beneath it, both selecting", () => {
+    const onToggle = vi.fn();
+    render(() => (
+      <WorktreeTab
+        worktree={{
+          ...WT,
+          path: "/repo/.raum/doppel-second-self-learning",
+          branch: "doppel/second-self-learning",
+        }}
+        projectSlug="demo"
+        isActive={false}
+        isOpen={false}
+        isMain={false}
+        mainBranchFallback="main"
+        onToggle={onToggle}
+        onRequestDelete={() => undefined}
+      />
+    ));
+
+    // The folder only spells the branch: the button's name is the branch
+    // alone, and the base sits outside it.
+    expect(screen.queryByText("doppel-second-self-learning")).toBeNull();
+    screen.getByRole("button", { name: "doppel/second-self-learning" }).click();
+    expect(onToggle).toHaveBeenCalledTimes(1);
+
+    screen.getByText("from main").click();
+    expect(onToggle).toHaveBeenCalledTimes(2);
+
+    // The row's own actions do not select it.
+    screen.getByRole("button", { name: "Delete worktree" }).click();
+    expect(onToggle).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("<WorktreeTab> waiting sessions", () => {

@@ -6,11 +6,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, extract_ops,
+    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, UnattendedRun, extract_ops,
     json_lines,
 };
 use crate::agent::AgentKind;
-use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
 use crate::doppel::secrets::SECRET_PATH_GLOBS;
@@ -42,7 +41,6 @@ impl HeadlessHarness for Codex {
             // `exec --json` reports tokens only; plan windows and prices
             // come from the usage readout.
             reports_plan_use: false,
-            reports_cost: false,
             // `worker_flags`: the workspace profile without network; the
             // sandbox test (`isolated_worker_is_set_only_where_the_sandbox_test_passes`)
             // proves it.
@@ -154,6 +152,12 @@ impl HeadlessHarness for Codex {
         }
     }
 
+    /// `codex exec` says neither the model nor the cost of a run, so a run
+    /// given no model is priced at the one the user's config picks.
+    fn own_model(&self) -> Option<String> {
+        config_model(&read_config())
+    }
+
     /// Every `turn.completed` carries that turn's usage; cached input is a
     /// subset of input.
     fn usage(&self, stdout: &str) -> RunUsage {
@@ -163,8 +167,10 @@ impl HeadlessHarness for Codex {
             .filter_map(|e| e.get("usage").cloned())
             .fold(RunUsage::default(), |mut acc, usage| {
                 let cached = n(&usage, "cached_input_tokens");
+                let written = n(&usage, "cache_write_input_tokens");
                 acc.input_tokens += n(&usage, "input_tokens").saturating_sub(cached);
-                acc.cached_tokens += cached + n(&usage, "cache_write_input_tokens");
+                acc.cached_tokens += cached + written;
+                acc.cache_write_tokens += written;
                 acc.output_tokens += n(&usage, "output_tokens");
                 acc
             })
@@ -186,7 +192,7 @@ impl HeadlessHarness for Codex {
         )
     }
 
-    /// The read profile for a `gate_command` line: read-only, the credential
+    /// The read profile for an `unattended_command` line: read-only, the credential
     /// files denied. Replaces `--sandbox read-only` (never both: a sandbox
     /// flag makes Codex ignore the profile).
     fn secret_deny_flags(&self) -> Option<String> {
@@ -233,81 +239,14 @@ impl HeadlessHarness for Codex {
         )
     }
 
-    /// Ship: a linked worktree's git dir is outside the checkout, so without
-    /// `--add-dir` the sandbox could edit but never commit; pushing needs
-    /// the network. It keeps the plain sandbox: the credential-file denies
-    /// would also take `~/.ssh`, `~/.git-credentials` and
-    /// `~/.config/gh/hosts.yml`, which `git push` and `gh` need.
-    ///
-    /// Review: the read profile ([`Self::secret_deny_flags`]) — read-only and
-    /// kept out of the credential files — instead of `--sandbox read-only`,
-    /// never both (a sandbox flag makes Codex ignore the profile).
-    fn gate_flags(&self, role: GateRole) -> &'static str {
-        match role {
-            GateRole::Ship => {
-                "--sandbox workspace-write --add-dir {git-dir} \
-                 -c sandbox_workspace_write.network_access=true"
-            }
-            GateRole::Review => REVIEW_GATE_FLAGS.as_str(),
-        }
-    }
-
-    /// `codex exec <flags> '<prompt + contract>'`; a read-only reviewer on
-    /// raum's flags also gets [`review_extras`] for its checkout.
-    fn gate_command(&self, run: &GateRun<'_>) -> String {
-        let extras = if run.role == GateRole::Review && run.custom_flags().is_none() {
-            format!(" {}", review_extras(run.cwd))
-        } else {
-            String::new()
-        };
+    /// `codex exec <flags> '<prompt + contract>'`
+    fn unattended_command(&self, run: &UnattendedRun<'_>) -> String {
         format!(
-            "codex exec{}{extras} {}",
-            run.flags_for(self),
+            "codex exec{} {}",
+            run.flags_suffix(),
             run.prompt_with_contract()
         )
     }
-}
-
-/// What a read-only gate reviewer gets on top of the read profile, so
-/// nothing in the checkout it reviews (the branch's own files) widens it:
-/// the profile's network switched off by name, no web search, never asking,
-/// no apps or plugins, the user's MCP servers off (all of these run outside
-/// the sandbox), and `cwd` with every directory above it untrusted, so a
-/// `.codex/config.toml` committed on the branch (MCP servers, hooks, rules,
-/// a network switch for the profile) does not load, as for doppel's own
-/// read-only runs ([`HeadlessHarness::spec`]). Shell-quoted, ready to
-/// append.
-fn review_extras(cwd: &str) -> String {
-    let mut args: Vec<String> = vec![
-        "-c".into(),
-        format!("permissions.{READ_PROFILE}.network.enabled=false"),
-        "-c".into(),
-        "web_search=\"disabled\"".into(),
-        "-c".into(),
-        "approval_policy=\"never\"".into(),
-    ];
-    for feature in ["apps", "plugins", "view_image"] {
-        args.extend(["-c".to_string(), format!("features.{feature}=false")]);
-    }
-    for server in mcp_servers(&read_config()) {
-        args.extend([
-            "-c".to_string(),
-            format!("mcp_servers.{server}.enabled=false"),
-        ]);
-    }
-    if !cwd.trim().is_empty() {
-        args.extend(["-c".to_string(), untrusted_projects(Path::new(cwd))]);
-    }
-    args.iter()
-        .map(|arg| {
-            if arg == "-c" {
-                arg.clone()
-            } else {
-                shell_single_quote(arg)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// `projects={…}` marking the project root and every directory above it
@@ -332,15 +271,6 @@ fn untrusted_projects(root: &Path) -> String {
         })
         .collect();
     format!("projects={{{}}}", entries.join(","))
-}
-
-/// A read-only gate reviewer's flags: the read profile, or the plain
-/// read-only sandbox should the contract give no deny flags.
-static REVIEW_GATE_FLAGS: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| review_gate_flags(Codex.secret_deny_flags()));
-
-fn review_gate_flags(deny: Option<String>) -> String {
-    deny.unwrap_or_else(|| "--sandbox read-only".to_string())
 }
 
 /// The permission profile raum defines per run (`-c` overrides, so nothing
@@ -506,6 +436,20 @@ fn read_config() -> String {
         .unwrap_or_default()
 }
 
+/// The model a Codex config runs: its selected profile's, else the
+/// top-level `model`.
+fn config_model(config: &str) -> Option<String> {
+    let table = config.parse::<toml::Table>().ok()?;
+    let model = |t: &toml::Table| t.get("model")?.as_str().map(str::trim).map(str::to_string);
+    table
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| table.get("profiles")?.get(name)?.as_table())
+        .and_then(model)
+        .or_else(|| model(&table))
+        .filter(|m| !m.is_empty())
+}
+
 /// Names of the MCP servers a Codex config defines. Codex itself only
 /// accepts `[A-Za-z0-9_-]` names, so each is safe in a dotted `-c` path.
 fn mcp_servers(config: &str) -> Vec<String> {
@@ -535,6 +479,23 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn own_model_is_the_one_the_config_runs() {
+        assert_eq!(config_model(""), None);
+        assert_eq!(
+            config_model("model = \"gpt-6.2-sol\""),
+            Some("gpt-6.2-sol".into())
+        );
+        // The selected profile's model wins.
+        let profiled = "model = \"gpt-6.2-sol\"\nprofile = \"fast\"\n[profiles.fast]\nmodel = \"gpt-6-luna\"\n";
+        assert_eq!(config_model(profiled), Some("gpt-6-luna".into()));
+        // A profile without a model falls back to the top level.
+        let bare = "model = \"gpt-6.2-sol\"\nprofile = \"x\"\n[profiles.x]\neffort = \"high\"\n";
+        assert_eq!(config_model(bare), Some("gpt-6.2-sol".into()));
+        assert_eq!(config_model("model = \" \""), None);
+        assert_eq!(config_model("not toml ["), None);
+    }
     use crate::doppel::headless::HeadlessMode;
     use crate::doppel::prompt::ops_schema;
 
@@ -640,7 +601,7 @@ mod tests {
                 assert_eq!(at[*glob].as_str(), Some("deny"), "{glob}");
             }
         }
-        // The same profile for a gate line, shell-quoted.
+        // The same profile for an unattended line, shell-quoted.
         let flags = Codex.secret_deny_flags().unwrap();
         assert!(flags.starts_with("-c 'permissions.raum_read.extends="));
         assert!(!flags.contains("--sandbox"));
@@ -883,24 +844,18 @@ command = "x"
         assert!(mcp_servers("").is_empty());
     }
 
-    /// The read-only gate reviewer runs on the read profile, never with a
-    /// sandbox flag next to it (Codex would ignore the profile); the
-    /// shipping one keeps its sandbox.
+    /// The read profile never comes with a sandbox flag next to it (Codex
+    /// would ignore the profile) and denies every credential file.
     #[test]
-    fn the_review_gate_reviewer_is_kept_out_of_credential_files() {
-        let review = Codex.gate_flags(GateRole::Review);
-        assert_eq!(Some(review.to_string()), Codex.secret_deny_flags());
-        assert!(!review.contains("--sandbox"), "{review}");
-        assert!(!review.contains(" -s "), "{review}");
-        assert!(review.contains(&format!("default_permissions=\"{READ_PROFILE}\"")));
-        assert!(review.contains("extends=\":read-only\""));
+    fn the_read_profile_flags_keep_a_run_out_of_credential_files() {
+        let flags = Codex.secret_deny_flags().expect("deny flags");
+        assert!(!flags.contains("--sandbox"), "{flags}");
+        assert!(!flags.contains(" -s "), "{flags}");
+        assert!(flags.contains(&format!("default_permissions=\"{READ_PROFILE}\"")));
+        assert!(flags.contains("extends=\":read-only\""));
         for glob in SECRET_PATH_GLOBS {
-            assert!(review.contains(glob), "{glob}");
+            assert!(flags.contains(glob), "{glob}");
         }
-        assert_eq!(review_gate_flags(None), "--sandbox read-only");
-        let ship = Codex.gate_flags(GateRole::Ship);
-        assert!(ship.starts_with("--sandbox workspace-write "), "{ship}");
-        assert!(!ship.contains("default_permissions"), "{ship}");
     }
 
     #[test]

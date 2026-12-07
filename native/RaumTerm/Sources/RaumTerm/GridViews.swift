@@ -340,15 +340,45 @@ final class ChromeTipView: PassiveView {
     private static let maxTextWidth: CGFloat = 340
     private static let gap: CGFloat = 6
     private static let margin: CGFloat = 4
+    /// Side of an icon before the text, and its gap to the text.
+    private static let iconSide: CGFloat = 11
+    private static let iconGap: CGFloat = 5
 
     private var content = NSAttributedString()
     private(set) weak var anchor: NSView?
+    /// The icon before the text, if any.
+    private(set) var icon: GridGlyphs.Chrome?
+    private var iconColor: RGBA = .clear
+    /// Counts presentations, so a flash's end leaves a later tip alone.
+    private var presentations = 0
     /// The text on screen (inspection for tests).
     var text: String { content.string }
 
-    /// Show `text` under `anchor`, in the grid it belongs to.
+    /// Show `text` under `anchor` for `duration`, then hide it, unless
+    /// another tip took its place meanwhile. It hides even when `anchor`
+    /// goes away first.
     @discardableResult
-    static func show(_ text: String, for anchor: NSView, palette: GridPalette) -> ChromeTipView? {
+    static func flash(
+        _ text: String, icon: GridGlyphs.Chrome? = nil, for anchor: NSView, palette: GridPalette,
+        duration: TimeInterval
+    ) -> ChromeTipView? {
+        guard let tip = show(text, icon: icon, for: anchor, palette: palette) else { return nil }
+        let presentation = tip.presentations
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak tip] in
+            MainActor.assumeIsolated {
+                guard let tip, tip.presentations == presentation else { return }
+                tip.anchor = nil
+                tip.isHidden = true
+            }
+        }
+        return tip
+    }
+
+    /// Show `text` under `anchor`, in the grid it belongs to; `icon` before it.
+    @discardableResult
+    static func show(
+        _ text: String, icon: GridGlyphs.Chrome? = nil, for anchor: NSView, palette: GridPalette
+    ) -> ChromeTipView? {
         var ancestor = anchor.superview
         while let view = ancestor, !(view is GridView) { ancestor = view.superview }
         guard let grid = ancestor else { return nil }
@@ -363,7 +393,7 @@ final class ChromeTipView: PassiveView {
             grid.addSubview(view)
             return view
         }()
-        tip.present(text, anchor: anchor, palette: palette, in: grid)
+        tip.present(text, icon: icon, anchor: anchor, palette: palette, in: grid)
         return tip
     }
 
@@ -374,7 +404,12 @@ final class ChromeTipView: PassiveView {
         isHidden = true
     }
 
-    private func present(_ text: String, anchor: NSView, palette: GridPalette, in grid: NSView) {
+    private func present(
+        _ text: String, icon: GridGlyphs.Chrome?, anchor: NSView, palette: GridPalette, in grid: NSView
+    ) {
+        presentations += 1
+        self.icon = icon
+        iconColor = palette.headerText
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
         content = NSAttributedString(string: text, attributes: [
@@ -391,9 +426,11 @@ final class ChromeTipView: PassiveView {
             with: CGSize(width: ChromeTipView.maxTextWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
         ).size
+        let iconWidth = icon == nil ? 0 : ChromeTipView.iconSide + ChromeTipView.iconGap
         let size = CGSize(
-            width: measured.width.rounded(.up) + padding.width * 2,
-            height: measured.height.rounded(.up) + padding.height * 2
+            width: measured.width.rounded(.up) + iconWidth + padding.width * 2,
+            height: max(measured.height.rounded(.up), icon == nil ? 0 : ChromeTipView.iconSide)
+                + padding.height * 2
         )
         // Centered under the anchor, kept inside the grid; above when there
         // is no room below.
@@ -415,10 +452,18 @@ final class ChromeTipView: PassiveView {
 
     override func draw(_: NSRect) {
         let padding = ChromeTipView.padding
-        content.draw(
-            with: bounds.insetBy(dx: padding.width, dy: padding.height),
-            options: [.usesLineFragmentOrigin, .usesFontLeading]
-        )
+        var textBox = bounds.insetBy(dx: padding.width, dy: padding.height)
+        if let icon {
+            let side = ChromeTipView.iconSide
+            GridGlyphs.draw(
+                icon,
+                in: CGRect(x: textBox.minX, y: (bounds.height - side) / 2, width: side, height: side),
+                color: iconColor
+            )
+            textBox.origin.x += side + ChromeTipView.iconGap
+            textBox.size.width -= side + ChromeTipView.iconGap
+        }
+        content.draw(with: textBox, options: [.usesLineFragmentOrigin, .usesFontLeading])
     }
 }
 
@@ -426,6 +471,8 @@ final class ChromeTipView: PassiveView {
 
 /// A chrome button with a rounded chip behind a stroked glyph. Its `name` is its
 /// tooltip and its accessibility label; VoiceOver presses it like a click.
+/// Given a `tipPalette`, hovering it shows the name in the grid's own tip
+/// (`ChromeTipView`, as the usage readouts do) instead of a system tooltip.
 @MainActor
 final class GlyphButton: GridBaseView {
     var glyph: GridGlyphs.Chrome { didSet { if glyph != oldValue { needsDisplay = true } } }
@@ -436,6 +483,9 @@ final class GlyphButton: GridBaseView {
     /// Side of the glyph inside the button (`h-2.5 w-2.5`).
     var glyphSize: CGFloat = 10
     var onPress: (() -> Void)?
+    /// A right-click (VoiceOver: show menu). Unset, the surrounding chrome
+    /// takes the right-click for its context menu.
+    var onSecondaryPress: (() -> Void)?
     /// Transition of the hover chip (`--motion-fast`).
     var transitionDuration = 0.12
     private var hovered = false
@@ -443,10 +493,17 @@ final class GlyphButton: GridBaseView {
     /// What the button does ("New tab", "Close", …).
     var name: String? {
         didSet {
-            toolTip = name
+            toolTip = tipPalette == nil ? name : nil
             setAccessibilityLabel(name)
         }
     }
+    /// Set: hovering shows `name` in the grid's own tip; nil: as the system
+    /// tooltip.
+    var tipPalette: GridPalette? {
+        didSet { toolTip = tipPalette == nil ? name : nil }
+    }
+    private var pendingTip: DispatchWorkItem?
+    private(set) weak var shownTip: ChromeTipView?
 
     init(glyph: GridGlyphs.Chrome, cornerRadius: CGFloat) {
         self.glyph = glyph
@@ -474,10 +531,47 @@ final class GlyphButton: GridBaseView {
         needsDisplay = true
     }
 
-    override func mouseEntered(with _: NSEvent) { setHovered(true) }
-    override func mouseExited(with _: NSEvent) { setHovered(false) }
+    override func mouseEntered(with _: NSEvent) {
+        setHovered(true)
+        guard tipPalette != nil, pendingTip == nil, shownTip == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.showTip() }
+        }
+        pendingTip = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + ChromeTipView.delay, execute: work)
+    }
 
-    override func mouseDown(with _: NSEvent) { pressed = true }
+    override func mouseExited(with _: NSEvent) {
+        setHovered(false)
+        hideTip()
+    }
+
+    /// Hidden under the pointer there is no `mouseExited`.
+    override func viewDidHide() {
+        super.viewDidHide()
+        hideTip()
+    }
+
+    /// Show the hover tip now (the hover delay has passed).
+    func showTip() {
+        pendingTip = nil
+        guard let tipPalette, let name, !name.isEmpty, !isHiddenOrHasHiddenAncestor else { return }
+        shownTip = ChromeTipView.show(name, for: self, palette: tipPalette)
+    }
+
+    private func hideTip() {
+        pendingTip?.cancel()
+        pendingTip = nil
+        shownTip?.dismiss(for: self)
+        shownTip = nil
+    }
+
+    override func mouseDown(with _: NSEvent) {
+        pressed = true
+        // The press answers for itself (a copy flashes its own tip): the
+        // hover tip goes, and comes back on the next hover only.
+        hideTip()
+    }
 
     override func mouseUp(with event: NSEvent) {
         defer { pressed = false }
@@ -486,8 +580,13 @@ final class GlyphButton: GridBaseView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        // The surrounding chrome owns the context menu.
-        superview?.rightMouseDown(with: event)
+        guard let onSecondaryPress else {
+            // The surrounding chrome owns the context menu.
+            superview?.rightMouseDown(with: event)
+            return
+        }
+        hideTip()
+        onSecondaryPress()
     }
 
     override func isAccessibilityElement() -> Bool { !isHiddenOrHasHiddenAncestor }
@@ -495,6 +594,12 @@ final class GlyphButton: GridBaseView {
     override func accessibilityPerformPress() -> Bool {
         guard let onPress, !isHiddenOrHasHiddenAncestor else { return false }
         onPress()
+        return true
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let onSecondaryPress, !isHiddenOrHasHiddenAncestor else { return false }
+        onSecondaryPress()
         return true
     }
 

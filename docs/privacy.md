@@ -148,13 +148,6 @@ GitHub API):
 **What is never sent:** terminal output, pane or session contents, agent
 prompts and replies, file contents, project paths, and your raum config.
 
-**The review gate** (opt-in, Settings → Pull requests) posts nothing to
-GitHub itself. Its reviewers are harness
-processes (`claude -p`, `codex exec`, …) that raum starts in the worktree; what
-they send to their model provider, and what they push to the branch, is
-governed by the harness and the flags you give it, exactly as for a harness in
-a pane. Transcripts stay in `~/.config/raum/state/review-gate-logs/`.
-
 **Polling cadence.** raum polls, because GitHub offers no client-side push
 channel. The rate follows the state: every 10 s while checks or deployments
 are still running, every 90 s for a settled open PR, every 2–5 min for

@@ -1493,8 +1493,8 @@ pub fn build_fix_prompt(item: &DoppelItem, ledger: &Ledger) -> String {
 
 /// How every fix brief ends. The session never pushes: a fix in a sandbox
 /// that cannot push ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags))
-/// is pushed by raum once a review passed it, one the developer started on
-/// another harness by the developer. Either way the commit message is
+/// is pushed by raum after the developer's Allow on its question, one the
+/// developer started on another harness by the developer. Either way the commit message is
 /// where the session says what it did and checked.
 pub const FIX_CLOSING: &str = block!(FIX, "closing");
 
@@ -2870,8 +2870,8 @@ Only the standing instructions above still hold; each line here was said at the 
 that the problem described above is real in this code; if it is not, stop and say so. Then make \
 the change, run the project's checks and commit it, with a message that says what you changed, \
 why, and which checks you ran with their results. Do not push and do not open a pull request: \
-your commit is checked and pushed after you are done. If the change turns out to be wrong or \
-unnecessary, stop and say so instead of forcing it."
+your commit is pushed after you are done, once the developer allows it. If the change turns out \
+to be wrong or unnecessary, stop and say so instead of forcing it."
         ));
         // The claim marker stays the first line (a long brief is cut at its end).
         assert!(p.starts_with("(doppel:ab12cd)\n\n"));
@@ -2887,7 +2887,9 @@ unnecessary, stop and say so instead of forcing it."
         let p = build_fix_prompt(&item, &Ledger::default());
         assert!(p.ends_with(FIX_CLOSING));
         assert!(p.contains("Do not push and do not open a pull request"));
-        assert!(p.contains("your commit is checked and pushed after you are done"));
+        assert!(
+            p.contains("your commit is pushed after you are done, once the developer allows it")
+        );
         for gone in ["push the branch", "Do not merge it"] {
             assert!(!p.contains(gone), "{gone}");
         }

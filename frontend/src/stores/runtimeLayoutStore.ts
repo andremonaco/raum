@@ -26,7 +26,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { AgentKind } from "../lib/agentKind";
-import type { ShellRunRequest } from "../lib/suggestedCommands";
+import type { CommandRoute } from "../lib/suggestedCommands";
 import { activeProjectSlug } from "./projectStore";
 import { activeWorktreeStore, matchesWorktreeScope, type WorktreeScope } from "./worktreeStore";
 import {
@@ -75,6 +75,8 @@ export interface ActiveLayoutTab {
   label?: string;
   project_slug?: string;
   worktree_id?: string;
+  command_route?: string;
+  runs_for?: string;
 }
 
 export interface ActiveLayoutCell {
@@ -147,8 +149,16 @@ export interface CellTab {
    *  `modelOverride` on the next spawn and cleared by `clearTabReviewPending`.
    *  Not persisted. */
   modelOverride?: { model: string; effort?: string };
-  /** Managed shell run, forwarded on the next spawn. Not persisted. */
-  pendingRun?: ShellRunRequest;
+  /** An agent tab: where a press on a suggested command's run button runs
+   *  it, once the user chose (`lib/suggestedCommands.ts`). */
+  commandRoute?: CommandRoute;
+  /** A shell tab opened to run an agent's suggested commands: the agent's
+   *  tab id (it outlives a recovered agent's session). The agent's next
+   *  command in a terminal is typed here too. */
+  runsFor?: string;
+  /** The command a new runner shell types once its shell is up. Not
+   *  persisted. */
+  pendingCommand?: string;
 }
 
 /** Everything we track per pane that ISN'T layout geometry. Keyed by pane id
@@ -847,6 +857,8 @@ function buildActiveLayoutPayload(): ActiveLayoutState {
       ...(t.label ? { label: t.label } : {}),
       ...(t.projectSlug ? { project_slug: t.projectSlug } : {}),
       ...(t.worktreeId ? { worktree_id: t.worktreeId } : {}),
+      ...(t.commandRoute ? { command_route: t.commandRoute } : {}),
+      ...(t.runsFor ? { runs_for: t.runsFor } : {}),
     }));
   const scopes = collectWorktreeScopes();
   return {
@@ -1061,17 +1073,19 @@ export function splitPane(
   scheduleActiveSave();
 }
 
-/** Split the focused pane (if any) along its longer axis, or at the root
- *  otherwise. Returns nothing; this is the "new terminal" gesture. When
- *  `directionHint` is given (keyboard split-right / split-down), it forces the
- *  split orientation instead of the aspect-ratio heuristic. */
-export function splitFocusedOrRoot(newPane: PaneContent, directionHint?: Direction): void {
+/** Insert a new pane and record the split for undo. The grid supplies a target
+ *  and direction from its projected geometry. Other callers default to focus. */
+export function splitFocusedOrRoot(
+  newPane: PaneContent,
+  directionHint?: Direction,
+  targetPaneId = focusedPaneId(),
+): void {
   // Snapshot the pre-split tree so `undoLayout()` can reverse this spawn.
   // Registering pane *content* below doesn't touch the tree, so capturing
   // here still records the layout exactly as it was before the new leaf lands.
   pushLayoutHistory();
   setRuntimeLayoutStore("panes", newPane.id, newPane);
-  insertExistingPaneFocused(newPane.id, directionHint);
+  insertExistingPaneFocused(newPane.id, directionHint, targetPaneId);
 }
 
 /** Insert an already-registered pane (must already exist in
@@ -1080,19 +1094,18 @@ export function splitFocusedOrRoot(newPane: PaneContent, directionHint?: Directi
  *  (`splitFocusedOrRoot`) and `restorePane`. `directionHint`, when supplied,
  *  forces the split orientation (keyboard directional splits) instead of the
  *  aspect-ratio heuristic. */
-function insertExistingPaneFocused(paneId: string, directionHint?: Direction): void {
-  const focus = focusedPaneId();
+function insertExistingPaneFocused(
+  paneId: string,
+  directionHint?: Direction,
+  focus = focusedPaneId(),
+): void {
   const tree = currentTree();
   const newLeaf = leaf(paneId);
   let nextTree: LayoutNode;
   if (!tree) {
     nextTree = newLeaf;
   } else if (focus && focus !== paneId && treeContains(tree, focus)) {
-    // Honor an explicit direction (keyboard split-right/down); otherwise bias
-    // toward bottom splits so the grid grows row-first: only split right when
-    // the focused pane is substantially wider than tall. On a typical 16:9
-    // viewport this still produces a first 2-column split (w/h ≈ 1.78), but
-    // once columns exist further splits stack rows.
+    // Restores and other callers without viewport measurements use the legacy fallback.
     const cell = runtimeLayoutStore.cells.find((c) => c.id === focus);
     const direction: Direction =
       directionHint ?? (cell && cell.w > cell.h * 1.6 ? "right" : "bottom");
@@ -1534,27 +1547,34 @@ export function spawnReviewerPane(
 
 /**
  * Run suggested commands: open a shell pane below the agent's pane, in the
- * agent's worktree, that runs `commands` once its shell is up. The shell
- * becomes the agent's runner when it has spawned (`takeTabPendingRun`).
- * Returns the new pane + tab ids, or null if the agent's pane is gone.
+ * agent's worktree, as the agent's runner (`runsFor`), that types `command`
+ * once its shell is up (`takeTabPendingCommand`). The agent's runner from
+ * before, if any, is one no more. Returns the new pane + tab ids, or null if
+ * the agent's pane or tab is gone.
  */
 export function spawnCommandRunnerPane(
   agentCellId: string,
   args: {
+    agentSessionId: string;
     projectSlug?: string;
     worktreeId?: string;
-    run: ShellRunRequest;
+    command: string;
   },
 ): { paneId: string; tabId: string } | null {
-  if (!runtimeLayoutStore.panes[agentCellId]) return null;
+  const agentTabId = agentTabOf(args.agentSessionId)?.id;
+  if (!runtimeLayoutStore.panes[agentCellId] || !agentTabId) return null;
   pushLayoutHistory();
+  for (const runner of tabsWhere((t) => t.runsFor === agentTabId)) {
+    setRuntimeLayoutStore("panes", runner.cellId, "tabs", runner.tabIdx, { runsFor: undefined });
+  }
   const paneId = nextCellId();
   const tabId = nextTabId();
   const tab: CellTab = {
     id: tabId,
     projectSlug: args.projectSlug,
     worktreeId: args.worktreeId,
-    pendingRun: args.run,
+    runsFor: agentTabId,
+    pendingCommand: args.command,
   };
   const pane: PaneContent = {
     id: paneId,
@@ -1568,17 +1588,61 @@ export function spawnCommandRunnerPane(
   return { paneId, tabId };
 }
 
-/** Read and clear a tab's pending run once its shell has spawned. */
-export function takeTabPendingRun(cellId: string, tabId: string): ShellRunRequest | undefined {
+/** Read and clear the command a new runner tab types once it has spawned. */
+export function takeTabPendingCommand(cellId: string, tabId: string): string | undefined {
   const pane = runtimeLayoutStore.panes[cellId];
   if (!pane) return undefined;
   const tabIdx = pane.tabs.findIndex((t) => t.id === tabId);
   if (tabIdx === -1) return undefined;
-  const pending = pane.tabs[tabIdx].pendingRun;
-  if (!pending) return undefined;
-  const taken = unwrap(pending);
-  setRuntimeLayoutStore("panes", cellId, "tabs", tabIdx, { pendingRun: undefined });
-  return taken;
+  const pending = pane.tabs[tabIdx].pendingCommand;
+  if (pending === undefined) return undefined;
+  setRuntimeLayoutStore("panes", cellId, "tabs", tabIdx, { pendingCommand: undefined });
+  return pending;
+}
+
+/** Every tab, in any pane, that `match` picks. */
+function tabsWhere(match: (tab: CellTab) => boolean): { cellId: string; tabIdx: number }[] {
+  const out: { cellId: string; tabIdx: number }[] = [];
+  for (const pane of Object.values(runtimeLayoutStore.panes)) {
+    pane.tabs.forEach((tab, tabIdx) => {
+      if (match(tab)) out.push({ cellId: pane.id, tabIdx });
+    });
+  }
+  return out;
+}
+
+/** The first tab, in any pane, that `match` picks. */
+function firstTabWhere(match: (tab: CellTab) => boolean): CellTab | undefined {
+  const [found] = tabsWhere(match);
+  return found ? runtimeLayoutStore.panes[found.cellId]?.tabs[found.tabIdx] : undefined;
+}
+
+/** The tab an agent's session runs in. */
+function agentTabOf(agentSessionId: string): CellTab | undefined {
+  return firstTabWhere((t) => t.sessionId === agentSessionId);
+}
+
+/** The shell tab that runs an agent's suggested commands (`runsFor`). */
+export function commandRunnerTab(agentSessionId: string): CellTab | undefined {
+  const agentTabId = agentTabOf(agentSessionId)?.id;
+  return agentTabId ? firstTabWhere((t) => t.runsFor === agentTabId) : undefined;
+}
+
+/** Where an agent's suggested commands run when their button is pressed:
+ *  the route of its tab (`commandRoute`). */
+export function commandRouteOf(agentSessionId: string): CommandRoute | undefined {
+  return agentTabOf(agentSessionId)?.commandRoute;
+}
+
+/** Remember where an agent's suggested commands run (`undefined`: ask). */
+export function setCommandRoute(agentSessionId: string, route: CommandRoute | undefined): void {
+  const tabs = tabsWhere((t) => t.sessionId === agentSessionId && t.commandRoute !== route);
+  if (tabs.length === 0) return;
+  for (const { cellId, tabIdx } of tabs) {
+    setRuntimeLayoutStore("panes", cellId, "tabs", tabIdx, { commandRoute: route });
+  }
+  rebuildCells();
+  scheduleActiveSave();
 }
 
 /**

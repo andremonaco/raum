@@ -458,12 +458,25 @@ export type DoppelPreferencesPatch = Partial<Omit<DoppelPreferences, "enabled" |
   harness?: AgentKind | "auto";
 };
 
+/** Mirror of `commands::doppel::PlanShare`: doppel's part of a plan window,
+ *  in the window's percent and in API-equivalent dollars. */
+export interface DoppelPlanShare {
+  /** `5h`, `7d`, … */
+  label: string;
+  /** How full the window is, everyone's use together. */
+  usedPercent: number;
+  /** doppel's part of it; `null` when it cannot be told yet. */
+  doppelPercent: number | null;
+  doppelUsd: number;
+  resetsAtMs: number | null;
+}
+
 /** Mirror of `doppel::tempo::Pace`. */
 export type DoppelPace = "full" | "saving" | "low" | "spent";
 
 /** Mirror of `doppel::trust::Capability`: what waits for a click until the
  *  user lets doppel do it on its own. */
-export type DoppelCapability = "research" | "fix" | "push" | "observe";
+export type DoppelCapability = "research" | "fix" | "observe";
 export interface DoppelPermissionOffer {
   capability: DoppelCapability;
   /** How often the user did it themselves. */
@@ -474,7 +487,6 @@ export interface DoppelPermissionOffer {
 export const DOPPEL_CAPABILITY_LABEL: Record<DoppelCapability, string> = {
   research: "start investigations",
   fix: "start fixes in a new worktree",
-  push: "push reviewed fixes and open their pull requests",
   observe: "run the read-only health checks it proposes",
 };
 
@@ -502,6 +514,11 @@ export interface DoppelView {
   dailyBudgetCents: number;
   spentTodayUsd: number;
   budgetSpent: boolean;
+  /** How full the plan may get before doppel steps aside (0 = no ceiling). */
+  planCeilingPercent: number;
+  /** What doppel used of the plan window it paces itself against, on a
+   *  subscription the usage readout has measured. */
+  planShare: DoppelPlanShare | null;
   /** How freely doppel works with what is left of the budget. */
   pace: DoppelPace;
   /** What doppel asks to do on its own from now on, because the user kept
@@ -1110,18 +1127,6 @@ export function doppelSelectionLine(s: DoppelSelection): string {
 }
 
 export type DoppelTempo = "active" | "production" | "quiet";
-
-/** How often doppel checks a project, and why. */
-export function doppelTempoLabel(tempo: DoppelTempo): string {
-  switch (tempo) {
-    case "active":
-      return "You are working on this project, so doppel checks it often.";
-    case "production":
-      return "It runs where people use it, so doppel checks it regularly.";
-    case "quiet":
-      return "Not being worked on, so doppel checks it a few times a day.";
-  }
-}
 
 export type DoppelRunSkip =
   | "disabled"
@@ -2307,7 +2312,8 @@ export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
 export const doppelBriefingOpen = (b: DoppelBriefing): DoppelBriefItem[] =>
   b.raised.filter((i) => i.status === "open");
 
-/** Nothing raised, handled, merged or followed while the user was away. */
+/** Nothing raised, handled, merged or followed while the user was away: a
+ *  return that gets no briefing at all. */
 export const doppelBriefingQuiet = (b: DoppelBriefing): boolean =>
   b.raised.length + doppelBriefingWins(b).count + b.duties.length === 0;
 
@@ -2338,16 +2344,16 @@ export function doppelBriefingWins(b: DoppelBriefing): {
  *  what it handled, what needs you. */
 export function doppelBriefingSummary(b: DoppelBriefing): string {
   const lines = doppelBriefingLines(b);
-  const what = lines.quiet
-    ? "nothing needed you"
-    : [lines.handled?.toLowerCase(), lines.needs, lines.followed].filter(Boolean).join(" · ") ||
-      (b.raised.length > 0 ? `${b.raised.length} raised, already taken up` : "");
+  const what =
+    [lines.handled?.toLowerCase(), lines.needs, lines.followed].filter(Boolean).join(" · ") ||
+    (b.raised.length > 0 ? `${b.raised.length} raised, already taken up` : "");
   const closedMs = b.closed.reduce((sum, c) => sum + Math.max(0, c.toMs - c.fromMs), 0);
   const closed = closedMs > 0 ? `raum was closed for ${doppelAge(0, closedMs)}` : null;
   return `While you were away (${lines.away}): ${[closed, what].filter(Boolean).join(" · ")}`;
 }
 
-/** When raum was closed, one sentence per span. */
+/** When raum was closed, one sentence per span. Said only in a briefing
+ *  that is shown anyway: a quiet return gets none. */
 function closedLines(b: DoppelBriefing): string[] {
   return b.closed.map(
     (c) =>
@@ -2370,8 +2376,7 @@ function usd(micros: number): string {
 }
 
 /** The briefing in words, reward first. Every field is `null` when there is
- *  nothing to say about it; `quiet` is the one line for an absence where
- *  nothing needed the user. A watch counts as checked when it answered in a
+ *  nothing to say about it. A watch counts as checked when it answered in a
  *  project where it was not blind; what could not be seen is said per
  *  project ("CI on shop"), unless only one project is involved. What doppel
  *  follows is one line per duty under its project (`byProject`), counted in
@@ -2388,7 +2393,6 @@ export function doppelBriefingLines(
   checked: string | null;
   blind: string | null;
   cost: string | null;
-  quiet: string | null;
   /** When raum was closed: one sentence per span, said first. */
   closed: string[];
 } {
@@ -2432,7 +2436,6 @@ export function doppelBriefingLines(
         ? `Could not see ${blindWords(b.blind, projects.size > 1, projectName)}`
         : null,
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
-    quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
     closed: closedLines(b),
   };
 }
@@ -2926,60 +2929,70 @@ const dollars = (usd: number): string => `$${usd > 0 && usd < 0.01 ? "<0.01" : u
 export const DOPPEL_USAGE_DISCLAIMER =
   "doppel works in the background and uses your harness plan or API credit while it does. There are no estimates yet of how much, so watch your usage closely, and set a budget in Settings → doppel.";
 
+/** A percent of a plan window, as small as doppel's part of one can be. */
+const percentOf = (p: number): string =>
+  p === 0 ? "0%" : p < 0.1 ? "<0.1%" : p < 10 ? `${+p.toFixed(1)}%` : `${Math.round(p)}%`;
+
 /**
- * What doppel used in the last 24 h, in the terms its budget is set in:
- * dollars where a harness prices its runs (of the day's budget when there is
- * one), the share of the plan on a subscription, and tokens only when
- * neither is known.
+ * What doppel used, in the terms its budget is set in: the day's dollars
+ * against a dollar budget; on a subscription its part of the plan window it
+ * paces itself against; otherwise dollars where a harness prices its runs,
+ * and tokens only when nothing else is known.
  */
 export function doppelUsage(view: DoppelView): string {
-  const parts: string[] = [];
-  // The budget is shared by every project, so the spend said is too.
   const spent = Math.max(view.spentTodayUsd, view.costTodayUsd ?? 0);
   if (view.dailyBudgetCents > 0) {
-    parts.push(`${dollars(spent)} of $${(view.dailyBudgetCents / 100).toFixed(2)} today`);
-  } else if (spent > 0) {
-    parts.push(`${dollars(spent)} today`);
+    return `${dollars(spent)} of $${(view.dailyBudgetCents / 100).toFixed(2)} today`;
   }
-  if (view.planUsedPercent != null) parts.push(`plan ${view.planUsedPercent}% used`);
-  if (parts.length === 0) {
-    const tokens = view.tokensToday + view.strongTokensToday + view.dispatchedTokensToday;
-    parts.push(tokens > 0 ? `${compactTokens(tokens)} tokens today` : "no usage yet today");
+  const share = view.planShare;
+  if (share) {
+    return share.doppelPercent == null
+      ? `${share.label} plan ${percentOf(share.usedPercent)} used`
+      : `${percentOf(share.doppelPercent)} of your ${share.label} plan`;
   }
-  const usage = parts.join(" · ");
-  if (view.budgetSpent) return `holding back — today's budget is spent · ${usage}`;
-  if (view.backingOff) return `holding back · ${usage}`;
-  // The budget is all the user sets; this is what doppel makes of it.
-  if (view.pace === "low") return `only what is urgent — little budget left · ${usage}`;
-  return view.pace === "saving" ? `going easy — half the budget is used · ${usage}` : usage;
+  if (spent > 0) return `${dollars(spent)} today`;
+  if (view.planUsedPercent != null) return `plan ${view.planUsedPercent}% used`;
+  const tokens = view.tokensToday + view.strongTokensToday + view.dispatchedTokensToday;
+  return tokens > 0 ? `${compactTokens(tokens)} tokens today` : "no usage yet today";
 }
 
-/** How much of doppel's budget is used, for the bar next to
- *  {@link doppelUsage}: the day's dollars when a dollar budget is set, the
- *  plan otherwise. `null` when neither is known. */
+/** The bar under the message box. Against a dollar budget it fills with the
+ *  day's spend; on a plan it is the plan window, filled with everyone's use,
+ *  doppel's part of it drawn on top, and a tick where doppel steps aside.
+ *  `null` when neither is known. */
 export interface DoppelUsageMeter {
-  /** 0–100. */
+  /** doppel's part of the bar, 0–100. */
   percent: number;
+  /** How full the plan window is, 0–100; `null` against a dollar budget. */
+  window: number | null;
+  /** Where doppel steps aside in the plan window, 0–100. */
+  ceiling: number | null;
   level: "ok" | "warn" | "over";
 }
 
+const clampPercent = (p: number): number => Math.round(Math.min(100, Math.max(0, p)));
+
 export function doppelUsageMeter(view: DoppelView): DoppelUsageMeter | null {
-  let used: number;
-  if (view.dailyBudgetCents > 0) {
-    const spent = Math.max(view.spentTodayUsd, view.costTodayUsd ?? 0);
-    used = (spent / (view.dailyBudgetCents / 100)) * 100;
-  } else if (view.planUsedPercent != null) {
-    used = view.planUsedPercent;
-  } else {
-    return null;
-  }
   const level =
     view.budgetSpent || view.pace === "spent"
       ? "over"
       : view.backingOff || view.pace === "low"
         ? "warn"
         : "ok";
-  return { percent: Math.round(Math.min(100, Math.max(0, used))), level };
+  if (view.dailyBudgetCents > 0) {
+    const spent = Math.max(view.spentTodayUsd, view.costTodayUsd ?? 0);
+    const percent = clampPercent((spent / (view.dailyBudgetCents / 100)) * 100);
+    return { percent, window: null, ceiling: null, level };
+  }
+  const window = view.planShare?.usedPercent ?? view.planUsedPercent;
+  if (window == null) return null;
+  return {
+    // Never rounded away: a sliver says doppel used some.
+    percent: Math.min(100, Math.max(0, view.planShare?.doppelPercent ?? 0)),
+    window: clampPercent(window),
+    ceiling: view.planCeilingPercent > 0 ? clampPercent(view.planCeilingPercent) : null,
+    level,
+  };
 }
 
 /** What doppel cost and what came of it over the last 7 days, for one
@@ -3120,21 +3133,87 @@ export function doppelWeekTotalLine(w: DoppelWeek): string {
   return `${weekSpan(w)}, all projects: ${parts.join(" · ")}`;
 }
 
-/** One-line transparency footer: when it last looked and on what. */
-export function doppelFooter(view: DoppelView, now: number): string {
-  if (!view.harness) return "no harness installed";
+const PACE_RANK: Record<DoppelPace, number> = { full: 0, saving: 1, low: 2, spent: 3 };
+
+/** A spent budget, or a plan used up to its ceiling, holds doppel back
+ *  whatever the pace says. */
+const paceOf = (view: DoppelView): DoppelPace =>
+  view.budgetSpent || view.backingOff ? "spent" : view.pace;
+
+/** How doppel paces itself with what is left, for the tooltip. */
+function paceSentence(view: DoppelView): string | null {
+  if (view.budgetSpent) return "Holding back: today's budget is spent.";
+  if (view.backingOff) return "Holding back: the plan is nearly used.";
+  if (view.pace === "low") return "Only what is urgent: little budget left.";
+  if (view.pace === "saving") return "Going easy: half the budget is used.";
+  return null;
+}
+
+/** What the bar and its words stand for, said on hover. */
+function usageDetail(view: DoppelView): string {
+  const spent = Math.max(view.spentTodayUsd, view.costTodayUsd ?? 0);
+  const share = view.planShare;
   const parts: string[] = [];
-  const last = view.lastRun;
-  if (!last) {
-    parts.push("first check after your next finished turn");
-  } else if (last.outcome === "failed") {
-    parts.push(`last check failed ${doppelAge(last.atMs, now)} ago`);
-  } else {
-    const age = doppelAge(last.atMs, now);
-    parts.push(age === "now" ? "checked just now" : `checked ${age} ago`);
+  if (view.dailyBudgetCents > 0) {
+    parts.push(
+      `doppel and the sessions it started cost ${dollars(spent)} in the last 24 hours, of a $${(view.dailyBudgetCents / 100).toFixed(2)} daily budget.`,
+    );
+  } else if (share) {
+    parts.push(
+      share.doppelPercent == null
+        ? `How much of your ${share.label} plan window doppel used is not known yet.`
+        : `doppel and the sessions it started used ${percentOf(share.doppelPercent)} of your ${share.label} plan window (${dollars(share.doppelUsd)} at API prices).`,
+    );
+    const resets =
+      share.resetsAtMs == null ? "" : ` and resets at ${doppelClock(share.resetsAtMs)}`;
+    parts.push(`The window is ${percentOf(share.usedPercent)} used${resets}.`);
+  } else if (spent > 0) {
+    parts.push(`doppel and the sessions it started cost ${dollars(spent)} in the last 24 hours.`);
   }
-  if (view.model) parts.push(view.model);
-  return parts.join(" · ");
+  if (
+    view.dailyBudgetCents === 0 &&
+    view.planCeilingPercent > 0 &&
+    (share || view.planUsedPercent != null)
+  ) {
+    parts.push(`doppel steps aside at ${view.planCeilingPercent}%.`);
+  }
+  const pace = paceSentence(view);
+  if (pace) parts.push(pace);
+  parts.push("Click to set a budget.");
+  return parts.join(" ");
+}
+
+/** The meter under the message box: the bar, what it says, and what it
+ *  stands for. */
+export interface DoppelMeter {
+  bar: DoppelUsageMeter | null;
+  text: string;
+  detail: string;
+}
+
+/**
+ * What doppel used, said once for every project it watches: the budget and
+ * the harness are shared, so this is not about the project open. A project
+ * whose own settings hold doppel to less counts with its tighter pace;
+ * spend and tokens are those of all of them.
+ */
+export function doppelMeter(views: DoppelView[]): DoppelMeter | null {
+  const tightest = views.reduce<DoppelView | null>(
+    (a, b) => (a == null || PACE_RANK[paceOf(b)] > PACE_RANK[paceOf(a)] ? b : a),
+    null,
+  );
+  if (!tightest) return null;
+  const sum = (f: (v: DoppelView) => number) => views.reduce((n, v) => n + f(v), 0);
+  const all: DoppelView = {
+    ...tightest,
+    // Already across every project.
+    spentTodayUsd: Math.max(...views.map((v) => v.spentTodayUsd)),
+    costTodayUsd: sum((v) => v.costTodayUsd ?? 0),
+    tokensToday: sum((v) => v.tokensToday),
+    strongTokensToday: sum((v) => v.strongTokensToday),
+    dispatchedTokensToday: sum((v) => v.dispatchedTokensToday),
+  };
+  return { bar: doppelUsageMeter(all), text: doppelUsage(all), detail: usageDetail(all) };
 }
 
 /** Why something did not start, phrased for an inline hint. */

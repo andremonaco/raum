@@ -160,7 +160,6 @@ const KEYMAP_COMMAND_TITLES: Record<string, string> = {
   // for it would close+reopen the dock and wipe the query).
   "toggle-broadcast": "Toggle synchronize-input",
   "focus-next-waiting": "Focus next waiting harness",
-  "run-suggested-commands": "Run suggested commands",
   "reset-harness": "Reset harness",
 };
 

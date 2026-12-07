@@ -69,13 +69,13 @@ import {
   doppelDraft,
   doppelEntrySide,
   doppelEvidenceUrl,
-  doppelFooter,
   doppelGettingToKnow,
   doppelHydration,
   doppelInline,
   doppelIntroRead,
   doppelLaunchPrompt,
   doppelMood,
+  doppelMeter,
   doppelPrStatus,
   doppelPresence,
   doppelReceipt,
@@ -83,10 +83,7 @@ import {
   doppelSkipLabel,
   doppelStage,
   doppelStatusLine,
-  doppelTempoLabel,
   doppelTimeline,
-  doppelUsage,
-  doppelUsageMeter,
   DOPPEL_ACTION_COST,
   DOPPEL_ACTION_LABEL,
   doppelActionNote,
@@ -172,7 +169,7 @@ const PAGE = 40;
 
 /** The usage bar's fill, in the tones of the sidebar's usage meters. */
 const USAGE_FILL: Record<DoppelUsageMeter["level"], string> = {
-  ok: "bg-foreground-subtle",
+  ok: "bg-foreground",
   warn: "bg-warning",
   over: "bg-destructive",
 };
@@ -939,14 +936,12 @@ const TextApprovalBubble: Component<{
 const OFFER_DID: Record<DoppelCapability, string> = {
   research: "started the investigations I suggested",
   fix: "started the fixes I suggested",
-  push: "allowed pushing my fixes",
   observe: "allowed the health checks I asked about",
 };
 const OFFER_MEANS: Record<DoppelCapability, string> = {
   research:
     "An investigation is read-only and runs on the stronger model, so it uses more of your budget.",
-  fix: "A fix runs as a visible session in a new worktree; it never touches your checkout and never merges.",
-  push: "Once your review gate passed a fix's commit, raum pushes it and opens the pull request; it never merges. A fix based on text from outside the project, or one that changes CI, publishing, agent instructions, git hooks or my own files, still asks.",
+  fix: "A fix runs as a visible session in a new worktree; it never touches your checkout and never merges, and each one still asks you before raum pushes it.",
   observe:
     "A health check is a read-only command against your infrastructure, run on this computer with your own login.",
 };
@@ -1143,6 +1138,7 @@ export const DoppelChat: Component<{
     return null;
   });
   const busy = () => busyAt()?.activity ?? null;
+  const meter = createMemo(() => doppelMeter(sources().map((s) => s.view)));
   const gettingToKnow = createMemo(() => doppelGettingToKnow(v()));
   const receipt = createMemo(() => {
     const names = new Map(sources().map((s) => [s.view.projectSlug, s.project.name]));
@@ -1754,7 +1750,7 @@ export const DoppelChat: Component<{
                 // A question about a change: its answers, then what it got.
                 const asking = () =>
                   r().effects.filter((e) => e.state === "awaiting" && e.choices.length > 0);
-                // A reviewed commit waiting for the user's Allow before raum pushes it.
+                // A fix's commit waiting for the user's Allow before raum pushes it.
                 const publish = () => {
                   const duty = doppelMessageDuty(m(), viewOf(row().slug)?.duties);
                   return doppelPublishQuestion(duty) ? duty : undefined;
@@ -2425,32 +2421,57 @@ export const DoppelChat: Component<{
             <SendGlyph />
           </button>
         </div>
-        {/* What it used of its budget, a click away from where that is set. */}
-        <button
-          type="button"
-          class="mt-1.5 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:text-foreground focus-ring"
-          title={`${doppelFooter(v(), now())} · ${doppelTempoLabel(v().tempo)}${v().lastRun?.error ? ` Last error: ${v().lastRun!.error}` : ""} Click to set a budget.`}
-          onClick={openDoppelSettings}
-        >
-          <Show when={doppelUsageMeter(v())}>
-            {(meter) => (
-              <span
-                class="h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
-                data-testid="doppel-usage-meter"
-                data-level={meter().level}
-                aria-hidden="true"
-              >
-                <span
-                  class={`block h-full rounded-full ${USAGE_FILL[meter().level]}`}
-                  style={{ width: `${meter().percent}%` }}
-                />
+        {/* What doppel used, once for every project, a click away from where
+            its budget is set. */}
+        <Show when={meter()}>
+          {(m) => (
+            <button
+              type="button"
+              class="mt-1.5 flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11px] text-muted-foreground hover:text-foreground focus-ring"
+              title={m().detail}
+              data-testid="doppel-meter"
+              onClick={openDoppelSettings}
+            >
+              <Show when={m().bar}>
+                {(bar) => (
+                  <span
+                    class="relative h-1 w-16 shrink-0 overflow-hidden rounded-full bg-selected"
+                    data-testid="doppel-usage-meter"
+                    data-level={bar().level}
+                    aria-hidden="true"
+                  >
+                    <Show when={bar().window != null}>
+                      <span
+                        class="absolute inset-y-0 left-0 bg-foreground-dim"
+                        data-testid="doppel-usage-window"
+                        style={{ width: `${bar().window}%` }}
+                      />
+                    </Show>
+                    <span
+                      class={`absolute inset-y-0 left-0 rounded-full ${USAGE_FILL[bar().level]}`}
+                      data-testid="doppel-usage-fill"
+                      style={{
+                        width: `${bar().percent}%`,
+                        // A sliver still shows that doppel used some.
+                        "min-width": bar().percent > 0 ? "2px" : undefined,
+                      }}
+                    />
+                    <Show when={bar().ceiling != null}>
+                      <span
+                        class="absolute inset-y-0 w-px bg-foreground-subtle"
+                        data-testid="doppel-usage-ceiling"
+                        style={{ left: `${bar().ceiling}%` }}
+                      />
+                    </Show>
+                  </span>
+                )}
+              </Show>
+              <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
+                {m().text}
               </span>
-            )}
-          </Show>
-          <span class="min-w-0 flex-1 truncate tabular-nums" data-testid="doppel-usage">
-            {doppelUsage(v())}
-          </span>
-        </button>
+            </button>
+          )}
+        </Show>
       </footer>
     </div>
   );

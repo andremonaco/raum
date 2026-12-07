@@ -48,6 +48,7 @@ import { loadThemeFromConfig } from "./lib/theme/themeController";
 import { initHomeDir } from "./lib/pathDisplay";
 import { loadNativeLibraryStatus, nativeLibraryStatus } from "./lib/nativeGrid";
 import { installPaneFocusAcknowledger } from "./lib/paneFocusAcknowledger";
+import { commandRouteFrom } from "./lib/suggestedCommands";
 import { installWebviewHealth } from "./lib/webviewHealth";
 import { installWindowActivation } from "./lib/windowActivation";
 import { flushPendingAcks } from "./stores/agentStore";
@@ -65,7 +66,6 @@ import {
   setGithubActiveProject,
   subscribeGithubEvents,
 } from "./stores/githubStore";
-import { subscribeReviewGateEvents } from "./stores/reviewGateStore";
 import "overlayscrollbars/overlayscrollbars.css";
 
 interface RaumConfigSnapshot {
@@ -199,6 +199,8 @@ async function hydrateActiveLayout(): Promise<Set<string> | null> {
         label: t.label,
         projectSlug: t.project_slug,
         worktreeId: t.worktree_id,
+        commandRoute: commandRouteFrom(t.command_route),
+        runsFor: t.runs_for,
       })),
       minimized: c.minimized === true,
     }));
@@ -361,21 +363,6 @@ const App: Component = () => {
       .catch(() => {
         /* Tauri context unavailable (tests). */
       });
-    // The review gate rides on the GitHub integration: same lifetime, own
-    // event. Its records are seeded here and kept current by the backend.
-    let stopGate: (() => void) | undefined;
-    void subscribeReviewGateEvents()
-      .then((unlisten) => {
-        if (disposed) {
-          unlisten();
-          return;
-        }
-        stopGate = unlisten;
-      })
-      .catch(() => {
-        /* Tauri context unavailable (tests). */
-      });
-    onCleanup(() => stopGate?.());
     // An agent may finish a worktree setup script at any time; it does nothing
     // until the user approves it, so say when one is waiting.
     let stopWorktreeSetup: (() => void) | undefined;

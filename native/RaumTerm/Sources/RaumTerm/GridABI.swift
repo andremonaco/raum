@@ -33,6 +33,8 @@ public typealias RaumGridEventCallback = @convention(c) (UnsafePointer<CChar>) -
 @MainActor
 enum GridRuntime {
     static var grid: GridView?
+    /// The picture over the webview while the window is out of sight.
+    static var cover: WebCover?
     static var callback: RaumGridEventCallback?
     /// A snapshot that arrived before the grid was created.
     static var pending: GridSnapshot?
@@ -84,6 +86,8 @@ public func raum_grid_create(_ window: UnsafeMutableRawPointer?, _ event: RaumGr
             if existing.window === nsWindow { return }
             existing.tearDown()
             GridRuntime.grid = nil
+            GridRuntime.cover?.tearDown()
+            GridRuntime.cover = nil
         }
         installEventMonitor()
         gridSessions.setFactory { GridRuntime.makeSession($0) }
@@ -93,6 +97,9 @@ public func raum_grid_create(_ window: UnsafeMutableRawPointer?, _ event: RaumGr
         grid.autoresizingMask = host.isFlipped ? [] : [.minYMargin]
         host.addSubview(grid, positioned: .above, relativeTo: nil)
         GridRuntime.grid = grid
+        GridRuntime.cover = WebCover(
+            window: nsWindow, page: WebKitPage { [weak grid] in grid?.webView() }, below: grid
+        )
         if let pending = GridRuntime.pending {
             GridRuntime.pending = nil
             grid.apply(pending)
@@ -243,8 +250,9 @@ enum SeedWatchdog {
 }
 
 /// Web overlays over the whole grid, in CSS pixels from the top-left of the
-/// snapshot's `bounds`: `holeCount` rectangles of four doubles (x, y, width,
-/// height) for opaque web elements, `veilCount` entries of eight (x, y,
+/// snapshot's `bounds`: `holeCount` entries of nine doubles (x, y, width,
+/// height, the top-left, top-right, bottom-right and bottom-left corner
+/// radii, and the overlay's id) for opaque web elements, `veilCount` entries of eight (x, y,
 /// width, height, r, g, b, a; 0–1) for translucent ones (`WebOverlays`).
 @_cdecl("raum_grid_set_overlays")
 public func raum_grid_set_overlays(
@@ -267,6 +275,8 @@ public func raum_grid_destroy() {
     onMain {
         GridRuntime.grid?.tearDown()
         GridRuntime.grid = nil
+        GridRuntime.cover?.tearDown()
+        GridRuntime.cover = nil
         GridRuntime.callback = nil
         GridRuntime.pending = nil
         gridSessions.removeAll()
@@ -299,8 +309,10 @@ public func raum_grid_search(_ sessionId: UnsafePointer<CChar>?, _ query: Unsafe
 /// "select-all", "clear", "scroll-to-bottom" or "scroll-to-top"; and the
 /// keyboard hand-off "focus" (that terminal takes the keyboard, if shown) and
 /// "blur" (a grid terminal gives it to the webview); and "rename" (the tab
-/// showing the session edits its label in place, contract 9). Anything else,
-/// or a session without a terminal, does nothing. Any thread.
+/// showing the session edits its label in place, contract 9); and
+/// "reference-copied" (a tip flashes under the link button of the pane
+/// showing the session). Anything else, or a session without a
+/// terminal, does nothing. Any thread.
 @_cdecl("raum_grid_perform")
 public func raum_grid_perform(_ sessionId: UnsafePointer<CChar>?, _ action: UnsafePointer<CChar>?) {
     guard let sessionId, let action else { return }

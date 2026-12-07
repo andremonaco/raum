@@ -197,7 +197,13 @@ void raum_grid_apply(const char *json);
 // Output bytes for a native-body session. Any thread.
 void raum_grid_feed(const char *session_id, const uint8_t *bytes, intptr_t len);
 // Web overlays over the whole grid (same meaning as today's per-pane call),
-// in CSS pixels from the top-left of `bounds`.
+// in CSS pixels from the top-left of `bounds`. Each hole is nine doubles:
+// x, y, width, height, its top-left, top-right, bottom-right and bottom-left
+// corner radii (a rounded menu or toast is cut out rounded), and the
+// overlay's id, stable across calls: an id that comes or goes is an overlay
+// opening or closing, and the terminals fade out of its place or back in on
+// contract 6's `motion.overlay`. Each veil is eight: x, y, width, height, r,
+// g, b, a (0–1).
 void raum_grid_set_overlays(const double *holes, intptr_t hole_count,
                             const double *veils, intptr_t veil_count);
 void raum_grid_destroy(void);
@@ -267,6 +273,15 @@ JSON objects with a `type`. Rust adds nothing; it forwards to the frontend as
   tooltip over any part of it — header included — shows through. They can
   also cover canvas outside any pane (the empty-state screen when the layout
   has no panes is web and arrives as cut-outs).
+- **The webview never comes back black** (`WebCover.swift`). WebKit stops
+  drawing a page whose window is out of sight, and after long enough the
+  system reclaims its tiles: a window that returns would show them black
+  around the grid until the page process wakes. So when the window's
+  occlusion state loses `visible`, WebKit paints a snapshot of the page and
+  it is laid over the webview, under the grid; on the return it stays until
+  the page has drawn a frame (two `requestAnimationFrame`s in the client
+  world, at most 3 s), then fades out in 120 ms. It never takes the pointer,
+  and a window resized under it drops it.
 - **Look.** It must be indistinguishable from the web chrome it replaces. Take
   sizes, spacing, radii and states from `frontend/src/styles.css`
   (`.leaf-frame`, `.pane-header`, tab rules) and
@@ -597,8 +612,22 @@ Clarifications (native-drag), additive:
   `pane-reference`'s.
 - Link button glyph: a chain link in the same 12 × 12 box, stroke 1.6, round
   caps and joins: `M4.5 8.5H3.5A2.5 2.5 0 0 1 3.5 3.5H4.5`, its mirror
-  `M7.5 3.5H8.5A2.5 2.5 0 0 1 8.5 8.5H7.5` and `M4 6H8`. Tooltip: "Copy
-  session reference".
+  `M7.5 3.5H8.5A2.5 2.5 0 0 1 8.5 8.5H7.5` and `M4 6H8`. Hovering it
+  shows "Copy session reference" in the grid's own tip after the readouts'
+  0.3 s delay (no system tooltip); a press puts that tip away.
+- A copy confirms on the button, not with a toast: once the backend has
+  written the clipboard the web calls `raum_grid_perform(sessionId,
+  "reference-copied")` (from the button and from the web menus alike), and
+  a tip flashes under the link button of a pane whose active tab shows
+  that session for 1.5 s: the grid's own tooltip chip (as the usage
+  indicators'), a copied-clipboard glyph 11 px before the text "Session
+  link": a board `M7.8 2.6H8.8…9.8 3.6V10.2…8.8 11.2H3.2…2.2 10.2V3.6…3.2
+  2.6H4.2` (r1 corners, open at the top), a check `M4.3 7.2L5.6 8.5L7.8 6.1`
+  (same stroke) and a filled clip `4.2,0.8 3.6×2.8` r0.8 standing above the
+  board. A stroked clip ran into the board's top and read as a notepad. The button itself does not change.
+  VoiceOver hears "Session link copied". Another copy meanwhile starts the
+  time over; the button hiding or another tab becoming active ends it at
+  once. A hidden button shows nothing.
 - Keep-alive: while a landing stays engaged (the user holds the pane still on
   it), the grid sends the identical `drag-hover` again every 2 s, so the
   web's 5 s idle clear never drops a preview that is still held. The web
@@ -1141,7 +1170,8 @@ C ABI (Rust → Swift), added to `libRaumTerm.dylib`:
 // -1 = previous (newer). Results come back as a `search-result` event.
 void raum_grid_search(const char *session_id, const char *query, int direction);
 // Run an action on one terminal: "copy", "paste", "select-all", "clear",
-// "scroll-to-bottom", "scroll-to-top".
+// "scroll-to-bottom", "scroll-to-top". (Later waves add "focus", "blur",
+// "rename" and "reference-copied".)
 void raum_grid_perform(const char *session_id, const char *action);
 ```
 
@@ -2629,6 +2659,65 @@ Swift, as built (`p2-swift`, 2026-12-02):
 - A missing `RaumTerm_RaumTerm.bundle` (the chrome font) logs an error once
   (`RaumTerm: error: …`) when the font is first needed and not installed
   system-wide; the chrome then uses the system monospaced font.
+
+## Suggested commands in the terminal
+
+The commands an agent's last reply suggested used to be listed on a web card
+over its pane. Now each gets a run button right after it in the terminal.
+The first press opens the web's menu of where to run it (the agent's `!`,
+or a terminal), so a stray click runs nothing. The web keeps the choice for
+the agent: then a press runs the command there, and a right-click opens the
+menu again.
+
+### Contract 10: run buttons for suggested commands
+
+Snapshot (contract 1), optional and additive:
+
+- Tab: `"commands": [{ "index": 0, "text": "git status", "open": false,
+  "run": "Run in a terminal" }]`. These are the commands the tab's agent
+  suggested (`lib/suggestedCommands.ts`, `gridCommands`). `text` is the
+  command's first nonblank line, which is what the grid looks for. `open`
+  (default false) is set while that command's menu is open: the button is
+  drawn pressed. `run` (optional) names what a press does once the user
+  chose where; absent, a press opens the menu. Only project-view tabs carry
+  it; a malformed entry is dropped.
+
+Event (contract 3):
+
+| `type` | Fields | Web does |
+| --- | --- | --- |
+| `command-press` | `pane`, `tab`, `index`, `menu`, `x`, `y` | `pressCommand`: runs that command where the user chose for the agent (`agent_run_suggested`, the harness's `!`; or `terminal_run_command`, typed at the prompt of the agent's runner shell, split in below the agent's pane in its worktree). Before a choice, for a command the agent's `!` cannot take now, and with `menu` (a right-click), it opens the menu of where to run it instead (`terminal-grid/command-menu.tsx`), its top-left at `x`, `y` (window CSS pixels; the grid sends the button's bottom-left, 4 px down). |
+
+The grid (`SuggestedCommands.swift`, `GridView+Commands.swift`):
+
+- It reads every viewport row of the pane's active terminal and finds each
+  command's text (`CommandLocator`). Runs of blanks match runs of blanks. A
+  command must stand on its own: a letter, digit or one of `_-/.=` on either
+  side is not a match, but a full stop that ends a sentence is. A command may
+  wrap onto at most 8 following rows, after their indent. Each command takes
+  its newest (lowest) occurrence, but for one after the prompt `raum$`
+  (standing on its own, on its row or ending the row before): that is raum
+  echoing the command it runs through the agent's `!` (`command_run.rs`,
+  `RUN_PROMPT`), and the button stays on the reply. Longer commands are placed first, and a
+  shorter one is not found inside text a longer one took.
+- The button (`GlyphButton`, glyph `terminal`: `M2 3L5.5 6L2 9` and
+  `M7 9.5H10.5`, round caps and joins) sits one cell after the text,
+  vertically centred on its row. It is `max(12, min(cell − 2, 20))` pt high
+  and 6 pt wider, with corner radius 4. It is moved in from the right edge,
+  and none is drawn when its row is cut off. The resting look is the
+  scroll-to-bottom button's. With `open` it holds its hover look (`tabActive`
+  fill, foreground glyph, 28 % edge). Tooltip: "Run…", or with `run`
+  "<run> — right-click to choose where". A right-click (VoiceOver: show
+  menu) sends the press with `menu`.
+- The buttons are in a click-through layer over the terminal, under the
+  scroll-to-bottom button, the mock card and the veils. Only the buttons take
+  the pointer, and only on a native body that is not a mock card. While the
+  menu is open its backdrop is a veil, so a second press closes the menu.
+- A pane looks again when its terminal's viewport moves (coalesced to once
+  per run-loop turn), on every snapshot and drag change, and every 300 ms
+  while a drawn pane has commands: a harness redraws in place without
+  scrolling. There are no buttons in spotlight panes, on mock cards, or while
+  a terminal is being seeded.
 
 ## Deferred, with the reason
 

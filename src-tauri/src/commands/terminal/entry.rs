@@ -100,9 +100,6 @@ pub struct SpawnArgs {
     /// User-pinned conflicting flags in `extra_flags` win.
     #[serde(default)]
     pub model_override: Option<ModelOverride>,
-    /// Shell panes only: launch a managed run in this pane.
-    #[serde(default)]
-    pub(crate) initial_run: Option<crate::commands::agent::ShellRunRequest>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

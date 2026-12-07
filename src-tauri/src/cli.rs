@@ -23,11 +23,6 @@ USAGE:
                     hydration + pre/post-create scripts). Intended for agents
                     running inside a raum pane. See `raum worktree --help`.
 
-    raum gate status [--wait]
-                    Where the pull-request review gate stands for the current
-                    worktree, and where the reviewers' findings are. See
-                    `raum gate --help`.
-
     raum session show <REF> | send <REF> <TEXT> | ref | list
                     Read or message another agent session by its
                     raum://<harness>/<id> reference. Intended for agents
@@ -42,15 +37,13 @@ OPTIONS:
 /// launch the GUI detached with its output discarded; for these they must
 /// instead run the binary in the foreground so the calling agent sees the
 /// output and the exit code.
-pub const HEADLESS_SUBCOMMANDS: [&str; 3] = ["worktree", "gate", "session"];
+pub const HEADLESS_SUBCOMMANDS: [&str; 2] = ["worktree", "session"];
 
 /// Headless subcommands that run to completion and exit *before* any GUI,
 /// tracing, or window setup:
 ///
 ///   * `raum worktree …` lets an agent inside a raum pane create a worktree
 ///     (`raum worktree create <branch>`) using the user's stored settings.
-///   * `raum gate …` tells it where the review gate stands; `raum gate gh`
-///     is what raum's `gh` wrapper runs ([`crate::gh_wrapper`]).
 ///   * `raum session …` lets it read or message another agent session by
 ///     reference (`raum session show raum://codex/<id>`).
 ///
@@ -60,25 +53,11 @@ pub const HEADLESS_SUBCOMMANDS: [&str; 3] = ["worktree", "gate", "session"];
 /// surfaces, not internal flags. Keep [`HEADLESS_SUBCOMMANDS`] and the PATH
 /// shims in sync: the shims run exactly these in the foreground.)
 pub fn dispatch_subcommand() {
-    // `raum gate gh …` is raum's `gh` wrapper in a pane: its arguments are
-    // whatever the caller gave `gh`, not necessarily UTF-8, so they are read
-    // raw (`std::env::args` would panic) and handed on untouched.
-    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if let [first, second, rest @ ..] = raw.as_slice()
-        && first == "gate"
-        && second == "gh"
-    {
-        std::process::exit(crate::gh_wrapper::run(rest));
-    }
     let mut args = std::env::args().skip(1);
     if let Some(first) = args.next() {
         if first == "worktree" {
             let rest: Vec<String> = args.collect();
             std::process::exit(crate::cli_worktree::run(&rest));
-        }
-        if first == "gate" {
-            let rest: Vec<String> = args.collect();
-            std::process::exit(crate::cli_gate::run(&rest));
         }
         if first == "session" {
             let rest: Vec<String> = args.collect();

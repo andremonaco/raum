@@ -1320,8 +1320,7 @@ async fn run_seed(
     let has_bridge = state
         .terminals
         .lock()
-        .ok()
-        .is_some_and(|reg| reg.get_bridge(session_id).is_some());
+        .is_ok_and(|reg| reg.get_bridge(session_id).is_some());
     if has_bridge {
         // A reattach in flight holds the session's resize lock until it is
         // done, so this also waits for it.
@@ -1588,8 +1587,7 @@ async fn run_replay(app: &AppHandle, session_id: &str) {
         .state::<AppHandleState>()
         .terminals
         .lock()
-        .ok()
-        .is_some_and(|reg| reg.get_bridge(session_id).is_some());
+        .is_ok_and(|reg| reg.get_bridge(session_id).is_some());
     let holding = route.gate().is_holding();
     match replay_step(live, holding, seed_pending(session_id)) {
         ReplayStep::Nothing => {}
@@ -2248,6 +2246,7 @@ pub fn native_grid_apply(window: WebviewWindow, snapshot: serde_json::Value) -> 
     let grid = require_library()?;
     let json = CString::new(snapshot.to_string()).map_err(|e| e.to_string())?;
     let wanted = native_body_sessions(&snapshot);
+    report_terminal_colors(&window, &snapshot);
 
     let created = grid_state().lock().map_err(|e| e.to_string())?.created;
     if !created {
@@ -2275,11 +2274,32 @@ pub fn native_grid_apply(window: WebviewWindow, snapshot: serde_json::Value) -> 
     Ok(())
 }
 
+/// Tell tmux the colours the terminals paint (`theme.terminal` of the
+/// snapshot), so a program asking for the default colours (OSC 10/11) learns
+/// the theme's instead of black ([`raum_tmux::TmuxManager::set_default_colors`]).
+/// Most snapshots carry the same colours: only a change costs a tmux call,
+/// and that runs off the main thread.
+fn report_terminal_colors(window: &WebviewWindow, snapshot: &serde_json::Value) {
+    let terminal = &snapshot["theme"]["terminal"];
+    let (Some(foreground), Some(background)) = (
+        terminal["foreground"].as_str(),
+        terminal["background"].as_str(),
+    ) else {
+        return;
+    };
+    let tmux = window.state::<AppHandleState>().tmux.clone();
+    if tmux.set_default_colors(foreground, background) {
+        tauri::async_runtime::spawn_blocking(move || tmux.apply_default_colors());
+    }
+}
+
 /// Replace the web overlays over the grid, in CSS pixels from the top-left of
-/// the snapshot's `bounds`. `holes`: flat `[x, y, width, height, ...]`, one
-/// quadruple per opaque overlay (cut out). `veils`: flat `[x, y, width,
-/// height, r, g, b, a, ...]`, one octuple per translucent overlay (drawn as a
-/// tint). Both pass clicks through.
+/// the snapshot's `bounds`. `holes`: flat `[x, y, width, height, top_left,
+/// top_right, bottom_right, bottom_left, id, ...]`, nine numbers per opaque
+/// overlay (cut out, its corners rounded by those radii; an `id` that comes
+/// or goes fades the terminals out of its place or back in). `veils`: flat
+/// `[x, y, width, height, r, g, b, a, ...]`, one octuple per translucent
+/// overlay (drawn as a tint). Both pass clicks through.
 #[tauri::command]
 pub fn native_grid_set_overlays(holes: Vec<f64>, veils: Vec<f64>) {
     let Ok(grid) = library() else { return };
@@ -2287,7 +2307,7 @@ pub fn native_grid_set_overlays(holes: Vec<f64>, veils: Vec<f64>) {
         return;
     }
     let (Ok(hole_count), Ok(veil_count)) = (
-        isize::try_from(holes.len() / 4),
+        isize::try_from(holes.len() / 9),
         isize::try_from(veils.len() / 8),
     ) else {
         return;
@@ -2321,9 +2341,11 @@ pub fn native_grid_destroy() {
 /// What [`native_grid_perform`] accepts: contract 7's six, the keyboard
 /// hand-off shell-native added to it (`focus`: that terminal becomes first
 /// responder if shown; `blur`: a grid terminal that is first responder gives
-/// it back to the webview), and `rename`: the tab showing the session opens
-/// the native in-place label editor (contract 9, Swift).
-const PERFORM_ACTIONS: [&str; 9] = [
+/// it back to the webview), `rename`: the tab showing the session opens
+/// the native in-place label editor (contract 9, Swift), and
+/// `reference-copied`: a tip flashes under the link button of the pane
+/// showing the session, confirming its copied session reference.
+const PERFORM_ACTIONS: [&str; 10] = [
     "copy",
     "paste",
     "select-all",
@@ -2333,6 +2355,7 @@ const PERFORM_ACTIONS: [&str; 9] = [
     "focus",
     "blur",
     "rename",
+    "reference-copied",
 ];
 
 /// `direction` of [`native_grid_search`] as the C ABI takes it.
@@ -2405,7 +2428,7 @@ pub fn native_grid_search(
 
 /// Run `action` on one native terminal (contract 7, `raum_grid_perform`):
 /// `copy`, `paste`, `select-all`, `clear`, `scroll-to-bottom`,
-/// `scroll-to-top`, `focus`, `blur` or `rename`. Errors as
+/// `scroll-to-top`, `focus`, `blur`, `rename` or `reference-copied`. Errors as
 /// [`native_grid_search`]'s.
 #[tauri::command]
 pub fn native_grid_perform(session_id: String, action: String) -> Result<(), String> {
@@ -3030,6 +3053,108 @@ mod tests {
             .collect()
     }
 
+    /// The lines of a seed and of the live output after it (up to its last
+    /// line break), as the terminal shows them: the seed without its escape
+    /// sequences (the reset in front, the resets a chunked capture puts at
+    /// its seams, the modes and cursor behind), then the output, without
+    /// CRs, from the first `tick` line on. tmux's cut can fall inside a
+    /// line, its start on the seed's last row and its rest opening the
+    /// output, and a chunk of output can end inside one too, so neither side
+    /// can be read on its own.
+    fn lines_across_the_seed(seed: &[u8], after: &[u8]) -> Vec<String> {
+        let mut text = Vec::with_capacity(seed.len() + after.len());
+        let mut bytes = seed.iter().copied();
+        while let Some(b) = bytes.next() {
+            if b != 0x1b {
+                text.push(b);
+                continue;
+            }
+            match bytes.next() {
+                // A CSI runs to its final byte.
+                Some(b'[') => {
+                    bytes.find(|b| (0x40..=0x7e).contains(b));
+                }
+                // An OSC (a capture closes its hyperlink: `ESC ] 8 ; ; ST`)
+                // runs to BEL or ST.
+                Some(b']') => {
+                    let mut escaped = false;
+                    bytes.find(|&b| {
+                        let end = b == 0x07 || (escaped && b == b'\\');
+                        escaped = b == 0x1b;
+                        end
+                    });
+                }
+                // Any other escape is one byte.
+                _ => {}
+            }
+        }
+        let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        text.extend_from_slice(&after[..whole]);
+        String::from_utf8_lossy(&text)
+            .split_terminator('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+            .skip_while(|line| !line.starts_with("tick"))
+            .collect()
+    }
+
+    /// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte, from the
+    /// first one's N: an exact cut reads so, and a line lost or sent twice,
+    /// or a split line's start sent again, does not. The error names the
+    /// first line out of place.
+    fn consecutive(lines: &[String]) -> Result<(), String> {
+        let first: u64 = lines
+            .first()
+            .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+            .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+        for (n, line) in (first..).zip(lines) {
+            let want = format!("tick{n}");
+            if *line != want {
+                return Err(format!("{line:?} where {want:?} belongs"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The seam check on a seed built as `seed_blocking` builds one: taken
+    /// in two phases (a chunk seam's resets inside it, the modes and cursor
+    /// behind it), cut inside the word of its last line. With the output
+    /// that completes the line it reads as the lines it holds; with a line
+    /// lost, a split line's start sent again, or a line sent twice, not.
+    #[test]
+    fn reading_across_a_seed_joins_a_split_line_and_catches_an_inexact_cut() {
+        let modes = raum_tmux::manager::PaneModes {
+            cursor_x: 1,
+            cursor_y: 1,
+            width: 20,
+            height: 2,
+            ..raum_tmux::manager::PaneModes::default()
+        };
+        let head = seed::crlf_rows(b"tick6\x1b[0m\x1b]8;;\x1b\\\ntick7\n");
+        let built = seed::build_seed_after(&modes, &head, b"tick8\nt\n");
+        let read = |after: &[u8]| consecutive(&lines_across_the_seed(&built, after));
+        assert_eq!(read(b"ick9\r\ntick10\r\ntick1"), Ok(()));
+        assert!(read(b"ick10\r\ntick11\r\n").is_err(), "a line lost");
+        assert!(
+            read(b"tick9\r\ntick10\r\n").is_err(),
+            "a split line's start again"
+        );
+        assert!(
+            read(b"ick9\r\ntick9\r\ntick10\r\n").is_err(),
+            "a line twice"
+        );
+    }
+
+    /// The live output among what reached the library, as one stream.
+    fn output_bytes(seen: &[fed::Fed]) -> Vec<u8> {
+        seen.iter()
+            .filter_map(|f| match f {
+                fed::Fed::Bytes(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
     /// The seed as Rust runs it (`seed_blocking`: lookup, settle, pause,
     /// the `%pause` fence, mark, capture + continue, finish) against a real
     /// tmux and its control bridge, the bridge's chunks delivered through
@@ -3124,20 +3249,17 @@ mod tests {
                     .count(),
                 1
             );
-            let captured_last = *ticks(seed_bytes).last().expect("the seed holds ticks");
-            let after: Vec<u64> = seen[begin + 3..]
-                .iter()
-                .flat_map(|f| match f {
-                    fed::Fed::Bytes(b) => ticks(b),
-                    _ => Vec::new(),
-                })
-                .collect();
-            assert_eq!(
-                after[0],
-                captured_last + 1,
-                "round {round}: live output resumes right after the seed"
+            let seeded = ticks(seed_bytes).len();
+            assert!(seeded > 0, "the seed holds ticks");
+            let across = consecutive(&lines_across_the_seed(
+                seed_bytes,
+                &output_bytes(&seen[begin + 3..]),
+            ));
+            assert!(
+                across.is_ok(),
+                "round {round}: live output resumes exactly where the seed ends \
+                 (the seed holds {seeded} ticks): {across:?}"
             );
-            assert!(after.windows(2).all(|w| w[1] == w[0] + 1), "{after:?}");
         }
         drop(bridge);
         forget_session(id);
@@ -3247,23 +3369,16 @@ mod tests {
             let window = ticks(seed_bytes);
             assert!(window.len() >= 20_000, "round {round}: {}", window.len());
             assert!(rows >= 20_000, "round {round}: {rows}");
+            let across = consecutive(&lines_across_the_seed(
+                seed_bytes,
+                &output_bytes(&seen[begin + 3..]),
+            ));
             assert!(
-                window.windows(2).all(|w| w[1] == w[0] + 1),
-                "round {round}: every row once"
+                across.is_ok(),
+                "round {round}: every row once, and live output resuming exactly where \
+                 the seed ends (the seed holds {} ticks): {across:?}",
+                window.len()
             );
-            let after: Vec<u64> = seen[begin + 3..]
-                .iter()
-                .flat_map(|f| match f {
-                    fed::Fed::Bytes(b) => ticks(b),
-                    _ => Vec::new(),
-                })
-                .collect();
-            assert_eq!(
-                after[0],
-                window[window.len() - 1] + 1,
-                "round {round}: resumes after the seed"
-            );
-            assert!(after.windows(2).all(|w| w[1] == w[0] + 1));
         }
         assert!(
             flowed,

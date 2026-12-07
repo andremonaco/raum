@@ -283,14 +283,13 @@ it("refuses a negative budget and keeps the saved one", async () => {
   expect(configured()).toEqual([]);
 });
 
-it("says Codex costs are estimated from its tokens when a dollar budget is counted on it", async () => {
+it("counts a dollar budget on Codex like on every harness: no note says it cannot", async () => {
   preferences.daily_budget_cents = 500;
   preferences.harness = "codex";
   open();
   const budget = await screen.findByTestId("doppel-budget");
-  expect(budget.querySelector('[role="note"]')!.textContent).toBe(
-    "Codex does not report costs; raum estimates them from its token counts.",
-  );
+  expect(screen.getByRole("spinbutton", { name: DOLLARS })).toHaveValue(5);
+  expect(budget.querySelector('[role="note"]')).toBeNull();
 });
 
 it("shows every project's last 7 days under the budget, and nothing when it cannot be read", async () => {
@@ -332,33 +331,6 @@ it("shows every project's last 7 days under the budget, and nothing when it cann
   open();
   await screen.findByTestId("doppel-budget");
   expect(screen.queryByTestId("doppel-week-total")).toBeNull();
-});
-
-it("warns about Codex too when the project's harness is Codex", async () => {
-  preferences.daily_budget_cents = 500;
-  __setDoppelViewForTests(view({ harness: "codex" }));
-  open();
-  const budget = await screen.findByTestId("doppel-budget");
-  expect(budget.querySelector('[role="note"]')).toBeTruthy();
-});
-
-it("has no Codex warning on a harness that reports cost, or on a plan", async () => {
-  preferences.daily_budget_cents = 500;
-  preferences.harness = "claude-code";
-  __setDoppelViewForTests(view({ harness: "codex" }));
-  open();
-  expect((await screen.findByTestId("doppel-budget")).querySelector('[role="note"]')).toBeNull();
-  cleanup();
-
-  // On a plan there is no dollar budget to count.
-  __resetUsageStoreForTests();
-  paidWith("codex", "subscription");
-  preferences.daily_budget_cents = 0;
-  preferences.harness = "codex";
-  open();
-  const budget = await screen.findByTestId("doppel-budget");
-  await waitFor(() => expect(budget).toHaveAttribute("data-billing", "plan"));
-  expect(budget.querySelector('[role="note"]')).toBeNull();
 });
 
 it("opens the keyboard shortcuts from the Settings header, where the chat's gear lands", async () => {

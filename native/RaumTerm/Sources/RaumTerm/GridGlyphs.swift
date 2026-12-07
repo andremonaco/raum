@@ -93,7 +93,7 @@ enum GridGlyphs {
     // MARK: Chrome glyphs
 
     enum Chrome {
-        case plus, minus, maximize, restore, close, review, link, scrollToBottom
+        case plus, minus, maximize, restore, close, review, link, clipboard, scrollToBottom, terminal
     }
 
     /// Stroke of every chrome glyph, in units of the 12×12 view box.
@@ -113,6 +113,8 @@ enum GridGlyphs {
             )
         }
         let path = NSBezierPath()
+        /// Shapes filled rather than stroked (the clipboard's clip).
+        let solid = NSBezierPath()
         switch glyph {
         case .plus:
             path.move(to: point(6, 2)); path.line(to: point(6, 10))
@@ -164,9 +166,41 @@ enum GridGlyphs {
             path.move(to: point(4, 6)); path.line(to: point(8, 6))
             path.lineJoinStyle = .round
             path.lineCapStyle = .round
+        case .clipboard:
+            // "Copied": a board, open at the top where a solid clip stands
+            // above it, and a check on it. A stroked clip runs into the
+            // board's top at 11 pt and reads as a notepad's binding.
+            let k: CGFloat = 0.5523
+            path.move(to: point(7.8, 2.6)); path.line(to: point(8.8, 2.6))
+            path.curve(to: point(9.8, 3.6), controlPoint1: point(8.8 + k, 2.6), controlPoint2: point(9.8, 3.6 - k))
+            path.line(to: point(9.8, 10.2))
+            path.curve(to: point(8.8, 11.2), controlPoint1: point(9.8, 10.2 + k), controlPoint2: point(8.8 + k, 11.2))
+            path.line(to: point(3.2, 11.2))
+            path.curve(to: point(2.2, 10.2), controlPoint1: point(3.2 - k, 11.2), controlPoint2: point(2.2, 10.2 + k))
+            path.line(to: point(2.2, 3.6))
+            path.curve(to: point(3.2, 2.6), controlPoint1: point(2.2, 3.6 - k), controlPoint2: point(3.2 - k, 2.6))
+            path.line(to: point(4.2, 2.6))
+            path.move(to: point(4.3, 7.2)); path.line(to: point(5.6, 8.5)); path.line(to: point(7.8, 6.1))
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
+            solid.append(NSBezierPath(
+                roundedRect: CGRect(origin: point(4.2, 0.8), size: CGSize(width: 3.6 * scale, height: 2.8 * scale)),
+                xRadius: 0.8 * scale, yRadius: 0.8 * scale
+            ))
+        case .terminal:
+            // A prompt: `>` and the cursor after it.
+            path.move(to: point(2, 3)); path.line(to: point(5.5, 6)); path.line(to: point(2, 9))
+            path.move(to: point(7, 9.5)); path.line(to: point(10.5, 9.5))
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
         }
         path.lineWidth = strokeWidth * scale
-        NSColor(cgColor: color.cgColor)?.setStroke()
+        let ink = NSColor(cgColor: color.cgColor)
+        ink?.setStroke()
         path.stroke()
+        if !solid.isEmpty {
+            ink?.setFill()
+            solid.fill()
+        }
     }
 }

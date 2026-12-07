@@ -502,7 +502,9 @@ pub(in super::super) async fn run_step<E: StepEnv>(
             material.confirm(&path, lines);
         }
     }
-    let estimated = out.usage.estimate(&model_id, &env.with_state(run_prices));
+    let estimated = out
+        .usage
+        .estimate(harness, &model_id, &env.with_state(run_prices));
     let cost = out.usage.cost_usd.or(estimated).map_or(0, usd_micros);
     let mut tells: Vec<Tell> = Vec::new();
     let mut error: Option<String> = out.answer.as_ref().err().cloned();

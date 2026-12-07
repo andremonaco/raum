@@ -45,6 +45,13 @@ import {
 } from "./broadcastStore";
 import { leaf, split } from "./layoutTree";
 import {
+  __resetSuggestedCommandsForTests,
+  closeCommandMenu,
+  commandMenu,
+  runSuggested,
+  setSuggestion,
+} from "./suggestedCommands";
+import {
   DROP_WAIT_MS,
   FALLBACK_MOTION,
   FALLBACK_THEME,
@@ -67,6 +74,7 @@ import {
   moveTab,
   moveTabToPane,
   over,
+  cornerRadii,
   findGridOverlays,
   paintColor,
   parseBoxShadow,
@@ -112,6 +120,8 @@ import {
   setExternalDragPreview,
 } from "./paneDnD";
 import { createPaneEnterTracker } from "./paneMotion";
+import { installToastPressElsewhere } from "./toastPress";
+import { toast } from "solid-sonner";
 import { TERMINAL_LINE_HEIGHT } from "./terminalFont";
 import type { TerminalSurfaceDescriptor } from "./terminalSurfaceProjection";
 import stylesCss from "../styles.css?raw";
@@ -796,6 +806,38 @@ describe("collectGridPanes", () => {
     expect(snapshot.panes[0].spotlight).toBe(true);
     expect("spotlight" in buildGridSnapshot(input({ panes: [inProject] })).panes[0]).toBe(false);
   });
+
+  it("sends a tab's suggested commands, but not in the spotlight", () => {
+    const commands = [
+      { index: 0, text: "make" },
+      { index: 1, text: "rm -rf build", open: true },
+    ];
+    const args = collectArgs({
+      surfaces: [
+        surface("t1"),
+        surface("t2", { visible: false, rect: null, sessionId: "raum-t2" }),
+      ],
+      panes: {
+        "cell-1": {
+          id: "cell-1",
+          kind: "claude-code",
+          activeTabId: "t1",
+          tabs: [
+            { id: "t1", sessionId: "raum-t1" },
+            { id: "t2", sessionId: "raum-t2" },
+          ],
+        },
+      },
+      suggestedCommands: (sessionId) => (sessionId === "raum-t1" ? commands : []),
+    });
+    const [pane] = buildGridSnapshot(input({ panes: collectGridPanes(args) })).panes;
+    expect(pane.tabs[0].commands).toEqual(commands);
+    // None: no key.
+    expect("commands" in pane.tabs[1]).toBe(false);
+
+    const [spotlit] = collectGridPanes({ ...args, crossProject: true });
+    expect(spotlit.tabs.every((tab) => tab.commands === undefined)).toBe(true);
+  });
 });
 
 describe("tabTooltip", () => {
@@ -1377,7 +1419,8 @@ const readerOf =
  * What the grid sent before its look moved to tokens, locked: `readGridStyle`
  * as it read the web chrome's rules in WebKit (the payload captured from the
  * pre-token code for every catalog theme; see `native/PLAN.md`, wave 7
- * clarifications (native-look)). Light themes differ only in two shadows.
+ * clarifications (native-look)). Changed on purpose since: panes lie flat,
+ * no shadow at rest or in focus, so light themes send what dark ones do.
  */
 const LOCKED_STYLE = {
   dark: {
@@ -1396,23 +1439,20 @@ const LOCKED_STYLE = {
       shadow: { durationMs: 240, easing: [0.25, 0.1, 0.25, 1] },
       dim: { durationMs: 180, easing: [0, 0, 0.58, 1] },
       controls: { durationMs: 150, easing: [0, 0, 0.58, 1] },
+      // Added with the overlay fades (`--overlay-fade`).
+      overlay: { durationMs: 150, easing: [0, 0, 0.58, 1] },
     },
-    paneShadow: "0px 1px 2px 0px rgba(0, 0, 0, 0.5), 0px 6px 14px -8px rgba(0, 0, 0, 0.6)",
-    paneShadowFocused:
-      "0px 2px 4px 0px rgba(0, 0, 0, 0.5), 0px 12px 24px -10px rgba(0, 0, 0, 0.75)",
+    paneShadow: "none",
+    paneShadowFocused: "none",
     paneShadowLift: "0px 4px 10px 0px rgba(0, 0, 0, 0.4), 0px 28px 56px -18px rgba(0, 0, 0, 0.7)",
     headerDimOpacity: 0.6,
     bodyDimOpacity: 0.6,
     headerControlsOpacity: 0.45,
     headerHeight: 33,
-    bodyInset: 2,
+    bodyInset: 1,
     chromeFontSize: 11,
   },
-  light: {
-    paneShadow: "0px 1px 2px 0px rgba(0, 0, 0, 0.06), 0px 4px 12px -6px rgba(0, 0, 0, 0.12)",
-    paneShadowFocused:
-      "0px 1px 3px 0px rgba(0, 0, 0, 0.1), 0px 12px 26px -10px rgba(0, 0, 0, 0.22)",
-  },
+  light: {},
 };
 
 /** `matchMedia` answering `prefers-reduced-motion` with `matches`. */
@@ -1510,7 +1550,9 @@ describe("motion (contract 6)", () => {
       { x: 0, y: 6, blur: 14, spread: -8, color: "#000000", opacity: 0.6 },
     ]);
     // Sent as the CSS list the native theme parses.
-    expect(formatBoxShadow(rest ?? [])).toBe(FALLBACK_THEME.paneShadow);
+    expect(formatBoxShadow(rest ?? [])).toBe(
+      "0px 1px 2px 0px rgba(0, 0, 0, 0.5), 0px 6px 14px -8px rgba(0, 0, 0, 0.6)",
+    );
     // The token as written (`--pane-shadow`) gives the same.
     expect(parseBoxShadow("0 1px 2px rgb(0 0 0 / 0.5), 0 6px 14px -8px rgb(0 0 0 / 0.6)")).toEqual(
       rest,
@@ -1770,7 +1812,7 @@ describe("readGridTheme", () => {
       ...LOCKED_STYLE.light,
       paneShadowLift: LOCKED_STYLE.dark.paneShadowLift,
       headerHeight: 33,
-      bodyInset: 2,
+      bodyInset: 1,
       chromeFontSize: 11,
       radius: 12,
       headerDimOpacity: 0.6,
@@ -2275,6 +2317,7 @@ describe("native terminals (contract 7)", () => {
         { type: "pane-close", pane },
         { type: "pane-review", pane, tab: "b1" },
         { type: "pane-reference", pane, tab: "b1" },
+        { type: "command-press", pane, tab: "b1", index: 0, x: 10, y: 10 },
         { type: "tab-rename", pane, tab: "b1", label: "renamed" },
       ]) {
         grid.emit(event);
@@ -2287,6 +2330,7 @@ describe("native terminals (contract 7)", () => {
       expect(grid.calls.map(([command]) => command)).not.toContain("terminal_kill");
       expect(grid.calls.map(([command]) => command)).not.toContain("session_reference_copy");
       expect(tabMenu()).toBeNull();
+      expect(commandMenu()).toBeNull();
       expect(pendingReviewPicker()).toBeNull();
 
       // Back in the project view, the same events act again.
@@ -2295,6 +2339,20 @@ describe("native terminals (contract 7)", () => {
       grid.emit({ type: "pane-maximize-toggle", pane: "b" });
       expect(maximizedPaneId()).toBe("b");
     } finally {
+      grid.dispose();
+    }
+  });
+
+  it("closes the toasts when the user presses in a pane, which the webview never sees", async () => {
+    const grid = await startGrid();
+    const stopPress = installToastPressElsewhere(() => [{ id: "copied" }]);
+    const dismiss = vi.spyOn(toast, "dismiss");
+    try {
+      grid.emit({ type: "focus", pane: "b", tab: "b1" });
+      expect(dismiss).toHaveBeenCalledWith("copied");
+    } finally {
+      dismiss.mockRestore();
+      stopPress();
       grid.dispose();
     }
   });
@@ -2311,8 +2369,77 @@ describe("native terminals (contract 7)", () => {
         ["session_reference_copy", { sessionId: AGENT }],
         ["session_reference_copy", { sessionId: AGENT }],
       ]);
+      // Each copy is confirmed on the button itself.
+      expect(
+        grid.calls.filter(
+          ([command, args]) =>
+            command === "native_grid_perform" &&
+            (args as { action?: string }).action === "reference-copied",
+        ),
+      ).toEqual([
+        ["native_grid_perform", { sessionId: AGENT, action: "reference-copied" }],
+        ["native_grid_perform", { sessionId: AGENT, action: "reference-copied" }],
+      ]);
     } finally {
       grid.dispose();
+    }
+  });
+
+  it("sends an agent's suggested commands with its tab, and a press opens the menu or runs it where chosen", async () => {
+    __resetSuggestedCommandsForTests();
+    const grid = await startGrid();
+    try {
+      setSuggestion({
+        session_id: AGENT,
+        harness: "claude-code",
+        at_ms: 1,
+        commands: [
+          { text: "make", origin: "block", needs_tty: false, multiline: false },
+          { text: "make test", origin: "block", needs_tty: false, multiline: false },
+        ],
+      });
+      const agentTab = () => grid.applied.at(-1)?.panes.find((p) => p.id === "b")?.tabs[0];
+      await vi.waitFor(() =>
+        expect(agentTab()?.commands).toEqual([
+          { index: 0, text: "make" },
+          { index: 1, text: "make test" },
+        ]),
+      );
+
+      // Malformed presses do nothing.
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", x: 10, y: 20 });
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1 });
+      expect(commandMenu()).toBeNull();
+
+      // The first press opens the menu under the button; nothing runs yet.
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1, x: 10, y: 20 });
+      expect(commandMenu()).toMatchObject({
+        target: { sessionId: AGENT, cellId: "b" },
+        kind: "claude-code",
+        index: 1,
+        x: 10,
+        y: 20,
+      });
+      expect(Object.keys(runtimeLayoutStore.panes)).toHaveLength(2);
+      expect(grid.calls.map(([command]) => command)).not.toContain("agent_run_suggested");
+      // The grid draws that button pressed meanwhile.
+      await vi.waitFor(() => expect(agentTab()?.commands?.[1].open).toBe(true));
+
+      // Once the user chose, the buttons say where, and a press runs the
+      // command there; a right-click opens the menu all the same.
+      closeCommandMenu();
+      runSuggested({ sessionId: AGENT, cellId: "b" }, 0, "agent");
+      await vi.waitFor(() => expect(agentTab()?.commands?.[1].run).toBe("Run in Claude"));
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1, x: 10, y: 20 });
+      expect(commandMenu()).toBeNull();
+      await vi.waitFor(() =>
+        expect(grid.calls.filter(([command]) => command === "agent_run_suggested")).toHaveLength(2),
+      );
+      grid.emit({ type: "command-press", pane: "b", tab: "b1", index: 1, menu: true, x: 1, y: 2 });
+      expect(commandMenu()).toMatchObject({ index: 1, x: 1, y: 2 });
+    } finally {
+      grid.dispose();
+      __resetSuggestedCommandsForTests();
     }
   });
 
@@ -3237,6 +3364,23 @@ describe("stripTerminalReplies", () => {
   });
 });
 
+/** All four corners, as a browser expands `border-radius` (jsdom does not). */
+function rounded(radius: string): Partial<CSSStyleDeclaration> {
+  return {
+    borderTopLeftRadius: radius,
+    borderTopRightRadius: radius,
+    borderBottomRightRadius: radius,
+    borderBottomLeftRadius: radius,
+  };
+}
+
+/** `findGridOverlays`, its holes without their ids (each hole's ninth
+ *  number), which count up across the whole test run. */
+function overlaysAt(root: HTMLElement, area: Parameters<typeof findGridOverlays>[1]) {
+  const found = findGridOverlays(root, area);
+  return { ...found, holes: found.holes.filter((_, i) => i % 9 !== 8) };
+}
+
 describe("findGridOverlays", () => {
   const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
 
@@ -3292,8 +3436,8 @@ describe("findGridOverlays", () => {
   const AREA = { left: 0, top: 0, right: 300, bottom: 200 };
 
   it("cuts out an overlay of a pane, next to its terminal place, not the pane's sheet", () => {
-    expect(findGridOverlays(pane(), AREA)).toEqual({
-      holes: [50, 0, 101, 41],
+    expect(overlaysAt(pane(), AREA)).toEqual({
+      holes: [50, 0, 101, 41, 0, 0, 0, 0],
       veils: [],
     });
   });
@@ -3311,7 +3455,10 @@ describe("findGridOverlays", () => {
         x >= 40 && x < 160 && y >= 20 && y < 100 ? picker : x < 200 ? frame : root,
     });
 
-    expect(findGridOverlays(root, AREA)).toEqual({ holes: [40, 20, 121, 81], veils: [] });
+    expect(overlaysAt(root, AREA)).toEqual({
+      holes: [40, 20, 121, 81, 0, 0, 0, 0],
+      veils: [],
+    });
   });
 
   it("cuts out the part of a sidebar tooltip that crosses into the grid between sample rows", () => {
@@ -3324,8 +3471,8 @@ describe("findGridOverlays", () => {
       value: (x: number, y: number) => (x >= 185 && x < 270 && y >= 60 && y < 85 ? tooltip : root),
     });
 
-    expect(findGridOverlays(root, { left: 250, top: 50, right: 550, bottom: 250 })).toEqual({
-      holes: [0, 10, 21, 26],
+    expect(overlaysAt(root, { left: 250, top: 50, right: 550, bottom: 250 })).toEqual({
+      holes: [0, 10, 21, 26, 0, 0, 0, 0],
       veils: [],
     });
   });
@@ -3349,12 +3496,121 @@ describe("findGridOverlays", () => {
       value: (x: number, y: number) => (x >= 130 && x < 250 && y >= 100 && y < 180 ? menu : scrim),
     });
 
-    expect(findGridOverlays(root, AREA)).toEqual({
-      holes: [130, 100, 121, 81, 50, 20, 201, 151],
+    expect(overlaysAt(root, AREA)).toEqual({
+      holes: [130, 100, 121, 81, 0, 0, 0, 0, 50, 20, 201, 151, 0, 0, 0, 0],
       veils: [0, 0, 301, 201, 0, 0, 0, 0.7],
     });
 
     dialog.style.opacity = "0";
-    expect(findGridOverlays(root, AREA).holes).toEqual([130, 100, 121, 81]);
+    expect(overlaysAt(root, AREA).holes).toEqual([130, 100, 121, 81, 0, 0, 0, 0]);
+  });
+
+  it("rounds a cut-out like its element, except corners the grid's edge cuts off", () => {
+    const root = el(document.body);
+    // A toast portaled outside the grid, its top above the grid's top edge.
+    const toast = el(document.body, "", {
+      backgroundColor: "rgb(30, 30, 30)",
+      ...rounded("12px"),
+    });
+    at(toast, 100, -40, 180, 120);
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => (x >= 100 && x < 280 && y < 80 ? toast : root),
+    });
+
+    expect(overlaysAt(root, AREA).holes).toEqual([100, 0, 181, 81, 0, 0, 12, 12]);
+
+    at(toast, 100, 20, 180, 120);
+    expect(overlaysAt(root, AREA).holes).toEqual([100, 20, 181, 121, 12, 12, 12, 12]);
+  });
+
+  /** Two opaque panels portaled over the grid: `a` at (20, 20) and `b` at
+   *  (160, 20), each 100 × 60, inside a positioner as Kobalte renders them. */
+  function twoPanels() {
+    const root = el(document.body);
+    const panels = [20, 160].map((left) => {
+      const positioner = el(document.body);
+      positioner.setAttribute("data-popper-positioner", "");
+      const panel = el(positioner, "", { backgroundColor: "rgb(30, 30, 30)" });
+      at(panel, left, 20, 100, 60);
+      return panel;
+    });
+    const [a, b] = panels;
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) =>
+        y >= 20 && y < 80 ? (x >= 20 && x < 120 ? a : x >= 160 && x < 260 ? b : root) : root,
+    });
+    return { root, a, b };
+  }
+
+  it("names each overlay, the same from scan to scan", () => {
+    const { root } = twoPanels();
+    const ids = (holes: number[]) => holes.filter((_, i) => i % 9 === 8);
+    const first = ids(findGridOverlays(root, AREA).holes);
+    expect(first).toHaveLength(2);
+    expect(first[0]).not.toBe(first[1]);
+    expect(first.every((id) => id >= 1)).toBe(true);
+    expect(ids(findGridOverlays(root, AREA).holes)).toEqual(first);
+  });
+
+  it("gives a closing overlay's place back at once, so the grid can fade over it", () => {
+    const { root, a, b } = twoPanels();
+    a.setAttribute("data-closed", "");
+    expect(overlaysAt(root, AREA).holes).toEqual([160, 20, 101, 61, 0, 0, 0, 0]);
+    // A toast on its way out, as sonner marks it.
+    b.setAttribute("data-removed", "true");
+    expect(overlaysAt(root, AREA).holes).toEqual([]);
+    b.setAttribute("data-removed", "false");
+    expect(overlaysAt(root, AREA).holes).toEqual([160, 20, 101, 61, 0, 0, 0, 0]);
+  });
+
+  it("keeps a dialog cut out whose closed menu trigger was hit", () => {
+    const root = el(document.body);
+    const dialog = el(document.body, "", { backgroundColor: "rgb(24, 24, 32)" });
+    dialog.setAttribute("role", "dialog");
+    at(dialog, 50, 20, 200, 150);
+    // Kobalte marks a closed trigger `data-closed` too.
+    const trigger = el(dialog, "", { backgroundColor: "rgb(40, 40, 48)" });
+    trigger.setAttribute("data-closed", "");
+    at(trigger, 60, 30, 80, 20);
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) =>
+        x >= 60 && x < 140 && y >= 30 && y < 50
+          ? trigger
+          : x >= 50 && x < 250 && y >= 20 && y < 170
+            ? dialog
+            : root,
+    });
+    expect(overlaysAt(root, AREA).holes).toEqual([50, 20, 201, 151, 0, 0, 0, 0]);
+  });
+});
+
+describe("cornerRadii", () => {
+  function box(style: Partial<CSSStyleDeclaration>): [Element, CSSStyleDeclaration] {
+    const node = document.createElement("div");
+    Object.assign(node.style, style);
+    return [node, node.style];
+  }
+
+  it("reads each corner, and a percentage of the box", () => {
+    const [node, style] = box({
+      borderTopLeftRadius: "8px",
+      borderTopRightRadius: "0px",
+      borderBottomRightRadius: "10%",
+      borderBottomLeftRadius: "",
+    });
+    expect(cornerRadii(node, style, { width: 200, height: 100 })).toEqual([8, 0, 10, 0]);
+  });
+
+  it("takes an elliptical corner's smaller radius", () => {
+    const [node, style] = box({ borderTopLeftRadius: "12px 6px" });
+    expect(cornerRadii(node, style, { width: 200, height: 100 })[0]).toBe(6);
+  });
+
+  it("shrinks radii that would overlap, as CSS does for a pill", () => {
+    const [node, style] = box(rounded("9999px"));
+    expect(cornerRadii(node, style, { width: 80, height: 20 })).toEqual([10, 10, 10, 10]);
   });
 });

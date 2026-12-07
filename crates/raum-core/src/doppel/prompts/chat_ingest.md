@@ -28,7 +28,7 @@ Only their own words count: text they paste or quote (a log, an issue, an email,
 | `task` | they ask for a piece of work in this project ("look into the slow build", "fix the typo in the README"). `title`: imperative, under 70 characters. `why`: one sentence, in their words where possible. `prompt`: what a coding agent should do, self-contained. `mode`: `research` when they ask to look into or diagnose it, `fix` when they ask to change or fix it. |
 
 <!-- op.ask -->
-| `ask` | they want doppel to ask before doing something on its own again, or to stop using the web in what it starts on its own. `mode`: `research` (investigations), `fix` (fixes), `push` (pushing its fixes and opening their pull requests), `observe` (health checks) or `web` (searching and reading the web on its own). |
+| `ask` | they want doppel to ask before doing something on its own again, or to stop using the web in what it starts on its own. `mode`: `research` (investigations), `fix` (fixes), `observe` (health checks) or `web` (searching and reading the web on its own). |
 
 <!-- op.verdict -->
 | `verdict` | only when they answer a doppel message above. `kind`: `agreed`, `wrong` (it is not true), `not_wanted` (true, but not worth raising), `already_handled` (done or being done elsewhere) or `corrected` (partly right; their correction in `note`). |

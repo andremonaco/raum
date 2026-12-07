@@ -209,7 +209,7 @@ impl DoppelBriefing {
             .count() as u32;
         self.cost_micros += runs
             .iter()
-            .filter_map(|r| r.cost_usd)
+            .filter_map(|r| r.cost_usd.or(r.estimated_cost_usd))
             .map(|usd| (usd * 1e6).round() as u64)
             .sum::<u64>();
         self.cost_micros += ledger

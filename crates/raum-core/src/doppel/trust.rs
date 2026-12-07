@@ -1,13 +1,17 @@
 //! Permissions doppel learns instead of being configured: when the user
 //! keeps saying yes to the same kind of thing (starts the investigations it
-//! suggests or the explorations it offers, starts its fixes, allows the
-//! push of its fixes, allows its health checks), doppel offers to do that
-//! on its own in this project from then on. The offer is a question in the chat with two buttons; nothing
+//! suggests or the explorations it offers, starts its fixes, allows its
+//! health checks), doppel offers to do that on its own in this project from
+//! then on. The offer is a question in the chat with two buttons; nothing
 //! changes until the user answers it.
 //!
 //! Everything here is counted from the user's own clicks. No model run can
 //! make an offer appear or answer one, so text an agent read somewhere can
 //! never talk doppel into more autonomy.
+//!
+//! Pushing a fix is not among them: raum pushes a fix only after the
+//! developer's Allow on that fix's question, always
+//! (`commands/doppel/publish.rs`), and nothing here offers otherwise.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,15 +31,12 @@ pub enum Capability {
     Research,
     /// A fix in a new worktree.
     Fix,
-    /// Pushing a fix's reviewed commit and opening its pull request. A fix
-    /// whose brief came from outside text asks whatever this says.
-    Push,
     /// Running the read-only health checks it proposes.
     Observe,
 }
 
 impl Capability {
-    pub const ALL: [Self; 4] = [Self::Research, Self::Fix, Self::Push, Self::Observe];
+    pub const ALL: [Self; 3] = [Self::Research, Self::Fix, Self::Observe];
 
     /// The `[doppel]` key that holds it.
     #[must_use]
@@ -43,7 +44,6 @@ impl Capability {
         match self {
             Self::Research => "research",
             Self::Fix => "fix",
-            Self::Push => "push",
             Self::Observe => "observe",
         }
     }
@@ -54,7 +54,6 @@ impl Capability {
         match self {
             Self::Research => cfg.research,
             Self::Fix => cfg.fix,
-            Self::Push => cfg.push,
             Self::Observe => cfg.observe,
         }
     }
@@ -74,10 +73,6 @@ impl Capability {
                 .iter()
                 .filter(|i| i.dispatched && !i.dispatch_auto)
                 .count(),
-            // Each Allow on a push question; one "Not this one" means "ask
-            // me", as a refused health check does.
-            Self::Push if ledger.pushes_declined > 0 => 0,
-            Self::Push => usize::try_from(ledger.pushes_allowed).unwrap_or(usize::MAX),
             // Allowing a set of checks in one click is one approval.
             Self::Observe => {
                 let probes = &ledger.knowledge.probes;
@@ -200,40 +195,14 @@ mod tests {
         assert_eq!(offers[0].capability, Capability::Fix);
     }
 
+    /// Pushing a fix is never offered: however often the developer allowed
+    /// one, the next fix asks again.
     #[test]
-    fn allowed_pushes_count_and_one_refusal_means_keep_asking() {
-        let cfg = DoppelConfig::default();
-        let mut ledger = Ledger {
-            pushes_allowed: u32::try_from(OFFER_AFTER - 1).unwrap(),
-            ..Ledger::default()
-        };
-        assert!(permission_offers(&ledger, &cfg).is_empty());
-        ledger.pushes_allowed += 1;
-        assert_eq!(
-            permission_offers(&ledger, &cfg),
-            vec![PermissionOffer {
-                capability: Capability::Push,
-                times: OFFER_AFTER,
-            }]
-        );
-        // Starting fixes is a different permission: pushes do not count
-        // toward it, nor it toward pushes.
-        assert!(
-            permission_offers(&ledger, &cfg)
-                .iter()
-                .all(|o| o.capability != Capability::Fix)
-        );
-        ledger.pushes_declined = 1;
-        assert!(permission_offers(&ledger, &cfg).is_empty());
-        // Granted or switched off: nothing to offer.
-        ledger.pushes_declined = 0;
-        for push in [Autonomy::Auto, Autonomy::Off] {
-            let cfg = DoppelConfig {
-                push,
-                ..DoppelConfig::default()
-            };
-            assert!(permission_offers(&ledger, &cfg).is_empty());
-        }
+    fn pushing_is_never_offered() {
+        assert!(Capability::ALL.iter().all(|c| c.key() != "push"));
+        let raw = r#"{"pushesAllowed": 40}"#;
+        let ledger: Ledger = serde_json::from_str(raw).unwrap();
+        assert!(permission_offers(&ledger, &DoppelConfig::default()).is_empty());
     }
 
     #[test]

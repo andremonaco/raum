@@ -9,8 +9,8 @@
 //! The user copies a reference from one pane and pastes it into another
 //! harness. The receiving agent resolves it with the `raum session` CLI
 //! (`show` to read the conversation, `send` to message the live pane). The
-//! copied text carries those two commands inline so the agent can act on it
-//! even when the raum skill is not loaded.
+//! copied text is the bare reference: the raum skill installed into each
+//! harness tells the agent what it is and what to do with it.
 
 use std::fmt::{self, Write as _};
 
@@ -127,20 +127,6 @@ pub fn kind_label(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "Codex",
         AgentKind::OpenCode => "OpenCode",
     }
-}
-
-/// The text placed on the clipboard by "Copy Session Reference".
-///
-/// One line, so it pastes into a prompt box without submitting anything, and
-/// self-describing: an agent that has never heard of raum still learns how to
-/// read and message the session.
-#[must_use]
-pub fn reference_text(reference: &SessionRef) -> String {
-    format!(
-        "{reference} ({label} session in raum — read it with `raum session show {reference}`, \
-         message it with `raum session send {reference} \"<text>\"`)",
-        label = kind_label(reference.kind),
-    )
 }
 
 /// How every tag raum wraps a delivery in starts: `raum-msg-3fa91c`. What a
@@ -274,11 +260,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_whole_copied_line() {
-        let r = SessionRef::new(AgentKind::OpenCode, "ses_4f2a1c").unwrap();
-        // The clipboard text mentions the reference three times; the first wins
-        // and the trailing punctuation is not swallowed into the id.
-        assert_eq!(SessionRef::parse(&reference_text(&r)).unwrap(), r);
+    fn parses_a_reference_inside_a_sentence() {
+        // Trailing punctuation is not swallowed into the id.
         assert_eq!(
             SessionRef::parse("look at `raum://claude-code/abc-123`, please").unwrap(),
             SessionRef::new(AgentKind::ClaudeCode, "abc-123").unwrap()
@@ -309,16 +292,6 @@ mod tests {
         assert!(SessionRef::new(AgentKind::OpenCode, "-x").is_none());
         assert!(SessionRef::new(AgentKind::OpenCode, "_x").is_none());
         assert!(SessionRef::new(AgentKind::OpenCode, "ses_4f2a1c").is_some());
-    }
-
-    #[test]
-    fn reference_text_is_a_single_line() {
-        let r = SessionRef::new(AgentKind::ClaudeCode, "abc").unwrap();
-        let text = reference_text(&r);
-        assert!(!text.contains('\n'));
-        assert!(text.starts_with("raum://claude-code/abc "));
-        assert!(text.contains("raum session show raum://claude-code/abc"));
-        assert!(text.contains("raum session send raum://claude-code/abc"));
     }
 
     #[test]

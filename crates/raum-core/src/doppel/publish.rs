@@ -1,17 +1,15 @@
 //! raum's publisher: no fix pushes itself. A fix session runs in a sandbox
 //! that can commit but never reach a remote
 //! ([`HeadlessHarness::worker_flags`](super::harness::HeadlessHarness::worker_flags));
-//! once its commit passed the project's review gate (when that is on),
-//! doppel asks once in the chat whether to push it, and Allow makes raum
-//! push exactly that commit to the destination recorded when the fix
-//! started and open the pull request. Where the developer let doppel push
-//! on its own (`[doppel] push = "auto"`, offered by [`super::trust`]), raum
-//! pushes a reviewed commit without asking, except a fix whose brief came
-//! from outside text, or one that changes how the project is built,
-//! published or instructed ([`asks_first`]): those always ask.
+//! once it has a commit, doppel asks once in the chat whether to push it,
+//! and only Allow on that question makes raum push exactly that commit to
+//! the destination recorded when the fix started and open the pull
+//! request. Every fix asks, one click per fix; nothing lets raum push one
+//! on its own. A fix that changes how the project is built, published or
+//! instructed says so in its question ([`asks_first`]).
 //!
 //! This file holds the pure parts: where a fix's commit goes
-//! ([`Destination`]), which changes always ask, and the sentences the
+//! ([`Destination`]), which changes its question names, and the sentences the
 //! publisher says. The pushing is `commands/doppel/publish.rs`; the question
 //! is a duty ([`super::duty::publish`]).
 
@@ -25,9 +23,8 @@ pub fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
-/// What a fix can change that raum always asks about before pushing it,
-/// whatever the developer let doppel do on its own: `(path, what it
-/// changes)`. A path ending in `/` covers everything below it, one starting
+/// What a fix can change that its push question names, so the developer
+/// sees it before Allow: `(path, what it changes)`. A path ending in `/` covers everything below it, one starting
 /// with `*/` is a file of that name in any directory, anything else is one
 /// file at the root. Compared ignoring case: macOS reads `claude.md` as
 /// `CLAUDE.md`.
@@ -64,9 +61,9 @@ const ASKS_FIRST: &[(&str, &str)] = &[
     (".raum.toml", "doppel's own instructions"),
 ];
 
-/// Why a fix changing `changed` (repository-relative paths) is asked about
-/// even where doppel may push on its own: one clause for the question ("it
-/// changes CI and git hooks"), or `None` when nothing in it needs that.
+/// What a fix changing `changed` (repository-relative paths) changes beyond
+/// its own code: one clause for the push question ("it changes CI and git
+/// hooks"), or `None` when nothing in it needs saying.
 #[must_use]
 pub fn asks_first(changed: &[String]) -> Option<String> {
     let touches = |rule: &str, path: &str| match (rule.strip_prefix("*/"), rule.ends_with('/')) {
@@ -120,8 +117,6 @@ pub fn handed_over(branch: &str, worktree: &str, reason: &str) -> String {
 
 /// The developer typed into the fix session (or another session sent to it).
 pub const TAKEN_OVER: &str = "You took over the fix; push it yourself when it is ready.";
-/// `[doppel] push = "off"` for the project.
-pub const PUSH_OFF: &str = "Pushing doppel's fixes is off for this project.";
 /// The fix's branch is the branch its pull request would target.
 pub const DEFAULT_BRANCH: &str = "The fix is on the default branch, and raum never pushes to that.";
 /// The project has nowhere to push.
@@ -132,31 +127,6 @@ pub const ON_THE_REMOTE: &str =
     "The branch is already on the remote, so raum did not push over it.";
 /// The fix's base could not be found, so what it changes is unknown.
 pub const UNKNOWN_CHANGE: &str = "raum could not tell what the fix changes, so it did not push.";
-
-/// The reason given when the review did not pass. `logs`: the reviewers'
-/// log files.
-#[must_use]
-pub fn review_not_passed(failed: bool, detail: Option<&str>, logs: &[String]) -> String {
-    let head = if failed {
-        "A reviewer asked for changes".to_string()
-    } else {
-        match detail.map(str::trim).filter(|d| !d.is_empty()) {
-            Some(detail) => format!(
-                "The review did not finish ({})",
-                detail.trim_end_matches('.')
-            ),
-            None => "The review did not finish".to_string(),
-        }
-    };
-    if logs.is_empty() {
-        format!("{head}, so raum did not push.")
-    } else {
-        format!(
-            "{head}, so raum did not push. The reviewers' logs: {}.",
-            logs.join(", ")
-        )
-    }
-}
 
 /// The pull request's body: why, the evidence, the commits' own messages
 /// (the fix brief asks for what changed and which checks ran), and who
@@ -293,7 +263,7 @@ mod tests {
             "The fix for \"Fix the flaky test\" is committed on `doppel/fix-aa0001` (commit 0123456, 2 files). Push it and open the pull request?"
         );
         assert!(push_question("t", "b", "abc", 1, None).contains("(commit abc, 1 file)."));
-        // A change that always asks says why, in one clause.
+        // A change to how the project is built says so, in one clause.
         let ci = push_question("t", "b", "abc", 1, Some("it changes CI"));
         assert!(
             ci.ends_with(
@@ -308,10 +278,10 @@ mod tests {
         }
     }
 
-    /// The one rule for what always asks before a push: CI, publishing,
-    /// what agents read, git hooks and doppel's own files, by plain path.
+    /// The one rule for what a push question names: CI, publishing, what
+    /// agents read, git hooks and doppel's own files, by plain path.
     #[test]
-    fn a_change_to_how_the_project_is_built_published_or_instructed_always_asks() {
+    fn a_change_to_how_the_project_is_built_published_or_instructed_is_named() {
         let ci = Some("it changes CI");
         let publishing = Some("it changes how releases are published");
         let agents = Some("it changes what agents read");

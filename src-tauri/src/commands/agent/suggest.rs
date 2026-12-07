@@ -5,35 +5,39 @@
 //!   final reply, parses it (`raum_core::suggested_commands`), keeps the
 //!   latest suggestion per session and emits `agent:commands-suggested`.
 //! * `agent_suggested_commands` — a session's current suggestion, for a pane
-//!   that mounts later or a reloaded webview.
-//! * `agent_run_suggested` — run them in the harness's own shell escape
+//!   that mounts later or a reloaded webview. When raum has not seen the
+//!   session's last turn end (it started since), the reply is read from the
+//!   harness's own transcript.
+//! * `agent_run_suggested` — run one in the harness's own shell escape
 //!   (`! <command>`), so the output lands in the agent's context.
-//! * `terminal_run_in_shell` — run them in an idle shell pane (a real
+//! * `terminal_run_command` — type one at a shell pane's prompt (a real
 //!   terminal: `sudo` and login prompts work there).
-//! * `terminal_commands_finished` — whether the shell pane is done with them.
-//! * `agent_send_shell_output` — paste what the shell pane printed for them
-//!   into the agent's prompt.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use raum_core::agent::{AgentKind, AgentState};
 use raum_core::agent_state::{extract_harness_session_id, extract_last_assistant_message};
 use raum_core::provenance::PromptAuthor;
+use raum_core::review::transcript::read_last_assistant_message;
 use raum_core::review::{ConversationMessage, ConversationRole, read_opencode_conversation};
 use raum_core::suggested_commands::{self, SuggestedCommand, needs_terminal};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tracing::{debug, warn};
 
-use crate::prompt_delivery::{self, Channel};
+use crate::prompt_delivery;
 use crate::state::AppHandleState;
 
-use super::command_run::{
-    CommandSpec, ShellRunRequest, agent_script, describe_commands, validate_commands,
-};
+use super::command_run::{CommandSpec, GONE, agent_script, type_into_shell, validate_command};
+
+/// How long a new shell pane's shell may take to get to its prompt (its
+/// startup files run first).
+const NEW_SHELL_PROMPT: Duration = Duration::from_secs(20);
 
 /// Tauri event carrying a session's new [`Suggestion`]. An empty `commands`
 /// list means the latest reply suggests nothing: drop any card still shown.
@@ -56,7 +60,8 @@ struct Entry {
     reply_hash: u64,
 }
 
-/// Latest suggestion per session, kept in memory only.
+/// Latest suggestion per session, kept in memory; what raum has not seen
+/// since it started is read from the harness's transcript instead.
 #[derive(Debug, Default)]
 pub struct SuggestedCommandsStore {
     inner: Mutex<HashMap<String, Entry>>,
@@ -143,12 +148,18 @@ impl SuggestedCommandsStore {
 
     /// The session's current suggestion, if it has commands.
     pub fn get(&self, session_id: &str) -> Option<Suggestion> {
+        self.recorded(session_id).filter(|s| !s.commands.is_empty())
+    }
+
+    /// What the session's latest recorded reply suggested, commands or not;
+    /// `None` when no reply has been recorded since its last prompt (or
+    /// since raum started).
+    pub fn recorded(&self, session_id: &str) -> Option<Suggestion> {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(session_id)
             .map(|entry| entry.suggestion.clone())
-            .filter(|s| !s.commands.is_empty())
     }
 
     /// Forget the session's suggestion: a new prompt went in, or the session
@@ -264,27 +275,6 @@ fn final_reply(messages: &[ConversationMessage]) -> Option<String> {
     (!reply.is_empty()).then_some(reply)
 }
 
-/// The message that hands a shell run's output to the agent, wrapped in the
-/// delivery markers `prompt_delivery::deliver` looks for.
-pub(crate) fn output_message(tag: &str, line: &str, output: &str, exit_code: i32) -> String {
-    let ticks = line
-        .split(|c| c != '`')
-        .chain(output.split(|c| c != '`'))
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat((ticks + 1).max(3));
-    let body = if output.trim().is_empty() {
-        format!("{fence}\n$ {line}\n{fence}\n(no output)")
-    } else {
-        format!("{fence}\n$ {line}\n{output}\n{fence}")
-    };
-    format!(
-        "[{tag} Output of commands its user ran in a raum shell pane, as you suggested.]\n\
-         I ran this in a shell (exit code {exit_code}):\n\n{body}\n[/{tag}]"
-    )
-}
-
 #[tauri::command]
 pub async fn agent_suggested_commands(app: AppHandle, session_id: String) -> Option<Suggestion> {
     let state = app.state::<AppHandleState>();
@@ -297,7 +287,62 @@ pub async fn agent_suggested_commands(app: AppHandle, session_id: String) -> Opt
     if matches!(live, Some(AgentState::Working | AgentState::Waiting)) {
         return None;
     }
-    state.suggested_commands.get(&session_id)
+    let store = &state.suggested_commands;
+    if let Some(recorded) = store.recorded(&session_id) {
+        return (!recorded.commands.is_empty()).then_some(recorded);
+    }
+    // raum has not seen this session's last turn end: it started since (a
+    // restart, an update). The reply is still in the harness's transcript.
+    let turn = store.turn(&session_id);
+    let (kind, reply) = last_reply(&app, &session_id).await?;
+    store.record_for_turn(&session_id, turn, kind, &reply, now_ms());
+    store.get(&session_id)
+}
+
+/// The session's last reply, from its harness's own transcript. Only for a
+/// session whose harness session id raum learned: the newest transcript in
+/// its worktree may be another pane's.
+async fn last_reply(app: &AppHandle, session_id: &str) -> Option<(AgentKind, String)> {
+    let state = app.state::<AppHandleState>();
+    let (row, project_root) = {
+        let store = state.config_store.lock().ok()?;
+        let row = store
+            .read_sessions()
+            .ok()?
+            .sessions
+            .into_iter()
+            .find(|row| row.session_id == session_id && row.kind != AgentKind::Shell)?;
+        let root = match row.project_slug.as_deref() {
+            Some(slug) => store.read_project(slug).ok().flatten().map(|p| p.root_path),
+            None => None,
+        };
+        (row, root)
+    };
+    let id = row.harness_session_id?;
+    let kind = row.kind;
+    let reply = if kind == AgentKind::OpenCode {
+        let messages = read_opencode_conversation(&id, row.opencode_port)
+            .await
+            .inspect_err(|e| debug!(error = %e, "opencode last reply unavailable"))
+            .ok()?;
+        final_reply(&messages)?
+    } else {
+        // Where Claude Code files the transcript first: under the directory
+        // it started in. One started elsewhere is found by its id.
+        let cwd = row
+            .worktree_id
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or(project_root)
+            .unwrap_or_default();
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        tauri::async_runtime::spawn_blocking(move || {
+            read_last_assistant_message(kind, &cwd, &home, Some(&id))
+        })
+        .await
+        .ok()??
+    };
+    Some((kind, reply))
 }
 
 fn ensure_agent_ready(state: &AppHandleState, session_id: &str) -> Result<(), String> {
@@ -327,10 +372,7 @@ fn ensure_agent_ready(state: &AppHandleState, session_id: &str) -> Result<(), St
     Ok(())
 }
 
-fn agent_target(
-    state: &AppHandleState,
-    session_id: &str,
-) -> Result<(AgentKind, Option<u16>), String> {
+fn agent_target(state: &AppHandleState, session_id: &str) -> Result<AgentKind, String> {
     state
         .config_store
         .lock()
@@ -340,7 +382,7 @@ fn agent_target(
         .sessions
         .into_iter()
         .find(|row| row.session_id == session_id && row.kind != AgentKind::Shell)
-        .map(|row| (row.kind, row.opencode_port))
+        .map(|row| row.kind)
         .ok_or_else(|| "the agent's pane is not tracked".into())
 }
 
@@ -350,18 +392,20 @@ fn agent_target(
 pub async fn agent_run_suggested(
     app: AppHandle,
     session_id: String,
-    commands: Vec<CommandSpec>,
+    command: CommandSpec,
 ) -> Result<(), String> {
-    validate_commands(&commands)?;
-    if commands.iter().any(|command| needs_terminal(&command.text)) {
-        return Err("a command needs a terminal; run it in a shell".into());
+    validate_command(&command.text)?;
+    if needs_terminal(&command.text) {
+        return Err("the command needs a terminal; run it in a terminal".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppHandleState>();
-        let _delivery = state.command_runs.delivery(&session_id)?;
+        let Some(_write) = state.pane_writes.claim(&session_id) else {
+            return Err("another action is already writing to the agent's prompt".into());
+        };
         ensure_agent_ready(&state, &session_id)?;
-        let (kind, _) = agent_target(&state, &session_id)?;
-        let (dir, launch) = agent_script(&commands)?;
+        let kind = agent_target(&state, &session_id)?;
+        let (dir, launch) = agent_script(&command)?;
         // Typed after a `!`; a harness may report it with or without one.
         // The invocation names a fresh script, so the record that goes
         // unused can never match anything else.
@@ -385,80 +429,41 @@ pub async fn agent_run_suggested(
     .map_err(|e| format!("run task failed: {e}"))?
 }
 
+/// Type `text` at the prompt of the shell pane `session_id` and run it.
+/// `new_shell`: the pane was just opened, so its shell may still be starting;
+/// otherwise a shell that is not at its prompt is busy, and nothing is typed.
 #[tauri::command]
-pub async fn terminal_run_in_shell(
+pub async fn terminal_run_command(
     app: AppHandle,
     session_id: String,
-    run: ShellRunRequest,
+    text: String,
+    new_shell: bool,
 ) -> Result<(), String> {
     let state = app.state::<AppHandleState>();
+    let shell_pane = state
+        .config_store
+        .lock()
+        .map_err(|e| format!("config store lock: {e}"))?
+        .read_sessions()
+        .map_err(|e| format!("read session state: {e}"))?
+        .sessions
+        .iter()
+        .any(|row| row.session_id == session_id && row.kind == AgentKind::Shell);
+    if !shell_pane {
+        return Err(GONE.into());
+    }
     let tmux = state.tmux.clone();
-    let runs = state.command_runs.clone();
-    tauri::async_runtime::spawn_blocking(move || runs.start(&tmux, &session_id, run, false))
-        .await
-        .map_err(|e| format!("run task failed: {e}"))?
-}
-
-#[tauri::command]
-pub async fn terminal_commands_finished(
-    app: AppHandle,
-    session_id: String,
-    run_id: String,
-) -> Result<bool, String> {
-    let state = app.state::<AppHandleState>();
-    let run = state.command_runs.get(&session_id, &run_id)?;
-    let tmux = state.tmux.clone();
-    tauri::async_runtime::spawn_blocking(move || run.finished(&tmux, &session_id))
-        .await
-        .map_err(|e| format!("finished check failed: {e}"))?
-}
-
-/// Forward the recorded output of exactly the shell run shown on the card.
-#[tauri::command]
-pub async fn agent_send_shell_output(
-    app: AppHandle,
-    agent_session_id: String,
-    shell_session_id: String,
-    run_id: String,
-) -> Result<(), String> {
+    let writes = state.pane_writes.clone();
+    let wait = if new_shell {
+        NEW_SHELL_PROMPT
+    } else {
+        Duration::ZERO
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppHandleState>();
-        let _delivery = state.command_runs.delivery(&agent_session_id)?;
-        ensure_agent_ready(&state, &agent_session_id)?;
-        let (kind, port) = agent_target(&state, &agent_session_id)?;
-        let channel = match (kind, port) {
-            (AgentKind::OpenCode, Some(port)) => Channel::OpenCodeHttp(port),
-            _ => Channel::TmuxPaste,
-        };
-        let run = state.command_runs.get(&shell_session_id, &run_id)?;
-        if run.request().agent_session_id != agent_session_id {
-            return Err("that run belongs to a different agent".into());
-        }
-        if !run.finished(&state.tmux, &shell_session_id)? {
-            return Err("the command is still running".into());
-        }
-        let output = run.output()?;
-        let tag = prompt_delivery::delivery_tag();
-        let line = describe_commands(&run.request().commands);
-        let message = output_message(&tag, &line, &output, run.exit_code()?);
-        prompt_delivery::record_delivery(
-            &state.deliveries,
-            &agent_session_id,
-            PromptAuthor::Raum,
-            &message,
-        );
-        prompt_delivery::deliver_to_agent(
-            &state.tmux,
-            &agent_session_id,
-            &message,
-            &tag,
-            channel,
-            kind,
-            || ensure_agent_ready(&state, &agent_session_id),
-        )
+        type_into_shell(&tmux, &writes, &session_id, &text, wait)
     })
     .await
-    .map_err(|e| format!("send task failed: {e}"))?
+    .map_err(|e| format!("run task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -485,7 +490,7 @@ mod tests {
 
         // A new prompt clears it; the same reply in a later turn is news.
         store.clear("s1");
-        assert!(store.get("s1").is_none());
+        assert!(store.recorded("s1").is_none());
         assert!(
             store
                 .record("s1", AgentKind::ClaudeCode, reply, 3)
@@ -533,6 +538,9 @@ mod tests {
             .expect("announced, so the card goes away");
         assert!(next.commands.is_empty());
         assert!(store.get("s1").is_none());
+        // Recorded all the same: nothing to read from the transcript again.
+        assert!(store.recorded("s1").is_some_and(|s| s.commands.is_empty()));
+        assert!(store.recorded("s2").is_none());
     }
 
     #[test]
@@ -553,14 +561,5 @@ mod tests {
             Some("Run this:\n\n```sh\nmake\n```")
         );
         assert!(final_reply(&messages[..3]).is_none());
-    }
-
-    #[test]
-    fn the_output_message_carries_the_delivery_markers() {
-        let message = output_message("raum-msg-abcdef", "make", "ok", 0);
-        assert!(message.starts_with("[raum-msg-abcdef "));
-        assert!(message.ends_with("[/raum-msg-abcdef]"));
-        assert!(message.contains("$ make\nok"));
-        assert!(output_message("t", "true", "", 0).contains("(no output)"));
     }
 }

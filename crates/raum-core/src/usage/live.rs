@@ -36,7 +36,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::time::{MS_PER_HOUR, MS_PER_MINUTE, parse_rfc3339_ms};
-use super::types::{PlanReading, Usage};
+use super::types::{PlanReading, PlanWindow, Usage};
 use crate::agent::AgentKind;
 
 /// Reading origins, shown next to a measured figure.
@@ -172,33 +172,71 @@ pub fn drain_recorded_claude_readings() -> Vec<PlanReading> {
     )
 }
 
-/// The fullest plan window per harness, as the last usage refresh saw it:
-/// `(harness, used percent, observed at)`.
-static PLAN_BOARD: Mutex<Vec<(AgentKind, f64, i64)>> = Mutex::new(Vec::new());
+/// The fullest measured plan window per harness, as the last usage refresh
+/// saw it.
+static PLAN_BOARD: Mutex<Vec<(AgentKind, PlanWindow)>> = Mutex::new(Vec::new());
 
-/// Publish how full a harness's fullest plan window is, so code outside the
-/// usage service (doppel pacing its background work) can read it without a
-/// handle on the service. `None` withdraws the reading.
-pub fn publish_plan_use(kind: AgentKind, reading: Option<(f64, i64)>) {
+/// Publish a harness's fullest measured plan window, so code outside the
+/// usage service (doppel pacing its background work and saying what share
+/// of the window it used) can read it without a handle on the service.
+/// `None`, or a window without a reading time, withdraws it.
+pub fn publish_plan_use(kind: AgentKind, window: Option<PlanWindow>) {
     let mut board = PLAN_BOARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    board.retain(|(k, _, _)| *k != kind);
-    if let Some((used_percent, observed_at_ms)) = reading {
-        board.push((kind, used_percent, observed_at_ms));
+    board.retain(|(k, _)| *k != kind);
+    if let Some(window) = window.filter(|w| w.observed_at_ms.is_some()) {
+        board.push((kind, window));
     }
 }
 
-/// The last published plan use of `kind` in percent, unless it was observed
-/// more than `max_age_ms` before `now_ms`.
+/// The last published plan window of `kind`, unless it was observed more
+/// than `max_age_ms` before `now_ms`.
 #[must_use]
-pub fn latest_plan_use(kind: AgentKind, now_ms: i64, max_age_ms: i64) -> Option<f64> {
+pub fn latest_plan_window(kind: AgentKind, now_ms: i64, max_age_ms: i64) -> Option<PlanWindow> {
     PLAN_BOARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .find(|(k, _, at)| *k == kind && now_ms.saturating_sub(*at) <= max_age_ms)
-        .map(|(_, used, _)| *used)
+        .find(|(k, w)| {
+            *k == kind
+                && w.observed_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) <= max_age_ms)
+        })
+        .map(|(_, w)| w.clone())
+}
+
+/// How full that window is, in percent.
+#[must_use]
+pub fn latest_plan_use(kind: AgentKind, now_ms: i64, max_age_ms: i64) -> Option<f64> {
+    latest_plan_window(kind, now_ms, max_age_ms).map(|w| w.used_percent)
+}
+
+/// The model of each harness's newest call the last usage refresh saw.
+static MODEL_BOARD: Mutex<Vec<(AgentKind, String)>> = Mutex::new(Vec::new());
+
+/// Publish the model the user's own sessions on a harness ran last, so a
+/// run that was not given a model and whose harness does not say which it
+/// used can still be priced. `None` withdraws it.
+pub fn publish_latest_model(kind: AgentKind, model: Option<String>) {
+    let mut board = MODEL_BOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    board.retain(|(k, _)| *k != kind);
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+        board.push((kind, model));
+    }
+}
+
+/// The last published model of `kind`.
+#[must_use]
+pub fn latest_model(kind: AgentKind) -> Option<String> {
+    MODEL_BOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, m)| m.clone())
 }
 
 /// The probe's prompt, piped on stdin.
@@ -533,13 +571,45 @@ mod tests {
     fn published_plan_use_is_per_harness_and_expires() {
         // OpenCode has no plan windows of its own, so no other test publishes it.
         let kind = AgentKind::OpenCode;
+        let window = PlanWindow {
+            kind: "five_hour".into(),
+            label: "5h".into(),
+            used_percent: 62.0,
+            source: super::super::types::ReadingSource::Measured,
+            basis: String::new(),
+            resets_at_ms: Some(9_000),
+            window_start_ms: Some(500),
+            observed_at_ms: Some(1_000),
+            origin: None,
+            burn_percent_per_hour: None,
+            runs_out_at_ms: None,
+            usd_per_percent: Some(0.4),
+            calibration_samples: 3,
+        };
         assert_eq!(latest_plan_use(kind, 1_000, 500), None);
-        publish_plan_use(kind, Some((62.0, 1_000)));
+        publish_plan_use(kind, Some(window.clone()));
         assert_eq!(latest_plan_use(kind, 1_400, 500), Some(62.0));
+        assert_eq!(latest_plan_window(kind, 1_400, 500), Some(window.clone()));
         assert_eq!(latest_plan_use(kind, 1_600, 500), None, "too old");
         assert_eq!(latest_plan_use(AgentKind::Shell, 1_400, 500), None);
         publish_plan_use(kind, None);
         assert_eq!(latest_plan_use(kind, 1_400, 500), None);
+        // The newest model, per harness.
+        assert_eq!(latest_model(kind), None);
+        publish_latest_model(kind, Some("gpt-6.2-sol".into()));
+        assert_eq!(latest_model(kind).as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(latest_model(AgentKind::Shell), None);
+        publish_latest_model(kind, Some(" ".into()));
+        assert_eq!(latest_model(kind), None);
+        // A window nobody measured is not published.
+        publish_plan_use(
+            kind,
+            Some(PlanWindow {
+                observed_at_ms: None,
+                ..window
+            }),
+        );
+        assert_eq!(latest_plan_window(kind, 1_400, 500), None);
     }
 
     /// The exact line observed from Claude Code 2.1.333 (Max plan).

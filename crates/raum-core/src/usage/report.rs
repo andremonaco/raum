@@ -814,6 +814,14 @@ mod tests {
         assert_eq!(chat.plan_share.len(), 1);
         assert_eq!(chat.plan_share[0].0, "7d");
         assert!((chat.plan_share[0].1 - 10.0).abs() < 1e-9);
+
+        // raum saves the report for the next launch's first paint; it must
+        // read back exactly as it was written.
+        let saved = serde_json::to_vec(&report).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<UsageReport>(&saved).unwrap(),
+            report
+        );
     }
 
     #[test]

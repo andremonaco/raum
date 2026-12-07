@@ -75,9 +75,9 @@ final class DragMockTests: XCTestCase {
     private let aLanding = LayoutRect(x: 0, y: 5000, w: 10000, h: 5000)
     private let bAbove = LayoutRect(x: 0, y: 0, w: 10000, h: 5000)
     /// a's body at rest (394 × 594 frame) and in its landing (794 × 294):
-    /// 33 pt header on top, `bodyInset` 2 on the other sides.
-    private let restBody = CGSize(width: 390, height: 559)
-    private let landingBody = CGSize(width: 790, height: 259)
+    /// 33 pt header on top, `bodyInset` 1 on the other sides.
+    private let restBody = CGSize(width: 392, height: 560)
+    private let landingBody = CGSize(width: 792, height: 260)
 
     private func terminalA() throws -> GridTerminal { try XCTUnwrap(grid.terminal(for: "s-a")) }
 

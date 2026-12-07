@@ -242,8 +242,7 @@ pub(super) fn resolve_claude_fullscreen(state: &AppHandleState) -> bool {
 }
 
 /// Build the per-harness env-var pairs to inject into a fresh tmux session via
-/// `tmux new-session -e KEY=VALUE`. For every pane: raum's `gh` wrapper
-/// ([`crate::gh_wrapper::session_env`]). For Claude Code panes also a
+/// `tmux new-session -e KEY=VALUE`. For Claude Code panes a
 /// robust alt-screen render, via the pair
 /// `CLAUDE_CODE_NO_FLICKER=1` (switch inline → alt-screen) and
 /// `CLAUDE_CODE_ALT_SCREEN_FULL_REPAINT=1` (repaint every cell each frame). The
@@ -269,9 +268,6 @@ pub(super) fn harness_session_env_pairs(
             "1".to_string(),
         ));
     }
-    // Every pane, whatever runs in it: raum's `gh` first on PATH, so
-    // `gh pr create` passes the review gate before a pull request opens.
-    pairs.extend(crate::gh_wrapper::session_env());
     pairs
 }
 

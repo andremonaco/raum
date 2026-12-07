@@ -47,7 +47,7 @@ import type {
   GithubPrTransitionPayload,
   ReviewDecision,
 } from "./githubTypes";
-import { permissionSummary } from "./permissionSummary";
+import { describeRequest, isReplyable, requestSentence } from "./harnessRequest";
 import { agentStore, markAcknowledged, unreadAgentCount } from "../stores/agentStore";
 import type { AgentKind, AgentState, Reliability } from "../stores/agentStore";
 import { activeProjectSlug, projectBySlug } from "../stores/projectStore";
@@ -87,18 +87,21 @@ interface AgentStateChangedPayload {
 }
 
 /**
- * Backend emits this on `notification-event` whenever a harness reports a
- * permission-needed state. Some harnesses provide a reply token, others do
- * not; we always fire the OS notification — the user explicitly opted out
- * of in-app toasts even for permission requests.
+ * Backend emits this on `notification-event` whenever a harness asks its
+ * user for something: a permission, a question, a plan to approve. Some
+ * harnesses provide a reply token, others do not; `harnessRequest` turns
+ * the payload into words.
  */
 interface NotificationEventPayload {
   harness: AgentKind;
   event: string;
+  /** Which channel reported it (`osc9`, `notify`, `opencode-sse`, `screen`, …). */
+  source?: string | null;
   session_id?: string | null;
   request_id?: string | null;
   permission_key: string;
-  payload?: Record<string, unknown> | null;
+  /** The harness's own payload, as it sent it: usually an object, a string from OSC 9. */
+  payload?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +209,7 @@ export interface PendingPermission {
   requestId: string | null;
   harness: AgentKind;
   receivedAt: number;
-  payload: Record<string, unknown> | null;
+  payload: unknown;
 }
 
 /**
@@ -229,6 +232,22 @@ export function pendingPermissionCount(): number {
 export function pendingPermissionForSession(sessionId: string): PendingPermission | undefined {
   if (!sessionId) return undefined;
   return pendingPermissions().find((p) => p.sessionId === sessionId && p.requestId);
+}
+
+/**
+ * What `sessionId` is waiting on, for the words on its toast and rail row:
+ * the request a reply would answer ({@link pendingPermissionForSession}),
+ * else the latest thing it reported without a reply token (a question, a
+ * prompt read off the screen). Reactive.
+ */
+export function pendingRequestForSession(sessionId: string): PendingPermission | undefined {
+  if (!sessionId) return undefined;
+  return (
+    pendingPermissionForSession(sessionId) ??
+    pendingPermissions()
+      .filter((p) => p.sessionId === sessionId)
+      .at(-1)
+  );
 }
 
 /**
@@ -693,18 +712,6 @@ function composePrTransition(payload: GithubPrTransitionPayload): {
       label = `${n} merged`;
       bucket = "pass";
       break;
-    case "gate_passed":
-      title = `${n} passed the review gate`;
-      body = pr.title;
-      label = `${n} review gate passed`;
-      bucket = "pass";
-      break;
-    case "gate_failed":
-      title = `${n} did not pass the review gate`;
-      body = pr.title;
-      label = `${n} review gate needs you`;
-      bucket = "fail";
-      break;
   }
 
   return {
@@ -1007,10 +1014,11 @@ export async function startNotificationCenter(): Promise<UnlistenFn> {
 }
 
 /**
- * Surface a permission-request notification. Always fires the OS banner
- * (subject to `notifyBannerEnabled`). Clicking the banner brings the pane
- * forward via the `notifications:clicked` listener; the user answers
- * inside the harness afterwards.
+ * Surface what a harness asks for: a permission, a question, a plan. Fires
+ * the OS banner (subject to `notifyBannerEnabled` and the focus gate) worded
+ * by `harnessRequest`. Clicking the banner brings the pane forward via the
+ * `notifications:clicked` listener; only a permission with a reply token
+ * also gets Allow / Deny.
  */
 async function dispatchPermissionNotification(payload: NotificationEventPayload): Promise<void> {
   if (!payload.permission_key) return;
@@ -1031,13 +1039,14 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
   const sessionId = payload.session_id ?? "";
   if (sessionId && shouldDedupNotify(sessionId, Date.now())) return;
 
-  // Title carries project identity + which harness is asking; body is the
-  // one-line subject ("rm -rf node_modules"), same string the rail shows.
-  const { tool, head } = permissionSummary(payload.harness, payload.payload);
-  const title = [projectLabel(sessionId), kindDisplayLabel(payload.harness)]
+  // Title carries project identity, like every agent banner; body says who
+  // asks for what ("Claude wants to run a command") over the subject
+  // ("rm -rf node_modules"), the same words the toast and rail show.
+  const request = describeRequest(payload.payload);
+  const title = projectLabel(sessionId);
+  const body = [requestSentence(payload.harness, request), request.detail]
     .filter(Boolean)
-    .join(" · ");
-  const summary = head || tool;
+    .join("\n");
 
   void playWaitingSound();
 
@@ -1052,12 +1061,14 @@ async function dispatchPermissionNotification(payload: NotificationEventPayload)
   // keeps the badge accurate either way. See `windowFocused`.
   if (windowFocused()) return;
 
+  // The request id is what puts Allow / Deny on the banner. A question or a
+  // plan is answered in the harness, so its banner only opens the pane.
   await emitOsNotification(
     title,
-    summary,
+    body,
     sessionId || null,
     "needs_input",
-    payload.request_id ?? null,
+    isReplyable(request) ? (payload.request_id ?? null) : null,
   );
 }
 

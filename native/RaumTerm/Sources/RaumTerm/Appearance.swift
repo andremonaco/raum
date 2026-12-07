@@ -139,9 +139,10 @@ struct Appearance: Decodable, Equatable {
             // `bold-color = bright`.
             if boldIsBright ?? true { builder.withBoldColor("bright") }
             if let adjustment = cellHeightAdjustment { builder.withCustom("adjust-cell-height", adjustment) }
-            // The package's base config thickens glyphs; raum draws them at
-            // their own weight.
-            builder.withFontThicken(false)
+            // Thickened glyphs, at Ghostty's default strength: the weight
+            // raum's text had in the web terminal, on dark and light themes
+            // alike. At the font's own weight it reads thin.
+            builder.withFontThicken(true)
             // A gutter left and right, in the terminal's own background, so
             // text does not start at the pane's edge. Unbalanced: the left
             // inset stays exactly `TerminalPadding.x` (`GhosttyText.cell`).

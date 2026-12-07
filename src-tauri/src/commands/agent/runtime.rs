@@ -217,16 +217,37 @@ fn fallback_permission_key(ev: &HookEvent) -> String {
     format!("legacy-{:016x}", hasher.finish())
 }
 
+/// The `notification-event` for a hook event that asks the user for
+/// something, `None` for every other event.
+///
+/// That is a permission (`PermissionRequest` from any channel, a Codex
+/// `notify` approval) or a question (Claude Code's MCP elicitation, an
+/// OpenCode `question.asked`). The payload goes along as the harness sent
+/// it, so the webview can say what is asked ("OpenCode has a question:
+/// Deploy to staging?") instead of only that something is. A question has
+/// no reply token: it is keyed `question:<session>`, and the webview drops
+/// it once the session leaves `waiting`.
 pub(super) fn build_permission_notification_event(
     ev: &HookEvent,
+    kind: AgentKind,
 ) -> Option<PermissionNotificationEvent> {
-    if ev.event != "PermissionRequest" {
-        return None;
-    }
+    let asks = classify_notification_event(kind, &ev.event, ev.source.as_deref(), &ev.payload)?;
+    let question = match asks {
+        NotificationKind::PermissionNeeded => false,
+        NotificationKind::IdlePromptNeeded => true,
+        _ => return None,
+    };
     let permission_key = ev
         .request_id
         .clone()
-        .or_else(|| ev.session_id.clone())
+        .or_else(|| {
+            let sid = ev.session_id.as_deref()?;
+            Some(if question {
+                format!("question:{sid}")
+            } else {
+                sid.to_owned()
+            })
+        })
         .unwrap_or_else(|| fallback_permission_key(ev));
     Some(PermissionNotificationEvent {
         harness: ev.harness.clone(),
@@ -289,15 +310,6 @@ pub async fn drive_event_socket<R: Runtime>(
                     path.map(std::path::PathBuf::from),
                 );
             }
-            continue;
-        }
-        // raum's `gh` wrapper: `gh pr create` met a commit the review gate
-        // has not seen. Never routed to a state machine either.
-        if ev.event == crate::commands::github::review_gate::GATE_REQUESTED_EVENT {
-            crate::commands::github::review_gate::on_gate_requested(
-                &app,
-                &decode_payload(&ev.payload),
-            );
             continue;
         }
         let Some(kind) = agent_kind_from_wire(&ev.harness) else {
@@ -574,9 +586,10 @@ pub async fn drive_event_socket<R: Runtime>(
             }
         }
 
-        // Surface permission-needed events to the webview. Some harnesses
-        // provide a replyable `request_id`; others are observation-only and
-        // should still produce a focus-the-pane notification.
+        // Surface what the harness asks for (a permission, a question) to the
+        // webview. Some harnesses provide a replyable `request_id`; others are
+        // observation-only and should still produce a focus-the-pane
+        // notification.
         //
         // Gate: routable (a machine will enter `waiting`, whose exit clears
         // the badge) OR replyable (`request_id` present — the request is
@@ -587,7 +600,7 @@ pub async fn drive_event_socket<R: Runtime>(
         // no pane would ever show it as waiting and nothing could ever
         // clear its badge.
         if routable || ev.request_id.is_some() {
-            if let Some(payload) = build_permission_notification_event(&ev) {
+            if let Some(payload) = build_permission_notification_event(&ev, kind) {
                 if let Err(e) = app.emit("notification-event", &payload) {
                     warn!(error=%e, "notification-event emit failed");
                 }

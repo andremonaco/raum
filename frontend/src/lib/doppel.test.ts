@@ -23,7 +23,6 @@ import {
   doppelClosedLabel,
   doppelDraft,
   doppelEvidenceUrl,
-  doppelFooter,
   doppelInline,
   doppelSkipLabel,
   setDoppelDraft,
@@ -35,8 +34,9 @@ import {
   doppelRecommendation,
   doppelStage,
   doppelStatusLine,
-  doppelTempoLabel,
   doppelUsage,
+  doppelMeter,
+  doppelUsageMeter,
   fixDoppelItem,
   loadDoppelFixPrompt,
   runDoppelNow,
@@ -49,6 +49,7 @@ import {
   doppelActionTitle,
   doppelBriefingDue,
   doppelBriefingLines,
+  doppelBriefingQuiet,
   doppelBriefingReaction,
   doppelBriefingSince,
   doppelBriefingSummary,
@@ -64,6 +65,7 @@ import {
   openDoppelInbox,
   setDoppelPresence,
   type DoppelSource,
+  type DoppelPlanShare,
   doppelBannerProject,
   doppelConsentRequests,
   setDoppelSourceConsent,
@@ -105,7 +107,6 @@ import {
   undoDoppelEffect,
   type DoppelDuty,
   DOPPEL_BUDGET_WAIT,
-  doppelBriefingQuiet,
   doppelDutyLine,
   doppelDutySettle,
   doppelOwedGroups,
@@ -768,34 +769,58 @@ describe("lifecycle stages", () => {
   });
 });
 
+const share = (over: Partial<DoppelPlanShare> = {}): DoppelPlanShare => ({
+  label: "5h",
+  usedPercent: 62,
+  doppelPercent: 3,
+  doppelUsd: 1.2,
+  resetsAtMs: null,
+  ...over,
+});
+
 describe("doppelUsage", () => {
-  it("says only what doppel used, in the terms its budget is set in", () => {
-    expect(doppelUsage(view())).toBe("no usage yet today");
-    // Dollars where a harness prices its runs; counts of runs are not said.
+  it("says the day's spend against a dollar budget", () => {
+    // With a budget, the spend across every project replaces this one's cost.
     expect(
-      doppelUsage(
-        view({
-          runsToday: 12,
-          scoutsToday: 3,
-          strongRunsToday: 2,
-          tokensToday: 84_000,
-          strongTokensToday: 1_260_000,
-          costTodayUsd: 0.412,
-        }),
-      ),
-    ).toBe("$0.41 today");
-    expect(doppelUsage(view({ tokensToday: 950, costTodayUsd: 0.004 }))).toBe("$<0.01 today");
-    // The spend across every project, when it is more than this one's cost.
-    expect(doppelUsage(view({ spentTodayUsd: 0.17, costTodayUsd: 0.05 }))).toBe("$0.17 today");
-    // The share of the plan on a subscription.
-    expect(doppelUsage(view({ planUsedPercent: 37 }))).toBe("plan 37% used");
-    expect(doppelUsage(view({ spentTodayUsd: 0.17, planUsedPercent: 37 }))).toBe(
-      "$0.17 today · plan 37% used",
+      doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 1.234, costTodayUsd: 0.4 })),
+    ).toBe("$1.23 of $5.00 today");
+    expect(doppelUsage(view({ dailyBudgetCents: 250, spentTodayUsd: 0.004 }))).toBe(
+      "$<0.01 of $2.50 today",
     );
-    expect(doppelUsage(view({ planUsedPercent: 0 }))).toBe("plan 0% used");
+    expect(doppelUsage(view({ dailyBudgetCents: 250 }))).toBe("$0.00 of $2.50 today");
+    // A dollar budget is what the user set, even on a plan.
+    expect(doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 1, planShare: share() }))).toBe(
+      "$1.00 of $5.00 today",
+    );
   });
 
-  it("falls back to tokens only when neither dollars nor the plan are known", () => {
+  it("says doppel's part of the plan window on a subscription", () => {
+    expect(doppelUsage(view({ spentTodayUsd: 1.2, planShare: share() }))).toBe(
+      "3% of your 5h plan",
+    );
+    expect(doppelUsage(view({ planShare: share({ label: "7d", doppelPercent: 12.4 }) }))).toBe(
+      "12% of your 7d plan",
+    );
+    expect(doppelUsage(view({ planShare: share({ doppelPercent: 0.43 }) }))).toBe(
+      "0.4% of your 5h plan",
+    );
+    expect(doppelUsage(view({ planShare: share({ doppelPercent: 0.02 }) }))).toBe(
+      "<0.1% of your 5h plan",
+    );
+    expect(doppelUsage(view({ planShare: share({ doppelPercent: 0 }) }))).toBe(
+      "0% of your 5h plan",
+    );
+    // Its part not known yet: how full the window is.
+    expect(doppelUsage(view({ planShare: share({ doppelPercent: null }) }))).toBe(
+      "5h plan 62% used",
+    );
+  });
+
+  it("says dollars where a harness prices its runs, and tokens only when nothing else is known", () => {
+    expect(doppelUsage(view())).toBe("no usage yet today");
+    expect(doppelUsage(view({ tokensToday: 84_000, costTodayUsd: 0.412 }))).toBe("$0.41 today");
+    expect(doppelUsage(view({ spentTodayUsd: 0.17, costTodayUsd: 0.05 }))).toBe("$0.17 today");
+    expect(doppelUsage(view({ planUsedPercent: 37 }))).toBe("plan 37% used");
     expect(doppelUsage(view({ tokensToday: 950 }))).toBe("950 tokens today");
     expect(
       doppelUsage(
@@ -806,69 +831,81 @@ describe("doppelUsage", () => {
         }),
       ),
     ).toBe("3.7M tokens today");
-    expect(doppelUsage(view({ tokensToday: 84_000, planUsedPercent: 12 }))).toBe("plan 12% used");
-    expect(doppelUsage(view({ tokensToday: 84_000, costTodayUsd: 0.2 }))).toBe("$0.20 today");
+  });
+});
+
+describe("doppelUsageMeter", () => {
+  it("fills with the day's spend against a dollar budget", () => {
+    expect(doppelUsageMeter(view({ dailyBudgetCents: 500, spentTodayUsd: 1.25 }))).toEqual({
+      percent: 25,
+      window: null,
+      ceiling: null,
+      level: "ok",
+    });
+    // Never wider than the bar.
+    expect(
+      doppelUsageMeter(view({ dailyBudgetCents: 500, spentTodayUsd: 7, budgetSpent: true })),
+    ).toMatchObject({ percent: 100, level: "over" });
   });
 
-  it("shows the day's spend against a budget, and says when it is spent", () => {
-    // With a budget, the spend across every project replaces this one's cost.
+  it("is the plan window on a subscription: everyone's use, doppel's part, its ceiling", () => {
+    expect(doppelUsageMeter(view({ planShare: share({ doppelPercent: 0.4 }) }))).toEqual({
+      percent: 0.4,
+      window: 62,
+      ceiling: 85,
+      level: "ok",
+    });
     expect(
-      doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 1.234, costTodayUsd: 0.4 })),
-    ).toBe("$1.23 of $5.00 today");
-    expect(doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 0.42 }))).toBe(
-      "$0.42 of $5.00 today",
+      doppelUsageMeter(view({ planCeilingPercent: 0, planShare: share({ doppelPercent: null }) })),
+    ).toEqual({ percent: 0, window: 62, ceiling: null, level: "ok" });
+    expect(doppelUsageMeter(view({ planUsedPercent: 91, backingOff: true }))).toEqual({
+      percent: 0,
+      window: 91,
+      ceiling: 85,
+      level: "warn",
+    });
+    expect(doppelUsageMeter(view({ tokensToday: 42_000 }))).toBeNull();
+  });
+});
+
+describe("doppelMeter", () => {
+  it("says on hover what the bar stands for, and how doppel paces itself", () => {
+    const resetsAtMs = new Date(2026, 11, 4, 15, 0).getTime();
+    expect(doppelMeter([view({ planShare: share({ resetsAtMs }) })])!.detail).toBe(
+      "doppel and the sessions it started used 3% of your 5h plan window ($1.20 at API prices). The window is 62% used and resets at 15:00. doppel steps aside at 85%. Click to set a budget.",
     );
-    expect(doppelUsage(view({ dailyBudgetCents: 250, spentTodayUsd: 0.004 }))).toBe(
-      "$<0.01 of $2.50 today",
+    expect(
+      doppelMeter([view({ planShare: share({ doppelPercent: null }), pace: "saving" })])!.detail,
+    ).toBe(
+      "How much of your 5h plan window doppel used is not known yet. The window is 62% used. doppel steps aside at 85%. Going easy: half the budget is used. Click to set a budget.",
     );
-    expect(doppelUsage(view({ dailyBudgetCents: 250 }))).toBe("$0.00 of $2.50 today");
     expect(
-      doppelUsage(view({ dailyBudgetCents: 500, spentTodayUsd: 1, planUsedPercent: 37 })),
-    ).toBe("$1.00 of $5.00 today · plan 37% used");
-    // Spent wins over the plan: it is the reason doppel holds back.
-    expect(
-      doppelUsage(
-        view({
-          dailyBudgetCents: 200,
-          spentTodayUsd: 2.1,
-          budgetSpent: true,
-          backingOff: true,
-          planUsedPercent: 91,
-        }),
-      ),
-    ).toBe("holding back — today's budget is spent · $2.10 of $2.00 today · plan 91% used");
+      doppelMeter([
+        view({ dailyBudgetCents: 500, spentTodayUsd: 5, pace: "spent", budgetSpent: true }),
+      ])!.detail,
+    ).toBe(
+      "doppel and the sessions it started cost $5.00 in the last 24 hours, of a $5.00 daily budget. Holding back: today's budget is spent. Click to set a budget.",
+    );
+    expect(doppelMeter([view()])!.detail).toBe("Click to set a budget.");
+    expect(doppelMeter([])).toBeNull();
   });
 
-  it("says when it holds back because the plan is nearly used", () => {
-    expect(doppelUsage(view({ planUsedPercent: 91, backingOff: true }))).toBe(
-      "holding back · plan 91% used",
-    );
-    expect(doppelUsage(view({ backingOff: true }))).toBe("holding back · no usage yet today");
-  });
-
-  it("says how it paces itself with what is left of the budget", () => {
-    const budget = { dailyBudgetCents: 500 } as const;
-    expect(doppelUsage(view({ ...budget, spentTodayUsd: 1, pace: "full" }))).toBe(
-      "$1.00 of $5.00 today",
-    );
-    expect(doppelUsage(view({ ...budget, spentTodayUsd: 2.6, pace: "saving" }))).toBe(
-      "going easy — half the budget is used · $2.60 of $5.00 today",
-    );
-    expect(doppelUsage(view({ ...budget, spentTodayUsd: 4.4, pace: "low" }))).toBe(
-      "only what is urgent — little budget left · $4.40 of $5.00 today",
-    );
-    // Holding back says more than the pace: it is why nothing runs.
-    expect(
-      doppelUsage(view({ ...budget, spentTodayUsd: 5, pace: "spent", budgetSpent: true })),
-    ).toBe("holding back — today's budget is spent · $5.00 of $5.00 today");
-    expect(doppelUsage(view({ pace: "low", backingOff: true, planUsedPercent: 92 }))).toBe(
-      "holding back · plan 92% used",
-    );
-    expect(doppelUsage(view({ pace: "saving", backingOff: true }))).toBe(
-      "holding back · no usage yet today",
-    );
-    // "spent" without the flag adds nothing of its own.
-    expect(doppelUsage(view({ pace: "spent" }))).toBe("no usage yet today");
+  it("is one for every project: the tightest pace, and what all of them used", () => {
+    const shared = { dailyBudgetCents: 500, spentTodayUsd: 2.6 } as const;
+    const views = [
+      view({ projectSlug: "a", ...shared, pace: "full", tokensToday: 1000 }),
+      view({ projectSlug: "b", ...shared, pace: "low", tokensToday: 2000 }),
+    ];
+    const meter = doppelMeter(views)!;
+    expect(meter.text).toBe("$2.60 of $5.00 today");
+    expect(meter.bar).toMatchObject({ percent: 52, level: "warn" });
+    // The same whichever project is open.
+    expect(doppelMeter([...views].reverse())).toEqual(meter);
+    // Tokens and each project's own cost add up.
+    const unpriced = [view({ tokensToday: 30_000 }), view({ tokensToday: 12_000 })];
+    expect(doppelMeter(unpriced)!.text).toBe("42k tokens today");
+    const priced = [view({ costTodayUsd: 0.1 }), view({ costTodayUsd: 0.25 })];
+    expect(doppelMeter(priced)!.text).toBe("$0.35 today");
   });
 });
 
@@ -916,62 +953,9 @@ describe("text helpers", () => {
 });
 
 describe("tempo", () => {
-  it("says only how often doppel checks, in plain words", () => {
-    expect(doppelTempoLabel("active")).toBe(
-      "You are working on this project, so doppel checks it often.",
-    );
-    expect(doppelTempoLabel("production")).toBe(
-      "It runs where people use it, so doppel checks it regularly.",
-    );
-    expect(doppelTempoLabel("quiet")).toBe(
-      "Not being worked on, so doppel checks it a few times a day.",
-    );
-  });
-
   it("puts dependency research in the plan stage", () => {
     expect(doppelStage(item({ watch: "dependencies", kind: "next" }))).toBe("plan");
     expect(doppelStage(item({ watch: "dependencies", kind: "risk" }))).toBe("plan");
-  });
-});
-
-describe("doppelFooter", () => {
-  it("explains itself before any run", () => {
-    expect(doppelFooter(view({ harness: null }), NOW)).toBe("no harness installed");
-    expect(doppelFooter(view(), NOW)).toBe(
-      "first check after your next finished turn · claude-haiku-5-5",
-    );
-  });
-
-  it("shows the last check and the model", () => {
-    const v = view({
-      lastRun: {
-        atMs: NOW - 4 * 60_000,
-        strong: false,
-        model: "claude-haiku-5-5",
-        durationMs: 4000,
-        outcome: "nothing",
-        added: 0,
-        resolved: 0,
-      },
-    });
-    expect(doppelFooter(v, NOW)).toBe("checked 4m ago · claude-haiku-5-5");
-  });
-
-  it("surfaces a failed check", () => {
-    const v = view({
-      model: "",
-      lastRun: {
-        atMs: NOW - 2 * 3_600_000,
-        strong: false,
-        model: "",
-        durationMs: 1,
-        outcome: "failed",
-        added: 0,
-        resolved: 0,
-        error: "claude not found",
-      },
-    });
-    expect(doppelFooter(v, NOW)).toBe("last check failed 2h ago");
   });
 });
 
@@ -1544,7 +1528,7 @@ describe("while you were away", () => {
     // What the user dismissed is not a reward, and alone it is not news either.
     const dismissedOnly = brief({ handled: [briefItem({ status: "dismissed" })] });
     expect(doppelBriefingReaction(dismissedOnly)).toBeNull();
-    expect(doppelBriefingLines(dismissedOnly).quiet).toBe("Nothing needed you.");
+    expect(doppelBriefingQuiet(dismissedOnly)).toBe(true);
   });
 
   it("leads with what it handled, then what needs you, what it checked and what it cost", () => {
@@ -1565,7 +1549,6 @@ describe("while you were away", () => {
       checked: "Checked pull requests and issues",
       blind: "Could not see CI and audits",
       cost: "14 looks · $0.03",
-      quiet: null,
       closed: [],
     });
     expect(doppelBriefingSummary(b)).toBe("While you were away (3h): handled 2 · 1 new needs you");
@@ -1594,12 +1577,11 @@ describe("while you were away", () => {
     expect(lines.blind).toBe("Could not see Dependabot on raum, CI on shop");
   });
 
-  it("says in one quiet line when nothing needed you", () => {
+  it("calls an absence where nothing was raised or handled quiet", () => {
     const b = brief({ costMicros: 0, looks: 1 });
-    const lines = doppelBriefingLines(b);
-    expect(lines.quiet).toBe("Nothing needed you.");
-    expect(lines.cost).toBe("1 look");
-    expect(doppelBriefingSummary(b)).toBe("While you were away (3h): nothing needed you");
+    expect(doppelBriefingQuiet(b)).toBe(true);
+    expect(doppelBriefingQuiet(brief({ raised: [briefItem()] }))).toBe(false);
+    expect(doppelBriefingLines(b).cost).toBe("1 look");
     expect(doppelBriefingReaction(b)).toBeNull();
     expect(doppelBriefingReaction(brief({ raised: [briefItem()] }))).toBe("perk");
     expect(doppelBriefingLines(brief({ costMicros: 2_000 })).cost).toBe("14 looks · $<0.01");
@@ -1624,10 +1606,9 @@ describe("while you were away", () => {
       untilMs: at(10),
       closed: [{ fromMs: at(2), toMs: at(8, 30) }],
     });
-    // Nothing else happened: still said first, before "nothing needed you".
-    expect(doppelBriefingSummary(closedOnly)).toBe(
-      "While you were away (9h): raum was closed for 6h · nothing needed you",
-    );
+    // Nothing else happened: a quiet return gets no briefing, so that raum
+    // was closed is not said either.
+    expect(doppelBriefingQuiet(closedOnly)).toBe(true);
     // No gap: reads as before.
     expect(doppelBriefingLines(brief()).closed).toEqual([]);
   });
@@ -1758,7 +1739,6 @@ describe("what doppel may do on its own", () => {
     expect(DOPPEL_CAPABILITY_LABEL).toEqual({
       research: "start investigations",
       fix: "start fixes in a new worktree",
-      push: "push reviewed fixes and open their pull requests",
       observe: "run the read-only health checks it proposes",
     });
   });
@@ -2362,7 +2342,6 @@ describe("duties (plan 40)", () => {
       { projectSlug: "q", lines: ["Retry storm in the worker: Fix it or close it?"] },
     ]);
     expect(lines.followed).toBe("1 settled · 1 waits on you · 1 still failing");
-    expect(lines.quiet).toBeNull();
     expect(doppelBriefingQuiet(b)).toBe(false);
     expect(doppelBriefingQuiet(brief())).toBe(true);
     expect(doppelBriefingSummary(b)).toContain("1 settled · 1 waits on you · 1 still failing");

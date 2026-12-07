@@ -9,7 +9,7 @@ use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
 use raum_core::AgentKind;
 use raum_core::config::TrackedSession;
-use raum_core::session_ref::{SessionRef, reference_text};
+use raum_core::session_ref::SessionRef;
 use tauri::State;
 
 use crate::state::AppHandleState;
@@ -70,7 +70,7 @@ fn reference_for_pane(rows: &[TrackedSession], session_id: &str) -> Result<Strin
             "This session has no id yet. Send a prompt and wait for the turn to finish, then copy again."
                 .to_string()
         })?;
-    Ok(reference_text(&reference))
+    Ok(reference.to_string())
 }
 
 #[cfg(test)]
@@ -101,9 +101,11 @@ mod tests {
             row("raum-codex-1", AgentKind::Codex, Some("aaaa-1111")),
             row("raum-claude-2", AgentKind::ClaudeCode, Some("bbbb-2222")),
         ];
-        let text = reference_for_pane(&rows, "raum-claude-2").unwrap();
-        assert!(text.starts_with("raum://claude-code/bbbb-2222 "), "{text}");
-        assert!(!text.contains("raum-claude-2"));
+        // Just the reference: the raum skill tells the agent what it is.
+        assert_eq!(
+            reference_for_pane(&rows, "raum-claude-2").unwrap(),
+            "raum://claude-code/bbbb-2222"
+        );
     }
 
     #[test]

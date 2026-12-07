@@ -217,9 +217,12 @@ budgets compete for the row's single coloured mark.
 
 Nothing is read until the UI first asks; the first report comes from local
 files and the live readers follow a moment later. The first pass reads every
-transcript modified in the last seven days (≈ 1 s for ~1.5 GB when cached,
-longer from a cold disk) on a background thread; afterwards only appended
-bytes are read (tens of milliseconds). Refreshes run every 60 s while raum is
+transcript modified in the last seven days, one file per thread on up to
+eight threads (≈ 0.3 s for ~2 GB when cached, longer from a cold disk);
+afterwards only appended bytes are read (tens of milliseconds). Each changed
+report is saved to `state/usage/report.json`, and at the next launch a saved
+report less than an hour old, from the same local day, answers the UI's first
+ask at once while that first pass runs. Refreshes run every 60 s while raum is
 focused, on focus gain, and after every harness turn — only for harnesses on
 `PATH`; the live readers run inside those passes when due. `usage-changed` is emitted only when the numbers change.
 

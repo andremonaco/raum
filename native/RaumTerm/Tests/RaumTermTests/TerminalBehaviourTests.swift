@@ -369,6 +369,66 @@ final class TerminalBehaviourTests: XCTestCase {
         grid = GridView(emit: { _ in })
     }
 
+    // MARK: Suggested commands (contract 10)
+
+    /// A suggested command on screen gets a run button one cell after its
+    /// text; a press names the command and where a menu goes, under the
+    /// button, a right-click asks for the menu, and the button goes with the
+    /// commands.
+    func testASuggestedCommandOnScreenGetsARunButton() throws {
+        let terminal = try terminal()
+        feed("s1", "\u{1b}[H\u{1b}[2J● Run this yourself:\r\n\r\n  git status --short\r\n")
+        settle(terminal)
+        var snap = snapshot()
+        snap.panes[0].tabs[0].commands = [GridCommand(index: 4, text: "git status --short")]
+        grid.apply(snap)
+        let pane = try XCTUnwrap(grid.panes["a"])
+        let cell = try XCTUnwrap(terminal.viewportText()).cell
+        let button = try XCTUnwrap(pane.commandOverlay.button(for: 4))
+        XCTAssertEqual(
+            button.frame,
+            CommandOverlayView.frame(for: CommandHit(index: 4, row: 2, column: 20), cell: cell,
+                                     in: pane.commandOverlay.bounds.size)
+        )
+        let host = try XCTUnwrap(pane.superview)
+        let center = host.convert(NSPoint(x: button.frame.midX, y: button.frame.midY), from: pane.commandOverlay)
+        XCTAssertTrue(pane.hitTest(center) === button)
+        // Beside the button the terminal takes the pointer.
+        let beside = host.convert(NSPoint(x: 2, y: button.frame.midY), from: pane.commandOverlay)
+        XCTAssertTrue(pane.hitTest(beside)?.isDescendant(of: terminal.view) == true)
+
+        XCTAssertEqual(button.name, "Run…")
+        XCTAssertTrue(button.accessibilityPerformPress())
+        let press = try XCTUnwrap(events("command-press").last)
+        XCTAssertEqual(press["pane"] as? String, "a")
+        XCTAssertEqual(press["tab"] as? String, "t1")
+        XCTAssertEqual(press["index"] as? Int, 4)
+        XCTAssertEqual(press["menu"] as? Bool, false)
+        let anchor = grid.windowCSSRect(of: button)
+        XCTAssertEqual(press["x"] as? Double, Double(anchor.minX))
+        XCTAssertEqual(press["y"] as? Double, Double(anchor.maxY + 4))
+        XCTAssertGreaterThan(anchor.width, 0)
+
+        // Once the user chose where, the button says so; a right-click asks
+        // for the menu all the same.
+        snap.panes[0].tabs[0].commands[0].run = "Run in a terminal"
+        grid.apply(snap)
+        XCTAssertEqual(button.name, "Run in a terminal — right-click to choose where")
+        XCTAssertTrue(button.accessibilityPerformShowMenu())
+        let menu = try XCTUnwrap(events("command-press").last)
+        XCTAssertEqual(menu["index"] as? Int, 4)
+        XCTAssertEqual(menu["menu"] as? Bool, true)
+
+        // Scrolled off by new output, the button goes, and with the commands.
+        feed("s1", String(repeating: "more\r\n", count: 80))
+        settle(terminal)
+        grid.refreshCommandButtons()
+        XCTAssertNil(pane.commandOverlay.button(for: 4))
+        grid.apply(snapshot())
+        XCTAssertTrue(pane.commandOverlay.buttonFrames.isEmpty)
+        XCTAssertNil(grid.commandScan, "no timer without commands")
+    }
+
     /// The C surface read by reflection is the live one: its text is what
     /// was written, and counts are Ghostty's (non-overlapping, ASCII case
     /// folded, soft wraps joined).
@@ -513,7 +573,7 @@ final class TerminalBehaviourTests: XCTestCase {
         let promised = FileDrag(promising: NSFilePromiseReceiver.readableDraggedTypes, at: windowPoint(250, 250))
         defer { promised.release() }
         refused(promised, "promised files")
-        grid.setOverlays(holes: [CGRect(x: 200, y: 200, width: 100, height: 100)], veils: [])
+        grid.setOverlays(holes: [WebHole(rect: CGRect(x: 200, y: 200, width: 100, height: 100))], veils: [])
         let underMenu = FileDrag(urls: urls, at: windowPoint(250, 250))
         defer { underMenu.release() }
         refused(underMenu, "web UI over the grid")

@@ -140,12 +140,9 @@ pub(super) fn catch_up<R: Runtime>(
 }
 
 /// The fixes raum still has to publish after a start, as at a turn's end
-/// (review, hold or push). Quitting kills a review in flight (the gate
-/// loads it as interrupted, and only the publisher asks for a new one), a
-/// push may have reached the remote with no pull request after it, and a
-/// fix's session keeps running in tmux and may have finished while raum was
-/// closed: its turn's end was never seen. Nothing else calls the publisher
-/// for those. A fix is owed when its card is live, raum publishes it (it
+/// (the push question). A fix's session keeps running in tmux and may have
+/// finished while raum was closed: its turn's end was never seen. Nothing
+/// else calls the publisher for those. A fix is owed when its card is live, raum publishes it (it
 /// has a destination and a worktree) and it was neither handed over nor
 /// turned down, and its session is not `busy` (working, or waiting on the
 /// developer mid-task: its turn's end will come).
@@ -162,11 +159,10 @@ pub(super) fn owed(ledger: &Ledger, busy: impl Fn(&str) -> bool) -> Vec<PublishK
 }
 
 /// After a start, once the agent sessions' states are known again (the
-/// first beat): publish what [`owed`] lists in every active project. A
-/// review the quit cut off is asked for again, a push that reached the
-/// remote is finished with its pull request (the publisher's checks are
-/// idempotent), and a fix whose session finished while raum was closed goes
-/// to review.
+/// first beat): publish what [`owed`] lists in every active project. A fix
+/// whose session finished while raum was closed gets its push question (the
+/// publisher's checks are idempotent: a question already asked is not asked
+/// again).
 pub(super) async fn resume_publishing<R: Runtime>(svc: &DoppelService, app: &AppHandle<R>) {
     use raum_core::agent::AgentState;
     let Some(state) = app.try_state::<crate::state::AppHandleState>() else {

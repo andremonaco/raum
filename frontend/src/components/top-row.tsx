@@ -100,6 +100,7 @@ import {
   subscribeWorktreeBranchEvents,
   subscribeWorktreeStatusEvents,
 } from "../stores/worktreeStore";
+import { windowPointer } from "../lib/panePlacement";
 import { resolveSpawnWorktree } from "../lib/resolveSpawnWorktree";
 import {
   activateView,
@@ -852,7 +853,7 @@ export const TopRow: Component = () => {
       );
     }
     for (const def of SPAWN_DEFS) {
-      unregs.push(keymap.register(def.action, () => void spawn(def.kind)));
+      unregs.push(keymap.register(def.action, () => void spawn(def.kind, true)));
     }
     // FLEET mission-control hotkeys.
     unregs.push(keymap.register("focus-next-waiting", () => focusNextWaiting()));
@@ -919,7 +920,7 @@ export const TopRow: Component = () => {
     };
   }
 
-  function spawn(kind: SpawnKind) {
+  async function spawn(kind: SpawnKind, fromShortcut = false) {
     const slug = activeProjectSlug();
     if (kind !== "shell" && !slug) {
       setModalOpen(true);
@@ -928,7 +929,12 @@ export const TopRow: Component = () => {
     const worktreeId = slug ? resolveSpawnWorktree(slug) : undefined;
     window.dispatchEvent(
       new CustomEvent("raum:spawn-requested", {
-        detail: { kind, projectSlug: slug, worktreeId },
+        detail: {
+          kind,
+          projectSlug: slug,
+          worktreeId,
+          pointer: fromShortcut ? await windowPointer() : undefined,
+        },
       }),
     );
   }

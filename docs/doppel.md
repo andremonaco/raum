@@ -226,11 +226,13 @@ requests count as new, not only cards.
 focus. Coming back after half an hour or more, a short briefing appears under
 the face, once per return: what doppel handled while you were gone (first,
 with the face cheering) and what it followed up, under each project, what is
-new and needs you (the most pressing with
-its one action), what it checked and what it could not see, per project,
-and how many looks it
-took and what they cost. When nothing needed you it says so in one line and
-goes away by itself. The last briefing stays in the chat as a message.
+new and needs you (the most pressing with its one action), what it checked
+and what it could not see, per project, and how many looks it took and what
+they cost. When raum was closed during that time, the briefing says first
+from when to when, since nothing was watched then. When nothing was raised,
+handled or followed up while you were away there is no briefing at all, not
+even that raum was closed: nothing happened, so nothing is said. The last
+briefing stays in the chat as a message.
 
 **The first look.** When a project doppel has never looked at becomes the
 active one, doppel takes a first look at once instead of waiting for a
@@ -243,7 +245,9 @@ risk, a card in the review, ship or operate stage, a reply to something you
 wrote, or an investigation report. It carries the card itself — project,
 title and the one recommended action with its cost — not a notice that
 something exists. Ideas, research findings, learned notices and health-check
-requests only count as new on the face.
+requests only count as new on the face. Like every toast in raum it closes
+when you press anywhere else (a terminal included); only toasts that wait for
+an answer, such as an agent blocked on a permission, stay.
 
 While raum is in the **background**, a new risk or a new card in the review,
 ship or operate stage also gets one **OS banner** (the same rule as the
@@ -297,8 +301,9 @@ works, the conversation ends in its typing dots with what it is doing.
 
 There is one chat, not one per project and no project filter: doppel writes
 in it for every project it watches, and each run of messages is headed by
-its project, in the project's colour. What you write goes to the active
-project. Start a message with **@** and a project's name to send it there
+its project, in the project's colour. It opens from the face and closes on a
+press anywhere outside it, a terminal included. What you write goes to the
+active project. Start a message with **@** and a project's name to send it there
 (`@my-app is the release ready?`; an **@** at the start opens the list of
 projects), or with **@all** for all your projects; a name later in the text
 does not move it, and a line above the message box says where it goes ("To
@@ -396,8 +401,10 @@ and when it last checked ("Not all clear · CI build is failing on main since
 CI it cannot read in one project does not hide CI that answered in another,
 and with several projects each line names the project ("CI on shop").
 
-Under the message box one line says what doppel used today; a click opens
-its budget in Settings.
+Under the message box a meter says what doppel used, the same for every
+project: "3% of your 5h plan" on a subscription, "$0.42 of $5.00 today"
+against a dollar budget. Hovering it says what that stands for and how
+doppel paces itself; a click opens its budget in Settings.
 
 ## What it is doing
 
@@ -620,8 +627,8 @@ session for everything else.
   not), make the change, run the checks and commit it with a message that
   says which checks it ran and how they went, and not to push. On an agent
   that can be kept from pushing (today Codex) it runs in a sandbox without
-  network, and once its commit is reviewed doppel asks you once whether
-  raum should push it (see [What it may do on its own](#what-it-may-do-on-its-own));
+  network, and once it has a commit doppel asks you once whether raum
+  should push it (see [Pushing a fix](#pushing-a-fix));
   on any other agent it runs with your
   own agent settings, like a session you start, and you push it yourself
   (the card says so). raum starts it itself, so a fix doppel decides on
@@ -1540,7 +1547,7 @@ for:
   only that the card was investigated, "not a real problem" asks you to
   close the card instead of closing it, doppel starts no fix for that card
   on its own, a session working on it counts as outside, and a fix's commit
-  for it always waits for your Allow, even where doppel may push on its own.
+  for it waits for your Allow, as every fix's does.
 - *Fix in a worktree*: an ordinary interactive session you can watch and
   steer. On a harness that can be kept from pushing (today Codex) it cannot
   publish: an OS sandbox without network in which it may edit the worktree,
@@ -1549,7 +1556,7 @@ for:
   the git `config` or hooks), with no MCP servers, apps or plugins and web
   search off. Your own harness flags (Settings → Harnesses) are not used for
   it, and its environment has no `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`
-  or askpass helper; raum's `gh` refuses to open a pull request in it.
+  or askpass helper.
   Anything outside the sandbox asks you, and the session shows as waiting.
   A fix you click runs on the project's own harness: where that one cannot
   be kept from pushing, it is a session with your own flags, its brief says
@@ -1589,6 +1596,10 @@ impl provides:
   where the harness cannot be proven to hold one (`isolated_worker`),
 - **parsing**: the ops object, the prose answer, token usage and cost, and
   plan utilization where the harness reports it,
+- **its own model** (`own_model`): the model a run uses when it is given
+  none, read from your own config of the harness (Codex: the selected
+  profile's `model`, else the top-level one), so a run whose harness reports
+  no cost can still be priced,
 - **`Capabilities`**, which callers consult instead of the kind:
 
 | Capability          | Claude Code | Codex | OpenCode |
@@ -1600,12 +1611,11 @@ impl provides:
 | denies a look the credential files (`denies_secret_paths`) | yes | yes | no³ |
 | leaves no session   | yes | yes | yes |
 | reports plan use    | yes | no² | no |
-| reports cost        | yes | no² | yes |
 | runs a fix that cannot push (`isolated_worker`) | no⁴ | yes | no |
 
 ¹ Only on OpenCode's own provider, or when you enabled Exa search for
 OpenCode yourself; a scout then fetches registry and release pages directly.
-² Plan windows and prices come from the [usage](usage.md) readout instead.
+² Plan windows come from the [usage](usage.md) readout instead.
 ³ `read` is denied them, `grep` is not; see [Secrets](#secrets).
 ⁴ Its permissions are tool lists your own settings can widen, and its bash
 sandbox has not been proven to hold a fix session. Codex's has: inside the
@@ -1626,17 +1636,23 @@ doppel shows what it consumes itself under the chat's message box, as a bar
 of how much of its budget is used (the day's dollars, or the plan) next to the
 figure; a click opens Settings → doppel. It counts
 looks and investigations against their daily caps, the tokens those runs used,
-and their cost. Claude Code and OpenCode report the cost of each run; Codex
-reports tokens only, so raum estimates its cost from those tokens at list
-price.
+and their cost. Tokens come from each harness's own run report, and so does
+the cost where the harness reports one (Claude Code and OpenCode do). A run
+whose harness reports none (Codex) is priced from its tokens at the API
+prices of the model it ran, the same way and with the same price table (and
+your overrides) as the [usage](usage.md) readout prices calls: the model it
+was given, else the one your config of the harness runs, else the one your
+own sessions on it used last. Only a model without a known price leaves a
+run unpriced. The line for the last 7 days in Settings says how much of the
+cost was priced this way ("about $0.30 of it estimated").
 
 Sessions started from doppel — **Start a session here**, **Fix in a worktree**, or a fix it
 dispatched on its own — are doppel's spending too. At the end of each of their
 turns raum reads the tokens the session has used off its transcript and shows
 the total as "in sessions it started". This works for Claude Code and Codex;
 it needs the harness's session id, which raum learns from the session's first
-prompt. Their cost is an estimate from those tokens at list price, for the
-models raum has a price for.
+prompt. Their cost is priced from the transcript like any call in the usage
+readout.
 
 ## Staying out of your way
 
@@ -1679,15 +1695,14 @@ same way the usage meters do. That decides what the budget is counted in
   when your plan is nearly used" above); urgent findings and what you ask
   for still run.
 - **An API key**: dollars per day (`daily_budget_cents`, default `0` = no
-  limit). doppel adds up the cost the harness reports for its own runs and
-  for the sessions it started, across all projects, over the last 24 hours.
-  A run the harness does not price (Codex reports no cost) counts what its
-  tokens cost at list price, the same prices the usage meters use (your
-  `[usage.prices]` override them); a model with no known price counts
-  nothing. Once that reaches the budget, nothing doppel starts on its own
-  runs (looks, studies, research, reflections, fixes it would start by
-  itself), urgent or not, until old spend drops out of the window; what you
-  ask for in the chat or with a click still runs.
+  limit). doppel adds up what its own runs and the sessions it started cost
+  (reported by the harness, or priced from their tokens; see "Usage"),
+  across all projects, over the last 24 hours.
+  Once that reaches the budget, nothing doppel starts on its own runs
+  (looks, studies, research, reflections, fixes it would start by itself),
+  urgent or not, until old spend drops out of the window; what you ask for
+  in the chat or with a click still runs. This works the same on every
+  harness.
 
 There is nothing else to set: doppel **paces itself** by how much of the
 budget is left (the tighter of the two when both are known).
@@ -1701,8 +1716,8 @@ budget is left (the tighter of the two when both are known).
 
 Inside that, how often doppel checks still follows each project's tempo,
 and what it works on first follows what each project has going:
-commitments, what you are working toward, recent work. The line under the
-message box says when doppel is going easy. The run counts that bound a day
+commitments, what you are working toward, recent work. Hovering the meter
+under the message box says which of these doppel is at. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
 something to tune. Without a budget, or on a harness raum can neither
@@ -1724,28 +1739,42 @@ has to wait is tried again in an hour; one held back by the budget says
 projects. Its runs count toward the project's daily looks, but the next
 regular look does not wait for it.
 
-The line under the chat's message box shows only what doppel used today:
-dollars (against the budget when one is set), the share of your plan, and
-that it is holding back when it is.
+The meter under the chat's message box is said once for all projects, in
+the terms of how you pay:
+
+- **A dollar budget**: the bar fills with what doppel and the sessions it
+  started cost in the last 24 hours, against the budget.
+- **A subscription**: the bar is the plan window doppel paces itself against
+  (the fullest one the usage readout measured, `5h` or `7d`). It fills with
+  everyone's use, doppel's part is drawn on top, and a tick marks where
+  doppel steps aside. doppel's part is what it spent since the window began
+  in API-equivalent dollars, divided by what 1 % of that window is worth
+  (the usage readout's calibration from your own readings), on every
+  harness. Until the window is calibrated, only how full it is is shown.
+- **Otherwise**: what it cost today, tokens when no run could be priced,
+  and no bar.
+
+A project whose own settings hold doppel to less counts with its tighter
+pace.
 
 ## What it may do on its own
 
 doppel asks before it acts, and it **learns what it may do** from what you
 do. When you started three of the investigations it suggested, started three
-of its fixes yourself, allowed three of its fixes to be pushed without saying
-no to one, or allowed its checks three times without refusing them, it asks
-in the chat, once: "Should I … on my own in this
+of its fixes yourself, or allowed its checks three times without refusing
+them, it asks in the chat, once: "Should I … on my own in this
 project from now on?" **Yes, on your own** writes that to the project's own
-`project.toml` (`[doppel] research` / `fix` / `push` / `observe` `= "auto"`) and the
+`project.toml` (`[doppel] research` / `fix` / `observe` `= "auto"`) and the
 chat says so; **Keep asking** ends the question for good. There is no list
 of this in Settings: ask doppel in the chat what it may do, and tell it
 there to ask again ("ask me before you fix anything", "ask me before you
-push"), which takes the permission back. The question itself is counted from your own clicks only:
+investigate"), which takes the permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
 only take a permission away, never grant one, so nothing an agent read can
 talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
 already asks, or the capability is off, doppel says so and changes nothing. Merging Dependabot pull requests is never
-learned.
+learned, and pushing a fix is never on its own: every fix asks (see
+[Pushing a fix](#pushing-a-fix)).
 
 The same keys can be set by hand in `config.toml` (all projects) or a
 project's `project.toml`.
@@ -1755,7 +1784,6 @@ project's `project.toml`.
 | Investigate with a stronger agent  | when I click   | `auto` / `ask` / `off` |
 | Use the web in an investigation it starts on its own | yes | `research_web = true` / `false` |
 | Fix in a worktree                  | when I click   | `auto` / `ask` / `off` |
-| Push a fix's reviewed commit and open its PR | asks once per fix | `auto` / `ask` / `off` (`push`) |
 | Run read-only probes               | after I allow them | `auto` / `ask` / `off` |
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
 
@@ -1772,41 +1800,6 @@ you start still can.", and **Undo: let it search the web on its own again**
 in that line's ⋯ menu switches it back on. No message switches it on: only
 that Undo, or your config. An investigation or an exploration you click
 always uses the web.
-
-No fix pushes itself. A fix session doppel can keep from pushing runs in a
-sandbox without network: it changes the code and commits. When your review
-gate is on, the commit is reviewed first, as `gh pr create` would have it
-reviewed. Nothing may push the branch before your answer, so that review
-runs only your read-only reviewers, with raum's own read-only permissions
-for their agent, not flags you gave them; if every reviewer you set up
-ships, each reviews read-only this once. Then doppel asks once in the chat:
-"The fix for "Key the cache by tenant" is committed on `doppel/…` (commit
-0123456, 2 files). Push it and open the pull request?" **Allow** makes raum
-push exactly that commit and open the pull request. **Not this one** leaves the branch where it is, says where, puts the
-card back as open, and doppel does not start another fix of it on its own.
-The question is written by raum from what it recorded: no model can ask it,
-answer it or change where the commit goes.
-
-When you allowed three pushes without saying no to one, doppel offers to
-push on its own in that project (`push = "auto"`). From then on a commit
-your review gate passed is pushed and its pull request opened without the
-question. It still asks when the review gate is off, always for a fix
-based on outside text, and always for a fix that changes CI, how releases
-are published, what agents read (`AGENTS.md`, `CLAUDE.md`, `.claude/`,
-`.codex/`, `.opencode/`, `.mcp.json`), git hooks, or doppel's own
-`DOPPEL.md` and `.raum.toml`; the question then says so ("…, and it changes
-CI."). A fix you click on an agent that cannot be kept from
-pushing is your own session: raum does not push it. If none of your agents
-can run in such a sandbox, doppel does not start fixes itself; the card
-recommends the fix, and a click starts it as your own session.
-
-raum pushes from its own process with your git login, to the remote recorded
-when the fix started, never forced, never to the default branch and without
-running any git hook. It leaves the fix to you, and says so on the card, when
-you typed into the fix session yourself, when the review did not pass, when
-its branch is already on the remote (someone else pushed it, and raum does
-not push over it), or when pushing is off for the project (`push = "off"`). Once its pull request is open, what lands
-on the branch is the pull request's: doppel asks nothing more about it.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
 per project per day. Text written outside the project (an issue, someone
@@ -1842,11 +1835,44 @@ Auto-merge is strictly opt-in. When enabled, a heartbeat merges (squash) a
 Dependabot PR only if it is not a draft, GitHub reports it mergeable, it has
 checks and every one is green, and its title is a single-package bump of plain release versions (never a
 prerelease) within
-the allowed range. The review gate must permit the candidate PR, and GitHub
-must still see the same head commit when it merges. Pull requests that
+the allowed range. GitHub must still see the same head commit when it merges. Pull requests that
 require a merge queue, grouped updates, `0.x` minor bumps and anything
 doppel cannot classify are left for you. At most three merges per heartbeat,
 each logged in the thread.
+
+### Pushing a fix
+
+No fix pushes itself, and raum pushes one only after your **Allow** on that
+fix's question: one click per fix, always. No setting, no offer and nothing
+said in the chat lets raum push a fix on its own.
+
+A fix session doppel can keep from pushing runs in a sandbox without
+network: it changes the code and commits. Then doppel asks once in the
+chat: "The fix for "Key the cache by tenant" is committed on `doppel/…`
+(commit 0123456, 2 files). Push it and open the pull request?" A fix that
+changes CI, how releases are published, what agents read (`AGENTS.md`,
+`CLAUDE.md`, `.claude/`, `.codex/`, `.opencode/`, `.mcp.json`), git hooks,
+or doppel's own `DOPPEL.md` and `.raum.toml` says so in its question
+("…, and it changes CI."). **Allow** makes raum push exactly the commit the
+question named and open the pull request. **Not this one** leaves the
+branch where it is, says where, puts the card back as open, and doppel
+does not start another fix of it on its own. The question is written by
+raum from what it recorded: no model can ask it, answer it or change where
+the commit goes. A fix based on text from outside the project asks like
+every other.
+
+A fix you click on an agent that cannot be kept from pushing is your own
+session: raum does not push it. If none of your agents can run in such a
+sandbox, doppel does not start fixes itself; the card recommends the fix,
+and a click starts it as your own session.
+
+raum pushes from its own process with your git login, to the remote recorded
+when the fix started, never forced, never to the default branch and without
+running any git hook. It leaves the fix to you, and says so on the card, when
+you typed into the fix session yourself, or when its branch is already on
+the remote at another commit (someone else pushed it, and raum does not
+push over it). Once its pull request is open, what lands on the branch is
+the pull request's: doppel asks nothing more about it.
 
 ## When raum is closed
 
@@ -1866,14 +1892,16 @@ When raum starts again:
 - After ten minutes or more, the next briefing starts with it, in projects
   where doppel is on: "raum was closed from 22:10 to 08:05; nothing was
   watched then." Its one-line summary in the chat starts with how long raum
-  was closed. A briefing is shown for this even when nothing else happened.
+  was closed. That alone is no reason for a briefing: when nothing else
+  happened while you were away, nothing is said.
 
 A fix session keeps running in its pane while raum is closed, because it
 is a tmux session. After any start, short or long, raum picks up the fixes
 it publishes where they were left: a fix whose session finished meanwhile
-goes to review, a review that quitting stopped runs again, and a push that
-reached the remote gets its pull request without a second push. A fix
-whose session is still working waits for its turn to end, as always.
+gets its push question, a question already asked stays the one question,
+and an Allow whose push reached the remote before raum quit gets its pull
+request, without a second push, when you allow it again. A fix whose
+session is still working waits for its turn to end, as always.
 
 ## Configuration
 
@@ -1898,7 +1926,6 @@ daily_strong_cap      = 6
 research              = "ask"           # "auto" | "ask" | "off"
 research_web          = true            # investigations it starts on its own may use the web
 fix                   = "ask"
-push                  = "ask"           # push a fix's reviewed commit and open its pull request
 observe               = "ask"           # probes of the running system
 auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
 # instructions        = ["Answer in German"]
@@ -1957,7 +1984,7 @@ muted                 = ["issues", "custom.staging-health"]     # added to the g
 ```
 
 What a committed `.raum.toml` may do: switch doppel off or pause it, lower
-`research`, `fix`, `push`, `observe` and `auto_merge_dependabot`, switch
+`research`, `fix`, `observe` and `auto_merge_dependabot`, switch
 `research_web` off, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
 `ideas_days` longer (or `0`), add instructions (which doppel follows only

@@ -48,6 +48,9 @@ final class GridPaneView: GridBaseView {
     let headerView = HeaderView(frame: .zero)
     let bodyView = GridBaseView(frame: .zero)
     let scrollToBottomButton = GlyphButton(glyph: .scrollToBottom, cornerRadius: 6)
+    /// The run buttons of the agent's suggested commands, over the terminal
+    /// (contract 10, `GridView+Commands.swift`).
+    let commandOverlay = CommandOverlayView(frame: .zero)
     private let borderView = PassiveView(frame: .zero)
     /// Files over the pane: the dimmed body (`brightness(.46)`).
     private let bodyDim = PassiveView(frame: .zero)
@@ -150,6 +153,7 @@ final class GridPaneView: GridBaseView {
         addSubview(clipView)
         clipView.addSubview(bodyView)
         clipView.addSubview(bodyTint)
+        clipView.addSubview(commandOverlay)
         scrollToBottomButton.name = "Scroll to bottom"
         scrollToBottomButton.glyphSize = 14
         scrollToBottomButton.layer?.borderWidth = 1
@@ -194,8 +198,11 @@ final class GridPaneView: GridBaseView {
         borderView.layer?.borderWidth = 1
         borderView.layer?.cornerRadius = radius
         clipView.layer?.cornerRadius = max(0, radius - 1)
+        // Concentric with the edge's inner curve, so no canvas shows at the
+        // body's bottom corners.
+        let bodyRadius = max(0, radius - CGFloat(palette.bodyInset))
         for view in [bodyView, bodyVeil, bodyDim] {
-            view.layer?.cornerRadius = radius
+            view.layer?.cornerRadius = bodyRadius
             view.layer?.maskedCorners = bottomCorners(of: view)
         }
         // Focus firms up the edge (`border-color 180ms ease-out`).
@@ -625,7 +632,7 @@ final class GridPaneView: GridBaseView {
     /// The terminal body's size for a pane frame of `size`.
     func bodySize(for size: CGSize) -> CGSize {
         GridGeometry.bodyRect(
-            frameSize: size, headerHeight: palette?.headerHeight ?? 33, inset: palette?.bodyInset ?? 2
+            frameSize: size, headerHeight: palette?.headerHeight ?? 33, inset: palette?.bodyInset ?? 1
         ).size
     }
 
@@ -648,7 +655,7 @@ final class GridPaneView: GridBaseView {
         // edge), and the chrome's body under the header (the mock card and
         // the review tint), 1 pt in.
         let body = GridGeometry.relative(
-            GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight, inset: palette?.bodyInset ?? 2),
+            GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight, inset: palette?.bodyInset ?? 1),
             to: clip)
         let chromeBody = GridGeometry.relative(
             GridGeometry.bodyRect(frameSize: size, headerHeight: headerHeight), to: clip)
@@ -664,6 +671,7 @@ final class GridPaneView: GridBaseView {
         headerView.layoutContents(size: header.size, animated: false)
         place(headerVeil, header, animated: false)
         place(bodyView, body, animated: false)
+        place(commandOverlay, body, animated: false)
         let buttonSize: CGFloat = 28
         let buttonInset: CGFloat = 10
         let buttonFrame = CGRect(
@@ -702,6 +710,7 @@ final class GridPaneView: GridBaseView {
         guard let hit = super.hitTest(point) else { return nil }
         if hit.isDescendant(of: headerView) { return hit }
         if hit === scrollToBottomButton { return hasNativeBody && !mock ? hit : nil }
+        if hit.isDescendant(of: commandOverlay) { return hasNativeBody && !mock ? hit : nil }
         if hasNativeBody, hit.isDescendant(of: bodyView), !hit.isHidden { return hit }
         return nil
     }

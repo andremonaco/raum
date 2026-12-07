@@ -4,9 +4,9 @@
 //! A fix on a harness that can be kept from pushing runs with that
 //! harness's worker flags only (an OS sandbox without network that can
 //! commit, never the user's own flags) and without the credentials in its
-//! environment; raum pushes the commit once a review passed it. A fix doppel
-//! starts on its own runs only there ([`fix_harness`]). A fix the developer
-//! clicks runs on the project's harness: where that one cannot be kept from
+//! environment; raum pushes the commit after the developer's Allow on its
+//! question. A fix doppel starts on its own runs only there
+//! ([`fix_harness`]). A fix the developer clicks runs on the project's harness: where that one cannot be kept from
 //! pushing, it is an ordinary session with the developer's own flags, and
 //! raum never publishes it (no destination is recorded); they push it.
 //!
@@ -41,7 +41,6 @@ use tracing::{info, warn};
 use super::service::{ActivityGuard, DoppelService, now_ms, resolve_strong_harness};
 use crate::commands::terminal::SessionFlags;
 use crate::commands::worktree::{WorktreeCreateOptions, worktree_create};
-use crate::gh_wrapper::DOPPEL_WORKER_ENV;
 use crate::state::AppHandleState;
 
 /// A fix session started. Payload: `projectSlug`, `itemId`, `sessionId`,
@@ -75,10 +74,8 @@ pub(super) const WORKER_UNSET_ENV: &[&str] = &[
     "SSH_ASKPASS",
 ];
 
-/// Set in a fix session's environment: raum's `gh` refuses to open a pull
-/// request there, and git never prompts for a password.
-pub(super) const WORKER_SET_ENV: &[(&str, &str)] =
-    &[(DOPPEL_WORKER_ENV, "1"), ("GIT_TERMINAL_PROMPT", "0")];
+/// Set in a fix session's environment: git never prompts for a password.
+pub(super) const WORKER_SET_ENV: &[(&str, &str)] = &[("GIT_TERMINAL_PROMPT", "0")];
 
 /// Who asked for the fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +243,7 @@ pub(super) fn isolated_worker_installed() -> bool {
 #[derive(Clone, Copy)]
 enum FixWorker {
     /// A harness that can be kept from pushing: its worker flags only, and
-    /// raum pushes the commit a review passed.
+    /// raum pushes the commit after the developer's Allow on its question.
     Isolated(&'static dyn HeadlessHarness),
     /// The developer's click on a harness that cannot be kept from pushing:
     /// an ordinary session with their own flags. raum never publishes it.
@@ -313,7 +310,7 @@ struct FixPlace {
 /// cannot say where its git directories are: without them the session
 /// could not commit.
 fn fix_place(path: &str, branch: &str) -> Option<FixPlace> {
-    use crate::commands::github::review_gate::{default_branch, git_common_dir};
+    use crate::git::{default_branch, git_common_dir};
     let common = git_common_dir(path)?;
     let own = git_output(path, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
     let destination =
@@ -1160,7 +1157,7 @@ mod tests {
         assert!(
             prompt_for(&l, "aa0001")
                 .unwrap()
-                .contains("your commit is checked and pushed after you are done")
+                .contains("your commit is pushed after you are done, once the developer allows it")
         );
     }
 
@@ -1171,7 +1168,7 @@ mod tests {
         assert_eq!(
             prefix,
             "env -u 'SSH_AUTH_SOCK' -u 'GH_TOKEN' -u 'GITHUB_TOKEN' -u 'GH_ENTERPRISE_TOKEN' \
-             -u 'GIT_ASKPASS' -u 'SSH_ASKPASS' 'RAUM_DOPPEL_WORKER=1' 'GIT_TERMINAL_PROMPT=0' "
+             -u 'GIT_ASKPASS' -u 'SSH_ASKPASS' 'GIT_TERMINAL_PROMPT=0' "
         );
         // What a session started behind it sees.
         let out = std::process::Command::new("sh")
@@ -1188,7 +1185,6 @@ mod tests {
         for gone in WORKER_UNSET_ENV {
             assert!(!env.contains(&format!("{gone}=")), "{gone}: {env}");
         }
-        assert!(env.contains("RAUM_DOPPEL_WORKER=1\n"));
         assert!(env.contains("GIT_TERMINAL_PROMPT=0\n"));
         assert!(env.contains("KEPT=yes\n"));
         assert_eq!(

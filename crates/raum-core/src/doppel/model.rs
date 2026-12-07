@@ -209,8 +209,8 @@ pub struct DoppelItem {
     /// and [`Self::fix_destination`] was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_harness: Option<AgentKind>,
-    /// Where raum sends that fix's commit once a review passed it, recorded
-    /// when the fix started, without credentials. `None`: raum does not
+    /// Where raum sends that fix's commit after the developer's Allow on its
+    /// push question, recorded when the fix started, without credentials. `None`: raum does not
     /// publish this fix (a click on a harness that cannot be kept from
     /// pushing; the developer pushes it).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -835,12 +835,14 @@ pub struct RunRecord {
     pub harness: Option<AgentKind>,
     pub model: String,
     pub duration_ms: u64,
-    /// Reported by the harness when it knows (Claude Code does).
+    /// Reported by the harness (Claude Code and OpenCode do).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
-    /// Estimated from tokens and list prices when the harness reported no
-    /// cost ([`super::headless::RunUsage::estimate`]). `None` when it did,
-    /// or the model has no price.
+    /// When the harness reported no cost: the run's tokens at the API
+    /// prices the usage readout uses
+    /// ([`super::headless::RunUsage::estimate`]). `None` when it did, or the
+    /// model is unknown or has no price. A run's cost is the one or the
+    /// other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
     /// Prompt tokens (cached and uncached) and output tokens of the run.
@@ -923,11 +925,6 @@ pub struct Ledger {
     /// "keep asking" for: doppel does not offer to do them on its own again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keep_asking: Vec<String>,
-    /// Commits of doppel's fixes the user allowed raum to push here, and
-    /// those they said "Not this one" to: what `trust` counts before it
-    /// offers to push on its own. Only `doppel_publish_answer` adds to them.
-    pub pushes_allowed: u32,
-    pub pushes_declined: u32,
     /// The user last opened the thread at this time; newer open items make
     /// the dot light up.
     pub seen_at_ms: u64,

@@ -22,6 +22,9 @@ trap 'rm -rf "$work"' EXIT
 
 shopt -s nullglob
 for deps in "$root"/target/debug/deps "$root"/target/*/debug/deps; do
+  # nullglob drops only the glob; the literal target/debug/deps is listed
+  # even before `task dev` ever built it (a fresh clone or worktree).
+  [ -d "$deps" ] || continue
   # Executables and dylibs: the only files whose debug maps name objects.
   find "$deps" -maxdepth 1 -type f ! -name '*.o' \( -perm -u+x -o -name '*.dylib' \) \
     -print0 >"$work/bins"

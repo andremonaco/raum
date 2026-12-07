@@ -23,9 +23,7 @@ use raum_core::config::TrackedSession;
 use raum_core::paths;
 use raum_core::provenance::{Deliveries, PromptAuthor};
 use raum_core::review::{read_conversation_from_disk, read_opencode_conversation};
-use raum_core::session_ref::{
-    SessionRef, Window, compose_message, kind_label, reference_text, render_markdown,
-};
+use raum_core::session_ref::{SessionRef, Window, compose_message, kind_label, render_markdown};
 use raum_core::store::ConfigStore;
 use raum_tmux::TmuxManager;
 
@@ -347,7 +345,7 @@ fn own_reference() -> Result<(), CliError> {
                  first prompt)",
             )
         })?;
-    println!("{}", reference_text(&reference));
+    println!("{reference}");
     Ok(())
 }
 

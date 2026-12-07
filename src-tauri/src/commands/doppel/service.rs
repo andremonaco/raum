@@ -74,6 +74,7 @@ use raum_core::review::transcript::{
     SessionDigest, SessionLimits, project_sessions, read_last_assistant_message,
 };
 use raum_core::store::ConfigStore;
+use raum_core::usage::{PlanWindow, PriceTable};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::io::AsyncWriteExt;
@@ -457,46 +458,6 @@ impl DoppelService {
         let mut ledger = self.store.load_ledger(slug);
         ledger.tick(now_ms());
         ledger
-    }
-
-    /// The fixes (their cards) whose commit is on `branch` in the
-    /// repository whose shared git directory is `common_dir`, among
-    /// `projects` (slug and root), with their project. Only projects with
-    /// such a branch are asked for their git directory.
-    pub(crate) fn published_on_branch(
-        &self,
-        common_dir: &str,
-        branch: &str,
-        projects: &[(String, std::path::PathBuf)],
-    ) -> Vec<(String, super::publish::PublishKind)> {
-        use super::publish::PublishKind;
-        let same = |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => a == b,
-        };
-        if branch.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut found = Vec::new();
-        for (slug, root) in projects {
-            let ledger = self.ledger(slug);
-            let kinds: Vec<PublishKind> = ledger
-                .items
-                .iter()
-                .filter(|i| i.fix_branch.as_deref() == Some(branch))
-                .map(|i| PublishKind::Fix(i.id.clone()))
-                .collect();
-            if kinds.is_empty() {
-                continue;
-            }
-            let here =
-                crate::commands::github::review_gate::git_common_dir(&root.to_string_lossy())
-                    .is_some_and(|dir| same(&dir, common_dir));
-            if here {
-                found.extend(kinds.into_iter().map(|kind| (slug.clone(), kind)));
-            }
-        }
-        found
     }
 
     pub fn thread(&self, slug: &str, limit: usize) -> Vec<ThreadMessage> {
@@ -1667,10 +1628,14 @@ impl DoppelService {
     }
 
     /// What doppel's own runs and the sessions it started cost in the last
-    /// 24 h, across every project, in millionths of a dollar. A run on a
-    /// harness that does not price itself counts its tokens at list price
-    /// ([`spends_since`]).
+    /// 24 h, across every project, in millionths of a dollar: reported by
+    /// the harness, or their tokens at API prices ([`spends_since`]).
     pub(crate) fn spent_today_micros(&self, state: &AppHandleState, now: u64) -> u64 {
+        self.spent_since_micros(state, now.saturating_sub(DAY_MS))
+    }
+
+    /// The same since `since` (ms), across every project.
+    pub(crate) fn spent_since_micros(&self, state: &AppHandleState, since: u64) -> u64 {
         let slugs = state
             .config_store
             .lock()
@@ -1679,8 +1644,16 @@ impl DoppelService {
             .unwrap_or_default();
         slugs
             .iter()
-            .map(|slug| spent_since(&self.ledger(slug), now.saturating_sub(DAY_MS)))
+            .map(|slug| spent_since(&self.ledger(slug), since))
             .sum()
+    }
+
+    /// The fullest plan window of `harness` the usage readout measured
+    /// recently, the one doppel paces itself against.
+    pub fn plan_window(&self, harness: Option<AgentKind>) -> Option<PlanWindow> {
+        let fresh_ms = i64::try_from(PLAN_USE_FRESH.as_millis()).unwrap_or(i64::MAX);
+        let now = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+        raum_core::usage::latest_plan_window(harness?, now, fresh_ms)
     }
 
     /// The day's dollar budget (`daily_budget_cents`) is spent: nothing
@@ -1939,10 +1912,7 @@ impl DoppelService {
             let candidates: Vec<_> = report
                 .dependabot
                 .iter()
-                .filter(|pr| {
-                    watch::can_auto_merge(pr, merge_policy)
-                        || watch::can_enter_merge_gate(pr, merge_policy)
-                })
+                .filter(|pr| watch::can_auto_merge(pr, merge_policy))
                 .collect();
             // Shown only while there is something to merge.
             let activity = (!candidates.is_empty()).then(|| {
@@ -1955,28 +1925,22 @@ impl DoppelService {
                 }
                 let state = app.state::<AppHandleState>();
                 let result = crate::commands::github::merge_dependabot_pr(
-                    &state,
                     root,
                     pr.number,
                     &pr.url,
                     &pr.head_sha,
-                    pr.checks == watch::Checks::Green,
                     || {
                         state
                             .config_store
                             .lock()
                             .ok()
                             .and_then(|store| self.current_merge_policy(&store, slug, root))
-                            .is_some_and(|policy| {
-                                watch::can_auto_merge(pr, policy)
-                                    || watch::can_enter_merge_gate(pr, policy)
-                            })
+                            .is_some_and(|policy| watch::can_auto_merge(pr, policy))
                     },
                 )
                 .await;
                 match result {
                     Ok(DependabotMergeOutcome::Waiting) => continue,
-                    Ok(DependabotMergeOutcome::ReviewStarted) => {}
                     Ok(DependabotMergeOutcome::Merged) => {
                         let title = redact_text(&pr.title);
                         let url = redact_text(&pr.url);
@@ -2344,7 +2308,7 @@ impl DoppelService {
             let (result, usage) = match self.exec(&job, SCOUT_TIMEOUT).await {
                 Ok((stdout, last)) => (
                     HeadlessOutput::parse(harness, &stdout, last.as_deref()),
-                    RunUsage::parse(harness, &stdout),
+                    RunUsage::parse(job.harness, &stdout),
                 ),
                 Err(e) => (Err(e), RunUsage::default()),
             };
@@ -2356,7 +2320,7 @@ impl DoppelService {
                 model: job.spec.model.clone(),
                 duration_ms: started.elapsed().as_millis() as u64,
                 cost_usd: usage.cost_usd,
-                estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
+                estimated_cost_usd: usage.estimate(job.harness, &job.spec.model, &app_prices(app)),
                 input_tokens: usage.input_tokens + usage.cached_tokens,
                 output_tokens: usage.output_tokens,
                 ..RunRecord::default()
@@ -2712,7 +2676,11 @@ impl DoppelService {
                     model: job.spec.model.clone(),
                     duration_ms: started.elapsed().as_millis() as u64,
                     cost_usd: usage.cost_usd,
-                    estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
+                    estimated_cost_usd: usage.estimate(
+                        job.harness,
+                        &job.spec.model,
+                        &app_prices(app),
+                    ),
                     input_tokens: usage.input_tokens + usage.cached_tokens,
                     output_tokens: usage.output_tokens,
                     ..RunRecord::default()
@@ -3120,7 +3088,7 @@ impl DoppelService {
             model: job.spec.model.clone(),
             duration_ms: started.elapsed().as_millis() as u64,
             cost_usd: usage.cost_usd,
-            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
+            estimated_cost_usd: usage.estimate(job.harness, &job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             ..RunRecord::default()
@@ -3240,7 +3208,11 @@ impl DoppelService {
             harness: Some(plan.job.harness),
             model: plan.job.spec.model.clone(),
             cost_usd: usage.cost_usd,
-            estimated_cost_usd: usage.estimate(&plan.job.spec.model, &app_prices(app)),
+            estimated_cost_usd: usage.estimate(
+                plan.job.harness,
+                &plan.job.spec.model,
+                &app_prices(app),
+            ),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -3341,7 +3313,11 @@ impl DoppelService {
             harness: Some(plan.job.harness),
             model: plan.job.spec.model.clone(),
             cost_usd: usage.cost_usd,
-            estimated_cost_usd: usage.estimate(&plan.job.spec.model, &app_prices(app)),
+            estimated_cost_usd: usage.estimate(
+                plan.job.harness,
+                &plan.job.spec.model,
+                &app_prices(app),
+            ),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -3545,7 +3521,7 @@ impl DoppelService {
             kind: Some(kind),
             strong: true,
             cost_usd: usage.cost_usd,
-            estimated_cost_usd: usage.estimate(&job.spec.model, &app_prices(app)),
+            estimated_cost_usd: usage.estimate(job.harness, &job.spec.model, &app_prices(app)),
             input_tokens: usage.input_tokens + usage.cached_tokens,
             output_tokens: usage.output_tokens,
             harness: Some(job.harness),
@@ -5174,7 +5150,6 @@ fn write_location(
                 let slot = match capability {
                     Capability::Research => &mut cfg.doppel.research,
                     Capability::Fix => &mut cfg.doppel.fix,
-                    Capability::Push => &mut cfg.doppel.push,
                     Capability::Observe => &mut cfg.doppel.observe,
                 };
                 if *slot != to {
@@ -5939,18 +5914,14 @@ fn session_tokens<R: Runtime>(
     session: &TrackedSession,
 ) -> Option<DispatchUse> {
     let state: tauri::State<'_, AppHandleState> = app.state();
-    let (cwd, prices) = {
+    let cwd = {
         let store = state.config_store.lock().ok()?;
-        let cwd = match &session.worktree_id {
+        match &session.worktree_id {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => store.read_project(slug).ok()??.root_path,
-        };
-        let cfg = store.read_config().unwrap_or_default();
-        (
-            cwd,
-            raum_core::usage::PriceTable::with_overrides(&cfg.usage.prices),
-        )
+        }
     };
+    let prices = app_prices(app);
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let totals = raum_core::usage::session_usage_priced(
         session.kind,
@@ -6094,7 +6065,7 @@ pub(super) fn counts_as_look(run: &RunRecord) -> bool {
 }
 
 /// Cost since `since`, in millionths of a dollar: the ledger's own runs
-/// (as reported, else as estimated from their tokens) plus the sessions
+/// (as reported, else as priced from their tokens) plus the sessions
 /// started from its cards.
 pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
     spends_since(ledger, since)
@@ -6105,7 +6076,7 @@ pub(super) fn spent_since(ledger: &Ledger, since: u64) -> u64 {
 
 /// Each spend since `since`: `(at_ms, millionths of a dollar)`, the
 /// ledger's own runs and the sessions started from its cards. A run the
-/// harness did not price counts what its tokens cost at list price, so a
+/// harness did not price counts what its tokens cost at API prices, so a
 /// dollar budget also holds on a harness that reports no cost; a run with
 /// neither counts nothing.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -6126,10 +6097,10 @@ pub(super) fn spends_since(ledger: &Ledger, since: u64) -> Vec<(u64, u64)> {
     runs.chain(dispatched).collect()
 }
 
-/// List prices to estimate what a run cost when its harness reported
-/// nothing: the built-in table with the user's `[usage.prices]`, as
-/// `session_tokens` prices the sessions doppel starts.
-pub(super) fn run_prices(state: &AppHandleState) -> raum_core::usage::PriceTable {
+/// The prices the usage readout uses, to price a run its harness reported
+/// no cost for (`RunUsage::estimate`): the built-in table with the user's
+/// `[usage.prices]`, as `session_tokens` prices the sessions doppel starts.
+pub(super) fn run_prices(state: &AppHandleState) -> PriceTable {
     let overrides = state
         .config_store
         .lock()
@@ -6137,11 +6108,11 @@ pub(super) fn run_prices(state: &AppHandleState) -> raum_core::usage::PriceTable
         .and_then(|s| s.read_config().ok())
         .map(|cfg| cfg.usage.prices)
         .unwrap_or_default();
-    raum_core::usage::PriceTable::with_overrides(&overrides)
+    PriceTable::with_overrides(&overrides)
 }
 
 /// [`run_prices`] of the running app.
-pub(super) fn app_prices<R: Runtime>(app: &AppHandle<R>) -> raum_core::usage::PriceTable {
+pub(super) fn app_prices<R: Runtime>(app: &AppHandle<R>) -> PriceTable {
     let state: tauri::State<'_, AppHandleState> = app.state();
     run_prices(&state)
 }

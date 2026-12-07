@@ -47,17 +47,17 @@ Each names the code that enforces it. Never loosen one without a test.
   model sees them.
 - A fix doppel starts on its own runs sandboxed without network
   (`HeadlessHarness::worker_flags`, `Capabilities::isolated_worker`). raum
-  pushes it only after the user's Allow on the one question per fix, or,
-  where the user accepted `trust`'s offer (`push = "auto"`), once the
-  review gate passed the commit; a fix whose brief came from outside text,
-  or that changes CI, publishing, what agents read, git hooks or doppel's
-  own files (`publish::asks_first`), always asks
-  (`commands/doppel/publish.rs`). Until then nothing may push its branch:
-  its review runs read-only reviewers only, on raum's read-only flags
-  (`publish::awaits_push`, `review::gate::read_only_reviewers`), and raum
-  never pushes over a branch already on the remote. It pushes exactly the
-  commit asked about or reviewed, only for a fix that recorded a
-  destination, never to the default branch. No model output raises,
+  pushes a fix only after the user's Allow on that fix's question, always:
+  one click per fix, and no setting, offer (`trust` has no push
+  capability) or model output pushes one otherwise
+  (`commands/doppel/publish.rs`, where only `answer` pushes). The question
+  is written by code from stored state (`publish::push_question`) and
+  names what the fix changes beyond its own code
+  (`publish::asks_first`: "it changes CI"); a fix whose brief came from
+  outside text asks like every other. raum pushes exactly the commit the
+  question named, to the destination recorded when the fix started, with
+  hooks off, never forced, never to the default branch, and never over a
+  branch already on the remote at another commit. No model output raises,
   answers or redirects the question. A click on another harness starts an
   ordinary session with the user's own flags, which raum never pushes
   (`dispatch::worker_for`).
@@ -142,7 +142,7 @@ Each names the code that enforces it. Never loosen one without a test.
 - `pick`: the one picker for the whole app.
 - `picture`: a project's owed and settled work.
 - `process`: process groups, killed when raum quits.
-- `publish`: reviews and pushes a fix's commit.
+- `publish`: asks about a fix's commit, and pushes it after Allow.
 - `reach`: banners, and when the user left.
 - `runtime`: the alive mark and gaps; restarts a cut-off investigation; hands back owed work.
 - `situation`: code-only inventory of where a project stands.

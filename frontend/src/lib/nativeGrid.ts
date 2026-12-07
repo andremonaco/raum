@@ -41,6 +41,7 @@ import { listen } from "@tauri-apps/api/event";
 import { batch, createEffect, createSignal, onCleanup, untrack, type Accessor } from "solid-js";
 import { createStore, unwrap } from "solid-js/store";
 import { toast } from "solid-sonner";
+import { notifyGridPress } from "./gridPress";
 
 import { pendingReviewPicker } from "../components/terminal-grid/review-picker-store";
 import { startReview } from "../components/terminal-grid/review-spawn";
@@ -82,6 +83,7 @@ import { paneUsage, type PaneUsage } from "./paneUsage";
 import { kindDisplayLabel, type AgentKind } from "./agentKind";
 import { pasteDroppedPaths } from "./fileDrop";
 import { copySessionReference } from "./sessionReference";
+import { gridCommands, pressCommand } from "./suggestedCommands";
 import { WINDOW_RESIZE_ACTIVE_CLASS } from "./gridResizeClass";
 import { leafIds, projectToRects, type Axis, type Direction, type LayoutNode } from "./layoutTree";
 import {
@@ -166,6 +168,9 @@ export interface GridMotion {
   /** The header controls' rest ↔ shown opacity (`headerControlsOpacity`):
    *  `--pane-controls-fade`. */
   controls?: GridAnimate;
+  /** A web overlay opening or closing over the grid: the terminals fade out
+   *  of its cut-out, and back in, as it fades (`--overlay-fade`). */
+  overlay?: GridAnimate;
 }
 
 /** One `box-shadow` layer (outer), CSS pixels. `color` is opaque; its alpha
@@ -193,6 +198,24 @@ export interface GridTab {
   tooltip?: string;
   /** Contract 4: double-click on the label edits it in place (`tab-rename`). */
   renamable?: boolean;
+  /** Contract 10: the commands the tab's agent suggested
+   *  (`lib/suggestedCommands.ts`). The grid draws a run button after each
+   *  where it shows in the terminal; a press sends `command-press`. Absent
+   *  when there are none. */
+  commands?: GridCommand[];
+}
+
+/** Contract 10: one suggested command of a tab. */
+export interface GridCommand {
+  /** Its place in the suggestion, which `command-press` names. */
+  index: number;
+  /** What the grid looks for on screen: the command's first line. */
+  text: string;
+  /** Its menu is open: the grid draws the button pressed. */
+  open?: boolean;
+  /** What a click does ("Run in a terminal"), once the user chose where:
+   *  the button's tip. Absent: a click opens the menu. */
+  run?: string;
 }
 
 /** Contract 4: a pane's highlight state, drawn by the grid: the pane's
@@ -388,6 +411,7 @@ export function buildGridSnapshot(input: GridSnapshotInput): GridSnapshot {
           renamable: tab.renamable === true,
         };
         if (tab.tooltip) out.tooltip = tab.tooltip;
+        if (tab.commands?.length) out.commands = tab.commands;
         return out;
       }),
       draggable: pane.draggable === true,
@@ -470,6 +494,8 @@ export interface CollectGridPanesArgs {
   reviewLinked?: (sessionId: string) => boolean;
   doppelAttribution?: (sessionId: string) => string | undefined;
   sessionUsage?: (sessionId: string) => PaneUsage | undefined;
+  /** The commands the session's agent suggested (contract 10). */
+  suggestedCommands?: (sessionId: string, kind: AgentKind) => GridCommand[] | undefined;
   /** Panes playing their entrance (`paneMotion.ts` `enteringPaneIds`). */
   entering?: ReadonlySet<string>;
 }
@@ -568,6 +594,11 @@ export function collectGridPanes(args: CollectGridPanesArgs): GridPaneInput[] {
         project,
       );
       if (tooltip) out.tooltip = tooltip;
+      // Run buttons only where the chrome is live (not the spotlight): a
+      // press may open a shell pane next to the agent's.
+      const commands =
+        interactive && sessionId ? args.suggestedCommands?.(sessionId, kind) : undefined;
+      if (commands?.length) out.commands = commands;
       return out;
     });
     const activeSession = tabs.find((tab) => tab.id === activeTabId)?.sessionId ?? null;
@@ -780,6 +811,8 @@ export const GRID_TOKENS = {
   dimFade: "--pane-dim-fade",
   /** The header controls' rest ↔ shown fade. */
   controlsFade: "--pane-controls-fade",
+  /** A web overlay opening or closing over the grid. */
+  overlayFade: "--overlay-fade",
   // Elevation and recede.
   shadow: "--pane-shadow",
   shadowFocus: "--pane-shadow-focus",
@@ -880,6 +913,8 @@ export function readGridMotion(read: TokenReader): GridMotion {
   if (dim) motion.dim = dim;
   const controls = timing(T.controlsFade, T.fadeEase, F.controls);
   if (controls) motion.controls = controls;
+  const overlay = timing(T.overlayFade, T.fadeEase, F.overlay);
+  if (overlay) motion.overlay = overlay;
   return motion;
 }
 
@@ -1364,6 +1399,7 @@ export const FALLBACK_MOTION: GridMotion = {
   shadow: { durationMs: 240, easing: [0.25, 0.1, 0.25, 1] },
   dim: { durationMs: 180, easing: EASE_OUT },
   controls: { durationMs: 150, easing: EASE_OUT },
+  overlay: { durationMs: 150, easing: EASE_OUT },
 };
 
 /** raum-default-dark, for when the CSS cannot be read. */
@@ -1390,9 +1426,9 @@ export const FALLBACK_THEME: GridTheme = {
   terminal: { fontSize: 13 },
   bodyDimOpacity: 0.6,
   headerControlsOpacity: 0.45,
-  bodyInset: 2,
-  paneShadow: "0px 1px 2px 0px rgba(0, 0, 0, 0.5), 0px 6px 14px -8px rgba(0, 0, 0, 0.6)",
-  paneShadowFocused: "0px 2px 4px 0px rgba(0, 0, 0, 0.5), 0px 12px 24px -10px rgba(0, 0, 0, 0.75)",
+  bodyInset: 1,
+  paneShadow: "none",
+  paneShadowFocused: "none",
   paneShadowLift: "0px 4px 10px 0px rgba(0, 0, 0, 0.4), 0px 28px 56px -18px rgba(0, 0, 0, 0.7)",
   headerReviewLink: "#19191d",
   headerReviewLinkHover: "#212125",
@@ -1407,8 +1443,8 @@ function px(value: string | undefined, fallback: number): number {
 }
 
 /** `--pane-gap` in CSS pixels. */
-function readGap(root: HTMLElement): number {
-  return px(getComputedStyle(root).getPropertyValue(GRID_TOKENS.gap), 10);
+export function readGap(root: HTMLElement): number {
+  return px(getComputedStyle(root).getPropertyValue(GRID_TOKENS.gap), 6);
 }
 
 /** What `readGridStyle` takes from the tokens: everything but the colors. */
@@ -1517,9 +1553,9 @@ function colorReader(): { read: (token: string) => Rgba | null; done: () => void
  * dev's pane design (`--app-canvas`, "windows floating over the app"): the
  * grid root paints nothing, so the canvas is `--app-canvas`; a pane is one
  * sheet of `--terminal-bg` — header included, no line under it, no gradient —
- * edged by `--pane-border` over the canvas; focus is elevation
- * (`--pane-border-focus`, a deeper shadow) and dimmed neighbours, not an
- * inverted header.
+ * edged by `--pane-border` over the canvas, flat (no shadow but in flight);
+ * focus is a stronger edge (`--pane-border-focus`) and dimmed neighbours,
+ * not an inverted header.
  */
 export function readGridTheme(root: HTMLElement): GridTheme {
   const reader = colorReader();
@@ -1731,7 +1767,13 @@ function hasOwnText(el: Element): boolean {
 }
 
 export interface Overlays {
-  /** `[x, y, w, h, ...]` — opaque web elements over the grid: cut out. */
+  /** `[x, y, w, h, topLeft, topRight, bottomRight, bottomLeft, id, ...]` —
+   *  opaque web elements over the grid: cut out, with the corner radii they
+   *  paint (0 for a corner the grid's edge cuts off), so a rounded menu or
+   *  toast shows its own corners instead of the empty canvas around them.
+   *  `id` is the element's, the same from scan to scan (`overlayId`): one
+   *  that comes or goes is an overlay opening or closing, and the grid fades
+   *  its terminals out of its place or back in (`motion.overlay`). */
   holes: number[];
   /** `[x, y, w, h, r, g, b, a, ...]` — translucent ones: tinted natively. */
   veils: number[];
@@ -1754,6 +1796,87 @@ function isSettling(el: Element): boolean {
   } catch {
     return false;
   }
+}
+
+/** One corner's radius as CSS gives it (`12px`, `50%`, `12px 8px`), in
+ *  pixels of a box `width` × `height`: the smaller of an elliptical
+ *  corner's two radii. */
+function cornerRadius(value: string, width: number, height: number): number {
+  const [horizontal = "0", vertical = horizontal] = value.trim().split(/\s+/);
+  const length = (part: string, of: number) =>
+    part.endsWith("%") ? (Number.parseFloat(part) / 100) * of : Number.parseFloat(part);
+  const radius = Math.min(length(horizontal, width), length(vertical, height));
+  return Number.isFinite(radius) && radius > 0 ? radius : 0;
+}
+
+/**
+ * The radii `el` rounds its corners with on screen, `[topLeft, topRight,
+ * bottomRight, bottomLeft]` for its box `rect` (transforms included): radii
+ * that would overlap shrink as CSS shrinks them (`rounded-full`), and an
+ * elliptical corner counts as a circle of its smaller radius, so a cut-out is
+ * never rounder than what it shows.
+ */
+export function cornerRadii(
+  el: Element,
+  style: CSSStyleDeclaration,
+  rect: { width: number; height: number },
+): [number, number, number, number] {
+  // A scaled element (a toast stacked behind another) rounds by its scaled
+  // radius; the computed style gives the unscaled one.
+  const layoutWidth = el instanceof HTMLElement ? el.offsetWidth : 0;
+  const scale = layoutWidth > 0 ? rect.width / layoutWidth : 1;
+  const width = rect.width / scale;
+  const height = rect.height / scale;
+  const radii = [
+    style.borderTopLeftRadius,
+    style.borderTopRightRadius,
+    style.borderBottomRightRadius,
+    style.borderBottomLeftRadius,
+  ].map((value) => cornerRadius(value ?? "", width, height));
+  const [topLeft, topRight, bottomRight, bottomLeft] = radii;
+  let fit = 1;
+  for (const [sum, side] of [
+    [topLeft + topRight, width],
+    [bottomLeft + bottomRight, width],
+    [topLeft + bottomLeft, height],
+    [topRight + bottomRight, height],
+  ]) {
+    if (sum > side) fit = Math.min(fit, side / sum);
+  }
+  return radii.map((radius) => Math.floor(radius * fit * scale)) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+}
+
+/**
+ * An overlay on its way out: Kobalte's popovers, menus, tooltips and dialogs
+ * mark their content `data-closed` while they animate out, sonner marks a
+ * toast `data-removed`. Its cut-out goes at once, so the grid fades its
+ * terminals back in while the overlay fades out, instead of the overlay
+ * fading into the empty canvas behind the cut-out. Only floating content
+ * counts: a closed accordion or a trigger is `data-closed` too.
+ */
+export const CLOSING_OVERLAY = [
+  '[data-removed="true"]',
+  "[data-popper-positioner] > [data-closed]",
+  '[role="dialog"][data-closed]',
+  '[role="alertdialog"][data-closed]',
+].join(", ");
+
+let nextOverlayId = 1;
+const overlayIds = new WeakMap<Element, number>();
+
+/** `el`'s overlay id: the same for as long as it lives. */
+function overlayId(el: Element): number {
+  let id = overlayIds.get(el);
+  if (id === undefined) {
+    id = nextOverlayId++;
+    overlayIds.set(el, id);
+  }
+  return id;
 }
 
 /** The area to scan, in viewport CSS pixels. */
@@ -1788,8 +1911,9 @@ export interface ScanArea {
  *   - outside the root (portaled menus, dialogs, toasts) it ends at the first
  *     ancestor that contains the root.
  *
- * The outermost opaque box on that chain becomes a cut-out (exact edges for
- * menus and dialogs); a chain that only paints a translucent color, like a
+ * The outermost opaque box on that chain becomes a cut-out (exact edges and
+ * rounded corners for menus, dialogs and toasts) unless it is closing
+ * (`CLOSING_OVERLAY`); a chain that only paints a translucent color, like a
  * dialog's dim backdrop, becomes a veil so the terminal stays visible under it.
  *
  * A chain that is fading (an entrance like the "waking" cover's, a menu's
@@ -1936,8 +2060,24 @@ export function findGridOverlays(root: HTMLElement, area: ScanArea): Overlays {
     ];
   };
   for (const el of solids) {
+    if (el.matches(CLOSING_OVERLAY)) continue;
     const rect = clip(el);
-    if (rect) result.holes.push(...rect);
+    if (!rect) continue;
+    // A corner the scan area cuts off is not the element's own: square.
+    const box = el.getBoundingClientRect();
+    const top = box.top >= area.top;
+    const bottom = box.bottom <= area.bottom;
+    const left = box.left >= area.left;
+    const right = box.right <= area.right;
+    const [topLeft, topRight, bottomRight, bottomLeft] = cornerRadii(el, styleOf(el), box);
+    result.holes.push(
+      ...rect,
+      top && left ? topLeft : 0,
+      top && right ? topRight : 0,
+      bottom && right ? bottomRight : 0,
+      bottom && left ? bottomLeft : 0,
+      overlayId(el),
+    );
   }
   for (const [el, color] of veils) {
     const rect = clip(el);
@@ -2072,6 +2212,15 @@ type GridEvent =
   | { type: "drag-end"; committed?: unknown }
   | { type: "pane-review"; pane?: unknown; tab?: unknown }
   | { type: "pane-reference"; pane?: unknown; tab?: unknown }
+  | {
+      type: "command-press";
+      pane?: unknown;
+      tab?: unknown;
+      index?: unknown;
+      menu?: unknown;
+      x?: unknown;
+      y?: unknown;
+    }
   | { type: "drag-active"; active?: unknown; kind?: unknown; source?: unknown; tab?: unknown };
 
 export interface PaneDropEvent {
@@ -2456,7 +2605,10 @@ export type NativeTerminalAction =
   // Start the in-place editor on the label of the tab that shows the session
   // (a `renamable` one): the grid takes the keyboard and answers the edit
   // with `tab-rename` (the tab menu's Rename…).
-  | "rename";
+  | "rename"
+  // The session's reference was copied: a tip ("Session link", clipboard
+  // icon) flashes under the link button of the pane showing it (no toast).
+  | "reference-copied";
 
 // One entry per session, so a pane reading its own tracks only its own.
 const [searchResults, setSearchResults] = createStore<
@@ -3343,6 +3495,7 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         return match ? doppelAttribution(match.item) : undefined;
       },
       sessionUsage: (sessionId) => paneUsage(usageReport(), sessionId),
+      suggestedCommands: (sessionId, kind) => gridCommands(sessionId, kind),
       // The entrance only where the web plays one (not under reduced motion).
       entering: theme().motion.enter ? enteringPaneIds() : undefined,
     });
@@ -3597,6 +3750,9 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
     if (disposed) return;
     switch (event.type) {
       case "focus":
+        // Sent by every press in a pane, which the webview never sees: what
+        // closes on a press elsewhere (the doppel chat, toasts) hears it here.
+        notifyGridPress();
         focusFromGrid(
           published?.panes.find((pane) => pane.id === event.pane)?.cellId ?? event.pane,
           event.tab,
@@ -3726,6 +3882,38 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
         }
         return;
       }
+      case "command-press": {
+        // A suggested command's run button in the terminal: it runs where
+        // the user chose for the agent, or opens the menu of where to run it
+        // (`terminal-grid/command-menu.tsx`) under the button — the first
+        // time, and on a right-click (`menu`).
+        const pane = idOf(event.pane);
+        const tab = idOf(event.tab);
+        const x = finiteOf(event.x);
+        const y = finiteOf(event.y);
+        if (!pane || !tab || typeof event.index !== "number" || x === null || y === null) return;
+        if (!chromeEditable(pane)) return;
+        const sessionId = snapshotTab(published, pane, tab)?.sessionId;
+        const layout = runtimeLayoutStore.panes[pane];
+        if (!sessionId || !layout) return;
+        const layoutTab = layout.tabs.find((t) => t.id === tab);
+        pressCommand(
+          {
+            target: {
+              sessionId,
+              cellId: pane,
+              projectSlug: layoutTab?.projectSlug ?? layout.projectSlug,
+              worktreeId: layoutTab?.worktreeId ?? layout.worktreeId,
+            },
+            kind: layout.kind as AgentKind,
+            index: event.index,
+            x,
+            y,
+          },
+          event.menu === true,
+        );
+        return;
+      }
       case "tab-rename": {
         const pane = idOf(event.pane);
         const tab = idOf(event.tab);
@@ -3784,13 +3972,37 @@ function runGrid(root: HTMLElement, options: NativeGridOptions): void {
   }
 
   // Anything that adds, removes or restyles DOM may have put an overlay over
-  // the grid (or taken one away).
-  const mutations = new MutationObserver(() => requestScan());
+  // the grid (or taken one away). An overlay that starts closing is scanned
+  // at once: the grid fades its terminals back in on the overlay's own clock,
+  // which has already started.
+  const mutations = new MutationObserver((records) => {
+    const closing = records.some(
+      (record) =>
+        record.type === "attributes" &&
+        record.target instanceof Element &&
+        record.target.matches(CLOSING_OVERLAY),
+    );
+    if (!closing) {
+      requestScan();
+      return;
+    }
+    if (scanTimer !== null) clearTimeout(scanTimer);
+    scan();
+  });
   mutations.observe(document.body, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["class", "style", "hidden", "open", "aria-hidden", "data-expanded"],
+    attributeFilter: [
+      "class",
+      "style",
+      "hidden",
+      "open",
+      "aria-hidden",
+      "data-expanded",
+      "data-closed",
+      "data-removed",
+    ],
   });
   // Heartbeat for changes no observer sees (pure `:hover` styling).
   const heartbeat = setInterval(requestScan, SCAN_IDLE_INTERVAL_MS);

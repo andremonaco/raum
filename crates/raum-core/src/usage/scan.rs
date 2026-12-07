@@ -222,6 +222,83 @@ struct CachedFile {
     data: FileData,
 }
 
+/// A file with bytes left to read: its new size and mtime, and its state.
+struct FileRead {
+    path: PathBuf,
+    len: u64,
+    mtime: SystemTime,
+    entry: CachedFile,
+}
+
+impl FileRead {
+    fn pending(&self) -> u64 {
+        self.len.saturating_sub(self.entry.offset)
+    }
+
+    fn run(&mut self, horizon_ms: i64) {
+        let entry = &mut self.entry;
+        match read_jsonl_from(&self.path, entry.offset, &mut entry.parser, &mut entry.data) {
+            Ok(offset) => entry.offset = offset,
+            Err(e) => {
+                tracing::debug!(path = %self.path.display(), error = %e, "usage: read failed");
+            }
+        }
+        entry.len = self.len;
+        entry.mtime = self.mtime;
+        entry.data.events.retain(|u| u.timestamp_ms >= horizon_ms);
+    }
+}
+
+/// Below this many bytes to read, threads cost more than they save: the
+/// passes after the first only read what was appended since the last one.
+const PARALLEL_READ_MIN_BYTES: u64 = 8 * 1024 * 1024;
+/// Most threads one read uses, so a first scan does not take every core.
+const MAX_READ_THREADS: usize = 8;
+
+/// Read every file in `work`. A read of `parallel_from` bytes or more (the
+/// first pass reads a week of transcripts, gigabytes) is spread over
+/// threads, one file at a time each, largest first; files are independent,
+/// so the result is the same.
+fn read_files(mut work: Vec<FileRead>, horizon_ms: i64, parallel_from: u64) -> Vec<FileRead> {
+    let total: u64 = work.iter().map(FileRead::pending).sum();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_READ_THREADS)
+        .min(work.len());
+    if threads <= 1 || total < parallel_from {
+        for read in &mut work {
+            read.run(horizon_ms);
+        }
+        return work;
+    }
+    work.sort_unstable_by_key(|r| std::cmp::Reverse(r.pending()));
+    let queue = std::sync::Mutex::new(work.into_iter());
+    let next = || {
+        queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next()
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while let Some(mut read) = next() {
+                        read.run(horizon_ms);
+                        done.push(read);
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
+}
+
 /// Incrementally-read set of JSONL files of one harness.
 #[derive(Debug)]
 struct JsonlSet {
@@ -239,8 +316,9 @@ impl JsonlSet {
 
     fn refresh(&mut self, candidates: Vec<(PathBuf, u64, SystemTime)>, horizon_ms: i64) {
         let mut next: HashMap<PathBuf, CachedFile> = HashMap::with_capacity(candidates.len());
+        let mut work: Vec<FileRead> = Vec::new();
         for (path, len, mtime) in candidates {
-            let mut entry = match self.files.remove(&path) {
+            let entry = match self.files.remove(&path) {
                 Some(mut cached) if cached.len == len && cached.mtime == mtime => {
                     // Unchanged, but the horizon moved on.
                     cached.data.events.retain(|u| u.timestamp_ms >= horizon_ms);
@@ -259,16 +337,15 @@ impl JsonlSet {
                     },
                 },
             };
-            match read_jsonl_from(&path, entry.offset, &mut entry.parser, &mut entry.data) {
-                Ok(offset) => entry.offset = offset,
-                Err(e) => {
-                    tracing::debug!(path = %path.display(), error = %e, "usage: read failed");
-                }
-            }
-            entry.len = len;
-            entry.mtime = mtime;
-            entry.data.events.retain(|u| u.timestamp_ms >= horizon_ms);
-            next.insert(path, entry);
+            work.push(FileRead {
+                path,
+                len,
+                mtime,
+                entry,
+            });
+        }
+        for read in read_files(work, horizon_ms, PARALLEL_READ_MIN_BYTES) {
+            next.insert(read.path, read.entry);
         }
         self.files = next;
     }
@@ -741,6 +818,70 @@ mod tests {
         assert_eq!(total(&scanner, AgentKind::ClaudeCode), 40);
         scanner.refresh(&[AgentKind::ClaudeCode], 0);
         assert_eq!(total(&scanner, AgentKind::ClaudeCode), 40);
+    }
+
+    #[test]
+    fn a_threaded_read_matches_a_sequential_one() {
+        let (_home, dir) = claude_home();
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            let path = dir.join(format!("s{i}.jsonl"));
+            let mut body = String::new();
+            for n in 0..=i {
+                body.push_str(&LINE_A.replace("\"m1\"", &format!("\"m{n}\"")));
+                body.push('\n');
+            }
+            if i == 5 {
+                body.push_str(&LINE_B[..40]); // a torn trailing write
+            }
+            std::fs::write(&path, body).unwrap();
+            paths.push(path);
+        }
+        let work = || {
+            paths
+                .iter()
+                .map(|path| {
+                    let meta = std::fs::metadata(path).unwrap();
+                    FileRead {
+                        path: path.clone(),
+                        len: meta.len(),
+                        mtime: meta.modified().unwrap(),
+                        entry: CachedFile {
+                            len: 0,
+                            mtime: SystemTime::UNIX_EPOCH,
+                            offset: 0,
+                            parser: LineParser::for_kind(AgentKind::ClaudeCode),
+                            data: FileData::default(),
+                        },
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let summary = |reads: Vec<FileRead>| {
+            let mut out: Vec<_> = reads
+                .into_iter()
+                .map(|r| {
+                    let tokens: u64 = r.entry.data.events.iter().map(Usage::total_tokens).sum();
+                    (
+                        r.path,
+                        r.entry.offset,
+                        r.entry.len,
+                        r.entry.data.calls,
+                        tokens,
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let sequential = summary(read_files(work(), 0, u64::MAX));
+        let threaded = summary(read_files(work(), 0, 0));
+        assert_eq!(sequential.len(), 12);
+        assert_eq!(sequential, threaded);
+        // The torn line stays unread; every whole line is counted once.
+        let torn = &threaded.iter().find(|r| r.0.ends_with("s5.jsonl")).unwrap();
+        assert!(torn.1 < torn.2);
+        assert_eq!(threaded.iter().map(|r| r.3).sum::<u64>(), 78);
     }
 
     #[test]

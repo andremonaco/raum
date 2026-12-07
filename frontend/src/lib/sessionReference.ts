@@ -11,6 +11,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "solid-sonner";
+import type { NativeTerminalAction } from "./nativeGrid";
 
 /**
  * Write text that is still being fetched.
@@ -31,6 +32,9 @@ export async function writePendingText(text: Promise<string>): Promise<void> {
   await navigator.clipboard.writeText(await text);
 }
 
+/** The grid action that confirms a copy on the pane's link button. */
+const REFERENCE_COPIED: NativeTerminalAction = "reference-copied";
+
 /**
  * Copy the reference for the session in pane `sessionId`. Resolves `true` when
  * the clipboard was written. Failures are reported to the user here — the
@@ -38,7 +42,11 @@ export async function writePendingText(text: Promise<string>): Promise<void> {
  * has no harness id to reference.
  *
  * The backend writes the clipboard (`session_reference_copy`), so this works
- * from a click the webview never saw (the native grid's header button).
+ * from a click the webview never saw (the native grid's header button). A
+ * successful copy shows no toast: a tip ("Session link", clipboard icon)
+ * flashes under the pane's link button instead (`native_grid_perform`,
+ * `reference-copied`; called here rather than through `nativeGridPerform` so
+ * this module does not load the grid).
  */
 export async function copySessionReference(sessionId: string | null | undefined): Promise<boolean> {
   if (!sessionId) {
@@ -55,8 +63,6 @@ export async function copySessionReference(sessionId: string | null | undefined)
     });
     return false;
   }
-  toast.success("Session reference copied", {
-    description: "Paste it into another agent so it can read or message this session.",
-  });
+  void invoke("native_grid_perform", { sessionId, action: REFERENCE_COPIED }).catch(() => {});
   return true;
 }

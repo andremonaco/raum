@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use raum_tmux::manager::{PaneModes, PaneSeed};
 use raum_tmux::{TmuxManager, attach_via_control};
 
 fn tmux_available() -> bool {
@@ -63,6 +64,96 @@ fn ticks(bytes: &[u8]) -> Vec<u64> {
         }
     }
     out
+}
+
+/// The lines on both sides of a cut, joined as the terminal joins them: the
+/// capture's rows, then `after` (the stream after the mark) up to its last
+/// line break, without CRs, from the first `tick` line on. tmux cuts
+/// wherever its last read of the pane ended, and that is often inside a line
+/// (`tick` | `104675`, `tick1006` | `76`): a program printing faster than
+/// tmux reads blocks mid-write on a full pty. The capture's last row, where
+/// the cursor is, then holds only the start of a line whose rest opens the
+/// stream, so neither side can be read on its own.
+fn lines_across_the_cut(seed: &PaneSeed, after: &[u8]) -> Vec<String> {
+    assert_eq!(
+        seed.modes.cursor_y + 1,
+        seed.modes.height,
+        "the output scrolls: the cursor is on the capture's last row"
+    );
+    let rows = seed.content.strip_suffix(b"\n").unwrap_or(&seed.content);
+    let whole = after.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&[rows, &after[..whole]].concat())
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .skip_while(|line| !line.starts_with("tick"))
+        .collect()
+}
+
+/// Whether `lines` are `tick<N>`, `tick<N+1>`, … byte for byte, from the
+/// first one's N: an exact cut reads so, and a line lost or sent twice at
+/// the seam, or a split line's start sent again, does not. The error names
+/// the first line out of place.
+fn consecutive(lines: &[String]) -> Result<(), String> {
+    let first: u64 = lines
+        .first()
+        .and_then(|line| line.strip_prefix("tick")?.parse().ok())
+        .ok_or_else(|| format!("no tick to start from: {:?}", lines.first()))?;
+    for (n, line) in (first..).zip(lines) {
+        let want = format!("tick{n}");
+        if *line != want {
+            return Err(format!("{line:?} where {want:?} belongs"));
+        }
+    }
+    Ok(())
+}
+
+/// The bytes on either side of a cut, for a failure message.
+fn around_the_cut(seed: &PaneSeed, after: &[u8]) -> String {
+    let rows = seed.content.strip_suffix(b"\n").unwrap_or(&seed.content);
+    format!(
+        "the capture ends {:?}, the stream after it starts {:?}",
+        String::from_utf8_lossy(&rows[rows.len().saturating_sub(32)..]),
+        String::from_utf8_lossy(&after[..after.len().min(32)])
+    )
+}
+
+/// The seam check on cuts made by hand, on a 3-row screen with the cursor
+/// on its last row: cuts between two lines, inside the word, inside the
+/// number, before the CR and between CR and LF each read as the lines they
+/// split. A line lost or sent twice at the seam, a split line's start sent
+/// again, or a line break sent twice does not.
+#[test]
+fn reading_across_a_cut_joins_a_split_line_and_catches_an_inexact_cut() {
+    let read = |rows: &str, after: &str| {
+        let seed = PaneSeed {
+            modes: PaneModes {
+                cursor_y: 2,
+                height: 3,
+                ..PaneModes::default()
+            },
+            content: rows.as_bytes().to_vec(),
+            ..PaneSeed::default()
+        };
+        consecutive(&lines_across_the_cut(&seed, after.as_bytes()))
+    };
+    // A capture's rows end in LF, the stream's lines in CRLF.
+    for (rows, after) in [
+        ("tick7\ntick8\n\n", "tick9\r\ntick10\r\n"),
+        ("tick7\ntick8\nt\n", "ick9\r\ntick10\r\n"),
+        ("tick8\ntick9\ntick1\n", "0\r\ntick11\r\n"),
+        ("tick7\ntick8\ntick9\n", "\r\ntick10\r\n"),
+        ("tick7\ntick8\ntick9\n", "\ntick10\r\ntick1"),
+    ] {
+        assert_eq!(read(rows, after), Ok(()), "{rows:?} | {after:?}");
+    }
+    for (rows, after) in [
+        ("tick7\ntick8\n\n", "tick10\r\ntick11\r\n"),
+        ("tick7\ntick8\n\n", "tick8\r\ntick9\r\n"),
+        ("tick7\ntick8\nti\n", "tick9\r\ntick10\r\n"),
+        ("tick7\ntick8\ntick9\n", "\r\n\r\ntick10\r\n"),
+    ] {
+        assert!(read(rows, after).is_err(), "{rows:?} | {after:?}");
+    }
 }
 
 fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -134,21 +225,17 @@ fn a_paused_capture_cuts_the_bridge_stream_exactly() {
             .expect("capture_seed");
         assert!(!seed.modes.alternate_on);
         assert_eq!((seed.modes.width, seed.modes.height), (60, 12));
-        let captured_last = *ticks(&seed.content).last().expect("capture holds ticks");
 
         wait_until("output after the cut", Duration::from_secs(5), || {
             ticks(&received.lock().expect("buf")[mark..]).len() > 5
         });
-        let after = ticks(&received.lock().expect("buf")[mark..]);
-        assert_eq!(
-            after[0],
-            captured_last + 1,
-            "round {round}: the stream must resume right after the capture's last line \
-             (captured up to {captured_last}, stream resumed at {after:?})"
-        );
+        let after = received.lock().expect("buf")[mark..].to_vec();
+        let across = consecutive(&lines_across_the_cut(&seed, &after));
         assert!(
-            after.windows(2).all(|w| w[1] == w[0] + 1),
-            "round {round}: no gaps after the cut: {after:?}"
+            across.is_ok(),
+            "round {round}: the stream must resume exactly where the capture ends, \
+             with no gaps after: {across:?}; {}",
+            around_the_cut(&seed, &after)
         );
     }
 
@@ -455,7 +542,8 @@ fn capture_pane_text_tail_bounds_the_history_and_keeps_row_numbers() {
 /// every byte tmux sent before its `%pause` has been delivered; the mark
 /// taken then is exact. A producer printing as fast as it can (no gaps a
 /// quiet wait could rely on) is cut several times; each time the stream
-/// resumes exactly after the capture's last line.
+/// resumes exactly where the capture ends, often inside a line
+/// ([`lines_across_the_cut`]).
 #[test]
 fn the_pause_fence_marks_the_end_of_what_was_sent() {
     if !tmux_available() {
@@ -504,17 +592,16 @@ fn the_pause_fence_marks_the_end_of_what_was_sent() {
         let seed = mgr
             .capture_seed(&target.pane_id, 1_000, &target.control_clients)
             .expect("capture_seed");
-        let captured_last = *ticks(&seed.content).last().expect("capture holds ticks");
         wait_until("output after the cut", Duration::from_secs(5), || {
             ticks(&received.lock().expect("buf")[mark..]).len() > 5
         });
-        let after = ticks(&received.lock().expect("buf")[mark..]);
-        assert_eq!(
-            after[0],
-            captured_last + 1,
-            "round {round}: the stream must resume right after the capture's last line \
-             (captured up to {captured_last}, stream resumed at {:?})",
-            &after[..after.len().min(5)]
+        let after = received.lock().expect("buf")[mark..].to_vec();
+        let across = consecutive(&lines_across_the_cut(&seed, &after));
+        assert!(
+            across.is_ok(),
+            "round {round}: the stream must resume exactly where the capture ends: \
+             {across:?}; {}",
+            around_the_cut(&seed, &after)
         );
     }
     drop(bridge);
@@ -522,8 +609,9 @@ fn the_pause_fence_marks_the_end_of_what_was_sent() {
 
 /// One cut of [`a_seed_carries_the_escape_sequence_the_cut_split`]: the
 /// program has written `before` and the first half of a sequence
-/// (`pending`) and goes on when `file` exists, with its rest and then
-/// `after`; `whole` is what the terminal must receive.
+/// (`pending`; none when the cut falls inside a word) and goes on when
+/// `file` exists, with its rest and then `after`; `whole` is what the
+/// terminal must receive.
 struct Round<'a> {
     before: &'a [u8],
     pending: &'a [u8],
@@ -532,11 +620,13 @@ struct Round<'a> {
     whole: &'a [u8],
 }
 
-/// The seam after a seed is exact also inside an escape sequence: the
-/// program writes the first half of a CSI (then of an OSC) and waits; the
-/// seed's cut carries that half as `pending` (`capture-pane -P`), and the
-/// stream after the cut is its rest. Written behind the seed, the two are
-/// the whole sequence, once, with no stray printable bytes in front.
+/// The seam after a seed is exact also inside a word or an escape
+/// sequence: the program writes the first half of a word, then of a CSI,
+/// then of an OSC, and waits each time. The seed's cut carries a word's
+/// half on its last row and a sequence's half as `pending` (`capture-pane
+/// -P`); the stream after the cut is the rest. Written behind the seed, the
+/// two are the whole word or sequence, once, with no stray printable bytes
+/// in front.
 #[test]
 fn a_seed_carries_the_escape_sequence_the_cut_split() {
     if !tmux_available() {
@@ -548,16 +638,17 @@ fn a_seed_carries_the_escape_sequence_the_cut_split() {
     let session = "seed-pending";
     let dir = std::env::temp_dir().join(unique_socket());
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let (go_on, go_on_again) = (dir.join("one"), dir.join("two"));
+    let go_on = [dir.join("one"), dir.join("two"), dir.join("three")];
     let wait = |file: &PathBuf| format!("while [ ! -e {} ]; do sleep 0.02; done", file.display());
     session_running(
         mgr,
         session,
         &format!(
-            "sh -c 'printf \"go\\033[3\"; {}; printf \"1mred\\033]0;tit\"; {}; \
+            "sh -c 'printf go; {}; printf \"od\\033[3\"; {}; printf \"1mred\\033]0;tit\"; {}; \
              printf \"le\\007after\"; sleep 30'",
-            wait(&go_on),
-            wait(&go_on_again)
+            wait(&go_on[0]),
+            wait(&go_on[1]),
+            wait(&go_on[2])
         ),
         (60, 12),
     );
@@ -577,17 +668,27 @@ fn a_seed_carries_the_escape_sequence_the_cut_split() {
     let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
 
     let rounds = [
+        // The word first: tmux gives up a sequence left unfinished for 5 s
+        // but `-P` goes on reporting it, so on a machine slow enough a cut
+        // after one would carry it.
         Round {
             before: b"go",
+            pending: b"",
+            file: &go_on[0],
+            after: b"od",
+            whole: b"od\x1b[3",
+        },
+        Round {
+            before: b"od",
             pending: b"\x1b[3",
-            file: &go_on,
+            file: &go_on[1],
             after: b"red",
             whole: b"\x1b[31mred\x1b]0;tit",
         },
         Round {
             before: b"red",
             pending: b"\x1b]0;tit",
-            file: &go_on_again,
+            file: &go_on[2],
             after: b"after",
             whole: b"\x1b]0;title\x07after",
         },

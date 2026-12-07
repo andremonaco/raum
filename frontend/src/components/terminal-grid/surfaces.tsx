@@ -253,7 +253,6 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
           initialPrompt={props.surface.initialPrompt}
           promptAuthor={props.surface.promptAuthor}
           modelOverride={props.surface.modelOverride}
-          initialRun={props.surface.initialRun}
           onSpawnError={(error) =>
             consumeRunSpawnFailure(props.surface.cellId, props.surface.tabId, error)
           }
@@ -266,7 +265,7 @@ export const TerminalSurfaceHost: Component<{ surface: TerminalSurfaceDescriptor
               // pending fields so re-spawn paths don't re-link.
               consumeReviewSpawn(props.surface.cellId, props.surface.tabId, sessionId);
               // Run suggested commands: a shell opened to run an agent's
-              // commands becomes that agent's runner.
+              // command types it once its shell is up.
               consumeRunSpawn(props.surface.cellId, props.surface.tabId, sessionId);
             }
           }}

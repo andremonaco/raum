@@ -55,7 +55,6 @@ fn verb(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "investigate",
         Capability::Fix => "start fixes",
-        Capability::Push => "push fixes",
         Capability::Observe => "run health checks",
     }
 }

@@ -35,7 +35,7 @@ mod suggest;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use command_run::{CommandRuns, ShellRunRequest};
+pub(crate) use command_run::PaneWrites;
 pub use diagnostics::harness_selftest;
 pub use helpers::{cleanup_harness_session, resolve_project_dir};
 pub use models::{ModelsCache, list_harness_models};
@@ -50,8 +50,7 @@ pub use screen::spawn_screen_watch;
 pub use silence::spawn_silence_tick;
 pub use spawn::spawn_harness_launch_refresh;
 pub use suggest::{
-    SuggestedCommandsStore, agent_run_suggested, agent_send_shell_output, agent_suggested_commands,
-    terminal_commands_finished, terminal_run_in_shell,
+    SuggestedCommandsStore, agent_run_suggested, agent_suggested_commands, terminal_run_command,
 };
 
 // `#[tauri::command]` expands to a sibling `__cmd__<name>` module next to
@@ -75,11 +74,9 @@ pub use query::{
 };
 #[doc(hidden)]
 pub use suggest::{
-    __cmd__agent_run_suggested, __cmd__agent_send_shell_output, __cmd__agent_suggested_commands,
-    __cmd__terminal_commands_finished, __cmd__terminal_run_in_shell,
+    __cmd__agent_run_suggested, __cmd__agent_suggested_commands, __cmd__terminal_run_command,
 };
 pub use suggest::{
-    __tauri_command_name_agent_run_suggested, __tauri_command_name_agent_send_shell_output,
-    __tauri_command_name_agent_suggested_commands, __tauri_command_name_terminal_commands_finished,
-    __tauri_command_name_terminal_run_in_shell,
+    __tauri_command_name_agent_run_suggested, __tauri_command_name_agent_suggested_commands,
+    __tauri_command_name_terminal_run_command,
 };

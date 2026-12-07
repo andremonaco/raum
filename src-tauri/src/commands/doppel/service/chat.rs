@@ -392,7 +392,6 @@ fn own_autonomy(store: &ConfigStore, slug: &str, capability: Capability) -> Opti
     match capability {
         Capability::Research => overlay.research,
         Capability::Fix => overlay.fix,
-        Capability::Push => overlay.push,
         Capability::Observe => overlay.observe,
     }
 }
@@ -995,9 +994,11 @@ impl DoppelService {
             harness: Some(prep.harness),
             model: prep.model.clone(),
             cost_usd: out.usage.cost_usd,
-            estimated_cost_usd: out
-                .usage
-                .estimate(&prep.model, &env.with_state(super::run_prices)),
+            estimated_cost_usd: out.usage.estimate(
+                prep.harness,
+                &prep.model,
+                &env.with_state(super::run_prices),
+            ),
             input_tokens: out.usage.input_tokens + out.usage.cached_tokens,
             output_tokens: out.usage.output_tokens,
             duration_ms: out.ms,
@@ -1473,9 +1474,11 @@ impl DoppelService {
                     harness: Some(prep.harness),
                     model: prep.model.clone(),
                     cost_usd: out.usage.cost_usd,
-                    estimated_cost_usd: out
-                        .usage
-                        .estimate(&prep.model, &env.with_state(super::run_prices)),
+                    estimated_cost_usd: out.usage.estimate(
+                        prep.harness,
+                        &prep.model,
+                        &env.with_state(super::run_prices),
+                    ),
                     input_tokens: out.usage.input_tokens + out.usage.cached_tokens,
                     output_tokens: out.usage.output_tokens,
                     duration_ms: out.ms,

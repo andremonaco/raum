@@ -213,12 +213,14 @@ textarea,
    * override below).
    */
   --app-canvas: color-mix(in oklab, var(--background) 68%, #000);
-  /* Pane elevation. The focused pane lifts a little further off the canvas;
-     that lift (plus the dimmed neighbours) is the whole focus cue. */
+  /* Panes lie flat on the canvas: a hairline edge, no shadow at rest or in
+     focus (a shadow read as an emboss). The focused pane's edge is stronger
+     and its neighbours dim; that is the whole focus cue. Only a pane in
+     flight lifts (`--pane-shadow-lift`). */
   --pane-border: color-mix(in oklab, var(--foreground) 11%, transparent);
   --pane-border-focus: color-mix(in oklab, var(--foreground) 24%, transparent);
-  --pane-shadow: 0 1px 2px rgb(0 0 0 / 0.5), 0 6px 14px -8px rgb(0 0 0 / 0.6);
-  --pane-shadow-focus: 0 2px 4px rgb(0 0 0 / 0.5), 0 12px 24px -10px rgb(0 0 0 / 0.75);
+  --pane-shadow: none;
+  --pane-shadow-focus: none;
   color-scheme: dark;
 }
 
@@ -226,8 +228,6 @@ textarea,
   --app-canvas: color-mix(in oklab, var(--background) 93%, #000);
   --pane-border: color-mix(in oklab, var(--foreground) 12%, transparent);
   --pane-border-focus: color-mix(in oklab, var(--foreground) 22%, transparent);
-  --pane-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 4px 12px -6px rgb(0 0 0 / 0.12);
-  --pane-shadow-focus: 0 1px 3px rgb(0 0 0 / 0.1), 0 12px 26px -10px rgb(0 0 0 / 0.22);
 }
 
 /*
@@ -303,7 +303,7 @@ body,
  */
 
 :root {
-  --pane-gap: 10px;
+  --pane-gap: 6px;
   --pane-radius: 12px;
   /* Pane motion. ONE curve for everything that moves a pane: it leaves fast
      and spends most of its time settling, with no overshoot, so a pane reads
@@ -341,6 +341,11 @@ body,
   --pane-elevation-ease: ease;
   --pane-dim-fade: 180ms;
   --pane-controls-fade: 150ms;
+  /* A web overlay over the terminals (a menu, the doppel chat, a toast)
+     opening or closing: the floating panels' `animate-in` / `animate-out`
+     (tw-animate's 150ms). The native grid fades its terminals out of the
+     overlay's cut-out, and back in, on this clock and `--pane-fade-ease`. */
+  --overlay-fade: 150ms;
   /* A pane in flight (maximize/restore) lifts further off the canvas. */
   --pane-shadow-lift: 0 4px 10px rgb(0 0 0 / 0.4), 0 28px 56px -18px rgb(0 0 0 / 0.7);
   /* While some pane is focused, every other pane's header and body recede to
@@ -350,10 +355,12 @@ body,
   --pane-body-dim-opacity: 0.6;
   --pane-controls-opacity: 0.45;
   /* Pane metrics: the frame's edge, the header strip inside it, the body's
-     inset from the edge (left, right, bottom) and the tab label size. */
+     inset from the edge (left, right, bottom) and the tab label size. The
+     body meets the edge: the native frame paints nothing between them, so
+     any inset showed the canvas as a groove inside every pane. */
   --pane-border-width: 1px;
   --pane-header-height: 32px;
-  --pane-body-inset: 1px;
+  --pane-body-inset: 0px;
   --pane-tab-font-size: 11px;
   /* A review-linked pane's header, at rest and while a linked pane is
      hovered: opaque mixes (the header paints the pane fill itself). */
@@ -737,8 +744,14 @@ body,
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  border-bottom-right-radius: var(--pane-radius);
-  border-bottom-left-radius: var(--pane-radius);
+  /* Concentric with the frame's inner edge, so no canvas shows at the
+     corners. */
+  border-bottom-right-radius: calc(
+    var(--pane-radius) - var(--pane-border-width) - var(--pane-body-inset)
+  );
+  border-bottom-left-radius: calc(
+    var(--pane-radius) - var(--pane-border-width) - var(--pane-body-inset)
+  );
 }
 
 /* The overlay frames paint nothing and take no pointer events; only the
@@ -762,6 +775,20 @@ body,
 }
 .terminal-surface-body[data-native-term] .terminal-pane-shell {
   background-color: transparent;
+}
+
+/* A floating panel that opens over the terminals moves by opacity only. The
+   native grid fades its terminals out of the panel's cut-out as the panel
+   fades in, and back in as it fades out (`--overlay-fade`); a panel that also
+   scaled or slid would outrun its cut-out between two overlay scans and show
+   the canvas at its edges. Overrides tw-animate's enter/exit transforms. */
+.overlay-fade-only {
+  --tw-enter-scale: 1 !important;
+  --tw-exit-scale: 1 !important;
+  --tw-enter-translate-x: 0 !important;
+  --tw-enter-translate-y: 0 !important;
+  --tw-exit-translate-x: 0 !important;
+  --tw-exit-translate-y: 0 !important;
 }
 
 /* ── Review picker overlay (cross-harness review) ───────────────────── */

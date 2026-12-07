@@ -362,6 +362,15 @@ final class HeaderView: GridBaseView {
     private var showsDot = false
     private var showsReview = false
     private var showsUsage = false
+    /// The tip confirming a copied session reference, and that session.
+    private weak var copiedTip: ChromeTipView?
+    private var copiedSession: String?
+    /// The latest palette (for that tip).
+    private var palette: GridPalette?
+    /// How long the copied tip shows.
+    static var copiedDuration: TimeInterval = 1.5
+    /// The copied tip's text, after a clipboard icon.
+    static let copiedText = "Session link"
     private var scrollOffset: CGFloat = 0
     private var fill: RGBA = .clear
     private var focused = false
@@ -436,11 +445,33 @@ final class HeaderView: GridBaseView {
     /// The hidden-completion dot's tooltip and accessibility label.
     static let completedDotName = "Completed harness in this pane"
 
+    /// `session`'s reference is on the clipboard: a tip flashes under the
+    /// link button, a clipboard icon and "Session link", for
+    /// `copiedDuration`. A copy meanwhile starts it over; the button going
+    /// away or another tab becoming active ends it. Nothing while the button
+    /// is hidden.
+    func showReferenceCopied(session: String) {
+        guard showsReview, let palette else { return }
+        copiedSession = session
+        copiedTip = ChromeTipView.flash(
+            HeaderView.copiedText, icon: .clipboard, for: linkButton, palette: palette,
+            duration: HeaderView.copiedDuration
+        )
+        NSAccessibility.post(
+            element: linkButton, notification: .announcementRequested,
+            userInfo: [
+                .announcement: "Session link copied",
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
     /// A spotlight pane's header (contract 9): its active tab's title alone,
     /// no controls.
     private(set) var readOnly = false
 
     func configure(pane: GridPane, state: HeaderState, palette: GridPalette, font: NSFont) {
+        self.palette = palette
         readOnly = pane.spotlight
         // A spotlight pane shows its active tab alone, as a title that
         // cannot be renamed or closed.
@@ -497,6 +528,12 @@ final class HeaderView: GridBaseView {
         reviewButton.colors = .resolve(palette, danger: false)
         linkButton.isHidden = !showsReview
         linkButton.colors = .resolve(palette, danger: false)
+        // Its name in the grid's own tip on hover, like the readouts beside it.
+        linkButton.tipPalette = palette
+        if let tip = copiedTip, !showsReview || pane.activeTab?.sessionId != copiedSession {
+            tip.dismiss(for: linkButton)
+            copiedTip = nil
+        }
 
         for button in [plusButton, minimizeButton, maximizeButton, closeButton] {
             button.isHidden = readOnly

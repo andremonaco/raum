@@ -121,7 +121,7 @@ mod catch_up {
 }
 
 /// What the quit left owed on fixes (the publisher's own steps are
-/// tested in `publish_tests.rs`, including a cut-off review and push).
+/// tested in `publish_tests.rs`, including a push the quit cut off).
 mod owed_after_a_start {
     use super::*;
     use raum_core::doppel::publish::Destination;
@@ -151,7 +151,7 @@ mod owed_after_a_start {
     fn a_fix_whose_session_rests_or_is_gone_is_published_after_a_start() {
         let ledger = Ledger {
             items: vec![
-                // Finished while raum was closed, or its review was cut off.
+                // Finished while raum was closed.
                 fix("a1", "s-rest"),
                 // Its pane was closed: nothing will end a turn there again.
                 fix("a2", "s-gone"),

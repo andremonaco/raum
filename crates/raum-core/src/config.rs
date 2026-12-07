@@ -51,8 +51,6 @@ pub struct Config {
     pub terminals: TerminalsConfig,
     #[serde(skip_serializing_if = "CommitConfig::is_default")]
     pub commit: CommitConfig,
-    #[serde(skip_serializing_if = "PullRequestsConfig::is_default")]
-    pub pull_requests: PullRequestsConfig,
     /// Read key by key ([`lenient_doppel`]): a hand-edited typo here must not
     /// make the whole `config.toml` unreadable (and quarantined).
     #[serde(
@@ -84,7 +82,6 @@ impl Default for Config {
             projects: ProjectsConfig::default(),
             terminals: TerminalsConfig::default(),
             commit: CommitConfig::default(),
-            pull_requests: PullRequestsConfig::default(),
             doppel: DoppelConfig::default(),
             usage: UsageConfig::default(),
             unknown: BTreeMap::new(),
@@ -122,127 +119,6 @@ impl CommitConfig {
             AgentKind::Codex => self.codex = model,
             AgentKind::OpenCode => self.opencode = model,
             AgentKind::Shell => {}
-        }
-    }
-}
-
-/// `[pull_requests]` — what raum does around a worktree's pull request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PullRequestsConfig {
-    pub review_gate: ReviewGateConfig,
-}
-
-impl PullRequestsConfig {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-pub const DEFAULT_GATE_TIMEOUT_MINUTES: u32 = 30;
-
-/// Commit-status context older raum versions posted the gate's verdict
-/// under. raum posts none any more; the name stays so a status left on a
-/// commit by one of them is not mistaken for the project's own CI.
-pub const REVIEW_GATE_STATUS_CONTEXT: &str = "raum/review-gate";
-
-/// `[pull_requests.review_gate]` — the automatic review every pull request
-/// goes through: before `gh pr create` in a raum pane lets it open, and as a
-/// safety net once it exists, before raum lets it merge. Off by default: it
-/// spawns agent runs, which cost money, so the user opts in once. The run
-/// before the pull request needs no GitHub integration; the net does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReviewGateConfig {
-    pub enabled: bool,
-    /// Unix seconds of the moment the gate was switched on. Pull requests
-    /// opened before it are exempt, so flipping the toggle never starts a
-    /// review for every open PR at once.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled_at_unix: Option<u64>,
-    /// Review again when new commits land on an already reviewed PR.
-    pub rerun_on_push: bool,
-    /// Per-reviewer wall-clock limit.
-    pub timeout_minutes: u32,
-    /// Run in order, one after the other, in the PR's worktree.
-    pub reviewers: Vec<GateReviewer>,
-}
-
-impl Default for ReviewGateConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            enabled_at_unix: None,
-            rerun_on_push: true,
-            timeout_minutes: DEFAULT_GATE_TIMEOUT_MINUTES,
-            reviewers: default_gate_reviewers(),
-        }
-    }
-}
-
-impl ReviewGateConfig {
-    /// The reviewers a run actually executes.
-    pub fn active_reviewers(&self) -> impl Iterator<Item = &GateReviewer> {
-        self.reviewers.iter().filter(|r| r.is_runnable())
-    }
-
-    /// Enabled *and* has something to run. A gate without reviewers gates
-    /// nothing rather than blocking every merge forever.
-    pub fn is_active(&self) -> bool {
-        self.enabled && self.active_reviewers().next().is_some()
-    }
-}
-
-/// What a reviewer is allowed to do with the pull request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GateRole {
-    /// raum's ship routine: review, fix what is wrong, commit and push.
-    Ship,
-    /// Read-only second opinion. The safe default for anything unspecified.
-    #[default]
-    Review,
-}
-
-/// One reviewer of the gate. Deliberately harness-agnostic: a reviewer is a
-/// *role*, and raum supplies the instructions and the headless invocation for
-/// whichever harness runs it.
-///
-/// * `harness` unset means "whatever the user has": the first installed
-///   harness that an earlier reviewer of the same run is not already using,
-///   so two automatic reviewers land on two different harnesses when two are
-///   installed.
-/// * `prompt` empty means raum's built-in instructions for `role`
-///   (`review::gate::SHIP_PROMPT` / `REVIEW_PROMPT`). A custom prompt may be a
-///   slash command or prose and may use `{number}`, `{title}`, `{url}`,
-///   `{branch}` and `{base}`.
-/// * `flags` unset means raum's built-in permissions for that harness and
-///   role (the harness contract's `gate_flags`). A custom string replaces them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GateReviewer {
-    pub id: String,
-    pub label: String,
-    pub role: GateRole,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub harness: Option<AgentKind>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub flags: Option<String>,
-    pub enabled: bool,
-}
-
-impl Default for GateReviewer {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            label: String::new(),
-            role: GateRole::default(),
-            harness: None,
-            prompt: String::new(),
-            flags: None,
-            enabled: true,
         }
     }
 }
@@ -373,19 +249,13 @@ pub struct DoppelConfig {
     pub research: Autonomy,
     /// May an investigation doppel starts on its own search and read the
     /// web? `true` (the default): yes, on every harness; its report then
-    /// counts as outside text (no fix starts from it on its own, its push
-    /// waits for a click). `false`: it reads only the project. One the
+    /// counts as outside text (no fix starts from it on its own). `false`:
+    /// it reads only the project. One the
     /// developer clicks always may. A chat message can switch it off, never
     /// on; a committed `.raum.toml` likewise.
     pub research_web: bool,
     /// May doppel dispatch the stronger agent to change code in a worktree?
     pub fix: Autonomy,
-    /// May raum push a fix's reviewed commit and open its pull request
-    /// without asking? `ask` = one question per fix; `off` = raum never
-    /// pushes doppel's fixes. A fix whose brief came from outside text asks
-    /// even under `auto`. Only the developer's Allow on doppel's offer sets
-    /// `auto` (`doppel::trust`), or their own config.
-    pub push: Autonomy,
     /// May doppel run the read-only probes it proposes against the
     /// project's infrastructure? `ask` = each probe waits for one click.
     pub observe: Autonomy,
@@ -450,7 +320,6 @@ impl Default for DoppelConfig {
             // the developer takes that back (owner's decision, 2026-12-07).
             research_web: true,
             fix: Autonomy::Ask,
-            push: Autonomy::Ask,
             observe: Autonomy::Ask,
             auto_merge_dependabot: DependabotMerge::Off,
             instructions: Vec::new(),
@@ -463,32 +332,6 @@ impl Default for DoppelConfig {
             banners: true,
         }
     }
-}
-
-impl GateReviewer {
-    pub fn is_runnable(&self) -> bool {
-        self.enabled && self.harness != Some(AgentKind::Shell) && !self.id.trim().is_empty()
-    }
-}
-
-/// Out of the box, for any harness: one reviewer ships (reviews, fixes,
-/// pushes), then a second one gives a read-only opinion — on a different
-/// harness when the user has two.
-pub fn default_gate_reviewers() -> Vec<GateReviewer> {
-    vec![
-        GateReviewer {
-            id: "ship".to_string(),
-            label: "Ship".to_string(),
-            role: GateRole::Ship,
-            ..GateReviewer::default()
-        },
-        GateReviewer {
-            id: "second-opinion".to_string(),
-            label: "Second opinion".to_string(),
-            role: GateRole::Review,
-            ..GateReviewer::default()
-        },
-    ]
 }
 
 impl DoppelConfig {
@@ -688,8 +531,6 @@ pub struct DoppelOverlay {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub fix: Option<Autonomy>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub push: Option<Autonomy>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub observe: Option<Autonomy>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub auto_merge_dependabot: Option<DependabotMerge>,
@@ -824,7 +665,6 @@ fn apply_local_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut O
         research,
         research_web,
         fix,
-        push,
         observe,
         auto_merge_dependabot
     );
@@ -898,7 +738,6 @@ fn apply_repo_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut Ov
         research,
         research_web,
         fix,
-        push,
         observe,
         auto_merge_dependabot,
         max_open,
@@ -1026,11 +865,11 @@ fn add_shared(
     }
 }
 
-/// Set one `[doppel]` capability (`research`, `fix`, `push`, `observe`) in
+/// Set one `[doppel]` capability (`research`, `fix`, `observe`) in
 /// the text of a `project.toml`, leaving every other key and comment as it
 /// is. Refuses a file that does not parse rather than rewriting it.
 pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String, String> {
-    if !matches!(key, "research" | "fix" | "push" | "observe") {
+    if !matches!(key, "research" | "fix" | "observe") {
         return Err(format!("`{key}` is not something doppel asks about"));
     }
     let value = match to {
@@ -1922,6 +1761,15 @@ pub struct ActiveLayoutTab {
     pub project_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    /// An agent tab: where a press on a suggested command's run button runs
+    /// it, once the user chose (`agent` or `terminal`). Read by the frontend
+    /// only, which ignores any other value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_route: Option<String>,
+    /// A shell tab opened to run an agent's suggested commands: the agent's
+    /// tab id. Its next command in a terminal is typed here too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_for: Option<String>,
 }
 
 #[cfg(test)]
@@ -1937,76 +1785,6 @@ mod tests {
     #[test]
     fn config_roundtrip_defaults() {
         roundtrip(Config::default());
-    }
-
-    /// The gate spawns paid agent runs, so it must never switch itself on —
-    /// and an untouched gate must not leak a `[pull_requests]` table into
-    /// every user's config.toml.
-    #[test]
-    fn review_gate_is_off_and_invisible_by_default() {
-        let gate = ReviewGateConfig::default();
-        assert!(!gate.enabled);
-        assert!(!gate.is_active());
-        let ids: Vec<&str> = gate.reviewers.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["ship", "second-opinion"]);
-        // Agnostic by default: no harness, prompt or flags are pinned.
-        for reviewer in &gate.reviewers {
-            assert_eq!(reviewer.harness, None);
-            assert!(reviewer.prompt.is_empty() && reviewer.flags.is_none());
-        }
-        assert_eq!(gate.reviewers[0].role, GateRole::Ship);
-        assert_eq!(gate.reviewers[1].role, GateRole::Review);
-        let raw = toml::to_string_pretty(&Config::default()).expect("serialize");
-        assert!(!raw.contains("pull_requests"), "raw was:\n{raw}");
-    }
-
-    #[test]
-    fn review_gate_roundtrips_and_keeps_an_emptied_reviewer_list() {
-        let mut cfg = Config::default();
-        cfg.pull_requests.review_gate.enabled = true;
-        cfg.pull_requests.review_gate.enabled_at_unix = Some(1_800_000_000);
-        roundtrip(cfg.clone());
-
-        // Removing every reviewer is a choice, not a missing key: the
-        // defaults must not grow back on the next load.
-        cfg.pull_requests.review_gate.reviewers.clear();
-        let raw = toml::to_string_pretty(&cfg).expect("serialize");
-        let back: Config = toml::from_str(&raw).expect("deserialize");
-        assert!(back.pull_requests.review_gate.reviewers.is_empty());
-        assert!(!back.pull_requests.review_gate.is_active());
-    }
-
-    /// `publish_status` was retired with the commit status: a config that
-    /// still has it loads with the rest intact, and the next save drops it.
-    #[test]
-    fn a_retired_publish_status_key_is_ignored_and_dropped_on_save() {
-        let raw = "[pull_requests.review_gate]\nenabled = true\npublish_status = true\n\
-                   rerun_on_push = false\ntimeout_minutes = 12\n";
-        let cfg: Config = toml::from_str(raw).expect("an old config still loads");
-        let gate = &cfg.pull_requests.review_gate;
-        assert!(gate.enabled && !gate.rerun_on_push);
-        assert_eq!(gate.timeout_minutes, 12);
-        let saved = toml::to_string_pretty(&cfg).expect("serialize");
-        assert!(!saved.contains("publish_status"), "{saved}");
-        let back: Config = toml::from_str(&saved).expect("deserialize");
-        assert_eq!(back.pull_requests.review_gate, *gate);
-    }
-
-    #[test]
-    fn review_gate_needs_a_runnable_reviewer_to_be_active() {
-        let mut gate = ReviewGateConfig {
-            enabled: true,
-            ..ReviewGateConfig::default()
-        };
-        assert!(gate.is_active());
-        for reviewer in &mut gate.reviewers {
-            reviewer.enabled = false;
-        }
-        assert!(!gate.is_active());
-        gate.reviewers[0].enabled = true;
-        assert!(gate.is_active());
-        gate.reviewers[0].harness = Some(AgentKind::Shell);
-        assert!(!gate.is_active());
     }
 
     /// The macOS TCC disclaim is opt-in and must stay that way: with it off,
@@ -2386,19 +2164,11 @@ mod tests {
         let cfg = effective_doppel_config(&global, Some(&local), Some(&lower));
         assert_eq!(cfg.research, Autonomy::Ask);
         assert_eq!(cfg.fix, Autonomy::Off);
-        // Pushing doppel's fixes: a committed file may only lower it too.
-        let granted = overlay("[doppel]\npush = \"auto\"\n");
-        let raise = overlay("[doppel]\npush = \"auto\"\n");
-        let (cfg, report) = resolve_doppel_config(&global, None, Some(&raise));
-        assert_eq!(cfg.push, Autonomy::Ask, "cannot raise push");
-        assert!(report.ignored.iter().any(|k| k == "push"));
-        let off = overlay("[doppel]\npush = \"off\"\n");
-        let cfg = effective_doppel_config(&global, Some(&granted), Some(&off));
-        assert_eq!(cfg.push, Autonomy::Off);
-        assert_eq!(
-            effective_doppel_config(&global, Some(&granted), None).push,
-            Autonomy::Auto
-        );
+        // Pushing a fix is no setting: a `push` key from an older file is
+        // read as nothing and lets raum push nothing on its own.
+        let push = overlay("[doppel]\npush = \"auto\"\n");
+        let (cfg, _) = resolve_doppel_config(&global, Some(&push), Some(&push));
+        assert_eq!(cfg, effective_doppel_config(&global, None, None));
         // Switching off and pausing are allowed; switching on is not.
         let off = overlay("[doppel]\nenabled = false\npaused = true\nheartbeat_minutes = 0\n");
         let cfg = effective_doppel_config(&global, None, Some(&off));
@@ -2700,6 +2470,8 @@ mod tests {
                             label: Some("Main agent".into()),
                             project_slug: Some("acme".into()),
                             worktree_id: Some("/path/to/wt".into()),
+                            command_route: Some("terminal".into()),
+                            runs_for: None,
                         },
                         ActiveLayoutTab {
                             id: "tab-2".into(),
@@ -2707,6 +2479,8 @@ mod tests {
                             label: None,
                             project_slug: None,
                             worktree_id: None,
+                            command_route: None,
+                            runs_for: Some("tab-1".into()),
                         },
                     ],
                     minimized: false,
@@ -2728,6 +2502,8 @@ mod tests {
                         label: None,
                         project_slug: None,
                         worktree_id: None,
+                        command_route: None,
+                        runs_for: None,
                     }],
                     minimized: true,
                 },

@@ -33,9 +33,9 @@ src-tauri/
     lib.rs         # Tauri setup + command registration
     state.rs       # AppHandleState (ConfigStore, adapters, …)
     native_term.rs # loads libRaumTerm.dylib and drives the native grid
-    commands/      # Tauri IPC handlers: agent, config, files, github (PRs + review
-                   #   gate), hotkeys, notifications, project, review, search,
-                   #   terminal, updater, worktree, …
+    commands/      # Tauri IPC handlers: agent, config, files, github, hotkeys,
+                   #   notifications, project, review, search, terminal,
+                   #   updater, worktree, …
 frontend/
   src/
     app.tsx        # root component, rehydrates runtime layout from TOML on launch
@@ -92,52 +92,6 @@ task hooks:install  # wire prek pre-commit + pre-push git hooks
 task hooks          # run all prek hooks against every file (dry-run equivalent)
 ```
 
-## Pull request workflow: the review gate
-
-Every pull request in this repo goes through raum's **review gate** before it
-opens. It is one step, the same for every agent, and it runs by itself — do
-not start it, replace it, or work around it.
-
-1. Open pull requests with `gh pr create` (in a raum terminal `gh` is raum's
-   wrapper), not as a draft, and not through the web UI or a raw API call.
-2. If the commit checked out has not been reviewed yet, `gh pr create` opens
-   nothing: it starts the review and exits non-zero. raum runs the configured
-   reviewers in the background, in your worktree: by default one that ships
-   (reviews, fixes, commits; pushes only a branch that already has an
-   upstream) and a read-only second opinion, on whichever agent harnesses are
-   installed. Their own commits count as reviewed — `git status` / `git pull`
-   before you keep working on the branch.
-3. `raum gate status --wait` blocks until the gate has finished. Exit `0`:
-   nothing blocks — run the same `gh pr create` again. Exit `1`: it failed —
-   the command prints each reviewer's log file; read the findings, fix them,
-   commit, and run `gh pr create` again (it reviews the new commit). Exit
-   `3`: still running, or the commit checked out has not been reviewed yet.
-   Exit `2`: raum's config could not be read — tell the user, do not merge.
-4. Once the pull request is open, pushes are reviewed again; a pull request
-   opened some other way is reviewed once raum sees it. **Never merge while
-   `raum gate status` exits non-zero.** Only the user can skip the gate
-   (GitHub tab in raum).
-
-If `RAUM_REVIEW_GATE=1` is in your environment you *are* a gate reviewer:
-review the branch, do not open a pull request, and end with the
-`RAUM_GATE: PASS` / `RAUM_GATE: FAIL` line you were asked for.
-
-Reviewers and behaviour are configured in **Settings → Pull requests**
-(`[pull_requests.review_gate]` in `config.toml`). The review before the pull
-request needs no GitHub integration; the after-PR safety net does. See
-`docs/github-integration.md`, "Review gate". Code: `src-tauri/src/gh_wrapper/`
-(the `gh` wrapper: which calls open a pull request, fail-open, the zsh
-startup files that keep it first on `PATH`), `src-tauri/src/commands/github/
-review_gate.rs` (service), `crates/raum-core/src/review/gate.rs` (the
-ship/review instructions, verdict parsing), `crates/raum-core/src/doppel/
-harness/` (per-harness headless invocation and permissions: `gate_command`
-and `gate_flags` on the harness contract doppel also runs on).
-
-The gate is harness-agnostic and must stay so: reviewers are roles, raum owns
-their instructions and passes them as the prompt. Never make it depend on a
-slash command or skill only one harness has, and never match on `AgentKind` in
-the gate; a new harness is one more `HeadlessHarness` impl.
-
 ## Target directory layout (why this matters)
 
 Every Tauri workspace has a target-dir-sharing problem: `cargo tauri dev`,
@@ -188,8 +142,8 @@ Install hooks once with `task hooks:install` so the chain runs automatically on 
 1. **Config & Projects** (`raum-core`) — `ConfigStore` writes TOML synchronously with atomic file swaps; only display-only `sessions.toml` updates are coalesced (500 ms). Projects have worktrees defined in the TOML; config is reloaded by the file-watcher.
 2. **Terminals** (`raum-tmux`) — `TmuxManager` owns the tmux socket. Each pane is a named tmux session. Pane I/O streams through a control-mode tmux client (`tmux -C attach`): tmux delivers the raw pane bytes losslessly (no redraw-compression) and Ghostty, in the native grid, parses them. `StreamCoalescer` batches output (flushes on a 4 ms quiet gap, capped at 16 ms max-hold, or 128 KB flush) before handing it to the native grid (`native_term.rs`) for the sessions a snapshot routes to it; the output of a parked pane is dropped (tmux keeps it). No session output reaches the webview.
 3. **Hook injection** (`raum-hooks`) — `HookScriptWriter` injects `<raum-managed>…</raum-managed>` JSON blocks into harness config files (Claude Code `settings.json`, Codex config, etc.) so hooks survive edits outside raum.
-4. **Worktree hydration** (`raum-hydration`) — makes new git worktrees runnable: by default every gitignored path of the project root (dependencies, build output, env files) is cloned copy-on-write into the worktree (`plan.rs` builds the list, `hydrate.rs` applies it with one `clonefile` call per path); a project can adjust single paths or switch to manual copy/symlink lists. For what a clone cannot carry over (Python virtualenvs) an agent writes a `postCreate` script that raum activates and runs in the worktree that prompted it and rewrites when the project later needs more (next to the user's own hook, or a script they edited, it waits for approval instead): `raum-core/src/worktree_setup.rs` holds the instructions and reply parsing, `src-tauri/src/commands/worktree_setup.rs` runs the agent headless and read-only through the same per-harness entry point as the review gate (`HeadlessHarness::gate_command` with setup-specific flags). Worktree paths come from a path-pattern DSL; branch slugs derived from a configurable prefix (none / username / custom).
-5. **Tauri IPC** (`src-tauri/commands/`) — thin handlers that delegate to the four crates via `AppHandleState`. Frontend talks exclusively through `invoke()` calls. Commands an agent's final reply asks its user to run (`raum-core/src/suggested_commands.rs` parses the reply at each turn end) show as a card on its pane, run either through the harness's own `!` escape or in a shell pane below it whose output can go back to the agent (`commands/agent/suggest.rs`, screen-checked typing in `prompt_delivery.rs`; `docs/harness-integration.md`, "Suggested commands").
+4. **Worktree hydration** (`raum-hydration`) — makes new git worktrees runnable: by default every gitignored path of the project root (dependencies, build output, env files) is cloned copy-on-write into the worktree (`plan.rs` builds the list, `hydrate.rs` applies it with one `clonefile` call per path); a project can adjust single paths or switch to manual copy/symlink lists. For what a clone cannot carry over (Python virtualenvs) an agent writes a `postCreate` script that raum activates and runs in the worktree that prompted it and rewrites when the project later needs more (next to the user's own hook, or a script they edited, it waits for approval instead): `raum-core/src/worktree_setup.rs` holds the instructions and reply parsing, `src-tauri/src/commands/worktree_setup.rs` runs the agent headless and read-only through the harness contract (`HeadlessHarness::unattended_command` with setup-specific flags). Worktree paths come from a path-pattern DSL; branch slugs derived from a configurable prefix (none / username / custom).
+5. **Tauri IPC** (`src-tauri/commands/`) — thin handlers that delegate to the four crates via `AppHandleState`. Frontend talks exclusively through `invoke()` calls. Commands an agent's final reply asks its user to run (`raum-core/src/suggested_commands.rs` parses the reply at each turn end; after a restart, from the harness's transcript) get a run button where they show in its terminal, and run either through the harness's own `!` escape or typed at the prompt of a shell pane below it; the first click asks where, later clicks run there (`commands/agent/suggest.rs`, `command_run.rs`, screen-checked typing in `prompt_delivery.rs`; `docs/harness-integration.md`, "Suggested commands").
 6. **Frontend** (`frontend/`) — Solid.js stores mirror backend state. `TerminalGrid` is a custom BSP split-tree grid; the web layout store owns the layout, and `lib/nativeGrid.ts` publishes it to the native grid as snapshots and turns the grid's events (focus, tabs, splits, pane and tab drags, dividers, maximize) back into store calls. The native grid draws every pane's frame, header, tabs, dividers and terminal. The web keeps, per tab, a `TerminalPane` that draws no terminal but owns spawn, reattach and recovery and the pane's web overlays (find box, in-pane menu, exit and recovery overlays), and per pane an overlay frame (review picker). Files dropped from Finder are taken by the native grid and pasted into the pane's session. `app.tsx` asks `native_grid_status` first and shows the error screen instead of the app when the library did not load.
 7. **doppel** (preview; `raum-core::doppel`, `src-tauri/commands/doppel/`) — the user's "second self". It has its own guide: `crates/raum-core/src/doppel/README.md` (rules and module map) and `docs/doppel.md` (behaviour). Read those before touching it; nothing about doppel is kept in this file.
 

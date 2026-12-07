@@ -73,12 +73,7 @@ import {
 } from "../lib/terminalFont";
 import { CopyIcon } from "./icons";
 import { PaneFindOverlay, type PaneNativeSearch } from "./terminal-grid/pane-find-overlay";
-import { SuggestedCommandsCard } from "./terminal-grid/suggested-commands-card";
-import {
-  type ShellRunRequest,
-  ensureSuggestedCommandsListener,
-  seedSuggestion,
-} from "../lib/suggestedCommands";
+import { ensureSuggestedCommandsListener, seedSuggestion } from "../lib/suggestedCommands";
 import { closeTabMenu, tabMenu } from "./terminal-grid/tab-menu-store";
 import { requestTerminalKill } from "./terminal-grid/utils";
 
@@ -116,8 +111,6 @@ export interface TerminalPaneProps {
    *  on first spawn. Used by the cross-harness review picker; ignored on
    *  reattach. */
   modelOverride?: { model: string; effort?: string };
-  /** Shell panes only: a managed run to launch with the new pane. */
-  initialRun?: ShellRunRequest;
   onSpawnError?: (error: unknown) => void;
   /** When true, the previous tmux server died (typically OS reboot) but the
    *  tracked row carries enough state for the harness's native `--resume` to
@@ -187,7 +180,6 @@ interface SpawnArgs {
    *  Backend ignores when undefined; user-pinned conflicting flags in
    *  `extra_flags` win. */
   model_override?: { model: string; effort?: string };
-  initial_run?: ShellRunRequest;
 }
 
 /**
@@ -478,8 +470,9 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
     performNative("blur");
   };
 
-  // Run suggested commands: an agent pane shows its session's current card
-  // (`lib/suggestedCommands.ts`), including one that came before it mounted.
+  // Run suggested commands: the grid draws a run button after each command
+  // its session's last reply suggested (`lib/suggestedCommands.ts`),
+  // including a reply that came before the pane mounted.
   createEffect(
     on(sessionId, (id) => {
       if (!id || !isHarnessKind(props.kind)) return;
@@ -984,7 +977,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
           initial_prompt: props.initialPrompt,
           prompt_author: props.promptAuthor,
           model_override: props.modelOverride,
-          initial_run: props.initialRun,
         };
         return invoke<string>("terminal_spawn", { args })
           .then(async (id) => {
@@ -1466,19 +1458,6 @@ export const TerminalPane: Component<TerminalPaneProps> = (props) => {
         class="min-h-0 min-w-0 flex-1 overflow-hidden"
         data-terminal-host
       />
-      <Show when={isHarnessKind(props.kind) ? sessionId() : undefined}>
-        {(id) => (
-          <SuggestedCommandsCard
-            sessionId={id()}
-            kind={props.kind}
-            cellId={props.cellId}
-            projectSlug={props.projectSlug}
-            worktreeId={props.worktreeId}
-            belowFind={findOpen()}
-            onKeyboardBack={returnKeyboardToNative}
-          />
-        )}
-      </Show>
       <Show when={findOpen()}>
         <PaneFindOverlay
           search={nativeFind}

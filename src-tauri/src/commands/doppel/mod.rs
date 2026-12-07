@@ -37,6 +37,7 @@ use raum_core::doppel::{
     DismissReason, DoppelActivity, DoppelItem, ItemStatus, Knowledge, MessageScope, Origin,
     ProbeStatus, Rule, RunRecord, ThreadMessage, ThreadRole, default_observer_model,
 };
+use raum_core::usage::PlanWindow;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -83,6 +84,43 @@ pub struct DoppelPreferencesPatch {
     harness: Option<String>,
 }
 
+/// doppel's part of a plan window: what it and the sessions it started
+/// cost since the window began, in API-equivalent dollars and in the
+/// window's percent (by the usage readout's calibration).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanShare {
+    /// `5h`, `7d`, …
+    pub label: String,
+    /// How full the window is, everyone's use together.
+    pub used_percent: f64,
+    /// doppel's part of it. `None` when it cannot be told: the window's
+    /// start or calibration is unknown.
+    pub doppel_percent: Option<f64>,
+    pub doppel_usd: f64,
+    pub resets_at_ms: Option<i64>,
+}
+
+/// doppel's share of `window`, given what it spent since the window began.
+fn plan_share(window: PlanWindow, spent_since: impl FnOnce(u64) -> u64) -> PlanShare {
+    let usd = window
+        .window_start_ms
+        .and_then(|start| u64::try_from(start).ok())
+        .map(|start| spent_since(start) as f64 / 1e6);
+    let doppel_percent = usd
+        .zip(window.usd_per_percent)
+        .filter(|(_, rate)| *rate > 0.0)
+        // An estimate never claims more than the window holds.
+        .map(|(usd, rate)| (usd / rate).min(window.used_percent));
+    PlanShare {
+        label: window.label,
+        used_percent: window.used_percent,
+        doppel_percent,
+        doppel_usd: usd.unwrap_or(0.0),
+        resets_at_ms: window.resets_at_ms,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoppelView {
@@ -110,6 +148,12 @@ pub struct DoppelView {
     pub daily_budget_cents: u32,
     pub spent_today_usd: f64,
     pub budget_spent: bool,
+    /// How full the user's plan may get before doppel steps aside, in
+    /// percent (`0` = no ceiling).
+    pub plan_ceiling_percent: u32,
+    /// What doppel used of the plan window it paces itself against, on a
+    /// subscription the usage readout has measured.
+    pub plan_share: Option<PlanShare>,
     /// How freely doppel works with what is left of the budget.
     pub pace: Pace,
     /// What doppel asks to do on its own from now on, because the user kept
@@ -147,8 +191,8 @@ pub struct DoppelView {
     pub last_beat_ms: u64,
     pub runs_today: usize,
     pub strong_runs_today: usize,
-    /// Sum of reported run costs in the last 24 h; `None` when the harness
-    /// does not report cost.
+    /// Sum of this project's run costs in the last 24 h (reported, or priced
+    /// from tokens); `None` when no run had one.
     pub cost_today_usd: Option<f64>,
     pub daily_run_cap: u32,
     pub daily_strong_cap: u32,
@@ -322,7 +366,7 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
     // doppel's own runs plus the sessions it started.
     let costs: Vec<f64> = todays
         .iter()
-        .filter_map(|r| r.cost_usd)
+        .filter_map(|r| r.cost_usd.or(r.estimated_cost_usd))
         .chain(
             ledger
                 .items
@@ -353,6 +397,10 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
         spent_today_usd: spent_micros as f64 / 1e6,
         budget_spent: cfg.daily_budget_cents > 0
             && spent_micros >= u64::from(cfg.daily_budget_cents) * 10_000,
+        plan_ceiling_percent: cfg.plan_ceiling_percent,
+        plan_share: svc
+            .plan_window(harness)
+            .map(|window| plan_share(window, |since| svc.spent_since_micros(state, since))),
         pace: svc.pace(state, &cfg, harness),
         permission_offers: if global.enabled && !ledger.paused {
             permission_offers(&ledger, &cfg)
@@ -1099,7 +1147,6 @@ fn capability_text(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "start investigations",
         Capability::Fix => "start fixes in a new worktree",
-        Capability::Push => "push reviewed fixes and open their pull requests",
         Capability::Observe => "run the read-only health checks I propose",
     }
 }
@@ -1540,6 +1587,54 @@ mod tests {
         assert!(forget_knowledge(&mut k, "f2"));
         assert!(!forget_knowledge(&mut k, "p1"));
         assert!(k.probes.is_empty() && k.facts.is_empty());
+    }
+
+    #[test]
+    fn plan_share_converts_what_doppel_spent_into_the_window() {
+        let window = PlanWindow {
+            kind: "five_hour".into(),
+            label: "5h".into(),
+            used_percent: 62.0,
+            source: raum_core::usage::ReadingSource::Measured,
+            basis: String::new(),
+            resets_at_ms: Some(9_000),
+            window_start_ms: Some(1_000),
+            observed_at_ms: Some(5_000),
+            origin: None,
+            burn_percent_per_hour: None,
+            runs_out_at_ms: None,
+            // $0.40 of API-equivalent use is 1 % of the window.
+            usd_per_percent: Some(0.4),
+            calibration_samples: 3,
+        };
+        let mut asked = None;
+        let share = plan_share(window.clone(), |since| {
+            asked = Some(since);
+            1_200_000
+        });
+        assert_eq!(asked, Some(1_000), "counted from the window's start");
+        assert_eq!(share.label, "5h");
+        assert!((share.used_percent - 62.0).abs() < 1e-9);
+        assert!((share.doppel_percent.unwrap() - 3.0).abs() < 1e-9);
+        assert!((share.doppel_usd - 1.2).abs() < 1e-9);
+        assert_eq!(share.resets_at_ms, Some(9_000));
+        // Never more than the window holds.
+        let over = plan_share(window.clone(), |_| 40_000_000);
+        assert!((over.doppel_percent.unwrap() - 62.0).abs() < 1e-9);
+        // Unknown before the window is calibrated, or when its start is not
+        // known.
+        let uncalibrated = PlanWindow {
+            usd_per_percent: None,
+            ..window.clone()
+        };
+        assert_eq!(plan_share(uncalibrated, |_| 1).doppel_percent, None);
+        let unstarted = PlanWindow {
+            window_start_ms: None,
+            ..window
+        };
+        let share = plan_share(unstarted, |_| unreachable!());
+        assert_eq!(share.doppel_percent, None);
+        assert!(share.doppel_usd.abs() < 1e-9);
     }
 
     #[test]

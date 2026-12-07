@@ -13,7 +13,6 @@
 //! — every supported CLI accepts a positional first prompt argument.
 
 pub mod brief;
-pub mod gate;
 pub mod inject;
 pub mod transcript;
 

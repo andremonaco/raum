@@ -57,7 +57,8 @@ final class TerminalThemeTests: XCTestCase {
 
     func testTextWeightLineHeightAndBold() {
         let config = raum.makeController().renderedConfig
-        XCTAssertEqual(last("font-thicken", in: config), "false", "the package's base thickens glyphs")
+        XCTAssertEqual(last("font-thicken", in: config), "true", "the web terminal's text weight")
+        XCTAssertNil(last("font-thicken-strength", in: config), "Ghostty's default strength")
         // A `lineHeight` of 1.1 multiplies the cell height; Ghostty adds 10 %.
         XCTAssertEqual(last("adjust-cell-height", in: config), "10%")
         XCTAssertEqual(last("bold-color", in: config), "bright", "bold in the bright colors")

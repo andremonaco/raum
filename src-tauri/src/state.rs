@@ -59,10 +59,6 @@ pub struct AppHandleState {
     /// [`Self::status_service`]: populated during Tauri `setup`, `None` when
     /// that failed — the PR chip then simply never appears.
     pub github_pr: Mutex<Option<crate::commands::github::GithubPrService>>,
-    /// Pull-request review gate: runs the configured reviewers in the
-    /// background and decides whether a PR may merge. Fed by
-    /// [`Self::github_pr`]; `None` when setup failed — nothing is gated then.
-    pub review_gate: Mutex<Option<crate::commands::github::ReviewGateService>>,
     /// Agents currently writing a worktree setup script, by project.
     pub worktree_setup: crate::commands::worktree_setup::SetupRuns,
     /// Deployments + releases poll service for the active project.
@@ -119,7 +115,8 @@ pub struct AppHandleState {
     /// The commands each session's latest final reply asked its user to run
     /// (`commands::agent::suggest`). In memory only.
     pub suggested_commands: crate::commands::agent::SuggestedCommandsStore,
-    pub(crate) command_runs: Arc<crate::commands::agent::CommandRuns>,
+    /// The panes a suggested command is being typed into right now.
+    pub(crate) pane_writes: Arc<crate::commands::agent::PaneWrites>,
     /// Cross-harness review feature: per-kind cache of available harness
     /// models, filled in the background at launch and renewed in the
     /// background as it ages (`commands::agent::models`), so no picker waits
@@ -439,7 +436,6 @@ impl Default for AppHandleState {
             git_watchers: Mutex::new(HashMap::new()),
             status_service: Mutex::new(None),
             github_pr: Mutex::new(None),
-            review_gate: Mutex::new(None),
             worktree_setup: crate::commands::worktree_setup::SetupRuns::default(),
             github_repo: Mutex::new(None),
             event_socket: Mutex::new(None),
@@ -451,7 +447,7 @@ impl Default for AppHandleState {
             terminal_resize_locks: Mutex::new(HashMap::new()),
             review_links: Mutex::new(HashMap::new()),
             suggested_commands: crate::commands::agent::SuggestedCommandsStore::default(),
-            command_runs: Arc::default(),
+            pane_writes: Arc::default(),
             models_cache: Arc::new(ModelsCache::default()),
             webview_health: crate::commands::webview_health::WebviewHealthState::default(),
             rehydrate_done_tx: tokio::sync::watch::channel(false).0,

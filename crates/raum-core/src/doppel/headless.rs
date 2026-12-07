@@ -35,6 +35,7 @@ use super::model::DoppelOps;
 use crate::agent::AgentKind;
 use crate::config::DoppelConfig;
 use crate::harness::ModelOverride;
+use crate::usage::{PriceTable, Usage};
 
 /// Env vars that must not leak into a doppel run: they would make the
 /// harness's raum hooks report the run as activity of a real pane.
@@ -130,14 +131,17 @@ pub fn headless_spec(
 }
 
 /// What one headless run consumed, as the harness itself reported it.
-/// Tokens are always known; cost only when the harness prices its own run
-/// ([`Capabilities::reports_cost`](super::harness::Capabilities::reports_cost)).
+/// Tokens are always known; cost when the harness prices its own run
+/// (Claude Code and OpenCode do), otherwise from [`RunUsage::priced`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RunUsage {
     /// Uncached prompt tokens.
     pub input_tokens: u64,
     /// Prompt tokens served from or written to the provider's cache.
     pub cached_tokens: u64,
+    /// The part of `cached_tokens` written to the cache (billed above an
+    /// input token on some providers); the rest were read from it.
+    pub cache_write_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
 }
@@ -150,32 +154,63 @@ impl RunUsage {
             .unwrap_or_default()
     }
 
+    /// With a cost on every harness: what the harness reported, otherwise
+    /// the run's tokens at `model`'s API prices — the way the usage readout
+    /// prices a call it was not told the cost of, so doppel's dollars and
+    /// the readout's plan calibration are the same unit. Stays `None` when
+    /// the model is unknown or has no price.
+    #[must_use]
+    pub fn priced(mut self, model: Option<&str>, prices: &PriceTable) -> Self {
+        if self.cost_usd.is_none()
+            && let Some(model) = model.map(str::trim).filter(|m| !m.is_empty())
+            && let Some(price) = prices.lookup(model)
+        {
+            let write = self.cache_write_tokens.min(self.cached_tokens);
+            self.cost_usd = Some(price.cost(&Usage {
+                timestamp_ms: 0,
+                model: None,
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cached_tokens - write,
+                cache_write_tokens: write,
+                cache_write_1h_tokens: 0,
+                cost_usd: None,
+                dedupe_key: None,
+            }));
+        }
+        self
+    }
+
     pub fn total_tokens(&self) -> u64 {
         self.input_tokens + self.cached_tokens + self.output_tokens
     }
 
-    /// What the run would have cost at `model`'s list price, when the
-    /// harness reported no cost: uncached prompt tokens at the input rate,
-    /// cached ones at the cache-read rate, output at the output rate.
-    /// `None` when the harness reported its cost, or `model` has no price.
+    /// What raum prices a run at when its harness reported no cost: its
+    /// tokens at the API prices of the model it ran ([`pricing_model`]),
+    /// through [`Self::priced`], the one way a run is priced. `None` when the
+    /// harness reported its cost (that is the run's cost), or the model is
+    /// unknown or has no price.
     #[must_use]
-    pub fn estimate(&self, model: &str, prices: &crate::usage::PriceTable) -> Option<f64> {
+    pub fn estimate(&self, kind: AgentKind, model: &str, prices: &PriceTable) -> Option<f64> {
         if self.cost_usd.is_some() {
             return None;
         }
-        let price = prices.lookup(model)?;
-        Some(price.cost(&crate::usage::Usage {
-            timestamp_ms: 0,
-            model: None,
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            cache_read_tokens: self.cached_tokens,
-            cache_write_tokens: 0,
-            cache_write_1h_tokens: 0,
-            cost_usd: None,
-            dedupe_key: None,
-        }))
+        self.priced(pricing_model(kind, model).as_deref(), prices)
+            .cost_usd
     }
+}
+
+/// The model a run is priced at: the one it was given, else the default in
+/// the user's own config of the harness ([`HeadlessHarness::own_model`]),
+/// else the one the user's own sessions on it ran last.
+///
+/// [`HeadlessHarness::own_model`]: super::harness::HeadlessHarness::own_model
+pub fn pricing_model(kind: AgentKind, given: &str) -> Option<String> {
+    Some(given.trim())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| harness_for(kind)?.own_model())
+        .or_else(|| crate::usage::latest_model(kind))
 }
 
 /// How much of the user's plan is used, as a fraction (0.29 = 29 %), as the
@@ -271,16 +306,28 @@ mod tests {
         let usage = RunUsage {
             input_tokens: 1_000_000,
             cached_tokens: 2_000_000,
+            cache_write_tokens: 0,
             output_tokens: 100_000,
             cost_usd: None,
         };
         // 1 M input at $2, 2 M cache reads at $0.50, 0.1 M output at $10.
-        let estimate = usage.estimate("cheap-model", &prices).unwrap();
+        let estimate = usage
+            .estimate(AgentKind::Codex, "cheap-model", &prices)
+            .unwrap();
         assert!((estimate - 4.0).abs() < 1e-9, "{estimate}");
+        // The same as pricing the run: there is one way.
+        assert_eq!(
+            Some(estimate),
+            usage.priced(Some("cheap-model"), &prices).cost_usd
+        );
         // A built-in price answers for a model without an override.
         assert!(
             usage
-                .estimate("claude-sonnet-5-5", &crate::usage::PriceTable::builtin())
+                .estimate(
+                    AgentKind::Codex,
+                    "claude-sonnet-5-5",
+                    &crate::usage::PriceTable::builtin()
+                )
                 .is_some_and(|usd| usd > 0.0)
         );
     }
@@ -293,14 +340,30 @@ mod tests {
             cost_usd: Some(0.01),
             ..RunUsage::default()
         };
-        assert_eq!(reported.estimate("claude-sonnet-5-5", &prices), None);
+        assert_eq!(
+            reported.estimate(AgentKind::OpenCode, "claude-sonnet-5-5", &prices),
+            None
+        );
         let unpriced = RunUsage {
             input_tokens: 1_000,
             ..RunUsage::default()
         };
-        assert_eq!(unpriced.estimate("no-such-model-anywhere", &prices), None);
-        assert_eq!(unpriced.estimate("", &prices), None);
+        assert_eq!(
+            unpriced.estimate(AgentKind::OpenCode, "no-such-model-anywhere", &prices),
+            None
+        );
+        // Given no model, the run is priced at the one the user's own
+        // sessions ran last; with none known it stays unpriced.
+        assert_eq!(unpriced.estimate(AgentKind::OpenCode, "", &prices), None);
+        crate::usage::publish_latest_model(
+            AgentKind::OpenCode,
+            Some("claude-sonnet-5-5".to_string()),
+        );
+        let fallback = unpriced.estimate(AgentKind::OpenCode, " ", &prices);
+        crate::usage::publish_latest_model(AgentKind::OpenCode, None);
+        assert!(fallback.is_some_and(|usd| usd > 0.0), "{fallback:?}");
     }
+
     use crate::doppel::prompt::ops_schema;
 
     fn spec(kind: AgentKind, model: Option<&ModelOverride>) -> HeadlessSpec {
@@ -613,6 +676,39 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_reported_cost_is_priced_at_api_prices() {
+        let prices = PriceTable::builtin();
+        let price = prices.lookup("claude-haiku-5-5").unwrap();
+        let usage = RunUsage {
+            input_tokens: 1_000,
+            cached_tokens: 10_000,
+            cache_write_tokens: 2_000,
+            output_tokens: 500,
+            cost_usd: None,
+        };
+        let expected = (1_000.0 * price.input
+            + 500.0 * price.output
+            + 8_000.0 * price.cache_read_rate()
+            + 2_000.0 * price.cache_write_rate())
+            / 1e6;
+        let priced = usage.priced(Some("claude-haiku-5-5"), &prices);
+        assert!((priced.cost_usd.unwrap() - expected).abs() < 1e-12);
+        // What the harness reported stays.
+        let reported = RunUsage {
+            cost_usd: Some(0.5),
+            ..usage
+        };
+        assert_eq!(
+            reported.priced(Some("claude-haiku-5-5"), &prices).cost_usd,
+            Some(0.5)
+        );
+        // No model, or one without a price: still unknown.
+        assert_eq!(usage.priced(None, &prices).cost_usd, None);
+        assert_eq!(usage.priced(Some(" "), &prices).cost_usd, None);
+        assert_eq!(usage.priced(Some("no-such-model"), &prices).cost_usd, None);
+    }
+
+    #[test]
     fn usage_is_read_from_each_harness_own_report() {
         let claude = r#"{"result":"x","total_cost_usd":0.0131,"usage":{"input_tokens":12,
             "cache_creation_input_tokens":5556,"cache_read_input_tokens":100,"output_tokens":67}}"#;
@@ -621,6 +717,7 @@ mod tests {
             RunUsage {
                 input_tokens: 12,
                 cached_tokens: 5656,
+                cache_write_tokens: 5556,
                 output_tokens: 67,
                 cost_usd: Some(0.0131)
             }
@@ -663,6 +760,7 @@ mod tests {
             (usage.input_tokens, usage.cached_tokens, usage.output_tokens),
             (1000, 350, 55)
         );
+        assert_eq!(usage.cache_write_tokens, 50);
         assert!((usage.cost_usd.unwrap() - 0.003).abs() < 1e-9);
 
         assert_eq!(

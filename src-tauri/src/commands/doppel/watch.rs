@@ -37,7 +37,7 @@ use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use raum_core::config::{DependabotMerge, DoppelConfig, REVIEW_GATE_STATUS_CONTEXT};
+use raum_core::config::{DependabotMerge, DoppelConfig};
 pub use raum_core::doppel::duty::maintain::Checks;
 use raum_core::doppel::duty::maintain::{
     self, AlertRow, Bump, FailingCheck, UpdatePr, bump_of, parse_alerts,
@@ -86,7 +86,6 @@ pub struct DependabotPr {
     pub mergeable: bool,
     pub draft: bool,
     pub checks: Checks,
-    checks_before_gate: Checks,
     /// What maintain also reads (plan 60 §3.2).
     pub head_ref: String,
     pub created_ms: u64,
@@ -1019,10 +1018,6 @@ pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {
                 mergeable: str_at(pr, &["mergeable"]) == "MERGEABLE",
                 draft: pr.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
                 checks: rollup(checks),
-                checks_before_gate: rollup_checks(
-                    check_items(checks)
-                        .filter(|item| str_at(item, &["context"]) != REVIEW_GATE_STATUS_CONTEXT),
-                ),
                 head_ref: str_at(pr, &["headRefName"]).to_string(),
                 created_ms: raum_core::usage::time::parse_rfc3339_ms(str_at(pr, &["createdAt"]))
                     .and_then(|ms| u64::try_from(ms).ok())
@@ -1483,12 +1478,6 @@ pub fn can_auto_merge(pr: &DependabotPr, policy: DependabotMerge) -> bool {
     pr.checks == Checks::Green && mergeable_dependabot_bump(pr, policy)
 }
 
-/// A pending status left by an interrupted review must not prevent the
-/// gate from seeing the candidate again. Actual merges still require green.
-pub fn can_enter_merge_gate(pr: &DependabotPr, policy: DependabotMerge) -> bool {
-    pr.checks_before_gate == Checks::Green && mergeable_dependabot_bump(pr, policy)
-}
-
 fn mergeable_dependabot_bump(pr: &DependabotPr, policy: DependabotMerge) -> bool {
     !pr.draft
         && pr.mergeable
@@ -1514,7 +1503,6 @@ mod tests {
             mergeable: true,
             draft: false,
             checks,
-            checks_before_gate: checks,
             head_ref: String::new(),
             created_ms: 0,
             conflicting: false,
@@ -1712,22 +1700,6 @@ mod tests {
         assert!(numbers(DependabotMerge::Off).is_empty());
         assert_eq!(numbers(DependabotMerge::Patch), vec![1]);
         assert_eq!(numbers(DependabotMerge::Minor), vec![1, 2]);
-    }
-
-    #[test]
-    fn interrupted_review_does_not_prevent_a_candidate_from_reentering_the_gate() {
-        let prs = parse_dependabot_prs(&json!([{
-            "number": 7,
-            "title": "Bump a from 1.0.0 to 1.0.1",
-            "headRefOid": "1111111111111111111111111111111111111111",
-            "mergeable": "MERGEABLE",
-            "statusCheckRollup": [
-                { "status": "COMPLETED", "conclusion": "SUCCESS" },
-                { "context": REVIEW_GATE_STATUS_CONTEXT, "state": "PENDING" }
-            ]
-        }]));
-        assert!(can_enter_merge_gate(&prs[0], DependabotMerge::Patch));
-        assert!(!can_auto_merge(&prs[0], DependabotMerge::Patch));
     }
 
     #[test]

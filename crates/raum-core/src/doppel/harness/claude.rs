@@ -3,11 +3,10 @@
 use serde_json::Value;
 
 use super::{
-    Capabilities, GateRun, HeadlessHarness, ModelTier, ReadOnly, RunRequest, SHIP_COMMANDS,
-    SHIP_DENIED, extract_object, extract_ops, first_line, json_lines,
+    Capabilities, HeadlessHarness, ModelTier, ReadOnly, RunRequest, UnattendedRun, extract_object,
+    extract_ops, first_line, json_lines,
 };
 use crate::agent::AgentKind;
-use crate::config::GateRole;
 use crate::doppel::headless::{HeadlessSpec, RunUsage};
 use crate::doppel::model::DoppelOps;
 use crate::doppel::secrets::SECRET_PATH_GLOBS;
@@ -33,9 +32,8 @@ impl HeadlessHarness for ClaudeCode {
             denies_secret_paths: true,
             ephemeral: true,
             reports_plan_use: true,
-            reports_cost: true,
-            // Its sandbox is not proven to hold a fix session or a reviewer
-            // (see `worker_flags`): its permissions are tool lists, and the
+            // Its sandbox is not proven to hold a fix session (see
+            // `worker_flags`): its permissions are tool lists, and the
             // user's own settings can widen them.
             isolated_worker: false,
         }
@@ -165,6 +163,7 @@ impl HeadlessHarness for ClaudeCode {
             input_tokens: n(&usage, "input_tokens"),
             cached_tokens: n(&usage, "cache_read_input_tokens")
                 + n(&usage, "cache_creation_input_tokens"),
+            cache_write_tokens: n(&usage, "cache_creation_input_tokens"),
             output_tokens: n(&usage, "output_tokens"),
             cost_usd: envelope.get("total_cost_usd").and_then(Value::as_f64),
         }
@@ -228,61 +227,16 @@ impl HeadlessHarness for ClaudeCode {
     // servers, none of the user's settings widening it) by the sandbox
     // test, so `Capabilities::isolated_worker` stays false.
 
-    /// Review: reading git and `gh pr` only, no edits, and only the user's
-    /// own settings and no MCP server: the reviewed branch's
-    /// `.claude/settings.json` could add hooks (commands no tool rule
-    /// covers) or wider permissions, and `-p` skips the trust prompt, as for
-    /// doppel's own runs ([`HeadlessHarness::spec`]).
-    fn gate_flags(&self, role: GateRole) -> &'static str {
-        match role {
-            GateRole::Ship => SHIP_GATE_FLAGS.as_str(),
-            GateRole::Review => {
-                "--setting-sources user --strict-mcp-config \
-                 --allowedTools \"Bash(git log:*),Bash(git diff:*),Bash(git show:*),\
-                 Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*)\" \
-                 --disallowedTools \"Edit,Write,NotebookEdit\""
-            }
-        }
-    }
-
     /// `claude -p '<prompt>' --append-system-prompt '<contract>' <flags>`
-    fn gate_command(&self, run: &GateRun<'_>) -> String {
+    fn unattended_command(&self, run: &UnattendedRun<'_>) -> String {
         format!(
             "claude -p {} --append-system-prompt {}{}",
             shell_single_quote(run.prompt),
             shell_single_quote(run.contract),
-            run.flags_for(self)
+            run.flags_suffix()
         )
     }
 }
-
-/// A shipping gate reviewer's flags: edits in the checkout, the
-/// [`SHIP_COMMANDS`] as prefix rules, the [`SHIP_DENIED`] as deny rules
-/// (Claude Code's `*` matches anywhere in a rule; a deny wins over every
-/// allow, and each command of a compound line is checked on its own), and no
-/// edit inside a git directory — `.git/config` and `.git/hooks` would run
-/// commands later on. Other commands it would have to ask for, and a `-p`
-/// run cannot ask — except that `--permission-mode acceptEdits` also lets
-/// plain file commands inside the checkout (`touch`, `rm`, `cp`, `mkdir`,
-/// `date`, …) run without an allow rule. Those reach no network, but the
-/// allow-list is not all that runs.
-static SHIP_GATE_FLAGS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let allow: Vec<String> = SHIP_COMMANDS
-        .iter()
-        .map(|c| format!("Bash({c}:*)"))
-        .collect();
-    let deny: Vec<String> = SHIP_DENIED
-        .iter()
-        // The value is double-quoted on the command line.
-        .map(|p| format!("Bash({})", p.replace('"', "\\\"")))
-        .chain(std::iter::once("Edit(**/.git/**)".to_string()))
-        .collect();
-    format!(
-        "--permission-mode acceptEdits --allowedTools \"{}\" --disallowedTools \"{}\"",
-        allow.join(","),
-        deny.join(",")
-    )
-});
 
 /// One `--disallowedTools` value: a `Read(…)` deny rule per
 /// [`SECRET_PATH_GLOBS`] entry, comma-separated. Claude Code applies `Read`

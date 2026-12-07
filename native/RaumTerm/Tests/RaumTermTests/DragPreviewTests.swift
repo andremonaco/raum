@@ -503,7 +503,7 @@ final class DragPreviewTests: XCTestCase {
         let link = a.headerView.linkButton
         XCTAssertFalse(link.isHidden)
         XCTAssertTrue(b.headerView.linkButton.isHidden, "b is not reviewable")
-        XCTAssertEqual(link.toolTip, "Copy session reference")
+        XCTAssertEqual(link.name, "Copy session reference")
         XCTAssertEqual(link.glyph, .link)
         XCTAssertEqual(link.frame.size, CGSize(width: 16, height: 16))
         XCTAssertEqual(link.frame.maxX + 4, a.headerView.reviewButton.frame.minX, "right before review")
@@ -515,5 +515,93 @@ final class DragPreviewTests: XCTestCase {
 
         grid.apply(snapshot())
         XCTAssertTrue(a.headerView.linkButton.isHidden, "gone when no longer reviewable")
+    }
+
+    func testHoveringTheLinkButtonShowsItsNameInTheGridsTip() throws {
+        grid.apply(snapshot(reviewable: true))
+        let link = try XCTUnwrap(grid.paneView("a")).headerView.linkButton
+        func tip() -> ChromeTipView? {
+            grid.subviews.compactMap { $0 as? ChromeTipView }.first { !$0.isHidden }
+        }
+        func crossing(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.enterExitEvent(
+                with: type, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
+            ))
+        }
+        let press = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+        func waitForTheHoverDelay() { RunLoop.main.run(until: Date().addingTimeInterval(ChromeTipView.delay + 0.15)) }
+        XCTAssertNil(link.toolTip, "no system tooltip over the grid's own")
+
+        // Passing over it shows nothing.
+        link.mouseEntered(with: try crossing(.mouseEntered))
+        link.mouseExited(with: try crossing(.mouseExited))
+        waitForTheHoverDelay()
+        XCTAssertNil(tip())
+
+        // Resting on it shows its name under it, after the delay.
+        link.mouseEntered(with: try crossing(.mouseEntered))
+        XCTAssertNil(tip(), "not before the delay")
+        waitForTheHoverDelay()
+        let shown = try XCTUnwrap(tip())
+        XCTAssertEqual(shown.text, "Copy session reference")
+        XCTAssertNil(shown.icon)
+        XCTAssertTrue(shown.anchor === link)
+        link.mouseExited(with: try crossing(.mouseExited))
+        XCTAssertNil(tip(), "gone with the pointer")
+
+        // A press puts it away for the copy's own tip, which leaving the
+        // button then leaves alone.
+        link.mouseEntered(with: try crossing(.mouseEntered))
+        waitForTheHoverDelay()
+        XCTAssertNotNil(tip())
+        link.mouseDown(with: press)
+        XCTAssertNil(tip())
+        grid.perform(session: "s-ta", action: "reference-copied")
+        link.mouseExited(with: try crossing(.mouseExited))
+        XCTAssertEqual(tip()?.text, "Session link")
+        XCTAssertEqual(tip()?.icon, .clipboard)
+    }
+
+    func testACopiedReferenceFlashesATipUnderTheLinkButton() throws {
+        let saved = HeaderView.copiedDuration
+        HeaderView.copiedDuration = 0.05
+        defer { HeaderView.copiedDuration = saved }
+        grid.apply(snapshot(reviewable: true))
+        let link = try XCTUnwrap(grid.paneView("a")).headerView.linkButton
+        func tip() -> ChromeTipView? {
+            grid.subviews.compactMap { $0 as? ChromeTipView }.first { !$0.isHidden }
+        }
+
+        // Another pane's session, or one no pane shows, flashes nothing.
+        grid.perform(session: "s-tb", action: "reference-copied")
+        grid.perform(session: "s-gone", action: "reference-copied")
+        XCTAssertNil(tip())
+
+        grid.perform(session: "s-ta", action: "reference-copied")
+        let shown = try XCTUnwrap(tip())
+        XCTAssertEqual(shown.text, "Session link")
+        XCTAssertEqual(shown.icon, .clipboard)
+        XCTAssertTrue(shown.anchor === link)
+        let button = grid.convert(link.bounds, from: link)
+        XCTAssertEqual(shown.frame.midX, button.midX, accuracy: 1, "centered on the button")
+        XCTAssertFalse(shown.frame.intersects(button))
+        XCTAssertEqual(link.glyph, .link, "the button itself stays as it is")
+        XCTAssertEqual(types, [], "nothing goes back to the web")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertNil(tip(), "gone after a moment")
+
+        // The button going away ends it at once.
+        HeaderView.copiedDuration = 10
+        grid.perform(session: "s-ta", action: "reference-copied")
+        XCTAssertNotNil(tip())
+        grid.apply(snapshot())
+        XCTAssertNil(tip())
+        // A hidden button flashes nothing.
+        grid.perform(session: "s-ta", action: "reference-copied")
+        XCTAssertNil(tip())
     }
 }

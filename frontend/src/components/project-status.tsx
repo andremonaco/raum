@@ -20,7 +20,6 @@ import { focusWorktree } from "../lib/githubAttention";
 import type { PullRequest } from "../lib/githubTypes";
 import { prNumberClass, prSummaryLines } from "../lib/prChip";
 import { envDotsForProject, prForPath } from "../stores/githubStore";
-import { gateBlocker, gateForPath } from "../stores/reviewGateStore";
 import { worktreeStatusByPath, worktreesByProject } from "../stores/worktreeStore";
 import { DeployMarks } from "./sidebar/deploy-marks";
 import { DiffBar } from "./sidebar/diff-bar";
@@ -83,12 +82,7 @@ export const ProjectPulls: Component<{ projectSlug: string }> = (props) => {
               </TooltipTrigger>
               <TooltipPortal>
                 <TooltipContent class="flex flex-col gap-0.5 text-left">
-                  <For
-                    each={prSummaryLines(
-                      entry.pr,
-                      gateBlocker(entry.pr, gateForPath(entry.path, entry.pr.number)),
-                    )}
-                  >
+                  <For each={prSummaryLines(entry.pr)}>
                     {(line, i) => (
                       <span
                         classList={{ "font-medium": i() === 0, "text-muted-foreground": i() > 0 }}

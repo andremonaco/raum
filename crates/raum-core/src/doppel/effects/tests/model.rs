@@ -641,7 +641,7 @@ fn undoing_a_note_puts_back_what_was_there() {
     assert_eq!(e.state, EffectState::Applied, "{e:?}");
     assert_eq!(the_entry(&e).id, id, "merged");
     assert!(e.before.is_some());
-    assert!(
+    assert_eq!(
         l.understanding
             .entry(&id)
             .unwrap()
@@ -649,8 +649,8 @@ fn undoing_a_note_puts_back_what_was_there() {
             .as_ref()
             .unwrap()
             .scope["resource_group"]
-            .value
-            == "rg-web"
+            .value,
+        "rg-web"
     );
     undo(&mut e, &mut l, now()).unwrap();
     assert_eq!(l.understanding.entry(&id), Some(&was));

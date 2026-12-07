@@ -377,8 +377,8 @@ fn left_out_items_are_denied_and_the_rest_allowed() {
     let out_key = q.items[1].key.clone();
     let change = leave_out(&mut l, &q.id, &out_key).unwrap();
     assert_eq!(change.target, out_key);
-    assert!(change.before.unwrap()["leftOut"] == false);
-    assert!(change.after.unwrap()["leftOut"] == true);
+    assert_eq!(change.before.unwrap()["leftOut"], false);
+    assert_eq!(change.after.unwrap()["leftOut"], true);
     let out = answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
     // Two checks and the two parts' error counts (plan 60 P6.10).
     assert_eq!((out.allowed, out.left_out, out.refused), (4, 1, 0));

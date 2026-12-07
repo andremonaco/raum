@@ -20,8 +20,8 @@
  *
  * A native drag that settles on a zone previews its landing here
  * (`externalDragPreview`): the projected tree moves the web surfaces and the
- * native panes together. Spawn events split the focused pane along its longer
- * axis; closing a pane collapses the tree and its sibling absorbs the space.
+ * native panes together. Spawn events split one visible pane according to available
+ * space; closing a pane collapses the tree and its sibling absorbs the space.
  */
 
 import {
@@ -48,7 +48,9 @@ import { projectToRects, type LayoutNode, type Rect } from "../../lib/layoutTree
 import { externalDragPreview, previewLayout } from "../../lib/paneDnD";
 import { WINDOW_RESIZE_ACTIVE_CLASS, installWindowResizeClass } from "../../lib/gridResizeClass";
 import { installKeyboardHandoff } from "../../lib/keyboardHandoff";
-import { useNativeGrid } from "../../lib/nativeGrid";
+import { choosePanePlacement, type PointerPoint } from "../../lib/panePlacement";
+import { terminalFontSize } from "../../lib/terminalFont";
+import { readGap, readGridStyle, useNativeGrid } from "../../lib/nativeGrid";
 import { createPaneEnterTracker } from "../../lib/paneMotion";
 import { TERMINAL_SELF_HEAL_EVENT, type TerminalSelfHealDetail } from "../../lib/paneEvents";
 import { timeMemoSettle } from "../../lib/perf";
@@ -106,11 +108,11 @@ import { crossProjectViewMode, setCrossProjectViewMode } from "../top-row";
 import { PlusGlyph } from "./glyphs";
 import { PaneOverlayFrame } from "./pane-overlay-frame";
 import { ReviewBracesLayer } from "./review-overlay";
+import { CommandMenuHost } from "./command-menu";
 import { TabMenuHost } from "./tab-menu";
 import { TerminalSurfaceLayer } from "./surfaces";
 import { KIND_LABELS } from "./constants";
 import { getScopedProjection, requestTerminalKill } from "./utils";
-import { runDefault as runSuggestedDefault } from "../../lib/suggestedCommands";
 
 export const TerminalGrid: Component = () => {
   const keymap = useKeymap();
@@ -445,19 +447,7 @@ export const TerminalGrid: Component = () => {
 
     // ---- Pane management via keyboard (Contract A action-ids) ----------
     //
-    // Splits dispatch the SAME `raum:spawn-requested` event the top-row and
-    // drag-spawn use, inheriting the focused pane's kind/project/worktree so
-    // the new pane is a sibling of the same harness. The store's
-    // `splitFocusedOrRoot` chooses the axis (longer side); the explicit
-    // right/down ids exist for muscle-memory parity with tmux/VSCode even
-    // though the resulting axis is the store's call. Focus/move/resize route
-    // straight to the STORE directional helpers (Contract B).
-
-    /** Re-spawn a sibling of the focused pane in an explicit direction. The
-     *  `splitDirection` rides the spawn event so `splitFocusedOrRoot` forces a
-     *  genuine horizontal ("right") vs. vertical ("bottom") split rather than
-     *  the balanced aspect-ratio heuristic. Shell panes (no project) still
-     *  split fine. */
+    // Directional shortcuts split the focused pane and inherit its active worktree.
     function spawnSiblingOfFocused(splitDirection: "right" | "bottom"): void {
       const paneId = focusedPaneId();
       if (!paneId) return;
@@ -478,24 +468,6 @@ export const TerminalGrid: Component = () => {
 
     unregs.push(keymap.register("split-pane-right", () => spawnSiblingOfFocused("right")));
     unregs.push(keymap.register("split-pane-down", () => spawnSiblingOfFocused("bottom")));
-
-    // Run the focused agent's suggested commands: the card's highlighted
-    // action (`lib/suggestedCommands.ts`).
-    unregs.push(
-      keymap.register("run-suggested-commands", () => {
-        const paneId = focusedPaneId();
-        if (!paneId) return;
-        const pane = runtimeLayoutStore.panes[paneId];
-        const tab = pane?.tabs.find((t) => t.id === pane.activeTabId);
-        if (!pane || !tab?.sessionId) return;
-        runSuggestedDefault({
-          sessionId: tab.sessionId,
-          cellId: pane.id,
-          projectSlug: tab.projectSlug ?? pane.projectSlug,
-          worktreeId: tab.worktreeId ?? pane.worktreeId,
-        });
-      }),
-    );
 
     unregs.push(
       keymap.register("close-pane", () => {
@@ -562,8 +534,7 @@ export const TerminalGrid: Component = () => {
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
-  // New-terminal spawn: split the focused pane along its longer axis, or
-  // seed the tree if empty. Never redistributes the existing layout.
+  // Automatic spawns use the active project and worktree’s projected grid.
   onMount(() => {
     function onSpawn(ev: Event) {
       const detail = (
@@ -572,6 +543,7 @@ export const TerminalGrid: Component = () => {
           projectSlug?: string;
           worktreeId?: string;
           splitDirection?: "right" | "bottom";
+          pointer?: PointerPoint;
           initialPrompt?: string;
           promptAuthor?: PromptAuthor;
           modelOverride?: { model: string; effort?: string };
@@ -600,9 +572,29 @@ export const TerminalGrid: Component = () => {
         projectSlug: detail.projectSlug,
         worktreeId: detail.worktreeId,
       };
-      // `splitDirection` (set by the keyboard split-right/split-down actions)
-      // forces the orientation; spawns without it keep the balanced heuristic.
-      splitFocusedOrRoot(newPane, detail.splitDirection);
+      const root = rootEl();
+      const autoPlace =
+        !detail.splitDirection &&
+        root &&
+        detail.projectSlug === activeProjectSlug() &&
+        matchesWorktreeScope(activeScope(), detail.worktreeId, activeMainPath());
+      const placement = autoPlace
+        ? choosePanePlacement({
+            rects: activeRectMap().values(),
+            bounds: root.getBoundingClientRect(),
+            focused: focusedPaneId(),
+            maximized: effectiveMaximizedPaneId(),
+            pointer: crossProjectMode() ? undefined : detail.pointer,
+            fontSize: terminalFontSize(),
+            gap: readGap(root),
+            ...readGridStyle(),
+          })
+        : undefined;
+      splitFocusedOrRoot(
+        newPane,
+        detail.splitDirection ?? placement?.direction,
+        autoPlace ? (placement?.target ?? null) : focusedPaneId(),
+      );
       setFocusedPaneId(id);
       // Drop maximize when a new pane appears — the user just asked for a new
       // terminal to type in, so they want to see (and reach) it.
@@ -753,7 +745,9 @@ export const TerminalGrid: Component = () => {
       window.removeEventListener("resize", measure);
     });
   });
-  const tabMenuPlacement = createMemo((): string => {
+  // What the grid's menus (tab menu, command menu) are placed against: they
+  // close when it changes.
+  const menuPlacement = createMemo((): string => {
     const view = crossProjectMode() ?? viewKey();
     const rects = Array.from(previewCellMap() ?? activeRectMap(), ([id, r]) => {
       return `${id}:${r.x},${r.y},${r.w},${r.h}`;
@@ -930,7 +924,8 @@ export const TerminalGrid: Component = () => {
       </div>
       <Dock minimizedPanes={scopedMinimizedPanes()} onRestore={onRestoreFromDock} />
       {/* The tab menu and rename field, opened by the native grid's tabs. */}
-      <TabMenuHost placement={tabMenuPlacement} />
+      <TabMenuHost placement={menuPlacement} />
+      <CommandMenuHost placement={menuPlacement} />
     </div>
   );
 };

@@ -1269,6 +1269,17 @@ final class GridTerminal {
         return LinkPolicy.openableURL(found)?.absoluteString
     }
 
+    /// The viewport's rows as text, top first, and a cell's size in points
+    /// (the run buttons of suggested commands); nil when the surface cannot
+    /// be read.
+    func viewportText() -> (rows: [String], cell: CGSize)? {
+        guard let surface, let raw = GhosttyText.rawSurface(of: surface),
+              let screen = GhosttyText.viewportRows(raw)
+        else { return nil }
+        let scale = view.window?.backingScaleFactor ?? view.layer?.contentsScale ?? 2
+        return (screen.rows, CGSize(width: screen.cellPixels.width / scale, height: screen.cellPixels.height / scale))
+    }
+
     // MARK: Search
 
     /// Matches of `query` in the scrollback and screen, nil when the text

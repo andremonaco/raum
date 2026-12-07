@@ -32,12 +32,11 @@
 //!
 //! A push is followed for a short while regardless of focus (see
 //! [`PUSH_FOLLOW_TICKS`]): the pull request an agent opens right after pushing
-//! must be seen — and handed to the review gate — even when nobody is looking
-//! at the window.
+//! must be seen even when nobody is looking at the window.
 //!
 //! Immediate re-reads come from window focus (skipped while the last read is
 //! younger than [`pace::FOCUS_FRESHNESS`]), the git watcher's remote-ref pulse
-//! (someone pushed) and branch switches, a merge, the review gate, and a
+//! (someone pushed) and branch switches, a merge, and a
 //! change in `gh`'s login state. A failed read backs off exponentially; a rate
 //! limit pauses every poller at once ([`gh::paused_for`]).
 
@@ -47,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -604,7 +603,7 @@ impl RepoPoller {
         let remote = match &self.origin {
             Some(remote) if gh::authorised(remote).await => remote.clone(),
             _ => {
-                self.settle_unavailable().await;
+                self.settle_unavailable();
                 return;
             }
         };
@@ -622,7 +621,7 @@ impl RepoPoller {
         if read_batch {
             self.batch.record(batch_failed);
         }
-        self.apply(outcomes, read_batch, &remote).await;
+        self.apply(outcomes, read_batch);
         self.reschedule_overdue(Instant::now());
     }
 
@@ -754,12 +753,7 @@ impl RepoPoller {
     }
 
     /// Settle every outcome and schedule the units that were read.
-    async fn apply(
-        &mut self,
-        outcomes: Vec<(String, Outcome)>,
-        read_batch: bool,
-        remote: &gh::Remote,
-    ) {
+    fn apply(&mut self, outcomes: Vec<(String, Outcome)>, read_batch: bool) {
         let all_ok = outcomes.iter().all(|(_, outcome)| outcome.is_ok());
         let mut batch_tick: Option<Duration> = None;
         for (name, outcome) in outcomes {
@@ -772,7 +766,7 @@ impl RepoPoller {
             } else {
                 self.batch.failures
             };
-            let tick = settle(&self.inner, &name, state, outcome, Some(remote), failures).await;
+            let tick = settle(&self.inner, &name, state, outcome, failures);
             if state.delegated {
                 state.own.set(tick);
             } else {
@@ -789,11 +783,11 @@ impl RepoPoller {
 
     /// No GitHub here, or `gh` is not logged into its host: one quiet answer
     /// for every path, and nothing spawned.
-    async fn settle_unavailable(&mut self) {
+    fn settle_unavailable(&mut self) {
         let mut tick = TICK_IDLE;
         for (name, state) in &mut self.paths {
             state.delegated = false;
-            let path_tick = settle(&self.inner, name, state, Ok((false, None)), None, 0).await;
+            let path_tick = settle(&self.inner, name, state, Ok((false, None)), 0);
             tick = tick.min(path_tick);
         }
         self.batch.record(false);
@@ -828,14 +822,13 @@ async fn read_alone(path: &str) -> Outcome {
 }
 
 /// Fold one path's outcome into its state: emit on diff, emit any transition
-/// edges, hand the PR to the review gate, and return the tick its state
+/// edges, and return the tick its state
 /// warrants (`failures` is its unit's failure streak).
-async fn settle(
+fn settle(
     inner: &Arc<ServiceInner>,
     path: &str,
     state: &mut PathPoll,
     outcome: Outcome,
-    remote: Option<&gh::Remote>,
     failures: u32,
 ) -> Duration {
     let (available, pr) = match outcome {
@@ -871,14 +864,6 @@ async fn settle(
                 warn!(path = %path, error = %e, "github-pr-transition emit failed");
             }
         }
-    }
-    // Every sighting of a pull request goes past the review gate, which
-    // decides on its own whether there is anything to do.
-    if let (Some(pr), Some(remote)) = (pr.as_ref(), remote)
-        && let Some(app_state) = inner.app.try_state::<AppHandleState>()
-        && let Some(gate) = super::review_gate::service_handle(&app_state)
-    {
-        gate.observe(path, remote, pr).await;
     }
     let (follow, tick) = follow_push(state.follow, changed, tick_for(available, pr.as_ref()));
     state.follow = follow;

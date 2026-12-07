@@ -89,14 +89,8 @@ final class ThemeAndEventTests: XCTestCase {
     func testNewDesignTokensAndTheirFallbacks() throws {
         // Without the contract 6 keys: `raum-default-dark`'s values.
         let defaults = GridPalette(GridThemeSpec())
-        XCTAssertEqual(defaults.paneShadow, [
-            OuterShadow(color: RGBA(0, 0, 0, 0.5), y: 1, blur: 2),
-            OuterShadow(color: RGBA(0, 0, 0, 0.6), y: 6, blur: 14, spread: -8),
-        ])
-        XCTAssertEqual(defaults.paneShadowFocused, [
-            OuterShadow(color: RGBA(0, 0, 0, 0.5), y: 2, blur: 4),
-            OuterShadow(color: RGBA(0, 0, 0, 0.75), y: 12, blur: 24, spread: -10),
-        ])
+        XCTAssertEqual(defaults.paneShadow, [], "flat at rest")
+        XCTAssertEqual(defaults.paneShadowFocused, [], "flat in focus")
         XCTAssertEqual(defaults.paneShadowLift.count, 2)
         XCTAssertEqual(defaults.motion, PaneMotion.standard)
         XCTAssertEqual(defaults.motion.move, 0.24)

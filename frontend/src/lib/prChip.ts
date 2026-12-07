@@ -127,19 +127,16 @@ export function statusCells(pr: PullRequest): {
 
 /**
  * What a pull request mark stands for, spelled out for its tooltip: the title
- * line, then one line each for checks, review and merge. `gate` is the review
- * gate's objection, if it has one.
+ * line, then one line each for checks, review and merge.
  */
-export function prSummaryLines(pr: PullRequest, gate?: string | null): string[] {
+export function prSummaryLines(pr: PullRequest): string[] {
   const cells = statusCells(pr);
   const withSub = (cell: StatusCell) =>
     cell.sub ? `${cell.label} \u00b7 ${cell.sub}` : cell.label;
-  const lines = [
+  return [
     `#${pr.number} ${pr.title}${pr.isDraft ? " (draft)" : ""}`,
     `Checks: ${withSub(cells.checks)}`,
     `Review: ${withSub(cells.review)}`,
     `Merge: ${withSub(cells.merge)}`,
   ];
-  if (gate) lines.push(`Review gate: ${gate}`);
-  return lines;
 }

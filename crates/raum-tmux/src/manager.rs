@@ -69,6 +69,19 @@ pub fn default_socket_name() -> String {
     raum_core::paths::instance_name()
 }
 
+/// The tmux style `fg=#rrggbb,bg=#rrggbb`, or `None` unless both colours are
+/// exactly `#rrggbb` (lower-cased): it goes into a command chain that must
+/// not fail ([`TmuxManager::set_default_colors`]).
+fn window_style(foreground: &str, background: &str) -> Option<String> {
+    let color = |value: &str| {
+        let hex = value.strip_prefix('#')?;
+        (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| format!("#{}", hex.to_ascii_lowercase()))
+    };
+    let (fg, bg) = (color(foreground)?, color(background)?);
+    Some(format!("fg={fg},bg={bg}"))
+}
+
 /// True when a tmux server's argv is the pre-0.1.13 disclaimed birth.
 ///
 /// tmux servers carry the argv of the client that forked them, so the birthing
@@ -311,6 +324,10 @@ pub struct TmuxManager {
     row_formats: Arc<std::sync::OnceLock<bool>>,
     /// The budget of each tmux call ([`crate::bounded`]).
     pub timeouts: TmuxTimeouts,
+    /// The terminals' default colours as a tmux style, `fg=#rrggbb,bg=#rrggbb`
+    /// ([`Self::set_default_colors`]); `None` until raum's theme is known.
+    /// Shared across clones.
+    default_colors: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for TmuxManager {
@@ -322,6 +339,7 @@ impl Default for TmuxManager {
             dead_cache: Arc::default(),
             row_formats: Arc::default(),
             timeouts: TmuxTimeouts::default(),
+            default_colors: Arc::default(),
         }
     }
 }
@@ -337,6 +355,7 @@ impl TmuxManager {
             dead_cache: Arc::default(),
             row_formats: Arc::default(),
             timeouts: TmuxTimeouts::default(),
+            default_colors: Arc::default(),
         }
     }
 
@@ -361,6 +380,54 @@ impl TmuxManager {
     /// is already running — the socket has to go cold first. A no-op off macOS.
     pub fn set_disclaim_tcc(&self, on: bool) {
         self.disclaim_tcc.store(on, Ordering::Relaxed);
+    }
+
+    /// Tell tmux the terminals' default colours (`#rrggbb` each), as raum's
+    /// theme paints them. tmux answers a program's OSC 10/11 query (what are
+    /// the default foreground and background?) itself, and with only a
+    /// control client attached it knows no colours and answers black for
+    /// both: Codex then shades its composer for a dark background, and Claude
+    /// Code's "match terminal" theme picks its dark palette, on a light theme
+    /// too. tmux answers from the global `window-style`; a control client
+    /// draws nothing, so the option changes nothing else.
+    ///
+    /// Only records them, which is cheap: every new session's chain sets
+    /// them ([`Self::new_session_with_env`]; a `-g` option set on a server
+    /// born just for it is lost when that server exits empty), and
+    /// [`Self::apply_default_colors`] sets them on the live server. Returns
+    /// whether they changed, i.e. whether that call is due. Colours that are
+    /// not `#rrggbb` are ignored. A program already running keeps the answer
+    /// it got; one started later (Codex in a shell pane) gets the new one.
+    pub fn set_default_colors(&self, foreground: &str, background: &str) -> bool {
+        let Some(style) = window_style(foreground, background) else {
+            return false;
+        };
+        let mut current = self
+            .default_colors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current.as_deref() == Some(style.as_str()) {
+            return false;
+        }
+        *current = Some(style);
+        true
+    }
+
+    /// Set the colours [`Self::set_default_colors`] recorded last on the live
+    /// server (nothing when none runs). Blocks on a tmux call. Reads them
+    /// when it runs, so of two racing calls the later colours win.
+    pub fn apply_default_colors(&self) {
+        if let Some(style) = self.default_colors_style() {
+            self.run_quiet(&["set-option", "-g", "window-style", &style]);
+        }
+    }
+
+    /// The style [`Self::set_default_colors`] recorded last.
+    fn default_colors_style(&self) -> Option<String> {
+        self.default_colors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// True when the live server on this socket was born by the *legacy*
@@ -695,6 +762,15 @@ impl TmuxManager {
             "history-limit",
             &history_limit_str,
             ";",
+        ]);
+        // The theme's colours, for the programs that ask
+        // (`set_default_colors`). Only ever `fg=#rrggbb,bg=#rrggbb`
+        // (`window_style`), an option every tmux raum runs on knows, so it
+        // cannot fail the chain.
+        if let Some(style) = self.default_colors_style() {
+            cmd.args(["set-option", "-g", "window-style", &style, ";"]);
+        }
+        cmd.args([
             "new-session",
             "-d",
             "-s",
@@ -831,65 +907,6 @@ impl TmuxManager {
             });
         }
         Ok(())
-    }
-
-    /// Reuse a managed runner only if the previous script still owns the
-    /// pane. Tmux evaluates the guard and enqueues the respawn together.
-    pub fn respawn_managed_script(
-        &self,
-        id: &str,
-        previous_dir: &str,
-        script: &std::path::Path,
-    ) -> Result<bool, TmuxError> {
-        let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
-        let script = script.to_string_lossy();
-        if id.is_empty()
-            || !id.bytes().all(safe)
-            || !previous_dir.starts_with("raum-cmd-")
-            || !previous_dir.bytes().all(safe)
-            || !script.starts_with("/tmp/raum-cmd-")
-            || !script.bytes().all(|b| b == b'/' || safe(b))
-        {
-            return Err(TmuxError::NonZero {
-                status: 1,
-                stderr: "invalid managed runner path or pane".into(),
-            });
-        }
-        // The lead pane is a tmux-made `%N`, safe on this command line.
-        let target = self.lead_target(id)?;
-        let id = target.as_str();
-        let guard = format!(
-            "#{{&&:#{{==:#{{pane_dead}},0}},#{{m:*/{previous_dir}/runner*,#{{pane_start_command}}}}}}"
-        );
-        let launch = format!(
-            "respawn-pane -k -t {id} \"exec /bin/sh '{script}'\"; display-message -p started"
-        );
-        let out = self
-            .cmd()
-            .args([
-                "if-shell",
-                "-F",
-                "-t",
-                id,
-                &guard,
-                &launch,
-                "display-message -p unavailable",
-            ])
-            .output_within(self.timeouts.call)?;
-        if !out.status.success() {
-            return Err(TmuxError::NonZero {
-                status: out.status.code().unwrap_or(-1),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            });
-        }
-        match decode_lossy(out.stdout).trim() {
-            "started" => Ok(true),
-            "unavailable" => Ok(false),
-            output => Err(TmuxError::NonZero {
-                status: 1,
-                stderr: format!("unexpected managed runner response: {output}"),
-            }),
-        }
     }
 
     /// Set the pane's retained history (`TMUX_HISTORY_LIMIT`: how deep a
@@ -2178,7 +2195,8 @@ impl TmuxManager {
     /// %N:pause`). Output written meanwhile is discarded for those clients —
     /// tmux still applies it to the pane — and so is output tmux had queued
     /// for them but not yet written. Each paused client gets a `%pause`
-    /// notification, which the control bridge ignores.
+    /// notification after everything it was sent before, which the control
+    /// bridge takes as its fence (`ControlBridgeHandle::delivered_past_pause`).
     pub fn pause_control_clients(
         &self,
         pane_id: &str,
@@ -2241,7 +2259,10 @@ impl TmuxManager {
     /// With `resume` paused beforehand ([`Self::pause_control_clients`]),
     /// this is an exact cut of those clients' streams: everything they were
     /// sent before the pause is contained in the capture, everything after
-    /// the continue is not.
+    /// the continue is not. The cut falls where tmux's last read of the pane
+    /// ended, often inside a line (a program printing faster than tmux reads
+    /// blocks mid-write): the cursor's row then holds the line's start, and
+    /// the stream after the continue begins with its rest.
     ///
     /// On `Err` the continue may not have run: callers must follow up with
     /// [`Self::resume_control_clients`].
@@ -3434,6 +3455,65 @@ mod tests {
         let listing = String::from_utf8_lossy(&out.stdout);
         let cwd = listing.lines().find_map(|line| line.strip_prefix('n'));
         assert_eq!(cwd, Some(SERVER_DIR), "lsof: {listing}");
+    }
+
+    #[test]
+    fn window_style_takes_only_six_digit_hex_colors() {
+        assert_eq!(
+            window_style("#2F3634", "#eef1f0").as_deref(),
+            Some("fg=#2f3634,bg=#eef1f0")
+        );
+        for (fg, bg) in [
+            ("#fff", "#000000"),
+            ("#2f3634", "eef1f0"),
+            ("#2f3634", "#eef1f0aa"),
+            ("#2f3634", "#eef1fg"),
+            ("#2f3634,bg=red", "#eef1f0"),
+            ("", "#eef1f0"),
+        ] {
+            assert_eq!(window_style(fg, bg), None, "{fg} / {bg}");
+        }
+    }
+
+    /// Programs ask tmux for the default colours (OSC 10/11); it answers from
+    /// the global `window-style`. Colours recorded before the server exists
+    /// reach the server a new session births; later ones reach it live.
+    #[test]
+    fn the_theme_colors_reach_the_server_before_and_after_its_birth() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mgr = TmuxManager::with_socket(format!("raum-colors-{}-{nanos}", std::process::id()));
+        let _guard = KillServerOnDrop(mgr.clone());
+        let window_style = || {
+            let out = mgr
+                .cmd()
+                .args(["show-options", "-gv", "window-style"])
+                .output()
+                .expect("tmux");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // No server yet: recorded, and the set on the cold socket is a no-op.
+        assert!(mgr.set_default_colors("#2f3634", "#eef1f0"));
+        mgr.apply_default_colors();
+        assert!(!mgr.set_default_colors("#2f3634", "#eef1f0"), "unchanged");
+        let here = std::env::current_dir().expect("cwd");
+        mgr.new_session("pane", &here, Some("placeholder"), None)
+            .expect("new session");
+        assert_eq!(window_style(), "fg=#2f3634,bg=#eef1f0");
+
+        assert!(mgr.set_default_colors("#fafafa", "#141418"));
+        mgr.apply_default_colors();
+        assert_eq!(window_style(), "fg=#fafafa,bg=#141418");
+
+        // Not colours: the last good ones stay.
+        assert!(!mgr.set_default_colors("red", "#141418"));
+        mgr.apply_default_colors();
+        assert_eq!(window_style(), "fg=#fafafa,bg=#141418");
     }
 
     /// Kills the test's server however the test ends, so a failed assertion
