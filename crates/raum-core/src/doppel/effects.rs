@@ -35,8 +35,8 @@ mod wording;
 
 pub use apply::{
     ApplyCtx, EMPTY_AFTER_REDACTION, EXCERPT_CHARS, FOCUS_CHANGED, NOTE_GONE, NOTHING_TO_UNDO,
-    QUESTION_ANSWERED, TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, closes, slot_missing,
-    undo, writes_config,
+    QUESTION_ANSWERED, TOO_MANY_COMMITMENTS, UNDO_CHANGED, apply, apply_all, slot_missing, undo,
+    writes_config,
 };
 pub use ingest::{
     ASKED_IN_THE_CHAT, CORRECTION_CHARS, DIRECTION_CHARS, IngestFacts, IngestResult, MAX_DUE_DAYS,
@@ -51,11 +51,6 @@ pub const MAX_EFFECTS: usize = 4;
 pub const PASTED_CHARS: usize = 600;
 /// A message with more lines than this was probably pasted.
 pub const PASTED_LINES: usize = 8;
-/// Gate G4 (plan 20): verdicts in the chat change cards only once the
-/// owner ran the replay's chat arm. Until then every verdict is
-/// `Recorded`: stored, read by learning (`verdicts_since`), but no card
-/// changes. A code constant, not a setting.
-pub const CARD_VERDICTS: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

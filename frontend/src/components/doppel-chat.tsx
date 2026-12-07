@@ -384,14 +384,13 @@ const AllowChoices: Component<{
   />
 );
 
-/** A card's ways to close it. The last stays until a reply can close a
- *  card as wrong (`CARD_VERDICTS`, after the owner's G4 run); it goes in
- *  the same change that switches that on. */
+/** A card's ways to close it. A reply in the chat closes no card (what it
+ *  says is recorded for learning), so "it's wrong" is one of them. */
 const CARD_CLOSE_ACTIONS = [
   { label: "Mark done", what: "mark it done", reason: "already_done" },
   { label: "Remind me tomorrow", what: "snooze it", reason: null },
   { label: "Dismiss", what: "dismiss it", reason: "not_wanted" },
-  { label: "Dismiss — it's wrong", what: "dismiss it", reason: "wrong" }, // until G4
+  { label: "Dismiss — it's wrong", what: "dismiss it", reason: "wrong" },
 ] as const satisfies readonly {
   label: string;
   what: string;

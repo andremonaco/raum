@@ -149,18 +149,6 @@ describe("doppelLaunchPrompt", () => {
       "(doppel:ab12cd)\n\nCover the retry path with a test",
     );
   });
-
-  it("doppelLaunchPrompt: carries the developer's correction", () => {
-    const prompt = doppelLaunchPrompt(
-      item({ correction: "The retry path is in src/backoff.rs, not src/retry.rs." }),
-    );
-    expect(
-      prompt.endsWith(
-        "Context: The agent said it did not run the e2e suite.\n\nThe developer added: The retry path is in src/backoff.rs, not src/retry.rs.",
-      ),
-    ).toBe(true);
-    expect(doppelLaunchPrompt(item({ correction: "  " }))).not.toContain("The developer added");
-  });
 });
 
 const effect = (over: Partial<DoppelEffect> = {}): DoppelEffect => ({

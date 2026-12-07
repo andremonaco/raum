@@ -5,9 +5,7 @@ use crate::doppel::context::{ContextLine, Who};
 use crate::doppel::effects::{Effect, Lean};
 use crate::doppel::model::{DoppelItem, Ledger};
 use crate::doppel::origin::Origin;
-use crate::doppel::prompt::{
-    Follows, build_fix_prompt, build_research_prompt, held_back, ops_schema,
-};
+use crate::doppel::prompt::{Follows, held_back, ops_schema};
 use crate::doppel::situation::{Commitment, Focus, FocusEvidence};
 
 /// 2026-12-04, 10:00 UTC, a Friday.
@@ -789,38 +787,6 @@ fn an_overlong_project_loses_its_shared_part_not_the_conversation_or_the_job() {
     assert!(p.contains("# The message you answer now (#42)"));
     assert!(p.contains("# Your job\n"));
     assert!(p.contains("Set every field you do not use to null.\n"));
-}
-
-#[test]
-fn corrections_reach_fix_and_research_prompts() {
-    let item = DoppelItem {
-        correction: Some(format!("only for the API, not the CLI {KEY}")),
-        ..card()
-    };
-    let research = build_research_prompt("raum", "/repo", &item);
-    assert!(research.contains(
-        "# Why it came up\nIt failed three times on main this week.\nThe developer added: only \
-         for the API, not the CLI [redacted]\n"
-    ));
-    // The decision lines still end the brief.
-    assert!(
-        research
-            .trim_end()
-            .ends_with("DECISION: unfounded — <why it is not a real problem here, in one line>")
-    );
-    let fix = build_fix_prompt(&item, &Ledger::default());
-    assert!(fix.starts_with("(doppel:ab12cd)"));
-    assert!(fix.contains(
-        "Context: It failed three times on main this week.\n\nThe developer added: only for the \
-         API, not the CLI [redacted]"
-    ));
-    for p in [&research, &fix] {
-        assert!(!p.contains("sk-ant"));
-    }
-    // Without a correction nothing is added.
-    let plain = card();
-    assert!(!build_research_prompt("raum", "/repo", &plain).contains("The developer added"));
-    assert!(!build_fix_prompt(&plain, &Ledger::default()).contains("The developer added"));
 }
 
 /// An entry of the project model, as a study or the owner left it.

@@ -1174,8 +1174,7 @@ fn card_verdicts_stay_recorded_until_g4() {
             ..Default::default()
         },
     );
-    // Until the owner ran G4 (`CARD_VERDICTS`), what was said is kept and
-    // the card is as it was.
+    // What was said is kept for learning and the card is as it was.
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].state, EffectState::Recorded);
     let stored = store.load_ledger("p");

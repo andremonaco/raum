@@ -13,10 +13,8 @@
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::effects::VerdictKind;
 use super::knowledge::{ProbeStatus, TargetOrigin, log_read_argv};
 use super::model::{
     DismissReason, DoppelItem, DoppelOp, DoppelOps, Escalation, EscalationMode, Fact, FactState,
@@ -130,21 +128,6 @@ pub const MAX_RESEARCH_CHARS: usize = 8000;
 pub const MAX_MERGED_KEPT: usize = 50;
 
 /// What one observer run did to the ledger.
-/// What a verdict in the chat changes on a card: its `before` and `after`
-/// (`message_effects`), so Undo can put it back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CardState {
-    pub status: ItemStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dismiss_reason: Option<DismissReason>,
-    pub closed_at_ms: u64,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub endorsed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub correction: Option<String>,
-}
-
 /// A card the developer asked for in the chat ([`Ledger::add_requested`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestedTask<'a> {
@@ -157,9 +140,6 @@ pub struct RequestedTask<'a> {
 
 /// Why [`Ledger::add_requested`] added nothing: a live card has that title.
 pub const ALREADY_ON_THE_LIST: &str = "it is already on the list";
-
-/// The most a correction from the chat keeps.
-pub const MAX_CORRECTION_CHARS: usize = 600;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApplyReport {
@@ -1472,92 +1452,6 @@ impl Ledger {
         }
         item.status = ItemStatus::Snoozed;
         item.snoozed_until_ms = Some(until_ms);
-        item.updated_at_ms = now_ms;
-        true
-    }
-
-    /// What a verdict can change on card `id`, as it is now.
-    pub fn card_state(&self, id: &str) -> Option<CardState> {
-        let item = self.items.iter().find(|i| i.id == id)?;
-        Some(CardState {
-            status: item.status,
-            dismiss_reason: item.dismiss_reason,
-            closed_at_ms: item.closed_at_ms,
-            endorsed: item.endorsed,
-            correction: item.correction.clone(),
-        })
-    }
-
-    /// What the developer said in the chat of card `id`: agreed (it stays,
-    /// endorsed), wrong / not wanted / already handled (closed as with the
-    /// card's own buttons; only while it is live), or corrected (their
-    /// correction kept on it; `note` needed). Returns the card's state
-    /// before and after (equal when it already said so); `None` when it
-    /// could not apply: no such card, a closed one, or an empty correction.
-    pub fn apply_verdict(
-        &mut self,
-        id: &str,
-        verdict: VerdictKind,
-        note: Option<&str>,
-        now_ms: u64,
-    ) -> Option<(CardState, CardState)> {
-        let before = self.card_state(id)?;
-        let live = before.status.is_live();
-        match verdict {
-            VerdictKind::Agreed => {
-                let item = self.item_mut(id)?;
-                item.endorsed = true;
-                item.updated_at_ms = now_ms;
-            }
-            VerdictKind::Corrected => {
-                let note = clip(&redact_text(note?.trim()), MAX_CORRECTION_CHARS);
-                if note.is_empty() {
-                    return None;
-                }
-                let item = self.item_mut(id)?;
-                item.correction = Some(note);
-                item.updated_at_ms = now_ms;
-            }
-            VerdictKind::Wrong | VerdictKind::NotWanted | VerdictKind::AlreadyHandled => {
-                if !live {
-                    return None;
-                }
-                let reason = match verdict {
-                    VerdictKind::Wrong => DismissReason::Wrong,
-                    VerdictKind::NotWanted => DismissReason::NotWanted,
-                    _ => DismissReason::AlreadyDone,
-                };
-                self.dismiss(id, reason, now_ms);
-                let item = self.item_mut(id)?;
-                // As `stamp_closures` would, so the state stored as `after`
-                // is the one the next save keeps.
-                item.closed_at_ms = now_ms;
-            }
-        }
-        let after = self.card_state(id)?;
-        Some((before, after))
-    }
-
-    /// Undo a verdict: card `id` goes back to `to`, only while it is still
-    /// `expect` (nobody acted on it since). Returns whether it changed.
-    pub fn restore_card(
-        &mut self,
-        id: &str,
-        expect: &CardState,
-        to: &CardState,
-        now_ms: u64,
-    ) -> bool {
-        if self.card_state(id).as_ref() != Some(expect) {
-            return false;
-        }
-        let Some(item) = self.item_mut(id) else {
-            return false;
-        };
-        item.status = to.status;
-        item.dismiss_reason = to.dismiss_reason;
-        item.closed_at_ms = to.closed_at_ms;
-        item.endorsed = to.endorsed;
-        item.correction.clone_from(&to.correction);
         item.updated_at_ms = now_ms;
         true
     }

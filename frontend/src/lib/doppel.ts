@@ -140,9 +140,6 @@ export interface DoppelItem {
   /** Why the look that raised this was started, when doppel picked the work
    *  on its own: what the card's "Why this?" shows. */
   because?: string;
-  /** What the developer said is wrong with it, from a reply: an agent
-   *  started on it is told. */
-  correction?: string;
   /** The chat message the developer asked for it in. */
   requestedSeq?: number;
 }
@@ -2141,19 +2138,11 @@ export async function researchDoppelItem(slug: string, id: string): Promise<Dopp
  *  first because raum keeps only the first 4 KB of a submitted prompt. Keep
  *  the `doppel:<id>` spelling in sync with `raum_core::doppel::ledger::claim_marker`. */
 export function doppelLaunchPrompt(
-  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why" | "correction">,
+  item: Pick<DoppelItem, "id" | "title" | "prompt" | "why">,
 ): string {
   const body = item.prompt.trim() || item.title.trim();
   const why = item.why.trim();
-  const correction = item.correction?.trim();
-  return [
-    `(doppel:${item.id})\n`,
-    body,
-    why ? `\nContext: ${why}` : "",
-    correction ? `\nThe developer added: ${correction}` : "",
-  ]
-    .join("\n")
-    .trim();
+  return [`(doppel:${item.id})\n`, body, why ? `\nContext: ${why}` : ""].join("\n").trim();
 }
 
 /** Launch `harness` on `item` where it is (its worktree, or the project

@@ -253,13 +253,6 @@ pub struct DoppelItem {
     /// "Why this?" shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub because: Option<String>,
-    /// The developer said in the chat that this card is right.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub endorsed: bool,
-    /// What the developer said is right instead, in the chat (redacted, at
-    /// most 600 characters).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub correction: Option<String>,
     /// The developer asked for this card in the chat, in message `seq`. Their
     /// own task is no verdict on what doppel raises.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -415,10 +408,7 @@ impl DoppelItem {
             || self.research_requested
             || self.dismiss_reason == Some(DismissReason::AlreadyDone)
             // The user merged doppel's fix.
-            || (by_doppel && merged)
-            // They said in the chat that it is right, or how it is right.
-            || self.endorsed
-            || self.correction.is_some();
+            || (by_doppel && merged);
         match self.status {
             // "It's wrong" is a verdict on this card, not on its category —
             // but this card must not come back.

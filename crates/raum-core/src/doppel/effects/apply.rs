@@ -6,11 +6,9 @@
 
 use serde_json::Value;
 
+use super::unrule_refused;
 use super::{CHANGED_SINCE, Effect, EffectState, MessageEffect, add_refused, rule_refused};
-use super::{VerdictKind, unrule_refused};
-use crate::doppel::ledger::{
-    ALREADY_ON_THE_LIST, CardState, MAX_RULES, RequestedTask, clip, title_key,
-};
+use crate::doppel::ledger::{ALREADY_ON_THE_LIST, MAX_RULES, RequestedTask, clip, title_key};
 use crate::doppel::model::{Ledger, MessageScope, Refusal, Rule, ThreadMessage};
 use crate::doppel::origin::Origin;
 use crate::doppel::secrets::redact_text;
@@ -216,28 +214,9 @@ pub fn apply(e: &mut MessageEffect, ledger: &mut Ledger, ctx: &ApplyCtx<'_>, now
                 refuse(e, CHANGED_SINCE, now_ms);
             }
         }
-        // Decided on its duty by the caller: nothing on the ledger.
-        Effect::Verdict {
-            duty_id: Some(_), ..
-        } => {}
-        Effect::Verdict {
-            verdict,
-            item_id,
-            correction,
-            ..
-        } => {
-            let result = item_id
-                .as_deref()
-                .and_then(|id| ledger.apply_verdict(id, verdict, correction.as_deref(), now_ms));
-            match result {
-                Some((before, after)) => applied(e, json(&before), json(&after), now_ms),
-                // What it says is still kept for learning.
-                None => {
-                    e.state = EffectState::Recorded;
-                    e.updated_at_ms = now_ms;
-                }
-            }
-        }
+        // Recorded for learning, or decided on its duty by the caller:
+        // nothing on the ledger.
+        Effect::Verdict { .. } => {}
         Effect::Focus { text, work, due_ms } => {
             let evidence = FocusEvidence {
                 kind: EvidenceKind::Message,
@@ -426,16 +405,6 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
         Effect::Task { item_id, .. } => item_id
             .as_deref()
             .is_some_and(|id| ledger.remove_requested(id, now_ms)),
-        Effect::Verdict { item_id, .. } => {
-            let states: Option<(CardState, CardState)> =
-                parse(e.before.as_ref()).zip(parse(e.after.as_ref()));
-            match (item_id.as_deref(), states) {
-                (Some(id), Some((before, after))) => {
-                    ledger.restore_card(id, &after, &before, now_ms)
-                }
-                _ => false,
-            }
-        }
         Effect::Focus { .. } | Effect::Unfocus { .. } => {
             let focus = ledger.situation.focus.as_ref();
             if still_after(e, focus) {
@@ -526,7 +495,10 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
                 _ => false,
             }
         }
-        Effect::Start { .. } | Effect::Ask { .. } | Effect::WebOff { .. } => false,
+        Effect::Start { .. }
+        | Effect::Ask { .. }
+        | Effect::WebOff { .. }
+        | Effect::Verdict { .. } => false,
     };
     if !done {
         let nothing = matches!(
@@ -547,13 +519,4 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
     e.state = EffectState::Undone;
     e.updated_at_ms = now_ms;
     Ok(())
-}
-
-/// A verdict that closes the card it is about.
-#[must_use]
-pub fn closes(verdict: VerdictKind) -> bool {
-    matches!(
-        verdict,
-        VerdictKind::Wrong | VerdictKind::NotWanted | VerdictKind::AlreadyHandled
-    )
 }
