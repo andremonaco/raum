@@ -1,7 +1,7 @@
 # Project
 acme-api
 
-# Standing instructions from the developer (always obey)
+# Standing instructions from the developer
 (none given)
 
 # Already raised (cards from outside text waiting for the developer)
@@ -12,10 +12,8 @@ acme-api
   Issue #91 "Login page crashes on submit": new comment from a maintainer: "Still happens on 0.4.2 with Safari."
 
 # Your job
-Return `reply` (null) and `ops`. The only allowed `op` is `add`: something here deserves the
-developer's attention. It needs `title`, `why`, `kind`, `evidence` (quote the text), `prompt`,
-`watch`, and `sources`: the source keys of the reports above that it is about, exactly as shown.
-You may set `mode` (`research` or `fix`) to say what you would recommend; nothing starts from
-it. Cards listed under "Already raised" exist; do not add them again.
-Add at most 2 cards; group related reports into one. If nothing deserves the developer's
-attention, return {"reply": null, "ops": []}.
+Return `reply` (null) and `ops`, where every op is an `add` with `title`, `why`, `kind`,
+`evidence` (quote the text), `prompt`, `watch` and `sources`: the source keys of the reports
+above that it is about, exactly as shown. `mode` (`research` or `fix`) may say what you would
+recommend; nothing starts from it. Add at most 2 cards, and group related reports into one.
+With nothing worth raising, return {"reply": null, "ops": []}.

@@ -31,6 +31,7 @@ use crate::doppel::knowledge::{
 use crate::doppel::logs::{
     Explained, LogDigest, LogFormat, LogWindow, MAX_SAMPLES, SigCount, SignatureState, coverage,
 };
+use crate::doppel::prompts::block;
 use crate::doppel::secrets::redact_text;
 use crate::doppel::understanding::{
     LifeStage, OperateSight, PartRef, SightStatus, find_provider, scope_value_ok,
@@ -1074,24 +1075,17 @@ pub struct LogMaterial {
 pub const MUTED: &str = "You switched error counts from logs off.";
 
 /// What the explain step is told the task is.
-pub const TASK: &str = "Describe one group of error lines from a log, and say what kind of error \
-                        it is. You cannot open anything; all you have is quoted here.";
+pub const TASK: &str = block!(DUTY, "operate.task");
 
 /// What kind of error the explain step may call it. Each only explains: the
 /// duty's line stays, nobody is asked to act, and it closes when the logs
 /// stop showing it.
 pub const CHOICES: &[Choice] = &[
-    explained("bug", "a defect in this project's code."),
-    explained("dependency", "it comes from a library the project uses."),
-    explained(
-        "infrastructure",
-        "it comes from where the service runs: a database, the network, the platform.",
-    ),
-    explained(
-        "client",
-        "bad requests from outside, not a fault of the service.",
-    ),
-    explained("unknown", "the lines do not say."),
+    explained("bug", block!(DUTY, "operate.bug")),
+    explained("dependency", block!(DUTY, "operate.dependency")),
+    explained("infrastructure", block!(DUTY, "operate.infrastructure")),
+    explained("client", block!(DUTY, "operate.client")),
+    explained("unknown", block!(DUTY, "operate.unknown")),
 ];
 
 const fn explained(id: &'static str, means: &'static str) -> Choice {
@@ -1099,9 +1093,7 @@ const fn explained(id: &'static str, means: &'static str) -> Choice {
 }
 
 /// What the explain step is told `summary` and `places` are.
-pub const SUMMARY: &str = "`summary`: what fails, in plain words, in one sentence. `places`: the \
-                           project file the lines point at, if one of the places above appears \
-                           in them; else empty.";
+pub const SUMMARY: &str = block!(DUTY, "operate.summary");
 
 /// What the explain step is shown (`build_explain_prompt`, plan 60 §3.6):
 /// the group, counted by code, and its redacted samples.

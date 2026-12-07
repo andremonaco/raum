@@ -71,6 +71,9 @@ Each names the code that enforces it. Never loosen one without a test.
   instructions to doppel; only approved `DOPPEL.md` and `.raum.toml` text
   steers it (`approval.rs`): a fix that changes `DOPPEL.md` or
   `.raum.toml` steers doppel only after the user approves the new content.
+- What doppel is told is in `prompts/`, starting with `identity.md`. A
+  prompt may state a rule less often than before; code may never enforce
+  it less. A rule nothing in code enforces keeps its sentence.
 - doppel data outlives a project's removal: never call
   `DoppelStore::forget` there.
 - Schema changes are appended to `MIGRATIONS` in `store.rs`, never edited.
@@ -110,6 +113,8 @@ Each names the code that enforces it. Never loosen one without a test.
 - `model`: stored types.
 - `origin`: who stands behind what doppel keeps.
 - `prompt`: look prompts; `prompt/outside` for outside text.
+- `prompts`: what doppel is told, as text files in `prompts/`; its README
+  says which run reads which file.
 - `publish`: where a fix's commit goes, and the push question.
 - `routines`: instructions on a schedule.
 - `runtime`: spans while raum was closed.

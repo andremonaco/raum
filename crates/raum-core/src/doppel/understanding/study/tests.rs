@@ -792,22 +792,16 @@ The files below were picked for these slots. Answer only for them.\n"
         .map(|p| p.key)
         .collect();
     assert!(providers.contains(&"fly") && providers.contains(&"app_insights"));
+    // The job's text is the file's; what code adds is the slots, the
+    // providers and the cap.
     let job = format!(
-        "\n# Your job\n\
-Return `reply: null` and `ops` containing only `entry`, `absent` and `forget` operations.\n\
-- `entry`: one thing the material above shows, for one slot listed below. Needs:\n  \
-- `kind`: the slot, as `stage.slot`;\n  \
-- `note`: one plain sentence with the project's real names;\n  \
-- `evidence`: where it is written, each as `path:line \"a few words copied exactly from that line\"`, or `chat N` for chat number N above. At least one. raum checks every quote against the file.\n  \
-- for a slot marked (part) only: `title` as `provider:name`, with a provider from the list below, and in `sources` each value the files spell out, as `key=value path:line`. Never guess a name or a value.\n\
-- `absent`: a slot the material shows does not apply here (a library is not deployed). Needs `kind`, `note` saying why, and `evidence` as above.\n\
-- `forget`: an entry under \"What you have noted\" that the material above shows is wrong. Needs `id`.\n\
-Slots:\n  \
+        "\n{}\nSlots:\n  \
 - `deploy.targets` (part): where it runs: platform and the names of its apps, services or clusters\n  \
 - `observe.monitoring` (part): monitoring or error tracking it reports to\n\
-Providers: {}\n\
-At most 8 entries. Record names of variables and secret stores, never their values. Do not repeat what is already noted. Set every field you do not use to null. If the material shows nothing for a slot, leave the slot out: raum will look again or ask. Do not invent anything.\n",
-        providers.join(", ")
+Providers: {}\n{}\n",
+        crate::doppel::prompts::block!(STUDY, "job"),
+        providers.join(", "),
+        crate::doppel::prompts::block!(STUDY, "job.end").replace("{max}", "8")
     );
     assert!(p.prompt.ends_with(&job), "{}", p.prompt);
     // What it showed is what it can be held to.

@@ -36,6 +36,7 @@ use super::{
 use crate::config::Autonomy;
 use crate::doppel::origin::Origin;
 use crate::doppel::prompt::nothing_warranted;
+use crate::doppel::prompts::{block, fill};
 use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{EvidenceKind, Focus, FocusSource, Situation, WorkState, day_label};
 use crate::doppel::tempo::Pace;
@@ -428,9 +429,11 @@ fn brief_head(
     let _ = write!(p, "Project: {} — {}\n\n{this_run}\n", m.project, m.root);
     let _ = writeln!(
         p,
-        "# The task\nExplore one direction for this project and bring back what you found. You \
-         can read the code{}; you change nothing.\n",
-        if web { " and the web" } else { "" }
+        "# The task\n{}\n",
+        fill(
+            block!(DUTY, "evolve.task"),
+            &[("web", if web { " and the web" } else { "" })]
+        )
     );
     let _ = writeln!(p, "# The direction\n{}", direction(d, m.offset_min, now_ms));
     for line in &m.commitments {
@@ -448,13 +451,7 @@ fn brief_head(
 /// answers in [`explore_schema`].
 fn explore_job(d: &EvolveDetail, this_run: &str, m: &ExploreMaterial, now_ms: u64) -> StepJob {
     let mut p = brief_head(d, this_run, m, false, now_ms);
-    p.push_str(
-        "# Your job\nFind at most three concrete things that would move the project in this \
-         direction, with the best value for the effort. For each, in `findings`: a one-line \
-         `title`, `why` it helps in this direction, the `files` it touches (`path:line`), and a \
-         rough `size` (hours or days).\nIf nothing is worth the developer's time, leave \
-         `findings` empty and say why in `nothing`. That is a complete answer.\n",
-    );
+    let _ = writeln!(p, "# Your job\n{}", block!(DUTY, "evolve.explore"));
     p.push_str(&m.memory);
     p.push_str(&m.playbook);
     StepJob {
@@ -471,13 +468,7 @@ fn explore_job(d: &EvolveDetail, this_run: &str, m: &ExploreMaterial, now_ms: u6
 pub fn explore_brief(duty: &Duty, m: &ExploreMaterial, now_ms: u64) -> String {
     let d = EvolveDetail::of(duty);
     let mut p = brief_head(&d, &super::work::this_run(None), m, true, now_ms);
-    p.push_str(
-        "# Your job\nFind at most three concrete things that would move the project in this \
-         direction, with the best value for the effort. For each: a one-line title, why it helps \
-         in this direction, the files it touches (`path:line`), and a rough size (hours or \
-         days).\nIf nothing is worth the developer's time, answer with the single line\n\
-         `NOTHING WARRANTED: <reason>`. That is a complete answer.\nUnder 400 words.\n",
-    );
+    let _ = writeln!(p, "# Your job\n{}", block!(DUTY, "evolve.brief"));
     p.push_str(&m.memory);
     p.push_str(&m.playbook);
     p
@@ -514,10 +505,15 @@ fn offer_job(d: &EvolveDetail, this_run: &str, m: &ExploreMaterial, now_ms: u64)
     };
     StepJob {
         prompt: format!(
-            "{this_run}\n# The task\nThe developer seems to be working toward: {focus} ({origin}; \
-             from: {sources}).\nSuggest ONE question worth exploring toward it, which a stronger \
-             agent could answer in one read-only run over the code and the web. If nothing is \
-             worth it, return `question: null`.\n"
+            "{this_run}\n# The task\n{}\n",
+            fill(
+                block!(DUTY, "evolve.offer"),
+                &[
+                    ("focus", &focus),
+                    ("origin", &origin),
+                    ("sources", &sources)
+                ]
+            )
         ),
         schema: offer_schema(),
         tool_less: true,

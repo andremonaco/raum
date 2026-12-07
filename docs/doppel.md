@@ -665,8 +665,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   thing failing later is raised as new. Dependency findings are tied to the
   version you were on.
 - **"It's wrong" is about the card**, not a vote against its whole category.
-  That card never comes back, and the model is told its evidence did not
-  hold.
+  That card never comes back, and the model is shown that you called it
+  wrong.
 - **A claim doppel made itself is not your approval.** When a look decides a
   running session already covers a card, that card counts as *redundant* —
   something doppel should not have raised — not as something you acted on.
@@ -2065,7 +2065,10 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 ## Code
 
-- `crates/raum-core/src/doppel/` — model, ledger rules, prompts; `harness/`
+- `crates/raum-core/src/doppel/` — model, ledger rules, prompts;
+  `prompts/` holds what doppel is told as plain text files, compiled in:
+  `identity.md` opens every run doppel makes as itself, and one file per
+  kind of run follows it (its README says which run reads which); `harness/`
   holds the harness contract and one impl per harness; `sources.rs` the
   source registry, custom watches, consent and their state; `routines.rs`
   the schedules; `hydrate.rs` studying a project (in code "hydration" — not

@@ -116,14 +116,14 @@ fn verify_op_in_schema() {
     let p = build_prompt(&ctx(&ledger, &[]));
     assert!(
         p.contains(
-            "- `verify` — for each finished agent turn under \"To decide\" that changed code, say \
+            "| `verify` | for each finished agent turn under \"To decide\" that changed code, say \
              whether the checks for that change were run."
         ),
         "{p}"
     );
     assert!(p.contains(
         "A turn whose checks you report this way is `followed`, or `done` when every check \
-         passed.\n"
+         passed. |\n"
     ));
     let schema = crate::doppel::look::look_schema(&[], false, false);
     let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
@@ -159,17 +159,11 @@ fn followed_checks_reach_a_look_and_what_is_owed_a_chat_answer() {
     assert!(!p.contains("already follows"), "nothing followed: no line");
     c.follows.owed = &owed;
     let look = build_prompt(&c);
+    // In the job's uncut tail, right before the job.
     assert!(
         look.contains(
-            "- add what a session under \"Sessions working now\" covers, or what doppel \
-             already follows;\n"
-        ),
-        "{look}"
-    );
-    assert!(
-        look.contains(
-            "nobody told you.\nChecks and fixes doppel already follows (not new cards):\n- \
-             doppel: cargo test not confirmed on main at a1b2c3d (since 3h)\n"
+            "\n# Checks and fixes doppel already follows\n- doppel: cargo test not confirmed on \
+             main at a1b2c3d (since 3h)\n\n# Your job\n"
         ),
         "{look}"
     );
@@ -223,7 +217,7 @@ fn a_look_is_shown_the_checks_with_their_runs_and_how_to_answer() {
     let p = build_prompt(&c);
     let section = p
         .find(
-            "# Checks and their CI runs — say for each which run covers it, with `verify`\n\
+            "# Checks and their CI runs\n\
              [d1a2b3c4d5e] cargo test not confirmed on main at a1b2c3d — the session said: \
              “I did not run cargo test”\n  run 7: CI, success, at a1b2c3d (this commit)\n",
         )
@@ -231,9 +225,11 @@ fn a_look_is_shown_the_checks_with_their_runs_and_how_to_answer() {
     assert!(section < p.find("\n# Your job\n").unwrap(), "{p}");
     assert!(
         p.contains(
-            "  When you are later shown the CI runs for that commit, say which run covers the \
-             check, or that none does. Never call a check settled without a run you can name; \
-             if nothing covers it after a day, the developer is told once."
+            "\n| `verify` for a check | When you are later shown the CI runs for a check's \
+             commit, say which run covers the check, or that none does. Never call a check \
+             settled without a run you can name; if nothing covers it after a day, the developer \
+             is told once. Needs, for each check under \"Checks and their CI runs\": `id` (the \
+             check's id, `d…`), `kind` `covered` with `note` the run's number, or `kind` `none`. |\n"
         ),
         "{p}"
     );

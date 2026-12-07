@@ -121,7 +121,7 @@ fn outside_prompt_shows_each_report_with_its_source_key() {
     assert!(p.contains("- Saving crashes (issues:41)"), "{p}");
     assert!(!p.contains("Bump the MSRV"), "{p}");
     assert!(!p.contains("a1a1a1"), "{p}");
-    assert!(p.ends_with(OUTSIDE_JOB), "{p}");
+    assert!(p.ends_with(&format!("{}\n", block!(OUTSIDE, "job"))), "{p}");
     assert_eq!(
         authority::shown_sources(&entries),
         ["issues:42".to_string(), "journal:8".to_string()]

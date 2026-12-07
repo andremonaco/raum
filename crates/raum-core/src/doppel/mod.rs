@@ -48,6 +48,7 @@ pub mod look;
 pub mod model;
 pub mod origin;
 pub mod prompt;
+pub(crate) mod prompts;
 pub mod publish;
 pub mod routines;
 pub mod runtime;

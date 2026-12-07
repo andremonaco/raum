@@ -8258,7 +8258,7 @@ mod tests {
                 schema: &raum_core::doppel::chat_prompt::chat_schema(),
             },
             model.as_ref(),
-            raum_core::doppel::chat_prompt::CHAT_SYSTEM_PROMPT,
+            &raum_core::doppel::chat_prompt::chat_system_prompt(),
             &prompt,
             &repo,
             &scratch,

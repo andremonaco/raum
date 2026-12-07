@@ -722,13 +722,11 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
         "{p}"
     );
     // The developer's own instruction, never doppel's learned mute.
-    assert!(p.contains(
-        "# Standing instructions they gave you (never restate one as a lesson)\n- Answer in German\n"
-    ));
+    assert!(p.contains("# Standing instructions they gave you\n- Answer in German\n"));
     assert!(!p.contains("Dependabot"), "{p}");
     // Two ops, and how to weigh them is said once, in the system prompt.
-    assert!(p.contains("- `lesson`: a new lesson, or with `id` one you hold."));
-    assert!(p.contains("- `unlesson`: drop a lesson you hold."));
+    assert!(p.contains("| `lesson` | a new lesson, or with `id` one you hold."));
+    assert!(p.contains("| `unlesson` | drop a lesson you hold."));
     for old in [
         "confirm",
         "contradict",
@@ -738,13 +736,13 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
     ] {
         assert!(!p.contains(old), "{old}: {p}");
     }
-    assert!(p.ends_with("never restate one as a\nlesson.\n"), "{p}");
+    assert!(p.ends_with("never restate one as a lesson.\n"), "{p}");
     for said in [
         "A lesson is something they showed more than once, on different days.",
         "One remark is not a lesson; wait for the second.",
         "When they tell you, in any words, that you have them wrong, drop or rewrite the lesson \
          at once: their answer outranks every count.",
-        "Proposing nothing is a complete answer.",
+        "When nothing needs doing, saying so is a complete answer.",
     ] {
         assert!(
             crate::doppel::REFLECT_SYSTEM_PROMPT.contains(said),

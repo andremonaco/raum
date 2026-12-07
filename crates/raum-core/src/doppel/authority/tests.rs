@@ -233,10 +233,8 @@ fn a_live_outside_card_no_longer_taints_the_clean_look() {
     let look = build_look(&ctx(&ledger, &sessions, &[], ""));
     assert!(!look.authority.outside, "{:?}", look.authority);
     assert!(
-        look.prompt.contains(
-            "- [a1b2c3] from outside text (issues:42); the developer decides on it; do not \
-             add, change or close it"
-        ),
+        look.prompt
+            .contains("- [a1b2c3] from outside text (issues:42); the developer decides on it\n"),
         "{}",
         look.prompt
     );
@@ -361,7 +359,7 @@ fn an_approved_playbook_and_instructions_leave_the_look_inside() {
     );
     assert!(
         look.prompt
-            .contains("# Committed repository guidance (the developer approved it as it is)\n"),
+            .contains("# Guidance committed to the repository (approved by the developer)\n"),
         "{}",
         look.prompt
     );

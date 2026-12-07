@@ -556,8 +556,7 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("It is for raum."));
     assert!(p.contains(
         "Say that something was changed, recorded or started only if it is listed under \
-         \"Recorded for this message\"; you cannot change anything in this run, so never promise \
-         to."
+         \"Recorded for this message\"."
     ));
     // What only a button does: the answer says where the button is.
     assert!(p.contains(
@@ -566,18 +565,13 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
          change that: tell them where the button is. A check: Leave out, in the ⋯ menu of \
          doppel's message asking about the checks. An aim: Not right, in the ⋯ menu beside it in \
          the project's settings, doppel, Where this project stands; an aim also runs out by \
-         itself. `ops` may hold only:\n"
+         itself."
     ));
-    assert!(p.contains("`ops` may hold only:\n- `know` — "));
-    assert!(p.contains("\n- `probe` — one READ-ONLY command"));
+    assert!(p.contains("`ops` may hold:\n"));
+    assert!(p.contains("\n| `know` | "));
+    assert!(p.contains("\n| `probe` | one read-only command"));
     assert!(p.contains("reads log lines or prints secrets"));
-    for gone in [
-        "- `add`",
-        "- `rule`",
-        "- `escalate`",
-        "- `resolve`",
-        "- `ask`",
-    ] {
+    for gone in ["`add`", "`rule`", "`escalate`", "`resolve`", "`ask`"] {
         assert!(!p.contains(gone), "{gone}");
     }
     assert!(p.contains(
@@ -595,8 +589,8 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("It is for all their projects."));
     assert!(p.contains("# The message you answer now (#42, for all their projects)\n"));
     // The system prompt opens with the shared sentence and forbids acting.
-    assert!(CHAT_SYSTEM_PROMPT.starts_with(CHAT_OPENING));
-    assert!(CHAT_SYSTEM_PROMPT.contains("you cannot change, start or record anything"));
+    assert!(chat_system_prompt().starts_with(CHAT_OPENING));
+    assert!(chat_system_prompt().contains("you cannot change, start or record anything"));
 }
 
 #[test]
@@ -792,7 +786,8 @@ fn an_overlong_project_loses_its_shared_part_not_the_conversation_or_the_job() {
     assert!(p.contains("# Where this project stands\n"));
     assert!(p.contains("# The message you answer now (#42)"));
     assert!(p.contains("# Your job\n"));
-    assert!(p.contains("Set every field you do not use to null.\n"));
+    assert!(p.contains("Set every field you do not use to null."));
+    assert!(p.trim_end().ends_with("this project uses. |"));
 }
 
 /// An entry of the project model, as a study or the owner left it.
@@ -985,8 +980,8 @@ fn the_ingest_prompt_lists_noted_entries_and_slots() {
     assert!(at("# What this project releases or runs") < at("# What doppel has noted"));
     assert!(at("# What doppel has noted") < at("# Where a note can go"));
     assert!(at("# Where a note can go") < at("# Your job"));
-    for op in ["- `note` —", "- `wrong` —"] {
-        assert!(at(op) < at("- `question` —"), "{op}");
+    for op in ["| `note` |", "| `wrong` |"] {
+        assert!(at(op) < at("| `question` |"), "{op}");
     }
     for gone in ["`leave_out`", "`unfocus`"] {
         assert!(!p.contains(gone), "{gone}");

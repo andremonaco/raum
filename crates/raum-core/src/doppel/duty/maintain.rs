@@ -31,6 +31,7 @@ use super::{
 };
 use crate::config::Autonomy;
 use crate::doppel::logs::LogDigest;
+use crate::doppel::prompts::block;
 use crate::doppel::secrets::redact_text;
 use crate::doppel::{WATCH_DEPENDABOT_PRS, WATCH_SECURITY_ALERTS};
 use crate::usage::time::parse_rfc3339_ms;
@@ -793,56 +794,55 @@ pub fn signature_line(check: &str, digest: Option<&LogDigest>) -> String {
 }
 
 /// What the step is told the task is.
-pub const TASK: &str = "Follow up one dependency update to a decision.";
+pub const TASK: &str = block!(DUTY, "maintain.task");
 
 /// What the step decides between.
 pub const CHOICES: &[Choice] = &[
     Choice::new(
         "merge",
         Actor::Developer,
-        "safe as it is; say why in `reason`. The developer merges.",
+        block!(DUTY, "maintain.merge"),
         "I suggest merging it",
     )
     .with_reason(),
     Choice::new(
         "fix",
         Actor::Developer,
-        "the project's code must change for the new version; name the places in `places` \
-         as `path:line`.",
+        block!(DUTY, "maintain.fix"),
         "I suggest a fix",
     )
     .with_places(),
     Choice::new(
         "rerun",
         Actor::Developer,
-        "the failure does not come from this update; say which check in `reason`.",
+        block!(DUTY, "maintain.rerun"),
         "I suggest re-running its checks",
     )
     .with_reason(),
     Choice::new(
         "rebase",
         Actor::Developer,
-        "it only conflicts with the default branch.",
+        block!(DUTY, "maintain.rebase"),
         "I suggest rebasing it",
     ),
     Choice::new(
         "hold",
         Actor::Outside,
-        "wait for something outside, such as a fixed release; say what in `reason`.",
+        block!(DUTY, "maintain.hold"),
         "I suggest holding it",
     )
     .with_reason(),
     Choice::new(
         "decline",
         Actor::Developer,
-        "close the update and keep the current version; say why in `reason`.",
+        block!(DUTY, "maintain.decline"),
         "I suggest declining it",
     )
     .with_reason(),
 ];
 
 /// What the step is told `summary` is.
-pub const SUMMARY: &str = "`summary` is one sentence for the developer.";
+pub const SUMMARY: &str = block!(DUTY, "maintain.summary");
 
 /// What the step is shown (`build_maintain_prompt`, plan 60 §3.6): code-made
 /// input only.

@@ -35,6 +35,7 @@ use super::{
 use crate::doppel::WATCH_TIDY;
 use crate::doppel::logs::sha8;
 use crate::doppel::origin::Origin;
+use crate::doppel::prompts::block;
 use crate::doppel::secrets::redact_text;
 use crate::usage::time::local_day_label;
 
@@ -695,13 +696,10 @@ pub fn job(duty: &Duty, this_run: &str) -> StepJob {
     let detail = TidyDetail::of(duty);
     let mut p = String::with_capacity(8 * 1024);
     p.push_str(this_run);
-    p.push_str(
-        "\n# The task\nThese are things the project's own tools and git flagged as left over. \
-         Check how each is used before you call it removable. Propose at most three small \
-         cleanups a coding agent could do in one pull request each, with the files. Nothing \
-         worth cleaning is a complete answer.\n\nFor each cleanup give a `title` (what to do, \
-         under 70 characters), `what` (what to remove, in a sentence or two) and `files` (the \
-         files it changes, relative to the project root).\n\n# What was flagged\n",
+    let _ = write!(
+        p,
+        "\n# The task\n{}\n\n# What was flagged\n",
+        block!(DUTY, "tidy.task")
     );
     for f in &detail.flagged {
         let _ = write!(p, "## {}\n{}\n\n", f.source, f.text);
