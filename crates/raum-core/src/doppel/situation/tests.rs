@@ -938,7 +938,7 @@ fn prompt_lines_table() {
             },
             WorkState::Unknown,
             vec![
-                "Runs at: somewhere the developer named; the developer said people use it".into(),
+                "In use: people use it (the developer said so on 4 Dec)".into(),
                 unknown.into(),
                 "Work: could not tell".into(),
             ],

@@ -4,7 +4,8 @@ use super::*;
 use crate::doppel::knowledge::Probe;
 use crate::doppel::ledger::LedgerLimits;
 use crate::doppel::model::{DoppelOp, DoppelOps};
-use crate::doppel::understanding::{Cite, EntryDraft, Part, parse_slot};
+use crate::doppel::origin::Origin;
+use crate::doppel::understanding::{Cite, EntryDraft, PROVIDERS, Part, parse_slot};
 
 const NOW: u64 = 1_796_385_600_000;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -73,7 +74,7 @@ fn add_part(
 /// A ledger whose study converged.
 fn converged() -> Ledger {
     let mut l = Ledger::default();
-    l.understanding.round.converged_ms = NOW;
+    l.understanding.round.studied_ms = NOW;
     l
 }
 
@@ -103,7 +104,10 @@ fn every_status_check_template_passes_validate_probe() {
         ("vercel", &[]),
         ("url", &[("path", "/health")]),
     ];
-    assert_eq!(samples.len(), STATUS_CHECKS.len());
+    assert_eq!(
+        samples.len(),
+        PROVIDERS.iter().filter(|p| p.status.is_some()).count()
+    );
     for (provider, values) in samples {
         let mut l = Ledger::default();
         let name = if *provider == "url" {
@@ -155,10 +159,10 @@ fn vendor_status_checks_use_their_documented_flags() {
 
 #[test]
 fn every_lookup_passes_validate_probe() {
-    for rule in LOOKUPS {
+    for resource_type in PROVIDERS.iter().filter_map(|p| p.lookup) {
         let command = LOOKUP_COMMAND
             .replace("{name}", "web-ai")
-            .replace("{type}", rule.resource_type);
+            .replace("{type}", resource_type);
         assert!(validate_probe(&command).is_ok(), "{command}");
     }
     // The lookup a web app without a resource group gets.
@@ -230,13 +234,6 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
         Origin::ModelFromOutsideText,
         vec![file_cite(4)],
     );
-    let stale = model_part(&mut l, "fly", "stale-one", &[]);
-    l.understanding
-        .entries
-        .iter_mut()
-        .find(|e| e.id == stale)
-        .unwrap()
-        .stale = true;
     assert!(wanted_checks(&l).is_empty());
     assert_eq!(open_check_question(&mut l, false, NOW), None);
     // From the developer's own words it may.
@@ -250,7 +247,7 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
     );
     let wanted = wanted_checks(&l);
     // Its status check, and counting its errors (plan 60 P6.10); none for
-    // the three parts above.
+    // the two parts above.
     assert_eq!(wanted.len(), 2);
     assert!(wanted.iter().all(|w| w.part == id));
     assert_eq!(wanted[0].command, "fly status -a shop-web");
@@ -492,7 +489,7 @@ fn no_model_op_allows_a_check() {
         // The effect functions of the chat take back, never allow.
         let _ = leave_out(&mut l, &q.id, &q.items[1].key);
         let part = q.items[0].part.clone();
-        let _ = l.wrong_entry(&part, Origin::DeveloperClick, NOW);
+        let _ = l.wrong_entry(&part, 7, NOW);
         let _ = l.understanding.note_from_owner(
             "deploy.targets",
             "It runs on Fly as shop-web",
@@ -544,7 +541,7 @@ fn one_open_question_and_later_ones_at_most_weekly() {
         None,
         "not before the study converged"
     );
-    l.understanding.round.converged_ms = NOW;
+    l.understanding.round.studied_ms = NOW;
     let q = open_check_question(&mut l, false, NOW).unwrap();
     assert!(q.first);
     model_part(&mut l, "heroku", "shop-api", &[]);
@@ -570,7 +567,7 @@ fn observe_off_opens_no_question() {
 }
 
 #[test]
-fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_restore_unpauses_only_those() {
+fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_undo_unpauses_only_those() {
     let (mut l, q) = ledger_with_question();
     answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
     let fly = q
@@ -596,25 +593,24 @@ fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_restore_unpauses_only
     let heroku = q2.items[0].clone();
 
     let entry = l.understanding.entry(&fly.part).cloned().unwrap();
-    let change = l
-        .wrong_entry(&fly.part, Origin::DeveloperClick, NOW)
-        .unwrap();
-    assert!(change.after.is_none());
+    let change = l.wrong_entry(&fly.part, 7, NOW).unwrap();
+    let said: Entry = serde_json::from_value(change.after.unwrap()).unwrap();
+    assert!(said.origin.is_developers() && said.absent);
     let fly_probe = l.knowledge.probes.iter().find(|p| p.id == fly.key).unwrap();
     assert_eq!(fly_probe.paused.as_deref(), Some(PART_WRONG_PAUSED));
     assert_eq!(fly_probe.status, ProbeStatus::Allowed, "still listed");
     assert!(l.knowledge.runnable_probes().all(|p| p.id != fly.key));
 
     let heroku_entry = l.understanding.entry(&heroku.part).cloned().unwrap();
-    l.wrong_entry(&heroku.part, Origin::DeveloperClick, NOW)
-        .unwrap();
+    let change = l.wrong_entry(&heroku.part, 8, NOW).unwrap();
+    let heroku_said: Entry = serde_json::from_value(change.after.unwrap()).unwrap();
     assert!(l.understanding.question.is_none(), "its only item left");
     assert!(
         !l.knowledge.probes.iter().any(|p| p.id == heroku.key),
         "not denied: nothing was asked"
     );
 
-    l.restore_entry(entry).unwrap();
+    l.put_back_entry(&said, Some(entry)).unwrap();
     let fly_probe = l.knowledge.probes.iter().find(|p| p.id == fly.key).unwrap();
     assert_eq!(fly_probe.paused, None);
     let kube_probe = l
@@ -624,7 +620,7 @@ fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_restore_unpauses_only
         .find(|p| p.id == kube.key)
         .unwrap();
     assert_eq!(kube_probe.paused.as_deref(), Some("reads log lines"));
-    l.restore_entry(heroku_entry).unwrap();
+    l.put_back_entry(&heroku_said, Some(heroku_entry)).unwrap();
     assert!(
         l.understanding.question.is_none(),
         "the next question asks again"
@@ -639,13 +635,12 @@ fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_restore_unpauses_only
         .find(|i| i.kind == CheckKind::LookupThenStatus)
         .unwrap();
     answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
-    l.wrong_entry(&lookup.part, Origin::DeveloperClick, NOW)
-        .unwrap();
+    l.wrong_entry(&lookup.part, 9, NOW).unwrap();
     assert!(l.understanding.lookups.is_empty());
 }
 
 #[test]
-fn unnote_removes_the_owners_part_and_what_was_built_from_it_without_a_rejection() {
+fn undoing_a_note_removes_the_owners_part_and_what_was_built_from_it() {
     let mut l = converged();
     let part = Part {
         provider: "fly".into(),
@@ -668,28 +663,23 @@ fn unnote_removes_the_owners_part_and_what_was_built_from_it_without_a_rejection
     answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
     assert_eq!(l.knowledge.runnable_probes().count(), 1);
 
-    let undo = l.unnote_entry(&noted, None).unwrap();
-    assert!(undo.after.is_none());
+    l.put_back_entry(&noted, None).unwrap();
     assert!(l.understanding.entry(&noted.id).is_none());
-    assert!(l.understanding.rejected.is_empty(), "no rejection");
     assert_eq!(l.knowledge.runnable_probes().count(), 0);
     assert_eq!(
         l.knowledge.probes[0].paused.as_deref(),
         Some(PART_WRONG_PAUSED)
     );
     // Gone already: nothing to take back.
-    assert_eq!(
-        l.unnote_entry(&noted, None).map(|_| ()),
-        Err(Refusal::NotFound)
-    );
+    assert_eq!(l.put_back_entry(&noted, None), Err(Refusal::NotFound));
 }
 
 #[test]
-fn unnote_after_a_merge_restores_the_entry_and_pauses_only_checks_built_from_the_added_scope() {
+fn undoing_a_note_merged_into_an_entry_puts_that_entry_back() {
     let mut l = converged();
     // The files name the web app but not its resource group.
     let id = model_part(&mut l, "azure_web_app", "web-ai", &[]);
-    model_part(&mut l, "fly", "shop-web", &[]);
+    let fly = model_part(&mut l, "fly", "shop-web", &[]);
     let before = l.understanding.entry(&id).cloned().unwrap();
     // The developer gives it in the chat.
     let mut part = before.part.clone().unwrap();
@@ -706,47 +696,29 @@ fn unnote_after_a_merge_restores_the_entry_and_pauses_only_checks_built_from_the
         .unwrap();
     assert_eq!(change.target, id);
     assert!(change.before.is_some());
+    assert!(
+        l.understanding.entry(&fly).is_some(),
+        "another part sits beside theirs"
+    );
     let noted = l.understanding.entry(&id).cloned().unwrap();
     assert_eq!(
         noted.part.as_ref().unwrap().scope["resource_group"].from,
         ScopeFrom::Message { seq: 11 }
     );
     let q = open_check_question(&mut l, false, NOW).unwrap();
-    // Status checks, and error counts where a part has them (plan 60
-    // P6.10).
-    assert!(
-        q.items
-            .iter()
-            .all(|i| matches!(i.kind, CheckKind::Status | CheckKind::Errors)),
-        "no lookup needed"
-    );
     answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
     assert_eq!(l.knowledge.runnable_probes().count(), 2);
 
-    // Undo: the entry is back without the group, and only the check built
-    // from it is paused.
-    l.unnote_entry(&noted, Some(before.clone())).unwrap();
+    // Undo: the entry is back without the group. The part stays, so its
+    // checks run on (review 3 F3: no partial Undo of a scope value).
+    l.put_back_entry(&noted, Some(before.clone())).unwrap();
     assert_eq!(l.understanding.entry(&id), Some(&before));
-    let paused: Vec<&str> = l
-        .knowledge
-        .probes
-        .iter()
-        .filter(|p| p.paused.is_some())
-        .map(|p| p.command.as_str())
-        .collect();
-    assert_eq!(
-        paused,
-        ["az webapp show --name web-ai --resource-group rg-shop --query state -o tsv"]
-    );
-    assert!(l.understanding.rejected.is_empty());
+    assert!(l.knowledge.probes.iter().all(|p| p.paused.is_none()));
 
     // The entry changed since the note: refused.
     let mut l2 = converged();
     let id = model_part(&mut l2, "fly", "shop-web", &[]);
     let noted = l2.understanding.entry(&id).cloned().unwrap();
     l2.understanding.entries[0].text = "changed".into();
-    assert_eq!(
-        l2.unnote_entry(&noted, None).map(|_| ()),
-        Err(Refusal::WrongState)
-    );
+    assert_eq!(l2.put_back_entry(&noted, None), Err(Refusal::WrongState));
 }

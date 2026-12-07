@@ -131,7 +131,7 @@ pub fn now_texts(sights: &[StageSight], stage: super::LifeStage) -> Vec<String> 
         .unwrap_or_default()
 }
 
-/// A shop on Fly.io whose study converged: every stage but how it is
+/// A shop on Fly.io whose study finished: every stage but how it is
 /// watched and how secrets are kept has something.
 pub fn shop() -> Ledger {
     let mut l = Ledger::default();
@@ -215,7 +215,7 @@ pub fn shop() -> Ledger {
         "Dependabot opens npm updates weekly",
         file(".github/dependabot.yml", 3, "package-ecosystem: npm"),
     );
-    l.understanding.round.converged_ms = NOW - 60_000;
+    l.understanding.round.studied_ms = NOW - 60_000;
     l.understanding.round.listed =
         "3 docs, 12 chats (Claude Code) and 2 infrastructure files".into();
     l

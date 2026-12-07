@@ -115,10 +115,12 @@ that something new started, chat turns and your clicks work as before.
 
 Every look and chat turn is told how the project works (what it is, what it
 is built with, how it is built, released, run and watched), and what of that
-nobody has found yet. Once the overview is shown, that picture is where
-doppel keeps what a project is and how it runs: a look, a chat turn or a
-scout no longer notes such facts, and whether the files say the project runs
-somewhere comes from it.
+nobody has found yet. That picture is the one place doppel keeps what a
+project is and how it runs: a look, a chat turn or a scout notes no such
+facts, and whether the files say the project runs somewhere comes from it.
+What a look is told about where the project stands adds only what code saw
+happen (a release, a deployment, with their dates) and what you said (that
+people use it, a promise), never where it runs a second time.
 
 ### How often it checks
 
@@ -128,15 +130,15 @@ it already sees, and the tempo sets only how often it checks:
 | Tempo        | When                                             | Watches polled | Looks at most |
 | ------------ | ------------------------------------------------ | -------------- | ------------- |
 | active       | you worked on it in the last day and a half: you typed to an agent (sessions doppel started do not count), committed, or used an agent session there outside raum; or six or more of your prompts and the turns they started in the last few days | every heartbeat | every few minutes, at turn boundaries |
-| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a deployment fact from the project or from you (not one read in an issue or a web page, nor one doppel kept before it recorded where facts came from, until the project's files say it again) | every second heartbeat | every 6 hours |
+| production   | not active, but something runs for others (a deployment seen in the last 30 days that you did not say nobody uses, or a service you said people use), a probe you allowed, or a place it runs that the project's files or you name in doppel's picture of the project (not one read in an issue or a web page, nor one doppel kept before it recorded where things came from, until the files say it again) | every second heartbeat | every 6 hours |
 | quiet        | anything else                                    | every 16th heartbeat | once a day |
 
 Every watch runs in every tempo; quiet only means less often. What doppel
 works on and how many of its dependencies are researched follow where the
 project stands, not its tempo. The daily looks are split equally between
 the projects doppel is on for, at least 3 each, so every project can still
-raise an alert; your budget decides how much of that is used. A fact doppel
-learned from the project's files only sets the tempo: it never counts as
+raise an alert; your budget decides how much of that is used. Where the
+project's files say it runs only sets the tempo: it never counts as
 something running for others. Tempo is doppel's own business and is not shown per
 project; the usage line under the chat's message box says why it works as
 much as it does when you rest the pointer on it.
@@ -337,8 +339,8 @@ You can also tell it how the project works ("it's monitored in Sentry,
 project web"): it notes what you said, close to your words, with your
 message as where it comes from, and only names that are in your message
 exactly as you wrote them. Say that something it noted is wrong and it asks once before
-forgetting it; it does not pick it up from your files again, and checks
-built from it pause until you undo that. No message lets it run a check:
+forgetting it; it keeps that you said so, does not note it from your files again, and
+checks built from it pause until you undo that. No message lets it run a check:
 only **Allow** under its question does.
 
 Two things have a button and no message changes them: leaving one check
@@ -768,17 +770,18 @@ past chats, how it is built, shipped and watched. What it learns goes into a
 **project model** with nine areas, the stages of a project's life: what it
 is, what it is built with, building and testing, how work flows, releases,
 where it runs, how it is watched, dependencies, and security. Each area has
-a few fixed questions (for where it runs: what runs where, how a change gets
-there, which environments there are). Every answer is a note that says where
-it was read, and raum, not the model, decides what is still missing and when
-a note is out of date. (This study is doppel's own; it has nothing to do with
-how raum prepares a new worktree.)
+a few questions, a checklist the study answers (for where it runs: what runs
+where, how a change gets there, which environments there are). Every answer
+is a note that says where it was read, or why the question does not apply
+here, or what the files do not show. What is missing is what the study said
+it could not find, and any area it found nothing for. raum, not the model,
+decides when a note is out of date. (This study is doppel's own; it has
+nothing to do with how raum prepares a new worktree.)
 
 **When.** As soon as you add a project; for every project not studied yet
 when you switch doppel on; when you choose **study the project again** in
 the project's settings under doppel (a full study, started at once). A
-project studied before doppel kept notes on how it works is studied in full
-once more. After that, a check by code alone runs once a day (see *Staying
+project whose files were never studied is studied in full. After that, a check by code alone runs once a day (see *Staying
 current* below), and every week a refresh reads the chats since the last
 study, when there are any. A study that failed is tried again a day later,
 and one interrupted by quitting raum starts over.
@@ -799,17 +802,29 @@ files (`*.bicep`, `*.tf`, `fly.toml`, Helm charts, …), monitoring and
 dependency-update settings. Every line it keeps is numbered and redacted,
 with environment values blanked. What code can tell on its own (the
 languages from the manifests, the CI from the workflows) is noted at once.
-Then up to six runs on the cheap model, one after the other. A pass with
-nothing to read is skipped.
+Then two runs on the cheap model, one after the other, three when the files
+do not fit in one. A run with nothing to read is skipped. Each is given the
+checklist and answers every question: a note with where it is written, the
+reason it does not apply here (a library is not deployed), or what it would
+need to see. Any question may be answered from any file it was shown.
 
-1. **Docs** fills what the project is, its stack, how it is built, tested
-   and run, how work flows in it and how it is released, from `AGENTS.md`,
+1. **Files** reads the material of all nine areas together: `AGENTS.md`,
    `CLAUDE.md`, `README`, `ARCHITECTURE`, `CONTRIBUTING`, `DOPPEL.md`, the
-   Markdown under `docs/`, the manifests and the other files of those
-   stages. A long document is cut down to its outline: every heading and the
-   first paragraph under it. When a README or a doc also says where the
-   project runs or how it is watched, this pass notes that too: each pass
-   is asked every question, and any file it was shown may answer one.
+   Markdown under `docs/`, the manifests, CI workflows, release and deploy
+   files, monitoring and dependency-update settings. A long document is cut
+   down to its outline: every heading and the first paragraph under it. It
+   is also shown the operations commands the sessions ran (`fly`,
+   `kubectl`, `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host,
+   …) with how often each was used, and the **names** of the configuration
+   variables the project expects: the keys of `.env.example`-style files,
+   Compose `environment:` blocks, `fly.toml`'s `[env]`, `secrets.X` and
+   `vars.X` in workflows. A value is never read, and Kubernetes `Secret`
+   manifests are skipped. When a file names a service and the run cannot
+   tell which one (Sentry, but which project), it says so instead of
+   guessing. When the files do not fit in one run, one more run reads the
+   ones left out; it is told which notes raum could not take from the first
+   and why. It proposes no [checks](#observing-the-running-system): checks
+   are built by code.
 2. **Chats** reads the newest sessions of every harness in the project and
    its worktrees (up to 40 per harness): what was asked and how each session
    ended. Claude Code and Codex sessions come from their transcripts,
@@ -819,28 +834,19 @@ nothing to read is skipped.
    learns where things stand and the project's recent history, and may note
    how the project works from a chat; such a note stays unconfirmed until a
    file says the same.
-3. **Infrastructure** fills where it runs, how it is watched, how its
-   dependencies are kept up to date and how its secrets are kept, from those
-   files, the operations commands the sessions ran (`fly`, `kubectl`,
-   `vercel`, `aws`, `terraform`, `ssh`, a `curl` to a real host, …) with how
-   often each was used, and the **names** of the configuration variables the
-   project expects: the keys of `.env.example`-style files, Compose
-   `environment:` blocks, `fly.toml`'s `[env]`, `secrets.X` and `vars.X` in
-   workflows. A value is never read, and Kubernetes `Secret` manifests are
-   skipped. It proposes no [checks](#observing-the-running-system): checks
-   are built by code.
-4. **Looking again at what is unclear**: raum lists what is still missing
-   and looks again, in at most three short passes, each on at most four
-   things and only the files that bear on them, the ones not shown yet
-   first. Nothing is asked twice about the same files. When no such pass is
-   left the study is done, and what is still unclear stays a gap.
 
 **Every note is checked.** Each note says where it is written: a file and
 line with a few words copied from that line, or a chat the pass was shown.
 raum checks each quote against the lines it showed (within three lines) and
 drops a citation that does not match; a note with none left is not kept. The
 name of a deployed app, and a value such as a resource group, must be on a
-cited line too, so the model cannot invent one.
+cited line too, so the model cannot invent one. Only where the project runs
+and how it is watched are noted as named parts (a Fly app, an Azure web app,
+Sentry, …), because code builds checks from them or tells you what it can
+and cannot see there; a registry, a release channel or a secret store is
+noted in words. A note raum does not take
+is not dropped in silence: why goes to the follow-up run when there is one,
+and into raum's log.
 
 **The overview.** When the first study is done, doppel posts its overview
 of the project in the chat, once: what its passes were shown ("I read 5
@@ -860,13 +866,9 @@ its own in the project beyond what is due (see
 **Later.** When a later study changes what it knows about where the project
 runs, how it is watched or its releases, doppel says so in one message
 ("How it is watched changed: Sentry `shop-web`: …"). The other areas change
-quietly; the settings view shows them. After the overview doppel may ask
-about one thing it could not find, as a plain message with no buttons ("I
-still do not know how it is monitored for shop. If you tell me, I will note
-it."): only about where it runs, how it is watched or its releases, only
-for a project something runs for or people rely on, a day after the
-overview at the soonest, at most once a month, and never about the same
-thing within three months.
+quietly; the settings view shows them. What it could not find the overview
+says once and the settings view keeps showing; doppel does not ask about it
+again.
 
 **Answering and correcting it.** Answer a gap, or say a note is wrong, in
 any message to the project, a reply or not (see
@@ -874,18 +876,26 @@ any message to the project, a reply or not (see
 web" becomes your own note, in your words, citing your message; a name or a
 value that is not in your message is not kept. When you pasted the text, or
 answered something written outside raum, it asks before noting it. "That is
-wrong, we left Fly" takes the note out once you confirm it, and pauses the
-checks built from it; Undo in the message's ⋯ menu puts both back. Undo of
-a note takes it out again, and only while it is still as you left it. A
-message never allows a check: a part you name gets checks only through the
-next question, answered with a click.
+wrong, we left Fly" takes the note out once you confirm it, puts your own
+note in its place ("Not Fly.io app `shop-web`"), and pauses the checks built
+from it; Undo in the message's ⋯ menu puts back the note and the checks.
+Undo of a note takes it out again, and puts back what it replaced, only
+while it is still as you left it. Your notes are shown to every later study
+as yours, never to contradict or repeat: while you have a note on a
+question, doppel notes nothing else for it (another running part beside
+yours excepted), and a part you said is wrong is not noted again. A message
+never allows a check: a part you name gets checks only through the next
+question, answered with a click.
 
-**Staying current.** Once a day code compares the files the notes cite with
-what is there now. A quote that moved is followed (within 20 lines), one
-that is gone marks its note stale, and a note whose files are all gone is
-removed. Your own notes are never changed by code. An area whose files
-changed (a new workflow, a new manifest) is studied again in one short pass,
-at most once a day. When nothing changed, no model runs.
+**Staying current.** Once a day code compares each area's files with the
+ones the last study read. An area whose files changed (a new workflow, a
+new manifest, an edited README) is studied again, at most once a day: the
+files run reads that area's files and answers its questions again, and
+raum checks every note that cites a changed file against the new lines. A
+note whose words are no longer there, or whose file is gone, is removed,
+unless the run writes it again. A note that only chats back is removed
+when the newest of them is 120 days old. Your own notes are never changed
+by code. When nothing changed, no model runs.
 
 **raum reads; the model only sees what raum hands it.** raum does all the
 reading itself, skips credential files, and redacts every text before it
@@ -896,13 +906,14 @@ study only learns: it can add and correct notes and facts, never add or
 change cards, and it cannot propose a check.
 
 **What it costs.** A cold start, a project doppel has never seen, is one
-full study: the survey by code, then at most six runs on the cheap model,
-the prompts capped at roughly 64 000 tokens together (40 000 for the first
-three passes, 8 000 for each pass that looks again): a few cents. Later
-studies cost the same or less, and the daily check costs nothing. Every
-pass, those that look again included, waits while today's budget is spent
-or doppel is saving what is left of it; a study that waited goes on another
-day. Studies do not count against `daily_run_cap`.
+full study: the survey by code, then two runs on the cheap model, three
+when the files do not fit in one, the prompts capped at roughly 53 000
+tokens together (20 000 for each files run, 13 000 for the chats run): a
+few cents. Later studies cost the same or less, and the daily check costs
+nothing. A study waits while today's budget is spent or doppel is saving
+what is left of it, and so does the run for the files that did not fit;
+without room for it those files stay unread until the next study. Studies
+do not count against `daily_run_cap`.
 
 **In the project's settings**, under doppel, **How doppel understands this
 project** shows the model: for each area its summary line and its notes,
@@ -910,10 +921,11 @@ each with where it was read (`fly.toml:1`, "a Codex chat on 3 Dec", "you
 said so on 4 Dec") and "(not confirmed)" when no file backs it, then what is
 true right now, what doppel sees, what it cannot see and why, and what it
 has not found yet. It is read-only: what is missing or wrong you tell doppel
-in the chat. Below it, once the overview is shown, **Recent work it noted**
-keeps what lies outside the model: where things stand, the project's recent
-history, and what you added by hand (before the overview this list, titled
-*What it knows about this project*, holds every fact). The line above it
+in the chat. Below it, **What it knows about this project** keeps what lies
+outside the model: where things stand, the project's recent history, and
+what you added by hand. A fact about what the project is or how it runs
+that doppel noted before it held the model goes when the overview is shown;
+one you added stays. The line above it
 says when doppel last studied the project and how much it read, what it is
 reading right now, or why it waits or failed. doppel also picks facts up
 from what you tell it in the chat and from the research scouts; an ordinary
@@ -963,8 +975,8 @@ once, only after you allowed it, and its answer counts only as exactly one
 plain value; otherwise doppel says it could not find it. Every `az` command runs with extension installs switched off
 (`AZURE_EXTENSION_USE_DYNAMIC_INSTALL=no`), errors only and no colour.
 
-A look proposes a check only after the project's first overview, and then
-it waits for the next question. Allowing a set of checks counts as one
+The run that answers you in the chat may propose a check, only after the
+project's first overview, and the check then waits for the next question. Allowing a set of checks counts as one
 approval toward doppel asking to observe on its own. When you tell doppel a
 part is wrong, its checks are paused (they stay listed in the project's
 settings, where Remove works) and run again if you undo that. Every check is
@@ -1003,7 +1015,8 @@ A check is still treated as untrusted:
   reads a probe's output as it is. doppel does not propose one, and refuses
   one you type. A probe like that you allowed earlier is paused: it no
   longer runs, doppel says so once in the chat, and the project's settings
-  under doppel show it as paused. It becomes a **log target** (below).
+  under doppel show it as paused. It stays paused; counting errors where it
+  read is a **log target** (below).
 - 20 seconds and 1 500 characters per run.
 
 **Log targets.** Where doppel may count errors is a log target: a
@@ -1016,14 +1029,6 @@ read-only test. A target comes to exist in only these ways:
 
 - You ask for it in the chat ("watch the errors of deploy/web"): doppel
   takes only where to read from what you wrote, never other flags.
-- A log probe you allowed earlier: when the fixed form reads exactly what
-  the probe read (the same context, namespace, workload and container, or
-  the same app; never further back and never more lines), it becomes an
-  allowed target with your earlier consent, and the chat says so once. When
-  it cannot (a label selector, `--previous`, a second name), the probe
-  stays paused and doppel proposes the closest target it can build, saying
-  which command it replaces. A `journalctl` probe cannot become one: it
-  stays off for good.
 - A part of the project the files name (see
   [Getting to know a project](#getting-to-know-a-project)): a Fly app or a
   Kubernetes deployment with its namespace where it runs, an Application
@@ -1035,8 +1040,7 @@ read-only test. A target comes to exist in only these ways:
 A proposed target waits for your click, whatever `observe` says: it is an
 item of the one check question ("count errors in deploy/web in namespace
 app every 15 minutes"), with a note on what leaves this computer. **Not
-these** or **Leave out** says no to the target and to the probe it
-replaces. A look never creates one, at most three are kept per project, and
+these** or **Leave out** says no to the target. A look never creates one, at most three are kept per project, and
 nothing doppel learns or forgets removes one: only you can. The project's
 settings under doppel list them under **Logs it reads**, each with what it
 is doing ("reading", "cannot read: …", "waiting for your answer in the
@@ -1893,6 +1897,7 @@ daily_strong_cap      = 6
 research              = "ask"           # "auto" | "ask" | "off"
 research_web          = true            # investigations it starts on its own may use the web
 fix                   = "ask"
+push                  = "ask"           # push a fix's reviewed commit and open its pull request
 observe               = "ask"           # probes of the running system
 auto_merge_dependabot = "off"           # "off" | "patch" | "minor"
 # instructions        = ["Answer in German"]
@@ -2086,8 +2091,7 @@ ledger that no longer parses is moved to the `quarantine` table.
   `understanding.rs` the project model, with `understanding/survey.rs` (what
   code reads), `study.rs` (the passes and freshness), `checks.rs` (the checks
   and their one question), `state.rs` (what it sees per area) and
-  `overview.rs` (the overview, later notes, gap questions and the settings
-  view).
+  `overview.rs` (the overview, later notes and the settings view).
   The per-project overlay is `DoppelOverlay` / `resolve_doppel_config` in
   `crates/raum-core/src/config.rs`.
 - `crates/raum-core/src/review/transcript/sessions.rs` — a project's recent
@@ -2099,8 +2103,8 @@ ledger that no longer parses is moved to the `quarantine` table.
   fix), `reach.rs` (banners, when the user left), `briefing.rs` (what
   happened while away), `situation.rs` (what code reads of where a project
   stands), `pick.rs` (the one picker for the whole app), `duties/` (what
-  following a duty reads: CI runs, workflow files, pull requests,
-  deployments, replies, issues, dependency updates; `duties/work.rs` the
+  following a duty reads: CI runs, pull requests, deployments, replies,
+  issues, dependency updates; `duties/work.rs` the
   paid steps: their gate, one at a time, their runs, and the card Fix,
   Investigate and Clean up work on), `picture.rs` (what a
   project's settings show of it: what is owed and where it stands),
@@ -2125,7 +2129,7 @@ with `RAUM_DOPPEL_SCOUT=/path/to/project:package` it also scouts that
 dependency. `RAUM_DOPPEL_MODEL` pins the model (OpenCode needs one).
 
 `RAUM_DOPPEL_HYDRATE=/path/to/project cargo test -p raum live_hydration -- --ignored --nocapture`
-studies a real project with the three tool-less passes and prints what each
+studies a real project with the tool-less passes and prints what each
 learned (`RAUM_DOPPEL_DUMP=<dir>` writes the prompts there, `RAUM_DOPPEL_DRY=1`
 runs nothing). `RAUM_DOPPEL_CANARY=1 cargo test -p raum live_secret_canary -- --ignored --nocapture`
 plants credential files with a marker in a throwaway repository and asks

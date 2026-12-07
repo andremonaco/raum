@@ -501,7 +501,7 @@ fn watched_by_insights(svc: &DoppelService, until: u64) -> (String, String) {
                 DAY0,
             )
             .unwrap();
-        ledger.understanding.round.converged_ms = DAY0;
+        ledger.understanding.round.studied_ms = DAY0;
         let q = open_check_question(ledger, false, DAY0).unwrap();
         let item = q.items.iter().find(|i| i.part == part).unwrap();
         assert_eq!(

@@ -5,13 +5,11 @@
 //! [`validate_probe`]. What a fetch returns goes straight into the log
 //! reducer (`doppel/logs.rs`); no line of it reaches a look.
 //!
-//! A target comes to exist in three ways here: a chat turn's `probe` op
-//! that reads logs becomes a proposal ([`Knowledge::propose_log_target`]);
-//! an allowed probe that read logs, paused by
-//! [`Knowledge::pause_log_reads`], becomes an allowed target when the
-//! template reproduces it exactly, and a proposal built from what carries
-//! over when it does not ([`Knowledge::convert_paused_probes`]). A
-//! proposal is allowed only from the check question
+//! A target comes to exist in two ways here: a chat turn's `probe` op that
+//! reads logs becomes a proposal ([`Knowledge::propose_log_target`]). A
+//! probe that read logs stays paused ([`Knowledge::pause_log_reads`]); the
+//! part-based proposal below asks again. A proposal is allowed only from
+//! the check question
 //! ([`Knowledge::allow_target`], called by `answer_checks`), never by a
 //! model, whatever `observe` says. A model's `forget` never removes one.
 //! A target for a part of the project model (plan 60 §3.9) is proposed by
@@ -24,7 +22,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Knowledge, LOG_READ_PAUSED, Probe, ProbeStatus, is_log_read, validate_probe};
+use super::{Knowledge, ProbeStatus, is_log_read, validate_probe};
 use crate::doppel::logs::LogFormat;
 use crate::doppel::origin::Origin;
 use crate::doppel::understanding::scope_value_ok;
@@ -297,43 +295,22 @@ impl LogTarget {
             .map(|f| f.argv.join(" "))
             .unwrap_or_default()
     }
-
-    /// The target that reproduces `probe` exactly (the same context,
-    /// namespace, workload and container, or app; its `--since` and
-    /// `--tail` kept as limits), or why the template cannot.
-    pub fn from_probe(probe: &Probe) -> Result<LogTarget, String> {
-        let argv = validate_probe(&probe.command)?;
-        let read = read_log_command(&argv)?;
-        if let Some(why) = read.not_carried.first() {
-            return Err(why.clone());
-        }
-        Ok(read.target(true))
-    }
 }
 
-/// What a log-reading argv says, in the template's terms.
+/// What a log-reading argv says, in the template's terms: where it reads.
+/// Its other flags are not carried over.
 #[derive(Debug, Clone, Default)]
 struct LogRead {
     provider: LogProvider,
     scope: BTreeMap<String, String>,
-    limits: LogLimits,
-    /// What the template cannot reproduce, one sentence each.
-    not_carried: Vec<String>,
 }
 
 impl LogRead {
-    fn target(&self, keep_limits: bool) -> LogTarget {
+    fn target(&self) -> LogTarget {
         LogTarget {
             provider: self.provider,
             scope: self.scope.clone(),
-            limits: if keep_limits {
-                LogLimits {
-                    since_s: self.limits.since_s,
-                    tail: Some(self.limits.tail.unwrap_or(DEFAULT_TAIL).min(DEFAULT_TAIL)),
-                }
-            } else {
-                LogLimits::new_target()
-            },
+            limits: LogLimits::new_target(),
             label: log_target_label(self.provider, &self.scope),
             ..LogTarget::default()
         }
@@ -375,28 +352,6 @@ pub fn log_target_label(provider: LogProvider, scope: &BTreeMap<String, String>)
             }
         }
     }
-}
-
-/// A `--since` duration as kubectl takes it (`3600s`, `1h`, `2h30m`), in
-/// seconds. `None` for anything finer than seconds or malformed.
-fn duration_s(text: &str) -> Option<u64> {
-    let mut total = 0u64;
-    let mut number = String::new();
-    for c in text.chars() {
-        if c.is_ascii_digit() {
-            number.push(c);
-            continue;
-        }
-        let n: u64 = number.parse().ok()?;
-        number.clear();
-        total += n * match c {
-            'h' => 3600,
-            'm' => 60,
-            's' => 1,
-            _ => return None,
-        };
-    }
-    (number.is_empty() && total > 0).then_some(total)
 }
 
 /// One flag and its value, whether written `--flag value` or
@@ -441,52 +396,24 @@ fn read_kubectl(args: &[String]) -> Result<LogRead, String> {
         }
         let name = arg.split_once('=').map_or(arg, |(f, _)| f);
         let set = |read: &mut LogRead, key: &str, v: Option<&str>| {
-            let v = v.unwrap_or_default();
-            if read.scope.contains_key(key) {
-                read.not_carried.push(format!("it names a {key} twice"));
-            } else {
-                read.scope.insert(key.to_string(), v.to_string());
-            }
+            read.scope
+                .entry(key.to_string())
+                .or_insert_with(|| v.unwrap_or_default().to_string());
         };
         match name {
             "--context" => set(&mut read, "context", flag_value(args, &mut i, arg)),
             "-n" | "--namespace" => set(&mut read, "namespace", flag_value(args, &mut i, arg)),
             "-c" | "--container" => set(&mut read, "container", flag_value(args, &mut i, arg)),
-            "--since" => {
-                let v = flag_value(args, &mut i, arg).unwrap_or_default();
-                match duration_s(v) {
-                    Some(s) => read.limits.since_s = Some(s),
-                    None => read
-                        .not_carried
-                        .push(format!("`--since={v}` cannot be carried over")),
-                }
+            "--since" | "--tail" => {
+                let _ = flag_value(args, &mut i, arg);
             }
-            "--tail" => {
-                let v = flag_value(args, &mut i, arg).unwrap_or_default();
-                match v.parse::<i64>() {
-                    // -1 reads everything: the target's own cap is narrower.
-                    Ok(-1) => {}
-                    Ok(n) if n >= 0 => read.limits.tail = u32::try_from(n).ok(),
-                    _ => read
-                        .not_carried
-                        .push(format!("`--tail={v}` cannot be carried over")),
-                }
-            }
-            "--timestamps" if !arg.contains('=') || arg.ends_with("=true") => {}
-            "-l" | "--selector" => {
-                selector = flag_value(args, &mut i, arg);
-                read.not_carried
-                    .push("a label selector cannot be carried over".to_string());
-            }
+            "-l" | "--selector" => selector = flag_value(args, &mut i, arg),
             _ => {
-                // `--previous`, `--all-containers`, `--cluster`,
-                // `--since-time`, `--limit-bytes`, `--prefix`, …: the
+                // `--previous`, `--all-containers`, `--cluster`, …: the
                 // template has none of them. A flag's value goes with it.
                 if !arg.contains('=') && super::VALUE_FLAGS.contains(&arg) {
                     i += 1;
                 }
-                read.not_carried
-                    .push(format!("`{name}` cannot be carried over"));
             }
         }
     }
@@ -518,8 +445,6 @@ fn read_kubectl(args: &[String]) -> Result<LogRead, String> {
         [_, ..] => {
             read.scope
                 .insert("workload".to_string(), words[1].to_string());
-            read.not_carried
-                .push("a second name cannot be carried over".to_string());
         }
     }
     if let Some((key, _)) = read.scope.iter().find(|(_, v)| !scope_value_ok(v)) {
@@ -546,21 +471,14 @@ fn read_fly(args: &[String]) -> Result<LogRead, String> {
         match name {
             "-a" | "--app" => {
                 let v = flag_value(args, &mut i, arg).unwrap_or_default();
-                if read
-                    .scope
-                    .insert("app".to_string(), v.to_string())
-                    .is_some()
-                {
-                    read.not_carried.push("it names an app twice".to_string());
-                }
+                read.scope
+                    .entry("app".to_string())
+                    .or_insert_with(|| v.to_string());
             }
-            "--no-tail" => {}
             _ => {
                 if !arg.contains('=') && super::VALUE_FLAGS.contains(&arg) {
                     i += 1;
                 }
-                read.not_carried
-                    .push(format!("`{name}` cannot be carried over"));
             }
         }
     }
@@ -605,15 +523,6 @@ fn target_id(k: &Knowledge, text: &str) -> String {
         }
         salt += 1;
     }
-}
-
-/// What converting one paused probe did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Converted {
-    /// Reproduced exactly: an allowed target, the probe dropped.
-    Exactly { command: String, target: String },
-    /// A proposal built from what carries over; the probe stays paused.
-    Proposed { command: String, target: String },
 }
 
 impl Knowledge {
@@ -678,89 +587,11 @@ impl Knowledge {
         now: u64,
     ) -> Result<String, String> {
         let read = read_log_command(argv)?;
-        let mut target = read.target(false);
+        let mut target = read.target();
         target.status = ProbeStatus::Proposed;
         target.origin = origin;
         target.notify = origin == TargetOrigin::Chat;
         self.add_target(target, now)
-    }
-
-    /// Turn the paused probes that read logs into targets: an allowed one
-    /// the template reproduces exactly becomes an allowed target with the
-    /// same consent and is dropped; any other one, allowed or proposed,
-    /// becomes a proposal built from what carries over, and stays paused
-    /// until the check question settles it. A probe nothing can be built
-    /// from stays paused (the question asks about it). Calling it again
-    /// changes nothing.
-    pub fn convert_paused_probes(&mut self, now: u64) -> Vec<Converted> {
-        let mut out = Vec::new();
-        let paused: Vec<Probe> = self
-            .probes
-            .iter()
-            .filter(|p| p.paused.as_deref() == Some(LOG_READ_PAUSED))
-            .filter(|p| p.status != ProbeStatus::Denied)
-            .filter(|p| {
-                !self
-                    .log_targets
-                    .iter()
-                    .any(|t| t.probe.as_deref() == Some(p.id.as_str()))
-            })
-            .cloned()
-            .collect();
-        for probe in paused {
-            let exact = (probe.status == ProbeStatus::Allowed)
-                .then(|| LogTarget::from_probe(&probe).ok())
-                .flatten();
-            if let Some(mut target) = exact {
-                target.status = ProbeStatus::Allowed;
-                target.origin = TargetOrigin::Probe;
-                target.was = Some(probe.command.clone());
-                target.allowed_by = Some(Origin::DeveloperClick);
-                if let Ok(id) = self.add_target(target, now) {
-                    self.probes.retain(|p| p.id != probe.id);
-                    out.push(Converted::Exactly {
-                        command: probe.command.clone(),
-                        target: id,
-                    });
-                }
-                continue;
-            }
-            let Some(read) = validate_probe(&probe.command)
-                .ok()
-                .and_then(|argv| read_log_command(&argv).ok())
-            else {
-                continue;
-            };
-            let mut target = read.target(true);
-            target.status = ProbeStatus::Proposed;
-            target.origin = TargetOrigin::Probe;
-            target.probe = Some(probe.id.clone());
-            target.was = Some(probe.command.clone());
-            if let Ok(id) = self.add_target(target, now) {
-                out.push(Converted::Proposed {
-                    command: probe.command.clone(),
-                    target: id,
-                });
-            }
-        }
-        out
-    }
-
-    /// The paused probes no target can be built from: the check question
-    /// asks about each, and either answer denies it.
-    pub fn unconvertible_probes(&self) -> impl Iterator<Item = &Probe> {
-        self.probes.iter().filter(|p| {
-            p.paused.as_deref() == Some(LOG_READ_PAUSED)
-                && p.status == ProbeStatus::Allowed
-                && !self
-                    .log_targets
-                    .iter()
-                    .any(|t| t.probe.as_deref() == Some(p.id.as_str()))
-                && validate_probe(&p.command)
-                    .ok()
-                    .and_then(|argv| read_log_command(&argv).ok())
-                    .is_none()
-        })
     }
 
     /// A target for part `part_id` of the project model, built by code

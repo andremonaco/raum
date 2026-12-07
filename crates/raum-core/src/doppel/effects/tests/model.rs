@@ -13,7 +13,7 @@ use crate::doppel::understanding::checks::{
     CheckAnswer, CheckItem, CheckQuestion, PART_WRONG_PAUSED, answer_checks, open_check_question,
 };
 use crate::doppel::understanding::{
-    Cite, Entry, EntryDraft, MAX_PER_SLOT, Part, ScopeFrom, Understanding, parse_slot,
+    Cite, Entry, EntryDraft, Part, ScopeFrom, Understanding, parse_slot,
 };
 use crate::usage::time::parse_rfc3339_ms;
 
@@ -171,7 +171,7 @@ fn fly_part(l: &mut Ledger) -> String {
 /// A ledger whose study converged, so a check question can open.
 fn converged() -> Ledger {
     let mut l = Ledger::default();
-    l.understanding.round.converged_ms = now() - 3_600_000;
+    l.understanding.round.studied_ms = now() - 3_600_000;
     l
 }
 
@@ -473,11 +473,15 @@ fn saying_an_entry_is_wrong_always_asks_and_undo_brings_it_back() {
     let labels: Vec<String> = choices(&e, "shop").into_iter().map(|c| c.label).collect();
     assert_eq!(labels, ["Forget it", "Keep it"]);
 
-    // Their click goes through `Ledger::wrong_entry`.
+    // Their click goes through `Ledger::wrong_entry`: their correction
+    // takes its place.
     apply_to(&mut e, &mut l, true);
     assert_eq!(e.state, EffectState::Applied, "{e:?}");
-    assert!(l.understanding.entry(&id).is_none());
-    assert!(l.understanding.rejected.contains_key(&id));
+    let said = l.understanding.entry(&id).unwrap();
+    assert_eq!(
+        (said.origin, said.absent, said.text.as_str()),
+        (Origin::DeveloperTyped, true, "Not Fly.io app `shop-web`")
+    );
     assert_eq!(
         l.knowledge.probes[0].paused.as_deref(),
         Some(PART_WRONG_PAUSED)
@@ -498,12 +502,14 @@ fn saying_an_entry_is_wrong_always_asks_and_undo_brings_it_back() {
         Some("Undo: bring back \"It runs on Fly as shop-web\"")
     );
 
-    // Undo goes through `Ledger::restore_entry`.
+    // Undo puts back what was there.
     let again = e.clone();
     undo(&mut e, &mut l, now()).unwrap();
     assert_eq!(e.state, EffectState::Undone);
-    assert!(l.understanding.entry(&id).is_some());
-    assert!(!l.understanding.rejected.contains_key(&id));
+    assert_eq!(
+        l.understanding.entry(&id).map(|x| x.text.as_str()),
+        Some("It runs on Fly as shop-web")
+    );
     assert_eq!(l.knowledge.probes[0].paused, None, "resumed");
     // Once an entry with that id is back, Undo is refused.
     let mut again = again;
@@ -512,26 +518,23 @@ fn saying_an_entry_is_wrong_always_asks_and_undo_brings_it_back() {
         Err(UNDO_CHANGED.to_string())
     );
 
-    // And when the slot filled up since.
+    // And when they said more about it since.
     let mut l = Ledger::default();
     let id = fly_part(&mut l);
     let r = ingest(vec![naming("wrong", &id)], text, &l);
     let mut e = r.effects[0].clone();
     apply_to(&mut e, &mut l, true);
     assert_eq!(e.state, EffectState::Applied);
-    for n in 0..MAX_PER_SLOT {
-        l.understanding
-            .note_from_owner(
-                "deploy.targets",
-                &format!("It also runs on server {n}"),
-                None,
-                20 + n as u64,
-                now(),
-            )
-            .unwrap();
-    }
+    let fly = Part {
+        provider: "fly".into(),
+        name: "shop-web".into(),
+        ..Part::default()
+    };
+    l.understanding
+        .note_from_owner("deploy.targets", "We left it in May", Some(fly), 20, now())
+        .unwrap();
     assert_eq!(undo(&mut e, &mut l, now()), Err(UNDO_CHANGED.to_string()));
-    assert!(l.understanding.entry(&id).is_none());
+    assert!(l.understanding.entry(&id).unwrap().origin.is_developers());
 
     // A note gone before the click.
     let mut l = Ledger::default();
@@ -544,7 +547,7 @@ fn saying_an_entry_is_wrong_always_asks_and_undo_brings_it_back() {
 }
 
 #[test]
-fn undoing_a_note_goes_through_unnote_entry() {
+fn undoing_a_note_puts_back_what_was_there() {
     let mut l = converged();
     let text = "it runs on Fly as shop-web";
     let r = ingest(
@@ -572,7 +575,7 @@ fn undoing_a_note_goes_through_unnote_entry() {
     assert_eq!(allowed.len(), 1);
     l.understanding.question = Some(asking("q2", "c9", &id, "whether shop-web answers"));
 
-    // The freshness check touching it does not count as a change.
+    // A pass writing it again since does not count as a change.
     if let Some(entry) = l.understanding.entries.iter_mut().find(|x| x.id == id) {
         entry.seen_ms += 5;
     }
@@ -589,10 +592,6 @@ fn undoing_a_note_goes_through_unnote_entry() {
         .find(|p| p.id == allowed[0])
         .unwrap();
     assert_eq!(check.paused.as_deref(), Some(PART_WRONG_PAUSED));
-    assert!(
-        !l.understanding.rejected.contains_key(&id),
-        "undoing a note is not saying it is wrong"
-    );
 
     // An entry changed since is left alone.
     let mut l = Ledger::default();

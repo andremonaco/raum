@@ -8,11 +8,12 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, json, scope_ok, scope_value_ok};
+use super::{
+    Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, find_provider, scope_ok, scope_value_ok,
+};
 use crate::doppel::duty::operate::{OperateWay, observe, target_item};
 use crate::doppel::knowledge::{LogTarget, MAX_LOG_TARGETS, ProbeStatus, validate_probe};
 use crate::doppel::model::{Ledger, Refusal};
-use crate::doppel::origin::Origin;
 use crate::doppel::situation::Change;
 
 /// What an item of the question runs.
@@ -96,17 +97,17 @@ impl Lookup {
 /// Why a check no longer runs after the developer called its part wrong.
 pub const PART_WRONG_PAUSED: &str = "built from something you said is wrong";
 
-/// A status check code builds for a part of one provider (plan 25 §3.10).
-/// Flags checked against the CLIs' own `--help`: az 2.81.0 (`webapp show`,
+/// A status check code builds for a part of one provider (plan 25 §3.10),
+/// kept on the provider ([`super::Provider::status`]). Flags checked
+/// against the CLIs' own `--help`: az 2.81.0 (`webapp show`,
 /// `functionapp show`, `containerapp show`: `--name`, `--resource-group`,
 /// `--query`, `-o`), kubectl 1.34.1 (`get`, `-n`, `-o wide`), curl 8.7.1.
 /// Not installed here, checked against their reference pages: `fly status`
 /// (`-a`, one-shot unless `--watch`), `heroku ps` (`-a`), `wrangler
 /// deployments list` (`--name`), `vercel list [project]` (the `ls` alias is
 /// not documented).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusCheck {
-    pub provider: &'static str,
     /// `{name}` and each of `needs` as `{key}`.
     pub command: &'static str,
     /// Scope keys the command needs.
@@ -114,112 +115,8 @@ pub struct StatusCheck {
     pub label: &'static str,
 }
 
-const fn status(
-    provider: &'static str,
-    command: &'static str,
-    needs: &'static [&'static str],
-    label: &'static str,
-) -> StatusCheck {
-    StatusCheck {
-        provider,
-        command,
-        needs,
-        label,
-    }
-}
-
-const RG: &[&str] = &["resource_group"];
-
-/// Every status check code may build, exact.
-pub const STATUS_CHECKS: &[StatusCheck] = &[
-    status(
-        "fly",
-        "fly status -a {name}",
-        &[],
-        "whether the Fly app `{name}` is up",
-    ),
-    status(
-        "kubernetes",
-        "kubectl get deployment {name} -n {namespace} -o wide",
-        &["namespace"],
-        "whether `{name}` in `{namespace}` is running",
-    ),
-    status(
-        "azure_web_app",
-        "az webapp show --name {name} --resource-group {resource_group} --query state -o tsv",
-        RG,
-        "whether the web app `{name}` is running",
-    ),
-    status(
-        "azure_functions",
-        "az functionapp show --name {name} --resource-group {resource_group} --query state -o tsv",
-        RG,
-        "whether the function app `{name}` is running",
-    ),
-    status(
-        "azure_container_app",
-        "az containerapp show --name {name} --resource-group {resource_group} --query \
-         properties.runningStatus -o tsv",
-        RG,
-        "whether the container app `{name}` is running",
-    ),
-    status(
-        "heroku",
-        "heroku ps -a {name}",
-        &[],
-        "whether the Heroku app `{name}` is up",
-    ),
-    status(
-        "cloudflare_workers",
-        "wrangler deployments list --name {name}",
-        &[],
-        "the latest deployments of the Worker `{name}`",
-    ),
-    status(
-        "vercel",
-        "vercel list {name}",
-        &[],
-        "the latest deployments of `{name}`",
-    ),
-    status(
-        "url",
-        "curl -fsS -m 5 https://{name}{path}",
-        &["path"],
-        "whether `https://{name}{path}` answers",
-    ),
-];
-
-/// A scope value looked up once by name, for these providers.
-#[derive(Debug, Clone, Copy)]
-pub struct LookupRule {
-    pub providers: &'static [&'static str],
-    pub key: &'static str,
-    pub resource_type: &'static str,
-}
-
-/// Every lookup code may build.
-pub const LOOKUPS: &[LookupRule] = &[
-    LookupRule {
-        providers: &["azure_web_app", "azure_functions"],
-        key: "resource_group",
-        resource_type: "Microsoft.Web/sites",
-    },
-    LookupRule {
-        providers: &["azure_container_app"],
-        key: "resource_group",
-        resource_type: "Microsoft.App/containerApps",
-    },
-    LookupRule {
-        providers: &["app_insights"],
-        key: "resource_group",
-        resource_type: "Microsoft.Insights/components",
-    },
-    LookupRule {
-        providers: &["log_analytics"],
-        key: "resource_group",
-        resource_type: "Microsoft.OperationalInsights/workspaces",
-    },
-];
+/// The one scope value a lookup finds ([`super::Provider::lookup`]).
+const LOOKED_UP: &str = "resource_group";
 
 const LOOKUP_COMMAND: &str =
     "az resource list --name {name} --resource-type {type} --query [].resourceGroup -o tsv";
@@ -256,7 +153,7 @@ fn fill(
 /// code may build a check from, or a value is missing.
 pub fn status_check(entry: &Entry) -> Option<(String, String)> {
     let part = buildable(entry)?;
-    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
+    let check = find_provider(&part.provider)?.status?;
     let command = fill(check.command, &part.name, &part.scope, check.needs)?;
     validate_probe(&command).ok()?;
     let label = fill(check.label, &part.name, &part.scope, check.needs)?;
@@ -276,28 +173,26 @@ fn buildable(entry: &Entry) -> Option<&super::Part> {
 /// placeholder, label).
 fn lookup_for(entry: &Entry) -> Option<(String, String, String, String)> {
     let part = buildable(entry)?;
-    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
-    let rule = LOOKUPS
-        .iter()
-        .find(|r| r.providers.contains(&part.provider.as_str()))?;
-    if part.scope.contains_key(rule.key) || !check.needs.contains(&rule.key) {
+    let provider = find_provider(&part.provider)?;
+    let (check, resource_type) = (provider.status?, provider.lookup?);
+    if part.scope.contains_key(LOOKED_UP) || !check.needs.contains(&LOOKED_UP) {
         return None;
     }
-    let command = fill(LOOKUP_COMMAND, &part.name, &BTreeMap::new(), &[])?
-        .replace("{type}", rule.resource_type);
+    let command =
+        fill(LOOKUP_COMMAND, &part.name, &BTreeMap::new(), &[])?.replace("{type}", resource_type);
     validate_probe(&command).ok()?;
     let mut scope = part.scope.clone();
     scope.insert(
-        rule.key.to_string(),
+        LOOKED_UP.to_string(),
         ScopeValue {
             value: "PLACEHOLDER".into(),
             from: ScopeFrom::Lookup { at_ms: 0 },
         },
     );
     let then = fill(check.command, &part.name, &scope, check.needs)?
-        .replace("PLACEHOLDER", &placeholder(rule.key));
+        .replace("PLACEHOLDER", &placeholder(LOOKED_UP));
     let label = fill(check.label, &part.name, &scope, check.needs)?;
-    Some((rule.key.to_string(), command, then, label))
+    Some((LOOKED_UP.to_string(), command, then, label))
 }
 
 /// The label of the check code would build for `entry`'s part, directly or
@@ -312,21 +207,18 @@ pub fn check_label(entry: &Entry) -> Option<String> {
 /// not give and no lookup can find: the key, in words ("resource group").
 pub fn missing_scope(entry: &Entry) -> Option<String> {
     let part = entry.part.as_ref()?;
-    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
-    let looked_up = LOOKUPS
-        .iter()
-        .find(|r| r.providers.contains(&part.provider.as_str()))
-        .map(|r| r.key);
-    check
+    let provider = find_provider(&part.provider)?;
+    provider
+        .status?
         .needs
         .iter()
-        .find(|key| !part.scope.contains_key(**key) && looked_up != Some(**key))
+        .find(|key| !part.scope.contains_key(**key) && !provider.finds(key))
         .map(|key| key.replace('_', " "))
 }
 
 /// A status check template exists for `provider`.
 pub fn has_template(provider: &str) -> bool {
-    STATUS_CHECKS.iter().any(|c| c.provider == provider)
+    find_provider(provider).is_some_and(|p| p.status.is_some())
 }
 
 /// `p` + six hex characters of `text`, not yet used by a probe or lookup.
@@ -449,24 +341,13 @@ pub fn wanted_checks(ledger: &Ledger) -> Vec<CheckItem> {
         });
         room -= 1;
     }
-    for probe in ledger.knowledge.unconvertible_probes() {
-        let (label, note) = crate::doppel::duty::operate::unconvertible_item(probe);
-        items.push(CheckItem {
-            key: probe.id.clone(),
-            kind: CheckKind::Errors,
-            label,
-            command: probe.command.clone(),
-            note: Some(note),
-            ..CheckItem::default()
-        });
-    }
     items.dedup_by(|a, b| a.command == b.command);
     items
 }
 
 /// Open the one check question (plan 25 §3.10): store its checks as
 /// proposed probes of this set and its lookups, and return it. `None`
-/// while one is open, before the study converged, when observing is off,
+/// while one is open, before a study read the files, when observing is off,
 /// when nothing is wanted, or (after the first) within
 /// [`UPDATE_QUESTION_GAP_MS`] of the last one.
 pub fn open_check_question(
@@ -475,8 +356,8 @@ pub fn open_check_question(
     now: u64,
 ) -> Option<CheckQuestion> {
     let u = &ledger.understanding;
-    // After a converged study, or the overview from the files alone.
-    let studied = u.round.converged_ms > 0 || u.overview.files_only;
+    // After a study read the files, or the overview from the files alone.
+    let studied = u.round.studied_ms > 0 || u.overview.files_only;
     if u.question.is_some() || !studied || observe_off {
         return None;
     }
@@ -853,93 +734,43 @@ pub fn finish_lookup(
 }
 
 impl Ledger {
-    /// The developer says entry `id` is wrong (plan 25 §3.12): it goes,
-    /// recorded as rejected, and what was built from its part with it:
-    /// its items leave the open question, its allowed checks are paused,
-    /// its pending lookups dropped.
-    pub fn wrong_entry(&mut self, id: &str, by: Origin, now: u64) -> Result<Change, Refusal> {
-        let change = self.understanding.forget_entry(id, by, now)?;
+    /// The developer says entry `id` is wrong (message `seq`; plan 25
+    /// §3.12, review 3 F3): their correction takes its place
+    /// ([`Understanding::called_wrong`](super::Understanding::called_wrong)),
+    /// and what was built from its part goes with it: its items leave the
+    /// open question, its allowed checks are paused, its pending lookups
+    /// dropped.
+    pub fn wrong_entry(&mut self, id: &str, seq: u64, now: u64) -> Result<Change, Refusal> {
+        let change = self.understanding.called_wrong(id, seq, now)?;
         self.take_out_built_from(id, |_| true);
         Ok(change)
     }
 
-    /// The Undo of [`Self::wrong_entry`]: the entry is back, and exactly
-    /// the checks paused because it was called wrong run again. Nothing
-    /// taken out of a question is put back; the next question asks again.
-    pub fn restore_entry(&mut self, entry: Entry) -> Result<Change, Refusal> {
-        let id = entry.id.clone();
-        let change = self.understanding.restore_entry(entry)?;
-        for probe in &mut self.knowledge.probes {
-            if probe.part.as_deref() == Some(id.as_str())
-                && probe.paused.as_deref() == Some(PART_WRONG_PAUSED)
-            {
-                probe.paused = None;
+    /// Undo of the developer's note or correction: `after` goes and
+    /// `before` comes back
+    /// ([`Understanding::put_back`](super::Understanding::put_back)). A part
+    /// that leaves takes what was built from it, as for
+    /// [`Self::wrong_entry`]; a part that comes back runs the checks paused
+    /// because it was called wrong again. Nothing taken out of a question
+    /// is put back; the next question asks again.
+    pub fn put_back_entry(&mut self, after: &Entry, before: Option<Entry>) -> Result<(), Refusal> {
+        let live = |e: &Entry| e.part.is_some() && !e.absent;
+        let back = before.as_ref().filter(|b| live(b)).map(|b| b.id.clone());
+        let stays = back.as_deref() == Some(after.id.as_str()) && live(after);
+        self.understanding.put_back(after, before)?;
+        if live(after) && !stays {
+            self.take_out_built_from(&after.id, |_| true);
+        }
+        if let Some(id) = back.filter(|_| !stays) {
+            for probe in &mut self.knowledge.probes {
+                if probe.part.as_deref() == Some(id.as_str())
+                    && probe.paused.as_deref() == Some(PART_WRONG_PAUSED)
+                {
+                    probe.paused = None;
+                }
             }
         }
-        Ok(change)
-    }
-
-    /// The Undo of a note the developer gave in the chat (plan 25 §3.12).
-    /// `noted` is the entry as the note left it; `before` the entry it
-    /// merged into, if any. With `before` the entry is put back, and when
-    /// that takes scope values away, the part's open items leave the
-    /// question and allowed checks holding one of those values are paused.
-    /// Without, the developer's entry goes and what was built from its
-    /// part as for [`Self::wrong_entry`]. No rejection is recorded.
-    /// `WrongState` when the entry changed since the note.
-    pub fn unnote_entry(
-        &mut self,
-        noted: &Entry,
-        before: Option<Entry>,
-    ) -> Result<Change, Refusal> {
-        let id = noted.id.clone();
-        let at = self
-            .understanding
-            .entries
-            .iter()
-            .position(|e| e.id == id)
-            .ok_or(Refusal::NotFound)?;
-        if self.understanding.entries[at] != *noted {
-            return Err(Refusal::WrongState);
-        }
-        let scope = |e: &Entry| e.part.as_ref().map(|p| p.scope.clone()).unwrap_or_default();
-        let line = format!("Took back: {}", noted.text);
-        let after = match before {
-            Some(before) => {
-                if before.id != id {
-                    return Err(Refusal::Invalid);
-                }
-                let (now_scope, then_scope) = (scope(noted), scope(&before));
-                self.understanding.entries[at] = before.clone();
-                if now_scope != then_scope {
-                    let added: Vec<String> = now_scope
-                        .iter()
-                        .filter(|(k, v)| then_scope.get(*k).is_none_or(|t| t.value != v.value))
-                        .map(|(_, v)| v.value.clone())
-                        .collect();
-                    self.take_out_built_from(&id, |command| {
-                        added
-                            .iter()
-                            .any(|v| command.split_whitespace().any(|w| w.contains(v.as_str())))
-                    });
-                }
-                Some(json(&before))
-            }
-            None => {
-                if !noted.origin.is_developers() {
-                    return Err(Refusal::Protected);
-                }
-                self.understanding.entries.remove(at);
-                self.take_out_built_from(&id, |_| true);
-                None
-            }
-        };
-        Ok(Change {
-            target: id,
-            before: Some(json(noted)),
-            after,
-            line,
-        })
+        Ok(())
     }
 
     /// What was built from part `id`: its items leave the open question

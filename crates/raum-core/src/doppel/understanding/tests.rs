@@ -78,23 +78,6 @@ fn with_part(kind: &str, p: Part, cites: Vec<Cite>) -> EntryDraft {
     }
 }
 
-fn marker(path: &str, provider: Option<&'static str>, slot: &'static str) -> Marker {
-    Marker {
-        path: path.into(),
-        line: 4,
-        word: "word",
-        provider,
-        slot,
-    }
-}
-
-fn hints_with(stage: LifeStage, markers: Vec<Marker>) -> Hints {
-    Hints {
-        markers: BTreeMap::from([(stage, markers)]),
-        ..Hints::default()
-    }
-}
-
 const MODEL: Origin = Origin::ModelFromProject;
 const CODE: Origin = Origin::ObservedByCode;
 const DEV: Origin = Origin::DeveloperTyped;
@@ -104,8 +87,8 @@ fn slots_cover_every_stage_and_keys_are_unique() {
     assert_eq!(SLOTS.len(), 25);
     for stage in LifeStage::ALL {
         assert!(
-            SLOTS.iter().any(|s| s.stage == stage && s.required),
-            "{stage:?} has no required slot"
+            SLOTS.iter().any(|s| s.stage == stage),
+            "{stage:?} has no question"
         );
         assert_eq!(LifeStage::parse(stage.key()), Some(stage));
     }
@@ -266,12 +249,9 @@ fn the_same_entry_twice_keeps_its_id_and_takes_the_better_origin() {
 }
 
 #[test]
-fn a_full_slot_drops_the_oldest_model_entry_never_the_developers() {
+fn a_full_slot_drops_the_oldest_model_entry_never_codes() {
     let mut model = Understanding::default();
     let msg = || vec![Cite::Message { seq: 1 }];
-    let dev = model
-        .add(draft("product.what", "developer said", msg()), DEV, 0)
-        .unwrap();
     let code = model
         .add(
             draft("product.what", "code saw", vec![file("a", 1)]),
@@ -279,45 +259,44 @@ fn a_full_slot_drops_the_oldest_model_entry_never_the_developers() {
             1,
         )
         .unwrap();
-    let oldest = model
-        .add(
-            draft("product.what", "model one", vec![file("a", 1)]),
-            MODEL,
-            2,
-        )
-        .unwrap();
-    model
-        .add(
-            draft("product.what", "model two", vec![file("a", 1)]),
-            MODEL,
-            3,
-        )
-        .unwrap();
-    model
-        .add(
-            draft("product.what", "model three", vec![file("a", 1)]),
-            MODEL,
-            4,
-        )
-        .unwrap();
+    let mut ids = Vec::new();
+    for (n, text) in ["model one", "model two", "model three", "model four"]
+        .into_iter()
+        .enumerate()
+    {
+        ids.push(
+            model
+                .add(
+                    draft("product.what", text, vec![file("a", 1)]),
+                    MODEL,
+                    2 + n as u64,
+                )
+                .unwrap(),
+        );
+    }
     assert_eq!(model.entries.len(), MAX_PER_SLOT);
-    assert!(model.entry(&oldest).is_none());
-    assert!(model.entry(&dev).is_some() && model.entry(&code).is_some());
+    assert!(model.entry(&ids[0]).is_none());
+    assert!(model.entry(&code).is_some());
 
+    // The developer's never make way; nothing else sits beside them.
     let mut kept = Understanding::default();
     for n in 0..MAX_PER_SLOT {
         kept.add(draft("product.what", &format!("said {n}"), msg()), DEV, 0)
             .unwrap();
     }
     assert_eq!(
-        kept.add(draft("product.what", "model", vec![file("a", 1)]), MODEL, 5),
+        kept.add(draft("product.what", "said more", msg()), DEV, 5),
         Err(Refusal::Full)
+    );
+    assert_eq!(
+        kept.add(draft("product.what", "model", vec![file("a", 1)]), MODEL, 5),
+        Err(Refusal::TurnedDown)
     );
     assert_eq!(kept.entries.len(), MAX_PER_SLOT);
 }
 
 #[test]
-fn forget_entry_follows_origin() {
+fn forget_entry_keeps_the_developers_entries() {
     let mut model = Understanding::default();
     let dev = model
         .add(
@@ -345,29 +324,16 @@ fn forget_entry_follows_origin() {
         )
         .unwrap();
 
-    assert_eq!(model.forget_entry(&dev, MODEL, 2), Err(Refusal::Protected));
-    assert_eq!(model.forget_entry(&code, MODEL, 2), Err(Refusal::Protected));
-    assert_eq!(model.forget_entry(&dev, CODE, 2), Err(Refusal::Protected));
-    assert_eq!(
-        model.forget_entry(&by_model, CODE, 2),
-        Err(Refusal::Protected)
-    );
-    assert_eq!(
-        model.forget_entry("u000000", DEV, 2),
-        Err(Refusal::NotFound)
-    );
-
-    let change = model.forget_entry(&code, CODE, 2).unwrap();
+    // Two writers matter: the developer, and everyone else.
+    assert_eq!(model.forget_entry(&dev, MODEL), Err(Refusal::Protected));
+    assert_eq!(model.forget_entry(&dev, CODE), Err(Refusal::Protected));
+    assert_eq!(model.forget_entry("u000000", DEV), Err(Refusal::NotFound));
+    let change = model.forget_entry(&code, MODEL).unwrap();
     assert!(change.after.is_none() && change.before.is_some());
-    assert!(model.rejected.is_empty(), "code forgetting records nothing");
-    model.forget_entry(&by_model, MODEL, 2).unwrap();
-    assert!(model.rejected.is_empty());
-
-    let change = model.forget_entry(&dev, Origin::DeveloperClick, 3).unwrap();
+    model.forget_entry(&by_model, CODE).unwrap();
+    let change = model.forget_entry(&dev, Origin::DeveloperClick).unwrap();
     assert_eq!(change.target, dev);
     assert!(model.entries.is_empty());
-    assert_eq!(model.rejected[&dev].slot, "product.users");
-    assert_eq!(model.rejected[&dev].at_ms, 3);
 }
 
 #[test]
@@ -454,23 +420,6 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
         .note_from_owner("observe.monitoring", "Sentry project web", Some(said), 9, 2)
         .unwrap();
     let from_owner = change.target;
-    let stale = model
-        .add(
-            with_part(
-                "deploy.registry",
-                part("ghcr", "raum"),
-                vec![file("ci.yml", 4)],
-            ),
-            MODEL,
-            1,
-        )
-        .unwrap();
-    model
-        .entries
-        .iter_mut()
-        .find(|e| e.id == stale)
-        .unwrap()
-        .stale = true;
 
     let verified = |id: &str| {
         model
@@ -482,7 +431,6 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
     assert_eq!(verified(&from_file), Some(true));
     assert_eq!(verified(&from_chat), Some(false));
     assert_eq!(verified(&from_owner), Some(true));
-    assert_eq!(verified(&stale), Some(false));
     let refs = model.parts();
     let fly = refs.iter().find(|p| p.id == from_file).unwrap();
     assert_eq!(
@@ -504,277 +452,85 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
 }
 
 #[test]
-fn slot_states() {
-    let targets = slot("deploy.targets");
-    let what = slot("product.what");
-    let state = |model: &Understanding, slot: &Slot, hints: &Hints| model.slot_state(slot, hints);
-    let none = Hints::default();
-    let one = |d: EntryDraft, origin: Origin| {
-        let mut m = Understanding::default();
-        m.add(d, origin, 1).unwrap();
-        m
-    };
-
-    // Filled: a file cite, the developer's words, or code.
-    let filled = one(
-        draft("product.what", "A terminal", vec![file("README.md", 1)]),
-        MODEL,
-    );
-    assert_eq!(state(&filled, what, &none), SlotState::Filled);
-    let said = one(
-        draft("product.what", "A terminal", vec![Cite::Message { seq: 1 }]),
-        DEV,
-    );
-    assert_eq!(state(&said, what, &none), SlotState::Filled);
-    let code = one(draft("product.what", "A terminal", vec![chat()]), CODE);
-    assert_eq!(state(&code, what, &none), SlotState::Filled);
-
-    // Absent: only absent entries, each written down.
-    let lib = one(
-        absent(
-            "deploy.targets",
-            "A library; nothing is deployed",
-            vec![file("README.md", 2)],
-        ),
-        MODEL,
-    );
-    assert_eq!(state(&lib, targets, &none), SlotState::Absent);
-
-    // Thin: only a chat, stale, or from outside text.
-    let chat_only = one(draft("product.what", "A terminal", vec![chat()]), MODEL);
-    assert_eq!(state(&chat_only, what, &none), SlotState::Thin);
-    let mut stale = filled.clone();
-    stale.entries[0].stale = true;
-    assert_eq!(state(&stale, what, &none), SlotState::Thin);
-    let outside = one(
-        draft("product.what", "A terminal", vec![file("README.md", 1)]),
-        Origin::ModelFromOutsideText,
-    );
-    assert_eq!(state(&outside, what, &none), SlotState::Thin);
-    let absent_from_chat = one(
-        absent("deploy.targets", "Not deployed", vec![chat()]),
-        MODEL,
-    );
-    assert_eq!(state(&absent_from_chat, targets, &none), SlotState::Thin);
-
-    // Contradictory: absent next to present.
-    let mut both = lib.clone();
-    both.add(
-        with_part(
-            "deploy.targets",
-            part("fly", "raum-web"),
-            vec![file("fly.toml", 1)],
-        ),
-        MODEL,
-        2,
-    )
-    .unwrap();
-    assert_eq!(state(&both, targets, &none), SlotState::Contradictory);
-    // Absent while a marker says otherwise.
-    let deploy_marker = hints_with(
-        LifeStage::Deploy,
-        vec![marker(
-            ".github/workflows/deploy.yml",
-            Some("azure_web_app"),
-            "targets",
-        )],
-    );
+fn gaps_are_what_the_study_could_not_find_and_empty_stages() {
+    // Nothing yet: every stage, in order, in the owner's words.
+    let gaps = Understanding::default().gaps();
+    assert_eq!(gaps.len(), LifeStage::ALL.len());
     assert_eq!(
-        state(&lib, targets, &deploy_marker),
-        SlotState::Contradictory
+        (gaps[0].key.as_str(), gaps[0].line.as_str()),
+        ("product", "I could not find what it is.")
     );
-    // An absent deploy while deployments are seen.
-    let deploying = Hints {
-        deployments_seen: true,
-        ..Hints::default()
-    };
-    assert_eq!(state(&lib, targets, &deploying), SlotState::Contradictory);
-    assert_eq!(
-        state(&lib, slot("release.process"), &deploying),
-        SlotState::Empty
-    );
-    // One part with two values for one scope key.
-    let mut scopes = Understanding::default();
-    for (kind, rg) in [("observe.monitoring", "rg-a"), ("observe.logs", "rg-b")] {
-        scopes
-            .add(
-                with_part(
-                    kind,
-                    scoped("app_insights", "web-ai", &[("resource_group", rg)]),
-                    vec![file("infra/main.bicep", 3)],
-                ),
-                MODEL,
-                1,
-            )
-            .unwrap();
-    }
-    assert_eq!(
-        state(&scopes, slot("observe.monitoring"), &none),
-        SlotState::Contradictory
-    );
-    assert_eq!(
-        state(&scopes, slot("observe.logs"), &none),
-        SlotState::Contradictory
-    );
+    assert_eq!(gaps[5].line, "I could not find where it runs.");
 
-    // Missed: a marker names a provider no part in the slot has.
-    let insights_marker = hints_with(
-        LifeStage::Observe,
-        vec![marker(
-            "appsettings.json",
-            Some("app_insights"),
-            "monitoring",
-        )],
-    );
-    let sentry = one(
-        with_part(
-            "observe.monitoring",
-            part("sentry", "web"),
-            vec![file("sentry.ts", 1)],
-        ),
-        MODEL,
-    );
-    let monitoring = slot("observe.monitoring");
-    assert_eq!(
-        state(&sentry, monitoring, &insights_marker),
-        SlotState::Missed {
-            provider: "app_insights".into(),
-            path: "appsettings.json".into()
-        }
-    );
-    let empty = Understanding::default();
-    assert!(matches!(
-        state(&empty, monitoring, &insights_marker),
-        SlotState::Missed { .. }
-    ));
-    // A marker without a provider, or in a slot that takes no part, misses nothing.
-    let alerts_marker = hints_with(
-        LifeStage::Observe,
-        vec![marker("main.bicep", None, "monitoring")],
-    );
-    assert_eq!(
-        state(&sentry, monitoring, &alerts_marker),
-        SlotState::Filled
-    );
-
-    // Unread, then Empty.
-    let unread = Hints {
-        unread: BTreeSet::from([LifeStage::Product]),
-        ..Hints::default()
-    };
-    assert_eq!(state(&empty, what, &unread), SlotState::Unread);
-    assert_eq!(state(&empty, what, &none), SlotState::Empty);
-}
-
-#[test]
-fn requirements_switch_off_when_targets_or_release_are_absent() {
-    let none = Hints::default();
-    let kinds = |model: &Understanding, hints: &Hints| -> Vec<String> {
-        model.gaps(hints).iter().map(|g| g.slot.kind()).collect()
-    };
-    let empty = Understanding::default();
-    let all = kinds(&empty, &none);
-    for kind in [
-        "deploy.targets",
-        "deploy.pipeline",
-        "observe.monitoring",
-        "release.versioning",
-        "release.process",
-    ] {
-        assert!(all.contains(&kind.to_string()), "{kind} in {all:?}");
-    }
-    // Only required slots are gaps when nothing is there.
-    assert!(!all.contains(&"deploy.environments".to_string()));
-    assert_eq!(all.len(), SLOTS.iter().filter(|s| s.required).count());
-
+    // A stage with any entry, absent too, is no gap; a question the study
+    // could not answer is, with what it said.
     let mut model = Understanding::default();
     model
-        .add(
-            absent(
-                "deploy.targets",
-                "A library, never deployed",
-                vec![file("README.md", 1)],
-            ),
-            MODEL,
-            1,
-        )
+        .add(draft("product.what", "A terminal", vec![chat()]), MODEL, 1)
         .unwrap();
     model
         .add(
             absent(
                 "release.process",
-                "Never released",
-                vec![file("README.md", 2)],
+                "A service, never released",
+                vec![file("a", 1)],
             ),
             MODEL,
             1,
         )
         .unwrap();
-    let left = kinds(&model, &none);
-    for kind in [
-        "deploy.targets",
-        "deploy.pipeline",
-        "observe.monitoring",
-        "release.versioning",
-        "release.process",
-    ] {
-        assert!(!left.contains(&kind.to_string()), "{kind} in {left:?}");
-    }
-    assert!(left.contains(&"product.what".to_string()));
-
-    // Files that show monitoring keep observe required.
-    let watched = hints_with(
-        LifeStage::Observe,
-        vec![marker("main.bicep", None, "alerts")],
+    let monitoring = slot("observe.monitoring");
+    model
+        .note_unknown(
+            monitoring,
+            "src/sentry.ts names Sentry, but not which project",
+            vec![],
+            1,
+        )
+        .unwrap();
+    let gaps = model.gaps();
+    let keys: Vec<&str> = gaps.iter().map(|g| g.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "stack",
+            "build",
+            "workflow",
+            "deploy",
+            "observe.monitoring",
+            "dependencies",
+            "security"
+        ]
     );
-    let left = kinds(&model, &watched);
-    assert!(left.contains(&"observe.monitoring".to_string()), "{left:?}");
-    assert!(!left.contains(&"deploy.pipeline".to_string()));
-}
-
-#[test]
-fn gap_lines_are_exact() {
-    let targets = slot("deploy.targets");
-    let cases = [
-        (SlotState::Empty, "I could not find where it runs."),
-        (
-            SlotState::Unread,
-            "I did not get to read everything about where it runs.",
-        ),
-        (
-            SlotState::Thin,
-            "I am not sure about where it runs: I only saw it in a chat or in a file that has \
-             changed.",
-        ),
-        (
-            SlotState::Contradictory,
-            "The files disagree about where it runs.",
-        ),
-        (
-            SlotState::Missed {
-                provider: "azure_web_app".into(),
-                path: "infra/main.bicep".into(),
-            },
-            "infra/main.bicep mentions Azure App Service, but I could not tell which one.",
-        ),
-    ];
-    for (state, line) in cases {
-        assert_eq!(gap_line(targets, &state), line);
-    }
-    // Through `gaps`, in stage then slot order.
-    let gaps = Understanding::default().gaps(&Hints::default());
-    assert_eq!(gaps[0].line, "I could not find what it is.");
-    assert_eq!(gaps[0].stage, LifeStage::Product);
-    assert!(gaps.windows(2).all(|w| w[0].stage <= w[1].stage));
+    assert_eq!(gaps[4].missing, monitoring.missing);
+    assert_eq!(
+        gaps[4].line,
+        format!(
+            "I could not find {}. src/sentry.ts names Sentry, but not which project.",
+            monitoring.missing
+        )
+    );
+    // Said again, it replaces what was said; answered, it is gone.
+    model
+        .note_unknown(monitoring, "no tracker named", vec![], 2)
+        .unwrap();
+    assert_eq!(model.unknown.len(), 1);
+    assert_eq!(model.unknown[0].text, "no tracker named");
+    model.answered(monitoring);
+    assert!(model.unknown.is_empty());
+    assert_eq!(
+        model.note_unknown(slot("observe.logs"), "  ", vec![], 2),
+        Err(Refusal::Empty)
+    );
 }
 
 #[test]
 fn ready_only_after_the_overview() {
     let mut model = Understanding::default();
     assert!(!model.ready());
-    model.round.converged_ms = 5;
+    model.round.studied_ms = 5;
     model.question = Some(CheckQuestion::default());
-    assert!(!model.ready(), "converging is not the overview");
+    assert!(!model.ready(), "a finished study is not the overview");
     model.overview.shown_ms = 6;
     assert!(model.ready());
 }
@@ -813,15 +569,21 @@ fn says_deployed_needs_a_verified_target_from_a_trusted_origin() {
         with_part("deploy.targets", not_yet, vec![file("fly.toml", 1)]),
         MODEL
     ));
-    // A registry is not where it runs.
-    assert!(!deployed(
-        with_part(
-            "deploy.registry",
-            part("ghcr", "raum"),
-            vec![file("ci.yml", 1)]
+    // A registry is not where it runs, and names no part.
+    let mut m = Understanding::default();
+    assert_eq!(
+        m.add(
+            with_part(
+                "deploy.registry",
+                part("ghcr", "raum"),
+                vec![file("ci.yml", 1)]
+            ),
+            MODEL,
+            1
         ),
-        MODEL
-    ));
+        Err(Refusal::Invalid)
+    );
+    assert!(!m.says_deployed());
     assert!(!Understanding::default().says_deployed());
 }
 
@@ -932,7 +694,7 @@ fn note_from_owner_is_typed_cites_the_message_and_round_trips_its_change() {
 }
 
 #[test]
-fn what_the_developer_called_wrong_is_not_added_again() {
+fn what_the_developer_said_stands() {
     let mut model = Understanding::default();
     let fly = || {
         with_part(
@@ -942,8 +704,18 @@ fn what_the_developer_called_wrong_is_not_added_again() {
         )
     };
     let id = model.add(fly(), MODEL, 1).unwrap();
-    model.forget_entry(&id, Origin::DeveloperClick, 2).unwrap();
-    // The same part, from the study, the survey and a look.
+    let change = model.called_wrong(&id, 9, 2).unwrap();
+    // Their correction takes its place: the part, which does not apply.
+    let said = model.entry(&id).unwrap();
+    assert_eq!(
+        (said.origin, said.absent, said.text.as_str()),
+        (DEV, true, "Not Fly.io app `raum-web`")
+    );
+    assert_eq!(said.cites, [Cite::Message { seq: 9 }]);
+    assert!(model.parts().is_empty(), "no check is built from it");
+    assert!(change.before.is_some() && change.after.is_some());
+    // The same part, from the study, the survey and outside text, even
+    // from a file that changed since: never again.
     for origin in [MODEL, CODE, Origin::ModelFromOutsideText] {
         assert_eq!(
             model.add(fly(), origin, 3),
@@ -951,88 +723,92 @@ fn what_the_developer_called_wrong_is_not_added_again() {
             "{origin:?}"
         );
     }
-    // Even with a file that changed since: a part never comes back.
     let changed = with_part(
         "deploy.targets",
         part("fly", "raum-web"),
         vec![file_at("fly.toml", 1, "app", "b2")],
     );
     assert_eq!(model.add(changed, MODEL, 3), Err(Refusal::TurnedDown));
-    // Its provider's marker no longer makes a gap there.
-    let fly_marker = hints_with(
-        LifeStage::Deploy,
-        vec![marker("fly.toml", Some("fly"), "targets")],
+    // Another part may sit beside it; words without a part may not.
+    assert!(
+        model
+            .add(
+                with_part(
+                    "deploy.targets",
+                    part("render", "raum-web"),
+                    vec![file("render.yaml", 2)]
+                ),
+                MODEL,
+                3
+            )
+            .is_ok()
     );
-    let targets = slot("deploy.targets");
-    assert_eq!(model.slot_state(targets, &fly_marker), SlotState::Empty);
-    let other_marker = hints_with(
-        LifeStage::Deploy,
-        vec![marker("deploy.yml", Some("heroku"), "targets")],
+    assert_eq!(
+        model.add(
+            draft("deploy.targets", "Runs on Fly", vec![file("README.md", 3)]),
+            MODEL,
+            3
+        ),
+        Err(Refusal::TurnedDown)
     );
-    assert!(matches!(
-        model.slot_state(targets, &other_marker),
-        SlotState::Missed { .. }
-    ));
 
-    // A text entry, rephrased, citing the same unchanged lines.
-    let pipeline = |text: &str, line: u32, blob: &str| {
+    // Words called wrong: nothing else is noted for that question.
+    let pipeline = |text: &str| {
         draft(
             "deploy.pipeline",
             text,
-            vec![file_at(
-                ".github/workflows/deploy.yml",
-                line,
-                "flyctl",
-                blob,
-            )],
+            vec![file(".github/workflows/deploy.yml", 10)],
         )
     };
     let id = model
-        .add(pipeline("Deploys with flyctl", 10, "b1"), MODEL, 4)
+        .add(pipeline("Deploys with flyctl"), MODEL, 4)
         .unwrap();
-    model.forget_entry(&id, DEV, 5).unwrap();
-    assert_eq!(
-        model.add(pipeline("Deploys with flyctl", 10, "b1"), MODEL, 6),
-        Err(Refusal::TurnedDown)
-    );
-    assert_eq!(
-        model.add(pipeline("Deployed by flyctl in CI", 12, "b1"), MODEL, 6),
-        Err(Refusal::TurnedDown)
-    );
-    // A line elsewhere in the file is other evidence.
+    model.called_wrong(&id, 10, 5).unwrap();
+    assert!(model.entry(&id).is_none());
     assert!(
         model
-            .add(pipeline("Deployed by CI", 40, "b1"), MODEL, 6)
-            .is_ok()
+            .entries
+            .iter()
+            .any(|e| e.text == "Not \"Deploys with flyctl\"" && e.origin == DEV)
     );
-    // The file changed at those lines: new evidence.
-    assert!(
-        model
-            .add(pipeline("Deployed by flyctl in CI", 12, "b2"), MODEL, 6)
-            .is_ok()
-    );
-    assert!(
-        model
-            .add(pipeline("Deploys with flyctl", 10, "b2"), MODEL, 6)
-            .is_ok()
-    );
+    for text in ["Deploys with flyctl", "Deployed by flyctl in CI"] {
+        assert_eq!(
+            model.add(pipeline(text), MODEL, 6),
+            Err(Refusal::TurnedDown)
+        );
+    }
 
-    // The developer saying it clears the rejection.
-    let change = model
-        .note_from_owner(
-            "deploy.targets",
-            "On Fly again",
-            Some(part("fly", "raum-web")),
-            9,
+    // What the developer notes makes way: nothing else stays beside it.
+    let what = model
+        .add(
+            draft("product.what", "A terminal", vec![file("README.md", 1)]),
+            MODEL,
             7,
         )
         .unwrap();
-    assert!(!model.rejected.contains_key(&change.target));
-    assert!(model.add(fly(), MODEL, 8).is_ok());
+    model
+        .note_from_owner("product.what", "A terminal for agents", None, 11, 8)
+        .unwrap();
+    assert!(model.entry(&what).is_none());
+    // Their part takes what a file adds to it.
+    let mut model = Understanding::default();
+    let change = model
+        .note_from_owner(
+            "deploy.targets",
+            "On Fly",
+            Some(part("fly", "raum-web")),
+            12,
+            9,
+        )
+        .unwrap();
+    assert_eq!(model.add(fly(), MODEL, 10), Ok(change.target.clone()));
+    let theirs = model.entry(&change.target).unwrap();
+    assert_eq!((theirs.origin, theirs.text.as_str()), (DEV, "On Fly"));
+    assert_eq!(theirs.cites.len(), 2);
 }
 
 #[test]
-fn restore_entry_clears_the_rejection_and_respects_the_caps() {
+fn put_back_needs_the_entry_as_it_was_left() {
     let mut model = Understanding::default();
     let id = model
         .add(
@@ -1041,55 +817,55 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
             1,
         )
         .unwrap();
-    let wrong = model.forget_entry(&id, DEV, 2).unwrap();
-    let entry: Entry = serde_json::from_value(wrong.before.unwrap()).unwrap();
-    let change = model.restore_entry(entry.clone()).unwrap();
-    assert!(change.before.is_none() && change.after.is_some());
-    assert!(model.rejected.is_empty());
+    let before = model.entry(&id).cloned().unwrap();
+    let change = model
+        .note_from_owner("product.what", "A terminal for agents", None, 4, 2)
+        .unwrap();
+    let after: Entry = serde_json::from_value(change.after.unwrap()).unwrap();
+    // A pass writing it again since does not count.
+    model.entries.iter_mut().for_each(|e| e.seen_ms += 9);
+    model.put_back(&after, Some(before.clone())).unwrap();
+    assert_eq!(model.entries, std::slice::from_ref(&before));
+    // Gone, or changed since: refused.
     assert_eq!(
-        model.entry(&id).map(|e| e.text.as_str()),
-        Some("A terminal")
+        model.put_back(&after, Some(before.clone())),
+        Err(Refusal::NotFound)
     );
-    // Twice is a no-op.
-    assert!(model.restore_entry(entry.clone()).unwrap().is_noop());
-
-    // A slot filled since: refused rather than dropping another.
-    model.forget_entry(&id, DEV, 5).unwrap();
-    for n in 0..MAX_PER_SLOT {
-        model
-            .add(
-                draft(
-                    "product.what",
-                    &format!("said {n}"),
-                    vec![Cite::Message { seq: 1 }],
-                ),
-                DEV,
-                6,
-            )
-            .unwrap();
-    }
-    assert_eq!(model.restore_entry(entry), Err(Refusal::Full));
-    assert!(
-        model.rejected.contains_key(&id),
-        "a refused restore keeps the rejection"
+    let change = model
+        .note_from_owner("product.what", "A terminal for agents", None, 5, 3)
+        .unwrap();
+    let after: Entry = serde_json::from_value(change.after.unwrap()).unwrap();
+    model.entries.iter_mut().for_each(|e| e.text.push('!'));
+    assert_eq!(
+        model.put_back(&after, Some(before)),
+        Err(Refusal::WrongState)
     );
 }
 
 #[test]
 fn prompt_lines_say_not_found_and_stay_under_the_cap() {
-    let none = Hints::default();
     let mut model = Understanding::default();
-    let lines = model.prompt_lines(&[], &none);
+    let lines = model.prompt_lines(&[]);
     assert_eq!(
         lines[0],
         "doppel is still reading this project; much below is not known yet."
     );
     assert_eq!(lines.len(), 1 + LifeStage::ALL.len());
+    assert_eq!(lines[6], "- Where it runs: not found");
+    assert!(lines[9].ends_with("(names only)"), "{}", lines[9]);
+    // What the study could not answer is named.
+    model
+        .note_unknown(slot("deploy.targets"), "no platform named", vec![], 1)
+        .unwrap();
+    let lines = model.prompt_lines(&[]);
     assert_eq!(
         lines[6],
-        "- Where it runs: where it runs: not found; how it gets deployed: not found"
+        format!(
+            "- Where it runs: {}: not found",
+            slot("deploy.targets").missing
+        )
     );
-    assert!(lines[9].ends_with("(names only)"), "{}", lines[9]);
+    model.unknown.clear();
 
     model
         .add(
@@ -1123,7 +899,7 @@ fn prompt_lines_say_not_found_and_stay_under_the_cap() {
             })
             .collect(),
     }];
-    let lines = model.prompt_lines(&sights, &none);
+    let lines = model.prompt_lines(&sights);
     assert_eq!(
         lines[0],
         "From its files and chats. \"not found\" means nobody has found it yet, not that it does \
@@ -1179,7 +955,7 @@ fn prompt_lines_say_not_found_and_stay_under_the_cap() {
             })
             .collect(),
     }];
-    let lines = full.prompt_lines(&many, &none);
+    let lines = full.prompt_lines(&many);
     let size: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
     assert!(size <= MODEL_PROMPT_CHARS, "{size}");
     assert_eq!(lines.len(), 1 + LifeStage::ALL.len() + 2);

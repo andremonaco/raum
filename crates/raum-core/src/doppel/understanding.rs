@@ -1,17 +1,20 @@
 //! How doppel understands a project (C10, plan 25): nine fixed lifecycle
-//! stages ([`LifeStage`]), fixed questions per stage ([`SLOTS`]) and the
-//! answers found so far ([`Entry`]). Every entry cites where it is written
-//! (a file line, a chat, the developer's message) and says who stands behind
-//! it ([`Origin`]). It lives in the ledger JSON
+//! stages ([`LifeStage`]), a checklist of questions per stage ([`SLOTS`])
+//! and the answers found so far ([`Entry`]). Every entry cites where it is
+//! written (a file line, a chat, the developer's message) and says who
+//! stands behind it ([`Origin`]). What a study said it could not find is
+//! kept beside the entries ([`Unknown`]). It lives in the ledger JSON
 //! ([`Ledger::understanding`](super::model::Ledger::understanding)), so it
 //! needs no migration.
 //!
-//! Everything here is pure. Code decides what is complete, thin,
-//! contradictory or missing ([`Understanding::slot_state`],
-//! [`Understanding::gaps`]); nothing a model writes decides it. What the
-//! developer called wrong stays out ([`Understanding::forget_entry`]), and
-//! nothing elective starts before the first overview was shown
-//! ([`Understanding::ready`]).
+//! Everything here is pure. Code checks what an entry cites and the names a
+//! part gives; what is missing is what the study said it could not find,
+//! plus every stage with nothing found at all ([`Understanding::gaps`]).
+//! The developer's word stands: what they said, and what they called
+//! wrong, are their own entries, shown to every study, and no other entry
+//! replaces or sits beside one for the same part or the same question
+//! (review 3 F3). Nothing elective starts before the first overview was
+//! shown ([`Understanding::ready`]).
 //!
 //! The model is how the project works, not what is happening: it never
 //! opens a duty, sets a commitment or ranks work. State comes from watches,
@@ -36,18 +39,19 @@ pub mod survey;
 pub(crate) mod testkit;
 
 pub use checks::{
-    CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, LOOKUPS, Lookup,
-    PART_WRONG_PAUSED, STATUS_CHECKS, answer_checks, finish_lookup, leave_out, lookups_due,
-    open_check_question, status_check, wanted_checks,
+    CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, Lookup, PART_WRONG_PAUSED,
+    StatusCheck, answer_checks, finish_lookup, leave_out, lookups_due, open_check_question,
+    status_check, wanted_checks,
 };
 pub use overview::{
-    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, gap_question, later_note,
-    listed, overview_due, overview_text, prepare_overview, understanding_view,
+    OverviewContext, OverviewDue, OverviewInput, UnderstandingView, later_note, listed,
+    overview_due, overview_text, prepare_overview, understanding_view,
 };
 pub use state::{
     NowLine, OperateSight, Sight, SightInput, SightStatus, StageSight, no_log_reader,
     not_watched_lines, stage_sights,
 };
+pub use study::StudyReport;
 
 /// Entries kept per project.
 pub const MAX_ENTRIES: usize = 160;
@@ -55,20 +59,12 @@ pub const MAX_ENTRIES: usize = 160;
 pub const MAX_PER_SLOT: usize = 4;
 /// The longest an entry's sentence may be.
 pub const MAX_ENTRY_CHARS: usize = 240;
-/// Directed passes over what is still unclear, per study.
-pub const MAX_GAP_PASSES: u8 = 3;
-/// Directed passes per slot for one version of its material.
-pub const MAX_TRIES_PER_SLOT: u8 = 2;
-/// An entry seen only in chats this old is no longer trusted.
-pub const CHAT_CITE_STALE_MS: u64 = 120 * DAY_MS;
-/// How often code checks whether cited files changed.
+/// An entry only chats say goes when the newest of them is this old.
+pub const CHAT_ONLY_KEPT_MS: u64 = 120 * DAY_MS;
+/// How often code checks whether the material of a stage changed.
 pub const FRESHNESS_EVERY_MS: u64 = DAY_MS;
 /// Later check questions come at most this often.
 pub const UPDATE_QUESTION_GAP_MS: u64 = 7 * DAY_MS;
-/// At most one question about a gap in this time.
-pub const GAP_QUESTION_GAP_MS: u64 = 30 * DAY_MS;
-/// The same gap is not asked about again within this time.
-pub const SAME_GAP_QUESTION_MS: u64 = 90 * DAY_MS;
 /// After this many failed studies in a row, an overview from the files
 /// alone is shown.
 pub const FAILED_STUDIES_BEFORE_FALLBACK: u8 = 3;
@@ -87,8 +83,6 @@ const MAX_PIECE_CHARS: usize = 160;
 const PIECES_PER_STAGE: usize = 3;
 /// What the prompt may say about what doppel cannot see.
 const MAX_NOT_SEEN: usize = 5;
-/// A rejected entry's cited line still counts this many lines away.
-const REJECTED_LINE_SLACK: u32 = 3;
 
 /// One of the nine lifecycle stages. Not [`super::model::Stage`], which
 /// belongs to the watch registry.
@@ -159,9 +153,25 @@ impl LifeStage {
     pub fn is_operate(self) -> bool {
         matches!(self, Self::Deploy | Self::Observe)
     }
+
+    /// The owner's words for the stage when nothing was found for it ("I
+    /// could not find where it runs").
+    pub fn missing(self) -> &'static str {
+        match self {
+            Self::Product => "what it is",
+            Self::Stack => "what it is built with",
+            Self::Build => "how it is built and tested",
+            Self::Workflow => "how work flows in it",
+            Self::Release => "how it is released",
+            Self::Deploy => "where it runs",
+            Self::Observe => "how it is watched",
+            Self::Dependencies => "how its dependencies are kept",
+            Self::Security => "how its secrets are kept",
+        }
+    }
 }
 
-/// One fixed question about a stage.
+/// One question of the checklist about a stage.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Slot {
     pub stage: LifeStage,
@@ -170,8 +180,6 @@ pub struct Slot {
     pub asks: &'static str,
     /// The owner's wording ("how it is monitored").
     pub missing: &'static str,
-    /// Counts toward completeness.
-    pub required: bool,
     /// Its entries may name a running thing ([`Part`]).
     pub part: bool,
 }
@@ -188,7 +196,6 @@ const fn slot(
     key: &'static str,
     asks: &'static str,
     missing: &'static str,
-    required: bool,
     part: bool,
 ) -> Slot {
     Slot {
@@ -196,7 +203,6 @@ const fn slot(
         key,
         asks,
         missing,
-        required,
         part,
     }
 }
@@ -210,7 +216,6 @@ pub const SLOTS: &[Slot] = &[
         "what",
         "what the product is and what it does",
         "what it is",
-        true,
         false,
     ),
     slot(
@@ -218,7 +223,6 @@ pub const SLOTS: &[Slot] = &[
         "users",
         "who uses it: end users, other developers, a team, or only the developer",
         "who uses it",
-        true,
         false,
     ),
     slot(
@@ -226,7 +230,6 @@ pub const SLOTS: &[Slot] = &[
         "languages",
         "the languages and main frameworks",
         "what it is built with",
-        true,
         false,
     ),
     slot(
@@ -234,7 +237,6 @@ pub const SLOTS: &[Slot] = &[
         "components",
         "its parts (apps, services, libraries, workers) and how they connect",
         "how its parts fit together",
-        true,
         false,
     ),
     slot(
@@ -243,14 +245,12 @@ pub const SLOTS: &[Slot] = &[
         "the databases, caches and queues it uses",
         "where it keeps data",
         false,
-        false,
     ),
     slot(
         S::Build,
         "build",
         "the exact command that builds it",
         "how to build it",
-        true,
         false,
     ),
     slot(
@@ -258,7 +258,6 @@ pub const SLOTS: &[Slot] = &[
         "test",
         "the exact command that runs its tests",
         "how to test it",
-        true,
         false,
     ),
     slot(
@@ -267,14 +266,12 @@ pub const SLOTS: &[Slot] = &[
         "how to run it locally",
         "how to run it locally",
         false,
-        false,
     ),
     slot(
         S::Workflow,
         "flow",
         "branches, reviews and how changes are merged",
         "how changes get merged",
-        true,
         false,
     ),
     slot(
@@ -282,7 +279,6 @@ pub const SLOTS: &[Slot] = &[
         "ci",
         "the CI system and what it checks",
         "what its CI checks",
-        true,
         false,
     ),
     slot(
@@ -291,14 +287,12 @@ pub const SLOTS: &[Slot] = &[
         "rules the project insists on",
         "the rules it insists on",
         false,
-        false,
     ),
     slot(
         S::Release,
         "versioning",
         "how versions are numbered and where the number is kept",
         "how it is versioned",
-        true,
         false,
     ),
     slot(
@@ -306,7 +300,6 @@ pub const SLOTS: &[Slot] = &[
         "process",
         "how a release is made: tags, workflow, changelog",
         "how a release is made",
-        true,
         false,
     ),
     slot(
@@ -315,14 +308,12 @@ pub const SLOTS: &[Slot] = &[
         "where releases are published (registry, store, download page)",
         "where releases go",
         false,
-        true,
     ),
     slot(
         S::Deploy,
         "targets",
         "where it runs: platform and the names of its apps, services or clusters",
         "where it runs",
-        true,
         true,
     ),
     slot(
@@ -331,14 +322,12 @@ pub const SLOTS: &[Slot] = &[
         "its environments and how they differ",
         "its environments",
         false,
-        false,
     ),
     slot(
         S::Deploy,
         "pipeline",
         "how a change gets deployed: workflow or command",
         "how it gets deployed",
-        true,
         false,
     ),
     slot(
@@ -347,7 +336,6 @@ pub const SLOTS: &[Slot] = &[
         "the container or package registry it is pushed to",
         "its registry",
         false,
-        true,
     ),
     slot(
         S::Observe,
@@ -355,14 +343,12 @@ pub const SLOTS: &[Slot] = &[
         "monitoring or error tracking it reports to",
         "how it is monitored",
         true,
-        true,
     ),
     slot(
         S::Observe,
         "logs",
         "where its logs go",
         "where its logs go",
-        false,
         true,
     ),
     slot(
@@ -371,14 +357,12 @@ pub const SLOTS: &[Slot] = &[
         "alerts and who gets them",
         "its alerts",
         false,
-        false,
     ),
     slot(
         S::Dependencies,
         "ecosystems",
         "its package managers and lockfiles",
         "its package managers",
-        true,
         false,
     ),
     slot(
@@ -386,7 +370,6 @@ pub const SLOTS: &[Slot] = &[
         "upkeep",
         "how dependencies are kept up to date: bots, audits, policy",
         "how dependencies are kept up",
-        true,
         false,
     ),
     slot(
@@ -394,15 +377,13 @@ pub const SLOTS: &[Slot] = &[
         "secrets",
         "where secrets are kept: secret stores and variable NAMES, never values",
         "how secrets are kept",
-        true,
-        true,
+        false,
     ),
     slot(
         S::Security,
         "scanning",
         "code or dependency scanning",
         "how its code is scanned",
-        false,
         false,
     ),
 ];
@@ -428,12 +409,42 @@ pub struct Provider {
     pub label: &'static str,
     /// The only scope keys kept for it.
     pub scope: &'static [&'static str],
+    /// The status check code builds for a part of it, exact.
+    pub status: Option<StatusCheck>,
+    /// The Azure resource type that finds a part's resource group by its
+    /// name, when the files do not give it (the check question asks to
+    /// look it up first).
+    pub lookup: Option<&'static str>,
 }
 
 impl Provider {
     pub fn fits(&self, slot: &Slot) -> bool {
         let kind = slot.kind();
         self.slots.contains(&kind.as_str())
+    }
+
+    /// A lookup finds the scope value `key` of a part of it.
+    pub fn finds(&self, key: &str) -> bool {
+        self.lookup.is_some() && key == "resource_group"
+    }
+
+    const fn checked(
+        mut self,
+        command: &'static str,
+        needs: &'static [&'static str],
+        label: &'static str,
+    ) -> Self {
+        self.status = Some(StatusCheck {
+            command,
+            needs,
+            label,
+        });
+        self
+    }
+
+    const fn looked_up(mut self, resource_type: &'static str) -> Self {
+        self.lookup = Some(resource_type);
+        self
     }
 }
 
@@ -448,50 +459,92 @@ const fn provider(
         slots,
         label,
         scope,
+        status: None,
+        lookup: None,
     }
 }
 
 const TARGETS: &[&str] = &["deploy.targets"];
-const REGISTRIES: &[&str] = &["deploy.registry", "release.channels"];
-const CHANNELS: &[&str] = &["release.channels"];
 const WATCHERS: &[&str] = &["observe.monitoring", "observe.logs"];
 const LOGS: &[&str] = &["observe.logs"];
-const SECRETS: &[&str] = &["security.secrets"];
 const RESOURCE_GROUP: &[&str] = &["resource_group"];
 
-/// Every provider a part may name. Another provider may still be named in
-/// an entry's sentence, never as a part.
+/// Every provider a part may name: where it runs and how it is watched,
+/// which code reads (a status check, exact, see [`StatusCheck`]; its
+/// resource-group lookup; the log readers; what doppel sees per area and
+/// whether it runs somewhere). Anything else (a registry, a release
+/// channel, a secret store, another provider) is said in an entry's
+/// sentence, never as a part.
 pub const PROVIDERS: &[Provider] = &[
-    provider("fly", TARGETS, "Fly.io app", &[]),
-    provider("kubernetes", TARGETS, "Kubernetes workload", &["namespace"]),
+    provider("fly", TARGETS, "Fly.io app", &[]).checked(
+        "fly status -a {name}",
+        &[],
+        "whether the Fly app `{name}` is up",
+    ),
+    provider("kubernetes", TARGETS, "Kubernetes workload", &["namespace"]).checked(
+        "kubectl get deployment {name} -n {namespace} -o wide",
+        &["namespace"],
+        "whether `{name}` in `{namespace}` is running",
+    ),
     provider(
         "azure_web_app",
         TARGETS,
         "Azure App Service",
         RESOURCE_GROUP,
-    ),
+    )
+    .checked(
+        "az webapp show --name {name} --resource-group {resource_group} --query state -o tsv",
+        RESOURCE_GROUP,
+        "whether the web app `{name}` is running",
+    )
+    .looked_up("Microsoft.Web/sites"),
     provider(
         "azure_functions",
         TARGETS,
         "Azure Functions",
         RESOURCE_GROUP,
-    ),
+    )
+    .checked(
+        "az functionapp show --name {name} --resource-group {resource_group} --query state -o tsv",
+        RESOURCE_GROUP,
+        "whether the function app `{name}` is running",
+    )
+    .looked_up("Microsoft.Web/sites"),
     provider(
         "azure_container_app",
         TARGETS,
         "Azure Container Apps",
         RESOURCE_GROUP,
-    ),
+    )
+    .checked(
+        "az containerapp show --name {name} --resource-group {resource_group} --query \
+         properties.runningStatus -o tsv",
+        RESOURCE_GROUP,
+        "whether the container app `{name}` is running",
+    )
+    .looked_up("Microsoft.App/containerApps"),
     provider(
         "azure_static_web_app",
         TARGETS,
         "Azure Static Web Apps",
         RESOURCE_GROUP,
     ),
-    provider("vercel", TARGETS, "Vercel project", &[]),
+    provider("vercel", TARGETS, "Vercel project", &[]).checked(
+        "vercel list {name}",
+        &[],
+        "the latest deployments of `{name}`",
+    ),
     provider("netlify", TARGETS, "Netlify site", &[]),
-    provider("cloudflare_workers", TARGETS, "Cloudflare Worker", &[]),
-    provider("heroku", TARGETS, "Heroku app", &[]),
+    provider("cloudflare_workers", TARGETS, "Cloudflare Worker", &[]).checked(
+        "wrangler deployments list --name {name}",
+        &[],
+        "the latest deployments of the Worker `{name}`",
+    ),
+    provider("heroku", TARGETS, "Heroku app", &[]).checked(
+        "heroku ps -a {name}",
+        &[],
+        "whether the Heroku app `{name}` is up",
+    ),
     provider("render", TARGETS, "Render service", &[]),
     provider("railway", TARGETS, "Railway service", &[]),
     provider(
@@ -509,23 +562,11 @@ pub const PROVIDERS: &[Provider] = &[
     provider("aws_lambda", TARGETS, "AWS Lambda function", &["region"]),
     provider("github_pages", TARGETS, "GitHub Pages", &[]),
     provider("server", TARGETS, "a server it is copied to", &[]),
-    provider("url", TARGETS, "a URL it is served at", &["path"]),
-    provider("ghcr", REGISTRIES, "GitHub container registry", &[]),
-    provider("acr", REGISTRIES, "Azure container registry", &[]),
-    provider("ecr", REGISTRIES, "AWS container registry", &[]),
-    provider(
-        "artifact_registry",
-        REGISTRIES,
-        "Google container registry",
-        &[],
+    provider("url", TARGETS, "a URL it is served at", &["path"]).checked(
+        "curl -fsS -m 5 https://{name}{path}",
+        &["path"],
+        "whether `https://{name}{path}` answers",
     ),
-    provider("docker_hub", REGISTRIES, "Docker Hub", &[]),
-    provider("npm", CHANNELS, "npm", &[]),
-    provider("crates_io", CHANNELS, "crates.io", &[]),
-    provider("pypi", CHANNELS, "PyPI", &[]),
-    provider("nuget", CHANNELS, "NuGet", &[]),
-    provider("homebrew", CHANNELS, "Homebrew", &[]),
-    provider("github_releases", CHANNELS, "GitHub Releases", &[]),
     provider(
         "app_insights",
         WATCHERS,
@@ -551,12 +592,6 @@ pub const PROVIDERS: &[Provider] = &[
         &[],
     ),
     provider("uptime", WATCHERS, "an uptime monitor", &[]),
-    provider("key_vault", SECRETS, "Azure Key Vault", &[]),
-    provider("aws_secrets_manager", SECRETS, "AWS Secrets Manager", &[]),
-    provider("gcp_secret_manager", SECRETS, "Google Secret Manager", &[]),
-    provider("doppler", SECRETS, "Doppler", &[]),
-    provider("onepassword", SECRETS, "1Password", &[]),
-    provider("github_secrets", SECRETS, "GitHub secrets", &[]),
 ];
 
 /// The provider `key` names.
@@ -667,10 +702,8 @@ pub struct Entry {
     pub part: Option<Part>,
     pub origin: Origin,
     pub at_ms: u64,
-    /// Last confirmed by a pass or the freshness check.
+    /// Last written by a pass.
     pub seen_ms: u64,
-    /// A cited line changed and was not found again.
-    pub stale: bool,
 }
 
 impl Entry {
@@ -679,69 +712,53 @@ impl Entry {
         format!("{}.{}", self.stage.key(), self.slot)
     }
 
-    /// Code or the developer can stand behind it: not stale, not from an
-    /// unknown or outside source, and cited in a file or a message (or said
-    /// by code or the developer).
+    /// Code or the developer can stand behind it: not from an unknown or
+    /// outside source, and cited in a file or a message (or said by code or
+    /// the developer).
     pub fn confirmed(&self) -> bool {
-        !self.stale
-            && self.origin.vouched()
+        self.origin.vouched()
             && (self.cites.iter().any(Cite::is_firm)
                 || self.origin == Origin::ObservedByCode
                 || self.origin.is_developers())
     }
 
-    /// Its part's name and scope come from a file, a lookup or the owner,
-    /// and it is not stale. A part named only in a chat is not.
+    /// Its part's name and scope come from a file, a lookup or the owner.
+    /// A part named only in a chat is not.
     pub fn part_verified(&self) -> bool {
-        self.part.is_some() && !self.stale && self.cites.iter().any(Cite::is_firm)
+        self.part.is_some() && self.cites.iter().any(Cite::is_firm)
     }
 }
 
-/// Where a rejected entry was cited: a draft citing the same unchanged
-/// lines is the same claim again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CitedLine {
-    pub path: String,
-    pub line: u32,
-    pub blob: String,
-}
-
-/// What the developer called wrong.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Rejected {
-    /// `stage.slot`.
-    pub slot: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    pub at_ms: u64,
-    /// The entry's file cites.
-    pub cites: Vec<CitedLine>,
-}
-
-/// Directed passes over one slot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SlotTries {
-    pub passes: u8,
-    /// The stage's material digest those passes saw.
-    pub material: String,
-}
-
-/// How far the current study came.
+/// How far studying the project came.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StudyRound {
-    pub gap_passes: u8,
     /// Studies that failed in a row.
     pub failed: u8,
-    pub converged_ms: u64,
+    /// When a study that read the files last finished; 0: none yet.
+    #[serde(alias = "convergedMs")]
+    pub studied_ms: u64,
     /// What the full study of this round read, in the owner's words ("12
     /// docs, 40 chats (25 Claude Code, 15 Codex) and 9 infrastructure
     /// files"), for the overview. Empty: nothing.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub listed: String,
+}
+
+/// A question of the checklist the study said the material does not
+/// answer, and what it would need to see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Unknown {
+    pub stage: LifeStage,
+    /// The question's key within its stage.
+    pub slot: String,
+    /// The study's words: redacted, one line, at most [`MAX_ENTRY_CHARS`].
+    pub text: String,
+    /// A line that points at it, if the study gave one that checks out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cites: Vec<Cite>,
+    pub at_ms: u64,
 }
 
 /// The one overview message.
@@ -764,11 +781,12 @@ pub struct Overview {
 #[serde(rename_all = "camelCase", default)]
 pub struct Understanding {
     pub entries: Vec<Entry>,
-    /// `stage.slot` → directed passes over it.
-    pub tries: BTreeMap<String, SlotTries>,
+    /// What the study said it could not find, one per question.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<Unknown>,
     /// Stage key → digest of its material.
     pub material: BTreeMap<String, String>,
-    /// Last freshness check.
+    /// Last daily check.
     pub fresh_at_ms: u64,
     pub round: StudyRound,
     pub overview: Overview,
@@ -778,20 +796,10 @@ pub struct Understanding {
     pub last_question_ms: u64,
     /// Scope values to look up once the owner allowed it.
     pub lookups: Vec<Lookup>,
-    /// `stage.slot` → when a gap question asked about it.
-    pub gap_asked: BTreeMap<String, u64>,
-    pub last_gap_question_ms: u64,
-    /// Entry id → what the developer called wrong.
-    pub rejected: BTreeMap<String, Rejected>,
-    /// Stages the last freshness check wants studied again
+    /// Stages the daily check wants studied again
     /// ([`study::Freshen::restudy`]); cleared by the study that does.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub restudy: BTreeSet<LifeStage>,
-    /// What the last survey saw beside the entries ([`SeenHints`]), so a
-    /// look, the settings view and a gap question judge slots as the study
-    /// did.
-    #[serde(skip_serializing_if = "SeenHints::is_empty")]
-    pub seen: SeenHints,
 }
 
 /// What a pass, the survey or the owner wants to note.
@@ -804,148 +812,16 @@ pub struct EntryDraft {
     pub part: Option<Part>,
 }
 
-/// A word the survey found in a file that names a stage's slot, and maybe
-/// a provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Marker {
-    pub path: String,
-    pub line: u32,
-    pub word: &'static str,
-    /// A key of [`PROVIDERS`].
-    pub provider: Option<&'static str>,
-    /// The slot's key within the marker's stage.
-    pub slot: &'static str,
-}
-
-/// What code knows beside the entries: the survey's markers and what it
-/// did not get to show, and whether the situation saw a deployment.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Hints {
-    pub markers: BTreeMap<LifeStage, Vec<Marker>>,
-    pub unread: BTreeSet<LifeStage>,
-    /// A deployment was observed in the last 30 days.
-    pub deployments_seen: bool,
-}
-
-impl Hints {
-    fn markers_for<'a>(&'a self, slot: &'a Slot) -> impl Iterator<Item = &'a Marker> + 'a {
-        self.markers
-            .get(&slot.stage)
-            .into_iter()
-            .flatten()
-            .filter(move |m| m.slot == slot.key)
-    }
-}
-
-/// A [`Marker`] as the ledger keeps it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct KeptMarker {
-    pub stage: LifeStage,
-    /// The slot's key within the stage.
-    pub slot: String,
-    /// A key of [`PROVIDERS`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    pub path: String,
-    pub line: u32,
-}
-
-/// The survey's side of [`Hints`], kept between studies: the first marker
-/// per stage, slot and provider (all that judging a slot reads), and the
-/// stages whose material was left unread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SeenHints {
-    pub markers: Vec<KeptMarker>,
-    pub unread: BTreeSet<LifeStage>,
-}
-
-impl SeenHints {
-    pub fn is_empty(&self) -> bool {
-        self.markers.is_empty() && self.unread.is_empty()
-    }
-
-    /// What to keep of a survey's markers and unread stages.
-    pub fn of(markers: &BTreeMap<LifeStage, Vec<Marker>>, unread: &BTreeSet<LifeStage>) -> Self {
-        let mut kept: Vec<KeptMarker> = Vec::new();
-        for (stage, list) in markers {
-            for m in list {
-                let provider = m.provider.map(str::to_string);
-                let known = kept
-                    .iter()
-                    .any(|k| k.stage == *stage && k.slot == m.slot && k.provider == provider);
-                if !known {
-                    kept.push(KeptMarker {
-                        stage: *stage,
-                        slot: m.slot.to_string(),
-                        provider,
-                        path: m.path.clone(),
-                        line: m.line,
-                    });
-                }
-            }
-        }
-        Self {
-            markers: kept,
-            unread: unread.clone(),
-        }
-    }
-
-    /// The hints these stand for; a marker whose slot or provider no
-    /// longer exists is dropped.
-    pub fn hints(&self, deployments_seen: bool) -> Hints {
-        let mut markers: BTreeMap<LifeStage, Vec<Marker>> = BTreeMap::new();
-        for k in &self.markers {
-            let Some(slot) = parse_slot(&format!("{}.{}", k.stage.key(), k.slot)) else {
-                continue;
-            };
-            let provider = match &k.provider {
-                Some(p) => match find_provider(p) {
-                    Some(found) => Some(found.key),
-                    None => continue,
-                },
-                None => None,
-            };
-            markers.entry(k.stage).or_default().push(Marker {
-                path: k.path.clone(),
-                line: k.line,
-                word: "",
-                provider,
-                slot: slot.key,
-            });
-        }
-        Hints {
-            markers,
-            unread: self.unread.clone(),
-            deployments_seen,
-        }
-    }
-}
-
-/// How complete a slot is, decided by code.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SlotState {
-    Filled,
-    Absent,
-    Thin,
-    Contradictory,
-    /// `path` names `provider` (a key), and no part in the slot is one.
-    Missed {
-        provider: String,
-        path: String,
-    },
-    Unread,
-    Empty,
-}
-
-/// A slot code finds empty, thin, contradictory or missed.
+/// Something nobody has found: a question the study said the material does
+/// not answer, or a stage with nothing found at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gap {
     pub stage: LifeStage,
-    pub slot: &'static Slot,
-    pub state: SlotState,
-    /// The owner's words.
+    /// `stage.slot` for a question, the stage's key for a whole stage.
+    pub key: String,
+    /// The owner's words for what is missing ("how it is monitored").
+    pub missing: &'static str,
+    /// The owner's words, in a sentence.
     pub line: String,
 }
 
@@ -1033,34 +909,6 @@ fn clean_part(slot: &Slot, part: Part) -> Result<Part, Refusal> {
     })
 }
 
-fn file_lines(cites: &[Cite]) -> Vec<CitedLine> {
-    cites
-        .iter()
-        .filter_map(|c| match c {
-            Cite::File {
-                path, line, blob, ..
-            } => Some(CitedLine {
-                path: path.clone(),
-                line: *line,
-                blob: blob.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Every file line of `cites` is one `rejected` cited: the same claim again.
-fn same_lines(files: &[CitedLine], rejected: &Rejected) -> bool {
-    !files.is_empty()
-        && files.iter().all(|f| {
-            rejected.cites.iter().any(|r| {
-                r.path == f.path
-                    && r.blob == f.blob
-                    && r.line.abs_diff(f.line) <= REJECTED_LINE_SLACK
-            })
-        })
-}
-
 pub(crate) fn json(entry: &Entry) -> Value {
     serde_json::to_value(entry).unwrap_or(Value::Null)
 }
@@ -1132,44 +980,56 @@ impl Understanding {
         })
     }
 
-    /// The developer called this, or the same claim on the same lines,
-    /// wrong. A part never comes back; a text entry comes back only on new
-    /// evidence (a file that changed at those lines, or other lines).
-    fn turned_down(&self, p: &Prepared) -> bool {
-        let files = file_lines(&p.cites);
-        if let Some(rejected) = self.rejected.get(&p.id) {
-            if p.part.is_some() || files.is_empty() || same_lines(&files, rejected) {
-                return true;
-            }
-        }
-        let slot = p.slot.kind();
-        self.rejected
-            .values()
-            .any(|r| r.slot == slot && same_lines(&files, r))
+    /// The developer's own entries cover this draft (review 3 F3): one
+    /// names the same part and they said it is wrong, or one answers the
+    /// same question, unless both name parts (another part of where it
+    /// runs may sit beside theirs). Their entry with the same id takes
+    /// what it adds (cites, scope), unless they said it is wrong.
+    fn owner_said(&self, p: &Prepared) -> bool {
+        self.entries
+            .iter()
+            .filter(|o| o.origin.is_developers())
+            .any(|o| {
+                if o.id == p.id {
+                    return o.absent;
+                }
+                covers(o, p.slot, p.part.as_ref())
+            })
+    }
+
+    /// The developer's entry `id` was just written: what is not theirs and
+    /// it covers goes.
+    fn make_way(&mut self, id: &str) {
+        let Some(owner) = self.entry(id).cloned() else {
+            return;
+        };
+        self.entries.retain(|e| {
+            e.origin.is_developers()
+                || e.id == owner.id
+                || parse_slot(&e.kind()).is_none_or(|slot| !covers(&owner, slot, e.part.as_ref()))
+        });
     }
 
     /// Note what `origin` stands behind. Returns the entry's id.
     ///
     /// Refuses empty text and a part that does not fit the slot or whose
     /// name fails [`scope_value_ok`] (`Invalid`), anything not the
-    /// developer's without a cite (`NoEvidence`), what the developer called
-    /// wrong (`TurnedDown`), and a slot full of the developer's or code's
-    /// entries (`Full`). A duplicate refreshes the entry, merges its cites
-    /// and scope and takes the better origin.
+    /// developer's without a cite (`NoEvidence`), anything not the
+    /// developer's where their own entries cover it (`TurnedDown`), and a
+    /// slot full of the developer's or code's entries (`Full`). A duplicate
+    /// refreshes the entry, merges its cites and scope and takes the better
+    /// origin.
     pub fn add(&mut self, d: EntryDraft, origin: Origin, now: u64) -> Result<String, Refusal> {
         let p = Self::prepare(d, origin)?;
         self.insert(p, origin, now)
     }
 
     fn insert(&mut self, p: Prepared, origin: Origin, now: u64) -> Result<String, Refusal> {
-        if !origin.is_developers() && self.turned_down(&p) {
+        if !origin.is_developers() && self.owner_said(&p) {
             return Err(Refusal::TurnedDown);
         }
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == p.id) {
             e.seen_ms = now;
-            if p.cites.iter().any(|c| matches!(c, Cite::File { .. })) || origin.is_developers() {
-                e.stale = false;
-            }
             for cite in p.cites {
                 if !e.cites.contains(&cite) {
                     e.cites.push(cite);
@@ -1221,49 +1081,22 @@ impl Understanding {
             origin,
             at_ms: now,
             seen_ms: now,
-            stale: false,
         });
         Ok(p.id)
     }
 
-    /// Forget the entry `id` on behalf of `by`. A model run may forget only
-    /// model entries (one that read outside text only what such runs
-    /// wrote), code only code's; the developer any, and then it is recorded
-    /// as wrong so the same claim is not added again.
-    pub fn forget_entry(&mut self, id: &str, by: Origin, now: u64) -> Result<Change, Refusal> {
+    /// Forget the entry `id` on behalf of `by`: the developer's entries only
+    /// on their own behalf.
+    pub fn forget_entry(&mut self, id: &str, by: Origin) -> Result<Change, Refusal> {
         let at = self
             .entries
             .iter()
             .position(|e| e.id == id)
             .ok_or(Refusal::NotFound)?;
-        let of = self.entries[at].origin;
-        let allowed = if by.is_developers() {
-            true
-        } else if by == Origin::ObservedByCode {
-            of == Origin::ObservedByCode
-        } else if by == Origin::ModelFromOutsideText {
-            // Who wrote it, not whether it is vouched for: outside text
-            // removes only what outside text wrote, never one of unknown
-            // origin.
-            of == Origin::ModelFromOutsideText
-        } else {
-            is_model(of)
-        };
-        if !allowed {
+        if self.entries[at].origin.is_developers() && !by.is_developers() {
             return Err(Refusal::Protected);
         }
         let entry = self.entries.remove(at);
-        if by.is_developers() {
-            self.rejected.insert(
-                entry.id.clone(),
-                Rejected {
-                    slot: entry.kind(),
-                    provider: entry.part.as_ref().map(|p| p.provider.clone()),
-                    at_ms: now,
-                    cites: file_lines(&entry.cites),
-                },
-            );
-        }
         Ok(Change {
             target: entry.id.clone(),
             before: Some(json(&entry)),
@@ -1272,44 +1105,91 @@ impl Understanding {
         })
     }
 
-    /// Put back an entry the developer called wrong (the Undo of "wrong"):
-    /// the rejection is cleared and the entry is back as it was. Refuses
-    /// `Full` rather than dropping another entry, and `WrongState` when a
-    /// different entry holds its id by now. Putting back what is there is a
-    /// no-op.
-    pub fn restore_entry(&mut self, entry: Entry) -> Result<Change, Refusal> {
-        let slot = parse_slot(&entry.kind()).ok_or(Refusal::Invalid)?;
-        let value = json(&entry);
-        if let Some(current) = self.entry(&entry.id) {
-            if *current != entry {
+    /// The developer said entry `id` is wrong (message `seq`; review 3 F3):
+    /// it goes, and their correction is their own entry in its place, "Not
+    /// …" in that question. For a part it names the part and does not
+    /// apply, so no check is built from it and the part is not noted again
+    /// by anyone else. `before` is the entry, `after` the correction.
+    pub fn called_wrong(&mut self, id: &str, seq: u64, now: u64) -> Result<Change, Refusal> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(Refusal::NotFound)?;
+        let slot = parse_slot(&self.entries[at].kind()).ok_or(Refusal::Invalid)?;
+        let wrong = self.entries.remove(at);
+        let (text, part) = match &wrong.part {
+            Some(part) => (
+                format!("Not {}", part_label(part)),
+                Some(Part {
+                    provider: part.provider.clone(),
+                    name: part.name.clone(),
+                    ..Part::default()
+                }),
+            ),
+            None => (format!("Not \"{}\"", wrong.text), None),
+        };
+        let draft = EntryDraft {
+            slot,
+            text,
+            absent: part.is_some(),
+            cites: vec![Cite::Message { seq }],
+            part,
+        };
+        let added = Self::prepare(draft, Origin::DeveloperTyped)
+            .and_then(|p| self.insert(p, Origin::DeveloperTyped, now));
+        let id = match added {
+            Ok(id) => id,
+            Err(e) => {
+                self.entries.insert(at, wrong);
+                return Err(e);
+            }
+        };
+        self.make_way(&id);
+        let after = self.entry(&id).map(json);
+        Ok(Change {
+            target: wrong.id.clone(),
+            before: Some(json(&wrong)),
+            after,
+            line: format!("Taken out: {}", wrong.text),
+        })
+    }
+
+    /// Undo of the developer's note or correction (review 3 F3): `after`
+    /// must still be there as it was left (apart from when a pass last
+    /// wrote it); it goes, and `before` comes back. `WrongState` when it
+    /// changed since or another entry holds `before`'s id, `NotFound` when
+    /// it is gone.
+    pub fn put_back(&mut self, after: &Entry, before: Option<Entry>) -> Result<(), Refusal> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.id == after.id)
+            .ok_or(Refusal::NotFound)?;
+        let settled = |e: &Entry| Entry {
+            seen_ms: 0,
+            ..e.clone()
+        };
+        if settled(&self.entries[at]) != settled(after) {
+            return Err(Refusal::WrongState);
+        }
+        if let Some(b) = &before {
+            if b.id != after.id && self.entry(&b.id).is_some() {
                 return Err(Refusal::WrongState);
             }
-            self.rejected.remove(&entry.id);
-            return Ok(Change {
-                target: entry.id.clone(),
-                before: Some(value.clone()),
-                after: Some(value),
-                line: format!("Already there: {}", entry.text),
-            });
         }
-        if self.in_slot(slot).count() >= MAX_PER_SLOT || self.entries.len() >= MAX_ENTRIES {
-            return Err(Refusal::Full);
+        match before {
+            Some(b) => self.entries[at] = b,
+            None => {
+                self.entries.remove(at);
+            }
         }
-        self.rejected.remove(&entry.id);
-        let line = format!("Put back: {}", entry.text);
-        let target = entry.id.clone();
-        self.entries.push(entry);
-        Ok(Change {
-            target,
-            before: None,
-            after: Some(value),
-            line,
-        })
+        Ok(())
     }
 
     /// What the developer said in the chat (message `seq`) about `slot`
     /// (`stage.slot`): typed by them, citing their message, scope values
-    /// from it. Clears a rejection of the same entry.
+    /// from it. What is not theirs and it covers goes.
     pub fn note_from_owner(
         &mut self,
         slot: &str,
@@ -1335,7 +1215,7 @@ impl Understanding {
         let p = Self::prepare(draft, Origin::DeveloperTyped)?;
         let before = self.entry(&p.id).map(json);
         let id = self.insert(p, Origin::DeveloperTyped, now)?;
-        self.rejected.remove(&id);
+        self.make_way(&id);
         let entry = self.entry(&id).cloned().unwrap_or_default();
         Ok(Change {
             target: id,
@@ -1345,134 +1225,79 @@ impl Understanding {
         })
     }
 
-    /// Whether `slot` counts toward completeness here. A deployment target
-    /// that does not apply takes the rest of where it runs with it (and how
-    /// it is watched, unless files mention monitoring); a release process
-    /// that does not apply takes versioning and channels.
-    pub fn required(&self, slot: &Slot, hints: &Hints) -> bool {
-        if !slot.required {
-            return false;
+    /// The study said the material does not answer `slot`: what it would
+    /// need to see, and a line that points at it if it gave one. Replaces
+    /// what was said about the question before. Refuses empty text.
+    pub fn note_unknown(
+        &mut self,
+        slot: &Slot,
+        text: &str,
+        cites: Vec<Cite>,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let text = clean_text(text, MAX_ENTRY_CHARS);
+        if text.is_empty() {
+            return Err(Refusal::Empty);
         }
-        let absent = |kind: &str| {
-            parse_slot(kind).is_some_and(|s| self.state_of(s, hints) == SlotState::Absent)
-        };
-        match (slot.stage, slot.key) {
-            (LifeStage::Deploy, "environments" | "pipeline" | "registry") => {
-                !absent("deploy.targets")
-            }
-            (LifeStage::Observe, _) => {
-                let observe_markers = hints
-                    .markers
-                    .get(&LifeStage::Observe)
-                    .is_some_and(|m| !m.is_empty());
-                observe_markers || !absent("deploy.targets")
-            }
-            (LifeStage::Release, "versioning" | "channels") => !absent("release.process"),
-            _ => true,
-        }
+        let mut cites: Vec<Cite> = cites.into_iter().map(clean_cite).collect();
+        cites.dedup();
+        cites.truncate(MAX_CITES);
+        self.unknown
+            .retain(|u| !(u.stage == slot.stage && u.slot == slot.key));
+        self.unknown.push(Unknown {
+            stage: slot.stage,
+            slot: slot.key.to_string(),
+            text,
+            cites,
+            at_ms: now,
+        });
+        Ok(())
     }
 
-    /// How complete `slot` is (plan 25 §3.5; the first rule that holds).
-    pub fn slot_state(&self, slot: &Slot, hints: &Hints) -> SlotState {
-        self.state_of(slot, hints)
+    /// Forget what was said to be unknown about `slot`: it was answered.
+    pub fn answered(&mut self, slot: &Slot) {
+        self.unknown
+            .retain(|u| !(u.stage == slot.stage && u.slot == slot.key));
     }
 
-    /// Another part with the same provider and name, anywhere in the model,
-    /// holds a different value for one of `entry`'s scope keys.
-    fn scope_disagrees(&self, entry: &Entry) -> bool {
-        let Some(a) = &entry.part else {
-            return false;
-        };
-        self.entries
-            .iter()
-            .filter(|other| other.id != entry.id && !other.absent)
-            .filter_map(|other| other.part.as_ref())
-            .filter(|b| b.provider == a.provider && b.name.eq_ignore_ascii_case(&a.name))
-            .any(|b| {
-                a.scope.iter().any(|(key, v)| {
-                    b.scope
-                        .get(key)
-                        .is_some_and(|w| !w.value.eq_ignore_ascii_case(&v.value))
-                })
-            })
-    }
-
-    fn state_of(&self, slot: &Slot, hints: &Hints) -> SlotState {
-        let kind = slot.kind();
-        let entries: Vec<&Entry> = self.in_slot(slot).collect();
-        let (absent, present): (Vec<&Entry>, Vec<&Entry>) =
-            entries.iter().copied().partition(|e| e.absent);
-        // A provider the developer said is not there is no marker either.
-        let turned_down: BTreeSet<&str> = self
-            .rejected
-            .values()
-            .filter(|r| r.slot == kind)
-            .filter_map(|r| r.provider.as_deref())
-            .collect();
-        let markers: Vec<&Marker> = hints
-            .markers_for(slot)
-            .filter(|m| m.provider.is_none_or(|p| !turned_down.contains(p)))
-            .collect();
-
-        let contradictory = (!absent.is_empty() && !present.is_empty())
-            || (!absent.is_empty() && !markers.is_empty())
-            || (!absent.is_empty() && kind == "deploy.targets" && hints.deployments_seen)
-            || present.iter().any(|e| self.scope_disagrees(e));
-        if contradictory {
-            return SlotState::Contradictory;
-        }
-        if slot.part {
-            let missed = markers.iter().find_map(|m| {
-                let p = m.provider?;
-                let named = present
-                    .iter()
-                    .any(|e| e.part.as_ref().is_some_and(|part| part.provider == p));
-                (!named).then(|| SlotState::Missed {
-                    provider: p.to_string(),
-                    path: m.path.clone(),
-                })
-            });
-            if let Some(missed) = missed {
-                return missed;
-            }
-        }
-        if present.iter().any(|e| e.confirmed()) {
-            return SlotState::Filled;
-        }
-        if !absent.is_empty() && absent.iter().all(|e| e.confirmed()) {
-            return SlotState::Absent;
-        }
-        if !entries.is_empty() {
-            return SlotState::Thin;
-        }
-        if hints.unread.contains(&slot.stage) {
-            return SlotState::Unread;
-        }
-        SlotState::Empty
-    }
-
-    /// Every required slot that is not filled or absent, and every slot that
-    /// is contradictory or missed, in stage and slot order.
-    pub fn gaps(&self, hints: &Hints) -> Vec<Gap> {
-        SLOTS
-            .iter()
-            .filter_map(|slot| {
-                let state = self.state_of(slot, hints);
-                let open = match state {
-                    SlotState::Filled | SlotState::Absent => false,
-                    SlotState::Contradictory | SlotState::Missed { .. } => true,
-                    SlotState::Thin | SlotState::Unread | SlotState::Empty => {
-                        self.required(slot, hints)
+    /// What nobody has found, in stage and question order: each question
+    /// the study said it could not answer, and each stage with no entry and
+    /// no such question at all.
+    pub fn gaps(&self) -> Vec<Gap> {
+        let mut gaps = Vec::new();
+        for stage in LifeStage::ALL {
+            let before = gaps.len();
+            for slot in stage_slots(stage) {
+                if let Some(u) = self.unknown_of(slot) {
+                    let mut line = format!("I could not find {}. {}", slot.missing, u.text);
+                    if !line.ends_with(['.', '!', '?']) {
+                        line.push('.');
                     }
-                };
-                open.then(|| Gap {
-                    stage: slot.stage,
-                    slot,
-                    line: gap_line(slot, &state),
-                    state,
-                })
-            })
-            .collect()
+                    gaps.push(Gap {
+                        stage,
+                        key: slot.kind(),
+                        missing: slot.missing,
+                        line,
+                    });
+                }
+            }
+            if gaps.len() == before && !self.entries.iter().any(|e| e.stage == stage) {
+                gaps.push(Gap {
+                    stage,
+                    key: stage.key().to_string(),
+                    missing: stage.missing(),
+                    line: format!("I could not find {}.", stage.missing()),
+                });
+            }
+        }
+        gaps
+    }
+
+    /// What the study said it could not find about `slot`.
+    pub fn unknown_of(&self, slot: &Slot) -> Option<&Unknown> {
+        self.unknown
+            .iter()
+            .find(|u| u.stage == slot.stage && u.slot == slot.key)
     }
 
     /// The files (or the owner) say it runs somewhere: a verified target
@@ -1538,25 +1363,20 @@ impl Understanding {
     }
 
     /// One stage's pieces in slot order. The prompt also names each
-    /// required slot nothing was found for.
-    fn pieces(&self, stage: LifeStage, hints: &Hints, voice: Voice) -> Vec<String> {
+    /// question the study could not answer.
+    fn pieces(&self, stage: LifeStage, voice: Voice) -> Vec<String> {
         let mut pieces: Vec<String> = Vec::new();
         for slot in stage_slots(stage) {
-            if self.state_of(slot, hints) == SlotState::Contradictory {
-                pieces.push(format!("{}: unclear, the files disagree", slot.missing));
-                continue;
-            }
-            let before = pieces.len();
             pieces.extend(self.in_slot(slot).map(|e| piece(e, voice)));
-            if voice == Voice::Prompt && pieces.len() == before && self.required(slot, hints) {
+            if voice == Voice::Prompt && self.unknown_of(slot).is_some() {
                 pieces.push(format!("{}: not found", slot.missing));
             }
         }
         pieces
     }
 
-    fn joined(&self, stage: LifeStage, hints: &Hints, voice: Voice) -> String {
-        let pieces = self.pieces(stage, hints, voice);
+    fn joined(&self, stage: LifeStage, voice: Voice) -> String {
+        let pieces = self.pieces(stage, voice);
         if pieces.is_empty() {
             return "not found".to_string();
         }
@@ -1575,16 +1395,16 @@ impl Understanding {
 
     /// One stage in a line, for the owner: its entries in slot order (at
     /// most three, then "(and n more)"), "None: …" for what does not apply,
-    /// "(not confirmed in the files)" on what is thin, "unclear" where the
-    /// files disagree, "not found" when there is nothing.
-    pub fn stage_line(&self, stage: LifeStage, hints: &Hints) -> String {
-        self.joined(stage, hints, Voice::Owner)
+    /// "(not confirmed in the files)" on what is thin, "not found" when
+    /// there is nothing.
+    pub fn stage_line(&self, stage: LifeStage) -> String {
+        self.joined(stage, Voice::Owner)
     }
 
     /// The "# How this project works" block below its heading (plan 25
     /// §3.14): what it is, one line per stage, what doppel can and cannot
     /// see; at most [`MODEL_PROMPT_CHARS`] with the heading.
-    pub fn prompt_lines(&self, sights: &[StageSight], hints: &Hints) -> Vec<String> {
+    pub fn prompt_lines(&self, sights: &[StageSight]) -> Vec<String> {
         let seen: Vec<&Sight> = sights.iter().flat_map(|s| &s.sights).collect();
         let can: Vec<&str> = seen
             .iter()
@@ -1612,7 +1432,7 @@ impl Understanding {
         let stages: Vec<String> = LifeStage::ALL
             .into_iter()
             .map(|stage| {
-                let line = self.joined(stage, hints, Voice::Prompt);
+                let line = self.joined(stage, Voice::Prompt);
                 if stage == LifeStage::Security {
                     format!("- {}: {line} (names only)", stage.label())
                 } else {
@@ -1653,6 +1473,16 @@ fn is_model(origin: Origin) -> bool {
     !origin.is_developers() && origin != Origin::ObservedByCode
 }
 
+/// The developer's entry `owner` covers an entry in `slot` naming `part`:
+/// it names the same part and does not apply (they said it is wrong), or
+/// it answers the same question and not both name parts.
+fn covers(owner: &Entry, slot: &Slot, part: Option<&Part>) -> bool {
+    let same_part = matches!((&owner.part, part), (Some(a), Some(b))
+        if a.provider == b.provider && a.name.eq_ignore_ascii_case(&b.name));
+    let same_slot = owner.stage == slot.stage && owner.slot == slot.key;
+    (same_part && owner.absent) || (same_slot && !(owner.part.is_some() && part.is_some()))
+}
+
 /// "Fly.io app `raum-web`".
 pub(crate) fn part_label(part: &Part) -> String {
     let label = find_provider(&part.provider).map_or(part.provider.as_str(), |p| p.label);
@@ -1662,7 +1492,12 @@ pub(crate) fn part_label(part: &Part) -> String {
 /// An entry in a stage line.
 fn piece(e: &Entry, voice: Voice) -> String {
     if e.absent {
-        return format!("None: {}", e.text);
+        // "Not Fly.io app `shop-web`": the developer said it is wrong.
+        return if e.part.is_some() {
+            e.text.clone()
+        } else {
+            format!("None: {}", e.text)
+        };
     }
     let mut out = match &e.part {
         Some(part) => format!("{}: {}", part_label(part), e.text),
@@ -1675,25 +1510,6 @@ fn piece(e: &Entry, voice: Voice) -> String {
         });
     }
     out
-}
-
-/// The owner's words for a gap (plan 25 §3.5).
-pub fn gap_line(slot: &Slot, state: &SlotState) -> String {
-    let missing = slot.missing;
-    match state {
-        SlotState::Unread => format!("I did not get to read everything about {missing}."),
-        SlotState::Thin => format!(
-            "I am not sure about {missing}: I only saw it in a chat or in a file that has changed."
-        ),
-        SlotState::Contradictory => format!("The files disagree about {missing}."),
-        SlotState::Missed { provider, path } => {
-            let label = find_provider(provider).map_or(provider.as_str(), |p| p.label);
-            format!("{path} mentions {label}, but I could not tell which one.")
-        }
-        SlotState::Empty | SlotState::Filled | SlotState::Absent => {
-            format!("I could not find {missing}.")
-        }
-    }
 }
 
 #[cfg(test)]

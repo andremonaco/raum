@@ -18,7 +18,7 @@ Answer the developer's message #{seq} in `reply`: plain text, a few sentences at
 {ops}
 
 <!-- ops.know -->
-| `know` | something durable you just learned about how this project is built, shipped or run (where it is deployed, the app or cluster name, the command that deploys it, a health URL, which services it depends on). `note`: one factual sentence. `kind`: `deploy`, `command`, `service`, `url`, `environment` or `note`. Only what will still be true next month; never secrets. |
+| `know` | something durable you just learned about this project that is not how it is built, shipped, run or watched: only a study notes that, in the project model. `note`: one factual sentence. `kind`: `note`. Only what will still be true next month; never secrets. |
 
 <!-- ops.probe -->
 | `probe` | one read-only command to run on every heartbeat to watch the running system (for example `fly status -a <app>`, `kubectl get pods -n <ns>`, `curl -fsS -m 5 https://<host>/healthz`). `prompt`: the exact command: one program, no pipes or shell syntax, nothing that writes, deploys, streams, reads log lines or prints secrets. `note`: what it tells you. Only for infrastructure you know this project uses. |

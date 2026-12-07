@@ -262,15 +262,12 @@ impl Ledger {
                 }
                 // The project model is written by a study alone
                 // (`understanding::study::apply_study_ops`).
-                "entry" | "absent" => Err(Refusal::NotHere),
-                // Once the overview is shown, how the project works lives in
-                // the project model, which only a study writes: no look,
-                // chat turn or scout adds a fact about it.
+                "entry" | "absent" | "unknown" => Err(Refusal::NotHere),
+                // How the project works lives in the project model, which
+                // only a study writes: no look, chat turn or scout adds a
+                // fact about it.
                 "know"
-                    if self.understanding.ready()
-                        && super::knowledge::is_model_topic(
-                            op.kind.as_deref().unwrap_or_default(),
-                        ) =>
+                    if super::knowledge::is_model_topic(op.kind.as_deref().unwrap_or_default()) =>
                 {
                     Err(Refusal::NotHere)
                 }
@@ -2704,9 +2701,9 @@ mod tests {
     #[test]
     fn know_from_an_outside_run_is_marked_outside() {
         let mut l = Ledger::default();
-        l.apply_ops(&one(know("url", "Runs at https://a.example")), OUTSIDE, 1);
+        l.apply_ops(&one(know("state", "The importer is stuck")), OUTSIDE, 1);
         l.apply_ops(
-            &one(know("stack", "Built with Rust")),
+            &one(know("history", "Worked on the importer")),
             LedgerLimits::default(),
             2,
         );
@@ -3494,7 +3491,7 @@ mod tests {
     }
 
     #[test]
-    fn model_topic_know_is_refused_after_the_overview_for_every_caller() {
+    fn model_topic_know_is_refused_for_every_caller() {
         let know = |topic: &str, note: &str| {
             DoppelOp {
                 kind: Some(topic.into()),
@@ -3530,14 +3527,14 @@ mod tests {
                 .map(|o| o.result.as_ref().map(|_| ()).map_err(|e| *e))
                 .collect::<Vec<_>>()
         };
-        for limits in [look, chat, scout] {
-            // Before the overview every topic is learned.
+        for (limits, shown_ms) in [look, chat, scout]
+            .into_iter()
+            .flat_map(|limits| [(limits, 0), (limits, 5)])
+        {
+            // What the project is and how it runs is the model's, before
+            // its overview too.
             let mut l = Ledger::default();
-            assert!(results(&mut l, limits).iter().all(Result::is_ok));
-            assert_eq!(l.knowledge.facts.len(), 6);
-            // After it, what the project is and how it runs is the model's.
-            let mut l = Ledger::default();
-            l.understanding.overview.shown_ms = 5;
+            l.understanding.overview.shown_ms = shown_ms;
             assert_eq!(
                 results(&mut l, limits),
                 vec![

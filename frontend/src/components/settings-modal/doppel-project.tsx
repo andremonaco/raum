@@ -34,7 +34,6 @@ import {
   doppelFactGroups,
   doppelHydration,
   doppelHydrationLine,
-  doppelIsModelTopic,
   doppelSkipLabel,
   doppelView,
   forgetDoppelKnowledge,
@@ -65,13 +64,11 @@ const FACTS_SHOWN = 3;
 
 const INPUT = "settings-control min-w-0 flex-1";
 
-/** What doppel knows about a project and what it learned about the user: to
- *  read, and to take back. Once the overview was shown (`modelled`), what
- *  the project is and how it runs lives in the project model above, and
- *  this keeps the rest: recent work it noted, and what the developer added. */
+/** What doppel knows about a project besides the project model above
+ *  (recent work it noted, what the developer added) and what it learned
+ *  about the user: to read, and to take back. */
 const ProjectSetup: Component<{
   view: DoppelView;
-  modelled: boolean;
   onHint: (hint: string | null) => void;
 }> = (p) => {
   const [fact, setFact] = createSignal("");
@@ -81,17 +78,7 @@ const ProjectSetup: Component<{
   const slug = () => v().projectSlug;
   const k = () => v().knowledge;
   const hydration = () => doppelHydration(k());
-  const facts = createMemo(() =>
-    p.modelled
-      ? k().facts.filter(
-          (f) =>
-            f.origin === "developer_typed" ||
-            f.origin === "developer_click" ||
-            !doppelIsModelTopic(f.topic),
-        )
-      : k().facts,
-  );
-  const factGroups = createMemo(() => doppelFactGroups(facts()));
+  const factGroups = createMemo(() => doppelFactGroups(k().facts));
   // Topics whose every fact is shown; the rest show their first few.
   const [openTopics, setOpenTopics] = createSignal<ReadonlySet<string>>(new Set());
   const toggleTopic = (topic: string) =>
@@ -114,9 +101,7 @@ const ProjectSetup: Component<{
   };
   return (
     <div class="flex flex-col gap-5" data-testid="doppel-setup">
-      <SettingsPanel
-        title={p.modelled ? "Recent work it noted" : "What it knows about this project"}
-      >
+      <SettingsPanel title="What it knows about this project">
         <div class="space-y-2 px-3.5 py-3" data-testid="doppel-knowledge">
           <p
             class="mt-1 text-[13px] text-muted-foreground"
@@ -504,13 +489,7 @@ export const DoppelProjectKnowledge: Component<{ slug: string }> = (props) => {
           </p>
         }
       >
-        {(v) => (
-          <ProjectSetup
-            view={v()}
-            modelled={(understanding()?.overviewMs ?? null) !== null}
-            onHint={setHint}
-          />
-        )}
+        {(v) => <ProjectSetup view={v()} onHint={setHint} />}
       </Show>
     </div>
   );

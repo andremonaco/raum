@@ -2,9 +2,7 @@
 //! from the watches, the inventory and the checks, never stored. Code
 //! writes every word; nothing here reads a model's output.
 
-use super::{
-    Entry, LOOKUPS, LifeStage, PartRef, STATUS_CHECKS, Understanding, part_label, status_check,
-};
+use super::{Entry, LifeStage, PartRef, Understanding, find_provider, part_label, status_check};
 use crate::doppel::knowledge::{Probe, ProbeStatus};
 use crate::doppel::model::{FactState, Ledger};
 use crate::doppel::situation::{DAY_MS, RELEASE_ID, clip, day_label};
@@ -346,16 +344,15 @@ fn check_status(input: &SightInput<'_>, entry: &Entry) -> SightStatus {
     let Some(part) = entry.part.as_ref() else {
         return SightStatus::Unknown;
     };
-    let Some(check) = STATUS_CHECKS.iter().find(|c| c.provider == part.provider) else {
+    let provider = find_provider(&part.provider);
+    let Some(check) = provider.and_then(|p| p.status) else {
         return SightStatus::not_possible(format!(
             "I do not know how to check {} yet",
             part_label(part)
         ));
     };
     for key in check.needs {
-        let found_by_lookup = LOOKUPS
-            .iter()
-            .any(|r| r.key == *key && r.providers.contains(&part.provider.as_str()));
+        let found_by_lookup = provider.is_some_and(|p| p.finds(key));
         if !part.scope.contains_key(*key) && !found_by_lookup {
             return SightStatus::not_possible(format!(
                 "I need its {}, and the files do not say it",

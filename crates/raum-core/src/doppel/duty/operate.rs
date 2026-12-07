@@ -26,7 +26,7 @@ use super::{
 };
 use crate::doppel::WATCH_LOGS;
 use crate::doppel::knowledge::{
-    Knowledge, LogProvider, LogTarget, MAX_LOG_TARGETS, Probe, ProbeStatus, log_target_label,
+    Knowledge, LogProvider, LogTarget, MAX_LOG_TARGETS, ProbeStatus, log_target_label,
 };
 use crate::doppel::logs::{
     Explained, LogDigest, LogFormat, LogWindow, MAX_SAMPLES, SigCount, SignatureState, coverage,
@@ -104,23 +104,6 @@ pub fn target_item(t: &LogTarget) -> (String, String) {
         None => TARGET_NOTE.to_string(),
     };
     (label, note)
-}
-
-/// The item for a paused probe no target can be built from: it stays off
-/// whatever the answer.
-#[must_use]
-pub fn unconvertible_item(p: &Probe) -> (String, String) {
-    (
-        format!(
-            "stop `{}` for good: I cannot count errors from it",
-            p.command
-        ),
-        format!(
-            "I used to read `{}` every heartbeat. I cannot turn it into error counts, so I \
-             will not run it again.",
-            p.command
-        ),
-    )
 }
 
 // ---- the operate stage of the project model ---------------------------------

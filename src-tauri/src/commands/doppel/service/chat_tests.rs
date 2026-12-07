@@ -2210,7 +2210,7 @@ async fn the_owner_corrects_the_model_through_the_chat() {
                 now,
             )
             .unwrap();
-        u.round.converged_ms = now;
+        u.round.studied_ms = now;
         question = open_check_question(ledger, false, now);
         true
     });
@@ -2326,7 +2326,8 @@ async fn the_owner_corrects_the_model_through_the_chat() {
     );
     untouched(&f);
 
-    // "that is wrong": asks first; confirming forgets it.
+    // "that is wrong": asks first; confirming puts their correction in its
+    // place.
     let m = f.send("that is wrong, we left Fly", MessageScope::Project, None);
     f.answer(
         RunKind::Ingest,
@@ -2361,8 +2362,9 @@ async fn the_owner_corrects_the_model_through_the_chat() {
         .unwrap();
     assert_eq!(view.state, EffectState::Applied);
     let l = f.svc.ledger(SLUG);
-    assert!(l.understanding.entry(&fly).is_none());
-    assert!(l.understanding.rejected.contains_key(&fly));
+    let said = l.understanding.entry(&fly).unwrap();
+    assert!(said.origin.is_developers() && said.absent);
+    assert!(l.understanding.parts().iter().all(|p| p.id != fly));
     untouched(&f);
 }
 

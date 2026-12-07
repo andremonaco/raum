@@ -724,10 +724,9 @@ fn the_chat_prompt_dates_and_numbers_recalled_lines() {
 
 #[test]
 fn the_chat_prompt_has_how_this_project_works_after_where_it_stands() {
-    use crate::doppel::understanding::Hints;
     let ledger = Ledger::default();
     let stands = vec!["Working toward: not known".to_string()];
-    let understanding = ledger.understanding.prompt_lines(&[], &Hints::default());
+    let understanding = ledger.understanding.prompt_lines(&[]);
     let mut b = base(&ledger);
     b.situation = &stands;
     b.understanding = &understanding;
@@ -794,11 +793,6 @@ fn entry(n: usize, slot: &str, text: &str, part: Option<(&str, &str)>) -> Entry 
 /// Fourteen parts (security first, to be sorted behind where it runs) and
 /// sixteen sentences, three of them about the build.
 fn a_large_model() -> Understanding {
-    let channel = crate::doppel::understanding::PROVIDERS
-        .iter()
-        .find(|p| p.slots.contains(&"release.channels"))
-        .unwrap()
-        .key;
     let mut u = Understanding::default();
     let mut n = 0;
     for i in 0..2 {
@@ -807,7 +801,7 @@ fn a_large_model() -> Understanding {
             n,
             "security.secrets",
             &format!("Secrets are kept in Doppler project vault-{i}"),
-            Some(("doppler", &format!("vault-{i}"))),
+            None,
         ));
     }
     for i in 0..4 {
@@ -834,7 +828,7 @@ fn a_large_model() -> Understanding {
             n,
             "release.channels",
             &format!("It is published as package pkg-{i}"),
-            Some((channel, &format!("pkg-{i}"))),
+            None,
         ));
     }
     for i in 0..13 {
@@ -899,18 +893,13 @@ fn the_ingest_prompt_lists_noted_entries_and_slots() {
     let message = "the nightly build fails in cargo again";
     let offered = offered_entries(&u, message);
     assert!(offered.len() <= OFFERED_ENTRIES);
-    // Parts first, where it runs before how it is watched before releases,
-    // at most twelve.
+    // Parts first, where it runs before how it is watched, at most twelve
+    // (a release channel is no part: it is said in words).
     let stage_of = |line: &str| line.split(':').next().unwrap().to_string();
-    let firsts: Vec<String> = offered[..12].iter().map(|(_, l)| stage_of(l)).collect();
+    let firsts: Vec<String> = offered[..8].iter().map(|(_, l)| stage_of(l)).collect();
     assert_eq!(
         firsts,
-        [
-            vec!["Where it runs"; 4],
-            vec!["How it is watched"; 4],
-            vec!["Releases"; 4]
-        ]
-        .concat()
+        [vec!["Where it runs"; 4], vec!["How it is watched"; 4]].concat()
     );
     assert_eq!(
         offered[0],
@@ -921,7 +910,7 @@ fn the_ingest_prompt_lists_noted_entries_and_slots() {
     );
     // Then what shares words with the message, most shared first; nothing
     // else.
-    let rest: Vec<&str> = offered[12..].iter().map(|(id, _)| id.as_str()).collect();
+    let rest: Vec<&str> = offered[8..].iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(rest[0], "u00001c", "nightly, build and cargo");
     assert!(rest.contains(&"u00001d"), "build");
     assert!(rest.contains(&"u00001e"), "nightly and build");

@@ -24,7 +24,6 @@ use raum_core::doppel::situation::{
     accept_focus_draft, build_focus_prompt, focus_evidence, parse_outside_authors,
     parse_own_commits, parse_releases,
 };
-use raum_core::doppel::understanding::Hints;
 use raum_core::doppel::understanding::overview::{
     OverviewContext, OverviewDue, overview_due, prepare_overview,
 };
@@ -581,7 +580,7 @@ fn cold_start_selection_round_trips_in_run_record() {
 
 /// Plan 25's gate on the cold start: before doppel has shown its overview
 /// of A, no focus is drafted and no elective look starts; once a study
-/// converged and the overview is posted, the draft runs and the look comes.
+/// finished and the overview is posted, the draft runs and the look comes.
 #[test]
 fn cold_start_waits_for_the_overview() {
     let cfg = DoppelConfig::default();
@@ -597,8 +596,8 @@ fn cold_start_waits_for_the_overview() {
     let guessed = project_a("a", true);
     assert!(understood_only(ranked(&guessed), false).is_empty());
 
-    // A recorded study converged: the overview is due and posted.
-    a.ledger.understanding.round.converged_ms = NOW - HOUR;
+    // A recorded study finished: the overview is due and posted.
+    a.ledger.understanding.round.studied_ms = NOW - HOUR;
     let due = overview_due(&a.ledger.understanding, false);
     assert_eq!(due, Some(OverviewDue::Studied));
     let text = prepare_overview(
@@ -607,7 +606,6 @@ fn cold_start_waits_for_the_overview() {
         &OverviewContext {
             project: "a",
             failure: None,
-            hints: &Hints::default(),
             sources: &[],
             observe_off: false,
             offset_min: 0,

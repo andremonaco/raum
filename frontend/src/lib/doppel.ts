@@ -375,10 +375,10 @@ export type DoppelHydrationState = "pending" | "waiting" | "running" | "done" | 
 
 /** What a hydration run reads at the moment: the docs, the past chats of
  *  every harness, or where and how the project runs. */
-export type DoppelHydrationPhase = "docs" | "chats" | "infra" | "gaps";
+export type DoppelHydrationPhase = "files" | "chats";
 
-/** doppel getting to know a project: reading its docs, past chats and
- *  infrastructure files once, then refreshing. Mirror of `Knowledge.hydration`
+/** doppel getting to know a project: reading its files and past chats
+ *  once, then what changed. Mirror of `Knowledge.hydration`
  *  in `raum_core::doppel::knowledge`. */
 export interface DoppelHydration {
   state: DoppelHydrationState;
@@ -967,7 +967,6 @@ export interface DoppelEntryView {
   origin: DoppelKnowledgeOrigin;
   /** Code or the developer can stand behind it. */
   verified: boolean;
-  stale: boolean;
 }
 
 /** Something doppel looks at for a stage, and whether it can. */
@@ -1065,25 +1064,6 @@ export function doppelCheckParts(item: DoppelCheckItem): {
       return { label: item.label, commands: [item.command] };
   }
 }
-
-/** Facts the project model holds once doppel has shown its overview
- *  (`knowledge.rs`: `PROJECT_TOPICS`, `OPERATIONS_TOPICS`). */
-const DOPPEL_MODEL_TOPICS = new Set([
-  "purpose",
-  "stack",
-  "convention",
-  "deploy",
-  "service",
-  "url",
-  "environment",
-  "command",
-  "variable",
-]);
-
-/** A fact about what the project is or how it runs, which the project
- *  model holds instead. */
-export const doppelIsModelTopic = (topic: string): boolean =>
-  DOPPEL_MODEL_TOPICS.has(topic.trim().toLowerCase());
 
 /** The user's Yes or No under doppel's question. Rejects with why it could
  *  not be taken (already answered, not saved). */
@@ -2656,10 +2636,8 @@ export const doppelHydration = (knowledge: Pick<DoppelKnowledge, "hydration">): 
   knowledge.hydration ?? NOT_STUDIED;
 
 const HYDRATION_PHASE: Record<DoppelHydrationPhase, string> = {
-  docs: "reading its docs",
+  files: "reading its files",
   chats: "reading its chats",
-  infra: "looking at where it runs",
-  gaps: "looking again at what is unclear",
 };
 
 /** A backend reason as a clause that can sit inside a sentence. */

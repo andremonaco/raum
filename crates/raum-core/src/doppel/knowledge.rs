@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 
 mod targets;
 pub use targets::{
-    AzureShape, Converted, DEFAULT_TAIL, EXCEPTION_ROWS, FAILING_AFTER, FIRST_WINDOW_MS, Fetch,
-    LogLimits, LogProvider, LogTarget, MAX_AZURE_HOURS, MAX_AZURE_WINDOW_MS, MAX_LOG_TARGETS,
-    NO_WORKSPACE_ID, REQUEST_ROWS, TargetOrigin, WORKSPACE_NOT_FOUND, check_lookup, failure_reason,
-    is_guid, log_read_argv, log_target_label, workspace_id_of, workspace_lookup,
+    AzureShape, DEFAULT_TAIL, EXCEPTION_ROWS, FAILING_AFTER, FIRST_WINDOW_MS, Fetch, LogLimits,
+    LogProvider, LogTarget, MAX_AZURE_HOURS, MAX_AZURE_WINDOW_MS, MAX_LOG_TARGETS, NO_WORKSPACE_ID,
+    REQUEST_ROWS, TargetOrigin, WORKSPACE_NOT_FOUND, check_lookup, failure_reason, is_guid,
+    log_read_argv, log_target_label, workspace_id_of, workspace_lookup,
 };
 
 use super::hydrate::Hydration;
@@ -119,7 +119,7 @@ pub struct Probe {
 }
 
 /// Why a probe that reads log lines no longer runs.
-pub const LOG_READ_PAUSED: &str = "reads log lines; waiting to become a log target";
+pub const LOG_READ_PAUSED: &str = "reads log lines, so it no longer runs";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -308,8 +308,8 @@ impl Knowledge {
     /// Pause every probe that reads log lines ([`is_log_read`]), allowed or
     /// still proposed, so that none of them runs again: log lines carry text
     /// anyone can write, and a probe's output goes into a look as it is.
-    /// The probe keeps its status (P6.5a turns an allowed one into a log
-    /// target with the same consent). Returns the commands of the allowed
+    /// The probe keeps its status and stays paused. Returns the commands of
+    /// the allowed
     /// probes paused by this call, the ones that had been running. Calling
     /// it again changes nothing.
     pub fn pause_log_reads(&mut self) -> Vec<String> {
@@ -335,16 +335,7 @@ impl Knowledge {
 pub fn log_read_paused_line(command: &str) -> String {
     format!(
         "I stopped running `{command}`: it reads log lines, which can carry text from anyone. \
-         Before I count its errors instead, I will ask you."
-    )
-}
-
-/// What doppel says once when a paused log read became an allowed log
-/// target with the same consent.
-pub fn log_read_target_line(command: &str) -> String {
-    format!(
-        "I used to read `{command}` every heartbeat. I now count its errors instead of reading \
-         its lines, from the same place."
+         It stays paused. I count errors only where you allow it, when I ask about checks."
     )
 }
 
@@ -1745,7 +1736,8 @@ mod tests {
         assert_eq!(
             log_read_paused_line("kubectl logs web"),
             "I stopped running `kubectl logs web`: it reads log lines, which can carry text \
-             from anyone. Before I count its errors instead, I will ask you."
+             from anyone. It stays paused. I count errors only where you allow it, when I ask \
+             about checks."
         );
     }
 

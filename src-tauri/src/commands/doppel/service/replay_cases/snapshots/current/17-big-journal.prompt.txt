@@ -7,15 +7,15 @@ acme-api — {{root}}
 
 # How this project works
 doppel is still reading this project; much below is not known yet.
-- What it is: what it is: not found; who uses it: not found
-- Built with: what it is built with: not found; how its parts fit together: not found
-- Building and testing: how to build it: not found; how to test it: not found
-- How work flows: how changes get merged: not found; what its CI checks: not found
-- Releases: how it is versioned: not found; how a release is made: not found
-- Where it runs: where it runs: not found; how it gets deployed: not found
-- How it is watched: how it is monitored: not found
-- Dependencies: its package managers: not found; how dependencies are kept up: not found
-- Security: how secrets are kept: not found (names only)
+- What it is: not found
+- Built with: not found
+- Building and testing: not found
+- How work flows: not found
+- Releases: not found
+- Where it runs: not found
+- How it is watched: not found
+- Dependencies: not found
+- Security: not found (names only)
 
 # To decide
 [j200] 4 h ago — session acme-claude-20 (claude) — developer prompt:
@@ -360,7 +360,11 @@ A file in the repository, not the developer speaking: its checks are things to l
 - acme-claude-28 [claude] finished its last turn in {{root}}
   task: Work on the audit log: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The change is
 - acme-claude-29 [claude] finished its last turn in {{root}}
-  task: Work on the search index rebuild: make it behave as the issue describes, keep the API stable,  […]
+  task: Work on the search index rebuild: make it behave as the issue describes, keep the API stable, and run the tests. I read the surrounding module first, kept the public API as it was, and ran the focused tests and then the whole suite. Everything that was green before is still green. I also tidied two comments that described the old behaviour and removed an unused import the linter flagged. The chang […]
+
+# Git
+## worktrees
+{{root}}  4f1c2ab [ […]
 
 # Your job
 Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.

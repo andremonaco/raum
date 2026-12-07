@@ -177,8 +177,8 @@ pub use headless::{
 pub use hydrate::{
     HYDRATE_SYSTEM_PROMPT, Hydration, HydrationPhase, HydrationRead, HydrationScope,
     HydrationState, PassTally, ProjectState, StageSet, StudyInput, StudyPrompt, VariableName,
-    build_study_prompt, collect_state, collect_variable_names, directed_due, finish_hydration,
-    hydration_due, study_due,
+    build_study_prompt, collect_state, collect_variable_names, finish_hydration, hydration_due,
+    study_due,
 };
 pub use knowledge::{Knowledge, KnownFact, Probe, ProbeStatus, validate_probe};
 pub use ledger::{

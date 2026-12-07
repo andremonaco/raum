@@ -1,5 +1,5 @@
 //! The overview message (plan 25 §3.11): how doppel understands a project,
-//! posted once by code when its first study converged (or, after studies
+//! posted once by code when its first study finished (or, after studies
 //! kept failing, from the files alone), with the one check question opened
 //! in the same change. Later notes for where it runs, how it is watched and
 //! its releases, the occasional question about a gap (§3.13), and the
@@ -10,16 +10,15 @@ use serde::Serialize;
 
 use super::state::{NowLine, OperateSight, SightInput, StageSight, stage_sights};
 use super::{
-    CheckQuestion, Cite, Entry, FAILED_STUDIES_BEFORE_FALLBACK, GAP_QUESTION_GAP_MS, Hints,
-    LifeStage, PartRef, SAME_GAP_QUESTION_MS, SlotState, Understanding, open_check_question,
-    parse_slot,
+    CheckQuestion, Cite, Entry, FAILED_STUDIES_BEFORE_FALLBACK, LifeStage, PartRef, Understanding,
+    open_check_question, parse_slot,
 };
 use crate::doppel::duty::operate::operate_sight;
 use crate::doppel::hydrate::HydrationRead;
-use crate::doppel::knowledge::ProbeStatus;
+use crate::doppel::knowledge::{ProbeStatus, is_model_topic};
 use crate::doppel::model::Ledger;
 use crate::doppel::origin::Origin;
-use crate::doppel::situation::{DAY_MS, day_label};
+use crate::doppel::situation::day_label;
 use crate::doppel::sources::SourceView;
 use crate::session_ref::kind_label;
 
@@ -32,28 +31,27 @@ pub const GAPS_IN_OVERVIEW: usize = 4;
 /// Why a files-only overview could not read more, when nobody said.
 pub const READING_FAILED: &str = "my reading kept failing";
 
-/// The stages a later study speaks up about when they change, and the only
-/// ones a gap question asks about.
+/// The stages a later study speaks up about when they change.
 pub const NOTED_STAGES: [LifeStage; 3] =
     [LifeStage::Deploy, LifeStage::Observe, LifeStage::Release];
 
 /// Which overview is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverviewDue {
-    /// A study converged.
+    /// A study read the files.
     Studied,
     /// Studies kept failing: what the files alone show.
     FilesOnly,
 }
 
-/// The overview due now, if any: once after the first study converged;
+/// The overview due now, if any: once after the first study finished;
 /// again when the owner asked to study again (`study_again`), or when the
 /// one before was from the files alone; from the files alone after
 /// [`FAILED_STUDIES_BEFORE_FALLBACK`] failed studies, so a project cannot
 /// stay without an overview forever.
 pub fn overview_due(u: &Understanding, study_again: bool) -> Option<OverviewDue> {
     let shown = u.overview.shown_ms > 0;
-    if u.round.converged_ms > 0 && (!shown || study_again || u.overview.files_only) {
+    if u.round.studied_ms > 0 && (!shown || study_again || u.overview.files_only) {
         return Some(OverviewDue::Studied);
     }
     (!shown && u.round.failed >= FAILED_STUDIES_BEFORE_FALLBACK).then_some(OverviewDue::FilesOnly)
@@ -105,7 +103,6 @@ pub struct OverviewInput<'a> {
     /// Why the study could not finish, for the overview from the files
     /// alone.
     pub files_only: Option<&'a str>,
-    pub hints: &'a Hints,
     pub sights: &'a [StageSight],
     pub observe_off: bool,
     pub now_ms: u64,
@@ -129,11 +126,7 @@ pub fn overview_text(ledger: &Ledger, input: &OverviewInput<'_>) -> String {
     }];
     lines.push(String::new());
     for stage in LifeStage::ALL {
-        lines.push(format!(
-            "{}: {}",
-            stage.label(),
-            u.stage_line(stage, input.hints)
-        ));
+        lines.push(format!("{}: {}", stage.label(), u.stage_line(stage)));
     }
     lines.push(String::new());
 
@@ -170,20 +163,14 @@ pub fn overview_text(ledger: &Ledger, input: &OverviewInput<'_>) -> String {
         let text = shown.join(", ");
         lines.push(format!("I cannot see: {text}."));
     }
-    // What nobody has found; a slot found but unsure or disputed is in its
-    // stage line already.
-    let missing: Vec<&str> = u
-        .gaps(input.hints)
-        .into_iter()
-        .filter(|g| {
-            matches!(
-                g.state,
-                SlotState::Empty | SlotState::Unread | SlotState::Missed { .. }
-            )
-        })
-        .map(|g| g.slot.missing)
-        .take(GAPS_IN_OVERVIEW)
-        .collect();
+    // What nobody has found: what the study said it could not find, and
+    // stages with nothing at all.
+    let mut missing: Vec<&str> = Vec::new();
+    for g in u.gaps() {
+        if !missing.contains(&g.missing) && missing.len() < GAPS_IN_OVERVIEW {
+            missing.push(g.missing);
+        }
+    }
     if !missing.is_empty() {
         lines.push(format!(
             "I could not find: {}. If you know, tell me in a reply.",
@@ -214,8 +201,6 @@ pub struct OverviewContext<'a> {
     pub project: &'a str,
     /// Why the last study failed, for an overview from the files alone.
     pub failure: Option<&'a str>,
-    /// [`super::study::kept_hints`].
-    pub hints: &'a Hints,
     /// The project's sources, muted only by what the developer switched
     /// off.
     pub sources: &'a [SourceView],
@@ -223,9 +208,9 @@ pub struct OverviewContext<'a> {
     pub offset_min: i32,
 }
 
-/// Take the overview that is `due` (plan 25 §3.11), in one change: the
-/// facts the model now holds leave the knowledge
-/// ([`Ledger::retire_model_topics`]), the check question opens (not while
+/// Take the overview that is `due` (plan 25 §3.11), in one change: facts a
+/// model wrote about what the project is and how it runs before the model
+/// held them go (the developer's stay), the check question opens (not while
 /// checks are off, or when nothing is wanted), the project is ready
 /// ([`Understanding::ready`]), and the lines a later study compares with
 /// are kept. Returns the text to post; the caller sets `overview.seq` once
@@ -236,7 +221,10 @@ pub fn prepare_overview(
     ctx: &OverviewContext<'_>,
     now: u64,
 ) -> String {
-    ledger.retire_model_topics(now);
+    ledger
+        .knowledge
+        .facts
+        .retain(|f| f.origin.is_developers() || !is_model_topic(&f.topic));
     let files_only = due == OverviewDue::FilesOnly;
     ledger.understanding.overview.files_only = files_only;
     open_check_question(ledger, ctx.observe_off, now);
@@ -257,13 +245,12 @@ pub fn prepare_overview(
             project: ctx.project,
             listed: &listed,
             files_only: files_only.then(|| ctx.failure.unwrap_or(READING_FAILED)),
-            hints: ctx.hints,
             sights: &sights,
             observe_off: ctx.observe_off,
             now_ms: now,
         },
     );
-    let noted = noted_lines(&ledger.understanding, ctx.hints);
+    let noted = noted_lines(&ledger.understanding);
     let overview = &mut ledger.understanding.overview;
     overview.announced = noted;
     overview.shown_ms = now.max(1);
@@ -272,10 +259,10 @@ pub fn prepare_overview(
 }
 
 /// Stage key → stage line of [`NOTED_STAGES`].
-fn noted_lines(u: &Understanding, hints: &Hints) -> std::collections::BTreeMap<String, String> {
+fn noted_lines(u: &Understanding) -> std::collections::BTreeMap<String, String> {
     NOTED_STAGES
         .into_iter()
-        .map(|stage| (stage.key().to_string(), u.stage_line(stage, hints)))
+        .map(|stage| (stage.key().to_string(), u.stage_line(stage)))
         .collect()
 }
 
@@ -283,14 +270,14 @@ fn noted_lines(u: &Understanding, hints: &Hints) -> std::collections::BTreeMap<S
 /// it runs, how it is watched and its releases since the owner was last
 /// told, recorded as told. Other stages change silently; the settings view
 /// shows them. `None` before the overview or when nothing of these changed.
-pub fn later_note(ledger: &mut Ledger, hints: &Hints) -> Option<String> {
+pub fn later_note(ledger: &mut Ledger) -> Option<String> {
     let u = &mut ledger.understanding;
     if !u.ready() {
         return None;
     }
     let mut lines = Vec::new();
     for stage in NOTED_STAGES {
-        let line = u.stage_line(stage, hints);
+        let line = u.stage_line(stage);
         let told = u.overview.announced.get(stage.key());
         if told == Some(&line) {
             continue;
@@ -304,39 +291,6 @@ pub fn later_note(ledger: &mut Ledger, hints: &Hints) -> Option<String> {
         u.overview.announced.insert(stage.key().to_string(), line);
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-/// The one gap question due now, if any (plan 25 §3.13), recorded as
-/// asked: a day after the overview at the soonest, so the owner is not
-/// asked two things the same day; at most one per [`GAP_QUESTION_GAP_MS`];
-/// never the same slot within [`SAME_GAP_QUESTION_MS`]; only about where
-/// it runs, how it is watched or its releases; only for a project something
-/// runs for or people rely on. Answered by a reply; it has no buttons.
-pub fn gap_question(ledger: &mut Ledger, hints: &Hints, project: &str, now: u64) -> Option<String> {
-    let u = &ledger.understanding;
-    if !u.ready()
-        || now.saturating_sub(u.overview.shown_ms) < DAY_MS
-        || (u.last_gap_question_ms > 0
-            && now.saturating_sub(u.last_gap_question_ms) < GAP_QUESTION_GAP_MS)
-    {
-        return None;
-    }
-    if !ledger.situation.operated(now) && !ledger.situation.release_supported() {
-        return None;
-    }
-    let gap = u.gaps(hints).into_iter().find(|g| {
-        NOTED_STAGES.contains(&g.stage)
-            && u.gap_asked
-                .get(&g.slot.kind())
-                .is_none_or(|at| now.saturating_sub(*at) >= SAME_GAP_QUESTION_MS)
-    })?;
-    let u = &mut ledger.understanding;
-    u.gap_asked.insert(gap.slot.kind(), now);
-    u.last_gap_question_ms = now;
-    Some(format!(
-        "I still do not know {} for {project}. If you tell me, I will note it.",
-        gap.slot.missing
-    ))
 }
 
 // ── The settings view (plan 25 §3.15) ───────────────────────────────────
@@ -385,7 +339,6 @@ pub struct EntryView {
     pub origin: Origin,
     /// Code or the developer can stand behind it ([`Entry::confirmed`]).
     pub verified: bool,
-    pub stale: bool,
 }
 
 /// One sight of [`StageView`].
@@ -400,17 +353,16 @@ pub struct SightView {
 }
 
 /// The settings view of `ledger`'s model, with `sights` from
-/// [`stage_sights`] and `hints` from [`super::study::kept_hints`].
+/// [`stage_sights`].
 pub fn understanding_view(
     ledger: &Ledger,
     sights: &[StageSight],
-    hints: &Hints,
     studying: Option<String>,
     now: u64,
     offset_min: i32,
 ) -> UnderstandingView {
     let u = &ledger.understanding;
-    let gaps = u.gaps(hints);
+    let gaps = u.gaps();
     let stages = LifeStage::ALL
         .into_iter()
         .map(|stage| {
@@ -418,7 +370,7 @@ pub fn understanding_view(
             StageView {
                 stage: stage.key(),
                 label: stage.label(),
-                line: u.stage_line(stage, hints),
+                line: u.stage_line(stage),
                 entries: u
                     .entries
                     .iter()
@@ -464,7 +416,9 @@ fn entry_view(e: &Entry, now: u64, offset_min: i32) -> EntryView {
         slot: e.slot.clone(),
         slot_label: parse_slot(&e.kind()).map_or("", |s| s.missing),
         text: e.text.clone(),
-        absent: e.absent,
+        // A part that does not apply is the developer's "Not …", which
+        // reads as its own sentence.
+        absent: e.absent && e.part.is_none(),
         cites: e
             .cites
             .iter()
@@ -478,7 +432,6 @@ fn entry_view(e: &Entry, now: u64, offset_min: i32) -> EntryView {
             .collect(),
         origin: e.origin,
         verified: e.confirmed(),
-        stale: e.stale,
     }
 }
 

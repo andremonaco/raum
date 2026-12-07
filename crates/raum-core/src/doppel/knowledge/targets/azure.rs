@@ -453,11 +453,7 @@ pub(super) fn read_az(args: &[String]) -> Result<LogRead, String> {
         return Err("it names no workspace id".to_string());
     }
     check_scope(provider, &scope)?;
-    Ok(LogRead {
-        provider,
-        scope,
-        ..LogRead::default()
-    })
+    Ok(LogRead { provider, scope })
 }
 
 #[cfg(test)]

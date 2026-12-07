@@ -68,10 +68,6 @@ const Entry: Component<{ entry: DoppelEntryView }> = (p) => (
         (not confirmed)
       </span>
     </Show>
-    <Show when={p.entry.stale}>
-      {" "}
-      <span class="text-muted-foreground/70">(the file changed since)</span>
-    </Show>
   </li>
 );
 

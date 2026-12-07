@@ -7,15 +7,15 @@ acme-api — {{root}}
 
 # How this project works
 doppel is still reading this project; much below is not known yet.
-- What it is: what it is: not found; who uses it: not found
-- Built with: what it is built with: not found; how its parts fit together: not found
-- Building and testing: how to build it: not found; how to test it: not found
-- How work flows: how changes get merged: not found; what its CI checks: not found
-- Releases: how it is versioned: not found; how a release is made: not found
-- Where it runs: where it runs: not found; how it gets deployed: not found
-- How it is watched: how it is monitored: not found
-- Dependencies: its package managers: not found; how dependencies are kept up: not found
-- Security: how secrets are kept: not found (names only)
+- What it is: not found
+- Built with: not found
+- Building and testing: not found
+- How work flows: not found
+- Releases: not found
+- Where it runs: not found
+- How it is watched: not found
+- Dependencies: not found
+- Security: not found (names only)
 
 # To decide
 [j152] 30 min ago — watch `security_alerts` reported:

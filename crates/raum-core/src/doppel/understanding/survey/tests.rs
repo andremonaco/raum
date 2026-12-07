@@ -74,24 +74,18 @@ fn azure_monitoring_is_found_in_bicep_and_appsettings() {
         .iter()
         .find(|m| m.path == "infra/main.bicep")
         .expect("the bicep file names App Insights");
-    assert_eq!(
-        (in_bicep.line, in_bicep.provider, in_bicep.slot),
-        (8, Some("app_insights"), "monitoring")
-    );
+    assert_eq!(in_bicep.line, 8);
     let in_settings = observe
         .iter()
         .find(|m| m.path == "src/appsettings.json")
         .expect("appsettings names App Insights");
-    assert_eq!(
-        (in_settings.line, in_settings.provider),
-        (3, Some("app_insights"))
-    );
+    assert_eq!(in_settings.line, 3);
     // The web app is a deploy marker in the same file.
     let deploy = &s.markers[&LifeStage::Deploy];
     assert!(
         deploy
             .iter()
-            .any(|m| m.provider == Some("azure_web_app") && m.line == 3)
+            .any(|m| m.path == "infra/main.bicep" && m.line == 3)
     );
     // The bicep file is material for how it is watched too, with its lines.
     let m = material(&s, LifeStage::Observe, "infra/main.bicep").expect("observe material");

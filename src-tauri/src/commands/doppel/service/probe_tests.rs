@@ -54,7 +54,8 @@ async fn a_paused_probe_leaves_nothing_in_the_journal() {
         events(&svc),
         [format!(
             "I stopped running `{LOGS}`: it reads log lines, which can carry text from \
-             anyone. Before I count its errors instead, I will ask you."
+             anyone. It stays paused. I count errors only where you allow it, when I ask \
+             about checks."
         )]
     );
     // Said once: the next heartbeat pauses nothing new.
@@ -74,30 +75,13 @@ async fn a_paused_probe_leaves_nothing_in_the_journal() {
 }
 
 #[tokio::test]
-async fn an_exactly_reproducible_log_probe_becomes_a_target_and_says_so() {
+async fn an_exactly_reproducible_log_probe_stays_paused_too() {
     let (_dir, svc) = service_with(vec![probe("logs", EXACT)]);
     assert!(svc.probes_to_run(SLUG).is_empty());
     let knowledge = svc.ledger(SLUG).knowledge;
-    assert!(knowledge.probes.is_empty(), "the probe is replaced");
-    assert_eq!(knowledge.log_targets.len(), 1);
-    assert_eq!(knowledge.log_targets[0].status, ProbeStatus::Allowed);
-    assert_eq!(
-        events(&svc),
-        [format!(
-            "I used to read `{EXACT}` every heartbeat. I now count its errors instead of \
-             reading its lines, from the same place."
-        )]
-    );
-    // Said once, and no question about it.
-    assert!(svc.probes_to_run(SLUG).is_empty());
+    assert_eq!(knowledge.probes[0].paused.as_deref(), Some(LOG_READ_PAUSED));
+    assert!(knowledge.log_targets.is_empty(), "nothing is carried over");
     assert_eq!(events(&svc).len(), 1);
-    // The paused one beside it is a proposal for the next check question.
-    let (_dir, svc) = service_with(vec![probe("logs", LOGS)]);
-    svc.probes_to_run(SLUG);
-    let knowledge = svc.ledger(SLUG).knowledge;
-    assert_eq!(knowledge.log_targets.len(), 1);
-    assert_eq!(knowledge.log_targets[0].status, ProbeStatus::Proposed);
-    assert_eq!(knowledge.log_targets[0].probe.as_deref(), Some("logs"));
 }
 
 #[tokio::test]
