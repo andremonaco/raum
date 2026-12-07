@@ -888,8 +888,8 @@ pub fn note_convention_prs(
 }
 
 /// What doppel learned and wrote down in a project so far, counted by code
-/// (plan 70 §3.1): the weekly message's last lines and the line under the
-/// lessons in the project's settings.
+/// (plan 70 §3.1): the weekly message's last lines. Not shown in the
+/// project's settings, whose rows are a name and a control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LearningCounts {

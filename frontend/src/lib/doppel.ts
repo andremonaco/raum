@@ -181,39 +181,6 @@ export interface DoppelLesson {
   deliveryOnly?: boolean;
 }
 
-/** What doppel learned and wrote down in a project so far, counted by code. */
-export interface DoppelLearningCounts {
-  proposed: number;
-  added: number;
-  declined: number;
-  reverted: number;
-  kept: number;
-  deleted: number;
-  created: number;
-  undone: number;
-  receipts: number;
-}
-
-/** The line under the lessons in a project's settings. */
-export function doppelLearningCountsLine(c: DoppelLearningCounts): string {
-  return (
-    `So far: ${c.added} lines written down, ${c.declined} you said no to, ` +
-    `${c.reverted} taken out again; ${c.kept} lessons you kept, ${c.deleted} you deleted; ` +
-    `${c.undone} of ${c.receipts} changes you undid.`
-  );
-}
-
-/** How a lesson stands, for the project's settings: "kept", else "not
- *  confirmed yet" while it is a candidate, and how many things it rests on. */
-export function doppelLessonStanding(l: DoppelLesson): string {
-  const n = l.evidence?.length ?? 0;
-  const parts: string[] = [];
-  if ((l.keptAtMs ?? 0) > 0) parts.push("kept");
-  else if (l.state === "candidate") parts.push("not confirmed yet");
-  if (n > 0) parts.push(`from ${n} ${n === 1 ? "thing" : "things"} you said`);
-  return parts.join(", ");
-}
-
 /** Keep a lesson (the weekly message's ⋯ menu). */
 export const keepDoppelLesson = (slug: string, id: string) =>
   invoke("doppel_lesson_keep", { projectSlug: slug, id });
@@ -592,9 +559,6 @@ export interface DoppelView {
   blind: Record<string, string>;
   /** What doppel has learned about the developer; forgettable one by one. */
   lessons: DoppelLesson[];
-  /** What doppel learned and wrote down here so far (absent from an older
-   *  backend). */
-  learningCounts?: DoppelLearningCounts;
   settings: DoppelSettings;
   /** Every source of this project: built-in watches, custom watches and
    *  routines, with whether each runs. Health is in `checkedAtMs` / `blind`

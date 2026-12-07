@@ -747,9 +747,9 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   you undid. Its **⋯** menu has **Keep** and **Forget** for each lesson it
   names and **Show what this is based on**. Keep confirms a lesson
   whatever it rests on. There is no message in a week where nothing
-  changed. The project's settings show under *What it has learned about
-  you* whether each lesson is confirmed yet or kept and how many things it
-  rests on, and the same counts in one line.
+  changed. The project's settings list the lessons under *What it has
+  learned about you*, each with **forget** and nothing more: how a lesson
+  stands and the counts are said in this message only.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what

@@ -172,9 +172,6 @@ pub struct DoppelView {
     /// What doppel has concluded about this developer from how its reports
     /// were taken. Shown, and forgettable one by one.
     pub lessons: Vec<raum_core::doppel::Lesson>,
-    /// What it learned and wrote down here so far, counted by code (the
-    /// line under the lessons in the project's settings).
-    pub learning_counts: raum_core::doppel::learning::LearningCounts,
     pub settings: DoppelSettings,
     /// Every source of this project — built-in watches, custom watches and
     /// routines — with whether it runs and, if not, why. Health per source
@@ -449,7 +446,6 @@ fn build_view(state: &AppHandleState, svc: &DoppelService, slug: &str) -> Doppel
             .sum(),
         knowledge: ledger.knowledge.clone(),
         lessons: ledger.lessons.clone(),
-        learning_counts: learning::learning_counts(svc, slug, &ledger),
         checked_at_ms: ledger.checked_at_ms.clone(),
         blind: ledger.blind.clone(),
         tokens_today: tokens(&todays, false),
