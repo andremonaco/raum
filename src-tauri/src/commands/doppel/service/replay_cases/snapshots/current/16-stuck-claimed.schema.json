@@ -2,39 +2,9 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "dispositions",
     "ops"
   ],
   "properties": {
-    "dispositions": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "j131",
-        "j132"
-      ],
-      "properties": {
-        "j131": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "done",
-            "no_work"
-          ]
-        },
-        "j132": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "followed",
-            "done",
-            "no_work"
-          ]
-        }
-      }
-    },
     "ops": {
       "type": "array",
       "items": {

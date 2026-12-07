@@ -19,22 +19,7 @@ The rest of this message still gets its usual look.
 
 <!-- job -->
 # Your job
-Answer with `dispositions` and `ops`. Set every field you do not use to null.
-
-`dispositions` holds one decision for every id under "To decide"; raum refuses an answer that leaves one out. An entry [j…] is:
-- `new_card`: you add a card for it (an `add` whose `inputs` list the id).
-- `on_card`: a live card covers it. `resolve`, `reopen` or `retire` that card if this settles or changes it.
-
-<!-- decide.covered -->
-- `covered`: a session under "Sessions working now" is doing it, or was just asked to.
-
-<!-- decide.followed -->
-- `followed`: doppel already follows it: it is marked "already followed by doppel", or it is a finished turn whose checks you report with `verify`.
-
-<!-- decide.rest -->
-- `done`: it shows the work finished (a passing check, a merged fix, an agent that verified its own change).
-- `no_work`: nothing follows from it.
-A landed card [c_…] is `verified` (you `resolve` it), `not_done` (you `reopen` it and say what is missing) or `cannot_tell` (raum asks again at the next look).
+Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
 
 <!-- ops -->
 | op | what it is for, and what it needs |
@@ -44,7 +29,7 @@ A landed card [c_…] is `verified` (you `resolve` it), `not_done` (you `reopen`
 | `resolve` | a card is handled and you can show it. Needs `id`, `note` (what shows it: a file and line, a commit, a report). |
 | `reopen` | a landed card's session finished without doing it. Needs `id`, `note` (what is missing). |
 | `retire` | a card no longer makes sense. Needs `id`, `note`. |
-| `verify` | for each finished agent turn under "To decide" that changed code, say whether the checks for that change were run. Needs `id` (the turn's id, `j41`), `kind`: `skipped` (its final message says a check was not run, was skipped, or is left to someone else), `passed` (it says a check ran and passed and names it), `failed` (it says a check failed and was left failing) or `unknown` (it says a check could not be run); `note` (the check as the message names it: the command when it gives one, e.g. "cargo test", "bun run test:e2e"); and `evidence` (one quote copied exactly from that final message). One `verify` per check. A turn whose checks you report this way is `followed`, or `done` when every check passed. |
+| `verify` | for each finished agent turn under "To decide" that changed code, say whether the checks for that change were run. Needs `id` (the turn's id, `j41`), `kind`: `skipped` (its final message says a check was not run, was skipped, or is left to someone else), `passed` (it says a check ran and passed and names it), `failed` (it says a check failed and was left failing) or `unknown` (it says a check could not be run); `note` (the check as the message names it: the command when it gives one, e.g. "cargo test", "bun run test:e2e"); and `evidence` (one quote copied exactly from that final message). One `verify` per check. |
 
 <!-- ops.verify.runs -->
 | `verify` for a check | When you are later shown the CI runs for a check's commit, say which run covers the check, or that none does. Never call a check settled without a run you can name; if nothing covers it after a day, the developer is told once. Needs, for each check under "Checks and their CI runs": `id` (the check's id, `d…`), `kind` `covered` with `note` the run's number, or `kind` `none`. |
@@ -64,20 +49,17 @@ A card's `kind` is `loose_end` (skipped, unchecked or left for later), `gap` (a 
 <!-- examples -->
 Two example answers (ids and text invented; op fields left out here are null):
 
-A. Two inputs, nothing to do:
-{"dispositions": {"j7": "done", "j8": "covered"}, "ops": []}
+A. Nothing to do:
+{"ops": []}
 
-B. A loose end and a landed card that is done:
-{"dispositions": {"j12": "new_card", "j13": "on_card", "c_4f2a91": "verified"},
- "ops": [
+B. A loose end, and a landed card whose work is done:
+{"ops": [
   {"op": "add", "title": "Make the refund tests pass again", "kind": "loose_end",
    "why": "The agent stopped with the refund tests failing and no session picked them up.",
    "evidence": ["src/refund.rs:88", "\"refund tests still fail, stopping here\""],
    "prompt": "Run the refund tests, find why they fail since the currency change, fix it.",
    "inputs": ["j12"]},
   {"op": "resolve", "id": "4f2a91", "note": "j13: the migration merged in a1b2c3d and its check passed"}]}
-
-When nothing is listed under "To decide", leave out `dispositions`.
 
 <!-- what.due -->
 settle work the developer accepted earlier

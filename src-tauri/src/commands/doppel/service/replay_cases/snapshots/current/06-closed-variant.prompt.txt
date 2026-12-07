@@ -17,36 +17,15 @@ doppel is still reading this project; much below is not known yet.
 - Dependencies: its package managers: not found; how dependencies are kept up: not found
 - Security: how secrets are kept: not found (names only)
 
-
 # To decide
 [j51] 40 min ago — session acme-claude-3 (claude) — developer prompt:
   make webhook delivery log the response status
 [j52] 32 min ago — session acme-claude-3 (claude) — agent finished; its final message:
   Webhook delivery now logs the response status (src/webhook.rs:31). Failed deliveries are still not retried; we could add retries to the webhook client at some point.
 
-# Standing instructions from the developer
-(none given)
-
-# Guidance committed to the repository
-(none)
-
-# What you know about this project
-(nothing known yet about how it is built, shipped or run)
-
-# Ledger (what nobody is handling)
-(empty)
-
 # Reported before, and how it was taken
 - Add retries to the webhook client (turned down)
 
-# What you have learned about this developer
-(none yet)
-
-# DOPPEL.md
-(this project has no DOPPEL.md)
-
-# Sessions working now
-(none)
 # Sessions at rest (finished, errored or idle; nobody is working on their last task)
 - acme-claude-3 [claude] finished its last turn in {{root}}
   task: make webhook delivery log the response status
@@ -62,19 +41,8 @@ doppel is still reading this project; much below is not known yet.
 4f1c2ab 2 hours ago  (HEAD -> main, origin/main) fix: keep the invoice total in cents
 9a0e7d3 5 hours ago  feat: export invoices as CSV
 
-# What the developer said to you recently (oldest first, dated)
-(nothing said recently)
-
 # Your job
-Answer with `dispositions` and `ops`. Set every field you do not use to null.
-
-`dispositions` holds one decision for every id under "To decide"; raum refuses an answer that leaves one out. An entry [j…] is:
-- `new_card`: you add a card for it (an `add` whose `inputs` list the id).
-- `on_card`: a live card covers it. `resolve`, `reopen` or `retire` that card if this settles or changes it.
-- `followed`: doppel already follows it: it is marked "already followed by doppel", or it is a finished turn whose checks you report with `verify`.
-- `done`: it shows the work finished (a passing check, a merged fix, an agent that verified its own change).
-- `no_work`: nothing follows from it.
-A landed card [c_…] is `verified` (you `resolve` it), `not_done` (you `reopen` it and say what is missing) or `cannot_tell` (raum asks again at the next look).
+Answer with `ops`: the changes to the ledger that what is under "To decide" calls for. Set every field you do not use to null. A landed card [c_…] waits for your verdict: `resolve` it when its work is done, `reopen` it when its session finished without doing it, or leave it while you cannot tell.
 
 | op | what it is for, and what it needs |
 |---|---|
@@ -83,24 +51,21 @@ A landed card [c_…] is `verified` (you `resolve` it), `not_done` (you `reopen`
 | `resolve` | a card is handled and you can show it. Needs `id`, `note` (what shows it: a file and line, a commit, a report). |
 | `reopen` | a landed card's session finished without doing it. Needs `id`, `note` (what is missing). |
 | `retire` | a card no longer makes sense. Needs `id`, `note`. |
-| `verify` | for each finished agent turn under "To decide" that changed code, say whether the checks for that change were run. Needs `id` (the turn's id, `j41`), `kind`: `skipped` (its final message says a check was not run, was skipped, or is left to someone else), `passed` (it says a check ran and passed and names it), `failed` (it says a check failed and was left failing) or `unknown` (it says a check could not be run); `note` (the check as the message names it: the command when it gives one, e.g. "cargo test", "bun run test:e2e"); and `evidence` (one quote copied exactly from that final message). One `verify` per check. A turn whose checks you report this way is `followed`, or `done` when every check passed. |
+| `verify` | for each finished agent turn under "To decide" that changed code, say whether the checks for that change were run. Needs `id` (the turn's id, `j41`), `kind`: `skipped` (its final message says a check was not run, was skipped, or is left to someone else), `passed` (it says a check ran and passed and names it), `failed` (it says a check failed and was left failing) or `unknown` (it says a check could not be run); `note` (the check as the message names it: the command when it gives one, e.g. "cargo test", "bun run test:e2e"); and `evidence` (one quote copied exactly from that final message). One `verify` per check. |
 | `escalate` | hand an open card to a stronger agent, at most one a look and only for something that matters. Needs `id` and `mode` (`research`); `mode` may also go on an `add`. `research` is a read-only investigation of something broken (a failing check or deployment, an error in production, a vulnerability that may be reachable), not a way to look things up; its report is attached to the card. |
 
 A card's `kind` is `loose_end` (skipped, unchecked or left for later), `gap` (a test, doc or migration missing next to a change), `risk` (a vulnerability, a failing check, a likely break) or `next` (an obvious next step nobody started). Its `evidence` is 1 to 3 pointers from the inputs or from reading the repository with your read-only tools (sparingly): `path:line`, a commit, a URL, an advisory id or a short exact quote. At most 5 cards may be live; there are 0. Add at most 2, and group related reports (several alerts in one package, several Dependabot pull requests) into one card.
 
 Two example answers (ids and text invented; op fields left out here are null):
 
-A. Two inputs, nothing to do:
-{"dispositions": {"j7": "done", "j8": "covered"}, "ops": []}
+A. Nothing to do:
+{"ops": []}
 
-B. A loose end and a landed card that is done:
-{"dispositions": {"j12": "new_card", "j13": "on_card", "c_4f2a91": "verified"},
- "ops": [
+B. A loose end, and a landed card whose work is done:
+{"ops": [
   {"op": "add", "title": "Make the refund tests pass again", "kind": "loose_end",
    "why": "The agent stopped with the refund tests failing and no session picked them up.",
    "evidence": ["src/refund.rs:88", "\"refund tests still fail, stopping here\""],
    "prompt": "Run the refund tests, find why they fail since the currency change, fix it.",
    "inputs": ["j12"]},
   {"op": "resolve", "id": "4f2a91", "note": "j13: the migration merged in a1b2c3d and its check passed"}]}
-
-When nothing is listed under "To decide", leave out `dispositions`.

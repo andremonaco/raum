@@ -296,10 +296,6 @@ fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
     shown
 }
 
-/// What a look is shown in place of [`lessons_section`] when it has learned
-/// nothing yet.
-const NO_LESSONS_SECTION: &str = "\n# What you have learned about this developer\n(none yet)\n";
-
 /// What the developer wants of work in this project, for a fix brief only:
 /// the `habit` lessons that may reach a run that writes code
 /// ([`Lesson::may_reach_writing_run`]: their own typed words), at most
@@ -436,9 +432,8 @@ pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
         block!(REFLECT, "purpose")
     );
 
-    p.push_str("\n# Lessons you hold now\n");
-    if ledger.lessons.is_empty() {
-        p.push_str("(none yet)\n");
+    if !ledger.lessons.is_empty() {
+        p.push_str("\n# Lessons you hold now\n");
     }
     for lesson in ledger
         .lessons
@@ -472,10 +467,9 @@ pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
         }
     }
 
-    p.push_str("\n# What the developer typed to their coding agents (oldest first)\n");
     let prompts = newest(i.prompts, REFLECT_PROMPTS_SHOWN);
-    if prompts.is_empty() {
-        p.push_str("(nothing in the last 30 days)\n");
+    if !prompts.is_empty() {
+        p.push_str("\n# What the developer typed to their coding agents (oldest first)\n");
     }
     for e in prompts {
         let harness = e.harness.map_or("agent", AgentKind::binary_name);
@@ -489,10 +483,9 @@ pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
         );
     }
 
-    p.push_str("\n# What the developer wrote to you\n");
     let said = newest(i.said, REFLECT_SAID_SHOWN);
-    if said.is_empty() {
-        p.push_str("(nothing since you last thought things over)\n");
+    if !said.is_empty() {
+        p.push_str("\n# What the developer wrote to you\n");
     }
     for line in said {
         let m = &line.message;
@@ -523,10 +516,9 @@ pub fn build_reflect_prompt(i: &ReflectInput<'_>) -> String {
         p.push('\n');
     }
 
-    p.push_str("\n# How the developer handled your reports\n");
     let clicks = newest(i.episodes, REFLECT_CLICKS_SHOWN);
-    if clicks.is_empty() {
-        p.push_str("(nothing in the last 60 days)\n");
+    if !clicks.is_empty() {
+        p.push_str("\n# How the developer handled your reports\n");
     }
     for e in clicks {
         let title = one_line(&redact_text(&e.text), REFLECT_TITLE_CHARS);
@@ -677,7 +669,7 @@ pub fn build_look(ctx: &ObserverContext<'_>) -> Rendered {
     // The job is never cut: what is too long loses context from its end
     // instead.
     let mut tail = String::new();
-    job_section(&mut tail, ctx, live, &inputs);
+    job_section(&mut tail, ctx, live);
 
     let mut p = clip_within(&p, MAX_PROMPT_CHARS.saturating_sub(tail.chars().count()));
     p.push_str(&tail);
@@ -717,12 +709,10 @@ pub(crate) fn render_shared(
     let refs = outside == OutsideText::AsReferences;
     let cfg = ctx.doppel_cfg();
     let (learned, theirs) = split_rules(ctx.ledger);
-    // A section with nothing in it says so: an absent section reads as
-    // "not looked at", an empty one as "nobody said".
-    p.push_str("# Standing instructions from the developer\n");
-    if theirs.is_empty() && ctx.global_instructions.is_empty() {
-        p.push_str("(none given)\n\n");
-    } else {
+    // A section with nothing in it is left out (the identity says what that
+    // means); one raum could not read says so.
+    if !theirs.is_empty() || !ctx.global_instructions.is_empty() {
+        section(p, "# Standing instructions from the developer");
         for text in ctx.global_instructions {
             let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
         }
@@ -735,26 +725,27 @@ pub(crate) fn render_shared(
             let text = one_line(&redact_text(&rule.text), 240);
             let _ = writeln!(p, "- [{}] {text}{scope}", rule.id);
         }
-        p.push('\n');
     }
     if !learned.is_empty() {
+        gap(p);
         render_learned_mutes(p, &learned);
     }
-    if ctx.repo_instructions.is_empty() {
-        p.push_str("# Guidance committed to the repository\n(none)\n\n");
-    } else if ctx.texts_approved {
-        p.push_str("# Guidance committed to the repository (approved by the developer)\n");
+    if !ctx.repo_instructions.is_empty() {
+        if ctx.texts_approved {
+            section(
+                p,
+                "# Guidance committed to the repository (approved by the developer)",
+            );
+        } else {
+            authority.taint();
+            section(
+                p,
+                "# Guidance committed to the repository (not approved by the developer)",
+            );
+        }
         for text in ctx.repo_instructions {
             let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
         }
-        p.push('\n');
-    } else {
-        authority.taint();
-        p.push_str("# Guidance committed to the repository (not approved by the developer)\n");
-        for text in ctx.repo_instructions {
-            let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
-        }
-        p.push('\n');
     }
 
     let mut knowledge = knowledge_beside_model(ctx.ledger);
@@ -765,24 +756,19 @@ pub(crate) fn render_shared(
             authority.taint();
         }
     }
-    if knowledge.facts.is_empty() && knowledge.probes.is_empty() {
-        p.push_str(
-            "# What you know about this project\n(nothing known yet about how it is built, shipped \
-or run)\n\n",
-        );
-    } else {
+    if !knowledge.facts.is_empty() || !knowledge.probes.is_empty() {
+        gap(p);
         render_knowledge(p, &knowledge, KNOWLEDGE_CHARS, &[]);
     }
 
-    p.push_str("# Ledger (what nobody is handling)\n");
     let live: Vec<_> = ctx
         .ledger
         .items
         .iter()
         .filter(|i| i.status.is_live())
         .collect();
-    if live.is_empty() {
-        p.push_str("(empty)\n");
+    if !live.is_empty() {
+        section(p, "# Ledger (what nobody is handling)");
     }
     for item in &live {
         if authority::item_is_outside(item) {
@@ -848,7 +834,7 @@ or run)\n\n",
         .take(MAX_CLOSED_SHOWN)
         .collect();
     if !closed.is_empty() {
-        p.push_str("\n# Closed recently\n");
+        section(p, "# Closed recently");
         for item in closed {
             if authority::item_is_outside(item) {
                 if refs {
@@ -889,7 +875,7 @@ or run)\n\n",
     }
     remembered.sort_by_key(|m| (!m.response.blocks_repeat(), std::cmp::Reverse(m.at_ms)));
     if !remembered.is_empty() {
-        p.push_str("\n# Reported before, and how it was taken\n");
+        section(p, "# Reported before, and how it was taken");
         for m in remembered.iter().take(MAX_MEMORY_SHOWN) {
             let how = match m.response {
                 Response::Rejected => "turned down",
@@ -901,34 +887,27 @@ or run)\n\n",
             let _ = writeln!(p, "- {} ({how})", m.title);
         }
     }
-    p.push_str(&track_record(ctx.ledger, ctx.now_ms, &hide));
-    let lessons = lessons_section(ctx.ledger);
-    if lessons.is_empty() {
-        p.push_str(NO_LESSONS_SECTION);
-    } else {
-        p.push_str(&lessons);
-    }
-    if ctx.playbook.trim().is_empty() {
-        p.push_str("\n# DOPPEL.md\n(this project has no DOPPEL.md)\n");
-    } else {
+    append(p, &track_record(ctx.ledger, ctx.now_ms, &hide));
+    append(p, &lessons_section(ctx.ledger));
+    if !ctx.playbook.trim().is_empty() {
         if !ctx.texts_approved {
             authority.taint();
         }
-        p.push_str(&playbook_section(ctx.playbook));
+        append(p, &playbook_section(ctx.playbook));
     }
 
     let (working, at_rest): (Vec<&ActiveSession>, Vec<&ActiveSession>) =
         ctx.sessions.iter().partition(|s| s.covered);
-    p.push_str("\n# Sessions working now\n");
-    if working.is_empty() {
-        p.push_str("(none)\n");
-    }
     let outside_session = |id: &str| authority::session_is_outside(id, ctx.ledger);
     let hidden = |id: &str| refs && outside_session(id);
-    render_sessions(p, &working, ctx.project_root, &hidden);
+    if !working.is_empty() {
+        section(p, "# Sessions working now");
+        render_sessions(p, &working, ctx.project_root, &hidden);
+    }
     if !at_rest.is_empty() {
-        p.push_str(
-            "# Sessions at rest (finished, errored or idle; nobody is working on their last task)\n",
+        section(
+            p,
+            "# Sessions at rest (finished, errored or idle; nobody is working on their last task)",
         );
         render_sessions(p, &at_rest, ctx.project_root, &hidden);
     }
@@ -941,7 +920,8 @@ or run)\n\n",
         authority.taint();
     }
 
-    p.push_str("\n# Git\n");
+    // Could not be read: said so, unlike a section with nothing in it.
+    section(p, "# Git");
     let git = ctx.git.trim();
     if git.is_empty() {
         p.push_str("(unavailable)\n");
@@ -952,18 +932,40 @@ or run)\n\n",
     authority
 }
 
+/// Ends what `p` holds with one blank line, however the section before it
+/// ended, so a section can follow whichever ones before it were left out.
+fn gap(p: &mut String) {
+    p.truncate(p.trim_end_matches('\n').len());
+    if !p.is_empty() {
+        p.push_str("\n\n");
+    }
+}
+
+/// Starts a section: one blank line, then its heading on a line of its own.
+fn section(p: &mut String, heading: &str) {
+    gap(p);
+    p.push_str(heading);
+    p.push('\n');
+}
+
+/// Appends a section rendered elsewhere (empty: nothing), one blank line
+/// after what `p` holds.
+fn append(p: &mut String, rendered: &str) {
+    if rendered.trim().is_empty() {
+        return;
+    }
+    gap(p);
+    p.push_str(rendered.trim_start_matches('\n'));
+}
+
 /// "# What the developer said to you recently": the look's window of the
 /// thread, numbered and dated.
 fn render_thread(p: &mut String, ctx: &ObserverContext<'_>) {
-    if ctx.thread.is_empty() {
-        p.push_str(
-            "\n# What the developer said to you recently (oldest first, dated)\n(nothing said \
-recently)\n",
-        );
-    } else {
-        p.push_str(
-            "\n# What the developer said to you recently (oldest first, dated)\n\
-Only the standing instructions above still hold; each line here was said at the time shown.\n",
+    if !ctx.thread.is_empty() {
+        section(
+            p,
+            "# What the developer said to you recently (oldest first, dated)\n\
+Only the standing instructions above still hold; each line here was said at the time shown.",
         );
         let skip = ctx.thread.len().saturating_sub(MAX_THREAD_SHOWN);
         for m in &ctx.thread[skip..] {
@@ -1072,8 +1074,9 @@ fn render_sessions(
 
 /// The inputs of the look `ctx` renders, in the order "# To decide" lists
 /// them ([`look::look_inputs`]). The service derives them with this same
-/// function for the look's schema and its checks, so the ids the model is
-/// shown, the ids the schema requires and the ids code checks are one list.
+/// function for the look's schema and for reading its ops, so the ids the
+/// model is shown, the ids the schema allows and the ids code reads are one
+/// list.
 #[must_use]
 pub fn look_inputs_of(ctx: &ObserverContext<'_>) -> Vec<LookInput> {
     look::look_inputs(
@@ -1084,20 +1087,13 @@ pub fn look_inputs_of(ctx: &ObserverContext<'_>) -> Vec<LookInput> {
     )
 }
 
-/// Whether a session of the project is working now: only then can an
-/// input be `covered`.
-#[must_use]
-pub fn any_working(sessions: &[ActiveSession]) -> bool {
-    sessions.iter().any(|s| s.covered)
-}
-
 /// "# To decide": every input of the look with its id, how long ago, and
 /// what it says.
 fn render_inputs(p: &mut String, inputs: &[LookInput], ctx: &ObserverContext<'_>) {
-    p.push_str("\n# To decide\n");
     if inputs.is_empty() {
-        p.push_str("(nothing to decide)\n");
+        return;
     }
+    section(p, "# To decide");
     let entries = || {
         ctx.follows
             .unjudged
@@ -1189,20 +1185,13 @@ fn ops_table(ctx: &ObserverContext<'_>) -> String {
     p
 }
 
-/// `# Your job`: the decision per input, the ops, what a card holds and two
-/// example answers. Last in the prompt so the model reads it right before
-/// it answers; never cut. What doppel already follows comes right before
-/// it, in the same uncut tail.
-fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize, inputs: &[LookInput]) {
+/// `# Your job`: the ops, what a card holds and two example answers. Last
+/// in the prompt so the model reads it right before it answers; never cut.
+/// What doppel already follows comes right before it, in the same uncut
+/// tail.
+fn job_section(p: &mut String, ctx: &ObserverContext<'_>, live: usize) {
     p.push_str(&followed_lines(ctx));
-    let _ = writeln!(p, "\n{}", block!(LOOK, "job"));
-    if any_working(ctx.sessions) {
-        let _ = writeln!(p, "{}", block!(LOOK, "decide.covered"));
-    }
-    if look::offers_followed(inputs) {
-        let _ = writeln!(p, "{}", block!(LOOK, "decide.followed"));
-    }
-    let _ = write!(p, "{}\n\n{}\n", block!(LOOK, "decide.rest"), ops_table(ctx));
+    let _ = write!(p, "\n{}\n\n{}\n", block!(LOOK, "job"), ops_table(ctx));
     let repo_evidence = if ctx.can_read_repo {
         block!(LOOK, "cards.repo")
     } else {
@@ -1907,8 +1896,8 @@ mod tests {
         });
         let stands = p.find("# Where this project stands\n").unwrap();
         let works = p.find("\n# How this project works\n").unwrap();
-        let happened = p.find("# To decide").unwrap();
-        assert!(stands < works && works < happened, "{p}");
+        let context = p.find("\n# Git\n").unwrap();
+        assert!(stands < works && works < context, "{p}");
         assert!(
             p.contains(
                 "# How this project works\ndoppel is still reading this project; much below is \
@@ -2035,14 +2024,11 @@ mod tests {
         assert!(p.contains("- [sessions] Add a webhook timeout"));
         assert!(p.contains("# DOPPEL.md"));
         assert!(p.contains("every migration has a rollback"));
-        // Nothing learned, no file: the sections say so; no track record.
+        // Nothing learned, no file, no track record: no sections.
         let bare = Ledger::default();
         let p = build_prompt(&ctx(&bare, &[], &[]));
-        assert!(p.contains("(this project has no DOPPEL.md)"), "{p}");
-        assert!(
-            p.contains("# What you have learned about this developer\n(none yet)\n"),
-            "{p}"
-        );
+        assert!(!p.contains("# DOPPEL.md"), "{p}");
+        assert!(!p.contains("# What you have learned"), "{p}");
         assert!(!p.contains("track record"));
     }
 
@@ -2563,9 +2549,10 @@ sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9 was in the log. {}",
         }
         assert!(!p.contains("`reply`"), "{p}");
         // Nor does its schema offer what only the developer's message may do.
-        let ops = crate::doppel::look::look_schema(&[], true, false)["properties"]["ops"]["items"]
-            ["properties"]["op"]["enum"]
-            .clone();
+        let ops =
+            crate::doppel::look::look_schema(&[], true)["properties"]["ops"]["items"]["properties"]
+                ["op"]["enum"]
+                .clone();
         for gone in ["rule", "unrule", "ask"] {
             assert!(!ops.as_array().unwrap().iter().any(|o| o == gone), "{gone}");
         }
@@ -2631,10 +2618,7 @@ sk-ant-api03-Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LmNbVcXz9 was in the log. {}",
             ..Ledger::default()
         };
         let look = build_prompt(&ctx(&only_learned, &[], &[]));
-        assert!(
-            look.contains("# Standing instructions from the developer\n(none given)\n"),
-            "{look}"
-        );
+        assert!(!look.contains("# Standing instructions"), "{look}");
         assert!(look.contains("# Watches you stopped raising yourself"));
 
         // Reflection.
@@ -3070,9 +3054,9 @@ unnecessary, stop and say so instead of forcing it."
         assert!(rest.contains("- s3 [claude] errored in /repo"));
         assert!(p.contains("a session under \"Sessions working now\" is already doing"));
 
-        // Nobody working: said so, and no empty section for the rest.
+        // Nobody working, nobody at rest: neither section.
         let p = build_prompt(&ctx(&ledger, &[], &[]));
-        assert!(p.contains("# Sessions working now\n(none)\n"), "{p}");
+        assert!(!p.contains("# Sessions working now"), "{p}");
         assert!(!p.contains("# Sessions at rest"));
     }
 
@@ -3105,7 +3089,7 @@ unnecessary, stop and say so instead of forcing it."
         let job = p.rfind("\n# Your job\n").expect("the job is kept");
         assert!(p[job..].contains("\n| `verify` | "));
         let last = p.trim_end().lines().last().unwrap();
-        assert!(last.ends_with("leave out `dispositions`."), "{last}");
+        assert!(last.ends_with("and its check passed\"}]}"), "{last}");
     }
 
     fn picked(rung: crate::doppel::Rung, guess: bool) -> Selection {
@@ -3144,7 +3128,7 @@ unnecessary, stop and say so instead of forcing it."
             .find("\n# This run\n")
             .expect("the run is told what it is for");
         let stands = p.find("\n# Where this project stands\n").unwrap();
-        let rest = p.find("# To decide").unwrap();
+        let rest = p.find("\n# Git\n").unwrap();
         assert!(project < run && run < stands && stands < rest, "{p}");
         assert!(
             p.contains(
@@ -3192,7 +3176,7 @@ unnecessary, stop and say so instead of forcing it."
         let p = build_prompt(&c);
         assert!(!p.contains("# This run"), "{p}");
         let stands = p.find("# Where this project stands\n").unwrap();
-        assert!(stands < p.find("# To decide").unwrap());
+        assert!(stands < p.find("\n# Git\n").unwrap());
         // Callers that pass no lines get no section.
         let p = build_prompt(&ctx(&ledger, &[], &[]));
         assert!(!p.contains("# Where this project stands"), "{p}");

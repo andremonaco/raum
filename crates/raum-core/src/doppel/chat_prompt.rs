@@ -226,9 +226,8 @@ pub fn offered_entries(u: &Understanding, message: &str) -> Vec<(String, String)
 
 /// The project-model sections of the ingest prompt (project scope only).
 fn render_model_sections(i: &IngestInput<'_>, p: &mut String) {
-    p.push_str("\n# What doppel has noted about how this project works\n");
-    if i.entries.is_empty() {
-        p.push_str("(nothing yet)\n");
+    if !i.entries.is_empty() {
+        p.push_str("\n# What doppel has noted about how this project works\n");
     }
     for (id, line) in i.entries {
         let _ = writeln!(p, "- [{id}] {line}");
@@ -310,9 +309,8 @@ pub fn build_ingest_prompt(i: &IngestInput<'_>) -> String {
         );
     }
 
-    p.push_str("\n# Their standing instructions\n");
-    if i.rules.is_empty() {
-        p.push_str("(none)\n");
+    if !i.rules.is_empty() {
+        p.push_str("\n# Their standing instructions\n");
     }
     for rule in i.rules {
         let watch = rule
@@ -333,31 +331,35 @@ pub fn build_ingest_prompt(i: &IngestInput<'_>) -> String {
         );
     }
 
-    p.push_str("\n# Watches an instruction can switch off\n");
     let watches: Vec<String> = i
         .watches
         .iter()
         .map(|(id, label)| format!("{id} ({label})"))
         .collect();
-    let _ = writeln!(
-        p,
-        "{}",
-        if watches.is_empty() {
-            "(none)".to_string()
-        } else {
+    if !watches.is_empty() {
+        let _ = writeln!(
+            p,
+            "\n# Watches an instruction can switch off\n{}",
             watches.join(", ")
-        }
-    );
+        );
+    }
 
-    p.push_str("\n# What doppel has as their current aim in this project\n");
     match &i.focus {
         Some((text, true, date)) => {
-            let _ = writeln!(p, "\"{text}\" (they told doppel on {date})");
+            let _ = writeln!(
+                p,
+                "\n# What doppel has as their current aim in this project\n\"{text}\" (they told \
+                 doppel on {date})"
+            );
         }
         Some((text, false, _)) => {
-            let _ = writeln!(p, "\"{text}\" (doppel's guess from their recent work)");
+            let _ = writeln!(
+                p,
+                "\n# What doppel has as their current aim in this project\n\"{text}\" (doppel's \
+                 guess from their recent work)"
+            );
         }
-        None => p.push_str("(none)\n"),
+        None => {}
     }
 
     p.push_str("\n# What this project releases or runs, as doppel saw it\n");

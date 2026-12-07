@@ -992,9 +992,8 @@ pub fn build_study_prompt(
                 render_state(&mut evidence, input.state);
                 evidence.push('\n');
             }
-            evidence.push_str("# Recent sessions (newest first)\n");
-            if input.chats.is_empty() {
-                evidence.push_str("(none found)\n");
+            if !input.chats.is_empty() {
+                evidence.push_str("# Recent sessions (newest first)\n");
             }
             for session in input.chats {
                 chats_taken += 1;
@@ -1142,10 +1141,7 @@ pub fn render_model_for_study(
     recent_work: bool,
 ) -> String {
     let model = &ledger.understanding;
-    let mut p = String::from("# What you have noted\n");
-    if model.entries.is_empty() {
-        p.push_str("(nothing yet)\n");
-    }
+    let mut p = String::new();
     for stage in LifeStage::ALL {
         let entries: Vec<_> = model.entries.iter().filter(|e| e.stage == stage).collect();
         if entries.is_empty() {
@@ -1182,6 +1178,10 @@ pub fn render_model_for_study(
             let _ = writeln!(p, "{}", unclear_line(g));
         }
     }
+    // Nothing noted and nothing unclear: the section is left out.
+    if !p.is_empty() {
+        p.insert_str(0, "# What you have noted\n");
+    }
     if !model.ready() {
         let before: Vec<&KnownFact> = ledger
             .knowledge
@@ -1190,7 +1190,10 @@ pub fn render_model_for_study(
             .filter(|f| is_model_topic(&f.topic))
             .collect();
         if !before.is_empty() {
-            p.push_str("\n# Noted before (not checked)\n");
+            if !p.is_empty() {
+                p.push('\n');
+            }
+            p.push_str("# Noted before (not checked)\n");
             for f in before {
                 let _ = writeln!(p, "- ({}) {}", f.topic, redact_text(&f.text));
             }
@@ -1210,11 +1213,15 @@ pub fn render_model_for_study(
         let mut known = String::new();
         render_knowledge(&mut known, &recent, KNOWLEDGE_CHARS, &[]);
         if !known.is_empty() {
-            p.push('\n');
+            if !p.is_empty() {
+                p.push('\n');
+            }
             p.push_str(&redact_text(&known));
         }
     }
-    p.push('\n');
+    if !p.is_empty() {
+        p.push('\n');
+    }
     p
 }
 
@@ -2030,8 +2037,9 @@ mod tests {
             docs.contains("## Cargo.toml\n```\n   1| [package]\n"),
             "{docs}"
         );
+        // Nothing noted yet: only what is still unclear.
         assert!(
-            docs.contains("# What you have noted\n(nothing yet)\n"),
+            docs.contains("# What you have noted\nStill unclear:\n"),
             "{docs}"
         );
         assert!(

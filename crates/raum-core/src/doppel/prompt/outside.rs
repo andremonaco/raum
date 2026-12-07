@@ -47,14 +47,14 @@ pub struct OutsideContext<'a> {
 #[must_use]
 pub fn build_outside_prompt(ctx: &OutsideContext<'_>) -> String {
     let mut p = String::with_capacity(4 * 1024);
-    let _ = writeln!(p, "# Project\n{}\n", ctx.project_name);
+    let _ = writeln!(p, "# Project\n{}", ctx.project_name);
 
     // The developer's typed rules only: a mute doppel learned is its own
-    // conclusion, never the developer speaking.
+    // conclusion, never the developer speaking. A section with nothing in
+    // it is left out.
     let (_, theirs) = split_rules(ctx.ledger);
-    p.push_str("# Standing instructions from the developer\n");
-    if theirs.is_empty() && ctx.global_instructions.is_empty() {
-        p.push_str("(none given)\n");
+    if !theirs.is_empty() || !ctx.global_instructions.is_empty() {
+        p.push_str("\n# Standing instructions from the developer\n");
     }
     for text in ctx.global_instructions {
         let _ = writeln!(p, "- {}", one_line(&redact_text(text), 240));
@@ -68,15 +68,14 @@ pub fn build_outside_prompt(ctx: &OutsideContext<'_>) -> String {
         let _ = writeln!(p, "- {}{scope}", one_line(&redact_text(&rule.text), 240));
     }
 
-    p.push_str("\n# Already raised (cards from outside text waiting for the developer)\n");
     let raised: Vec<_> = ctx
         .ledger
         .items
         .iter()
         .filter(|i| i.status.is_live() && authority::item_is_outside(i))
         .collect();
-    if raised.is_empty() {
-        p.push_str("(none)\n");
+    if !raised.is_empty() {
+        p.push_str("\n# Already raised (cards from outside text waiting for the developer)\n");
     }
     for item in raised {
         let _ = writeln!(
@@ -108,11 +107,10 @@ pub fn build_outside_prompt(ctx: &OutsideContext<'_>) -> String {
         }
     }
 
-    p.push_str(
-        "\n# Reports written outside the project (oldest first, each with its source key)\n",
-    );
-    if ctx.entries.is_empty() {
-        p.push_str("(none)\n");
+    if !ctx.entries.is_empty() {
+        p.push_str(
+            "\n# Reports written outside the project (oldest first, each with its source key)\n",
+        );
     }
     for e in ctx.entries {
         let _ = writeln!(

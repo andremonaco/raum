@@ -1190,8 +1190,8 @@ pub fn covers(duty: &Duty, fact_key: &str, fact_text: &str) -> bool {
 }
 
 /// The live duty of the five kinds that already follows this journal fact,
-/// the oldest first ([`covers`]). A look may then only answer `followed` or
-/// `no_work` about it, and the picker gives it no signal.
+/// the oldest first ([`covers`]). A look is shown the entry as already
+/// followed, and code reads it as followed whatever the look's ops say.
 #[must_use]
 pub fn followed_by(duties: &[Duty], fact_key: &str, fact_text: &str) -> Option<String> {
     duties

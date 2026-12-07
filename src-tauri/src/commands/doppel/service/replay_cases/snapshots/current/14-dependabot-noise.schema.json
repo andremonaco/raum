@@ -2,68 +2,9 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "dispositions",
     "ops"
   ],
   "properties": {
-    "dispositions": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "j150",
-        "j151",
-        "j152",
-        "j153",
-        "j154"
-      ],
-      "properties": {
-        "j150": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "done",
-            "no_work"
-          ]
-        },
-        "j151": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "done",
-            "no_work"
-          ]
-        },
-        "j152": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "done",
-            "no_work"
-          ]
-        },
-        "j153": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "done",
-            "no_work"
-          ]
-        },
-        "j154": {
-          "type": "string",
-          "enum": [
-            "new_card",
-            "on_card",
-            "done",
-            "no_work"
-          ]
-        }
-      }
-    },
     "ops": {
       "type": "array",
       "items": {

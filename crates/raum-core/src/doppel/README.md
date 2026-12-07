@@ -39,7 +39,8 @@ Each names the code that enforces it. Never loosen one without a test.
 - Code applies model answers and refuses what a run may not do:
   `Ledger::apply_ops`, `understanding::study::apply_study_ops` (cites must
   check out), `learning::apply_learning_ops` (cited ids must have been
-  shown). A look decides every input from a fixed list (`look.rs`).
+  shown). Code reads what a look did about each input from its ops
+  (`look.rs`); the model states no decision of its own.
 - Thread text is redacted before it is written (`ThreadMessage::scrub`);
   `thread_fts` holds only that.
 - Code reduces log lines to counts and signatures (`logs.rs`) before any
@@ -109,7 +110,7 @@ Each names the code that enforces it. Never loosen one without a test.
 - `learning`: lessons from what the developer did.
 - `ledger`: pure ledger transitions and op appliers.
 - `logs`: log lines reduced to counts.
-- `look`: the decision a look makes per input.
+- `look`: a look's inputs, its schema, and what its ops did about each input.
 - `model`: stored types.
 - `origin`: who stands behind what doppel keeps.
 - `prompt`: look prompts; `prompt/outside` for outside text.

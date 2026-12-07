@@ -121,11 +121,10 @@ fn verify_op_in_schema() {
         ),
         "{p}"
     );
-    assert!(p.contains(
-        "A turn whose checks you report this way is `followed`, or `done` when every check \
-         passed. |\n"
-    ));
-    let schema = crate::doppel::look::look_schema(&[], false, false);
+    // What a turn's verify ops make of it is code's to read, not the model's.
+    assert!(p.contains("One `verify` per check. |\n"), "{p}");
+    assert!(!p.contains("`done` when every check"), "{p}");
+    let schema = crate::doppel::look::look_schema(&[], false);
     let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
         .as_array()
         .unwrap();

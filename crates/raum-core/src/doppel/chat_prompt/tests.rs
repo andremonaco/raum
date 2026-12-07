@@ -97,9 +97,7 @@ fn the_ingest_prompt_holds_only_the_message_the_answer_and_the_instructions() {
             "# The doppel message it answers",
             "# Their standing instructions",
             "# Watches an instruction can switch off",
-            "# What doppel has as their current aim in this project",
             "# What this project releases or runs, as doppel saw it",
-            "# What doppel has noted about how this project works",
             "# Where a note can go",
             "# Your job",
         ],
@@ -143,10 +141,10 @@ fn the_ingest_prompt_holds_only_the_message_the_answer_and_the_instructions() {
          one.\n<answered>\nFound two things.\n</answered>\n"
     ));
     assert!(!p.contains("Card:"));
-    // No answered message: no section; no instructions: "(none)".
+    // No answered message, no instructions: neither section.
     let p = build_ingest_prompt(&input(&[], &watches, &[]));
     assert!(!p.contains("# The doppel message it answers"));
-    assert!(p.contains("# Their standing instructions\n(none)\n"));
+    assert!(!p.contains("# Their standing instructions"));
     assert!(p.starts_with("# The message\n"));
     // All projects.
     let p = build_ingest_prompt(&IngestInput {
@@ -303,10 +301,9 @@ fn the_ingest_prompt_shows_today_the_aim_and_what_the_project_offers() {
         ..input(&[], &watches, &[])
     });
     assert!(p.contains("\"Ship the importer\" (doppel's guess from their recent work)\n"));
-    // Nothing known: the aim is "(none)", and "it runs somewhere" is still
-    // offered.
+    // No aim: no section, and "it runs somewhere" is still offered.
     let p = build_ingest_prompt(&input(&[], &watches, &[]));
-    assert!(p.contains("in this project\n(none)\n"));
+    assert!(!p.contains("current aim"), "{p}");
     assert!(p.contains(
         "as doppel saw it\n- [service:files] It runs somewhere people use it, though doppel saw \
          no deployment\n"
@@ -991,7 +988,7 @@ fn the_ingest_prompt_lists_noted_entries_and_slots() {
          or no longer working toward the aim shown above."
     ));
 
-    // Nothing of the model under @all, and "(nothing yet)" for none.
+    // Nothing of the model under @all, and no section for an empty one.
     let p = build_ingest_prompt(&IngestInput {
         scope: MessageScope::All,
         message,
@@ -1004,7 +1001,8 @@ fn the_ingest_prompt_lists_noted_entries_and_slots() {
         message,
         ..input(&[], &[], &[])
     });
-    assert!(p.contains("# What doppel has noted about how this project works\n(nothing yet)\n"));
+    assert!(!p.contains("# What doppel has noted"), "{p}");
+    assert!(p.contains("# Where a note can go"), "{p}");
 }
 
 #[test]

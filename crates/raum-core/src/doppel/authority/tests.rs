@@ -248,11 +248,7 @@ fn a_live_outside_card_no_longer_taints_the_clean_look() {
     // A landed outside card is nothing the look decides.
     ledger.items[0].status = ItemStatus::Landed;
     let look = build_look(&ctx(&ledger, &sessions, &[], ""));
-    assert!(
-        look.prompt.contains("(nothing to decide)"),
-        "{}",
-        look.prompt
-    );
+    assert!(!look.prompt.contains("# To decide"), "{}", look.prompt);
 
     // A chat answer sees it as it is, and is told so.
     let mut p = String::new();
