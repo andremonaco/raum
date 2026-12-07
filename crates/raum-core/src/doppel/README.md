@@ -61,6 +61,9 @@ Each names the code that enforces it. Never loosen one without a test.
   instructions to doppel; only approved `DOPPEL.md` and `.raum.toml` text
   steers it (`approval.rs`). A fix that changes those files is held for a
   click (`HeldReason::AgentInstructions`).
+- What doppel is told is in `prompts/`, starting with `identity.md`. A
+  prompt may state a rule less often than before; code may never enforce
+  it less. A rule nothing in code enforces keeps its sentence.
 - doppel data outlives a project's removal: never call
   `DoppelStore::forget` there.
 - Schema changes are appended to `MIGRATIONS` in `store.rs`, never edited.

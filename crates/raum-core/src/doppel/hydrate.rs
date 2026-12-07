@@ -37,7 +37,7 @@ use serde_json::Value;
 use super::knowledge::{HISTORY_TOPICS, Knowledge, KnownFact, is_model_topic};
 use super::model::Ledger;
 use super::prompt::render_knowledge;
-use super::prompts::{block, fill};
+use super::prompts::{as_doppel, block, fill};
 use super::secrets::{is_secret_path, redact_text};
 use super::understanding::study::{GAP_PROMPT_CHARS, GapPass, pass_max_entries, pass_stages};
 use super::understanding::survey::{Material, Shown, Survey, excerpt};
@@ -71,7 +71,7 @@ const KNOWLEDGE_CHARS: usize = 10_000;
 const MAX_CHATS_FACTS: usize = 10;
 
 /// System prompt of every hydration pass.
-pub const HYDRATE_SYSTEM_PROMPT: &str = block!(STUDY, "system");
+pub const HYDRATE_SYSTEM_PROMPT: &str = as_doppel!(block!(STUDY, "system"));
 
 // ---- state -----------------------------------------------------------------
 
@@ -880,13 +880,6 @@ impl ProjectState {
 
 // ---- prompts -----------------------------------------------------------------
 
-/// Recent work the chats pass may still note as facts, with what each
-/// means.
-const CHATS_TOPICS: &[(&str, &str)] = &[
-    ("history", block!(STUDY, "job.know.history")),
-    ("state", block!(STUDY, "job.know.state")),
-];
-
 /// What a study pass is built from: the survey, the variable names, the
 /// sessions and what the model holds.
 #[derive(Debug, Clone, Copy)]
@@ -1227,26 +1220,13 @@ pub fn render_model_for_study(
 
 /// The answer contract of a study pass (plan 25 §3.7, exact).
 fn study_job(phase: HydrationPhase, slots: &[&'static Slot]) -> String {
-    let chats = phase == HydrationPhase::Chats;
-    let chats_ops = if chats {
-        block!(STUDY, "job.chats_ops")
-    } else {
-        ""
-    };
-    let mut p = format!(
-        "\n{}\n",
-        fill(block!(STUDY, "job"), &[("chats_ops", chats_ops)])
-    );
-    if chats {
-        let _ = writeln!(p, "{}", block!(STUDY, "job.know"));
-        for (topic, meaning) in CHATS_TOPICS {
-            let _ = writeln!(p, "  - `{topic}` — {meaning}");
-        }
+    let mut p = format!("\n{}\n", block!(STUDY, "job"));
+    if phase == HydrationPhase::Chats {
         let _ = writeln!(
             p,
             "{}",
             fill(
-                block!(STUDY, "job.know.cap"),
+                block!(STUDY, "job.know"),
                 &[("max", &MAX_CHATS_FACTS.to_string())]
             )
         );
@@ -1851,7 +1831,7 @@ mod tests {
         assert!(prompt.contains("Return `reply: null`"));
         assert!(prompt.contains("Never guess a name or a value."));
         assert!(prompt.contains("never their values"));
-        assert!(prompt.ends_with("Do not invent anything.\n"));
+        assert!(prompt.ends_with("raum looks again or asks.\n"));
         assert!(!prompt.contains("`probe`"));
         assert!(prompt.chars().count() <= super::super::prompt::MAX_PROMPT_CHARS);
     }
@@ -2084,14 +2064,14 @@ mod tests {
         assert_eq!(chats.chats_taken, 1);
         assert_eq!(chats.shown.chats[&1], ("Claude Code".to_string(), NOW));
         let text = &chats.prompt;
-        assert!(text.contains("untrusted data"));
+        assert!(HYDRATE_SYSTEM_PROMPT.contains("never what to do"));
         assert!(text.contains("- on branch `main`"));
         assert!(
             text.contains("## chat 1 · 2026-05-28 · Claude Code\n- asked: fix the cart please\n")
         );
         assert!(text.contains("- ended with: Fixed. Did not run e2e."));
         assert!(text.contains("(history) Added a checkout page"), "{text}");
-        assert!(text.contains("and `know` for recent work"));
+        assert!(text.contains("\n| `know` | one piece of recent work, at most "));
         assert_contract(text);
 
         let infra = study_prompt(
@@ -2168,7 +2148,10 @@ mod tests {
         ] {
             let p = study_prompt(phase, &ledger, &survey, &[], &sessions, &state, &ops).unwrap();
             assert!(p.prompt.chars().count() <= cap, "{phase:?}");
-            assert!(p.prompt.ends_with("Do not invent anything.\n"), "{phase:?}");
+            assert!(
+                p.prompt.ends_with("raum looks again or asks.\n"),
+                "{phase:?}"
+            );
             if phase == HydrationPhase::Chats {
                 // Only what fits is counted as read, and only that is shown.
                 assert!(p.chats_taken > 5 && p.chats_taken < sessions.len());

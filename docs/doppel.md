@@ -647,8 +647,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   thing failing later is raised as new. Dependency findings are tied to the
   version you were on.
 - **"It's wrong" is about the card**, not a vote against its whole category.
-  That card never comes back, and the model is told its evidence did not
-  hold.
+  That card never comes back, and the model is shown that you called it
+  wrong.
 - **A claim doppel made itself is not your approval.** When a look decides a
   running session already covers a card, that card counts as *redundant* —
   something doppel should not have raised — not as something you acted on.

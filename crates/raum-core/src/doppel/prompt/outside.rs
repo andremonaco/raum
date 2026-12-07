@@ -16,11 +16,11 @@ use super::{
 use crate::agent::AgentKind;
 use crate::doppel::authority::{self, source_key};
 use crate::doppel::headless::{HeadlessMode, HeadlessSpec, headless_spec};
-use crate::doppel::prompts::block;
+use crate::doppel::prompts::{as_doppel, block};
 use crate::harness::ModelOverride;
 
 /// The outside run's system prompt (plan 70 §3.2, exact).
-pub const OUTSIDE_SYSTEM_PROMPT: &str = block!(OUTSIDE, "system");
+pub const OUTSIDE_SYSTEM_PROMPT: &str = as_doppel!(block!(OUTSIDE, "system"));
 
 /// Committed project text shown to the outside run at most.
 const MAX_PROJECT_TEXT_CHARS: usize = 6000;
@@ -52,7 +52,7 @@ pub fn build_outside_prompt(ctx: &OutsideContext<'_>) -> String {
     // The developer's typed rules only: a mute doppel learned is its own
     // conclusion, never the developer speaking.
     let (_, theirs) = split_rules(ctx.ledger);
-    p.push_str("# Standing instructions from the developer (always obey)\n");
+    p.push_str("# Standing instructions from the developer\n");
     if theirs.is_empty() && ctx.global_instructions.is_empty() {
         p.push_str("(none given)\n");
     }

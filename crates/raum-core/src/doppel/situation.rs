@@ -26,7 +26,7 @@ use super::ledger::title_key;
 use super::model::{DoppelOps, JournalEntry, JournalKind, WorkKind};
 // Lane 2 import point for C5's origin (see the lane 2 report).
 use super::origin::Origin;
-use super::prompts::block;
+use super::prompts::{as_doppel, block};
 use super::secrets::{REDACTED, redact_text};
 use super::tempo::{Activity, Pace};
 use crate::provenance::PromptAuthor;
@@ -1511,9 +1511,10 @@ const MAX_EVIDENCE_CHARS: usize = 12_000;
 /// Lines a drafted focus keeps as its evidence.
 const MAX_CITED: usize = 5;
 
-/// You are doppel… (plan 30 §3.4, exact). The draft runs as a
-/// `HeadlessMode::Digest`: no tools, an empty directory.
-pub const FOCUS_SYSTEM_PROMPT: &str = block!(FOCUS, "system");
+/// The focus draft's system prompt: who doppel is, then the run
+/// (`prompts/focus.md`). The draft runs as a `HeadlessMode::Digest`: no
+/// tools, an empty directory.
+pub const FOCUS_SYSTEM_PROMPT: &str = as_doppel!(block!(FOCUS, "system"));
 
 /// One line a focus draft may cite, as the model is shown it.
 #[derive(Debug, Clone, PartialEq, Eq)]

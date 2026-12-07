@@ -18,7 +18,7 @@ use super::prompt::{
     MAX_HELD_BACK, MAX_PROMPT_CHARS, ObserverContext, OutsideText, clip_chars, clip_within,
     one_line, ops_schema_for, render_shared, render_situation, render_understanding,
 };
-use super::prompts::{block, fill};
+use super::prompts::{as_doppel, block, fill};
 use super::secrets::redact_text;
 use super::situation::{CommitmentKind, FILES_SERVICE_ID, FocusSource, Situation, Support};
 use super::sources::{BUILTIN_SOURCES, source_label};
@@ -57,7 +57,9 @@ const OFFERED_PARTS: usize = 12;
 /// A note's text, at most, in the ingest prompt.
 const OFFERED_ENTRY_CHARS: usize = 120;
 
-pub const INGEST_SYSTEM_PROMPT: &str = block!(CHAT_INGEST, "system");
+/// The ingest run's system prompt: who doppel is, then what this run does
+/// (`prompts/chat_ingest.md`).
+pub const INGEST_SYSTEM_PROMPT: &str = as_doppel!(block!(CHAT_INGEST, "system"));
 
 /// The first sentence of [`chat_system_prompt`]: the identity every run
 /// doppel writes as itself opens with ([`super::prompt::IDENTITY`]).
@@ -67,7 +69,7 @@ pub const CHAT_OPENING: &str = super::prompt::IDENTITY;
 /// do (`prompts/chat_reply.md`).
 #[must_use]
 pub fn chat_system_prompt() -> String {
-    format!("{CHAT_OPENING} {}", block!(CHAT_REPLY, "system"))
+    as_doppel!(block!(CHAT_REPLY, "system")).to_string()
 }
 
 /// What the ingest run is shown: the message, what it answers, and what an
@@ -511,7 +513,7 @@ pub fn build_chat_prompt(
         MessageScope::All => "all their projects".to_string(),
     };
     let ops = format!(
-        "{}\n{}\n",
+        "{}\n{}",
         block!(CHAT_REPLY, "ops.know"),
         block!(CHAT_REPLY, "ops.probe")
     );

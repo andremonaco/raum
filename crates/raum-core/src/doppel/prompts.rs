@@ -38,6 +38,42 @@ macro_rules! block {
 }
 pub(crate) use block;
 
+/// The system prompt of a run doppel makes as itself: the identity
+/// ([`super::prompt::IDENTITY`]), a blank line, then `$run`, what this run
+/// can do. A `&'static str`, built at compile time.
+macro_rules! as_doppel {
+    ($run:expr) => {{
+        const RUN: &str = $run;
+        const BYTES: [u8; $crate::doppel::prompt::IDENTITY.len() + 2 + RUN.len()] =
+            $crate::doppel::prompts::joined($crate::doppel::prompt::IDENTITY, RUN);
+        match ::core::str::from_utf8(&BYTES) {
+            Ok(text) => text,
+            Err(_) => panic!("a prompt file is not UTF-8"),
+        }
+    }};
+}
+pub(crate) use as_doppel;
+
+/// `a`, a blank line and `b`, as the bytes of [`as_doppel!`].
+pub(crate) const fn joined<const N: usize>(a: &str, b: &str) -> [u8; N] {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    assert!(a.len() + 2 + b.len() == N, "joined: wrong length");
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < a.len() {
+        out[i] = a[i];
+        i += 1;
+    }
+    out[i] = b'\n';
+    out[i + 1] = b'\n';
+    let mut j = 0;
+    while j < b.len() {
+        out[a.len() + 2 + j] = b[j];
+        j += 1;
+    }
+    out
+}
+
 const OPEN: &[u8] = b"<!-- ";
 const CLOSE: &[u8] = b" -->";
 

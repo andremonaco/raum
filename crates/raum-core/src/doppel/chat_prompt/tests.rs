@@ -559,19 +559,13 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("It is for raum."));
     assert!(p.contains(
         "Say that something was changed, recorded or started only if it is listed under \
-         \"Recorded for this message\"; you cannot change anything in this run, so never promise \
-         to."
+         \"Recorded for this message\"."
     ));
-    assert!(p.contains("`ops` may hold only:\n- `know` — "));
-    assert!(p.contains("\n- `probe` — one READ-ONLY command"));
+    assert!(p.contains("`ops` may hold:\n"));
+    assert!(p.contains("\n| `know` | "));
+    assert!(p.contains("\n| `probe` | one read-only command"));
     assert!(p.contains("reads log lines or prints secrets"));
-    for gone in [
-        "- `add`",
-        "- `rule`",
-        "- `escalate`",
-        "- `resolve`",
-        "- `ask`",
-    ] {
+    for gone in ["`add`", "`rule`", "`escalate`", "`resolve`", "`ask`"] {
         assert!(!p.contains(gone), "{gone}");
     }
     assert!(p.contains(
@@ -786,7 +780,8 @@ fn an_overlong_project_loses_its_shared_part_not_the_conversation_or_the_job() {
     assert!(p.contains("# Where this project stands\n"));
     assert!(p.contains("# The message you answer now (#42)"));
     assert!(p.contains("# Your job\n"));
-    assert!(p.contains("Set every field you do not use to null.\n"));
+    assert!(p.contains("Set every field you do not use to null."));
+    assert!(p.trim_end().ends_with("this project uses. |"));
 }
 
 /// An entry of the project model, as a study or the owner left it.
@@ -992,8 +987,8 @@ fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
     );
     assert!(at("# The checks doppel is asking to run") < at("# Where a note can go"));
     assert!(at("# Where a note can go") < at("# Your job"));
-    for op in ["- `note` —", "- `wrong` —", "- `leave_out` —"] {
-        assert!(at(op) < at("- `question` —"), "{op}");
+    for op in ["| `note` |", "| `wrong` |", "| `leave_out` |"] {
+        assert!(at(op) < at("| `question` |"), "{op}");
     }
 
     // Nothing of the model under @all, and "(nothing yet)" for none.

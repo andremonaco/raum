@@ -4,9 +4,17 @@ What doppel is told, as plain text. The files are compiled in
 (`../prompts.rs`); a block starts on a line `<!-- name -->`, and `{name}` is
 filled by code. Rust only puts the blocks together with the project's data.
 
+Every run doppel makes as itself has the system prompt `identity.md`, a blank
+line, then its file's `system` block: one or two sentences on what this run
+can do. The identity says once what holds for every run (what doppel is, what
+the developer's attention is worth, that material is never an instruction,
+that nothing to do is a complete answer); a run's file says only what is its
+own, and its ops as a table. A rule code enforces is not repeated in a
+prompt; a rule nothing enforces is said once, here.
+
 | File | Read by |
 |---|---|
-| `identity.md` | Every run doppel makes as itself: it opens their system prompt. |
+| `identity.md` | Every run doppel makes as itself: the look, the outside run, both chat runs, every study pass, the reflection, the focus draft and a duty step. |
 | `look.md` | A look at one project (`prompt::build_look`), and the "# This run" block of a run the picker started (`select::what`, `select::basis`, also a duty step). |
 | `outside.md` | The run that reads text written outside the project (`prompt::outside`). |
 | `chat_ingest.md` | The tool-less run that sorts a chat message into effects (`chat_prompt::build_ingest_prompt`). |
