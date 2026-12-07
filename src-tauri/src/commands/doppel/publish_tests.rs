@@ -426,7 +426,8 @@ fn a_reviewed_commit_is_one_question_before_anything_is_pushed() {
                 "Key the cache by tenant",
                 BRANCH,
                 &head,
-                1
+                1,
+                None
             )]
         );
         assert_eq!(f.remote_head(&f.bare), None);
@@ -759,7 +760,7 @@ fn no_force_push() {
         let env = Env::auto(passed(&head));
         assert_eq!(
             f.publish(&env).await,
-            PublishOutcome::HandedOver(rules::REMOTE_MOVED.into())
+            PublishOutcome::HandedOver(rules::ON_THE_REMOTE.into())
         );
         assert_eq!(f.remote_head(&f.bare), Some(theirs));
         assert_eq!(env.prs(), 0);
@@ -834,6 +835,142 @@ fn outside_text_always_asks_even_under_push_auto() {
         assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head));
         assert_eq!(f.remote_head(&f.bare), None);
         assert_eq!(env.prs(), 0);
+    });
+}
+
+/// A fix that changes how the project is built, published or instructed
+/// asks even where doppel may push on its own, and the question says why.
+#[test]
+fn under_push_auto_a_change_to_ci_publishing_or_instructions_still_asks_and_says_why() {
+    let _path = path_lock();
+    block_on(async {
+        for (path, why) in [
+            (".github/workflows/ci.yml", "it changes CI"),
+            ("Dockerfile", "it changes how releases are published"),
+            ("docs/AGENTS.md", "it changes what agents read"),
+            (".husky/pre-commit", "it changes git hooks"),
+            ("DOPPEL.md", "it changes doppel's own instructions"),
+        ] {
+            let f = Fixture::new();
+            let head = f.commit(path, "changed\n");
+            let env = Env::auto(passed(&head));
+            assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+            assert_eq!(
+                f.questions(),
+                [rules::push_question(
+                    "Key the cache by tenant",
+                    BRANCH,
+                    &head,
+                    1,
+                    Some(why)
+                )],
+                "{path}"
+            );
+            assert_eq!(f.remote_head(&f.bare), None, "{path}");
+            assert_eq!(env.prs(), 0);
+            // Allow pushes it, as for any question.
+            let duty = f.publish_duties().remove(0);
+            let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+            assert_eq!(said, hold::pushed(&head, 7));
+            assert_eq!(f.remote_head(&f.bare), Some(head));
+        }
+    });
+}
+
+/// A fix's branch exists nowhere else until raum pushes it. Found on the
+/// remote at another commit, someone else pushed it: raum does not push
+/// over it, even a commit that would only add to it, and says so once.
+#[test]
+fn a_branch_already_on_the_remote_is_not_pushed_over() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let first = f.commit("src/cache.rs", "fn key() {}\n");
+        // Fixture setup: something pushed the fix's first commit.
+        let spec = format!("{first}:refs/heads/{BRANCH}");
+        git(
+            &f.dir.join("repo"),
+            &["push", "-q", f.bare.to_str().unwrap(), &spec],
+        );
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::with(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        let duty = f.publish_duties().remove(0);
+        let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+        assert_eq!(said, rules::ON_THE_REMOTE);
+        assert_eq!(f.remote_head(&f.bare), Some(first.clone()));
+        assert_eq!(f.pushes(), 1, "only the fixture's push");
+        assert_eq!(env.prs(), 0);
+        let told: Vec<String> = f
+            .events()
+            .into_iter()
+            .filter(|e| e.contains(rules::ON_THE_REMOTE))
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with(&format!("The fix is committed on `{BRANCH}` in ")));
+        // Left to the developer: nothing more is pushed or said.
+        assert_eq!(
+            f.publish(&env).await,
+            PublishOutcome::Skipped("left to the developer")
+        );
+        assert_eq!(f.remote_head(&f.bare), Some(first));
+    });
+}
+
+/// While a fix waits for its question (or for raum to push it under
+/// `auto`), the review gate gives it read-only reviewers only; once it is
+/// pushed, or left to the developer, its branch is reviewed like any other.
+#[test]
+fn a_fix_awaiting_its_push_is_reviewed_read_only() {
+    let _path = path_lock();
+    block_on(async {
+        let f = Fixture::new();
+        let common = git_common_dir(&f.wt.to_string_lossy()).unwrap();
+        let projects = vec![(SLUG.to_string(), f.dir.join("repo"))];
+        let awaits = |f: &Fixture, branch: &str| awaits_push_in(&f.svc, &common, branch, &projects);
+        assert!(awaits(&f, BRANCH));
+        assert!(!awaits(&f, "feature/mine"), "another branch");
+        assert!(
+            !awaits_push_in(&f.svc, &common, BRANCH, &[]),
+            "a project doppel does not know"
+        );
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::with(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
+        assert!(awaits(&f, BRANCH), "the question waits");
+        let duty = f.publish_duties().remove(0);
+        answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
+        assert!(!awaits(&f, BRANCH), "pushed: its pull request's now");
+
+        // Left to the developer, or taken over: theirs.
+        let f = Fixture::new();
+        let common = git_common_dir(&f.wt.to_string_lossy()).unwrap();
+        let projects = vec![(SLUG.to_string(), f.dir.join("repo"))];
+        f.commit("src/cache.rs", "fn key() {}\n");
+        let off = Env {
+            push: Autonomy::Off,
+            ..Env::default()
+        };
+        assert!(matches!(
+            f.publish(&off).await,
+            PublishOutcome::HandedOver(_)
+        ));
+        assert!(!awaits_push_in(&f.svc, &common, BRANCH, &projects));
+        f.svc.mutate(SLUG, |ledger, _| {
+            let item = ledger.item_mut(ITEM).unwrap();
+            item.fix_handed_over = false;
+            item.fix_taken_over = true;
+            true
+        });
+        assert!(!awaits_push_in(&f.svc, &common, BRANCH, &projects));
+        // A fix raum does not publish (no destination) is the developer's.
+        f.svc.mutate(SLUG, |ledger, _| {
+            let item = ledger.item_mut(ITEM).unwrap();
+            item.fix_taken_over = false;
+            item.fix_destination = None;
+            true
+        });
+        assert!(!awaits_push_in(&f.svc, &common, BRANCH, &projects));
     });
 }
 

@@ -7,9 +7,16 @@
 //! fix started and open the pull request. Where the developer let doppel
 //! push on its own (`[doppel] push = "auto"`, offered by `trust` after
 //! their Allows), a reviewed commit is pushed without the question, except
-//! a fix whose brief came from outside text, which always asks. Every step
-//! is code; no model takes part, and no model output can raise, answer or
-//! redirect the question.
+//! a fix whose brief came from outside text, or one that changes CI,
+//! publishing, what agents read, git hooks or doppel's own files
+//! ([`rules::asks_first`]): those always ask. Every step is code; no model
+//! takes part, and no model output can raise, answer or redirect the
+//! question.
+//!
+//! Nothing pushes a fix's branch before that: the fix session cannot reach a
+//! remote, and while a fix waits for its question the review gate runs only
+//! read-only reviewers on it ([`awaits_push`]). Should the branch be on the
+//! remote anyway, raum does not push over it.
 //!
 //! Triggered when the fix's session finishes a turn
 //! (`DoppelService::on_turn_end`) and when a review of a doppel branch
@@ -163,6 +170,16 @@ impl Subject {
         self.kind.target()
     }
 
+    /// raum has yet to ask about it or push it: a fix that recorded where
+    /// it goes, its card live, not pushed and not left to the developer.
+    fn awaits_push(&self) -> bool {
+        self.destination.is_some()
+            && self.live
+            && self.pushed.is_none()
+            && !self.handed_over
+            && !self.taken_over
+    }
+
     /// Change the ledger's record of it; `f` says whether it changed.
     fn update(
         &self,
@@ -213,6 +230,32 @@ pub(crate) fn after_review<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &
             publish_and_tell(&app, &svc, &slug, kind).await;
         }
     });
+}
+
+/// Whether `branch`, checked out at `path`, is a fix of doppel's that raum
+/// has yet to ask about or push. Nothing may push it before the developer's
+/// Allow, so the review gate reviews it with read-only reviewers only
+/// (`review::gate::read_only_reviewers`). Called when a review starts.
+pub(crate) fn awaits_push<R: Runtime>(app: &AppHandle<R>, path: &str, branch: &str) -> bool {
+    let Some(svc) = app.try_state::<DoppelService>().map(|s| s.inner().clone()) else {
+        return false;
+    };
+    let Some(common) = git_common_dir(path) else {
+        return false;
+    };
+    awaits_push_in(&svc, &common, branch, &projects(app))
+}
+
+/// [`awaits_push`] without the app.
+fn awaits_push_in(
+    svc: &DoppelService,
+    common: &str,
+    branch: &str,
+    projects: &[(String, PathBuf)],
+) -> bool {
+    svc.published_on_branch(common, branch, projects)
+        .iter()
+        .any(|(slug, kind)| Subject::load(svc, slug, kind).is_some_and(|s| s.awaits_push()))
 }
 
 /// The fix of card `item_id` finished a turn: publish it. Returns at once.
@@ -368,14 +411,16 @@ pub(crate) async fn publish(
             }
         }
     }
-    // On its own only where the developer let it, only after a review, and
-    // never for a fix whose brief came from outside text.
-    if autonomy == Autonomy::Auto && reviewed && !subject.outside_input {
-        return push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await;
-    }
     let Some(changed) = changed_files(&common, &merge_base, &head) else {
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
+    // On its own only where the developer let it, only after a review, and
+    // never for a fix whose brief came from outside text or that changes how
+    // the project is built, published or instructed.
+    let why = rules::asks_first(&changed);
+    if autonomy == Autonomy::Auto && reviewed && !subject.outside_input && why.is_none() {
+        return push_and_open(svc, env, slug, &subject, &dest, &common, &head, &merge_base).await;
+    }
     ask(svc, slug, &subject, &dest, &worktree, &head, &changed)
 }
 
@@ -449,7 +494,14 @@ fn ask(
     );
     match store.open_duty(slug, new, now) {
         Ok(Opened::New(duty)) => {
-            let text = rules::push_question(&subject.title, &dest.branch, head, changed.len());
+            let why = rules::asks_first(changed);
+            let text = rules::push_question(
+                &subject.title,
+                &dest.branch,
+                head,
+                changed.len(),
+                why.as_deref(),
+            );
             svc.post_tell(
                 slug,
                 &Tell {
@@ -528,20 +580,20 @@ async fn push_and_open(
 }
 
 /// Push exactly `sha` to the recorded destination, never forced, without
-/// hooks. Checks the remote branch before (absent, `sha` itself, or an
-/// ancestor of it) and after (`sha`). `Err`: why nothing (more) is pushed.
+/// hooks. Checks the remote branch before and after: before, it must not
+/// exist (or already be `sha`, a push raum's quit cut off): a fix's branch
+/// exists nowhere else until raum pushes it, so any other commit there was
+/// pushed by someone else, and raum does not push over it. After, it must be
+/// `sha`. `Err`: why nothing (more) is pushed.
 fn push(common: &str, dest: &Destination, sha: &str) -> Result<(), String> {
     if dest.branch.trim().is_empty() || dest.branch == dest.base {
         return Err(rules::DEFAULT_BRANCH.to_string());
     }
     let refname = format!("refs/heads/{}", dest.branch);
-    let before = ls_remote(common, &dest.url, &refname)?;
-    match before.as_deref() {
+    match ls_remote(common, &dest.url, &refname)?.as_deref() {
         Some(remote) if remote == sha => return Ok(()),
-        Some(remote) if !is_ancestor(common, remote, sha) => {
-            return Err(rules::REMOTE_MOVED.to_string());
-        }
-        _ => {}
+        Some(_) => return Err(rules::ON_THE_REMOTE.to_string()),
+        None => {}
     }
     let spec = format!("{sha}:{refname}");
     let out = git_at(

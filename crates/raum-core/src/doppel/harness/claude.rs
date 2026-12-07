@@ -228,11 +228,17 @@ impl HeadlessHarness for ClaudeCode {
     // servers, none of the user's settings widening it) by the sandbox
     // test, so `Capabilities::isolated_worker` stays false.
 
+    /// Review: reading git and `gh pr` only, no edits, and only the user's
+    /// own settings and no MCP server: the reviewed branch's
+    /// `.claude/settings.json` could add hooks (commands no tool rule
+    /// covers) or wider permissions, and `-p` skips the trust prompt, as for
+    /// doppel's own runs ([`HeadlessHarness::spec`]).
     fn gate_flags(&self, role: GateRole) -> &'static str {
         match role {
             GateRole::Ship => SHIP_GATE_FLAGS.as_str(),
             GateRole::Review => {
-                "--allowedTools \"Bash(git log:*),Bash(git diff:*),Bash(git show:*),\
+                "--setting-sources user --strict-mcp-config \
+                 --allowedTools \"Bash(git log:*),Bash(git diff:*),Bash(git show:*),\
                  Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*)\" \
                  --disallowedTools \"Edit,Write,NotebookEdit\""
             }

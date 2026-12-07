@@ -37,8 +37,12 @@
 //! The GitHub integration feeds the net from worktree PR sightings and
 //! eligible Dependabot candidates; the pre-PR path needs no GitHub at all.
 //!
-//! A branch doppel's fix runs on is reviewed like any other; when a run
-//! ends, raum's publisher looks at the fixes on that branch
+//! A branch doppel's fix runs on is reviewed like any other, except that
+//! while the fix waits for the developer's Allow nothing may push it: its
+//! runs have only read-only reviewers
+//! (`commands::doppel::publish::awaits_push`,
+//! `review::gate::read_only_reviewers`). When a run ends, raum's publisher
+//! looks at the fixes on that branch
 //! (`commands::doppel::publish::after_review`).
 
 use std::collections::HashMap;
@@ -51,8 +55,8 @@ use std::time::Duration;
 use raum_core::AgentKind;
 use raum_core::config::{GateReviewer, GateRole, ReviewGateConfig};
 use raum_core::review::gate::{
-    GatePromptVars, GateVerdict, gate_harnesses, parse_verdict, render_gate_command,
-    resolve_harnesses,
+    GatePromptVars, GateVerdict, gate_harnesses, parse_verdict, read_only_reviewers,
+    render_gate_command, resolve_harnesses,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
@@ -848,6 +852,17 @@ impl ReviewGateService {
             return;
         }
         self.abort(&key);
+        // A fix of doppel's that waits for the developer's Allow: nothing
+        // may push it yet, so only read-only reviewers run on it.
+        let cfg = if crate::commands::doppel::publish::awaits_push(
+            &self.inner.app,
+            path,
+            &pr.head_ref_name,
+        ) {
+            read_only_reviewers(&cfg)
+        } else {
+            cfg
+        };
         let active: Vec<&GateReviewer> = cfg.active_reviewers().collect();
         let harnesses = resolve_harnesses(&active, &installed_harnesses());
         let reviewers = active
@@ -937,6 +952,7 @@ impl ReviewGateService {
             branch: &pr.head_ref_name,
             base: &pr.base_ref_name,
             git_dir: &git_dir,
+            cwd: &checkout_path,
         };
         let timeout = Duration::from_secs(u64::from(cfg.timeout_minutes.max(1)) * 60);
 
@@ -1694,6 +1710,28 @@ mod tests {
         let gate = loaded.get("k").expect("loaded");
         assert_eq!(gate.status, GateStatus::Passed);
         assert_eq!(gate.reviewers[0].status, ReviewerStatus::Error);
+    }
+
+    /// Every run starts in [`ReviewGateService::start`], the pull request's
+    /// and the one before it alike, and there a fix of doppel's that waits
+    /// for its push question gets read-only reviewers before anything is
+    /// decided from the configuration (which reviewers, on which harness).
+    /// What those reviewers may do: core `review::gate`'s
+    /// `the_review_of_an_unpushed_doppel_fix_has_no_reviewer_that_can_write_or_push_on_any_harness`.
+    #[test]
+    fn every_run_of_a_fix_awaiting_its_push_has_read_only_reviewers() {
+        let source = include_str!("review_gate.rs");
+        let start = source.find("    fn start(\n").expect("start");
+        let body = &source[start..start + source[start..].find("\n    }\n").unwrap()];
+        let read_only = body
+            .find("read_only_reviewers(&cfg)")
+            .expect("read-only reviewers");
+        assert!(body.contains("awaits_push("), "{body}");
+        let first_use = body.find("cfg.active_reviewers()").expect("reviewers");
+        assert!(read_only < first_use, "decided before the reviewers are");
+        // The run is spawned there, with that configuration.
+        assert!(body.contains("cfg,\n"), "{body}");
+        assert!(body.contains("svc.run(plan)"), "{body}");
     }
 
     #[tokio::test]

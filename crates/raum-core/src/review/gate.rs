@@ -28,7 +28,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentKind;
-use crate::config::{GateReviewer, GateRole};
+use crate::config::{GateReviewer, GateRole, ReviewGateConfig};
 use crate::doppel::harness::{GateRun, HARNESSES, harness_for};
 
 /// Prefix of the line a reviewer ends its reply with.
@@ -163,6 +163,10 @@ pub struct GatePromptVars<'a> {
     /// sandboxed harness has to be granted it to commit (`{git-dir}` in
     /// flags).
     pub git_dir: &'a str,
+    /// Absolute path of the checkout the reviewers run in. A read-only
+    /// reviewer is kept from loading that checkout's own agent settings
+    /// ([`GateRun::cwd`]).
+    pub cwd: &'a str,
 }
 
 impl GatePromptVars<'_> {
@@ -198,6 +202,37 @@ pub fn reviewer_prompt(reviewer: &GateReviewer, before_pr: bool) -> &str {
         (GateRole::Review, false) => REVIEW_PROMPT,
         (GateRole::Ship, true) => SHIP_BRANCH_PROMPT,
         (GateRole::Review, true) => REVIEW_BRANCH_PROMPT,
+    }
+}
+
+/// The reviewers of a review where nothing may push the branch yet: a fix
+/// of doppel's that waits for the developer's Allow. Only the read-only
+/// role runs, always with raum's own permissions for it (a reviewer's own
+/// flags replace raum's and could grant anything); its own instructions
+/// stay. Where every reviewer ships, each reviews read-only this once, with
+/// the read-only role's built-in instructions. By role, never by harness:
+/// each harness enforces what the role may do ([`default_flags`]).
+#[must_use]
+pub fn read_only_reviewers(cfg: &ReviewGateConfig) -> ReviewGateConfig {
+    let runnable: Vec<&GateReviewer> = cfg.active_reviewers().collect();
+    let any_read_only = runnable.iter().any(|r| r.role == GateRole::Review);
+    let reviewers = runnable
+        .into_iter()
+        .filter(|r| !any_read_only || r.role == GateRole::Review)
+        .map(|r| GateReviewer {
+            role: GateRole::Review,
+            prompt: if r.role == GateRole::Review {
+                r.prompt.clone()
+            } else {
+                String::new()
+            },
+            flags: None,
+            ..r.clone()
+        })
+        .collect();
+    ReviewGateConfig {
+        reviewers,
+        ..cfg.clone()
     }
 }
 
@@ -264,6 +299,7 @@ pub fn render_gate_command(
         },
         flags: reviewer.flags.as_deref(),
         git_dir: vars.git_dir,
+        cwd: vars.cwd,
     }))
 }
 
@@ -332,6 +368,7 @@ mod tests {
         branch: "feat/x",
         base: "main",
         git_dir: "/repo/.git",
+        cwd: "/repo",
     };
 
     #[test]
@@ -366,6 +403,7 @@ mod tests {
         branch: "feat/x",
         base: "main",
         git_dir: "/repo/.git",
+        cwd: "/repo",
     };
 
     /// Before the pull request exists the reviewers look at the branch, the
@@ -461,6 +499,23 @@ mod tests {
         let claude = render_gate_command(&review, AgentKind::ClaudeCode, &VARS).unwrap();
         assert!(!claude.contains("acceptEdits"));
         assert!(claude.contains("--disallowedTools \"Edit,Write"));
+        // Nothing the reviewed branch committed for Claude Code loads:
+        // neither its settings (hooks, permissions) nor MCP servers.
+        assert!(claude.contains(" --setting-sources user --strict-mcp-config "));
+        let allowed = flag_value(&claude, "--allowedTools");
+        assert!(
+            allowed.iter().all(|rule| [
+                "git log",
+                "git diff",
+                "git show",
+                "git status",
+                "gh pr view",
+                "gh pr diff"
+            ]
+            .iter()
+            .any(|read| rule.starts_with(&format!("Bash({read}:")))),
+            "{allowed:?}"
+        );
 
         // A linked worktree's git dir is outside the checkout: without it a
         // sandboxed Codex could edit but never commit.
@@ -476,6 +531,21 @@ mod tests {
             "{codex}"
         );
         assert!(!codex.contains("--sandbox"), "{codex}");
+        // Nothing the reviewed branch committed for Codex loads: the
+        // checkout is untrusted, and the network stays off by name.
+        for part in [
+            "'permissions.raum_read.network.enabled=false'",
+            "'web_search=\"disabled\"'",
+            "'approval_policy=\"never\"'",
+            "'features.apps=false'",
+            "'features.plugins=false'",
+            "{\"/repo\"={trust_level=\"untrusted\"}",
+        ] {
+            assert!(codex.contains(part), "{part}: {codex}");
+        }
+        // The ship reviewer keeps its own posture.
+        let codex = render_gate_command(&ship, AgentKind::Codex, &VARS).unwrap();
+        assert!(!codex.contains("untrusted"), "{codex}");
 
         // OpenCode takes permissions from config: its role's own agent,
         // defined in the run's environment and selected by the flags.
@@ -483,8 +553,106 @@ mod tests {
         assert!(opencode.starts_with("env OPENCODE_CONFIG_CONTENT='{"));
         assert!(opencode.contains(" OPENCODE_PERMISSION='{\"*\":\"deny\"}' "));
         assert!(opencode.contains(" opencode run --agent raum-gate-ship 'Ship pull request #42"));
+        assert!(!opencode.contains("OPENCODE_DISABLE_PROJECT_CONFIG"));
         let opencode = render_gate_command(&review, AgentKind::OpenCode, &VARS).unwrap();
         assert!(opencode.contains(" opencode run --agent raum-gate-review 'Review pull request"));
+        // Nothing the reviewed branch committed for OpenCode loads.
+        assert!(
+            opencode.contains(" OPENCODE_PURE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1 opencode run "),
+            "{opencode}"
+        );
+    }
+
+    /// While a fix of doppel's waits for the developer's Allow nothing may
+    /// push it: its review runs only the read-only role, on raum's own
+    /// read-only permissions, whatever the gate is configured with and on
+    /// every harness.
+    #[test]
+    fn the_review_of_an_unpushed_doppel_fix_has_no_reviewer_that_can_write_or_push_on_any_harness()
+    {
+        let mut ship = reviewer(
+            GateRole::Ship,
+            "/my-ship",
+            Some("--dangerously-skip-permissions"),
+        );
+        ship.id = "ship".into();
+        let mut ship_too = reviewer(GateRole::Ship, "", Some("--sandbox danger-full-access"));
+        ship_too.id = "ship-2".into();
+        let mut second = reviewer(
+            GateRole::Review,
+            "Look hard.",
+            Some("--sandbox danger-full-access"),
+        );
+        second.id = "second".into();
+        let mut off = reviewer(GateRole::Review, "", None);
+        off.id = "off".into();
+        off.enabled = false;
+        // What grants writing, pushing or more than raum's flags, on any
+        // harness: permission modes, sandboxes, the ship role's rules.
+        let grants = [
+            "acceptEdits",
+            "bypassPermissions",
+            "dangerously",
+            "workspace-write",
+            "danger-full-access",
+            "network_access=true",
+            "git push",
+            "git commit",
+            "raum-gate-ship",
+            "--add-dir",
+            "\"edit\":\"allow\"",
+            "\"write\":\"allow\"",
+        ];
+        for (configured, runs) in [
+            // Out of the box: ship and a second opinion; the second runs.
+            (crate::config::default_gate_reviewers(), 1),
+            // Only shipping reviewers: each reviews read-only this once.
+            (vec![ship.clone()], 1),
+            (vec![ship.clone(), ship_too.clone()], 2),
+            // A read-only reviewer with flags of its own: raum's instead.
+            (vec![ship.clone(), second.clone(), off.clone()], 1),
+        ] {
+            let cfg = ReviewGateConfig {
+                enabled: true,
+                reviewers: configured,
+                ..ReviewGateConfig::default()
+            };
+            let review = read_only_reviewers(&cfg);
+            assert!(review.is_active());
+            assert_eq!(review.active_reviewers().count(), runs, "{cfg:?}");
+            for r in review.active_reviewers() {
+                assert_eq!(r.role, GateRole::Review, "{r:?}");
+                assert_eq!(r.flags, None, "{r:?}");
+                for vars in [&VARS, &BEFORE_PR] {
+                    for harness in gate_harnesses() {
+                        let cmd = render_gate_command(r, harness, vars).unwrap();
+                        assert!(
+                            cmd.contains(&default_flags(harness, GateRole::Review).replace(
+                                "{git-dir}",
+                                &crate::harness::launch::shell_single_quote(vars.git_dir)
+                            )),
+                            "{harness:?} runs on raum's read-only flags: {cmd}"
+                        );
+                        for grant in grants {
+                            assert!(!cmd.contains(grant), "{harness:?} {grant}: {cmd}");
+                        }
+                        // A shipping reviewer is told the read-only job.
+                        if r.prompt.is_empty() {
+                            assert!(cmd.contains("This is a read-only review"), "{cmd}");
+                        }
+                    }
+                }
+            }
+        }
+        // A read-only reviewer keeps its own instructions.
+        let cfg = ReviewGateConfig {
+            enabled: true,
+            reviewers: vec![second],
+            ..ReviewGateConfig::default()
+        };
+        let review = read_only_reviewers(&cfg);
+        assert_eq!(review.reviewers[0].prompt, "Look hard.");
+        assert_eq!(review.reviewers[0].id, "second");
     }
 
     /// The double-quoted value after `flag` in a rendered command, split at

@@ -346,6 +346,12 @@ pub struct GateRun<'a> {
     pub flags: Option<&'a str>,
     /// The repository's shared git directory, for `{git-dir}`.
     pub git_dir: &'a str,
+    /// The checkout the run works in; empty when there is none to name.
+    /// The reviewed checkout is the branch's own, so a read-only reviewer
+    /// with raum's flags does not load the agent settings committed there
+    /// (hooks, MCP servers, plugins, wider permissions): see each
+    /// harness's [`HeadlessHarness::gate_command`].
+    pub cwd: &'a str,
 }
 
 impl GateRun<'_> {

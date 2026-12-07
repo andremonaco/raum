@@ -134,9 +134,16 @@ GitHub tab shows which harness each reviewer landed on (`Ship · Claude Code`).
 
 | Harness     | Headless entry point | Ship permissions | Review permissions |
 | ----------- | -------------------- | ---------------- | ------------------ |
-| Claude Code | `claude -p`          | enforced by tool rules: edits outside `.git`; `git` and `gh` by subcommand only, plus plain file commands in the checkout (see below) | read-only `git` / `gh pr view` |
-| Codex       | `codex exec`         | workspace-write sandbox plus the repo's `.git` dir and network — **commands are not restricted**: the never-merge rule is only an instruction; credential files stay readable, since `git push` and `gh` need `~/.ssh`, `~/.git-credentials` and `~/.config/gh/hosts.yml` | raum's read-only permission profile (`raum_read`): reads the project, writes nothing, no network, and the credential files are denied in the sandbox |
-| OpenCode    | `opencode run`       | raum's `raum-gate-ship` agent, enforced by its rules: read files, edit outside `.git`; `git` and `gh` by subcommand only (see below) | raum's `raum-gate-review` agent: read files, `git log/diff/show/status`, `gh pr view/diff` |
+| Claude Code | `claude -p`          | enforced by tool rules: edits outside `.git`; `git` and `gh` by subcommand only, plus plain file commands in the checkout (see below) | read-only `git` / `gh pr view`; your own settings only (`--setting-sources user`) and no MCP server |
+| Codex       | `codex exec`         | workspace-write sandbox plus the repo's `.git` dir and network — **commands are not restricted**: the never-merge rule is only an instruction; credential files stay readable, since `git push` and `gh` need `~/.ssh`, `~/.git-credentials` and `~/.config/gh/hosts.yml` | raum's read-only permission profile (`raum_read`): reads the project, writes nothing, no network, and the credential files are denied in the sandbox; no apps, plugins or MCP servers, and the checkout is untrusted |
+| OpenCode    | `opencode run`       | raum's `raum-gate-ship` agent, enforced by its rules: read files, edit outside `.git`; `git` and `gh` by subcommand only (see below) | raum's `raum-gate-review` agent: read files, `git log/diff/show/status`, `gh pr view/diff`; no project config and no external plugins |
+
+A read-only reviewer on raum's permissions loads nothing the reviewed branch
+committed for its harness: not its `.claude/settings.json` (hooks, wider
+permissions), not its `.codex/config.toml`, `opencode.json` or `.opencode/`
+(MCP servers, plugins), and no MCP server at all. On Claude Code your own
+`~/.claude/settings.json` still applies, so a rule there that allows more
+(say `Bash(git push:*)`) allows it here too.
 
 What "by subcommand only" means for a shipping reviewer on Claude Code and
 OpenCode: it may run `git status/diff/log/show/blame/grep/ls-files/rev-parse/
@@ -261,11 +268,15 @@ A custom slash command only works on a harness that has it — pin the harness
 when you use one. See
 [`[pull_requests.review_gate]`](./config.md#pull_requestsreview_gate).
 
-**doppel's fixes.** A branch a fix of doppel's runs on is reviewed like any
-other, before raum pushes it: raum waits for the gate as `gh pr create`
-would, and asks you once whether to push the commit it passed (see
-[doppel](./doppel.md), "What it may do on its own"). The branch has no
-upstream, so a shipping reviewer leaves its fixes committed for raum to push.
+**doppel's fixes.** A branch a fix of doppel's runs on is reviewed before
+raum pushes it: raum waits for the gate as `gh pr create` would, and asks
+you once whether to push the commit it passed (see [doppel](./doppel.md),
+"What it may do on its own"). Until you answer, nothing may push that
+branch, so its review runs only the reviewers whose role is `review`, each
+with raum's own read-only permissions even where you gave it flags of your
+own; if every reviewer ships, each reviews read-only this once, with the
+read-only instructions. Once raum pushed it, its pull request is reviewed
+like any other.
 
 **For agents.** raum's agent skill tells every harness: open pull requests
 with `gh pr create`; if it refuses, wait with `raum gate status --wait` and

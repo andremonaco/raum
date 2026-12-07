@@ -946,7 +946,7 @@ const OFFER_MEANS: Record<DoppelCapability, string> = {
   research:
     "An investigation is read-only and runs on the stronger model, so it uses more of your budget.",
   fix: "A fix runs as a visible session in a new worktree; it never touches your checkout and never merges.",
-  push: "Once your review gate passed a fix's commit, raum pushes it and opens the pull request; it never merges. A fix based on text from outside the project still asks.",
+  push: "Once your review gate passed a fix's commit, raum pushes it and opens the pull request; it never merges. A fix based on text from outside the project, or one that changes CI, publishing, agent instructions, git hooks or my own files, still asks.",
   observe:
     "A health check is a read-only command against your infrastructure, run on this computer with your own login.",
 };

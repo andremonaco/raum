@@ -1725,8 +1725,8 @@ project from now on?" **Yes, on your own** writes that to the project's own
 `project.toml` (`[doppel] research` / `fix` / `push` / `observe` `= "auto"`) and the
 chat says so; **Keep asking** ends the question for good. There is no list
 of this in Settings: ask doppel in the chat what it may do, and tell it
-there to ask again ("ask me before you fix anything"), which takes the
-permission back. The question itself is counted from your own clicks only:
+there to ask again ("ask me before you fix anything", "ask me before you
+push"), which takes the permission back. The question itself is counted from your own clicks only:
 no model run can raise it or answer it, and what you write in the chat can
 only take a permission away, never grant one, so nothing an agent read can
 talk doppel into more autonomy. Asking again turns `auto` into `ask`; when it
@@ -1762,11 +1762,13 @@ always uses the web.
 No fix pushes itself. A fix session doppel can keep from pushing runs in a
 sandbox without network: it changes the code and commits. When your review
 gate is on, the commit is reviewed first, as `gh pr create` would have it
-reviewed, and a reviewer's own commit on top counts as reviewed. Then
-doppel asks once in the chat: "The fix for "Key the cache by tenant" is
-committed on `doppel/…` (commit 0123456, 2 files). Push it and open the pull
-request?" **Allow** makes raum push exactly that commit and open the pull
-request. **Not this one** leaves the branch where it is, says where, puts the
+reviewed. Nothing may push the branch before your answer, so that review
+runs only your read-only reviewers, with raum's own read-only permissions
+for their agent, not flags you gave them; if every reviewer you set up
+ships, each reviews read-only this once. Then doppel asks once in the chat:
+"The fix for "Key the cache by tenant" is committed on `doppel/…` (commit
+0123456, 2 files). Push it and open the pull request?" **Allow** makes raum
+push exactly that commit and open the pull request. **Not this one** leaves the branch where it is, says where, puts the
 card back as open, and doppel does not start another fix of it on its own.
 The question is written by raum from what it recorded: no model can ask it,
 answer it or change where the commit goes.
@@ -1774,8 +1776,12 @@ answer it or change where the commit goes.
 When you allowed three pushes without saying no to one, doppel offers to
 push on its own in that project (`push = "auto"`). From then on a commit
 your review gate passed is pushed and its pull request opened without the
-question. It still asks when the review gate is off, and always for a fix
-based on outside text. A fix you click on an agent that cannot be kept from
+question. It still asks when the review gate is off, always for a fix
+based on outside text, and always for a fix that changes CI, how releases
+are published, what agents read (`AGENTS.md`, `CLAUDE.md`, `.claude/`,
+`.codex/`, `.opencode/`, `.mcp.json`), git hooks, or doppel's own
+`DOPPEL.md` and `.raum.toml`; the question then says so ("…, and it changes
+CI."). A fix you click on an agent that cannot be kept from
 pushing is your own session: raum does not push it. If none of your agents
 can run in such a sandbox, doppel does not start fixes itself; the card
 recommends the fix, and a click starts it as your own session.
@@ -1784,8 +1790,8 @@ raum pushes from its own process with your git login, to the remote recorded
 when the fix started, never forced, never to the default branch and without
 running any git hook. It leaves the fix to you, and says so on the card, when
 you typed into the fix session yourself, when the review did not pass, when
-the branch on the remote has commits nobody reviewed, or when pushing is off
-for the project (`push = "off"`). Once its pull request is open, what lands
+its branch is already on the remote (someone else pushed it, and raum does
+not push over it), or when pushing is off for the project (`push = "off"`). Once its pull request is open, what lands
 on the branch is the pull request's: doppel asks nothing more about it.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
@@ -1936,7 +1942,7 @@ muted                 = ["issues", "custom.staging-health"]     # added to the g
 ```
 
 What a committed `.raum.toml` may do: switch doppel off or pause it, lower
-`research`, `fix`, `observe` and `auto_merge_dependabot`, switch
+`research`, `fix`, `push`, `observe` and `auto_merge_dependabot`, switch
 `research_web` off, lower `max_open`
 and `daily_strong_cap`, make `quiet_secs`, `heartbeat_minutes` and
 `ideas_days` longer (or `0`), add instructions (which doppel follows only

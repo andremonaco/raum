@@ -121,6 +121,7 @@ claude_statusline         = false
 | `doppel.research`                         | `"ask"`                                                          | May doppel dispatch a read-only investigation: `auto` / `ask` / `off`. |
 | `doppel.research_web`                     | `true`                                                           | May an investigation doppel starts on its own search and read the web: `true` / `false`. Its report then counts as outside text, so no fix of that card starts on its own and the fix's push waits for a click. `false` keeps it to the project. One you click always uses the web. Telling doppel in the chat ("don't search the web on your own") writes `false`; no message writes `true`. A committed `.raum.toml` may set `false`, never `true`. |
 | `doppel.fix`                              | `"ask"`                                                          | May doppel dispatch a fix into a worktree: `auto` / `ask` / `off`. |
+| `doppel.push`                             | `"ask"`                                                          | May raum push a fix doppel committed and open its pull request without asking: `auto` / `ask` (one question per fix) / `off` (raum pushes none). Under `auto` it still asks for a fix based on outside text, with the review gate off, and for one that changes CI, publishing, what agents read, git hooks or doppel's own files. |
 | `doppel.observe`                          | `"ask"`                                                          | May doppel run the read-only probes it proposes against the project's infrastructure: `auto` / `ask` (each probe is allowed once) / `off`. |
 | `doppel.auto_merge_dependabot`            | `"off"`                                                          | Merge green Dependabot PRs: `off` / `patch` / `minor`. |
 | `doppel.banners`                          | `true`                                                           | One OS banner when something urgent (a risk, or a card in review, ship or operate) arrives while raum is in the background. Never while raum is focused; also off when `notifications.notify_banner_enabled` is `false`. |
@@ -163,7 +164,7 @@ Each `[[pull_requests.review_gate.reviewers]]` entry:
 | `role`    | `ship` (review, fix, commit, push) or `review` (read-only). Default `review`. |
 | `harness` | Optional: `claude-code`, `codex` or `opencode`. Unset = automatic — the first installed harness no earlier reviewer of the run uses. |
 | `prompt`  | Optional. Unset = raum's built-in instructions for the role, identical on every harness. Custom text may use `{number}`, `{title}`, `{url}`, `{branch}`, `{base}`. |
-| `flags`   | Optional. Unset = raum's built-in permissions for that harness and role. A custom string replaces them and is appended to `claude -p` / `codex exec` / `opencode run`; `{git-dir}` expands to the repository's `.git` directory. |
+| `flags`   | Optional. Unset = raum's built-in permissions for that harness and role. A custom string replaces them and is appended to `claude -p` / `codex exec` / `opencode run`; `{git-dir}` expands to the repository's `.git` directory. The review of a doppel fix that waits for your Allow always runs raum's read-only permissions instead. |
 | `enabled` | `false` keeps the entry but skips it. |
 
 Internal constants (not exposed as keys, documented here for reference):

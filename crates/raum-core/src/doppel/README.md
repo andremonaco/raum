@@ -48,12 +48,18 @@ Each names the code that enforces it. Never loosen one without a test.
   (`HeadlessHarness::worker_flags`, `Capabilities::isolated_worker`). raum
   pushes it only after the user's Allow on the one question per fix, or,
   where the user accepted `trust`'s offer (`push = "auto"`), once the
-  review gate passed the commit; a fix whose brief came from outside text
-  always asks (`commands/doppel/publish.rs`). It pushes exactly the commit
-  asked about or reviewed, only for a fix that recorded a destination,
-  never to the default branch. No model output raises, answers or
-  redirects the question. A click on another harness starts an ordinary session with
-  the user's own flags, which raum never pushes (`dispatch::worker_for`).
+  review gate passed the commit; a fix whose brief came from outside text,
+  or that changes CI, publishing, what agents read, git hooks or doppel's
+  own files (`publish::asks_first`), always asks
+  (`commands/doppel/publish.rs`). Until then nothing may push its branch:
+  its review runs read-only reviewers only, on raum's read-only flags
+  (`publish::awaits_push`, `review::gate::read_only_reviewers`), and raum
+  never pushes over a branch already on the remote. It pushes exactly the
+  commit asked about or reviewed, only for a fix that recorded a
+  destination, never to the default branch. No model output raises,
+  answers or redirects the question. A click on another harness starts an
+  ordinary session with the user's own flags, which raum never pushes
+  (`dispatch::worker_for`).
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
 - doppel never writes to a project's agent instruction files

@@ -252,14 +252,62 @@ impl HeadlessHarness for Codex {
         }
     }
 
-    /// `codex exec <flags> '<prompt + contract>'`
+    /// `codex exec <flags> '<prompt + contract>'`; a read-only reviewer on
+    /// raum's flags also gets [`review_extras`] for its checkout.
     fn gate_command(&self, run: &GateRun<'_>) -> String {
+        let extras = if run.role == GateRole::Review && run.custom_flags().is_none() {
+            format!(" {}", review_extras(run.cwd))
+        } else {
+            String::new()
+        };
         format!(
-            "codex exec{} {}",
+            "codex exec{}{extras} {}",
             run.flags_for(self),
             run.prompt_with_contract()
         )
     }
+}
+
+/// What a read-only gate reviewer gets on top of the read profile, so
+/// nothing in the checkout it reviews (the branch's own files) widens it:
+/// the profile's network switched off by name, no web search, never asking,
+/// no apps or plugins, the user's MCP servers off (all of these run outside
+/// the sandbox), and `cwd` with every directory above it untrusted, so a
+/// `.codex/config.toml` committed on the branch (MCP servers, hooks, rules,
+/// a network switch for the profile) does not load, as for doppel's own
+/// read-only runs ([`HeadlessHarness::spec`]). Shell-quoted, ready to
+/// append.
+fn review_extras(cwd: &str) -> String {
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        format!("permissions.{READ_PROFILE}.network.enabled=false"),
+        "-c".into(),
+        "web_search=\"disabled\"".into(),
+        "-c".into(),
+        "approval_policy=\"never\"".into(),
+    ];
+    for feature in ["apps", "plugins", "view_image"] {
+        args.extend(["-c".to_string(), format!("features.{feature}=false")]);
+    }
+    for server in mcp_servers(&read_config()) {
+        args.extend([
+            "-c".to_string(),
+            format!("mcp_servers.{server}.enabled=false"),
+        ]);
+    }
+    if !cwd.trim().is_empty() {
+        args.extend(["-c".to_string(), untrusted_projects(Path::new(cwd))]);
+    }
+    args.iter()
+        .map(|arg| {
+            if arg == "-c" {
+                arg.clone()
+            } else {
+                shell_single_quote(arg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `projects={…}` marking the project root and every directory above it
