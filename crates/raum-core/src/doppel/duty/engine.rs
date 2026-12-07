@@ -186,11 +186,10 @@ pub struct Seen {
     pub merge_commits: BTreeMap<u64, Option<String>>,
     /// The newest deployment per environment.
     pub deployments: Look<Vec<Deployed>>,
-    /// Thread seqs the developer answered (empty until the chat's reply
-    /// rows feed it).
+    /// The thread seqs of live decisions' messages that the developer
+    /// answered (the app reads them from the thread's replies each beat).
     pub replied: BTreeSet<u64>,
-    /// Subject → due date, from the situation's promises (empty until the
-    /// situation feeds it).
+    /// Subject → due date, from the situation's promises.
     pub due_for: BTreeMap<String, u64>,
 }
 

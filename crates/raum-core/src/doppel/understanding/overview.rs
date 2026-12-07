@@ -139,7 +139,7 @@ pub fn overview_text(ledger: &Ledger, input: &OverviewInput<'_>) -> String {
         lines.push(format!(
             "{}: {}",
             stage.label(),
-            u.stage_line(stage, input.hints, input.now_ms)
+            u.stage_line(stage, input.hints)
         ));
     }
     lines.push(String::new());
@@ -180,7 +180,7 @@ pub fn overview_text(ledger: &Ledger, input: &OverviewInput<'_>) -> String {
     // What nobody has found; a slot found but unsure or disputed is in its
     // stage line already.
     let missing: Vec<&str> = u
-        .gaps(input.hints, input.now_ms)
+        .gaps(input.hints)
         .into_iter()
         .filter(|g| {
             matches!(
@@ -270,7 +270,7 @@ pub fn prepare_overview(
             now_ms: now,
         },
     );
-    let noted = noted_lines(&ledger.understanding, ctx.hints, now);
+    let noted = noted_lines(&ledger.understanding, ctx.hints);
     let overview = &mut ledger.understanding.overview;
     overview.announced = noted;
     overview.shown_ms = now.max(1);
@@ -279,14 +279,10 @@ pub fn prepare_overview(
 }
 
 /// Stage key → stage line of [`NOTED_STAGES`].
-fn noted_lines(
-    u: &Understanding,
-    hints: &Hints,
-    now: u64,
-) -> std::collections::BTreeMap<String, String> {
+fn noted_lines(u: &Understanding, hints: &Hints) -> std::collections::BTreeMap<String, String> {
     NOTED_STAGES
         .into_iter()
-        .map(|stage| (stage.key().to_string(), u.stage_line(stage, hints, now)))
+        .map(|stage| (stage.key().to_string(), u.stage_line(stage, hints)))
         .collect()
 }
 
@@ -294,14 +290,14 @@ fn noted_lines(
 /// it runs, how it is watched and its releases since the owner was last
 /// told, recorded as told. Other stages change silently; the settings view
 /// shows them. `None` before the overview or when nothing of these changed.
-pub fn later_note(ledger: &mut Ledger, hints: &Hints, now: u64) -> Option<String> {
+pub fn later_note(ledger: &mut Ledger, hints: &Hints) -> Option<String> {
     let u = &mut ledger.understanding;
     if !u.ready() {
         return None;
     }
     let mut lines = Vec::new();
     for stage in NOTED_STAGES {
-        let line = u.stage_line(stage, hints, now);
+        let line = u.stage_line(stage, hints);
         let told = u.overview.announced.get(stage.key());
         if told == Some(&line) {
             continue;
@@ -335,7 +331,7 @@ pub fn gap_question(ledger: &mut Ledger, hints: &Hints, project: &str, now: u64)
     if !ledger.situation.operated(now) && !ledger.situation.release_supported() {
         return None;
     }
-    let gap = u.gaps(hints, now).into_iter().find(|g| {
+    let gap = u.gaps(hints).into_iter().find(|g| {
         NOTED_STAGES.contains(&g.stage)
             && u.gap_asked
                 .get(&g.slot.kind())
@@ -434,7 +430,7 @@ pub fn understanding_view(
     offset_min: i32,
 ) -> UnderstandingView {
     let u = &ledger.understanding;
-    let gaps = u.gaps(hints, now);
+    let gaps = u.gaps(hints);
     let stages = LifeStage::ALL
         .into_iter()
         .map(|stage| {
@@ -442,7 +438,7 @@ pub fn understanding_view(
             StageView {
                 stage: stage.key(),
                 label: stage.label(),
-                line: u.stage_line(stage, hints, now),
+                line: u.stage_line(stage, hints),
                 entries: u
                     .entries
                     .iter()

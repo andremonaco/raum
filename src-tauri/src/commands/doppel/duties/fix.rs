@@ -15,7 +15,7 @@ use crate::commands::github::gh;
 /// Read what the fix duties stepped this beat asked for into `seen`.
 pub(super) async fn gather(root: &Path, reads: &Reads, seen: &mut Seen) {
     if reads.default_branch {
-        seen.default_branch = default_branch(root).await;
+        seen.default_branch = super::default_branch(root).await;
         if let Some(branch) = seen.default_branch.clone()
             && !matches!(seen.ci.get(&branch), Some(Look::Seen(_)))
         {
@@ -31,25 +31,6 @@ pub(super) async fn gather(root: &Path, reads: &Reads, seen: &mut Seen) {
             seen.merge_commits.insert(number, sha);
         }
     }
-}
-
-/// The repository's default branch on GitHub, as the CI watch asks it.
-async fn default_branch(root: &Path) -> Option<String> {
-    let out = gh::run(
-        root,
-        &[
-            "repo",
-            "view",
-            "--json",
-            "defaultBranchRef",
-            "-q",
-            ".defaultBranchRef.name",
-        ],
-    )
-    .await
-    .ok()?;
-    let branch = out.stdout.trim();
-    (out.ok && !branch.is_empty()).then(|| branch.to_string())
 }
 
 /// The newest deployment per environment, as the deployments watch reads

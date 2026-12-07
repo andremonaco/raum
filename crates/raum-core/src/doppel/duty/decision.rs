@@ -25,9 +25,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::engine::Seen;
+use super::work::clip;
 use super::{
     Actor, Anchor, Duty, DutyKind, DutyState, Evidence, EvidenceSource, NewDuty, Step,
-    decision_subject,
+    decision_subject, one_line,
 };
 use crate::doppel::model::{DoppelItem, EscalationMode, ItemStatus, Ledger};
 use crate::doppel::origin::Origin;
@@ -81,7 +82,10 @@ pub fn parse_decision(report: &str) -> Option<(Verdict, String)> {
         "unfounded" => Verdict::Unfounded,
         _ => return None,
     };
-    let line = clip(&redact_text(caps.get(2)?.as_str()), MAX_DECISION_LINE);
+    let line = clip(
+        &one_line(&redact_text(caps.get(2)?.as_str())),
+        MAX_DECISION_LINE,
+    );
     if line.is_empty() {
         return None;
     }
@@ -231,7 +235,7 @@ pub fn new_decision(item: &DoppelItem, decision: &Decision, now_ms: u64) -> NewD
         subject: decision_subject(&item.id, now_ms),
         title: format!(
             "Investigated: {}",
-            clip(&redact_text(&item.title), MAX_TITLE)
+            clip(&one_line(&redact_text(&item.title)), MAX_TITLE)
         ),
         state,
         next_actor: Actor::Developer,
@@ -356,16 +360,4 @@ pub fn settle_from_items(
         changed |= written.is_some_and(|d| d.state == DutyState::Done);
     }
     Ok(changed)
-}
-
-/// Trim, collapse whitespace, at most `max` characters (never splitting a
-/// character).
-fn clip(text: &str, max: usize) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= max {
-        return text;
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }

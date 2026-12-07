@@ -387,7 +387,7 @@ fn gap_pass_targets_only_unclear_slots_with_unseen_material() {
     let mut model = Understanding::default();
     filled(&mut model, "product.what");
     let seen = BTreeSet::from(["README.md".to_string()]);
-    let pass = next_gap_pass(&model, &survey(), &seen, &Hints::default(), NOW).unwrap();
+    let pass = next_gap_pass(&model, &survey(), &seen, &Hints::default()).unwrap();
     assert!(!pass.gaps.is_empty() && pass.gaps.len() <= MAX_GAPS_PER_PASS);
     for g in &pass.gaps {
         assert!(
@@ -410,8 +410,7 @@ fn gap_pass_targets_only_unclear_slots_with_unseen_material() {
             &Understanding::default(),
             &Survey::default(),
             &seen,
-            &Hints::default(),
-            NOW
+            &Hints::default()
         ),
         None
     );
@@ -427,7 +426,7 @@ fn run_gap_passes(model: &mut Understanding, survey: &Survey) -> Vec<Vec<String>
         .map(|m| m.path.clone())
         .collect();
     let mut passes = Vec::new();
-    while let Some(pass) = next_gap_pass(model, survey, &seen, &Hints::default(), NOW) {
+    while let Some(pass) = next_gap_pass(model, survey, &seen, &Hints::default()) {
         for g in &pass.gaps {
             let digest = survey.digests.get(&g.stage).cloned().unwrap_or_default();
             model.note_try(&g.slot.kind(), &digest);
@@ -473,7 +472,7 @@ fn a_slot_is_not_asked_twice_about_the_same_material() {
         .digests
         .insert(LifeStage::Deploy, "d-deploy-2".into());
     let seen: BTreeSet<String> = ["README.md", "fly.toml"].map(String::from).into();
-    let pass = next_gap_pass(&model, &changed, &seen, &Hints::default(), NOW).unwrap();
+    let pass = next_gap_pass(&model, &changed, &seen, &Hints::default()).unwrap();
     assert!(
         pass.gaps.iter().all(|g| g.stage == LifeStage::Deploy),
         "{pass:?}"
@@ -699,7 +698,6 @@ fn legacy_model_facts_are_shown_then_retired_developer_facts_kept_as_entries() {
         &Hints::default(),
         &LifeStage::ALL,
         false,
-        NOW,
     );
     assert!(shown.contains("# Noted before (not checked)\n"), "{shown}");
     for text in [
@@ -743,7 +741,6 @@ fn legacy_model_facts_are_shown_then_retired_developer_facts_kept_as_entries() {
         &Hints::default(),
         &LifeStage::ALL,
         false,
-        NOW,
     );
     assert!(!shown.contains("Noted before"), "{shown}");
 }
@@ -862,7 +859,6 @@ fn a_study_goes_on_where_it_stopped_and_one_from_before_the_model_starts_over() 
         &s,
         &BTreeSet::new(),
         &Hints::default(),
-        NOW,
     )
     .unwrap();
     ledger.understanding.start_gap_pass(&pass, &s, false);
@@ -886,7 +882,6 @@ fn a_study_goes_on_where_it_stopped_and_one_from_before_the_model_starts_over() 
         &s,
         &stages.stages(),
         &Hints::default(),
-        NOW,
     );
     ledger.understanding.start_gap_pass(&directed, &s, true);
     assert!(ledger.understanding.restudy.is_empty());

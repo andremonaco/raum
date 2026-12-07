@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 
 use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::respond;
-use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, covering};
+use raum_core::doppel::duty::{ACTION_DONE, ACTION_DROP, covering, owed};
 use raum_core::doppel::duty::{Evidence, EvidenceSource};
 use raum_core::doppel::situation::{Commitment, Focus, OutsideAuthors, Selection, WorkState};
 use raum_core::doppel::{
-    Actor, DoppelStore, Duty, DutyFilter, DutyKind, DutyState, DutyView, Ledger, Origin,
+    DoppelStore, Duty, DutyFilter, DutyKind, DutyState, DutyView, Ledger, Origin,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime, State};
@@ -138,18 +138,7 @@ fn picture(
     now: u64,
     offset_min: i32,
 ) -> ProjectPicture {
-    let mut owed: Vec<&Duty> = duties.iter().filter(|d| d.state.is_live()).collect();
-    owed.sort_by(|a, b| {
-        (a.next_actor != Actor::Developer)
-            .cmp(&(b.next_actor != Actor::Developer))
-            .then(
-                a.due_ms
-                    .unwrap_or(u64::MAX)
-                    .cmp(&b.due_ms.unwrap_or(u64::MAX)),
-            )
-            .then(a.created_at_ms.cmp(&b.created_at_ms))
-            .then(a.id.cmp(&b.id))
-    });
+    let owed = owed(duties);
     let week_ago = now.saturating_sub(SETTLED_SHOWN_MS);
     let mut settled: Vec<&Duty> = duties
         .iter()

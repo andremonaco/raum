@@ -157,7 +157,7 @@ impl DutyKind {
     }
 
     /// One live row per subject; a recurrence after done or dropped is a
-    /// new row that `follows` the last one.
+    /// new row.
     #[must_use]
     pub fn recurs(self) -> bool {
         matches!(
@@ -262,7 +262,6 @@ pub enum EvidenceSource {
     Probe,
     Research,
     Developer,
-    Issue,
     Logs,
     Model,
     /// raum's own code; also what an older build reads a newer source as.
@@ -395,9 +394,6 @@ pub struct Duty {
     /// Kind-specific state of later kinds; `result` stays one plain line.
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub detail: serde_json::Value,
-    /// The duty this one recurs after.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub follows: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -559,7 +555,7 @@ pub struct NewDuty {
 
 impl NewDuty {
     /// The record as first written, before the store gives it an id.
-    pub(crate) fn into_duty(self, id: String, now_ms: u64, follows: Option<String>) -> Duty {
+    pub(crate) fn into_duty(self, id: String, now_ms: u64) -> Duty {
         let closed = !self.state.is_live();
         let mut duty = Duty {
             id,
@@ -582,7 +578,6 @@ impl NewDuty {
             actor_since_ms: now_ms,
             anchor: self.anchor,
             detail: self.detail,
-            follows,
             closed_at_ms: closed.then_some(now_ms),
             observed_at_ms: self.observed_at_ms,
             ..Duty::default()
@@ -909,7 +904,7 @@ pub enum SpendGate {
 /// is deferred while the budget is spent or the pace does not allow its
 /// need.
 #[must_use]
-pub fn spend_gate(duty: &Duty, paid: Option<Paid>, budget: Budget, _now_ms: u64) -> SpendGate {
+pub fn spend_gate(duty: &Duty, paid: Option<Paid>, budget: Budget) -> SpendGate {
     let Some(paid) = paid else {
         return SpendGate::Go;
     };
@@ -1014,11 +1009,10 @@ pub fn due_between(duties: &[Duty], from_ms: u64, to_ms: u64) -> Vec<&Duty> {
 /// At most this many lines of what is owed go into a prompt.
 pub const MAX_OWED_LINES: usize = 12;
 
-/// What is owed in a project, for a chat turn's prompt: one line per live
-/// duty, the developer's first, then by date, then oldest:
-/// `- {who}: {title}{ — result}{ · due …} (since {age})`.
+/// The live duties in the order what is owed is shown: the developer's
+/// first, then by date, then oldest.
 #[must_use]
-pub fn owed_lines(duties: &[Duty], now_ms: u64) -> Vec<String> {
+pub fn owed(duties: &[Duty]) -> Vec<&Duty> {
     let mut live: Vec<&Duty> = duties.iter().filter(|d| d.state.is_live()).collect();
     live.sort_by(|a, b| {
         (a.next_actor != Actor::Developer)
@@ -1031,7 +1025,16 @@ pub fn owed_lines(duties: &[Duty], now_ms: u64) -> Vec<String> {
             .then(a.created_at_ms.cmp(&b.created_at_ms))
             .then(a.id.cmp(&b.id))
     });
-    live.into_iter()
+    live
+}
+
+/// What is owed in a project, for a chat turn's prompt: one line per live
+/// duty in [`owed`] order:
+/// `- {who}: {title}{ — result}{ · due …} (since {age})`.
+#[must_use]
+pub fn owed_lines(duties: &[Duty], now_ms: u64) -> Vec<String> {
+    owed(duties)
+        .into_iter()
         .take(MAX_OWED_LINES)
         .map(|d| {
             use std::fmt::Write as _;
@@ -1064,6 +1067,27 @@ pub fn owed_lines(duties: &[Duty], now_ms: u64) -> Vec<String> {
 
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The string at `path` in a `gh` JSON answer, empty when it is missing or
+/// not a string.
+#[must_use]
+pub fn str_at<'a>(v: &'a serde_json::Value, path: &[&str]) -> &'a str {
+    path.iter()
+        .try_fold(v, |v, key| v.get(key))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+}
+
+/// A place a model named that code may look at: relative, inside the
+/// project, never a credential file.
+fn path_ok(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        && !super::secrets::is_secret_path(std::path::Path::new(path))
 }
 
 /// A duty's title on one line, without a closing full stop: what a reason

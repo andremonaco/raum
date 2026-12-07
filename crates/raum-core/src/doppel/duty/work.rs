@@ -328,7 +328,7 @@ pub fn step_gate(g: &GateInput<'_>) -> Result<(), Deferral> {
         estimate_micros: g.estimate_micros,
         need: g.spec.pace,
     };
-    match spend_gate(g.duty, Some(paid), g.budget, now) {
+    match spend_gate(g.duty, Some(paid), g.budget) {
         SpendGate::Go => {}
         SpendGate::Refuse { .. } => {
             let line = if g.duty.attempts >= MAX_ATTEMPTS {

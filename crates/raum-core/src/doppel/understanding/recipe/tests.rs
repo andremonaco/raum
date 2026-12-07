@@ -499,7 +499,7 @@ fn a_recipe_duty_never_takes_a_model_step_or_spends() {
         need: PaceNeed::Urgent,
     };
     assert!(matches!(
-        spend_gate(&duty, Some(paid), budget, NOW),
+        spend_gate(&duty, Some(paid), budget),
         SpendGate::Refuse { .. }
     ));
     // Opening it again for the same tag is the same duty.
@@ -570,7 +570,7 @@ fn the_reads_parse_from_gh() {
 #[test]
 fn the_prompt_says_releases_are_checked_while_approved() {
     let (u, _) = approved();
-    let lines = u.prompt_lines(&[], &crate::doppel::understanding::Hints::default(), NOW);
+    let lines = u.prompt_lines(&[], &crate::doppel::understanding::Hints::default());
     assert!(
         lines
             .iter()
@@ -579,7 +579,7 @@ fn the_prompt_says_releases_are_checked_while_approved() {
         "{lines:?}"
     );
     let (u, _) = proposed();
-    let lines = u.prompt_lines(&[], &crate::doppel::understanding::Hints::default(), NOW);
+    let lines = u.prompt_lines(&[], &crate::doppel::understanding::Hints::default());
     assert!(
         !lines
             .iter()

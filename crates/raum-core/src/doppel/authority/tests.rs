@@ -166,7 +166,6 @@ fn a_fact_of_unknown_origin_is_outside() {
     let shown = render_shared(&mut p, &ctx(&ledger, &[], &[], ""), OutsideText::Shown);
     assert!(p.contains("old.example"));
     assert!(shown.outside);
-    assert_eq!(shown.reasons, [REASON_KNOWLEDGE]);
 }
 
 #[test]
@@ -266,7 +265,6 @@ fn a_live_outside_card_no_longer_taints_the_clean_look() {
     );
     assert!(p.contains(MARK));
     assert!(shown.outside);
-    assert_eq!(shown.reasons, [REASON_CARD]);
 }
 
 #[test]
@@ -333,14 +331,12 @@ fn untrusted_playbook_sets_authority() {
     let ledger = Ledger::default();
     let look = build_look(&ctx(&ledger, &[], &[], "Watch the queue depth."));
     assert!(look.authority.outside);
-    assert_eq!(look.authority.reasons, [REASON_PLAYBOOK]);
 
     let instructions = ["Always open a PR".to_string()];
     let mut c = ctx(&ledger, &[], &[], "");
     c.repo_instructions = &instructions;
     let look = build_look(&c);
     assert!(look.authority.outside);
-    assert_eq!(look.authority.reasons, [REASON_REPO_INSTRUCTIONS]);
 
     // Nothing outside: nothing to say.
     let look = build_look(&ctx(&ledger, &[], &[], ""));
@@ -387,7 +383,6 @@ fn an_outside_report_that_reaches_the_look_sets_its_authority() {
     assert!(!look.authority.outside);
     let look = build_look(&ctx(&ledger, &[], &journal, ""));
     assert!(look.authority.outside);
-    assert_eq!(look.authority.reasons, [REASON_JOURNAL]);
 }
 
 #[test]

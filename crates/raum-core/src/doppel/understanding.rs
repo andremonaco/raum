@@ -1304,7 +1304,7 @@ impl Understanding {
     /// `Full` rather than dropping another entry, and `WrongState` when a
     /// different entry holds its id by now. Putting back what is there is a
     /// no-op.
-    pub fn restore_entry(&mut self, entry: Entry, _now: u64) -> Result<Change, Refusal> {
+    pub fn restore_entry(&mut self, entry: Entry) -> Result<Change, Refusal> {
         let slot = parse_slot(&entry.kind()).ok_or(Refusal::Invalid)?;
         let value = json(&entry);
         if let Some(current) = self.entry(&entry.id) {
@@ -1400,7 +1400,7 @@ impl Understanding {
     }
 
     /// How complete `slot` is (plan 25 §3.5; the first rule that holds).
-    pub fn slot_state(&self, slot: &Slot, hints: &Hints, _now: u64) -> SlotState {
+    pub fn slot_state(&self, slot: &Slot, hints: &Hints) -> SlotState {
         self.state_of(slot, hints)
     }
 
@@ -1480,7 +1480,7 @@ impl Understanding {
 
     /// Every required slot that is not filled or absent, and every slot that
     /// is contradictory or missed, in stage and slot order.
-    pub fn gaps(&self, hints: &Hints, _now: u64) -> Vec<Gap> {
+    pub fn gaps(&self, hints: &Hints) -> Vec<Gap> {
         SLOTS
             .iter()
             .filter_map(|slot| {
@@ -1604,14 +1604,14 @@ impl Understanding {
     /// most three, then "(and n more)"), "None: …" for what does not apply,
     /// "(not confirmed in the files)" on what is thin, "unclear" where the
     /// files disagree, "not found" when there is nothing.
-    pub fn stage_line(&self, stage: LifeStage, hints: &Hints, _now: u64) -> String {
+    pub fn stage_line(&self, stage: LifeStage, hints: &Hints) -> String {
         self.joined(stage, hints, Voice::Owner)
     }
 
     /// The "# How this project works" block below its heading (plan 25
     /// §3.14): what it is, one line per stage, what doppel can and cannot
     /// see; at most [`MODEL_PROMPT_CHARS`] with the heading.
-    pub fn prompt_lines(&self, sights: &[StageSight], hints: &Hints, _now: u64) -> Vec<String> {
+    pub fn prompt_lines(&self, sights: &[StageSight], hints: &Hints) -> Vec<String> {
         let seen: Vec<&Sight> = sights.iter().flat_map(|s| &s.sights).collect();
         let can: Vec<&str> = seen
             .iter()

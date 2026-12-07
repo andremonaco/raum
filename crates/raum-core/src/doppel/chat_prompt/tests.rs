@@ -746,7 +746,7 @@ fn the_chat_prompt_has_how_this_project_works_after_where_it_stands() {
     use crate::doppel::understanding::Hints;
     let ledger = Ledger::default();
     let stands = vec!["Working toward: not known".to_string()];
-    let understanding = ledger.understanding.prompt_lines(&[], &Hints::default(), 0);
+    let understanding = ledger.understanding.prompt_lines(&[], &Hints::default());
     let mut b = base(&ledger);
     b.situation = &stands;
     b.understanding = &understanding;

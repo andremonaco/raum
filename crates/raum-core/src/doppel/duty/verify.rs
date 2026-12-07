@@ -20,12 +20,13 @@ use tracing::{info, warn};
 use super::engine::{CiRun, Look, Reads, Seen};
 use super::{
     Actor, COMMIT_WAIT_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, GIVE_UP_MS,
-    NewDuty, Opened, Revision, Step, Tell, UNJUDGED_KEEP_MS, check_key, claim_prefix, tell,
-    turn_claimed, verify_subject,
+    NewDuty, Opened, Revision, Step, Tell, UNJUDGED_KEEP_MS, check_key, claim_prefix, one_line,
+    tell, turn_claimed, verify_subject,
 };
 use crate::doppel::model::{DoppelOp, JournalEntry, JournalKind, Ledger};
 use crate::doppel::origin::Origin;
 use crate::doppel::secrets::redact_text;
+use crate::doppel::situation::clip;
 use crate::doppel::store::{DoppelStore, DutyFilter};
 
 #[cfg(test)]
@@ -223,20 +224,6 @@ fn quoted_in(quote: &str, text: &str) -> bool {
 
 fn squash(text: &str) -> String {
     one_line(text).to_lowercase()
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out = out.trim_end().to_string();
-    out.push('…');
-    out
 }
 
 /// What applying a run's claims did.

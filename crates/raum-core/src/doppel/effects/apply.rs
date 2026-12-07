@@ -522,7 +522,7 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
                 .cloned();
             match current {
                 Some(current) if e.before.is_none() || before.is_some() => {
-                    ledger.unnote_entry(&current, before, now_ms).is_ok()
+                    ledger.unnote_entry(&current, before).is_ok()
                 }
                 _ => false,
             }
@@ -531,7 +531,7 @@ pub fn undo(e: &mut MessageEffect, ledger: &mut Ledger, now_ms: u64) -> Result<(
             let before: Option<Entry> = parse(e.before.as_ref());
             match before {
                 Some(before) if ledger.understanding.entry(entry_id).is_none() => {
-                    ledger.restore_entry(before, now_ms).is_ok()
+                    ledger.restore_entry(before).is_ok()
                 }
                 _ => false,
             }

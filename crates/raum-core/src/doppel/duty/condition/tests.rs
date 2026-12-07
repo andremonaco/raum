@@ -157,7 +157,6 @@ fn recurrence_after_clear_opens_new_condition() {
     let live = live(&store);
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].id, first);
-    assert_eq!(live[0].follows.as_deref(), Some(first.as_str()));
     assert_eq!(all(&store).len(), 2);
 }
 

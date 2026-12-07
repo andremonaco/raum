@@ -1342,7 +1342,7 @@ impl DoppelService {
             .prompt_lines(ledger.work_state(now), now, offset_min);
         let sights =
             crate::commands::doppel::understanding::sights_of(self, slug, &cfg, &ledger, now);
-        let understanding = understanding_lines(&ledger, &sights, now);
+        let understanding = understanding_lines(&ledger, &sights);
         let owed = verify::owed(&self.store, slug, true, now);
         let held = held_back(&ledger);
         // What learned mutes hold back is outside text too.

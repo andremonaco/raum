@@ -2763,7 +2763,6 @@ impl DoppelService {
                             &evidence.survey,
                             stages,
                             &hints,
-                            now_ms(),
                         )),
                         Some(_) => None,
                         None => next_gap_pass(
@@ -2771,7 +2770,6 @@ impl DoppelService {
                             &evidence.survey,
                             &shown_so_far,
                             &hints,
-                            now_ms(),
                         ),
                     };
                     let Some(next) = next else {
@@ -4173,7 +4171,7 @@ impl DoppelService {
         );
         // How the project works, in every look and chat answer.
         let sights = super::understanding::sights_of(self, slug, &cfg, &ledger, look_at);
-        let understanding = understanding_lines(&ledger, &sights, look_at);
+        let understanding = understanding_lines(&ledger, &sights);
         let verifying = verify::Verifying::new(&self.store, slug, &root_str, &ledger, &journal);
         let owed = verify::owed(&self.store, slug, false, look_at);
         let request = look_request(&ObserverContext {
@@ -5915,11 +5913,10 @@ pub(super) fn elective(ledger: &Ledger, cfg: &DoppelConfig, now: u64) -> Electiv
 /// The lines of "# How this project works" for a look or a chat turn
 /// (`Understanding::prompt_lines`): with what doppel sees of each stage,
 /// and the slots judged as the last study judged them.
-pub(super) fn understanding_lines(ledger: &Ledger, sights: &[StageSight], now: u64) -> Vec<String> {
+pub(super) fn understanding_lines(ledger: &Ledger, sights: &[StageSight]) -> Vec<String> {
     ledger.understanding.prompt_lines(
         sights,
         &raum_core::doppel::understanding::study::kept_hints(ledger),
-        now,
     )
 }
 
@@ -8843,7 +8840,6 @@ mod tests {
             &evidence.survey,
             &BTreeSet::new(),
             &hints_from(&evidence.survey, &ledger),
-            now_ms(),
         )
         .expect("something is unclear");
         let scratch = tempfile::tempdir().unwrap();
@@ -9218,13 +9214,9 @@ mod tests {
             loop {
                 let gap = if phase == HydrationPhase::Gaps {
                     let hints = hints_from(survey, &ledger);
-                    let Some(pass) = next_gap_pass(
-                        &ledger.understanding,
-                        survey,
-                        &shown_so_far,
-                        &hints,
-                        now_ms(),
-                    ) else {
+                    let Some(pass) =
+                        next_gap_pass(&ledger.understanding, survey, &shown_so_far, &hints)
+                    else {
                         break;
                     };
                     ledger.understanding.start_gap_pass(&pass, survey, false);
@@ -9333,7 +9325,7 @@ mod tests {
             "\nmodel:\n{}",
             ledger
                 .understanding
-                .prompt_lines(&[], &hints_from(survey, &ledger), now_ms())
+                .prompt_lines(&[], &hints_from(survey, &ledger))
                 .join("\n")
         );
         eprintln!("facts: {:#?}", ledger.knowledge.facts);

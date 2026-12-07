@@ -15,17 +15,15 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::work::{ASK_STEP, MAX_SUMMARY_CHARS, StepJob, clip, new_duty};
+use super::work::{ASK_STEP, MAX_SUMMARY_CHARS, StepJob, clip, new_duty, spec};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
-    NewDuty, Tell, age, one_line, work_title,
+    NewDuty, Tell, age, one_line, str_at, work_title,
 };
 use crate::doppel::origin::Origin;
 use crate::doppel::secrets::{is_secret_path, redact_text};
 use crate::usage::time::parse_rfc3339_ms;
 
-/// Live respond duties at most; the rest wait for a free place.
-pub const MAX_OPEN: usize = 5;
 /// Issues whose comments and state are read per beat.
 pub const VIEWS_PER_BEAT: usize = 5;
 /// How long the viewer's login and permission are kept.
@@ -118,13 +116,6 @@ pub struct IssueView {
     /// ([`TEXT_FIELDS`]).
     pub body: String,
     pub labels: Vec<String>,
-}
-
-fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
-    path.iter()
-        .try_fold(v, |v, key| v.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or("")
 }
 
 fn time_at(v: &Value, key: &str) -> u64 {
@@ -426,14 +417,17 @@ pub fn to_view(
     out
 }
 
-/// How many more respond duties may open: [`MAX_OPEN`] live at most.
+/// How many more respond duties may open: the kind's `max_live` at most;
+/// the rest wait for a free place.
 #[must_use]
 pub fn room(live: &[Duty]) -> usize {
     let open = live
         .iter()
         .filter(|d| d.kind == DutyKind::Respond && d.state.is_live())
         .count();
-    MAX_OPEN.saturating_sub(open)
+    spec(DutyKind::Respond)
+        .map_or(0, |s| s.max_live)
+        .saturating_sub(open)
 }
 
 /// Open issues of others from before following began: not followed, only

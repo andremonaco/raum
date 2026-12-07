@@ -325,7 +325,7 @@ fn spend_gate_free_step_goes_when_spent() {
     // Even a duty that may not spend runs its free steps (git, gh).
     let d = capped(0, 0);
     assert_eq!(
-        spend_gate(&d, None, budget(Pace::Spent, true), NOW),
+        spend_gate(&d, None, budget(Pace::Spent, true)),
         SpendGate::Go
     );
 }
@@ -337,8 +337,7 @@ fn spend_gate_defers_with_retry_time() {
         spend_gate(
             &d,
             paid(Some(1_000), PaceNeed::Urgent),
-            budget(Pace::Low, true),
-            NOW
+            budget(Pace::Low, true)
         ),
         SpendGate::Defer {
             retry_at_ms: Some(NOW + HOUR_MS),
@@ -349,8 +348,7 @@ fn spend_gate_defers_with_retry_time() {
         spend_gate(
             &d,
             paid(Some(1_000), PaceNeed::Routine),
-            budget(Pace::Full, false),
-            NOW
+            budget(Pace::Full, false)
         ),
         SpendGate::Go
     );
@@ -362,16 +360,16 @@ fn spend_gate_refuses_over_cap() {
     d.spent_micros = 9_000;
     let open = budget(Pace::Full, false);
     assert!(matches!(
-        spend_gate(&d, paid(Some(2_000), PaceNeed::Urgent), open, NOW),
+        spend_gate(&d, paid(Some(2_000), PaceNeed::Urgent), open),
         SpendGate::Refuse { .. }
     ));
     assert_eq!(
-        spend_gate(&d, paid(Some(1_000), PaceNeed::Urgent), open, NOW),
+        spend_gate(&d, paid(Some(1_000), PaceNeed::Urgent), open),
         SpendGate::Go
     );
     d.attempts = 3;
     assert_eq!(
-        spend_gate(&d, paid(Some(1), PaceNeed::Urgent), open, NOW),
+        spend_gate(&d, paid(Some(1), PaceNeed::Urgent), open),
         SpendGate::Refuse {
             why: "Tried three times.".into()
         }
@@ -382,18 +380,12 @@ fn spend_gate_refuses_over_cap() {
 fn spend_gate_unpriced_paid_step_defers_when_spent() {
     let d = capped(10_000, 2);
     // An estimate of nothing is not "free": it waits like any paid step.
-    let gate = spend_gate(
-        &d,
-        paid(None, PaceNeed::Urgent),
-        budget(Pace::Full, true),
-        NOW,
-    );
+    let gate = spend_gate(&d, paid(None, PaceNeed::Urgent), budget(Pace::Full, true));
     assert!(matches!(gate, SpendGate::Defer { .. }), "{gate:?}");
     let gate = spend_gate(
         &d,
         paid(Some(0), PaceNeed::Urgent),
         budget(Pace::Full, true),
-        NOW,
     );
     assert!(matches!(gate, SpendGate::Defer { .. }), "{gate:?}");
 }
@@ -402,7 +394,7 @@ fn spend_gate_unpriced_paid_step_defers_when_spent() {
 fn spend_gate_pace_by_need() {
     let d = capped(1_000_000, 10);
     let gate =
-        |need, pace| spend_gate(&d, paid(Some(1), need), budget(pace, false), NOW) == SpendGate::Go;
+        |need, pace| spend_gate(&d, paid(Some(1), need), budget(pace, false)) == SpendGate::Go;
     assert!(!gate(PaceNeed::Optional, Pace::Saving));
     assert!(gate(PaceNeed::Optional, Pace::Full));
     assert!(gate(PaceNeed::Routine, Pace::Saving));
@@ -418,18 +410,18 @@ fn spend_gate_run_cap_binds_without_price() {
     let mut d = capped(0, 2);
     let open = budget(Pace::Full, false);
     assert_eq!(
-        spend_gate(&d, paid(None, PaceNeed::Routine), open, NOW),
+        spend_gate(&d, paid(None, PaceNeed::Routine), open),
         SpendGate::Go
     );
     d.runs = 2;
     assert!(matches!(
-        spend_gate(&d, paid(None, PaceNeed::Routine), open, NOW),
+        spend_gate(&d, paid(None, PaceNeed::Routine), open),
         SpendGate::Refuse { .. }
     ));
     // A money cap alone cannot bound a step without a price.
     let money_only = capped(1_000_000, 0);
     assert!(matches!(
-        spend_gate(&money_only, paid(None, PaceNeed::Routine), open, NOW),
+        spend_gate(&money_only, paid(None, PaceNeed::Routine), open),
         SpendGate::Refuse { .. }
     ));
 }
@@ -441,8 +433,7 @@ fn spend_gate_refuses_duty_without_caps() {
         spend_gate(
             &d,
             paid(Some(1), PaceNeed::Urgent),
-            budget(Pace::Full, false),
-            NOW
+            budget(Pace::Full, false)
         ),
         SpendGate::Refuse {
             why: "This may not spend.".into()

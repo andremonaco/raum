@@ -1,15 +1,14 @@
-//! Getting to know a project: **hydration**.
+//! Getting to know a project: **hydration** ("getting to know" in the UI).
 //!
 //! When a project is added (or doppel is switched on for it, or the user
-//! asks), doppel reads the project the way a new colleague would and writes
-//! down what it learns as facts ([`Knowledge`]). Three passes, each one cheap
-//! headless run:
-//!
-//! | Pass   | Reads                                                    | Learns (fact topics)                  |
-//! |--------|----------------------------------------------------------|---------------------------------------|
-//! | Docs   | AGENTS.md, CLAUDE.md, README, docs/…, which manifests exist | `purpose`, `stack`, `convention`, `command` |
-//! | Chats  | recent agent sessions of every harness, branches, PRs    | `history`, `state`                    |
-//! | Infra  | operations commands from those sessions, infra files, variable names | `deploy`, `service`, `url`, `environment`, `variable`, `command`, probes |
+//! asks), code first surveys the repository
+//! ([`survey`](super::understanding::survey): numbered, redacted material
+//! per life stage). Then cheap headless passes read it: Docs and Infra over
+//! that material, Chats over recent agent sessions of every harness, and gap
+//! passes over what is still unclear. A pass fills the project model only
+//! through [`apply_study_ops`](super::understanding::study::apply_study_ops),
+//! which keeps an entry only when its cite checks out against what the pass
+//! was shown and refuses `probe`.
 //!
 //! **raum reads, redacts and hands over; the model gets no tools.** Every
 //! pass runs as [`HeadlessMode::Digest`](super::HeadlessMode::Digest): no
@@ -17,10 +16,10 @@
 //! model sees only the text built here, and every piece of it went through
 //! [`redact_text`]; files that hold credentials by convention
 //! ([`is_secret_path`]) are never opened, and configuration variables are
-//! read as names only — their values never leave the parser.
+//! read as names only: their values never leave the parser.
 //!
-//! A weekly refresh re-runs Chats (only sessions newer than the last
-//! hydration) and Infra. Everything here is pure or a small blocking reader
+//! A weekly refresh re-runs Chats on the sessions since the last study
+//! ([`HydrationScope`]). Everything here is pure or a small blocking reader
 //! over a root path; the scheduling lives in `src-tauri`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1293,7 +1292,6 @@ what is noted about them and note what is new.\n\n",
         input.hints,
         &stages,
         phase == HydrationPhase::Chats,
-        input.now_ms,
     ));
     let job = study_job(phase, &slots);
 
@@ -1456,7 +1454,6 @@ pub fn render_model_for_study(
     hints: &Hints,
     stages: &[LifeStage],
     recent_work: bool,
-    now_ms: u64,
 ) -> String {
     let model = &ledger.understanding;
     let mut p = String::from("# What you have noted\n");
@@ -1489,7 +1486,7 @@ pub fn render_model_for_study(
         }
     }
     let gaps: Vec<Gap> = model
-        .gaps(hints, now_ms)
+        .gaps(hints)
         .into_iter()
         .filter(|g| stages.contains(&g.stage))
         .collect();

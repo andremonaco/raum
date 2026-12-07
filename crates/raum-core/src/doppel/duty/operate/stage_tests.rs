@@ -211,7 +211,7 @@ fn an_unverified_part_never_becomes_a_target() {
     );
     assert!(added.is_ok(), "{added:?}");
     assert!(
-        wanted_checks(&l, NOW)
+        wanted_checks(&l)
             .iter()
             .all(|i| !i.label.contains("web-ai")),
     );
@@ -272,7 +272,7 @@ fn a_target_for_a_part_is_proposed_never_allowed() {
     );
     assert_eq!(t.allowed_by, None);
     // Asked once: the next question does not ask again.
-    let again = wanted_checks(&l, NOW + 1);
+    let again = wanted_checks(&l);
     assert!(again.iter().all(|i| i.part != id), "{again:?}");
     // The click allows it.
     let out = answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW + 2).unwrap();

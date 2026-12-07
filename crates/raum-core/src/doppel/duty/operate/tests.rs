@@ -380,10 +380,7 @@ fn a_recurrence_opens_a_new_linked_duty() {
     let verdict = judge_all(&t, &windows, &catalog, &[]).remove(0);
     let now = at(1, 9, 30);
     let new = opens(&t, &verdict, None, now).unwrap();
-    assert!(wants_step(
-        &new.clone().into_duty("x".into(), now, None),
-        now
-    ));
+    assert!(wants_step(&new.clone().into_duty("x".into(), now), now));
     let Opened::New(first) = store.open_duty("p", new, now).unwrap() else {
         panic!("opened");
     };
@@ -407,7 +404,7 @@ fn a_recurrence_opens_a_new_linked_duty() {
     let Opened::New(second) = store.open_duty("p", again, later).unwrap() else {
         panic!("a new row");
     };
-    assert_eq!(second.follows.as_deref(), Some(first.id.as_str()));
+    assert_ne!(second.id, first.id);
     assert!(!wants_step(&second, later));
     // After a day it is explained again.
     let much_later = now + 2 * DAY;
@@ -458,10 +455,9 @@ fn client_errors_never_open_a_duty() {
 fn an_open_error_keeps_the_chat_from_saying_all_clear() {
     let (t, windows, catalog) = after_release();
     let verdict = judge_all(&t, &windows, &catalog, &[]).remove(0);
-    let duty =
-        opens(&t, &verdict, None, at(1, 9, 30))
-            .unwrap()
-            .into_duty("d1".into(), at(1, 9, 30), None);
+    let duty = opens(&t, &verdict, None, at(1, 9, 30))
+        .unwrap()
+        .into_duty("d1".into(), at(1, 9, 30));
     assert!(duty.view(0, None).standing);
     assert!(duty.kind.standing() && duty.kind.recurs());
     let mut done = duty.clone();
@@ -473,10 +469,9 @@ fn an_open_error_keeps_the_chat_from_saying_all_clear() {
 fn not_needed_is_refused_for_an_error() {
     let (t, windows, catalog) = after_release();
     let verdict = judge_all(&t, &windows, &catalog, &[]).remove(0);
-    let duty =
-        opens(&t, &verdict, None, at(1, 9, 30))
-            .unwrap()
-            .into_duty("d1".into(), at(1, 9, 30), None);
+    let duty = opens(&t, &verdict, None, at(1, 9, 30))
+        .unwrap()
+        .into_duty("d1".into(), at(1, 9, 30));
     assert_eq!(
         duty.actions(),
         [ACTION_INVESTIGATE, ACTION_SAMPLES, ACTION_FIX]
@@ -519,10 +514,9 @@ fn samples_reach_only_a_tool_less_run() {
     for text in [line, fact] {
         assert!(!text.contains("cannot read"), "{text}");
     }
-    let duty =
-        opens(&t, &verdict, None, at(1, 9, 30))
-            .unwrap()
-            .into_duty("d1".into(), at(1, 9, 30), None);
+    let duty = opens(&t, &verdict, None, at(1, 9, 30))
+        .unwrap()
+        .into_duty("d1".into(), at(1, 9, 30));
     let m = Material::Logs(Box::new(material()));
     let job = work::job(&duty, "This run: prod web, because.", &m, at(1, 9, 30)).unwrap();
     assert!(job.tool_less, "a Digest run: no tools");
@@ -541,10 +535,9 @@ fn the_explain_answer_is_outside_derived_and_never_starts_work() {
     let (t, windows, catalog) = after_release();
     let verdict = judge_all(&t, &windows, &catalog, &[]).remove(0);
     let now = at(1, 9, 40);
-    let mut duty =
-        opens(&t, &verdict, None, at(1, 9, 30))
-            .unwrap()
-            .into_duty("d1".into(), at(1, 9, 30), None);
+    let mut duty = opens(&t, &verdict, None, at(1, 9, 30))
+        .unwrap()
+        .into_duty("d1".into(), at(1, 9, 30));
     let m = Material::Logs(Box::new(material()));
     let answer = json!({
         "what": "The user endpoint reads a field that is missing for new accounts.",

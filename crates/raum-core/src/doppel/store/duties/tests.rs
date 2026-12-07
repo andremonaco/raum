@@ -130,7 +130,7 @@ fn fix_subject_never_reopens() {
 }
 
 #[test]
-fn condition_recurrence_is_a_new_row_that_follows() {
+fn condition_recurrence_is_a_new_row() {
     let dir = tempfile::tempdir().unwrap();
     let store = DoppelStore::new(dir.path());
     let first = opened(
@@ -138,7 +138,6 @@ fn condition_recurrence_is_a_new_row_that_follows() {
             .open_duty("p", new(DutyKind::Condition, "ci:build"), NOW)
             .unwrap(),
     );
-    assert_eq!(first.follows, None);
     close(&store, &first.id, NOW + 10);
     let second = opened(
         store
@@ -146,18 +145,18 @@ fn condition_recurrence_is_a_new_row_that_follows() {
             .unwrap(),
     );
     assert_ne!(second.id, first.id);
-    assert_eq!(second.follows.as_deref(), Some(first.id.as_str()));
     close(&store, &second.id, NOW + 30);
     let third = opened(
         store
             .open_duty("p", new(DutyKind::Condition, "ci:build"), NOW + 40)
             .unwrap(),
     );
-    assert_eq!(third.follows.as_deref(), Some(second.id.as_str()));
+    assert_ne!(third.id, second.id);
+    assert_eq!(store.duties("p", DutyFilter::All).len(), 3);
 }
 
 #[test]
-fn recurring_kind_follows_previous_row() {
+fn a_recurring_kind_opens_a_new_row() {
     // Every kind that recurs behaves the same; the others never do.
     for kind in DutyKind::ALL {
         let dir = tempfile::tempdir().unwrap();
@@ -165,11 +164,9 @@ fn recurring_kind_follows_previous_row() {
         let first = opened(store.open_duty("p", new(kind, "s:1"), NOW).unwrap());
         close(&store, &first.id, NOW + 10);
         let again = store.open_duty("p", new(kind, "s:1"), NOW + 20).unwrap();
-        if kind.recurs() {
-            assert_eq!(opened(again).follows, Some(first.id.clone()), "{kind:?}");
-        } else if kind == DutyKind::Verify {
-            // A check at a revision is owed again, but it does not recur.
-            assert_eq!(opened(again).follows, None, "{kind:?}");
+        if kind.recurs() || kind == DutyKind::Verify {
+            // A check at a revision is owed again, though it does not recur.
+            assert_ne!(opened(again).id, first.id, "{kind:?}");
         } else {
             assert_eq!(existing(again).id, first.id, "{kind:?}");
         }

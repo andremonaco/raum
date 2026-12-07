@@ -214,7 +214,7 @@ fn at_most_five_respond_duties_are_open() {
     assert_eq!(room(&five), 0);
     let mut settled = duty(6);
     settled.state = DutyState::Done;
-    assert_eq!(room(&[settled]), MAX_OPEN);
+    assert_eq!(room(&[settled]), 5);
 
     // Reads per beat are capped too: followed ones that moved first, then
     // the newest of the rest.

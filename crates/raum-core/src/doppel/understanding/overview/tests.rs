@@ -260,9 +260,9 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
     let hints = Hints::default();
     let mut l = shop();
     // Before the overview there is nothing to compare with.
-    assert_eq!(later_note(&mut l, &hints, NOW), None);
+    assert_eq!(later_note(&mut l, &hints), None);
     overview(&mut l, &sources(), false);
-    assert_eq!(later_note(&mut l, &hints, NOW), None, "nothing changed");
+    assert_eq!(later_note(&mut l, &hints), None, "nothing changed");
     // Another stage changes silently.
     note(
         &mut l,
@@ -270,7 +270,7 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
         "Postgres on Neon",
         file("db/schema.sql", 1, "create table lamps"),
     );
-    assert_eq!(later_note(&mut l, &hints, NOW + DAY), None);
+    assert_eq!(later_note(&mut l, &hints), None);
     // How it is watched changed.
     part(
         &mut l,
@@ -281,10 +281,10 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
         file("sentry.client.config.ts", 2, "Sentry.init"),
     );
     assert_eq!(
-        later_note(&mut l, &hints, NOW + DAY).as_deref(),
+        later_note(&mut l, &hints).as_deref(),
         Some("How it is watched changed: Sentry `shop-web`: Runs as shop-web.")
     );
-    assert_eq!(later_note(&mut l, &hints, NOW + DAY), None, "said once");
+    assert_eq!(later_note(&mut l, &hints), None, "said once");
     // Where it runs and releases at once: one row, two lines.
     note(
         &mut l,
@@ -308,7 +308,7 @@ fn later_notes_only_for_where_it_runs_how_it_is_watched_and_releases() {
         file(".github/workflows/release.yml", 3, "release-please"),
     );
     assert_eq!(
-        later_note(&mut l, &hints, NOW + 2 * DAY).as_deref(),
+        later_note(&mut l, &hints).as_deref(),
         Some(
             "Where it runs changed: Fly.io app `shop-web`: Runs as shop-web; production and \
              staging; `fly deploy` from the `deploy.yml` workflow.\n\

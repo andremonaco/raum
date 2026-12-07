@@ -237,7 +237,7 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
         .find(|e| e.id == stale)
         .unwrap()
         .stale = true;
-    assert!(wanted_checks(&l, NOW).is_empty());
+    assert!(wanted_checks(&l).is_empty());
     assert_eq!(open_check_question(&mut l, false, NOW), None);
     // From the developer's own words it may.
     let id = add_part(
@@ -248,7 +248,7 @@ fn no_check_for_an_unverified_part_or_an_outside_origin() {
         Origin::DeveloperTyped,
         vec![Cite::Message { seq: 4 }],
     );
-    let wanted = wanted_checks(&l, NOW);
+    let wanted = wanted_checks(&l);
     // Its status check, and counting its errors (plan 60 P6.10); none for
     // the three parts above.
     assert_eq!(wanted.len(), 2);
@@ -614,7 +614,7 @@ fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_restore_unpauses_only
         "not denied: nothing was asked"
     );
 
-    l.restore_entry(entry, NOW).unwrap();
+    l.restore_entry(entry).unwrap();
     let fly_probe = l.knowledge.probes.iter().find(|p| p.id == fly.key).unwrap();
     assert_eq!(fly_probe.paused, None);
     let kube_probe = l
@@ -624,12 +624,12 @@ fn a_wrong_part_drops_its_open_items_pauses_its_checks_and_restore_unpauses_only
         .find(|p| p.id == kube.key)
         .unwrap();
     assert_eq!(kube_probe.paused.as_deref(), Some("reads log lines"));
-    l.restore_entry(heroku_entry, NOW).unwrap();
+    l.restore_entry(heroku_entry).unwrap();
     assert!(
         l.understanding.question.is_none(),
         "the next question asks again"
     );
-    assert_eq!(wanted_checks(&l, NOW).len(), 1);
+    assert_eq!(wanted_checks(&l).len(), 1);
 
     // A pending lookup of a wrong part is dropped.
     let (mut l, q) = ledger_with_question();
@@ -668,7 +668,7 @@ fn unnote_removes_the_owners_part_and_what_was_built_from_it_without_a_rejection
     answer_checks(&mut l, &q.id, CheckAnswer::Allow, NOW).unwrap();
     assert_eq!(l.knowledge.runnable_probes().count(), 1);
 
-    let undo = l.unnote_entry(&noted, None, NOW).unwrap();
+    let undo = l.unnote_entry(&noted, None).unwrap();
     assert!(undo.after.is_none());
     assert!(l.understanding.entry(&noted.id).is_none());
     assert!(l.understanding.rejected.is_empty(), "no rejection");
@@ -679,7 +679,7 @@ fn unnote_removes_the_owners_part_and_what_was_built_from_it_without_a_rejection
     );
     // Gone already: nothing to take back.
     assert_eq!(
-        l.unnote_entry(&noted, None, NOW).map(|_| ()),
+        l.unnote_entry(&noted, None).map(|_| ()),
         Err(Refusal::NotFound)
     );
 }
@@ -725,7 +725,7 @@ fn unnote_after_a_merge_restores_the_entry_and_pauses_only_checks_built_from_the
 
     // Undo: the entry is back without the group, and only the check built
     // from it is paused.
-    l.unnote_entry(&noted, Some(before.clone()), NOW).unwrap();
+    l.unnote_entry(&noted, Some(before.clone())).unwrap();
     assert_eq!(l.understanding.entry(&id), Some(&before));
     let paused: Vec<&str> = l
         .knowledge
@@ -746,7 +746,7 @@ fn unnote_after_a_merge_restores_the_entry_and_pauses_only_checks_built_from_the
     let noted = l2.understanding.entry(&id).cloned().unwrap();
     l2.understanding.entries[0].text = "changed".into();
     assert_eq!(
-        l2.unnote_entry(&noted, None, NOW).map(|_| ()),
+        l2.unnote_entry(&noted, None).map(|_| ()),
         Err(Refusal::WrongState)
     );
 }

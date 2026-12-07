@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(new.origin, Origin::ObservedByCode);
         assert_eq!(new.subject, "publish:aa0001@0123456789abcdef");
         assert_eq!(target(&new.subject), Some("aa0001"));
-        let duty = new.into_duty("d1".into(), 5, None);
+        let duty = new.into_duty("d1".into(), 5);
         assert_eq!(sha(&duty), Some("0123456789abcdef"));
         assert_eq!(destination(&duty), Some(dest()));
         assert_eq!(
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn the_publish_step_never_settles_and_drops_on_a_closed_card() {
-        let duty = hold().into_duty("d1".into(), 5, None);
+        let duty = hold().into_duty("d1".into(), 5);
         let seen = Seen::default();
         let mut ledger = Ledger::default();
         // Gone.

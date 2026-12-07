@@ -859,7 +859,7 @@ fn budget_spent_still_settles_check_from_recorded_ci() {
         pace: Pace::Spent,
         frees_at_ms: None,
     };
-    assert_eq!(spend_gate(&duty, None, spent, NOW), SpendGate::Go);
+    assert_eq!(spend_gate(&duty, None, spent), SpendGate::Go);
     let beat = ci_seen(
         NOW + POLL,
         HEAD,

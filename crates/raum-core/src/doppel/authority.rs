@@ -22,21 +22,17 @@ use crate::doppel::prompt::MAX_JOURNAL_ENTRIES;
 use crate::doppel::sources::outside_written;
 
 /// Who stands behind the text of one run's prompt: `outside` once anything
-/// in it was written outside the project, with why. A run with outside
-/// authority starts nothing on its own.
+/// in it was written outside the project. A run with outside authority
+/// starts nothing on its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunAuthority {
     pub outside: bool,
-    pub reasons: Vec<&'static str>,
 }
 
 impl RunAuthority {
     /// Something written outside the project went into the prompt.
-    pub fn taint(&mut self, reason: &'static str) {
+    pub fn taint(&mut self) {
         self.outside = true;
-        if !self.reasons.contains(&reason) {
-            self.reasons.push(reason);
-        }
     }
 }
 
@@ -46,14 +42,6 @@ pub struct Rendered {
     pub prompt: String,
     pub authority: RunAuthority,
 }
-
-/// Reasons a prompt carries outside authority.
-pub const REASON_JOURNAL: &str = "a report written outside the project";
-pub const REASON_PLAYBOOK: &str = "DOPPEL.md, which the developer has not approved";
-pub const REASON_REPO_INSTRUCTIONS: &str =
-    "instructions committed in .raum.toml, which the developer has not approved";
-pub const REASON_CARD: &str = "a card made from outside text";
-pub const REASON_KNOWLEDGE: &str = "a fact nobody can vouch for";
 
 /// The config of a context built without the project's own (tests, the
 /// replay): no custom watch or routine is configured, so each counts as

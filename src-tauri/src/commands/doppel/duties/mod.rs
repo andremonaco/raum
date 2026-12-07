@@ -213,6 +213,27 @@ fn switched_off(ledger: &Ledger, cfg: &DoppelConfig, watch: &str) -> bool {
         || (watch == WATCH_OPERATIONS && cfg.observe == Autonomy::Off)
 }
 
+/// The repository's default branch on GitHub, as the CI watch asks it. The
+/// tidy pass reads the local one instead (`tidy::default_branch`): it works
+/// on local branches, also without GitHub.
+async fn default_branch(root: &Path) -> Option<String> {
+    let out = crate::commands::github::gh::run(
+        root,
+        &[
+            "repo",
+            "view",
+            "--json",
+            "defaultBranchRef",
+            "-q",
+            ".defaultBranchRef.name",
+        ],
+    )
+    .await
+    .ok()?;
+    let branch = out.stdout.trim();
+    (out.ok && !branch.is_empty()).then(|| branch.to_string())
+}
+
 /// The date a promise in the situation gives each live duty without one.
 fn due_for(
     store: &raum_core::doppel::DoppelStore,

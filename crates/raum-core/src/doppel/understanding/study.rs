@@ -288,13 +288,12 @@ pub fn next_gap_pass(
     survey: &Survey,
     shown_so_far: &BTreeSet<String>,
     hints: &Hints,
-    now: u64,
 ) -> Option<GapPass> {
     if model.round.gap_passes >= MAX_GAP_PASSES {
         return None;
     }
     let mut gaps = Vec::new();
-    for gap in model.gaps(hints, now) {
+    for gap in model.gaps(hints) {
         let tries = model.tries.get(&gap.slot.kind());
         if tries.is_some_and(|t| t.passes >= MAX_TRIES_PER_SLOT) {
             continue;
@@ -330,11 +329,10 @@ pub fn directed_pass(
     survey: &Survey,
     stages: &BTreeSet<LifeStage>,
     hints: &Hints,
-    now: u64,
 ) -> GapPass {
     GapPass {
         gaps: model
-            .gaps(hints, now)
+            .gaps(hints)
             .into_iter()
             .filter(|g| stages.contains(&g.stage))
             .collect(),

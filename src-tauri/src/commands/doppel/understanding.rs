@@ -202,9 +202,9 @@ pub(super) fn after_study(
     if !svc.ledger(slug).understanding.ready() {
         return;
     }
-    say(svc, slug, |ledger, now| {
+    say(svc, slug, |ledger, _| {
         let hints = kept_hints(ledger);
-        later_note(ledger, &hints, now)
+        later_note(ledger, &hints)
     });
     open_question(svc, slug, cfg.observe);
 }

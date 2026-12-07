@@ -264,7 +264,7 @@ async fn an_error_after_a_release_is_followed_until_the_logs_stop_showing_it() {
     assert!(operate_duties(&svc, DutyFilter::Live).is_empty());
     let first_id = duty.id.clone();
 
-    // It comes back: a new duty that follows the old one.
+    // It comes back: a new duty.
     reader.push(fly_output(
         at(1, 12, 59),
         at(1, 13, 15),
@@ -274,7 +274,7 @@ async fn an_error_after_a_release_is_followed_until_the_logs_stop_showing_it() {
     assert_eq!(tells.len(), 1);
     let live = operate_duties(&svc, DutyFilter::Live);
     assert_eq!(live.len(), 1);
-    assert_eq!(live[0].follows.as_deref(), Some(first_id.as_str()));
+    assert_ne!(live[0].id, first_id);
 }
 
 #[tokio::test]

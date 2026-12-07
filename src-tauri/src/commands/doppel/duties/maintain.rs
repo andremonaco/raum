@@ -301,21 +301,8 @@ pub(super) fn in_repo(root: &Path, path: &str, line: usize) -> Option<String> {
 
 /// The repository's default branch on GitHub, or words for it.
 async fn default_branch(root: &Path) -> String {
-    let out = gh::run(
-        root,
-        &[
-            "repo",
-            "view",
-            "--json",
-            "defaultBranchRef",
-            "-q",
-            ".defaultBranchRef.name",
-        ],
-    )
-    .await;
-    out.ok()
-        .filter(|o| o.ok)
-        .map(|o| o.stdout.trim().to_string())
+    super::default_branch(root)
+        .await
         .filter(|b| maintain::package_ok(b))
         .unwrap_or_else(|| DEFAULT_BRANCH.to_string())
 }

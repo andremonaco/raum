@@ -42,6 +42,7 @@ use raum_core::doppel::duty::maintain::{
     self, AlertRow, Bump, FailingCheck, UpdatePr, bump_of, parse_alerts,
 };
 use raum_core::doppel::duty::respond::{self, IssueRow};
+use raum_core::doppel::duty::str_at;
 use raum_core::doppel::headless::SCRUBBED_ENV;
 use raum_core::doppel::knowledge::redact_output;
 use raum_core::doppel::routines::parse_utc_offset;
@@ -954,13 +955,6 @@ async fn run_json(cwd: &Path, program: &str, args: &[&str]) -> Option<Value> {
         .ok()?;
     group.disarm();
     serde_json::from_slice(&out.stdout).ok()
-}
-
-fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
-    path.iter()
-        .try_fold(v, |v, key| v.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or("")
 }
 
 pub fn parse_dependabot_prs(json: &Value) -> Vec<DependabotPr> {

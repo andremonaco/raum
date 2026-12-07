@@ -354,7 +354,7 @@ fn check_id(ledger: &Ledger, prefix: &str, text: &str) -> String {
 /// asked (plan 25 §3.10), and the proposed probes no question holds yet
 /// (from a look or a chat after the overview). The keys of new items are
 /// empty until [`open_check_question`] stores them.
-pub fn wanted_checks(ledger: &Ledger, _now: u64) -> Vec<CheckItem> {
+pub fn wanted_checks(ledger: &Ledger) -> Vec<CheckItem> {
     let known = |command: &str| ledger.knowledge.probes.iter().any(|p| p.command == command);
     let mut items: Vec<CheckItem> = Vec::new();
     for entry in &ledger.understanding.entries {
@@ -484,7 +484,7 @@ pub fn open_check_question(
     if !first && now.saturating_sub(u.last_question_ms) < UPDATE_QUESTION_GAP_MS {
         return None;
     }
-    let wanted = wanted_checks(ledger, now);
+    let wanted = wanted_checks(ledger);
     if wanted.is_empty() {
         return None;
     }
@@ -866,9 +866,9 @@ impl Ledger {
     /// The Undo of [`Self::wrong_entry`]: the entry is back, and exactly
     /// the checks paused because it was called wrong run again. Nothing
     /// taken out of a question is put back; the next question asks again.
-    pub fn restore_entry(&mut self, entry: Entry, now: u64) -> Result<Change, Refusal> {
+    pub fn restore_entry(&mut self, entry: Entry) -> Result<Change, Refusal> {
         let id = entry.id.clone();
-        let change = self.understanding.restore_entry(entry, now)?;
+        let change = self.understanding.restore_entry(entry)?;
         for probe in &mut self.knowledge.probes {
             if probe.part.as_deref() == Some(id.as_str())
                 && probe.paused.as_deref() == Some(PART_WRONG_PAUSED)
@@ -891,7 +891,6 @@ impl Ledger {
         &mut self,
         noted: &Entry,
         before: Option<Entry>,
-        _now: u64,
     ) -> Result<Change, Refusal> {
         let id = noted.id.clone();
         let at = self

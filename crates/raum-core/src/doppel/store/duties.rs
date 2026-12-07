@@ -41,9 +41,9 @@ impl DoppelStore {
     /// duty ([`Opened::Existing`]: for a kind that recurs or a check at a
     /// revision, the live row; for the others, any row); a kind this build
     /// does not know, or a kind with [`MAX_LIVE_PER_KIND`] live rows
-    /// already, is refused. A recurring kind's new row `follows` the newest
-    /// settled one of its subject. Settled rows older than
-    /// [`DUTY_KEEP_MS`] are deleted on the way.
+    /// already, is refused. A recurring kind opens a new row after a settled
+    /// one of its subject. Settled rows older than [`DUTY_KEEP_MS`] are
+    /// deleted on the way.
     pub fn open_duty(&self, slug: &str, new: NewDuty, now_ms: u64) -> Result<Opened, StoreError> {
         if new.kind == DutyKind::Other {
             return Ok(Opened::Refused("a kind this version of raum does not know"));
@@ -70,14 +70,6 @@ impl DoppelStore {
             if new.state.is_live() && live_count(&tx, slug, kind)? >= MAX_LIVE_PER_KIND {
                 return Ok(Opened::Refused("too many open duties of this kind"));
             }
-            let follows = if kind.recurs() {
-                rows.iter()
-                    .rev()
-                    .filter(|(state, _)| !is_live_label(state))
-                    .find_map(|(_, d)| d.as_ref().map(|d| d.id.clone()))
-            } else {
-                None
-            };
             let mut at = now_ms;
             let id = loop {
                 let id = duty_id(kind, &new.subject, at);
@@ -86,7 +78,7 @@ impl DoppelStore {
                 }
                 at += 1;
             };
-            let duty = new.clone().into_duty(id, now_ms, follows);
+            let duty = new.clone().into_duty(id, now_ms);
             write_duty(&tx, slug, &duty, true)?;
             prune(&tx, slug, now_ms)?;
             tx.commit()?;

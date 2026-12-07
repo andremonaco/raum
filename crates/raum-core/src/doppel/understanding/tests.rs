@@ -507,8 +507,7 @@ fn part_ref_is_verified_only_when_name_and_scope_come_from_files_lookups_or_the_
 fn slot_states() {
     let targets = slot("deploy.targets");
     let what = slot("product.what");
-    let state =
-        |model: &Understanding, slot: &Slot, hints: &Hints| model.slot_state(slot, hints, 100);
+    let state = |model: &Understanding, slot: &Slot, hints: &Hints| model.slot_state(slot, hints);
     let none = Hints::default();
     let one = |d: EntryDraft, origin: Origin| {
         let mut m = Understanding::default();
@@ -671,7 +670,7 @@ fn slot_states() {
 fn requirements_switch_off_when_targets_or_release_are_absent() {
     let none = Hints::default();
     let kinds = |model: &Understanding, hints: &Hints| -> Vec<String> {
-        model.gaps(hints, 1).iter().map(|g| g.slot.kind()).collect()
+        model.gaps(hints).iter().map(|g| g.slot.kind()).collect()
     };
     let empty = Understanding::default();
     let all = kinds(&empty, &none);
@@ -763,7 +762,7 @@ fn gap_lines_are_exact() {
         assert_eq!(gap_line(targets, &state), line);
     }
     // Through `gaps`, in stage then slot order.
-    let gaps = Understanding::default().gaps(&Hints::default(), 1);
+    let gaps = Understanding::default().gaps(&Hints::default());
     assert_eq!(gaps[0].line, "I could not find what it is.");
     assert_eq!(gaps[0].stage, LifeStage::Product);
     assert!(gaps.windows(2).all(|w| w[0].stage <= w[1].stage));
@@ -965,13 +964,13 @@ fn what_the_developer_called_wrong_is_not_added_again() {
         vec![marker("fly.toml", Some("fly"), "targets")],
     );
     let targets = slot("deploy.targets");
-    assert_eq!(model.slot_state(targets, &fly_marker, 3), SlotState::Empty);
+    assert_eq!(model.slot_state(targets, &fly_marker), SlotState::Empty);
     let other_marker = hints_with(
         LifeStage::Deploy,
         vec![marker("deploy.yml", Some("heroku"), "targets")],
     );
     assert!(matches!(
-        model.slot_state(targets, &other_marker, 3),
+        model.slot_state(targets, &other_marker),
         SlotState::Missed { .. }
     ));
 
@@ -1044,7 +1043,7 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
         .unwrap();
     let wrong = model.forget_entry(&id, DEV, 2).unwrap();
     let entry: Entry = serde_json::from_value(wrong.before.unwrap()).unwrap();
-    let change = model.restore_entry(entry.clone(), 3).unwrap();
+    let change = model.restore_entry(entry.clone()).unwrap();
     assert!(change.before.is_none() && change.after.is_some());
     assert!(model.rejected.is_empty());
     assert_eq!(
@@ -1052,7 +1051,7 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
         Some("A terminal")
     );
     // Twice is a no-op.
-    assert!(model.restore_entry(entry.clone(), 4).unwrap().is_noop());
+    assert!(model.restore_entry(entry.clone()).unwrap().is_noop());
 
     // A slot filled since: refused rather than dropping another.
     model.forget_entry(&id, DEV, 5).unwrap();
@@ -1069,7 +1068,7 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
             )
             .unwrap();
     }
-    assert_eq!(model.restore_entry(entry, 7), Err(Refusal::Full));
+    assert_eq!(model.restore_entry(entry), Err(Refusal::Full));
     assert!(
         model.rejected.contains_key(&id),
         "a refused restore keeps the rejection"
@@ -1080,7 +1079,7 @@ fn restore_entry_clears_the_rejection_and_respects_the_caps() {
 fn prompt_lines_say_not_found_and_stay_under_the_cap() {
     let none = Hints::default();
     let mut model = Understanding::default();
-    let lines = model.prompt_lines(&[], &none, 1);
+    let lines = model.prompt_lines(&[], &none);
     assert_eq!(
         lines[0],
         "doppel is still reading this project; much below is not known yet."
@@ -1124,7 +1123,7 @@ fn prompt_lines_say_not_found_and_stay_under_the_cap() {
             })
             .collect(),
     }];
-    let lines = model.prompt_lines(&sights, &none, 3);
+    let lines = model.prompt_lines(&sights, &none);
     assert_eq!(
         lines[0],
         "From its files and chats. \"not found\" means nobody has found it yet, not that it does \
@@ -1180,7 +1179,7 @@ fn prompt_lines_say_not_found_and_stay_under_the_cap() {
             })
             .collect(),
     }];
-    let lines = full.prompt_lines(&many, &none, 1);
+    let lines = full.prompt_lines(&many, &none);
     let size: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
     assert!(size <= MODEL_PROMPT_CHARS, "{size}");
     assert_eq!(lines.len(), 1 + LifeStage::ALL.len() + 2);

@@ -576,7 +576,7 @@ fn render_look(
         // The replay set has no elective case yet: no "# This run".
         selection: None,
         situation: &situation,
-        understanding: &super::understanding_lines(&case.ledger, &[], case.now_ms),
+        understanding: &super::understanding_lines(&case.ledger, &[]),
         follows: raum_core::doppel::prompt::Follows::default(),
         cfg: None,
     })

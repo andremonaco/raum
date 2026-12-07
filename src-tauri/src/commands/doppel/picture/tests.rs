@@ -1,8 +1,8 @@
 //! The project picture and settling a duty by hand (plan 40, P4.6).
 
 use super::*;
-use raum_core::doppel::DutyKind;
 use raum_core::doppel::duty::{Anchor, NewDuty, Opened};
+use raum_core::doppel::{Actor, DutyKind};
 
 const SLUG: &str = "p";
 const NOW: u64 = 1_796_000_000_000;

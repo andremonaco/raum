@@ -31,12 +31,12 @@ use serde_json::{Value, json};
 use super::work::{ASK_STEP, StepJob, WorkMemory, clip, new_duty};
 use super::{
     ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, NewDuty, Tell,
-    one_line, work_title,
+    one_line, path_ok, work_title,
 };
 use crate::config::Autonomy;
 use crate::doppel::origin::Origin;
 use crate::doppel::prompt::nothing_warranted;
-use crate::doppel::secrets::{is_secret_path, redact_text};
+use crate::doppel::secrets::redact_text;
 use crate::doppel::situation::{EvidenceKind, Focus, FocusSource, Situation, WorkState, day_label};
 use crate::doppel::tempo::Pace;
 use crate::usage::time::local_day_label;
@@ -590,15 +590,6 @@ pub fn explore_schema() -> Value {
             "nothing": { "type": ["string", "null"] },
         },
     })
-}
-
-fn path_ok(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-        && !is_secret_path(std::path::Path::new(path))
 }
 
 /// The files an exploration's answer names, for code to count lines of

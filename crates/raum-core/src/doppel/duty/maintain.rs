@@ -24,13 +24,13 @@ use serde_json::{Value, json};
 use super::work::{ASK_STEP, MAX_SUMMARY_CHARS, StepJob, clip, new_duty};
 use super::{
     ACTION_DONE, ACTION_DROP, Actor, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource,
-    NewDuty, Tell, one_line, work_title,
+    NewDuty, Tell, one_line, path_ok, str_at, work_title,
 };
 use crate::config::Autonomy;
 use crate::doppel::WATCH_SECURITY_ALERTS;
 use crate::doppel::logs::LogDigest;
 use crate::doppel::origin::Origin;
-use crate::doppel::secrets::{is_secret_path, redact_text};
+use crate::doppel::secrets::redact_text;
 use crate::usage::time::parse_rfc3339_ms;
 
 /// A pull request that cannot be merged counts as conflicting once it is
@@ -247,13 +247,6 @@ pub struct AlertRow {
     pub state: String,
     pub dismissed_reason: String,
     pub updated_ms: u64,
-}
-
-fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
-    path.iter()
-        .try_fold(v, |v, key| v.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or("")
 }
 
 /// A GHSA id the step may be shown.
@@ -954,15 +947,6 @@ pub fn named_paths(answer: &Value) -> Vec<String> {
         .filter(|p| path_ok(p))
         .take(MAX_PLACES * 2)
         .collect()
-}
-
-fn path_ok(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-        && !is_secret_path(std::path::Path::new(path))
 }
 
 /// Take the step's answer: the decision checked, every text redacted and
