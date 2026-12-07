@@ -194,8 +194,8 @@ pub use model::{
     ThreadRole, answerable, new_run_id, probable_reply_to,
 };
 pub use model::{
-    ApprovedText, Cited, Convention, ConventionState, DeveloperLine, Episode, EpisodeKind,
-    LessonChange, LessonScope, LessonState, TextQuestion,
+    ApprovedText, Cited, Convention, ConventionState, Episode, EpisodeKind, LessonChange,
+    LessonScope, LessonState, TextQuestion,
 };
 pub use origin::{Origin, PromptAuthor};
 pub use prompt::{

@@ -102,7 +102,6 @@ import {
   answerDoppelConvention,
   type DoppelTextApproval,
   answerDoppelTextApproval,
-  undoDoppelUserLine,
   setDoppelPermission,
   loadDoppelFixPrompt,
   answerDoppelPublish,
@@ -1571,14 +1570,6 @@ export const DoppelChat: Component<{
   // ── A message's ⋯ and a question's answers ───────────────────────────
   const runAction = (s: string, m: DoppelMessage, action: DoppelMessageAction) => {
     switch (action.id) {
-      case "undo_line": {
-        const line = action.userLine;
-        if (!line) return;
-        void undoDoppelUserLine(s, line.id)
-          .then(setHint)
-          .catch((e: unknown) => setHint(`Could not take it out: ${doppelReason(e)}`));
-        return;
-      }
       case "reply":
         reply({ slug: s, seq: m.seq, text: m.text });
         return;
@@ -1860,7 +1851,6 @@ export const DoppelChat: Component<{
                   doppelMessageActions(m(), r().effects, {
                     project: src()?.project.name ?? row().slug,
                     duties: viewOf(row().slug)?.duties,
-                    userLines: viewOf(row().slug)?.userLines,
                   }),
                 );
                 const menu = () =>

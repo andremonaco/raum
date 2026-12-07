@@ -728,21 +728,6 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   prompts from after the merge count). Before each reflection raum reads
   the file on the default branch: a line that is gone again counts as
   taken out.
-- **A line you wrote down in two projects is asked about for all of
-  them.** When the same line was merged into the instruction files of two
-  projects, doppel asks once, in the project that merged it last, whether
-  to add it to your own instruction file of each agent you use in those
-  projects (Claude Code `~/.claude/CLAUDE.md`, Codex `~/.codex/AGENTS.md`
-  or the one in `CODEX_HOME`, OpenCode `~/.config/opencode/AGENTS.md`),
-  where your agents read it in every project. It asks about one such line
-  at a time. **Allow** writes it at once, inside a part marked
-  `<!-- raum: conventions -->` and `<!-- /raum -->`, and leaves everything
-  else in the file as it was. A file that is a link, is not plain text, or
-  whose raum part was changed so it cannot be told apart is left alone, and
-  the message that confirms the line says which. **Undo** in that
-  message's **⋯** menu takes the line out of exactly the files it went
-  into, where it is still as written; then doppel never asks about that
-  line again, and the same holds for **Not this one**.
 - **Once a week it says what it picked up**, in one message made by raum
   without a model: lessons that are new and not confirmed yet (with the
   days you typed what they rest on), confirmed, narrowed (with what they

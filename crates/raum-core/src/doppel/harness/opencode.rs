@@ -4,8 +4,6 @@
 //! files. OpenCode's built-in `plan` agent
 //! is not read-only — see [`crate::harness::opencode_agent`].
 
-use std::path::{Path, PathBuf};
-
 use serde_json::Value;
 
 use super::{
@@ -199,12 +197,6 @@ impl HeadlessHarness for OpenCode {
     /// `instructions` names come on top and are not counted.
     fn project_instruction_files(&self) -> &'static [&'static [&'static str]] {
         &[&["AGENTS.md"], &["CLAUDE.md"], &["CONTEXT.md"]]
-    }
-
-    /// `~/.config/opencode/AGENTS.md` (OpenCode falls back to
-    /// `~/.claude/CLAUDE.md` when it is missing).
-    fn user_instruction_file(&self, home: &Path) -> Option<PathBuf> {
-        Some(home.join(".config").join("opencode").join("AGENTS.md"))
     }
 }
 

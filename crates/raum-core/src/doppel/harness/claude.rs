@@ -1,7 +1,5 @@
 //! Claude Code: `claude -p`, prompt on stdin, streamed JSON events.
 
-use std::path::{Path, PathBuf};
-
 use serde_json::Value;
 
 use super::{
@@ -262,10 +260,6 @@ impl HeadlessHarness for ClaudeCode {
             &["CLAUDE.md", ".claude/CLAUDE.md"],
             &["AGENTS.md", ".claude/AGENTS.md"],
         ]
-    }
-
-    fn user_instruction_file(&self, home: &Path) -> Option<PathBuf> {
-        Some(home.join(".claude").join("CLAUDE.md"))
     }
 
     /// `@path` anywhere in a `CLAUDE.md` pulls that file in.

@@ -1208,24 +1208,6 @@ pub struct Convention {
     pub created_at_ms: u64,
     pub answered_at_ms: u64,
     pub merged_at_ms: u64,
-    /// Set on a line proposed for the developer's own instruction files
-    /// (plan 70 L9) instead of a project's: it was merged in two projects.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub developer: Option<DeveloperLine>,
-}
-
-/// A line for the developer's own instruction files (plan 70 L9).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DeveloperLine {
-    /// The projects whose instruction files have it, by name.
-    pub projects: Vec<String>,
-    /// The files it is proposed for: each in-use harness's own, absolute.
-    pub files: Vec<String>,
-    /// The files Allow wrote it into, so Undo takes it out of exactly
-    /// those.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub written: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

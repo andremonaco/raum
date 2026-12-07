@@ -33,7 +33,7 @@ mod claude;
 mod codex;
 mod opencode;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -195,9 +195,6 @@ pub trait HeadlessHarness: Sync {
     /// pick where a line the developer keeps typing is written down
     /// (`instructions::instruction_target`).
     fn project_instruction_files(&self) -> &'static [&'static [&'static str]];
-
-    /// The developer's own instruction file for this harness, under `home`.
-    fn user_instruction_file(&self, home: &Path) -> Option<PathBuf>;
 
     /// How a file this harness reads pulls in another one: this prefix
     /// directly before the other file's path (`@AGENTS.md`). `None` when it
@@ -1148,12 +1145,10 @@ mod tests {
         }
     }
 
-    /// Every harness says which project files it reads as instructions and
-    /// where the developer's own file is; none of them is a private local
-    /// file or a path outside the project.
+    /// Every harness says which project files it reads as instructions;
+    /// none of them is a private local file or a path outside the project.
     #[test]
     fn every_harness_names_its_instruction_files() {
-        let home = Path::new("/home/dev");
         for h in HARNESSES {
             let tiers = h.project_instruction_files();
             assert!(
@@ -1169,8 +1164,6 @@ mod tests {
                 assert!(!name.starts_with('/') && !name.contains(".."), "{name}");
                 assert!(!name.contains("local"), "{name}");
             }
-            let user = h.user_instruction_file(home).expect("a user file");
-            assert!(user.extension().is_some_and(|e| e == "md"), "{user:?}");
         }
         // Every harness in raum reads AGENTS.md somewhere, so a new file is
         // read by all of them.

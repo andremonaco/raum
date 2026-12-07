@@ -173,7 +173,7 @@ pub(super) fn prove_conventions(svc: &DoppelService, slug: &str, root: &Path, no
         .ledger(slug)
         .conventions
         .into_iter()
-        .filter(|c| c.state == ConventionState::Merged && c.developer.is_none())
+        .filter(|c| c.state == ConventionState::Merged)
         .collect();
     if merged.is_empty() {
         return;

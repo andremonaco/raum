@@ -286,14 +286,6 @@ impl HeadlessHarness for Codex {
     fn project_instruction_files(&self) -> &'static [&'static [&'static str]] {
         &[&["AGENTS.override.md"], &["AGENTS.md"]]
     }
-
-    /// `$CODEX_HOME/AGENTS.md` (`~/.codex` unless `CODEX_HOME` says
-    /// otherwise).
-    fn user_instruction_file(&self, home: &Path) -> Option<PathBuf> {
-        let codex_home =
-            std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from);
-        Some(codex_home.join("AGENTS.md"))
-    }
 }
 
 /// `projects={…}` marking the project root and every directory above it

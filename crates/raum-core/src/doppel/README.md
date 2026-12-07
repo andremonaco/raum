@@ -121,5 +121,4 @@ Each names the code that enforces it. Never loosen one without a test.
 - `runtime`: quits and gaps; hands back owed work.
 - `situation`: code-only inventory of where a project stands.
 - `understanding`: overview, check question, later notes.
-- `user_line`: a line in the user's own instruction files.
 - `watch`: model-free watch collectors.

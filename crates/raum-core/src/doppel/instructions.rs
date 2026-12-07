@@ -6,11 +6,6 @@
 //! [`HeadlessHarness::instruction_import`]); nothing here matches on a
 //! harness.
 //!
-//! A line the developer wrote down in two projects may go into their own
-//! instruction files (plan 70 L9): there only inside a block marked as
-//! raum's ([`insert_in_raum_block`], [`remove_from_raum_block`]), so it
-//! merges with what they wrote and can be taken out again.
-//!
 //! Pure apart from reading the candidate files: nothing here writes.
 
 use std::io::Read;
@@ -308,111 +303,6 @@ fn headings(lines: &[&str]) -> Vec<usize> {
         let level = line.chars().take_while(|&c| c == '#').count();
         if (1..=6).contains(&level) && line[level..].starts_with(' ') {
             out.push(i);
-        }
-    }
-    out
-}
-
-/// Where raum's lines start in a developer's own instruction file.
-pub const RAUM_BLOCK_START: &str = "<!-- raum: conventions -->";
-/// Where they end.
-pub const RAUM_BLOCK_END: &str = "<!-- /raum -->";
-
-/// A developer's own file whose raum block cannot be told apart: a marker
-/// without its pair, two blocks, or the end before the start. Nothing is
-/// written to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MalformedBlock;
-
-/// The lines of raum's block in `lines`: the start marker's line and the
-/// end marker's. `Ok(None)` without a block.
-fn raum_block(lines: &[&str]) -> Result<Option<(usize, usize)>, MalformedBlock> {
-    let starts: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].trim() == RAUM_BLOCK_START)
-        .collect();
-    let ends: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].trim() == RAUM_BLOCK_END)
-        .collect();
-    match (starts.as_slice(), ends.as_slice()) {
-        ([], []) => Ok(None),
-        ([start], [end]) if start < end => Ok(Some((*start, *end))),
-        _ => Err(MalformedBlock),
-    }
-}
-
-/// `existing` (a developer's own instruction file; empty when it does not
-/// exist) with `- {line}` as the last line of raum's block, the block
-/// added at the end when there is none. Everything else stays as it was.
-/// `Ok(None)` when the file already says it anywhere, or the line is
-/// empty.
-pub fn insert_in_raum_block(existing: &str, line: &str) -> Result<Option<String>, MalformedBlock> {
-    let line = one_line(line);
-    let lines: Vec<&str> = existing.lines().collect();
-    let block = raum_block(&lines)?;
-    if line.is_empty() || already_written(existing, &line) {
-        return Ok(None);
-    }
-    let item = format!("- {line}");
-    let mut text = if let Some((_, end)) = block {
-        let mut out: Vec<String> = lines[..end].iter().map(|l| (*l).to_string()).collect();
-        out.push(item);
-        out.extend(lines[end..].iter().map(|l| (*l).to_string()));
-        out.join("\n")
-    } else {
-        let mut text = existing.trim_end_matches('\n').to_string();
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(RAUM_BLOCK_START);
-        text.push('\n');
-        text.push_str(&item);
-        text.push('\n');
-        text.push_str(RAUM_BLOCK_END);
-        text
-    };
-    text.push('\n');
-    Ok(Some(text))
-}
-
-/// `existing` without the item `- {line}` in raum's block; the block goes
-/// too once it holds nothing, with the blank line [`insert_in_raum_block`]
-/// put before it. `None` when the block does not hold that exact item (it
-/// was edited by hand: left as it is).
-#[must_use]
-pub fn remove_from_raum_block(existing: &str, line: &str) -> Option<String> {
-    let item = format!("- {}", one_line(line));
-    let lines: Vec<&str> = existing.lines().collect();
-    let (start, end) = raum_block(&lines).ok()??;
-    let at = (start + 1..end).find(|&i| lines[i].trim_end() == item)?;
-    let mut out: Vec<&str> = lines.clone();
-    out.remove(at);
-    let end = end - 1;
-    if (start + 1..end).all(|i| out[i].trim().is_empty()) {
-        out.drain(start..=end);
-        if start > 0 && start == out.len() && out[start - 1].trim().is_empty() {
-            out.remove(start - 1);
-        }
-    }
-    if out.is_empty() {
-        return Some(String::new());
-    }
-    let mut text = out.join("\n");
-    if existing.ends_with('\n') {
-        text.push('\n');
-    }
-    Some(text)
-}
-
-/// The developer's own instruction file of every harness in `in_use`,
-/// once each, under `home`.
-#[must_use]
-pub fn user_files(home: &Path, in_use: &[&dyn HeadlessHarness]) -> Vec<std::path::PathBuf> {
-    let mut out: Vec<std::path::PathBuf> = Vec::new();
-    for h in in_use {
-        if let Some(path) = h.user_instruction_file(home)
-            && !out.contains(&path)
-        {
-            out.push(path);
         }
     }
     out

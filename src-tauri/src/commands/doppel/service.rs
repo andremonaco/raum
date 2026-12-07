@@ -2195,20 +2195,6 @@ impl DoppelService {
         if scheduled {
             super::learning::post_weekly(self, slug, now_ms());
         }
-        // A line merged in two projects is asked about for the developer's
-        // own files (plan 70 L9): code asks, only their click writes.
-        if scheduled
-            && self.ledger(slug).conventions.iter().any(|c| {
-                c.developer.is_none() && c.state == raum_core::doppel::ConventionState::Merged
-            })
-        {
-            let (svc, handle) = (self.clone(), app.clone());
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                super::user_line::on_beat(&svc, &handle, now_ms());
-            })
-            .await;
-        }
-
         emit_changed(app, slug);
         // Research the project's dependencies: a few per heartbeat, by what
         // the project has going (a supported release, a focus, a

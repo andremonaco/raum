@@ -369,8 +369,7 @@ pub(super) fn owed(ledger: &Ledger, started_ms: u64, busy: impl Fn(&str) -> bool
         .map(|i| Owed::Publish(PublishKind::Fix(i.id.clone())))
         .collect();
     for c in &ledger.conventions {
-        // A line for the developer's own files has no commit to publish.
-        if c.handed_over || c.pushed.is_some() || c.developer.is_some() {
+        if c.handed_over || c.pushed.is_some() {
             continue;
         }
         let live = matches!(c.state, ConventionState::Accepted | ConventionState::Opened);
