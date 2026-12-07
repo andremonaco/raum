@@ -1585,7 +1585,7 @@ impl provides:
   everything in the prompt), *scout* (web only,
   no file tools, empty directory) and *research* (investigations and the
   explorations you click Explore on: prose, the harness's own system prompt
-  kept),
+  kept, web tools only when you clicked),
 - **read-only enforcement** by the harness itself — an OS sandbox or a tool
   allow-list raum sets for the run, never only a sentence in the prompt —
   and no session left behind; where the harness can, the credential files
@@ -2040,7 +2040,13 @@ ledger that no longer parses is moved to the `quarantine` table.
   `danger-full-access`. Rerun them after a Codex update.
 - The price of a session it started is a list-price estimate, and only for models raum has a price for (see [usage](usage.md)).
 - doppel does not run while raum is closed. A CI run that failed and
-  recovered while raum was closed is not seen.
+  recovered while raum was closed is not seen. A small helper that would
+  keep following what comes due while raum is closed is planned, not
+  built.
+- doppel starts a fix itself, on its own or from your click, only with an
+  agent it can keep from pushing: today only Codex. With only Claude Code
+  or OpenCode installed, a fix is always a brief for you to start in your
+  own session.
 - Errors are read from Kubernetes, Fly, Application Insights and Log
   Analytics only. Sentry, Datadog, New Relic, Grafana, Prometheus,
   CloudWatch, OpenTelemetry collectors and uptime monitors come later.
