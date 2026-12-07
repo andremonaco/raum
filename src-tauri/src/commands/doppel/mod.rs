@@ -1461,7 +1461,8 @@ fn forget_knowledge(knowledge: &mut Knowledge, id: &str) -> bool {
     knowledge.forget_fact(id, Origin::DeveloperTyped).is_ok() || knowledge.drop_probe(id)
 }
 
-/// Drop something doppel concluded about the developer.
+/// Drop something doppel concluded about the developer (the × beside a
+/// lesson in the project's settings).
 #[tauri::command(async)]
 pub fn doppel_lesson_forget<R: Runtime>(
     app: AppHandle<R>,
@@ -1471,35 +1472,6 @@ pub fn doppel_lesson_forget<R: Runtime>(
 ) {
     forget_lesson(&svc, &project_slug, &id);
     notify(&app, &project_slug);
-}
-
-/// Keep lesson `id` (the weekly message's ⋯ menu): it is confirmed and
-/// holds whatever it rested on. Only ever called from a click.
-#[tauri::command(async)]
-pub fn doppel_lesson_keep<R: Runtime>(
-    app: AppHandle<R>,
-    svc: State<'_, DoppelService>,
-    project_slug: String,
-    id: String,
-) -> Result<(), String> {
-    let kept = learning::keep_lesson(&svc, &project_slug, &id);
-    notify(&app, &project_slug);
-    if kept {
-        Ok(())
-    } else {
-        Err("That lesson is gone.".to_string())
-    }
-}
-
-/// What lesson `id` rests on: the developer's own words and clicks,
-/// redacted ("Show what this is based on").
-#[tauri::command(async)]
-pub fn doppel_lesson_evidence(
-    svc: State<'_, DoppelService>,
-    project_slug: String,
-    id: String,
-) -> Vec<learning::CitedView> {
-    learning::lesson_evidence(&svc, &project_slug, &id)
 }
 
 /// Drop lesson `id`. The click is kept for learning.

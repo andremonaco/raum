@@ -633,7 +633,7 @@ fn forget_counts_as_deleted() {
     let ledger = svc.ledger(SLUG);
     assert!(ledger.lessons.is_empty());
     let counts = learning_counts(&svc, SLUG, &ledger);
-    assert_eq!((counts.deleted, counts.created, counts.kept), (1, 1, 0));
+    assert_eq!((counts.deleted, counts.created), (1, 1));
     // Forgetting what is gone counts nothing more.
     forget_lesson(&svc, SLUG, "l1");
     assert_eq!(learning_counts(&svc, SLUG, &svc.ledger(SLUG)).deleted, 1);
@@ -685,7 +685,7 @@ fn counts_are_made_without_a_model() {
     );
     assert!(weekly.text.ends_with(
         "So far here: 0 lines written down, 0 you said no to, 0 taken out again;\n0 lessons you \
-         kept, 0 you deleted; 0 of 0 changes you undid."
+         deleted; 0 of 0 changes you undid."
     ));
     assert_eq!(weekly.lesson_ids, vec![ledger.lessons[0].id.clone()]);
     // Not again within the week; after it, nothing changed means no message.
@@ -693,15 +693,50 @@ fn counts_are_made_without_a_model() {
     assert!(!post_weekly(&svc, SLUG, now + 8 * DAY));
     assert_eq!(svc.ledger(SLUG).last_weekly_ms, now + 8 * DAY);
     assert_eq!(svc.ledger(SLUG).first_weekly_ms, now);
-    // Keep from its menu, and what it rests on.
-    let id = ledger.lessons[0].id.clone();
-    assert!(keep_lesson(&svc, SLUG, &id));
-    assert!(!keep_lesson(&svc, SLUG, "gone"));
-    assert_eq!(learning_counts(&svc, SLUG, &svc.ledger(SLUG)).kept, 1);
-    assert!(clicks(&svc).contains(&("keep".to_string(), id.clone())));
-    let rests_on = lesson_evidence(&svc, SLUG, &id);
-    assert_eq!(rests_on.len(), 2);
-    assert_eq!(rests_on[0].text, "use bun, not npm");
+}
+
+#[test]
+fn an_answer_to_the_weekly_message_makes_the_reflection_due_at_once() {
+    let (_dir, svc) = service();
+    let now = now_ms();
+    svc.mutate(SLUG, |ledger, _| {
+        ledger.last_reflect_ms = now;
+        true
+    });
+    svc.post_message(
+        SLUG,
+        ThreadMessage {
+            at_ms: now + 1_000,
+            role: ThreadRole::Doppel,
+            text: "What I picked up this week:\n- New, not confirmed yet: Prefers squash merges"
+                .into(),
+            lesson_ids: vec!["l1".into()],
+            ..ThreadMessage::default()
+        },
+    );
+    let weekly = svc.thread(SLUG, 10).pop().unwrap();
+    // A message that answers something else is not a correction of a lesson.
+    svc.post_message(
+        SLUG,
+        ThreadMessage {
+            at_ms: now + 2_000,
+            role: ThreadRole::User,
+            text: "thanks".into(),
+            ..ThreadMessage::default()
+        },
+    );
+    assert!(!reflection_due(&svc, SLUG, now + 3_000));
+    svc.post_message(
+        SLUG,
+        ThreadMessage {
+            at_ms: now + 4_000,
+            role: ThreadRole::User,
+            text: "no, I don't prefer squash merges".into(),
+            reply_to: Some(weekly.seq),
+            ..ThreadMessage::default()
+        },
+    );
+    assert!(reflection_due(&svc, SLUG, now + 5_000));
 }
 
 // Proof of a line written down (L7).

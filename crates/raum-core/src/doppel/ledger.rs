@@ -3443,12 +3443,12 @@ mod tests {
         let mut l = Ledger::default();
         // Five things the developer did, a day after the last reflection.
         let now = 2 * DAY + 1;
-        assert!(reflection_due(&l, 5, false, now));
+        assert!(reflection_due(&l, 5, false, false, now));
         l.finish_reflection(false, now);
         assert_eq!(l.last_reflect_ms, 0, "not thought over");
-        assert!(!reflection_due(&l, 5, false, now + HOUR));
-        assert!(!reflection_due(&l, 5, true, now + RETRY_MS - 1));
-        assert!(reflection_due(&l, 5, false, now + RETRY_MS));
+        assert!(!reflection_due(&l, 5, false, false, now + HOUR));
+        assert!(!reflection_due(&l, 5, true, false, now + RETRY_MS - 1));
+        assert!(reflection_due(&l, 5, false, false, now + RETRY_MS));
     }
 
     #[test]
@@ -3461,10 +3461,28 @@ mod tests {
         assert_eq!(l.last_reflect_ms, now + RETRY_MS);
         assert_eq!(l.reflect_retry_at_ms, 0);
         // What it thought over is behind it: nothing new, not due again.
-        assert!(!reflection_due(&l, 0, false, now + RETRY_MS + 30 * DAY));
+        assert!(!reflection_due(
+            &l,
+            0,
+            false,
+            false,
+            now + RETRY_MS + 30 * DAY
+        ));
         // New things are, after the usual gap.
-        assert!(!reflection_due(&l, 5, false, now + RETRY_MS + 2 * HOUR));
-        assert!(reflection_due(&l, 5, false, now + RETRY_MS + DAY + 1));
+        assert!(!reflection_due(
+            &l,
+            5,
+            false,
+            false,
+            now + RETRY_MS + 2 * HOUR
+        ));
+        assert!(reflection_due(
+            &l,
+            5,
+            false,
+            false,
+            now + RETRY_MS + DAY + 1
+        ));
     }
 
     #[test]

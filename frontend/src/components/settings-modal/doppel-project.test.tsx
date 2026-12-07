@@ -274,7 +274,6 @@ describe("<DoppelProjectKnowledge> setup", () => {
             updatedAtMs: 1,
             state: "confirmed",
             evidence: ["E3"],
-            keptAtMs: 5,
           },
         ],
       }),

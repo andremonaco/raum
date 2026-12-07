@@ -175,19 +175,9 @@ export interface DoppelLesson {
   state?: "candidate" | "confirmed" | "contradicted" | "narrowed";
   /** What it rests on: `P<seq>`, `S<seq>`, `E<id>`. */
   evidence?: string[];
-  /** When the user clicked Keep; 0 or absent: never. */
-  keptAtMs?: number;
   /** Rests only on how reports were handled. */
   deliveryOnly?: boolean;
 }
-
-/** Keep a lesson (the weekly message's ⋯ menu). */
-export const keepDoppelLesson = (slug: string, id: string) =>
-  invoke("doppel_lesson_keep", { projectSlug: slug, id });
-
-/** What a lesson rests on, redacted. */
-export const doppelLessonEvidence = (slug: string, id: string) =>
-  invoke<DoppelCitedView[]>("doppel_lesson_evidence", { projectSlug: slug, id });
 
 /** How a lesson's kind is shown next to it. */
 export const DOPPEL_LESSON_KIND_LABEL: Record<DoppelLesson["kind"], string> = {
@@ -296,8 +286,6 @@ export interface DoppelMessage {
   dutyId?: string;
   /** A row that interrupts (plan 40). */
   urgent?: boolean;
-  /** The lessons a weekly message names, in its menu's order. */
-  lessonIds?: string[];
   /** The lines for the instruction file it names. */
   conventionIds?: string[];
 }
@@ -2140,9 +2128,6 @@ export type DoppelMessageActionId =
   | "send_again"
   | "already_done"
   | "not_needed"
-  | "keep_lesson"
-  | "forget_lesson"
-  | "show_evidence"
   | "undo_line"
   | DoppelDutyActionId;
 
@@ -2153,8 +2138,7 @@ export interface DoppelMessageAction {
   effect?: DoppelEffect;
   /** The duty the entry acts on. */
   duty?: DoppelDuty;
-  /** Which cleanup proposal an Open a cleanup PR starts; which of
-   *  `lessonIds` a Keep or Forget is for. */
+  /** Which cleanup proposal an Open a cleanup PR starts. */
   index?: number;
   /** The line in the developer's own files an Undo takes out. */
   userLine?: DoppelUserLine;
@@ -2196,7 +2180,6 @@ export function doppelMessageActions(
   ctx: {
     project: string;
     duties?: readonly DoppelDuty[];
-    lessons?: readonly DoppelLesson[];
     userLines?: readonly DoppelUserLine[];
   },
 ): DoppelMessageAction[] {
@@ -2218,19 +2201,6 @@ export function doppelMessageActions(
     const userLine = ctx.userLines?.find((l) => l.id === id);
     if (userLine)
       actions.push({ id: "undo_line", label: "Undo: take the line out again", userLine });
-  }
-  // The weekly message: Keep and Forget per lesson it names (that still is
-  // one), and what they rest on.
-  const lessonIds = m.lessonIds ?? [];
-  if (lessonIds.length > 0) {
-    const clip = (s: string) => (s.length > 40 ? `${s.slice(0, 39)}…` : s);
-    lessonIds.forEach((id, index) => {
-      const lesson = ctx.lessons?.find((l) => l.id === id);
-      if (!lesson) return;
-      actions.push({ id: "keep_lesson", label: `Keep: ${clip(lesson.text)}`, index });
-      actions.push({ id: "forget_lesson", label: `Forget: ${clip(lesson.text)}`, index });
-    });
-    actions.push({ id: "show_evidence", label: "Show what this is based on" });
   }
   const duty = doppelMessageDuty(m, ctx.duties);
   for (const how of duty?.actions ?? []) {

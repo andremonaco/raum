@@ -102,11 +102,7 @@ import {
   answerDoppelConvention,
   type DoppelTextApproval,
   answerDoppelTextApproval,
-  type DoppelCitedView,
-  keepDoppelLesson,
   undoDoppelUserLine,
-  forgetDoppelLesson,
-  doppelLessonEvidence,
   setDoppelPermission,
   loadDoppelFixPrompt,
   answerDoppelPublish,
@@ -1573,37 +1569,8 @@ export const DoppelChat: Component<{
   };
 
   // ── A message's ⋯ and a question's answers ───────────────────────────
-  /** What a weekly message's lessons rest on, open under it. */
-  const [basedOn, setBasedOn] = createSignal<{
-    slug: string;
-    seq: number;
-    rows: DoppelCitedView[] | null;
-  } | null>(null);
   const runAction = (s: string, m: DoppelMessage, action: DoppelMessageAction) => {
     switch (action.id) {
-      case "keep_lesson":
-      case "forget_lesson": {
-        const id = m.lessonIds?.[action.index ?? -1];
-        if (!id) return;
-        const keep = action.id === "keep_lesson";
-        doppelTry(
-          keep ? keepDoppelLesson(s, id) : forgetDoppelLesson(s, id),
-          keep ? "keep it" : "forget it",
-          setHint,
-        );
-        return;
-      }
-      case "show_evidence": {
-        const ids = m.lessonIds ?? [];
-        setBasedOn({ slug: s, seq: m.seq, rows: null });
-        void Promise.all(ids.map((id) => doppelLessonEvidence(s, id).catch(() => []))).then(
-          (lists) =>
-            setBasedOn((cur) =>
-              cur?.slug === s && cur.seq === m.seq ? { ...cur, rows: lists.flat() } : cur,
-            ),
-        );
-        return;
-      }
       case "undo_line": {
         const line = action.userLine;
         if (!line) return;
@@ -1893,7 +1860,6 @@ export const DoppelChat: Component<{
                   doppelMessageActions(m(), r().effects, {
                     project: src()?.project.name ?? row().slug,
                     duties: viewOf(row().slug)?.duties,
-                    lessons: viewOf(row().slug)?.lessons,
                     userLines: viewOf(row().slug)?.userLines,
                   }),
                 );
@@ -2038,45 +2004,6 @@ export const DoppelChat: Component<{
                         <span class="whitespace-pre-wrap break-words">
                           <Inline text={m().text} projects={projects()} />
                         </span>
-                        <Show
-                          when={(() => {
-                            const shown = basedOn();
-                            return shown?.slug === row().slug && shown.seq === m().seq
-                              ? shown
-                              : undefined;
-                          })()}
-                        >
-                          {(shown) => (
-                            <ul
-                              class="mt-1.5 space-y-1 text-[12px] text-muted-foreground"
-                              data-testid="doppel-based-on"
-                            >
-                              <Show when={shown().rows === null}>
-                                <li>Loading…</li>
-                              </Show>
-                              <For each={shown().rows ?? []}>
-                                {(c) => (
-                                  <li class="break-words">
-                                    {[
-                                      c.atMs > 0 ? doppelDay(c.atMs, now()) : null,
-                                      c.harness
-                                        ? kindDisplayLabel(c.harness)
-                                        : c.kind === "message"
-                                          ? "to doppel"
-                                          : c.kind === "click"
-                                            ? "your click"
-                                            : null,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(", ")}
-                                    {c.atMs > 0 || c.harness ? ": " : ""}
-                                    {c.text}
-                                  </li>
-                                )}
-                              </For>
-                            </ul>
-                          )}
-                        </Show>
                       </Bubble>
                       {examplesPopover()}
                     </div>

@@ -412,37 +412,63 @@ fn narrow_keeps_history() {
 }
 
 #[test]
-fn a_kept_lesson_cannot_be_dropped_by_reflection() {
+fn a_lesson_the_developer_says_is_wrong_is_dropped_or_rewritten() {
     let mut l = Ledger::default();
     run(
         &mut l,
         vec![
+            lesson("Prefers squash merges", "habit", &["P1", "P3"]),
             lesson("Run the tests first", "habit", &["P1", "P3"]),
             lesson("Acts on CI failures", "values", &["E5", "E6"]),
         ],
     );
-    let kept = only(&l, "Run the tests first").id;
-    let other = only(&l, "Acts on CI failures").id;
-    l.lessons
-        .iter_mut()
-        .find(|x| x.id == kept)
-        .unwrap()
-        .kept_at_ms = NOW;
+    let squash = only(&l, "Prefers squash merges").id;
+    let tests = only(&l, "Run the tests first").id;
+    let ci = only(&l, "Acts on CI failures").id;
+    // Their answer to the weekly message (S4): one lesson stops reaching
+    // runs, one is rewritten from it, one is dropped.
     let r = run(
         &mut l,
         vec![
-            op("unlesson", Some(&kept), "", "", &[]),
-            op("unlesson", Some(&other), "", "", &[]),
+            op("contradict", Some(&squash), "", "", &["S4"]),
+            op(
+                "narrow",
+                Some(&tests),
+                "Run the tests first, only in the API",
+                "",
+                &["S4"],
+            ),
+            op("unlesson", Some(&ci), "", "", &[]),
         ],
     );
-    assert_eq!(r.outcomes[0].result, Err(Refusal::Protected));
-    assert_eq!(r.dropped, std::slice::from_ref(&other));
-    assert!(l.lessons.iter().any(|x| x.id == kept));
-    assert!(l.lessons.iter().all(|x| x.id != other));
+    assert!(r.outcomes.iter().all(|o| o.result.is_ok()), "{r:?}");
+    assert!(!only(&l, "Prefers squash merges").reaches_runs());
+    assert_eq!(
+        only(&l, "Run the tests first, only in the API").state,
+        LessonState::Narrowed
+    );
+    assert_eq!(r.dropped, std::slice::from_ref(&ci));
+    assert!(l.lessons.iter().all(|x| x.id != ci));
 }
 
 #[test]
-fn may_reach_writing_run_only_for_typed_evidence_or_kept() {
+fn a_reply_to_the_weekly_message_makes_reflection_due_at_once() {
+    let l = Ledger {
+        last_reflect_ms: NOW,
+        ..Ledger::default()
+    };
+    assert!(!reflection_due(&l, 1, false, false, NOW + 60_000));
+    assert!(reflection_due(&l, 1, false, true, NOW + 60_000));
+    // Not before a failed reflection's retry time.
+    let retrying = Ledger {
+        reflect_retry_at_ms: NOW + HOUR_MS,
+        ..l
+    };
+    assert!(!reflection_due(&retrying, 1, false, true, NOW + 60_000));
+}
+
+#[test]
+fn may_reach_writing_run_only_for_typed_evidence() {
     let mut l = Ledger::default();
     run(
         &mut l,
@@ -465,13 +491,11 @@ fn may_reach_writing_run_only_for_typed_evidence_or_kept() {
         ..base.clone()
     };
     assert!(!model.may_reach_writing_run());
-    // The developer's Keep makes it theirs.
-    let kept = Lesson {
+    let unknown = Lesson {
         origin: Origin::Unknown,
-        kept_at_ms: NOW,
         ..base
     };
-    assert!(kept.may_reach_writing_run());
+    assert!(!unknown.may_reach_writing_run());
 }
 
 #[test]
@@ -541,13 +565,13 @@ fn reflection_due_on_typed_prompts_without_any_card_verdict() {
     };
     assert!(l.memory.iter().all(|m| m.response == Response::None));
     // Five things they did, and a day: due.
-    assert!(!reflection_due(&l, 5, false, NOW + DAY_MS));
-    assert!(reflection_due(&l, 5, false, NOW + DAY_MS + 1));
+    assert!(!reflection_due(&l, 5, false, false, NOW + DAY_MS));
+    assert!(reflection_due(&l, 5, false, false, NOW + DAY_MS + 1));
     // Fewer: only after a week.
-    assert!(!reflection_due(&l, 4, false, NOW + 3 * DAY_MS));
-    assert!(reflection_due(&l, 1, false, NOW + 7 * DAY_MS + 1));
+    assert!(!reflection_due(&l, 4, false, false, NOW + 3 * DAY_MS));
+    assert!(reflection_due(&l, 1, false, false, NOW + 7 * DAY_MS + 1));
     // Nothing at all: never.
-    assert!(!reflection_due(&l, 0, false, NOW + 90 * DAY_MS));
+    assert!(!reflection_due(&l, 0, false, false, NOW + 90 * DAY_MS));
 }
 
 #[test]
@@ -556,8 +580,8 @@ fn a_correction_in_the_chat_makes_reflection_due_within_the_hour() {
         last_reflect_ms: NOW,
         ..Ledger::default()
     };
-    assert!(!reflection_due(&l, 1, true, NOW + 59 * 60 * 1000));
-    assert!(reflection_due(&l, 1, true, NOW + HOUR_MS));
+    assert!(!reflection_due(&l, 1, true, false, NOW + 59 * 60 * 1000));
+    assert!(reflection_due(&l, 1, true, false, NOW + HOUR_MS));
 }
 
 #[test]
@@ -567,8 +591,8 @@ fn reflection_due_respects_the_retry_stamp() {
         reflect_retry_at_ms: NOW + 2 * DAY_MS,
         ..Ledger::default()
     };
-    assert!(!reflection_due(&l, 50, true, NOW + DAY_MS + 1));
-    assert!(reflection_due(&l, 50, true, NOW + 2 * DAY_MS));
+    assert!(!reflection_due(&l, 50, true, false, NOW + DAY_MS + 1));
+    assert!(reflection_due(&l, 50, true, false, NOW + 2 * DAY_MS));
 }
 
 #[test]
@@ -725,6 +749,8 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
         "# Standing instructions they gave you (never restate one as a lesson)\n- Answer in German\n"
     ));
     assert!(!p.contains("Dependabot"), "{p}");
+    // An answer corrects a lesson in the same run.
+    assert!(p.contains("their answer outranks every count"), "{p}");
     assert!(p.ends_with("At\nmost one op per lesson.\n"), "{p}");
 }
 
@@ -1257,7 +1283,6 @@ fn the_message_lists_new_confirmed_narrowed_dropped() {
         added: 1,
         declined: 2,
         reverted: 0,
-        kept: 3,
         deleted: 4,
         undone: 1,
         receipts: 9,
@@ -1272,7 +1297,7 @@ fn the_message_lists_new_confirmed_narrowed_dropped() {
          - Narrowed: Wants tests for backend changes (was: Wants tests for every change)\n\
          - Dropped: Ignores frontend refactors; you said otherwise on day10\n\
          So far here: 1 lines written down, 2 you said no to, 0 taken out again;\n\
-         3 lessons you kept, 4 you deleted; 1 of 9 changes you undid."
+         4 lessons you deleted; 1 of 9 changes you undid."
     );
     assert_eq!(entry.lesson_ids, vec!["new", "conf", "narrow", "drop"]);
     assert!(entry.convention_ids.is_empty());
@@ -1343,38 +1368,6 @@ fn a_lesson_tested_this_week_is_said_with_its_counts() {
     );
     assert_eq!(entry.lesson_ids, vec!["tests"]);
     assert!(!entry.text.contains("docs"));
-}
-
-#[test]
-fn keep_confirms_and_marks_kept() {
-    let mut l = Ledger::default();
-    let r = run(
-        &mut l,
-        vec![lesson(
-            "Prefers small pull requests",
-            "habit",
-            &["P1", "P3"],
-        )],
-    );
-    let id = r.changed[0].0.clone();
-    assert_eq!(
-        only(&l, "Prefers small pull requests").state,
-        LessonState::Candidate
-    );
-    assert!(keep_lesson(&mut l, &id, NOW + 20 * DAY_MS));
-    let kept = only(&l, "Prefers small pull requests");
-    assert_eq!(kept.state, LessonState::Confirmed);
-    assert_eq!(kept.kept_at_ms, NOW + 20 * DAY_MS);
-    assert!(kept.may_reach_writing_run());
-    assert_eq!(kept.history.last().unwrap().state, LessonState::Confirmed);
-    assert!(!keep_lesson(&mut l, "nope", NOW));
-    // Counted as kept; nothing about it was a model's.
-    let c = counts(&l, 2, (5, 1));
-    assert_eq!((c.kept, c.deleted, c.created), (1, 2, 3));
-    assert_eq!((c.receipts, c.undone), (5, 1));
-    // Kept this week is the developer's own act, not "confirmed".
-    let entry = weekly(&l, NOW + 15 * DAY_MS, &c);
-    assert!(entry.is_none_or(|e| !e.text.contains("Confirmed:")));
 }
 
 // Proof (L7).

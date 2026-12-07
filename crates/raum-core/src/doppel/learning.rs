@@ -498,8 +498,8 @@ fn narrow(
     Ok(lesson.id.clone())
 }
 
-/// `unlesson`: drop one nothing supports any more; never one the developer
-/// kept.
+/// `unlesson`: drop one nothing supports any more, or one the developer
+/// said is wrong.
 fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
     let id = id.ok_or(Refusal::Invalid)?;
     let lesson = ledger
@@ -507,9 +507,6 @@ fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
         .iter()
         .find(|l| l.id == id)
         .ok_or(Refusal::NotFound)?;
-    if lesson.kept_at_ms > 0 {
-        return Err(Refusal::Protected);
-    }
     let id = lesson.id.clone();
     ledger.lessons.retain(|l| l.id != id);
     Ok(id)
@@ -899,8 +896,6 @@ pub struct LearningCounts {
     pub added: u32,
     pub declined: u32,
     pub reverted: u32,
-    /// Lessons the developer kept.
-    pub kept: u32,
     /// Lessons the developer deleted (their Forget clicks).
     pub deleted: u32,
     /// Lessons held now and deleted.
@@ -930,8 +925,6 @@ pub fn counts(ledger: &Ledger, deleted: u32, receipts: (u32, u32)) -> LearningCo
         added: lines(ConventionState::Merged),
         declined: lines(ConventionState::Declined),
         reverted: lines(ConventionState::Reverted),
-        kept: u32::try_from(ledger.lessons.iter().filter(|l| l.kept_at_ms > 0).count())
-            .unwrap_or(u32::MAX),
         deleted,
         created: held.saturating_add(deleted),
         undone: receipts.1,
@@ -1008,8 +1001,7 @@ pub fn weekly_entry(
                 name(&l.id);
             }
             LessonState::Confirmed
-                if l.kept_at_ms < since_ms
-                    && this_week.iter().any(|c| c.state == LessonState::Confirmed)
+                if this_week.iter().any(|c| c.state == LessonState::Confirmed)
                     && l.history
                         .iter()
                         .filter(|c| c.at_ms < since_ms)
@@ -1116,11 +1108,10 @@ pub fn weekly_entry(
     let _ = write!(
         out,
         "So far here: {} lines written down, {} you said no to, {} taken out again;\n{} lessons \
-         you kept, {} you deleted; {} of {} changes you undid.",
+         you deleted; {} of {} changes you undid.",
         counts.added,
         counts.declined,
         counts.reverted,
-        counts.kept,
         counts.deleted,
         counts.undone,
         counts.receipts
@@ -1130,25 +1121,6 @@ pub fn weekly_entry(
         lesson_ids,
         convention_ids,
     })
-}
-
-/// The developer's Keep on lesson `id`: confirmed and kept, so it holds
-/// whatever it rested on. `false` when there is no such lesson.
-pub fn keep_lesson(ledger: &mut Ledger, id: &str, now_ms: u64) -> bool {
-    let Some(lesson) = ledger.lessons.iter_mut().find(|l| l.id == id) else {
-        return false;
-    };
-    lesson.kept_at_ms = now_ms;
-    lesson.state = LessonState::Confirmed;
-    lesson.updated_at_ms = now_ms;
-    let change = LessonChange {
-        at_ms: now_ms,
-        state: LessonState::Confirmed,
-        text: lesson.text.clone(),
-        evidence: Vec::new(),
-    };
-    remember(lesson, change);
-    true
 }
 
 /// The developer's messages to doppel as a reflection sees them, the
@@ -1179,20 +1151,24 @@ pub fn said_lines(
 /// Whether doppel should think over what the developer did:
 /// `developer_since` counts their typed prompts, messages to doppel and
 /// clicks since the last reflection, `corrected` whether one of their
-/// messages corrected doppel. Never before a failed reflection's retry
+/// messages corrected doppel, `answered_lessons` whether one answers a
+/// message that names lessons (the weekly one): that is how they correct a
+/// lesson, so it is due at once. Never before a failed reflection's retry
 /// time.
 #[must_use]
 pub fn reflection_due(
     ledger: &Ledger,
     developer_since: usize,
     corrected: bool,
+    answered_lessons: bool,
     now_ms: u64,
 ) -> bool {
     if now_ms < ledger.reflect_retry_at_ms {
         return false;
     }
     let since = now_ms.saturating_sub(ledger.last_reflect_ms);
-    (corrected && since >= REFLECT_AFTER_CORRECTION_MS)
+    answered_lessons
+        || (corrected && since >= REFLECT_AFTER_CORRECTION_MS)
         || (developer_since >= REFLECT_MIN_ROWS && since > REFLECT_GAP_MS)
         || (developer_since > 0 && since > REFLECT_MAX_GAP_MS)
 }

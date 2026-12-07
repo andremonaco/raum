@@ -608,8 +608,9 @@ pub struct ThreadMessage {
     /// on doppel's rows, events and messages from before it was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingest: Option<IngestState>,
-    /// The lessons a weekly message names, in the order its menu offers
-    /// Keep and Forget for them.
+    /// The lessons a weekly message names. A reply to that message makes
+    /// the reflection run at once (`learning::reflection_due`), so the
+    /// developer corrects a lesson by answering.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lesson_ids: Vec<String>,
     /// The lines for the instruction file it names.
@@ -1030,7 +1031,7 @@ pub struct Lesson {
     pub state: LessonState,
     /// Who it rests on: the developer's typed words, or their clicks. A
     /// lesson from before origins were recorded is `Unknown` and reaches
-    /// no run until the developer keeps it.
+    /// no run.
     pub origin: Origin,
     /// What it rests on.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1042,8 +1043,6 @@ pub struct Lesson {
     /// from, kept so a later confirmation can count them without the rows.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
-    /// When the developer clicked Keep; 0 = never.
-    pub kept_at_ms: u64,
     /// Rests only on how reports were handled (`values` / `avoids`): it may
     /// change what doppel interrupts them for, never what work is done.
     pub delivery_only: bool,
@@ -1078,19 +1077,17 @@ impl LessonCredit {
 
 impl Lesson {
     /// May be shown to a run at all: not contradicted, and resting on the
-    /// developer (an unknown or outside origin only once they kept it).
+    /// developer.
     #[must_use]
     pub fn reaches_runs(&self) -> bool {
-        self.state != LessonState::Contradicted && (self.kept_at_ms > 0 || self.origin.vouched())
+        self.state != LessonState::Contradicted && self.origin.vouched()
     }
 
     /// May go into a run that writes code: a `habit` whose evidence is the
-    /// developer's own typed words, or one the developer kept.
+    /// developer's own typed words.
     #[must_use]
     pub fn may_reach_writing_run(&self) -> bool {
-        self.reaches_runs()
-            && self.kind == "habit"
-            && (self.origin == Origin::DeveloperTyped || self.kept_at_ms > 0)
+        self.reaches_runs() && self.kind == "habit" && self.origin == Origin::DeveloperTyped
     }
 }
 

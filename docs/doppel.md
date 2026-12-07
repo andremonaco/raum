@@ -682,7 +682,8 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   with no tools reads only that, each thing with an id, and keeps its
   lessons current ("acts on backend reliability; ignores frontend
   refactors"): a day after the last one once you did five things, soon
-  after you corrected doppel, and after a week if you did anything at all.
+  after you corrected doppel, at once when you answered its weekly
+  message, and after a week if you did anything at all.
   A lesson names the things behind it, and code keeps it only when each of
   them was shown to that run; until three of them agree, in at least two
   sessions, it is not confirmed yet. Lessons about how you want work done
@@ -691,9 +692,12 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   (looks, research scouts, ideas, investigations), confirmed ones first,
   grouped by where they come from, with the ones not confirmed yet marked
   as such. A session that fixes something gets only the lessons about how
-  you want work done that come from what you typed, or that you kept. You
-  see them under *What it has learned about you*, where each can be
-  forgotten; a reflection says nothing in the chat. A lesson switches nothing off; it shifts what doppel
+  you want work done that come from what you typed. You see them under
+  *What it has learned about you*, where each can be forgotten with its
+  **×**; a reflection says nothing in the chat. To correct a lesson, say
+  so in your own words, best as an answer to the weekly message: doppel
+  thinks it over at once, and what you say outranks everything the lesson
+  rested on, so it drops the lesson or rewrites it. A lesson switches nothing off; it shifts what doppel
   looks for. If you tell doppel to stop watching your sessions, it also
   stops learning from what you type. A reflection that fails is tried
   again a few hours later.
@@ -757,10 +761,9 @@ Closed items stay in the conversation as a quiet line for two days and can be re
   that week ("I ran 3 looks again without it, and 1 decided
   differently"). The message ends with what it
   has counted here so far: lines written down, declined and taken out
-  again, lessons you kept and deleted, and how many changes from the chat
-  you undid. Its **⋯** menu has **Keep** and **Forget** for each lesson it
-  names and **Show what this is based on**. Keep confirms a lesson
-  whatever it rests on. There is no message in a week where nothing
+  again, lessons you deleted, and how many changes from the chat you
+  undid. It has no buttons and its **⋯** menu only **Reply**: answer it
+  to correct what it says. There is no message in a week where nothing
   changed. The project's settings list the lessons under *What it has
   learned about you*, each with **forget** and nothing more: how a lesson
   stands and the counts are said in this message only.
@@ -787,8 +790,9 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 
 - "look into why the deploy workflow keeps failing" → it adds a card and
   asks whether to start an investigation now.
-- "stop flagging Dependabot PRs" → it asks once whether to keep that as a
-  **standing instruction**.
+- "stop flagging Dependabot PRs" → it keeps that as a **standing
+  instruction** at once and says so; **Undo** in that line's **⋯** menu
+  takes it back.
 
 ## Getting to know a project
 

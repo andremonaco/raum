@@ -475,10 +475,9 @@ lessons one at a time, each citing the ids it rests on. Proposing nothing is a c
             LessonState::Narrowed => "narrowed",
             LessonState::Contradicted => "contradicted",
         };
-        let kept = if lesson.kept_at_ms > 0 { ", kept" } else { "" };
         let _ = write!(
             p,
-            "- L{} [{}, {scope}, {state}{kept}] {}",
+            "- L{} [{}, {scope}, {state}] {}",
             lesson.id,
             one_line(&lesson.kind, 20),
             one_line(&redact_text(&lesson.text), REFLECT_TEXT_CHARS)
@@ -621,7 +620,8 @@ change what you or their agents do. `kind`: `habit` (how they want work done), `
 anywhere) or `project` (true here). `evidence`: at least two ids from different days or\n  \
 sessions.\n\
 - `confirm`: a lesson you hold is supported again. `id`, `evidence` (the new ids).\n\
-- `contradict`: something the developer did goes against a lesson you hold. `id`, `evidence`.\n\
+- `contradict`: something the developer did or said goes against a lesson you hold. `id`,\n  \
+`evidence`.\n\
 - `narrow`: a lesson you hold is only true in part. `id`, `note` (the narrower sentence),\n  \
 `evidence`.\n\
 - `unlesson`: drop a lesson nothing supports any more. `id`.\n",
@@ -637,7 +637,9 @@ line (C…). `evidence`: the new ids.\n",
         );
     }
     p.push_str(
-        "\nRules: cite only ids shown above. A `habit` needs the developer's own typed words behind it;\n\
+        "\nWhen the developer tells you a lesson is wrong, in any words, `contradict` it or `narrow` it in\n\
+this run, citing what they said: their answer outranks every count.\n\
+\nRules: cite only ids shown above. A `habit` needs the developer's own typed words behind it;\n\
 how they handled reports can only tell you what deserves interrupting them, not what work is\n\
 worth doing. Silence is not agreement. Never restate a standing instruction as a lesson. At\n\
 most one op per lesson.\n",
@@ -3575,12 +3577,8 @@ unnecessary, stop and say so instead of forcing it."
                     Origin::DeveloperTyped,
                     5,
                 ),
-                // Nobody can vouch for it and it was never kept.
+                // Nobody can vouch for it.
                 taught("u1", "habit", LessonState::Confirmed, Origin::Unknown, 6),
-                Lesson {
-                    kept_at_ms: 5,
-                    ..taught("u2", "habit", LessonState::Narrowed, Origin::Unknown, 2)
-                },
             ],
             ..Ledger::default()
         };
@@ -3590,7 +3588,6 @@ unnecessary, stop and say so instead of forcing it."
             "\n# What you have learned about this developer\n\
              How they want work done (from their own words):\n\
              - [Lh1] Lesson h1\n\
-             - [Lu2] Lesson u2\n\
              What deserves interrupting them (from how they handled your reports; this is about \
              how you\ntell them, not about what work is worth doing):\n\
              - [Lv1] Lesson v1\n\
@@ -3650,7 +3647,7 @@ unnecessary, stop and say so instead of forcing it."
     }
 
     #[test]
-    fn the_fix_brief_carries_only_typed_or_kept_habits() {
+    fn the_fix_brief_carries_only_typed_habits() {
         let item = DoppelItem {
             id: "aa0001".into(),
             title: "Key the cache by tenant".into(),
@@ -3694,19 +3691,16 @@ unnecessary, stop and say so instead of forcing it."
                     Origin::DeveloperTyped,
                     5,
                 ),
-                Lesson {
-                    kept_at_ms: 9,
-                    ..taught("k1", "habit", LessonState::Confirmed, Origin::Unknown, 1)
-                },
+                taught("k1", "habit", LessonState::Confirmed, Origin::Unknown, 1),
             ],
             ..Ledger::default()
         };
         let p = build_fix_prompt(&item, &ledger);
         let section = "\nHow this developer wants work done here (from their own words; follow \
-                       these unless the task\nsays otherwise):\n- [Lh1] Lesson h1\n- [Lk1] Lesson \
-                       k1\n- [Lh2] Lesson h2\n";
+                       these unless the task\nsays otherwise):\n- [Lh1] Lesson h1\n- [Lh2] Lesson \
+                       h2\n";
         assert!(p.contains(section), "{p}");
-        for hidden in ["Lesson v1", "Lesson h3", "Lesson x1"] {
+        for hidden in ["Lesson v1", "Lesson h3", "Lesson x1", "Lesson k1"] {
             assert!(!p.contains(hidden), "{hidden}");
         }
         // Before how every brief ends.

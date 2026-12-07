@@ -253,38 +253,6 @@ pub(super) fn post_weekly(svc: &DoppelService, slug: &str, now: u64) -> bool {
     true
 }
 
-/// The developer's Keep on lesson `id` (the weekly message's menu): it is
-/// confirmed and kept, and the click is learned from. `false` when there is
-/// no such lesson.
-pub(super) fn keep_lesson(svc: &DoppelService, slug: &str, id: &str) -> bool {
-    let mut text = None;
-    svc.mutate(slug, |ledger, now| {
-        text = ledger
-            .lessons
-            .iter()
-            .find(|l| l.id == id)
-            .map(|l| l.text.clone());
-        learning::keep_lesson(ledger, id, now)
-    });
-    match text {
-        Some(text) => {
-            clicked(svc, slug, id, &text, "keep");
-            true
-        }
-        None => false,
-    }
-}
-
-/// What lesson `id` rests on, for "Show what this is based on".
-pub(super) fn lesson_evidence(svc: &DoppelService, slug: &str, id: &str) -> Vec<CitedView> {
-    svc.ledger(slug)
-        .lessons
-        .iter()
-        .find(|l| l.id == id)
-        .map(|l| cited_views(svc.store(), slug, &l.evidence))
-        .unwrap_or_default()
-}
-
 /// The developer's answer to the proposed line `id`, from its question's
 /// Allow or Not this one (never from a model): kept as a click, and the
 /// sentence the chat shows.
@@ -482,8 +450,9 @@ pub(super) fn target_for(
 }
 
 /// Whether a reflection on `slug` is due (`learning::reflection_due`):
-/// counted from what the developer did since the last one, and whether
-/// they corrected doppel in that time.
+/// counted from what the developer did since the last one, whether they
+/// corrected doppel in that time, and whether one of their messages
+/// answers a message that names lessons.
 pub(super) fn reflection_due(svc: &DoppelService, slug: &str, now: u64) -> bool {
     let ledger = svc.ledger(slug);
     if now < ledger.reflect_retry_at_ms {
@@ -491,10 +460,14 @@ pub(super) fn reflection_due(svc: &DoppelService, slug: &str, now: u64) -> bool 
     }
     let since = ledger.last_reflect_ms;
     let store = svc.store();
+    let said = store.read_by_role(slug, ThreadRole::User, since, DUE_COUNTED);
+    let answered_lessons = said.iter().filter_map(|m| m.reply_to).any(|seq| {
+        store
+            .thread_message(slug, seq)
+            .is_some_and(|m| !m.lesson_ids.is_empty())
+    });
     let did = store.typed_prompts_since(slug, since, DUE_COUNTED).len()
-        + store
-            .read_by_role(slug, ThreadRole::User, since, DUE_COUNTED)
-            .len()
+        + said.len()
         + store
             .episodes_since(slug, since, &[EpisodeKind::Click], DUE_COUNTED)
             .iter()
@@ -504,7 +477,7 @@ pub(super) fn reflection_due(svc: &DoppelService, slug: &str, now: u64) -> bool 
         .verdicts_since(slug, since)
         .iter()
         .any(|v| v.verdict == VerdictKind::Corrected);
-    learning::reflection_due(&ledger, did, corrected, now)
+    learning::reflection_due(&ledger, did, corrected, answered_lessons, now)
 }
 
 /// The reflection's run: a digest, so no tools and nothing to read, in its
