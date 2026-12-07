@@ -94,7 +94,8 @@ anything else, tell doppel in the chat.
 When nothing new has happened, doppel picks one thing by fixed rules, in this
 order: work it accepted that is due, a commitment about to be missed, someone
 waiting (a pull request for your review, a red build, a security alert), then
-what you are working toward, then upkeep. Between projects, the one that waited
+what you are working toward, then upkeep. Inside each, what is due soonest goes
+first, then what has waited longest. Between projects, the one that waited
 longest goes first. The look is told "this run: … because …", and a card it
 adds keeps the reason. With nothing to go on, it does nothing. A guess leads
 only to cheap read-only looks: a look picked for a guess never starts an

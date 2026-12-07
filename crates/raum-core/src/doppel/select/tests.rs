@@ -344,8 +344,8 @@ fn rank_table() {
     c.want = vec![w("deployments:production#d1", Rung::Demand)];
     rows.push(c);
 
-    // demand_duty_before_demand_look
-    let mut c = Case::new("demand_duty_before_demand_look");
+    // demand_oldest_first_duty_or_look
+    let mut c = Case::new("demand_oldest_first_duty_or_look");
     c.duties = vec![cand("r1", Rung::Demand, WorkKind::Respond, None, n)];
     c.signals = vec![sig(
         "security_alerts:7",
@@ -354,13 +354,13 @@ fn rank_table() {
         "s1",
     )];
     c.want = vec![
-        w("duty:r1", Rung::Demand),
         w("security_alerts:7#s1", Rung::Demand),
+        w("duty:r1", Rung::Demand),
     ];
     rows.push(c);
 
-    // demand_by_severity_then_age_then_key
-    let mut c = Case::new("demand_by_severity_then_age_then_key");
+    // demand_by_age_then_subject
+    let mut c = Case::new("demand_by_age_then_subject");
     c.signals = vec![
         sig("issues:open", SignalKind::IssuesOpen, n - 30 * DAY_MS, "i1"),
         sig(
@@ -380,12 +380,12 @@ fn rank_table() {
         sig("security_alerts:8", SignalKind::SecurityAlert, n - h, "s8"),
     ];
     c.want = vec![
+        w("issues:open#i1", Rung::Demand),
+        w("pull_requests:review:41#r1", Rung::Demand),
+        w("ci:test.yml#c1", Rung::Demand),
+        w("pull_requests:review:42#r2", Rung::Demand),
         w("security_alerts:8#s8", Rung::Demand),
         w("security_alerts:9#s9", Rung::Demand),
-        w("ci:test.yml#c1", Rung::Demand),
-        w("pull_requests:review:41#r1", Rung::Demand),
-        w("pull_requests:review:42#r2", Rung::Demand),
-        w("issues:open#i1", Rung::Demand),
     ];
     rows.push(c);
 
@@ -419,12 +419,12 @@ fn rank_table() {
     c.want = vec![w("issues:open#new", Rung::Demand)];
     rows.push(c);
 
-    // evolve_duty_before_focus_look
-    let mut c = Case::new("evolve_duty_before_focus_look");
+    // focus_rung_oldest_first: the focus said yesterday, the duty opened now
+    let mut c = Case::new("focus_rung_oldest_first");
     with_owner_focus(&mut c.situation, "Ship the importer", n - DAY_MS);
     let focus_subject = format!("focus:{}", c.situation.focus.as_ref().unwrap().id);
     c.duties = vec![cand("ev", Rung::Focus, WorkKind::Evolve, None, n)];
-    c.want = vec![w("duty:ev", Rung::Focus), w(&focus_subject, Rung::Focus)];
+    c.want = vec![w(&focus_subject, Rung::Focus), w("duty:ev", Rung::Focus)];
     rows.push(c);
 
     // owner_focus_respects_gap
@@ -563,17 +563,18 @@ fn reasons_are_dated_and_made_by_code() {
                 WorkKind::Respond,
                 at("2026-12-05T08:00:00Z"),
             ),
-            (
-                "the latest deployment to `production` has failed since 3 Dec; `production` was deployed on 1 Dec",
-                "the latest deployment to `production` has failed since 3 Dec; `production` was deployed on 1 Dec",
-                WorkKind::Operate,
-                at("2026-12-03T10:00:00Z"),
-            ),
+            // Both at risk: the older first.
             (
                 "a security alert has been open since 1 Dec; people rely on v2.1.0 (you said so on 2 Dec)",
                 "a security alert has been open since 1 Dec; people rely on v2.1.0 (the developer said so on 2 Dec)",
                 WorkKind::Maintain,
                 at("2026-12-01T10:00:00Z"),
+            ),
+            (
+                "the latest deployment to `production` has failed since 3 Dec; `production` was deployed on 1 Dec",
+                "the latest deployment to `production` has failed since 3 Dec; `production` was deployed on 1 Dec",
+                WorkKind::Operate,
+                at("2026-12-03T10:00:00Z"),
             ),
             (
                 "pull request #41, opened on 2 Dec, waits for your review",
