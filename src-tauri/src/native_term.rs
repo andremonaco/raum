@@ -1320,8 +1320,7 @@ async fn run_seed(
     let has_bridge = state
         .terminals
         .lock()
-        .ok()
-        .is_some_and(|reg| reg.get_bridge(session_id).is_some());
+        .is_ok_and(|reg| reg.get_bridge(session_id).is_some());
     if has_bridge {
         // A reattach in flight holds the session's resize lock until it is
         // done, so this also waits for it.
@@ -1588,8 +1587,7 @@ async fn run_replay(app: &AppHandle, session_id: &str) {
         .state::<AppHandleState>()
         .terminals
         .lock()
-        .ok()
-        .is_some_and(|reg| reg.get_bridge(session_id).is_some());
+        .is_ok_and(|reg| reg.get_bridge(session_id).is_some());
     let holding = route.gate().is_holding();
     match replay_step(live, holding, seed_pending(session_id)) {
         ReplayStep::Nothing => {}
