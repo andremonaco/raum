@@ -1053,19 +1053,6 @@ pub fn weekly_entry(
             _ => {}
         }
     }
-    // What this week's shadow run found (plan 70 L8), counted by code.
-    for l in &ledger.lessons {
-        if l.credit.checked == 0 || l.credit.last_ms < since_ms {
-            continue;
-        }
-        lines.push(format!(
-            "- Tested: {}. I ran {} looks again without it, and {} decided differently.",
-            text(&l.text).trim_end_matches('.'),
-            l.credit.checked,
-            l.credit.differed
-        ));
-        name(&l.id);
-    }
     let mut convention_ids = Vec::new();
     let mut added_this_week = false;
     for c in &ledger.conventions {
@@ -1246,7 +1233,6 @@ fn about_card(ledger: &Ledger, id: &str) -> Episode {
 }
 
 pub mod developer;
-pub mod shadow;
 
 #[cfg(test)]
 mod tests;

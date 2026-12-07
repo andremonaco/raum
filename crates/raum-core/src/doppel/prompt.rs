@@ -274,10 +274,8 @@ how you\ntell them, not about what work is worth doing):\n",
     out
 }
 
-/// The lessons [`lessons_section`] shows, in its order: the ones a shadow
-/// run credits (`learning::shadow`).
-#[must_use]
-pub fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
+/// The lessons [`lessons_section`] shows, in its order.
+fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
     let mut shown: Vec<&Lesson> = ledger.lessons.iter().filter(|l| l.reaches_runs()).collect();
     shown.sort_by_key(|l| {
         (
@@ -291,12 +289,12 @@ pub fn shown_lessons(ledger: &Ledger) -> Vec<&Lesson> {
 
 /// What a look is shown in place of [`lessons_section`] when it has learned
 /// nothing yet.
-pub const NO_LESSONS_SECTION: &str = "\n# What you have learned about this developer\n(none yet)\n";
+const NO_LESSONS_SECTION: &str = "\n# What you have learned about this developer\n(none yet)\n";
 
 /// What the developer wants of work in this project, for a fix brief only:
 /// the `habit` lessons that may reach a run that writes code
-/// ([`Lesson::may_reach_writing_run`]: their own typed words, or kept), at
-/// most [`LESSONS_SHOWN`]. Empty when there are none.
+/// ([`Lesson::may_reach_writing_run`]: their own typed words), at most
+/// [`LESSONS_SHOWN`]. Empty when there are none.
 pub fn writing_lessons_section(ledger: &Ledger) -> String {
     let mut habits: Vec<&Lesson> = ledger
         .lessons
