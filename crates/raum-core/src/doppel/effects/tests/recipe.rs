@@ -125,7 +125,7 @@ fn status(l: &Ledger) -> RecipeStatus {
 }
 
 #[test]
-fn declining_proposed_steps_applies_at_once_and_approved_ones_ask() {
+fn declining_steps_applies_at_once() {
     // Proposed: it answers the open question, at once.
     let (mut l, id) = with_recipe(false);
     let r = ingest(vec![decline_op(&id)], &l);
@@ -152,23 +152,13 @@ fn declining_proposed_steps_applies_at_once_and_approved_ones_ask() {
         "I will not check releases against the steps from v1.2.0."
     );
 
-    // Approved: it asks once first.
+    // Approved: typed by the developer, it applies at once too (Undo
+    // brings the steps back).
     let (mut l, id) = with_recipe(true);
     let r = ingest(vec![decline_op(&id)], &l);
     let mut e = r.effects[0].clone();
-    assert_eq!(e.state, EffectState::Awaiting);
-    assert_eq!(
-        question_text(&e, "shop", |_| None, 0),
-        "Stop checking releases against the steps you approved from v1.2.0?"
-    );
-    let labels: Vec<String> = choices(&e, "shop").into_iter().map(|c| c.label).collect();
-    assert_eq!(labels, ["Stop", "Keep checking"]);
-    assert_eq!(
-        status(&l),
-        RecipeStatus::Approved,
-        "nothing before the click"
-    );
-    apply_to(&mut e, &mut l, true);
+    assert_eq!(e.state, EffectState::Applied);
+    apply_to(&mut e, &mut l, false);
     assert_eq!(e.state, EffectState::Applied, "{e:?}");
     assert_eq!(status(&l), RecipeStatus::Declined);
     assert!(l.understanding.approved_recipe().is_none());

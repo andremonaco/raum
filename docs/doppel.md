@@ -319,8 +319,14 @@ one and says what it did in a short line under your message ("Noted for
 my-app: …", "Not added: … (it is already on the list)"). That line comes
 from what was stored, not from what a model wrote: the change, that line and
 the record of it are saved together, or none of them is, and a message is
-never applied twice. Anything that makes it watch or care less, and starting
-an investigation or a fix, waits for your click as a question. Asking it to
+never applied twice. What you typed applies at once, also when it makes
+doppel do less ("stop flagging lint warnings", "stop watching Dependabot",
+"forget the release, it's done"): the line says what changed ("Stopped
+watching Dependabot pull requests in my-app: …") and **Undo** is in its
+**⋯** menu. Starting an investigation or a fix waits for your click as a
+question, and so does everything in a message that looks pasted (very long,
+many lines, or code) or that answers a card written from text outside your
+team. Asking it to
 check with you again only ever takes a permission back; switched off stays
 off. Telling it to stay off the web ("don't search the web on your own")
 does the same for the investigations it starts on its own: they then read
@@ -336,12 +342,13 @@ built from it pause until you undo that. "Not the az one" leaves that check
 out of the checks it is asking to run. No message lets it run a check: only
 **Allow** under its question does.
 "Don't check releases that way" stops it checking releases against the
-steps it learned; if you had allowed them, it asks once first. Only
+steps it learned. Only
 **Allow** agrees to such steps.
 
-Under such a question are its answers ("Stop watching" / "Keep watching",
-"Investigate" / "Not now", and for an instruction that sounds like it is
-meant everywhere "Only my-app" / "All projects" / "Don't"). A question is
+Under such a question are its answers ("Investigate" / "Not now", "Stop
+watching" / "Keep watching" for pasted text, and for an instruction that
+sounds like it is meant everywhere "Only my-app" / "All projects" /
+"Don't", which always asks). A question is
 answered once; after that its answer shows under it ("Saved.", "Saved for
 all projects.", "Started.", "Not now."). Starting from a question counts as
 your own click on the card, the same as **Investigate** or **Fix in a

@@ -7620,7 +7620,9 @@ mod tests {
                 "Noted for all projects: \"Mention costs\"".to_string(),
                 "Already noted: \"mention COSTS\"".to_string(),
                 "Already noted: \"write shorter\"".to_string(),
-                "Noted for all projects: \"stop watching Dependabot pull requests\"".to_string(),
+                "Stopped watching Dependabot pull requests in all projects: \"stop watching \
+                 Dependabot pull requests\""
+                    .to_string(),
                 "Dropped: \"Write shorter\"".to_string(),
                 "No such instruction to remove.".to_string(),
             ]

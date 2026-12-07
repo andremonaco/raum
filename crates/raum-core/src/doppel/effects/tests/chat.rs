@@ -156,9 +156,8 @@ fn applied(mut e: MessageEffect, l: &mut Ledger, clicked: bool) -> MessageEffect
 }
 
 #[test]
-fn narrowing_instructions_wait_for_a_click() {
-    let g = Given::default();
-    let r = ingest(
+fn narrowing_instructions_apply_at_once_unless_pasted() {
+    let narrowing = || {
         vec![
             instruction(Some("less"), "Fewer lint cards"),
             DoppelOp {
@@ -167,9 +166,28 @@ fn narrowing_instructions_wait_for_a_click() {
             },
             instruction(None, "No more dependency ideas"),
             instruction(Some("sideways"), "Something odd"),
-        ],
-        &g,
+        ]
+    };
+    // Typed by the developer: applied, with a receipt and Undo.
+    let g = Given::default();
+    let r = ingest(narrowing(), &g);
+    assert_eq!(states(&r), vec![EffectState::Applied; 4]);
+    assert!(r.effects.iter().all(|e| !e.asked));
+    let mut l = Ledger::default();
+    let watch_off = applied(r.effects[1].clone(), &mut l, false);
+    let shown = view(&watch_off, "shop", |_| None, 0);
+    assert!(
+        shown.line.starts_with("Stopped watching ") && shown.line.contains(" in shop: "),
+        "{}",
+        shown.line
     );
+    assert!(shown.undo_label.is_some());
+    // Pasted: each waits for a click.
+    let pasted = Given {
+        pasted: true,
+        ..Given::default()
+    };
+    let r = ingest(narrowing(), &pasted);
     assert_eq!(states(&r), vec![EffectState::Awaiting; 4]);
     assert!(r.effects.iter().all(|e| e.asked));
     let r = ingest(
@@ -287,18 +305,20 @@ fn a_model_global_hint_never_widens_scope_by_itself() {
 }
 
 #[test]
-fn removing_an_instruction_always_asks() {
+fn removing_an_instruction_applies_at_once_unless_pasted() {
     let g = Given {
         rules: vec![("r1".into(), "No lint cards".into(), Some("ci".into()))],
         ..Given::default()
     };
-    let r = ingest(
+    let unrule = || {
         vec![DoppelOp {
             id: Some("r1".into()),
             ..with("unrule", "something the model made up")
-        }],
-        &g,
-    );
+        }]
+    };
+    assert_eq!(states(&ingest(unrule(), &g)), vec![EffectState::Applied]);
+    let pasted = Given { pasted: true, ..g };
+    let r = ingest(unrule(), &pasted);
     let e = &r.effects[0];
     assert_eq!(e.state, EffectState::Awaiting);
     assert_eq!(
@@ -863,12 +883,8 @@ fn focused() -> Situation {
 }
 
 #[test]
-fn stopping_a_focus_and_nobody_relies_on_it_always_ask() {
-    let g = Given {
-        situation: focused(),
-        ..Given::default()
-    };
-    let r = ingest(
+fn stopping_a_focus_and_nobody_relies_on_it_ask_only_when_pasted() {
+    let ops = || {
         vec![
             op("unfocus"),
             DoppelOp {
@@ -881,9 +897,22 @@ fn stopping_a_focus_and_nobody_relies_on_it_always_ask() {
                 kind: Some("no".into()),
                 ..op("relied_on")
             },
-        ],
-        &g,
+        ]
+    };
+    let typed = Given {
+        situation: focused(),
+        ..Given::default()
+    };
+    assert_eq!(
+        states(&ingest(ops(), &typed)),
+        vec![EffectState::Applied; 3]
     );
+    let g = Given {
+        situation: focused(),
+        pasted: true,
+        ..Given::default()
+    };
+    let r = ingest(ops(), &g);
     assert_eq!(states(&r), vec![EffectState::Awaiting; 3]);
     let focus_id = g.situation.focus.as_ref().unwrap().id.clone();
     assert_eq!(
@@ -1069,9 +1098,9 @@ fn relied_on_accepts_only_listed_commitments() {
     let shown = view(&e, "shop", |_| None, 0);
     assert_eq!(
         shown.line,
-        "Note that it does not run anywhere people use yet?"
+        "Noted: it does not run anywhere people use yet."
     );
-    assert_eq!(shown.outcome.as_deref(), Some("Saved."));
+    assert_eq!(shown.outcome, None);
     assert_eq!(shown.undo_label, None);
     assert_eq!(
         receipt_lines(&[e], "shop", |_| None, 0),
@@ -1541,10 +1570,11 @@ fn every_applied_effect_has_an_undo_label() {
 #[test]
 fn answered_questions_say_what_the_click_did() {
     let mut l = Ledger::default();
-    let r = ingest(
-        vec![instruction(Some("less"), "Fewer lint cards")],
-        &Given::default(),
-    );
+    let pasted = Given {
+        pasted: true,
+        ..Given::default()
+    };
+    let r = ingest(vec![instruction(Some("less"), "Fewer lint cards")], &pasted);
     let waiting = view(&r.effects[0], "shop", |_| None, 0);
     assert_eq!(
         waiting.line,

@@ -92,6 +92,16 @@ fn applied_line<F: Fn(&str) -> Option<String>>(
     w: &Wording<'_, F>,
 ) -> Option<String> {
     Some(match &e.effect {
+        Effect::Instruction {
+            text,
+            scope,
+            watch: Some(watch),
+            ..
+        } => format!(
+            "Stopped watching {} in {}: \"{text}\"",
+            source_label(watch),
+            w.place(*scope)
+        ),
         Effect::Instruction { text, scope, .. } => match scope {
             MessageScope::All => format!("Noted for all projects: \"{text}\""),
             MessageScope::Project => format!("Noted for {}: \"{text}\"", w.project),

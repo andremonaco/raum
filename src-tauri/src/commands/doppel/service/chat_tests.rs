@@ -1652,7 +1652,7 @@ async fn a_start_that_fails_marks_the_effect_failed() {
 }
 
 #[tokio::test]
-async fn stopping_a_focus_from_its_question_drops_it_and_undo_brings_it_back() {
+async fn stopping_a_focus_applies_at_once_and_undo_brings_it_back() {
     let f = Fixture::new();
     let m = f.send(
         "I'm getting the 2.0 release out",
@@ -1667,24 +1667,59 @@ async fn stopping_a_focus_from_its_question_drops_it_and_undo_brings_it_back() {
     f.turn(m.seq).await;
     let focus = f.svc.ledger(SLUG).situation.focus.clone().unwrap();
 
+    // Typed by the developer, it makes doppel do less: it applies without a
+    // question, says so in a receipt and can be undone.
     let m = f.send("forget the release, it's done", MessageScope::Project, None);
     f.answer(RunKind::Ingest, vec![op("unfocus")], None);
     f.turn(m.seq).await;
     let effect = f.svc.store().effects_for(SLUG, m.seq).remove(0);
     assert_eq!(
         (effect.kind(), effect.state),
-        ("unfocus".to_string(), EffectState::Awaiting)
+        ("unfocus".to_string(), EffectState::Applied)
     );
-    // Asked, not done.
-    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus.clone()));
-    let question = f.svc.thread(SLUG, 10).pop().unwrap();
-    assert_eq!(effect.receipt_seq, Some(question.seq));
+    assert_eq!(f.svc.ledger(SLUG).situation.focus, None);
+    let receipt = f.svc.thread(SLUG, 10).pop().unwrap();
+    assert_eq!(effect.receipt_seq, Some(receipt.seq));
     assert!(
-        question.text.contains("Get the 2.0 release out"),
+        receipt
+            .text
+            .contains("you are no longer working toward \"Get the 2.0 release out\""),
         "{}",
-        question.text
+        receipt.text
     );
 
+    let view = f.svc.undo_effect(&f.env, SLUG, effect.id).unwrap();
+    assert_eq!(
+        (view.state, view.outcome.as_deref()),
+        (EffectState::Undone, Some("Undone."))
+    );
+    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus));
+}
+
+#[tokio::test]
+async fn stopping_a_focus_from_pasted_text_waits_for_a_click() {
+    let f = Fixture::new();
+    let m = f.send(
+        "I'm getting the 2.0 release out",
+        MessageScope::Project,
+        None,
+    );
+    f.answer(
+        RunKind::Ingest,
+        vec![noted("focus", "Get the 2.0 release out")],
+        None,
+    );
+    f.turn(m.seq).await;
+    let focus = f.svc.ledger(SLUG).situation.focus.clone().unwrap();
+
+    let pasted = format!("forget the release, it's done\n{}", "log line\n".repeat(12));
+    let m = f.send(&pasted, MessageScope::Project, None);
+    f.answer(RunKind::Ingest, vec![op("unfocus")], None);
+    f.turn(m.seq).await;
+    let effect = f.svc.store().effects_for(SLUG, m.seq).remove(0);
+    assert_eq!(effect.state, EffectState::Awaiting);
+    // Asked, not done.
+    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus));
     let view = f
         .svc
         .confirm(&f.env, SLUG, effect.id, Choice::Accept)
@@ -1693,13 +1728,6 @@ async fn stopping_a_focus_from_its_question_drops_it_and_undo_brings_it_back() {
     assert_eq!(view.state, EffectState::Applied);
     assert_eq!(f.svc.ledger(SLUG).situation.focus, None);
     assert!(view.undo_label.is_some());
-
-    let view = f.svc.undo_effect(&f.env, SLUG, effect.id).unwrap();
-    assert_eq!(
-        (view.state, view.outcome.as_deref()),
-        (EffectState::Undone, Some("Undone."))
-    );
-    assert_eq!(f.svc.ledger(SLUG).situation.focus, Some(focus));
 }
 
 #[tokio::test]

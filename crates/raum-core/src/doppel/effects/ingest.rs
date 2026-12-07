@@ -737,41 +737,33 @@ fn effects_of(
     })
 }
 
-/// Does this effect wait for the developer's click? Everything that makes
-/// doppel watch or care less does (an instruction to raise less or switch a
-/// watch off, dropping an instruction, stopping a focus, "nobody relies on
-/// it"), and so does whatever only a click may start (an investigation or a
-/// fix) or a scope only a click may widen. What comes from pasted text, or
-/// answers text written outside the team, waits too. Tasks, asking again
-/// and verdicts never wait: they show themselves and Undo takes them back,
-/// and asking again (or leaving the web out) only lowers. Of the project
-/// model, saying a note is
-/// wrong always waits (it removes what doppel knows, and the model may name
-/// the wrong one), a note waits like a focus, and leaving a check out never
-/// does (it only takes from a question nobody answered yet). Declining
-/// release steps waits when the developer had allowed them (it stops a
-/// check they chose, like stopping a focus) and applies at once while they
-/// were only proposed (it answers the open question).
+/// Does this effect wait for the developer's click? Starting an
+/// investigation or a fix always does (it spends), and so does saying a
+/// note is wrong (it removes what doppel knows, and the model may name the
+/// wrong one) and an instruction the model read as meant for every project
+/// while it was typed in one (only the developer picks the scope). What the
+/// developer typed themself otherwise applies at once, with a receipt and
+/// Undo, also when it makes doppel do less ("stop flagging X", a watch
+/// switched off, an instruction dropped, a focus stopped, "nobody relies on
+/// it"). What comes from pasted text, or answers text written outside the
+/// team, waits. Tasks, asking again, leaving the web or a check out and
+/// verdicts never wait: they show themselves and Undo takes them back, and
+/// asking again (or leaving the web out) only lowers.
 #[must_use]
 pub fn needs_confirmation(e: &Effect, f: &IngestFacts<'_>) -> bool {
     let unsure = f.pasted || f.answered_outside;
     match e {
-        Effect::Wrong { .. } => true,
-        Effect::DeclineRecipe { approved, .. } => *approved,
-        Effect::Note { .. } => unsure,
-        Effect::LeaveOut { .. } => false,
-        Effect::Instruction {
-            lean,
-            watch,
-            global_hint,
-            ..
-        } => *lean == Lean::Less || watch.is_some() || *global_hint || unsure,
-        Effect::Unrule { .. } | Effect::Start { .. } | Effect::Unfocus { .. } => true,
-        Effect::Support {
-            relied_on: false, ..
-        } => true,
-        Effect::Focus { .. } | Effect::Promise { .. } | Effect::Support { .. } => unsure,
-        Effect::Task { .. }
+        Effect::Start { .. } | Effect::Wrong { .. } => true,
+        Effect::Instruction { global_hint, .. } => *global_hint || unsure,
+        Effect::DeclineRecipe { .. }
+        | Effect::Note { .. }
+        | Effect::Unrule { .. }
+        | Effect::Unfocus { .. }
+        | Effect::Focus { .. }
+        | Effect::Promise { .. }
+        | Effect::Support { .. } => unsure,
+        Effect::LeaveOut { .. }
+        | Effect::Task { .. }
         | Effect::Ask { .. }
         | Effect::WebOff { .. }
         | Effect::Verdict { .. }

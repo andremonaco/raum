@@ -11,7 +11,9 @@
 //!
 //! A message's ingest ([`effects_from_ingest`]) turns what the developer
 //! asked for into effects; the confirmation rule ([`needs_confirmation`])
-//! makes everything that narrows what doppel watches wait for a click;
+//! makes starting work, deleting a note and anything pasted or answering
+//! outside text wait for a click; everything else the developer typed
+//! applies at once with a receipt and Undo;
 //! [`apply`] and [`undo`] change the in-memory ledger the caller commits;
 //! the wording ([`receipt_lines`], [`question_text`], [`view`]) is made
 //! from the stored effect only.
