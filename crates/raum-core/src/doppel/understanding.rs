@@ -39,9 +39,9 @@ pub mod survey;
 pub(crate) mod testkit;
 
 pub use checks::{
-    CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, LOOKUPS, Lookup,
-    PART_WRONG_PAUSED, STATUS_CHECKS, answer_checks, finish_lookup, leave_out, lookups_due,
-    open_check_question, status_check, wanted_checks,
+    CheckAnswer, CheckItem, CheckKind, CheckOutcome, CheckQuestion, Lookup, PART_WRONG_PAUSED,
+    StatusCheck, answer_checks, finish_lookup, leave_out, lookups_due, open_check_question,
+    status_check, wanted_checks,
 };
 pub use overview::{
     OverviewContext, OverviewDue, OverviewInput, UnderstandingView, later_note, listed,
@@ -307,7 +307,7 @@ pub const SLOTS: &[Slot] = &[
         "channels",
         "where releases are published (registry, store, download page)",
         "where releases go",
-        true,
+        false,
     ),
     slot(
         S::Deploy,
@@ -335,7 +335,7 @@ pub const SLOTS: &[Slot] = &[
         "registry",
         "the container or package registry it is pushed to",
         "its registry",
-        true,
+        false,
     ),
     slot(
         S::Observe,
@@ -377,7 +377,7 @@ pub const SLOTS: &[Slot] = &[
         "secrets",
         "where secrets are kept: secret stores and variable NAMES, never values",
         "how secrets are kept",
-        true,
+        false,
     ),
     slot(
         S::Security,
@@ -409,12 +409,42 @@ pub struct Provider {
     pub label: &'static str,
     /// The only scope keys kept for it.
     pub scope: &'static [&'static str],
+    /// The status check code builds for a part of it, exact.
+    pub status: Option<StatusCheck>,
+    /// The Azure resource type that finds a part's resource group by its
+    /// name, when the files do not give it (the check question asks to
+    /// look it up first).
+    pub lookup: Option<&'static str>,
 }
 
 impl Provider {
     pub fn fits(&self, slot: &Slot) -> bool {
         let kind = slot.kind();
         self.slots.contains(&kind.as_str())
+    }
+
+    /// A lookup finds the scope value `key` of a part of it.
+    pub fn finds(&self, key: &str) -> bool {
+        self.lookup.is_some() && key == "resource_group"
+    }
+
+    const fn checked(
+        mut self,
+        command: &'static str,
+        needs: &'static [&'static str],
+        label: &'static str,
+    ) -> Self {
+        self.status = Some(StatusCheck {
+            command,
+            needs,
+            label,
+        });
+        self
+    }
+
+    const fn looked_up(mut self, resource_type: &'static str) -> Self {
+        self.lookup = Some(resource_type);
+        self
     }
 }
 
@@ -429,50 +459,92 @@ const fn provider(
         slots,
         label,
         scope,
+        status: None,
+        lookup: None,
     }
 }
 
 const TARGETS: &[&str] = &["deploy.targets"];
-const REGISTRIES: &[&str] = &["deploy.registry", "release.channels"];
-const CHANNELS: &[&str] = &["release.channels"];
 const WATCHERS: &[&str] = &["observe.monitoring", "observe.logs"];
 const LOGS: &[&str] = &["observe.logs"];
-const SECRETS: &[&str] = &["security.secrets"];
 const RESOURCE_GROUP: &[&str] = &["resource_group"];
 
-/// Every provider a part may name. Another provider may still be named in
-/// an entry's sentence, never as a part.
+/// Every provider a part may name: where it runs and how it is watched,
+/// which code reads (a status check, exact, see [`StatusCheck`]; its
+/// resource-group lookup; the log readers; what doppel sees per area and
+/// whether it runs somewhere). Anything else (a registry, a release
+/// channel, a secret store, another provider) is said in an entry's
+/// sentence, never as a part.
 pub const PROVIDERS: &[Provider] = &[
-    provider("fly", TARGETS, "Fly.io app", &[]),
-    provider("kubernetes", TARGETS, "Kubernetes workload", &["namespace"]),
+    provider("fly", TARGETS, "Fly.io app", &[]).checked(
+        "fly status -a {name}",
+        &[],
+        "whether the Fly app `{name}` is up",
+    ),
+    provider("kubernetes", TARGETS, "Kubernetes workload", &["namespace"]).checked(
+        "kubectl get deployment {name} -n {namespace} -o wide",
+        &["namespace"],
+        "whether `{name}` in `{namespace}` is running",
+    ),
     provider(
         "azure_web_app",
         TARGETS,
         "Azure App Service",
         RESOURCE_GROUP,
-    ),
+    )
+    .checked(
+        "az webapp show --name {name} --resource-group {resource_group} --query state -o tsv",
+        RESOURCE_GROUP,
+        "whether the web app `{name}` is running",
+    )
+    .looked_up("Microsoft.Web/sites"),
     provider(
         "azure_functions",
         TARGETS,
         "Azure Functions",
         RESOURCE_GROUP,
-    ),
+    )
+    .checked(
+        "az functionapp show --name {name} --resource-group {resource_group} --query state -o tsv",
+        RESOURCE_GROUP,
+        "whether the function app `{name}` is running",
+    )
+    .looked_up("Microsoft.Web/sites"),
     provider(
         "azure_container_app",
         TARGETS,
         "Azure Container Apps",
         RESOURCE_GROUP,
-    ),
+    )
+    .checked(
+        "az containerapp show --name {name} --resource-group {resource_group} --query \
+         properties.runningStatus -o tsv",
+        RESOURCE_GROUP,
+        "whether the container app `{name}` is running",
+    )
+    .looked_up("Microsoft.App/containerApps"),
     provider(
         "azure_static_web_app",
         TARGETS,
         "Azure Static Web Apps",
         RESOURCE_GROUP,
     ),
-    provider("vercel", TARGETS, "Vercel project", &[]),
+    provider("vercel", TARGETS, "Vercel project", &[]).checked(
+        "vercel list {name}",
+        &[],
+        "the latest deployments of `{name}`",
+    ),
     provider("netlify", TARGETS, "Netlify site", &[]),
-    provider("cloudflare_workers", TARGETS, "Cloudflare Worker", &[]),
-    provider("heroku", TARGETS, "Heroku app", &[]),
+    provider("cloudflare_workers", TARGETS, "Cloudflare Worker", &[]).checked(
+        "wrangler deployments list --name {name}",
+        &[],
+        "the latest deployments of the Worker `{name}`",
+    ),
+    provider("heroku", TARGETS, "Heroku app", &[]).checked(
+        "heroku ps -a {name}",
+        &[],
+        "whether the Heroku app `{name}` is up",
+    ),
     provider("render", TARGETS, "Render service", &[]),
     provider("railway", TARGETS, "Railway service", &[]),
     provider(
@@ -490,23 +562,11 @@ pub const PROVIDERS: &[Provider] = &[
     provider("aws_lambda", TARGETS, "AWS Lambda function", &["region"]),
     provider("github_pages", TARGETS, "GitHub Pages", &[]),
     provider("server", TARGETS, "a server it is copied to", &[]),
-    provider("url", TARGETS, "a URL it is served at", &["path"]),
-    provider("ghcr", REGISTRIES, "GitHub container registry", &[]),
-    provider("acr", REGISTRIES, "Azure container registry", &[]),
-    provider("ecr", REGISTRIES, "AWS container registry", &[]),
-    provider(
-        "artifact_registry",
-        REGISTRIES,
-        "Google container registry",
-        &[],
+    provider("url", TARGETS, "a URL it is served at", &["path"]).checked(
+        "curl -fsS -m 5 https://{name}{path}",
+        &["path"],
+        "whether `https://{name}{path}` answers",
     ),
-    provider("docker_hub", REGISTRIES, "Docker Hub", &[]),
-    provider("npm", CHANNELS, "npm", &[]),
-    provider("crates_io", CHANNELS, "crates.io", &[]),
-    provider("pypi", CHANNELS, "PyPI", &[]),
-    provider("nuget", CHANNELS, "NuGet", &[]),
-    provider("homebrew", CHANNELS, "Homebrew", &[]),
-    provider("github_releases", CHANNELS, "GitHub Releases", &[]),
     provider(
         "app_insights",
         WATCHERS,
@@ -532,12 +592,6 @@ pub const PROVIDERS: &[Provider] = &[
         &[],
     ),
     provider("uptime", WATCHERS, "an uptime monitor", &[]),
-    provider("key_vault", SECRETS, "Azure Key Vault", &[]),
-    provider("aws_secrets_manager", SECRETS, "AWS Secrets Manager", &[]),
-    provider("gcp_secret_manager", SECRETS, "Google Secret Manager", &[]),
-    provider("doppler", SECRETS, "Doppler", &[]),
-    provider("onepassword", SECRETS, "1Password", &[]),
-    provider("github_secrets", SECRETS, "GitHub secrets", &[]),
 ];
 
 /// The provider `key` names.

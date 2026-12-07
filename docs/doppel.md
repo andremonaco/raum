@@ -821,7 +821,11 @@ line with a few words copied from that line, or a chat the pass was shown.
 raum checks each quote against the lines it showed (within three lines) and
 drops a citation that does not match; a note with none left is not kept. The
 name of a deployed app, and a value such as a resource group, must be on a
-cited line too, so the model cannot invent one. A note raum does not take
+cited line too, so the model cannot invent one. Only where the project runs
+and how it is watched are noted as named parts (a Fly app, an Azure web app,
+Sentry, …), because code builds checks from them or tells you what it can
+and cannot see there; a registry, a release channel or a secret store is
+noted in words. A note raum does not take
 is not dropped in silence: why goes to the follow-up run when there is one,
 and into raum's log.
 

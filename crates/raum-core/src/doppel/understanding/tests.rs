@@ -569,15 +569,21 @@ fn says_deployed_needs_a_verified_target_from_a_trusted_origin() {
         with_part("deploy.targets", not_yet, vec![file("fly.toml", 1)]),
         MODEL
     ));
-    // A registry is not where it runs.
-    assert!(!deployed(
-        with_part(
-            "deploy.registry",
-            part("ghcr", "raum"),
-            vec![file("ci.yml", 1)]
+    // A registry is not where it runs, and names no part.
+    let mut m = Understanding::default();
+    assert_eq!(
+        m.add(
+            with_part(
+                "deploy.registry",
+                part("ghcr", "raum"),
+                vec![file("ci.yml", 1)]
+            ),
+            MODEL,
+            1
         ),
-        MODEL
-    ));
+        Err(Refusal::Invalid)
+    );
+    assert!(!m.says_deployed());
     assert!(!Understanding::default().says_deployed());
 }
 

@@ -5,7 +5,7 @@ use crate::doppel::knowledge::Probe;
 use crate::doppel::ledger::LedgerLimits;
 use crate::doppel::model::{DoppelOp, DoppelOps};
 use crate::doppel::origin::Origin;
-use crate::doppel::understanding::{Cite, EntryDraft, Part, parse_slot};
+use crate::doppel::understanding::{Cite, EntryDraft, PROVIDERS, Part, parse_slot};
 
 const NOW: u64 = 1_796_385_600_000;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -104,7 +104,10 @@ fn every_status_check_template_passes_validate_probe() {
         ("vercel", &[]),
         ("url", &[("path", "/health")]),
     ];
-    assert_eq!(samples.len(), STATUS_CHECKS.len());
+    assert_eq!(
+        samples.len(),
+        PROVIDERS.iter().filter(|p| p.status.is_some()).count()
+    );
     for (provider, values) in samples {
         let mut l = Ledger::default();
         let name = if *provider == "url" {
@@ -156,10 +159,10 @@ fn vendor_status_checks_use_their_documented_flags() {
 
 #[test]
 fn every_lookup_passes_validate_probe() {
-    for rule in LOOKUPS {
+    for resource_type in PROVIDERS.iter().filter_map(|p| p.lookup) {
         let command = LOOKUP_COMMAND
             .replace("{name}", "web-ai")
-            .replace("{type}", rule.resource_type);
+            .replace("{type}", resource_type);
         assert!(validate_probe(&command).is_ok(), "{command}");
     }
     // The lookup a web app without a resource group gets.

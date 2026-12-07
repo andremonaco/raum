@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, scope_ok, scope_value_ok};
+use super::{
+    Entry, ScopeFrom, ScopeValue, UPDATE_QUESTION_GAP_MS, find_provider, scope_ok, scope_value_ok,
+};
 use crate::doppel::duty::operate::{OperateWay, observe, target_item};
 use crate::doppel::knowledge::{LogTarget, MAX_LOG_TARGETS, ProbeStatus, validate_probe};
 use crate::doppel::model::{Ledger, Refusal};
@@ -95,17 +97,17 @@ impl Lookup {
 /// Why a check no longer runs after the developer called its part wrong.
 pub const PART_WRONG_PAUSED: &str = "built from something you said is wrong";
 
-/// A status check code builds for a part of one provider (plan 25 §3.10).
-/// Flags checked against the CLIs' own `--help`: az 2.81.0 (`webapp show`,
+/// A status check code builds for a part of one provider (plan 25 §3.10),
+/// kept on the provider ([`super::Provider::status`]). Flags checked
+/// against the CLIs' own `--help`: az 2.81.0 (`webapp show`,
 /// `functionapp show`, `containerapp show`: `--name`, `--resource-group`,
 /// `--query`, `-o`), kubectl 1.34.1 (`get`, `-n`, `-o wide`), curl 8.7.1.
 /// Not installed here, checked against their reference pages: `fly status`
 /// (`-a`, one-shot unless `--watch`), `heroku ps` (`-a`), `wrangler
 /// deployments list` (`--name`), `vercel list [project]` (the `ls` alias is
 /// not documented).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusCheck {
-    pub provider: &'static str,
     /// `{name}` and each of `needs` as `{key}`.
     pub command: &'static str,
     /// Scope keys the command needs.
@@ -113,112 +115,8 @@ pub struct StatusCheck {
     pub label: &'static str,
 }
 
-const fn status(
-    provider: &'static str,
-    command: &'static str,
-    needs: &'static [&'static str],
-    label: &'static str,
-) -> StatusCheck {
-    StatusCheck {
-        provider,
-        command,
-        needs,
-        label,
-    }
-}
-
-const RG: &[&str] = &["resource_group"];
-
-/// Every status check code may build, exact.
-pub const STATUS_CHECKS: &[StatusCheck] = &[
-    status(
-        "fly",
-        "fly status -a {name}",
-        &[],
-        "whether the Fly app `{name}` is up",
-    ),
-    status(
-        "kubernetes",
-        "kubectl get deployment {name} -n {namespace} -o wide",
-        &["namespace"],
-        "whether `{name}` in `{namespace}` is running",
-    ),
-    status(
-        "azure_web_app",
-        "az webapp show --name {name} --resource-group {resource_group} --query state -o tsv",
-        RG,
-        "whether the web app `{name}` is running",
-    ),
-    status(
-        "azure_functions",
-        "az functionapp show --name {name} --resource-group {resource_group} --query state -o tsv",
-        RG,
-        "whether the function app `{name}` is running",
-    ),
-    status(
-        "azure_container_app",
-        "az containerapp show --name {name} --resource-group {resource_group} --query \
-         properties.runningStatus -o tsv",
-        RG,
-        "whether the container app `{name}` is running",
-    ),
-    status(
-        "heroku",
-        "heroku ps -a {name}",
-        &[],
-        "whether the Heroku app `{name}` is up",
-    ),
-    status(
-        "cloudflare_workers",
-        "wrangler deployments list --name {name}",
-        &[],
-        "the latest deployments of the Worker `{name}`",
-    ),
-    status(
-        "vercel",
-        "vercel list {name}",
-        &[],
-        "the latest deployments of `{name}`",
-    ),
-    status(
-        "url",
-        "curl -fsS -m 5 https://{name}{path}",
-        &["path"],
-        "whether `https://{name}{path}` answers",
-    ),
-];
-
-/// A scope value looked up once by name, for these providers.
-#[derive(Debug, Clone, Copy)]
-pub struct LookupRule {
-    pub providers: &'static [&'static str],
-    pub key: &'static str,
-    pub resource_type: &'static str,
-}
-
-/// Every lookup code may build.
-pub const LOOKUPS: &[LookupRule] = &[
-    LookupRule {
-        providers: &["azure_web_app", "azure_functions"],
-        key: "resource_group",
-        resource_type: "Microsoft.Web/sites",
-    },
-    LookupRule {
-        providers: &["azure_container_app"],
-        key: "resource_group",
-        resource_type: "Microsoft.App/containerApps",
-    },
-    LookupRule {
-        providers: &["app_insights"],
-        key: "resource_group",
-        resource_type: "Microsoft.Insights/components",
-    },
-    LookupRule {
-        providers: &["log_analytics"],
-        key: "resource_group",
-        resource_type: "Microsoft.OperationalInsights/workspaces",
-    },
-];
+/// The one scope value a lookup finds ([`super::Provider::lookup`]).
+const LOOKED_UP: &str = "resource_group";
 
 const LOOKUP_COMMAND: &str =
     "az resource list --name {name} --resource-type {type} --query [].resourceGroup -o tsv";
@@ -255,7 +153,7 @@ fn fill(
 /// code may build a check from, or a value is missing.
 pub fn status_check(entry: &Entry) -> Option<(String, String)> {
     let part = buildable(entry)?;
-    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
+    let check = find_provider(&part.provider)?.status?;
     let command = fill(check.command, &part.name, &part.scope, check.needs)?;
     validate_probe(&command).ok()?;
     let label = fill(check.label, &part.name, &part.scope, check.needs)?;
@@ -275,28 +173,26 @@ fn buildable(entry: &Entry) -> Option<&super::Part> {
 /// placeholder, label).
 fn lookup_for(entry: &Entry) -> Option<(String, String, String, String)> {
     let part = buildable(entry)?;
-    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
-    let rule = LOOKUPS
-        .iter()
-        .find(|r| r.providers.contains(&part.provider.as_str()))?;
-    if part.scope.contains_key(rule.key) || !check.needs.contains(&rule.key) {
+    let provider = find_provider(&part.provider)?;
+    let (check, resource_type) = (provider.status?, provider.lookup?);
+    if part.scope.contains_key(LOOKED_UP) || !check.needs.contains(&LOOKED_UP) {
         return None;
     }
-    let command = fill(LOOKUP_COMMAND, &part.name, &BTreeMap::new(), &[])?
-        .replace("{type}", rule.resource_type);
+    let command =
+        fill(LOOKUP_COMMAND, &part.name, &BTreeMap::new(), &[])?.replace("{type}", resource_type);
     validate_probe(&command).ok()?;
     let mut scope = part.scope.clone();
     scope.insert(
-        rule.key.to_string(),
+        LOOKED_UP.to_string(),
         ScopeValue {
             value: "PLACEHOLDER".into(),
             from: ScopeFrom::Lookup { at_ms: 0 },
         },
     );
     let then = fill(check.command, &part.name, &scope, check.needs)?
-        .replace("PLACEHOLDER", &placeholder(rule.key));
+        .replace("PLACEHOLDER", &placeholder(LOOKED_UP));
     let label = fill(check.label, &part.name, &scope, check.needs)?;
-    Some((rule.key.to_string(), command, then, label))
+    Some((LOOKED_UP.to_string(), command, then, label))
 }
 
 /// The label of the check code would build for `entry`'s part, directly or
@@ -311,21 +207,18 @@ pub fn check_label(entry: &Entry) -> Option<String> {
 /// not give and no lookup can find: the key, in words ("resource group").
 pub fn missing_scope(entry: &Entry) -> Option<String> {
     let part = entry.part.as_ref()?;
-    let check = STATUS_CHECKS.iter().find(|c| c.provider == part.provider)?;
-    let looked_up = LOOKUPS
-        .iter()
-        .find(|r| r.providers.contains(&part.provider.as_str()))
-        .map(|r| r.key);
-    check
+    let provider = find_provider(&part.provider)?;
+    provider
+        .status?
         .needs
         .iter()
-        .find(|key| !part.scope.contains_key(**key) && looked_up != Some(**key))
+        .find(|key| !part.scope.contains_key(**key) && !provider.finds(key))
         .map(|key| key.replace('_', " "))
 }
 
 /// A status check template exists for `provider`.
 pub fn has_template(provider: &str) -> bool {
-    STATUS_CHECKS.iter().any(|c| c.provider == provider)
+    find_provider(provider).is_some_and(|p| p.status.is_some())
 }
 
 /// `p` + six hex characters of `text`, not yet used by a probe or lookup.

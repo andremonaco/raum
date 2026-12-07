@@ -42,19 +42,19 @@ ideas (improvement ideas), dependencies (dependency research), sessions (loose e
 - `workflow.conventions`: the rules it insists on
 - `release.versioning`: how it is versioned
 - `release.process`: how a release is made
-- `release.channels` (part): where releases go
+- `release.channels`: where releases go
 - `deploy.targets` (part): where it runs
 - `deploy.environments`: its environments
 - `deploy.pipeline`: how it gets deployed
-- `deploy.registry` (part): its registry
+- `deploy.registry`: its registry
 - `observe.monitoring` (part): how it is monitored
 - `observe.logs` (part): where its logs go
 - `observe.alerts`: its alerts
 - `dependencies.ecosystems`: its package managers
 - `dependencies.upkeep`: how dependencies are kept up
-- `security.secrets` (part): how secrets are kept
+- `security.secrets`: how secrets are kept
 - `security.scanning`: how its code is scanned
-Providers for a part: `fly` (Fly.io app), `kubernetes` (Kubernetes workload), `azure_web_app` (Azure App Service), `azure_functions` (Azure Functions), `azure_container_app` (Azure Container Apps), `azure_static_web_app` (Azure Static Web Apps), `vercel` (Vercel project), `netlify` (Netlify site), `cloudflare_workers` (Cloudflare Worker), `heroku` (Heroku app), `render` (Render service), `railway` (Railway service), `cloud_run` (Google Cloud Run service), `aws_ecs` (AWS ECS service), `aws_lambda` (AWS Lambda function), `github_pages` (GitHub Pages), `server` (a server it is copied to), `url` (a URL it is served at), `ghcr` (GitHub container registry), `acr` (Azure container registry), `ecr` (AWS container registry), `artifact_registry` (Google container registry), `docker_hub` (Docker Hub), `npm` (npm), `crates_io` (crates.io), `pypi` (PyPI), `nuget` (NuGet), `homebrew` (Homebrew), `github_releases` (GitHub Releases), `app_insights` (Application Insights), `log_analytics` (Log Analytics workspace), `sentry` (Sentry), `datadog` (Datadog), `new_relic` (New Relic), `grafana` (Grafana), `prometheus` (Prometheus), `cloudwatch` (CloudWatch), `otel_collector` (an OpenTelemetry collector), `uptime` (an uptime monitor), `key_vault` (Azure Key Vault), `aws_secrets_manager` (AWS Secrets Manager), `gcp_secret_manager` (Google Secret Manager), `doppler` (Doppler), `onepassword` (1Password), `github_secrets` (GitHub secrets)
+Providers for a part: `fly` (Fly.io app), `kubernetes` (Kubernetes workload), `azure_web_app` (Azure App Service), `azure_functions` (Azure Functions), `azure_container_app` (Azure Container Apps), `azure_static_web_app` (Azure Static Web Apps), `vercel` (Vercel project), `netlify` (Netlify site), `cloudflare_workers` (Cloudflare Worker), `heroku` (Heroku app), `render` (Render service), `railway` (Railway service), `cloud_run` (Google Cloud Run service), `aws_ecs` (AWS ECS service), `aws_lambda` (AWS Lambda function), `github_pages` (GitHub Pages), `server` (a server it is copied to), `url` (a URL it is served at), `app_insights` (Application Insights), `log_analytics` (Log Analytics workspace), `sentry` (Sentry), `datadog` (Datadog), `new_relic` (New Relic), `grafana` (Grafana), `prometheus` (Prometheus), `cloudwatch` (CloudWatch), `otel_collector` (an OpenTelemetry collector), `uptime` (an uptime monitor)
 
 # Your job
 Return `reply` = null and, in `ops`, one entry per change the developer asks for in this message, or per thing they tell doppel about their own work, at most four. Allowed `op` values:
