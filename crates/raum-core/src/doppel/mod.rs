@@ -213,5 +213,5 @@ pub use situation::{
 };
 pub use store::DutyFilter;
 pub use store::{DoppelStore, ReceiptRow, TurnWrite, TurnWritten};
-pub use tempo::{Activity, Pace, Tempo, budget_share};
+pub use tempo::{Activity, Pace, Tempo, project_share};
 pub use trust::{Capability, PermissionOffer, permission_offers};

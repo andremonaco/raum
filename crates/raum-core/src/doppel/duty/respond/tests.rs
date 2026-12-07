@@ -57,7 +57,6 @@ fn followed(view: &IssueView, since: u64) -> Duty {
         result: new.result,
         origin: new.origin,
         run_cap: new.run_cap,
-        cost_cap_micros: new.cost_cap_micros,
         created_at_ms: new.created_at_ms.unwrap(),
         detail: new.detail,
         ..Duty::default()

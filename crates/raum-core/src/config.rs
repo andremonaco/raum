@@ -344,9 +344,8 @@ pub struct DoppelConfig {
     pub max_open: u32,
     /// Seconds of quiet after a session finishes before doppel looks.
     pub quiet_secs: u32,
-    /// Triage looks per rolling 24 h across all projects; each project gets
-    /// a share by its weight (`doppel::tempo::budget_share`,
-    /// `doppel::situation::Situation::weight`).
+    /// Triage looks per rolling 24 h across all projects, split equally
+    /// between the projects doppel is on for (`doppel::tempo::project_share`).
     pub daily_run_cap: u32,
     /// Stronger-agent (research) runs per project per rolling 24 h.
     pub daily_strong_cap: u32,

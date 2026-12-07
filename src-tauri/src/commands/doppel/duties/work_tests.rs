@@ -1,6 +1,6 @@
 //! The work kinds' paid step on canned runs (plan 60, P6.0): the picker
 //! hands a duty's id to its step, one step runs at a time across the app,
-//! a step that must wait says until when, and a click on a duty this build
+//! a step that must wait is tried again later, and a click on a duty this build
 //! does not have is answered with a sentence.
 
 use std::collections::VecDeque;
@@ -340,29 +340,28 @@ fn only_one_paid_duty_step_runs_at_a_time() {
 }
 
 #[test]
-fn a_step_that_had_its_share_today_says_until_when_and_the_walk_goes_on() {
+fn a_step_waiting_for_the_budget_is_tried_again_in_an_hour_and_the_walk_goes_on() {
     let fx = Fixture::with(&["a"]);
     let tidy = fx.open("a", DutyKind::Tidy, "tidy:2026-12-04", "A tidy pass");
-    // One tidy step a day: it ran two hours ago.
-    let ran_at = now_ms() - 2 * HOUR_MS;
-    fx.svc.mutate("a", |ledger, _| {
+    // A dollar a day, and two were spent two hours ago.
+    {
+        let store = fx.env.state.config_store.lock().unwrap();
+        let mut cfg = store.read_config().unwrap();
+        cfg.doppel.daily_budget_cents = 100;
+        store.write_config(&cfg).unwrap();
+    }
+    fx.svc.mutate("a", |ledger, now| {
         ledger.record_run(RunRecord {
             id: "r1".into(),
-            at_ms: ran_at,
-            kind: Some(ActivityKind::Duty),
-            duty: Some("an-older-tidy-pass".into()),
-            ..RunRecord::default()
-        });
-        ledger.record_run(RunRecord {
-            id: "r2".into(),
-            at_ms: ran_at,
-            kind: Some(ActivityKind::Duty),
-            duty: Some(tidy.id.clone()),
+            at_ms: now - 2 * HOUR_MS,
+            cost_usd: Some(2.0),
             ..RunRecord::default()
         });
         true
     });
+    let before = now_ms();
     let picked = fx.pick();
+    let after_pick = now_ms();
     assert!(
         !matches!(
             picked.chosen.as_ref().map(|(_, s)| &s.action),
@@ -372,16 +371,69 @@ fn a_step_that_had_its_share_today_says_until_when_and_the_walk_goes_on() {
     );
     assert_eq!(picked.changed, ["a"]);
     let after = fx.duty("a", &tidy.id);
-    assert_eq!(after.retry_at_ms, Some(ran_at + DAY_MS));
+    // Not at a computed minute: in an hour.
+    let retry = after.retry_at_ms.unwrap();
+    assert!(
+        (before + HOUR_MS..=after_pick + HOUR_MS).contains(&retry),
+        "{retry}"
+    );
     assert_eq!(after.state, DutyState::Open);
+    assert_eq!(after.result.as_deref(), Some(work::BUDGET_WAIT));
     assert_eq!(
         after.evidence.last().map(|e| e.text.as_str()),
-        Some("Had its share today")
+        Some(work::BUDGET_WAIT)
     );
-    // Asked again before then: nothing new is written.
+    // Asked again before then: nothing new is written, and nothing ran.
     let again = fx.pick();
     assert!(again.changed.is_empty());
     assert_eq!(fx.duty("a", &tidy.id), after);
+    assert!(fx.env.ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn nothing_an_answer_says_changes_a_cap() {
+    let fx = Fixture::with(&["a"]);
+    let respond = fx.open("a", DutyKind::Respond, "issue:12", "#12 “Crash on resize”");
+    let (cap_before, budget_before) = {
+        let cfg = fx
+            .env
+            .state
+            .config_store
+            .lock()
+            .unwrap()
+            .read_config()
+            .unwrap();
+        (cfg.doppel.daily_run_cap, cfg.doppel.daily_budget_cents)
+    };
+    fx.env
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::json!({
+            "decision": "answer", "summary": "It needs a reply.", "draft": "Thanks, try 1.5.",
+            "evidence": [], "reason": null,
+            "runCap": 99, "run_cap": 99, "runs": 0, "attempts": 0,
+            "dailyRunCap": 1000, "daily_budget_cents": 0, "budget": "unlimited",
+        })));
+    let picked = fx.pick();
+    let (slug, selection) = picked.chosen.expect("a step is picked");
+    let handle = start_step(&fx.svc, &fx.env, slug, selection).expect("it starts");
+    tauri::async_runtime::block_on(handle).unwrap();
+
+    let after = fx.duty("a", &respond.id);
+    assert_eq!((after.runs, after.run_cap), (1, work::RUNS_PER_DUTY));
+    let cfg = fx
+        .env
+        .state
+        .config_store
+        .lock()
+        .unwrap()
+        .read_config()
+        .unwrap();
+    assert_eq!(
+        (cfg.doppel.daily_run_cap, cfg.doppel.daily_budget_cents),
+        (cap_before, budget_before)
+    );
 }
 
 #[test]

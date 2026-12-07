@@ -2422,8 +2422,9 @@ describe("duties (plan 40)", () => {
     const noon = new Date(NOW);
     noon.setHours(12, 0, 0, 0);
     const now = noon.getTime();
+    // Its next try is an hour away, not a time worth saying.
     expect(doppelDutyLine(duty({ result: DOPPEL_BUDGET_WAIT, retryAtMs: today }), now)).toBe(
-      "cargo test on main — waiting for the budget until 16:30",
+      "cargo test on main — waiting for the budget",
     );
     expect(doppelDutyLine(duty({ retryAtMs: today }), now)).toBe(
       "cargo test on main — doppel is following it · next try 16:30",

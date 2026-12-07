@@ -5,12 +5,11 @@
 //!
 //! The picker (`super::super::pick`) chooses a duty's step like any other
 //! work; [`check_step`] then weighs it against the same budget as an
-//! elective look (the dollar budget and the pace, the plan ceiling, the
-//! project's share of the day's runs, a session working there) and the
-//! kind's own caps. A step that may start takes the app's one paid step
-//! ([`start_step`]) and runs in the background; it never holds the beat.
+//! elective look (the dollar budget and the pace, the project's daily cap,
+//! a session working there), three tries and the duty's runs. A step that
+//! may start takes the app's one paid step ([`start_step`]) and runs in
+//! the background; it never holds the beat.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,7 +35,6 @@ use super::super::service::{
 };
 use crate::state::AppHandleState;
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long a cheap step may take, as long as a look.
 const STEP_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long a stronger step may take, as long as an investigation.
@@ -226,15 +224,14 @@ async fn gather(
 #[derive(Debug, Clone, Copy)]
 pub(in super::super) struct ProjectBudget {
     pub budget: Budget,
-    /// The harness's plan is nearly used.
-    pub backing_off: bool,
     /// An agent session of the project is working.
     pub session_working: bool,
     /// A look runs in the project now.
     pub look_running: bool,
-    /// Runs counted against its looks in the last 24 hours, and its share.
+    /// Runs counted against its looks in the last 24 hours, and its daily
+    /// cap.
     pub look_runs_today: u32,
-    pub look_share: u32,
+    pub look_cap: u32,
 }
 
 /// What [`check_step`] decided.
@@ -244,8 +241,8 @@ pub(in super::super) enum StepCheck {
     Go,
     /// Not now; nothing written.
     Skip,
-    /// Not now, and the duty says until when, or that it waits for the
-    /// developer: the project changed.
+    /// Not now, and the duty says when it is tried again, or that it waits
+    /// for the developer: the project changed.
     Written,
 }
 
@@ -262,34 +259,22 @@ pub(in super::super) fn check_step(
     now: u64,
 ) -> StepCheck {
     let store = svc.store();
-    let duties = store.duties(slug, DutyFilter::All);
-    let Some(duty) = duties.iter().find(|d| d.id == duty_id && d.state.is_live()) else {
+    let duties = store.duties(slug, DutyFilter::Live);
+    let Some(duty) = duties.iter().find(|d| d.id == duty_id) else {
         return StepCheck::Skip;
     };
     let Some(spec) = work::spec(duty.kind) else {
         return StepCheck::Skip;
     };
-    let kinds = kinds_by_id(&duties);
-    let since = now.saturating_sub(DAY_MS);
-    let kind_runs: Vec<u64> = ledger
-        .runs
-        .iter()
-        .filter(|r| r.at_ms >= since && run_kind(r, &kinds) == Some(duty.kind))
-        .map(|r| r.at_ms)
-        .collect();
     let input = GateInput {
         duty,
         spec,
         budget: project.budget,
-        estimate_micros: last_priced(ledger, &kinds, duty.kind),
         paused: ledger.paused || cfg.paused,
         muted: ledger.is_muted(spec.source) || cfg.is_muted(spec.source),
-        backing_off: project.backing_off,
         session_working: project.session_working,
-        kind_runs_today: u32::try_from(kind_runs.len()).unwrap_or(u32::MAX),
-        oldest_kind_run_ms: kind_runs.iter().copied().min(),
         look_runs_today: project.look_runs_today,
-        look_share: project.look_share,
+        look_cap: project.look_cap,
         strong_runs_today: u32::try_from(runs_today(ledger, true) + svc.research_in_flight(slug))
             .unwrap_or(u32::MAX),
         strong_cap: cfg.daily_strong_cap,
@@ -325,27 +310,6 @@ pub(in super::super) fn check_step(
             StepCheck::Skip
         }
     }
-}
-
-/// Each duty's kind by its id, for the runs that name a duty.
-fn kinds_by_id(duties: &[Duty]) -> BTreeMap<&str, DutyKind> {
-    duties.iter().map(|d| (d.id.as_str(), d.kind)).collect()
-}
-
-/// The kind of duty a run was a step of, if it was one.
-fn run_kind(run: &RunRecord, kinds: &BTreeMap<&str, DutyKind>) -> Option<DutyKind> {
-    kinds.get(run.duty.as_deref()?).copied()
-}
-
-/// What the kind's last priced step cost, in millionths of a dollar.
-fn last_priced(ledger: &Ledger, kinds: &BTreeMap<&str, DutyKind>, kind: DutyKind) -> Option<u64> {
-    ledger
-        .runs
-        .iter()
-        .rev()
-        .filter(|r| run_kind(r, kinds) == Some(kind))
-        .find_map(|r| r.cost_usd.or(r.estimated_cost_usd))
-        .map(usd_micros)
 }
 
 fn usd_micros(usd: f64) -> u64 {

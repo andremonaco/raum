@@ -4,9 +4,8 @@ use serde_json::json;
 
 use super::*;
 use crate::doppel::duty::engine::due_now;
-use crate::doppel::duty::{Budget, Opened, PaceNeed, Paid, SpendGate, spend_gate, tell};
+use crate::doppel::duty::{Opened, tell};
 use crate::doppel::store::{DoppelStore, DutyFilter};
-use crate::doppel::tempo::Pace;
 
 /// 4 Dec 2026, 12:00 UTC.
 const NOW: u64 = 1_796_385_600_000;
@@ -488,20 +487,6 @@ fn a_recipe_duty_never_takes_a_model_step_or_spends() {
     // The engine never steps it (no model step, no paid step).
     assert!(due_now(&store, "p", &BTreeMap::new(), NOW + DAY_MS).is_empty());
     assert_eq!(store.duties("p", DutyFilter::Live).len(), 1);
-    // And no paid step may start for it, whatever the budget.
-    let budget = Budget {
-        spent: false,
-        pace: Pace::Full,
-        frees_at_ms: None,
-    };
-    let paid = Paid {
-        estimate_micros: Some(1),
-        need: PaceNeed::Urgent,
-    };
-    assert!(matches!(
-        spend_gate(&duty, Some(paid), budget),
-        SpendGate::Refuse { .. }
-    ));
     // Opening it again for the same tag is the same duty.
     assert!(matches!(
         store

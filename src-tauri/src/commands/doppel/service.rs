@@ -60,8 +60,8 @@ use raum_core::doppel::{
 use raum_core::doppel::{ActivityBoard, ActivityKind, ActivityToken, DoppelActivity, Selection};
 use raum_core::doppel::{Actor, DutyFilter, DutyKind, Episode, learning};
 use raum_core::doppel::{
-    Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, budget_share,
-    build_scout_prompt,
+    Capability, Pace, SCOUT_SYSTEM_PROMPT, Tempo, WATCH_DEPENDENCIES, build_scout_prompt,
+    project_share,
 };
 use raum_core::doppel::{
     HYDRATE_SYSTEM_PROMPT, HydrationPhase, HydrationRead, HydrationScope, PassTally, ProjectState,
@@ -2242,19 +2242,10 @@ impl DoppelService {
         ok
     }
 
-    /// Weight of every visible project (`Ledger::budget_weight`: its focus,
-    /// commitments and recent work), for splitting the daily budget.
-    pub(crate) fn weights(&self, state: &AppHandleState, now: u64) -> Vec<u32> {
-        let slugs = state
-            .config_store
-            .lock()
-            .ok()
-            .and_then(|s| s.list_project_slugs().ok())
-            .unwrap_or_default();
-        slugs
-            .iter()
-            .map(|slug| self.ledger(slug).budget_weight(now))
-            .collect()
+    /// The project's daily cap of looks (`tempo::project_share`): the day's
+    /// runs split equally between the projects doppel is on for.
+    pub(crate) fn look_cap(state: &AppHandleState, cfg: &DoppelConfig) -> u32 {
+        project_share(cfg.daily_run_cap, Self::active_projects_in(state).len())
     }
 
     /// Count a scout at launch, including attempts that fail or are canceled.
@@ -3972,7 +3963,7 @@ impl DoppelService {
                 }
                 outside_may = false;
             }
-            if !within_share(&ledger, self.look_share(&state, &cfg, &ledger, now)) {
+            if !within_share(&ledger, Self::look_cap(&state, &cfg)) {
                 return Err(RunSkip::DailyCap);
             }
         }
@@ -4165,26 +4156,9 @@ impl DoppelService {
         Ok(())
     }
 
-    /// How many looks the project may use today: its share of the daily
-    /// cap, by how much its situation weighs against the others'.
-    fn look_share(
-        &self,
-        state: &AppHandleState,
-        cfg: &DoppelConfig,
-        ledger: &Ledger,
-        now: u64,
-    ) -> u32 {
-        budget_share(
-            cfg.daily_run_cap,
-            ledger.budget_weight(now),
-            &self.weights(state, now),
-            3,
-        )
-    }
-
     /// The gates the outside run passes again right before it starts, the
     /// look before it having spent what it did: the day's dollar budget
-    /// and the project's share of looks.
+    /// and the project's daily cap of looks.
     fn outside_gate<R: Runtime>(&self, app: &AppHandle<R>, slug: &str) -> Result<(), RunSkip> {
         let state: tauri::State<'_, AppHandleState> = app.state();
         let cfg = {
@@ -4195,7 +4169,7 @@ impl DoppelService {
             return Err(RunSkip::BudgetSpent);
         }
         let ledger = self.ledger(slug);
-        if !within_share(&ledger, self.look_share(&state, &cfg, &ledger, now_ms())) {
+        if !within_share(&ledger, Self::look_cap(&state, &cfg)) {
             return Err(RunSkip::DailyCap);
         }
         Ok(())

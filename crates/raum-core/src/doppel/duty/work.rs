@@ -25,9 +25,8 @@ use serde_json::Value;
 
 use super::engine::watch_of;
 use super::{
-    Actor, Budget, DAY_MS, Duty, DutyKind, DutyState, Evidence, EvidenceSource, HOUR_MS,
-    MAX_ATTEMPTS, NewDuty, PaceNeed, Paid, SpendGate, Tell, backoff_ms, evolve, maintain, one_line,
-    operate, respond, spend_gate, tidy, work_title,
+    Actor, Budget, Duty, DutyKind, DutyState, Evidence, EvidenceSource, HOUR_MS, MAX_ATTEMPTS,
+    NewDuty, Tell, backoff_ms, evolve, maintain, one_line, operate, respond, tidy, work_title,
 };
 use crate::doppel::effects::VerdictKind;
 use crate::doppel::model::WorkKind;
@@ -36,7 +35,6 @@ use crate::doppel::prompt::identity;
 use crate::doppel::secrets::redact_text;
 use crate::doppel::select::{self, Candidate};
 use crate::doppel::situation::{Rung, Selection, Situation};
-use crate::doppel::tempo::Pace;
 use crate::doppel::{
     WATCH_AUDIT, WATCH_DEPENDABOT_PRS, WATCH_IDEAS, WATCH_ISSUES, WATCH_LOGS,
     WATCH_SECURITY_ALERTS, WATCH_TIDY,
@@ -50,10 +48,13 @@ mod tests;
 pub const ASK_STEP: &str = "ask";
 
 /// The result a step waiting for the budget leaves on its duty, so its line
-/// reads "waiting for the budget until …" (`spend_gate`'s reason; the
-/// frontend's `DOPPEL_BUDGET_WAIT`). Any other wait, or the step running,
-/// clears it.
+/// reads "waiting for the budget" ([`step_gate`]'s reason; the frontend's
+/// `DOPPEL_BUDGET_WAIT`). Any other wait, or the step running, clears it.
 pub const BUDGET_WAIT: &str = "Waiting for the budget";
+
+/// Paid runs one duty may use on its own, of any kind: the safety default
+/// under the budget. A click is not counted against it.
+pub const RUNS_PER_DUTY: u32 = 3;
 
 /// Longest summary a step's answer leaves on its duty.
 pub(super) const MAX_SUMMARY_CHARS: usize = 300;
@@ -78,7 +79,7 @@ pub enum Tier {
     Strong,
 }
 
-/// What one kind is, costs and may do on its own.
+/// What one kind is and when the budget lets it run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KindSpec {
     pub kind: DutyKind,
@@ -91,14 +92,11 @@ pub struct KindSpec {
     /// anything due within a day).
     pub rung: Rung,
     pub tier: Tier,
-    /// Model runs one duty may use on its own.
-    pub run_cap: u32,
-    /// What one duty may cost on its own, in millionths of a dollar.
-    pub cost_cap_micros: u64,
-    /// Steps of this kind per project and day.
-    pub daily_runs: u32,
-    /// How much of the budget must be left for its step.
-    pub pace: PaceNeed,
+    /// Work that can wait for a better day: its step runs only with more
+    /// than half of the budget left (`Pace::optional`), as the pace promises
+    /// for exploring and a tidy pass. Any other step runs while the pace
+    /// allows routine work (`Pace::routine`).
+    pub optional: bool,
     /// Its step reads text written outside the project (an issue, log
     /// lines): it runs with no tools at all, and what it decides only
     /// proposes.
@@ -115,10 +113,7 @@ pub const KINDS: &[KindSpec] = &[
         source: WATCH_ISSUES,
         rung: Rung::Demand,
         tier: Tier::Cheap,
-        run_cap: 3,
-        cost_cap_micros: 250_000,
-        daily_runs: 6,
-        pace: PaceNeed::Routine,
+        optional: false,
         outside_text: true,
         max_live: 5,
     },
@@ -128,10 +123,7 @@ pub const KINDS: &[KindSpec] = &[
         source: WATCH_DEPENDABOT_PRS,
         rung: Rung::Demand,
         tier: Tier::Cheap,
-        run_cap: 3,
-        cost_cap_micros: 250_000,
-        daily_runs: 4,
-        pace: PaceNeed::Routine,
+        optional: false,
         outside_text: false,
         max_live: 5,
     },
@@ -141,10 +133,7 @@ pub const KINDS: &[KindSpec] = &[
         source: WATCH_TIDY,
         rung: Rung::Upkeep,
         tier: Tier::Cheap,
-        run_cap: 2,
-        cost_cap_micros: 250_000,
-        daily_runs: 1,
-        pace: PaceNeed::Optional,
+        optional: true,
         outside_text: false,
         max_live: 1,
     },
@@ -154,10 +143,7 @@ pub const KINDS: &[KindSpec] = &[
         source: WATCH_IDEAS,
         rung: Rung::Focus,
         tier: Tier::Strong,
-        run_cap: 2,
-        cost_cap_micros: 2_000_000,
-        daily_runs: 1,
-        pace: PaceNeed::Optional,
+        optional: true,
         outside_text: false,
         max_live: 1,
     },
@@ -167,10 +153,7 @@ pub const KINDS: &[KindSpec] = &[
         source: WATCH_LOGS,
         rung: Rung::Demand,
         tier: Tier::Cheap,
-        run_cap: 2,
-        cost_cap_micros: 250_000,
-        daily_runs: 6,
-        pace: PaceNeed::Urgent,
+        optional: false,
         outside_text: true,
         max_live: 6,
     },
@@ -218,16 +201,17 @@ pub fn step_tier(duty: &Duty) -> Option<Tier> {
     )
 }
 
-/// Whether the pace leaves room for a step that needs `need`: an urgent
-/// one runs on anything but a spent budget, a routine one while half is
-/// left, an optional one only with plenty left.
+/// Whether the budget leaves room for a step of `spec`: never while it is
+/// spent; an optional step only with more than half left, any other while
+/// the pace allows routine work.
 #[must_use]
-pub fn pace_allows(need: PaceNeed, pace: Pace) -> bool {
-    match need {
-        PaceNeed::Urgent => pace != Pace::Spent,
-        PaceNeed::Routine => pace.routine(),
-        PaceNeed::Optional => pace.optional(),
-    }
+pub fn budget_allows(spec: &KindSpec, budget: Budget) -> bool {
+    !budget.spent
+        && if spec.optional {
+            budget.pace.optional()
+        } else {
+            budget.pace.routine()
+        }
 }
 
 // ---- the gate ------------------------------------------------------------
@@ -238,26 +222,18 @@ pub struct GateInput<'a> {
     pub duty: &'a Duty,
     pub spec: &'a KindSpec,
     pub budget: Budget,
-    /// What the kind's last priced step cost; `None` when unknown.
-    pub estimate_micros: Option<u64>,
     /// The project, or doppel there, is paused.
     pub paused: bool,
     /// The developer switched the kind's source off.
     pub muted: bool,
-    /// The harness's plan is nearly used (`DoppelService::backing_off`).
-    pub backing_off: bool,
     /// An agent session of the project is working.
     pub session_working: bool,
-    /// Steps of this kind in the project in the last 24 hours, and when the
-    /// oldest of them ran.
-    pub kind_runs_today: u32,
-    pub oldest_kind_run_ms: Option<u64>,
     /// Runs counted against the project's looks in the last 24 hours, and
-    /// its share of the day's runs.
+    /// its daily cap (`tempo::project_share`).
     pub look_runs_today: u32,
-    pub look_share: u32,
+    pub look_cap: u32,
     /// Stronger-agent runs in the project in the last 24 hours (and those
-    /// still running), and how many it may have.
+    /// still running), and how many it may have (`daily_strong_cap`).
     pub strong_runs_today: u32,
     pub strong_cap: u32,
     /// The developer lets doppel investigate on its own (`research =
@@ -290,10 +266,18 @@ impl Deferral {
         }
     }
 
-    fn until(why: &str, at_ms: u64) -> Self {
+    fn block(why: &str) -> Self {
         Self {
             why: why.to_string(),
-            retry_at_ms: Some(at_ms),
+            retry_at_ms: None,
+            block: true,
+        }
+    }
+
+    fn in_an_hour(why: &str, now_ms: u64) -> Self {
+        Self {
+            why: why.to_string(),
+            retry_at_ms: Some(now_ms + HOUR_MS),
             block: false,
         }
     }
@@ -301,16 +285,12 @@ impl Deferral {
 
 /// Whether a duty's paid step may start on its own now. In order: paused,
 /// muted, another step in flight, a stronger step while research is not
-/// `auto` (nothing written); then the duty's caps
-/// and the budget (`spend_gate`: a cap reached or three failed tries
-/// blocks it, a spent budget or a pace too low for the kind waits until
-/// the budget frees up, an hour when that is unknown); the plan nearly
-/// used; the kind's runs today (until the oldest is a day old); the
-/// project's share of looks, or of stronger runs; a session working there
-/// (an hour).
+/// `auto` (nothing written); three failed tries or [`RUNS_PER_DUTY`] runs
+/// (blocked on the developer); the budget and the pace ([`budget_allows`],
+/// [`BUDGET_WAIT`]), the project's daily cap of looks or of stronger runs,
+/// a session working there (each tried again in an hour).
 pub fn step_gate(g: &GateInput<'_>) -> Result<(), Deferral> {
     let now = g.now_ms;
-    let later = now + HOUR_MS;
     if g.paused {
         return Err(Deferral::skip("Paused"));
     }
@@ -324,44 +304,24 @@ pub fn step_gate(g: &GateInput<'_>) -> Result<(), Deferral> {
     if tier == Tier::Strong && !g.research_auto {
         return Err(Deferral::skip("Investigations wait for you"));
     }
-    let paid = Paid {
-        estimate_micros: g.estimate_micros,
-        need: g.spec.pace,
-    };
-    match spend_gate(g.duty, Some(paid), g.budget) {
-        SpendGate::Go => {}
-        SpendGate::Refuse { .. } => {
-            let line = if g.duty.attempts >= MAX_ATTEMPTS {
-                "Tried three times; waiting for you."
-            } else {
-                "Had its share; waiting for you."
-            };
-            return Err(Deferral {
-                why: line.to_string(),
-                retry_at_ms: None,
-                block: true,
-            });
-        }
-        SpendGate::Defer { retry_at_ms, why } => {
-            return Err(Deferral::until(&why, retry_at_ms.unwrap_or(later)));
-        }
+    if g.duty.attempts >= MAX_ATTEMPTS {
+        return Err(Deferral::block("Tried three times; waiting for you."));
     }
-    if g.backing_off {
-        return Err(Deferral::until("doppel is going easy", later));
+    if g.duty.runs >= g.duty.run_cap {
+        return Err(Deferral::block("Had its share; waiting for you."));
     }
-    if g.kind_runs_today >= g.spec.daily_runs {
-        let at = g.oldest_kind_run_ms.map_or(now + DAY_MS, |t| t + DAY_MS);
-        return Err(Deferral::until("Had its share today", at.max(now + 1)));
+    if !budget_allows(g.spec, g.budget) {
+        return Err(Deferral::in_an_hour(BUDGET_WAIT, now));
     }
-    let shared = match tier {
-        Tier::Cheap => g.look_runs_today < g.look_share,
+    let within_cap = match tier {
+        Tier::Cheap => g.look_runs_today < g.look_cap,
         Tier::Strong => g.strong_runs_today < g.strong_cap,
     };
-    if !shared {
-        return Err(Deferral::until("Had its share today", later));
+    if !within_cap {
+        return Err(Deferral::in_an_hour("Had its share today", now));
     }
     if g.session_working {
-        return Err(Deferral::until("You are working in this project", later));
+        return Err(Deferral::in_an_hour("You are working in this project", now));
     }
     Ok(())
 }
@@ -399,13 +359,13 @@ pub fn apply_deferral(duty: &mut Duty, deferral: &Deferral, now_ms: u64) -> bool
 // ---- what the picker ranks ------------------------------------------------
 
 /// A new duty of one of the five kinds, as its sync opens it: open, doppel
-/// acting next at [`ASK_STEP`], observed by code, with its kind's run and
-/// money caps (a duty without caps may not spend at all). `None` for
+/// acting next at [`ASK_STEP`], observed by code, with [`RUNS_PER_DUTY`]
+/// paid runs (a duty without runs may not spend at all). `None` for
 /// plan 40's kinds. The sync fills in the rest (anchor, detail, when the
 /// wait began).
 #[must_use]
 pub fn new_duty(kind: DutyKind, subject: &str, title: &str, now_ms: u64) -> Option<NewDuty> {
-    let spec = spec(kind)?;
+    spec(kind)?;
     Some(NewDuty {
         kind,
         subject: subject.to_string(),
@@ -414,8 +374,7 @@ pub fn new_duty(kind: DutyKind, subject: &str, title: &str, now_ms: u64) -> Opti
         next_actor: Actor::Doppel,
         step: ASK_STEP.to_string(),
         origin: Origin::ObservedByCode,
-        run_cap: spec.run_cap,
-        cost_cap_micros: spec.cost_cap_micros,
+        run_cap: RUNS_PER_DUTY,
         observed_at_ms: now_ms,
         ..NewDuty::default()
     })

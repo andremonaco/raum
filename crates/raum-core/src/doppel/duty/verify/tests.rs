@@ -2,9 +2,8 @@
 //! half of release test 3.
 
 use super::*;
+use crate::doppel::duty::backoff_ms;
 use crate::doppel::duty::engine::{self, Seen, pairs_to_check};
-use crate::doppel::duty::{Budget, SpendGate, backoff_ms, spend_gate};
-use crate::doppel::tempo::Pace;
 
 const SLUG: &str = "p";
 const NOW: u64 = 1_796_000_000_000;
@@ -848,18 +847,12 @@ fn applied_verify_seqs_only_for_written_claims() {
 }
 
 /// Release test 3, the free half: with the budget spent, a check is still
-/// settled from the CI the beat recorded. Following up costs nothing, so the
-/// gate lets every free step through and the engine never asks it.
+/// settled from the CI the beat recorded. Following up costs nothing: the
+/// engine has no budget gate at all.
 #[test]
 fn budget_spent_still_settles_check_from_recorded_ci() {
     let (_dir, store) = fresh();
-    let duty = skipped_cargo_test(&store);
-    let spent = Budget {
-        spent: true,
-        pace: Pace::Spent,
-        frees_at_ms: None,
-    };
-    assert_eq!(spend_gate(&duty, None, spent), SpendGate::Go);
+    let _duty = skipped_cargo_test(&store);
     let beat = ci_seen(
         NOW + POLL,
         HEAD,

@@ -90,19 +90,12 @@ impl Ledger {
         work_state(&self.activity, &self.situation.inventory, now_ms)
     }
 
-    /// The project's weight when the daily budget is split between
-    /// projects ([`super::situation::Situation::weight`]).
-    pub fn budget_weight(&self, now_ms: u64) -> u32 {
-        self.situation.weight(now_ms, self.work_state(now_ms))
-    }
-
     /// How often doppel checks the project. `Active` while it is being
     /// worked on; else `Production` when something runs for others
     /// ([`super::situation::Situation::operated`]), a health check is
     /// allowed, or doppel learned a deployment fact it may trust (one read
     /// in outside text does not count: anyone can write one); else `Quiet`.
-    /// A learned fact sets only the cadence, never a commitment, a weight
-    /// or a rung.
+    /// A learned fact sets only the cadence, never a commitment or a rung.
     pub fn tempo(&self, now_ms: u64) -> Tempo {
         if matches!(self.work_state(now_ms), WorkState::Active { .. }) {
             Tempo::Active
@@ -253,23 +246,19 @@ impl Pace {
     }
 }
 
-/// Split a daily budget between projects by weight
-/// ([`Ledger::budget_weight`]). Every project keeps at least `floor` so a
-/// quiet one can still raise a security alert, and none more than `total`
-/// (`all` should hold `mine`; when it does not, the share still stays
-/// within the budget). Computed wide: `total` comes from a hand-editable
-/// config.
-pub fn budget_share(total: u32, mine: u32, all: &[u32], floor: u32) -> u32 {
-    let weights: u64 = all.iter().copied().map(u64::from).sum();
-    let weights = weights.max(u64::from(mine));
-    if weights == 0 {
-        return total;
-    }
-    let share = u64::from(total) * u64::from(mine) / weights;
-    u32::try_from(share)
-        .unwrap_or(u32::MAX)
-        .max(floor)
-        .min(total)
+/// Looks every project keeps a day, however many share the cap, so a quiet
+/// one can still raise a security alert.
+pub const LOOKS_FLOOR: u32 = 3;
+
+/// The project's daily cap of looks, a safety default under the budget: the
+/// day's runs (`daily_run_cap`) split equally between the `projects` doppel
+/// is on for, at least [`LOOKS_FLOOR`] and never more than `total`. What a
+/// project has going does not change it; the budget and the pace decide
+/// how much of it is used.
+#[must_use]
+pub fn project_share(total: u32, projects: usize) -> u32 {
+    let projects = u32::try_from(projects.max(1)).unwrap_or(u32::MAX);
+    (total / projects).max(LOOKS_FLOOR).min(total)
 }
 
 #[cfg(test)]
@@ -560,7 +549,7 @@ mod tests {
         assert_eq!(l.tempo(T0), Tempo::Production);
         assert!(!l.situation.operated(T0));
         assert!(l.situation.commitments.is_empty());
-        assert_eq!(l.budget_weight(T0), plain.budget_weight(T0));
+        assert_eq!(l.situation, plain.situation);
     }
 
     #[test]
@@ -581,7 +570,6 @@ mod tests {
         assert_eq!(l.knowledge.facts.len(), 4);
         assert_eq!(l.tempo(T0), Tempo::Quiet);
         assert!(l.situation.commitments.is_empty());
-        assert_eq!(l.budget_weight(T0), 1);
     }
 
     #[test]
@@ -609,33 +597,8 @@ mod tests {
         // Paused because it reads logs, it is still the developer's yes.
         l.knowledge.probes[0].paused = Some("reads log lines".into());
         assert_eq!(l.tempo(T0), Tempo::Production);
-        // Production is cadence only: nothing counts, no extra weight.
+        // Production is cadence only: nothing counts.
         assert!(!l.situation.operated(T0));
-        assert_eq!(l.budget_weight(T0), 1);
-    }
-
-    #[test]
-    fn weight_follows_the_situation_not_the_cadence() {
-        use crate::doppel::situation::{FocusEvidence, FocusSource};
-        let mut l = worked(&[(2, 1)]);
-        assert_eq!(l.tempo(T0), Tempo::Active);
-        assert_eq!(l.budget_weight(T0), 2, "1, plus 1 while worked on");
-        l.situation.set_owner_focus(
-            "ship the installer",
-            None,
-            None,
-            Origin::DeveloperTyped,
-            FocusEvidence::default(),
-            T0,
-        );
-        assert_eq!(
-            l.situation.focus.as_ref().map(|f| f.set_by),
-            Some(FocusSource::Owner)
-        );
-        assert_eq!(l.budget_weight(T0), 5);
-        l.situation
-            .observe_deployments(&[deployed("production", T0 - DAY_MS)], T0);
-        assert_eq!(l.budget_weight(T0), 7);
     }
 
     /// Turns and runs recorded while the clock ran a month ahead: once the
@@ -674,28 +637,18 @@ mod tests {
     }
 
     #[test]
-    fn budget_share_by_weight() {
-        // Ported from the split by tempo (6/2/1): weights now come from the
-        // situation, 1 to 7.
-        let all = [7, 3, 1, 1];
-        assert_eq!(budget_share(48, 7, &all, 2), 28);
-        assert_eq!(budget_share(48, 3, &all, 2), 12);
-        assert_eq!(budget_share(48, 1, &all, 2), 4);
-        assert_eq!(budget_share(40, 7, &[7], 2), 40);
-    }
-
-    #[test]
-    fn budget_share_floor_and_total() {
-        let all = [7, 3, 1, 1];
-        assert_eq!(budget_share(10, 1, &all, 2), 2, "the floor");
-        // A huge hand-edited cap does not overflow.
-        assert_eq!(budget_share(u32::MAX, 7, &[7], 2), u32::MAX);
-        // Missing from the list, or a floor above the cap: never more than
-        // the whole budget.
-        assert_eq!(budget_share(40, 7, &[1], 2), 40);
-        assert_eq!(budget_share(1, 1, &all, 3), 1);
-        // No weight anywhere: the whole budget.
-        assert_eq!(budget_share(40, 0, &[], 2), 40);
+    fn every_project_gets_the_same_share_of_looks() {
+        assert_eq!(project_share(96, 1), 96);
+        assert_eq!(project_share(96, 4), 24);
+        assert_eq!(
+            project_share(96, 0),
+            96,
+            "no project counted: the whole cap"
+        );
+        // The floor, but never more than the whole cap.
+        assert_eq!(project_share(10, 6), LOOKS_FLOOR);
+        assert_eq!(project_share(1, 4), 1);
+        assert_eq!(project_share(u32::MAX, 1), u32::MAX);
     }
 
     #[test]

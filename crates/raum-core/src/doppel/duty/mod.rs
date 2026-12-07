@@ -10,8 +10,8 @@
 //! The record is stored in the `duties` table ([`DoppelStore::open_duty`],
 //! [`DoppelStore::update_duty`], [`DoppelStore::duties`]); this module holds
 //! the types and the pure rules: subjects and ids, the revision of a
-//! worktree, check keys, when a duty tells the developer, and the spending
-//! gate for paid steps. [`engine`] steps the live duties once a beat;
+//! worktree, check keys, when a duty tells the developer, and the budget a
+//! paid step's gate reads. [`engine`] steps the live duties once a beat;
 //! [`condition`] keeps the standing failures (gap 1); [`verify`], [`fix`]
 //! and [`decision`] are the per-kind steps. [`work`] holds what the five
 //! kinds beyond them share (an issue, a hard dependency update, a tidy
@@ -370,10 +370,12 @@ pub struct Duty {
     /// change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,
-    /// With `run_cap` 0: this duty may not spend at all.
+    /// Not read: the budget bounds what a step costs. Older rows carry a
+    /// money cap per duty; the publish and recipe openers still write 0.
     pub cost_cap_micros: u64,
+    /// What its paid steps cost, in millionths of a dollar.
     pub spent_micros: u64,
-    /// Paid runs allowed; binds where a harness reports no price.
+    /// Paid runs allowed (`work::RUNS_PER_DUTY`); 0: it may not spend.
     pub run_cap: u32,
     pub runs: u32,
     pub created_at_ms: u64,
@@ -852,121 +854,15 @@ pub fn tell(before: Option<&Duty>, after: &Duty, now_ms: u64) -> Option<Tell> {
 
 // ---- spending ------------------------------------------------------------
 
-/// How badly a paid step needs to run now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaceNeed {
-    /// Runs on anything but a spent budget.
-    Urgent,
-    /// Runs while the pace allows routine work.
-    Routine,
-    /// Runs only with plenty of the budget left.
-    Optional,
-}
-
-/// A step that costs model time. `estimate_micros`: `None` when the harness
-/// reports no price; it is gated like a priced one, never taken as free.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Paid {
-    pub estimate_micros: Option<u64>,
-    pub need: PaceNeed,
-}
-
-/// The day's budget as the gate sees it.
+/// The budget as the gate of a paid step sees it: everything doppel starts
+/// on its own waits while the day's budget is spent
+/// (`DoppelService::budget_spent`) or the pace does not allow it
+/// (`DoppelService::pace`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     /// `DoppelService::budget_spent`.
     pub spent: bool,
     pub pace: Pace,
-    /// When enough of today's spending ages out to run again
-    /// ([`budget_frees_at`]); `None` when unknown.
-    pub frees_at_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpendGate {
-    Go,
-    /// Not now: try again at `retry_at_ms` (unknown: the next poll).
-    Defer {
-        retry_at_ms: Option<u64>,
-        why: String,
-    },
-    /// Never for this duty.
-    Refuse {
-        why: String,
-    },
-}
-
-/// Whether a step of `duty` may start. Only a step marked not paid
-/// (`paid == None`, `git` and `gh`) is free: it goes whatever the budget. A
-/// paid step is refused when the duty may not spend at all (no caps), would
-/// pass its money cap, has used its runs, or was tried three times; an
-/// unpriced step needs a run cap, because a money cap cannot bound it. It
-/// is deferred while the budget is spent or the pace does not allow its
-/// need.
-#[must_use]
-pub fn spend_gate(duty: &Duty, paid: Option<Paid>, budget: Budget) -> SpendGate {
-    let Some(paid) = paid else {
-        return SpendGate::Go;
-    };
-    let refuse = |why: &str| SpendGate::Refuse {
-        why: why.to_string(),
-    };
-    if duty.cost_cap_micros == 0 && duty.run_cap == 0 {
-        return refuse("This may not spend.");
-    }
-    if duty.cost_cap_micros > 0
-        && let Some(estimate) = paid.estimate_micros
-        && duty.spent_micros.saturating_add(estimate) > duty.cost_cap_micros
-    {
-        return refuse("Over what this may cost.");
-    }
-    if duty.cost_cap_micros > 0 && duty.spent_micros >= duty.cost_cap_micros {
-        return refuse("Over what this may cost.");
-    }
-    if duty.run_cap > 0 && duty.runs >= duty.run_cap {
-        return refuse("Over what this may cost.");
-    }
-    if paid.estimate_micros.is_none() && duty.run_cap == 0 {
-        return refuse("doppel cannot tell what this would cost.");
-    }
-    if duty.attempts >= MAX_ATTEMPTS {
-        return refuse("Tried three times.");
-    }
-    if budget.spent || !work::pace_allows(paid.need, budget.pace) {
-        return SpendGate::Defer {
-            retry_at_ms: budget.frees_at_ms,
-            why: work::BUDGET_WAIT.to_string(),
-        };
-    }
-    SpendGate::Go
-}
-
-/// When a spent dollar budget frees up again: today's spends (`(at_ms,
-/// micros)`, the last 24 hours) are dropped oldest first until the rest is
-/// under `budget_micros`; the last one dropped ages out 24 hours after it
-/// was spent. `None` with no budget or when it is not spent.
-#[must_use]
-pub fn budget_frees_at(spends: &[(u64, u64)], budget_micros: u64, now_ms: u64) -> Option<u64> {
-    if budget_micros == 0 {
-        return None;
-    }
-    let mut today: Vec<(u64, u64)> = spends
-        .iter()
-        .copied()
-        .filter(|(at, _)| at.saturating_add(DAY_MS) > now_ms)
-        .collect();
-    today.sort_unstable();
-    let mut total: u64 = today.iter().map(|(_, m)| m).sum();
-    if total < budget_micros {
-        return None;
-    }
-    for (at, micros) in today {
-        total -= micros;
-        if total < budget_micros {
-            return Some(at + DAY_MS);
-        }
-    }
-    None
 }
 
 /// How long a step that could not see its result waits before the next

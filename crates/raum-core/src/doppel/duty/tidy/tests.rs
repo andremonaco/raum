@@ -18,7 +18,6 @@ fn stored(new: NewDuty) -> Duty {
         result: new.result,
         origin: new.origin,
         run_cap: new.run_cap,
-        cost_cap_micros: new.cost_cap_micros,
         detail: new.detail,
         created_at_ms: NOW,
         ..Duty::default()
@@ -417,7 +416,7 @@ fn the_judge_must_answer_every_finding_once() {
         "a refused answer leaves the pass asking"
     );
     // On its last run the pass is blocked instead.
-    duty.runs = 2;
+    duty.runs = work::RUNS_PER_DUTY;
     let told = apply_answer(&mut duty, &skipped, &material, NOW).unwrap();
     assert_eq!(duty.state, DutyState::Blocked);
     assert_eq!(duty.next_actor, Actor::Developer);

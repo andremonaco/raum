@@ -1,9 +1,7 @@
-//! The day's spends one by one, so the duty engine can say when a spent
-//! budget has room again (plan 40, P4.2).
+//! The day's spends one by one, which the dollar budget adds up.
 
 use super::*;
 use raum_core::doppel::DoppelItem;
-use raum_core::doppel::duty::budget_frees_at;
 
 fn run(at_ms: u64, cost_usd: Option<f64>) -> RunRecord {
     RunRecord {
@@ -39,25 +37,6 @@ fn spends_since_lists_each_priced_spend_inside_the_window() {
         ..Ledger::default()
     };
     assert_eq!(spends_since(&refund, 0), vec![(200, 0)]);
-}
-
-#[test]
-fn a_spent_budget_frees_when_its_oldest_spends_age_out() {
-    let now = 2 * DAY_MS;
-    let ledger = Ledger {
-        runs: vec![
-            run(now - 20 * 60 * 60 * 1000, Some(0.60)),
-            run(now - 60_000, Some(0.50)),
-        ],
-        ..Ledger::default()
-    };
-    let spends = spends_since(&ledger, now - DAY_MS);
-    // One dollar a day: spent; free once the first run is a day old.
-    assert_eq!(
-        budget_frees_at(&spends, 1_000_000, now),
-        Some(now - 20 * 60 * 60 * 1000 + DAY_MS)
-    );
-    assert_eq!(budget_frees_at(&spends, 2_000_000, now), None);
 }
 
 #[test]

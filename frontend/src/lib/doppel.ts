@@ -818,9 +818,10 @@ export interface DoppelDuty {
   cleanups?: string[];
 }
 
-/** The result a step waiting for the budget leaves (`duty::spend_gate`, written by
- * `duty::work::apply_deferral`). The same text as `raum_core::doppel::duty::work::BUDGET_WAIT`;
- * a Rust test (`the_budget_wait_is_the_text_the_frontend_reads`) checks that they match. */
+/** The result a step waiting for the budget leaves (`duty::work::step_gate`, written by
+ * `duty::work::apply_deferral`; it is tried again in an hour). The same text as
+ * `raum_core::doppel::duty::work::BUDGET_WAIT`; a Rust test
+ * (`the_budget_wait_is_the_text_the_frontend_reads`) checks that they match. */
 export const DOPPEL_BUDGET_WAIT = "Waiting for the budget";
 
 export const doppelDutyLive = (d: Pick<DoppelDuty, "state">): boolean =>
@@ -864,10 +865,7 @@ export function doppelDutyLine(d: DoppelDuty, now: number): string {
     case "developer":
       return `${d.title} — ${d.result ?? "waiting on you"}${due}`;
     case "doppel": {
-      if (d.result === DOPPEL_BUDGET_WAIT) {
-        const until = d.retryAtMs != null ? ` until ${doppelWhen(d.retryAtMs, now)}` : "";
-        return `${d.title} — waiting for the budget${until}${due}`;
-      }
+      if (d.result === DOPPEL_BUDGET_WAIT) return `${d.title} — waiting for the budget${due}`;
       const next =
         d.retryAtMs != null && d.retryAtMs > now
           ? ` · next try ${doppelWhen(d.retryAtMs, now)}`

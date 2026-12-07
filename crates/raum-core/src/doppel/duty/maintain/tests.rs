@@ -58,7 +58,6 @@ fn stored(new: NewDuty) -> Duty {
         origin: new.origin,
         anchor: new.anchor,
         run_cap: new.run_cap,
-        cost_cap_micros: new.cost_cap_micros,
         created_at_ms: new.created_at_ms.unwrap_or(NOW),
         detail: new.detail,
         ..Duty::default()

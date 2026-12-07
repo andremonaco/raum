@@ -30,9 +30,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use raum_core::config::{Autonomy, DoppelConfig, TrackedSession};
+use raum_core::doppel::duty::Tell;
 use raum_core::doppel::duty::condition::sync_conditions;
 use raum_core::doppel::duty::engine::{self, Seen, WatchAnswer};
-use raum_core::doppel::duty::{Tell, budget_frees_at};
 use raum_core::doppel::{
     DutyFilter, Ledger, ThreadMessage, ThreadRole, WATCH_DEPENDABOT_PRS, WATCH_ISSUES, WATCH_LOGS,
     WATCH_OPERATIONS, WATCH_SECURITY_ALERTS, WATCH_TIDY,
@@ -42,12 +42,10 @@ use tauri::{AppHandle, Manager, Runtime};
 use tracing::warn;
 
 use super::service::{
-    DoppelService, now_ms, observer_harness, project_session_working, spends_since, watch_skipped,
+    DoppelService, now_ms, observer_harness, project_session_working, watch_skipped,
 };
 use super::watch::WatchReport;
 use crate::state::AppHandleState;
-
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Bring the project's duties up to this beat: answers → conditions →
 /// reads → step → tells, then the explorations and the tidy pass. Called
@@ -274,30 +272,5 @@ impl DoppelService {
         if let Err(e) = self.append(slug, message) {
             warn!(error = %e, project = slug, "doppel: thread append failed");
         }
-    }
-
-    /// When the day's dollar budget has room again: the oldest spends of
-    /// the last 24 hours, across projects, age out. `None` when it is not
-    /// spent, or the budget is a share of the plan (or there is none).
-    pub(super) fn budget_frees_at(
-        &self,
-        state: &AppHandleState,
-        cfg: &DoppelConfig,
-    ) -> Option<u64> {
-        if cfg.daily_budget_cents == 0 {
-            return None;
-        }
-        let now = now_ms();
-        let slugs = state
-            .config_store
-            .lock()
-            .ok()
-            .and_then(|s| s.list_project_slugs().ok())
-            .unwrap_or_default();
-        let spends: Vec<(u64, u64)> = slugs
-            .iter()
-            .flat_map(|slug| spends_since(&self.ledger(slug), now.saturating_sub(DAY_MS)))
-            .collect();
-        budget_frees_at(&spends, u64::from(cfg.daily_budget_cents) * 10_000, now)
     }
 }

@@ -115,7 +115,7 @@ claude_statusline         = false
 | `doppel.daily_budget_cents`               | `0`                                                              | US cents doppel may spend per rolling 24 h across all projects, counted from the cost its runs and the sessions it started report. Once spent, nothing it starts on its own runs; what you ask for still does. `0` = no limit. |
 | `doppel.heartbeat_minutes`                | `30`                                                             | Minutes between watch polls per project. `0` disables the heartbeat. |
 | `doppel.ideas_days`                       | `0`                                                              | Days between timed improvement-idea looks by the stronger agent. `0` = never. |
-| `doppel.daily_run_cap`                    | `96`                                                             | Triage looks per rolling 24 h, shared by all projects and split by tempo. |
+| `doppel.daily_run_cap`                    | `96`                                                             | Triage looks per rolling 24 h, shared by all projects and split equally between those doppel is on for. |
 | `doppel.daily_scout_cap`                  | `12`                                                             | Cheap online research scouts per rolling 24 h across all projects. `0` switches dependency research off. |
 | `doppel.daily_strong_cap`                 | `6`                                                              | Stronger-agent investigations per project per rolling 24 h. |
 | `doppel.research`                         | `"ask"`                                                          | May doppel dispatch a read-only investigation: `auto` / `ask` / `off`. |

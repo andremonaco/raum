@@ -131,14 +131,12 @@ it already sees, and the tempo sets only how often it checks:
 | quiet        | anything else                                    | every 16th heartbeat | once a day |
 
 Every watch runs in every tempo; quiet only means less often. What doppel
-works on, how much of the daily budget of looks a project gets and how many
-of its dependencies are researched follow where the project stands, not its
-tempo: the budget is split by weight (1, plus 3 for a focus you set or 2 for
-one doppel guessed, plus 2 when something runs for others, a release people
-rely on or a promise is open, plus 1 while you work on it; at most 7), with a
-small floor so every project can still raise an alert. A fact doppel learned
-from the project's files only sets the tempo: it never counts as something
-running for others. Tempo is doppel's own business and is not shown per
+works on and how many of its dependencies are researched follow where the
+project stands, not its tempo. The daily looks are split equally between
+the projects doppel is on for, at least 3 each, so every project can still
+raise an alert; your budget decides how much of that is used. A fact doppel
+learned from the project's files only sets the tempo: it never counts as
+something running for others. Tempo is doppel's own business and is not shown per
 project; the usage line under the chat's message box says why it works as
 much as it does when you rest the pointer on it.
 
@@ -1469,9 +1467,9 @@ spaced by tempo (two minutes when active, six hours in production, a day when
 quiet), except for what cannot wait: a failing health check, deployment or
 build, an audit finding or a security alert is looked at right away, whatever
 the tempo. All projects share `daily_run_cap` background looks per 24 hours
-(default 96), split by what each project has going (see "How often it checks"
-above); the line under the chat's message box
-shows the project's share. Studies do not count against it. A message to
+(default 96), split equally between the projects doppel is on for, at least
+3 each (see "How often it checks" above); the line under the chat's message
+box shows the project's share. Studies do not count against it. A message to
 doppel starts no look: it is sorted into what it changes and answered on its
 own (see "The chat"). A look
 takes the oldest 40 journal entries and works through a backlog look by look;
@@ -1695,8 +1693,8 @@ budget is left (the tighter of the two when both are known).
 | nothing            | holds back, as above |
 
 Inside that, how often doppel checks still follows each project's tempo,
-and each project's share follows what it has going: commitments, what you
-are working toward, recent work. The line under the
+and what it works on first follows what each project has going:
+commitments, what you are working toward, recent work. The line under the
 message box says when doppel is going easy. The run counts that bound a day
 (`daily_run_cap`, `daily_strong_cap`, `daily_scout_cap`) and the check
 interval (`heartbeat_minutes`) are safety defaults in `config.toml`, not
@@ -1708,16 +1706,16 @@ defaults.
 waiting for an answer, a dependency update that needs a decision, a tidy
 pass, an exploration, an error in a log) need a model run now and then to
 judge the next step. An exploration or a tidy pass needs more than half of
-the budget left, an issue or an update more than a fifth; explaining an
-error in a log runs until the budget is spent. Code picks such
-a step the way it picks a look, and the step passes the same budget: the
-dollar budget and the pace, your plan, the project's share of the day's
-runs, and nobody working in the project. Each kind also has a few runs a
-day of its own, and each thing it follows a cap on runs and cost; past that
-cap it waits for you and says so. A step that has to wait says why and
-until when. Only one such step runs at a time, across all projects. Its runs
-count toward the project's daily looks, but the next regular look does not
-wait for it.
+the budget left; an issue, an update or an error in a log more than a
+fifth. Code picks such a step the way it picks a look, and the step passes
+the same budget: the dollar budget and the pace (your plan included), the
+project's share of the day's looks, and nobody working in the project.
+Each thing it follows gets at most three runs on its own; after those, or
+after three tries that failed, it waits for you and says so. A step that
+has to wait is tried again in an hour; one held back by the budget says
+"waiting for the budget". Only one such step runs at a time, across all
+projects. Its runs count toward the project's daily looks, but the next
+regular look does not wait for it.
 
 The line under the chat's message box shows only what doppel used today:
 dollars (against the budget when one is set), the share of your plan, and
