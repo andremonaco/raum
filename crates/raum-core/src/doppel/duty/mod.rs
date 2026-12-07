@@ -974,31 +974,6 @@ pub fn backoff_ms(attempts: u32) -> u64 {
 
 // ---- reading -------------------------------------------------------------
 
-/// Live duties whose date or next try falls in `[from_ms, to_ms]`, earliest
-/// first: what came due while raum was closed. Lateness is read from
-/// `due_ms` against the window; it is not stored.
-#[must_use]
-pub fn due_between(duties: &[Duty], from_ms: u64, to_ms: u64) -> Vec<&Duty> {
-    let inside = |t: Option<u64>| t.filter(|t| (from_ms..=to_ms).contains(t));
-    let mut found: Vec<(u64, &Duty)> = duties
-        .iter()
-        .filter(|d| d.state.is_live())
-        .filter_map(|d| {
-            [inside(d.due_ms), inside(d.retry_at_ms)]
-                .into_iter()
-                .flatten()
-                .min()
-                .map(|t| (t, d))
-        })
-        .collect();
-    found.sort_by(|(ta, a), (tb, b)| {
-        ta.cmp(tb)
-            .then(a.created_at_ms.cmp(&b.created_at_ms))
-            .then(a.id.cmp(&b.id))
-    });
-    found.into_iter().map(|(_, d)| d).collect()
-}
-
 /// At most this many lines of what is owed go into a prompt.
 pub const MAX_OWED_LINES: usize = 12;
 

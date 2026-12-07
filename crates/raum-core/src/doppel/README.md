@@ -125,7 +125,7 @@ Each names the code that enforces it. Never loosen one without a test.
 - `process`: process groups, killed when raum quits.
 - `publish`: reviews and pushes a fix's commit.
 - `reach`: banners, and when the user left.
-- `runtime`: quits and gaps; hands back owed work.
+- `runtime`: the alive mark and gaps; restarts a cut-off investigation; hands back owed work.
 - `situation`: code-only inventory of where a project stands.
 - `understanding`: overview, check question, later notes.
 - `watch`: model-free watch collectors.

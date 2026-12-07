@@ -149,6 +149,11 @@ pub struct DoppelItem {
     /// The user asked for this item to be investigated.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub research_requested: bool,
+    /// An investigation of it is running: set when one starts, cleared when
+    /// it ends. Still set when raum starts, it was cut off by the quit (or
+    /// a crash).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub research_running: bool,
     /// What a look wanted a stronger agent to do with this while that was
     /// set to "when I click": shown on the card as doppel's recommendation.
     #[serde(skip_serializing_if = "Option::is_none")]

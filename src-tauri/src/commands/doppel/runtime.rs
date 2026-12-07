@@ -1,222 +1,58 @@
 //! When doppel ran and when it did not (`raum_core::doppel::runtime`). The
-//! heartbeat marks doppel alive every tick; quitting raum records the quit
-//! and what it cut off, and stops every process doppel started
-//! ([`super::process::kill_all_groups`]); the next start turns the span in
-//! between into one stored gap, and the first beat after it publishes what
-//! the quit left owed on fixes and lines ([`owed`]).
+//! heartbeat marks doppel alive every tick, and so does quitting raum, which
+//! also stops every process doppel started
+//! ([`super::process::kill_all_groups`]); the next start turns the span
+//! since the mark into one stored gap, starts again an investigation the
+//! developer asked for that the quit cut off ([`catch_up`]), and the first
+//! beat after it publishes what the quit left owed on fixes ([`owed`]).
 
-use std::collections::HashSet;
-
-use raum_core::config::DoppelConfig;
 use raum_core::doppel::duty::evolve::{self, STEP_EXPLORING};
-use raum_core::doppel::runtime::{
-    CaughtUp, CaughtUpKind, Interrupted, KEY_ALIVE, KEY_INTERRUPTED, KEY_QUIT, RoutineSlot,
-    RuntimeGap, caught_up, closed_gap,
-};
-use raum_core::doppel::sources::{SourceState, SourceStatus, routine_status};
-use raum_core::doppel::{ActivityKind, DoppelStore, DutyFilter, DutyKind, Ledger, ThreadRole};
+use raum_core::doppel::runtime::{KEY_ALIVE, RuntimeGap, closed_gap};
+use raum_core::doppel::{DoppelStore, DutyFilter, DutyKind, Ledger, ThreadRole};
 use tauri::{AppHandle, Manager, Runtime};
 use tracing::{debug, info, warn};
 
 use super::publish::PublishKind;
 use super::service::{DoppelService, Research, emit_changed, skip_text};
 
-/// What the start found of the last run.
-#[derive(Debug, Default)]
-pub(super) struct Started {
-    /// The span doppel did not run, stored; `None` for a first start or a
-    /// short restart.
-    pub(super) gap: Option<RuntimeGap>,
-    /// What the last quit cut off, whatever the length of the gap.
-    pub(super) interrupted: Vec<Interrupted>,
-}
-
-/// doppel starts: store the gap since it last ran, if there is one worth
-/// telling, and take what the last quit cut off. From here on doppel is
-/// alive.
-pub(super) fn begin(store: &DoppelStore, now: u64) -> Started {
-    let interrupted: Vec<Interrupted> = store
-        .runtime_get(KEY_INTERRUPTED)
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-    let alive = store.runtime_ms(KEY_ALIVE);
-    let quit = store.runtime_ms(KEY_QUIT);
-    let gap = closed_gap(alive, quit, now).and_then(|(from_ms, to_ms, clean)| {
-        let mut gap = RuntimeGap {
+/// doppel starts: store the gap since it was last alive, if there is one
+/// worth telling. From here on doppel is alive.
+pub(super) fn begin(store: &DoppelStore, now: u64) {
+    if let Some((from_ms, to_ms)) = closed_gap(store.runtime_ms(KEY_ALIVE), now) {
+        let gap = RuntimeGap {
             id: 0,
             from_ms,
             to_ms,
-            clean,
-            interrupted: interrupted.clone(),
-            caught_up: Vec::new(),
         };
         match store.record_gap(&gap) {
-            Ok(id) => {
-                gap.id = id;
-                info!(from_ms, to_ms, clean, "doppel: was not running");
-                Some(gap)
-            }
-            Err(e) => {
-                warn!(error = %e, "doppel: recording when it was not running failed");
-                None
-            }
+            Ok(_) => info!(from_ms, to_ms, "doppel: was not running"),
+            Err(e) => warn!(error = %e, "doppel: recording when it was not running failed"),
         }
-    });
-    let now = now.to_string();
-    if let Err(e) = store.runtime_set(&[(KEY_ALIVE, Some(&now)), (KEY_INTERRUPTED, None)]) {
-        warn!(error = %e, "doppel: marking the start failed");
     }
-    Started { gap, interrupted }
+    mark_alive(store, now);
 }
 
-/// The heartbeat ticked: doppel is running.
+/// A heartbeat tick, or the quit: doppel is (or was until now) running.
 pub(super) fn mark_alive(store: &DoppelStore, now: u64) {
     if let Err(e) = store.runtime_set(&[(KEY_ALIVE, Some(&now.to_string()))]) {
         warn!(error = %e, "doppel: marking it alive failed");
     }
 }
 
-/// raum quits: record when, and what doppel was doing then.
-pub(super) fn record_stop(store: &DoppelStore, running: Vec<Interrupted>, now: u64) {
-    let running = serde_json::to_string(&running).unwrap_or_else(|_| "[]".into());
-    let now = now.to_string();
-    if let Err(e) = store.runtime_set(&[(KEY_QUIT, Some(&now)), (KEY_INTERRUPTED, Some(&running))])
-    {
-        warn!(error = %e, "doppel: recording the quit failed");
-    }
-}
-
-/// What to do about one thing the last quit cut off. Looks, studies,
-/// scouts, reflections and duty steps are only listed (in the gap's
-/// `interrupted`): the next beat does them again when they are still due.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CutOff {
-    /// An investigation the developer asked for, with no report yet:
-    /// started again, once, as theirs.
-    Rerun {
-        project: String,
-        item_id: String,
-        title: String,
-    },
-    /// A fix whose worktree and session were being made: said on its card,
-    /// never retried by itself.
-    Fix {
-        project: String,
-        item_id: String,
-        title: String,
-    },
-}
-
-impl CutOff {
-    fn caught_up(&self, at_ms: u64) -> CaughtUp {
-        let (what, project, item_id, title) = match self {
-            Self::Rerun {
-                project,
-                item_id,
-                title,
-            } => (CaughtUpKind::Research, project, item_id, title),
-            Self::Fix {
-                project,
-                item_id,
-                title,
-            } => (CaughtUpKind::Fix, project, item_id, title),
-        };
-        CaughtUp {
-            project: project.clone(),
-            what,
-            due_ms: at_ms,
-            note: title.clone(),
-            id: Some(item_id.clone()),
+/// The investigations `ledger` still marks as running at a start: the quit
+/// (or a crash) cut them off. Clears every mark, and returns, as `(id,
+/// title)`, the ones to start again: the developer asked for them, and the
+/// card is open with no report yet. One doppel started on its own is not
+/// started again.
+pub(super) fn cut_off_research(ledger: &mut Ledger) -> Vec<(String, String)> {
+    let mut rerun = Vec::new();
+    for item in ledger.items.iter_mut().filter(|i| i.research_running) {
+        item.research_running = false;
+        if item.research_requested && item.research.is_none() && item.status.is_live() {
+            rerun.push((item.id.clone(), item.title.clone()));
         }
     }
-}
-
-/// What to do about `interrupted`, read against each project's ledger now.
-/// One entry per card, however often it was listed.
-pub(super) fn cut_offs(
-    interrupted: &[Interrupted],
-    ledger_of: impl Fn(&str) -> Ledger,
-) -> Vec<CutOff> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for cut in interrupted {
-        let Some(item_id) = cut.activity.item_id.as_deref() else {
-            continue;
-        };
-        if !matches!(
-            cut.activity.kind,
-            ActivityKind::Researching | ActivityKind::StartingFix
-        ) || !seen.insert((cut.project.clone(), cut.activity.kind, item_id.to_string()))
-        {
-            continue;
-        }
-        let ledger = ledger_of(&cut.project);
-        let Some(item) = ledger.items.iter().find(|i| i.id == item_id) else {
-            continue;
-        };
-        let (project, item_id, title) = (cut.project.clone(), item.id.clone(), item.title.clone());
-        match cut.activity.kind {
-            ActivityKind::Researching
-                if item.research_requested && item.research.is_none() && item.status.is_live() =>
-            {
-                out.push(CutOff::Rerun {
-                    project,
-                    item_id,
-                    title,
-                });
-            }
-            ActivityKind::StartingFix => out.push(CutOff::Fix {
-                project,
-                item_id,
-                title,
-            }),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// What came due in `projects` while doppel did not run (`gap`), read from
-/// their ledgers, duties and routine baselines. Nothing is written here.
-pub(super) fn gather(
-    svc: &DoppelService,
-    projects: &[(String, DoppelConfig)],
-    gap: &RuntimeGap,
-    offset_secs: i32,
-) -> Vec<CaughtUp> {
-    let mut found = Vec::new();
-    for (slug, cfg) in projects {
-        let ledger = svc.ledger(slug);
-        let duties = svc.store().duties(slug, DutyFilter::Live);
-        let state = SourceState::load(&svc.sources_path(slug));
-        let routines: Vec<RoutineSlot> = cfg
-            .routines
-            .iter()
-            .filter_map(|routine| {
-                // Only one that fires: allowed, not muted, readable.
-                if routine_status(cfg, routine, &state).0 != SourceStatus::Active {
-                    return None;
-                }
-                let schedule = routine.check().ok()?;
-                let run = state.routines.get(&routine.id())?;
-                Some(RoutineSlot {
-                    name: routine.name.trim().to_string(),
-                    schedule,
-                    since_ms: run.since_ms,
-                })
-            })
-            .collect();
-        found.extend(caught_up(
-            slug,
-            &ledger,
-            &duties,
-            &routines,
-            gap.from_ms,
-            gap.to_ms,
-            offset_secs,
-        ));
-    }
-    found
+    rerun
 }
 
 /// An exploration the developer clicked was running when raum quit: after a
@@ -251,84 +87,54 @@ pub(super) fn release_explorations(svc: &DoppelService, slug: &str, started_ms: 
     released
 }
 
-/// Catch up after a start (`started`, from [`begin`]), before the first
-/// tick. Every active project: what came due in the gap is listed on the
-/// gap (duties are not touched: the first beat advances them as always,
-/// and paid work that follows goes through the budget gates as ever),
-/// routines that fell into it get their late line when they fire, and
-/// explorations cut off go back for a click. What the quit cut off: an
-/// investigation the developer asked for is started again once; a fix
-/// being started is said on its card; the rest is listed.
+/// After a start, before the first tick, in every active project: an
+/// investigation the developer asked for that the quit cut off is started
+/// again, once, and an exploration cut off goes back for a click. What
+/// came due meanwhile needs nothing here: duties, routines and the focus
+/// are kept by date, and the first beat takes them up.
 pub(super) fn catch_up<R: Runtime>(
     svc: &DoppelService,
     app: &AppHandle<R>,
-    projects: &[(String, DoppelConfig)],
-    started: Started,
+    projects: &[String],
     now: u64,
 ) {
-    let cut = cut_offs(&started.interrupted, |slug| svc.ledger(slug));
-    if let Some(mut gap) = started.gap {
-        let offset = super::watch::local_utc_offset();
-        gap.caught_up = gather(svc, projects, &gap, offset);
-        gap.caught_up
-            .extend(cut.iter().map(|c| c.caught_up(gap.from_ms)));
-        if let Err(e) = svc.store().update_gap(gap.id, &gap) {
-            warn!(error = %e, "doppel: recording what came due while closed failed");
-        }
-    }
-    for (slug, _) in projects {
-        if release_explorations(svc, slug, now) > 0 {
+    for slug in projects {
+        let mut rerun = Vec::new();
+        svc.mutate(slug, |ledger, _| {
+            let marked = ledger.items.iter().any(|i| i.research_running);
+            rerun = cut_off_research(ledger);
+            marked
+        });
+        if release_explorations(svc, slug, now) > 0 || !rerun.is_empty() {
             emit_changed(app, slug);
         }
-    }
-    for c in cut {
-        match c {
-            CutOff::Fix {
-                project,
-                item_id,
-                title,
-            } => {
-                svc.post(
-                    &project,
-                    ThreadRole::Event,
-                    &format!("Starting the fix for \"{title}\" was cut off when raum quit."),
-                    Some(&item_id),
-                );
-                emit_changed(app, &project);
-            }
-            CutOff::Rerun {
-                project,
-                item_id,
-                title,
-            } => {
-                // Said at once: a run the developer asked for is not held
-                // back by the budget, so it starts unless doppel is off or
-                // busy with that card, which is said after it.
-                svc.post(
-                    &project,
-                    ThreadRole::Event,
-                    &format!(
-                        "The investigation of \"{title}\" was cut off when raum quit; \
-                         I started it again."
-                    ),
-                    Some(&item_id),
-                );
-                emit_changed(app, &project);
-                let (svc, app) = (svc.clone(), app.clone());
-                tauri::async_runtime::spawn(async move {
-                    let research = Research::Item(item_id.clone());
-                    if let Err(skip) = svc.research(&app, &project, research, true).await {
-                        debug!(project = %project, ?skip, "doppel: rerun did not start");
-                        svc.post(
-                            &project,
-                            ThreadRole::Event,
-                            &format!("It did not start again: {}.", skip_text(skip)),
-                            Some(&item_id),
-                        );
-                        emit_changed(&app, &project);
-                    }
-                });
-            }
+        for (item_id, title) in rerun {
+            // Said at once: a run the developer asked for is not held back
+            // by the budget, so it starts unless doppel is off or busy with
+            // that card, which is said after it.
+            svc.post(
+                slug,
+                ThreadRole::Event,
+                &format!(
+                    "The investigation of \"{title}\" was cut off when raum quit; \
+                     I started it again."
+                ),
+                Some(&item_id),
+            );
+            let (svc, app, project) = (svc.clone(), app.clone(), slug.clone());
+            tauri::async_runtime::spawn(async move {
+                let research = Research::Item(item_id.clone());
+                if let Err(skip) = svc.research(&app, &project, research, true).await {
+                    debug!(project = %project, ?skip, "doppel: rerun did not start");
+                    svc.post(
+                        &project,
+                        ThreadRole::Event,
+                        &format!("It did not start again: {}.", skip_text(skip)),
+                        Some(&item_id),
+                    );
+                    emit_changed(&app, &project);
+                }
+            });
         }
     }
 }

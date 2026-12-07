@@ -20,8 +20,7 @@
 //! * `episodes` — what the developer clicked, and what doppel or an agent did
 //!   on its own, kept by age for learning (`store/learning.rs`).
 //! * `runtime_state`, `runtime_gaps` — app-wide: when doppel was last
-//!   alive, when raum quit, and the spans it did not run
-//!   (`store/runtime.rs`).
+//!   alive, and the spans it did not run (`store/runtime.rs`).
 //! * `removed_projects` — projects removed from raum, by canonical root. Their
 //!   data stays; the next registration of the same root adopts it under its
 //!   new slug, and the old slug is retired: writes to it are refused.

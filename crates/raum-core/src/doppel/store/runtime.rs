@@ -1,6 +1,5 @@
 //! The app-wide `runtime_state` and `runtime_gaps` tables: when doppel was
-//! last alive, when raum quit, what was cut off, and the spans in which
-//! doppel did not run ([`RuntimeGap`]). Not per project, so neither is in
+//! last alive, and the spans in which it did not run ([`RuntimeGap`]). Not per project, so neither is in
 //! `PROJECT_TABLES`: adoption and `forget` leave them alone.
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -69,9 +68,11 @@ impl DoppelStore {
         .map_err(DbError::from)?;
         Ok(self.with_db(None, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // `clean` (did raum quit, or stop without quitting) is no longer
+            // told apart; the schema keeps the column.
             tx.execute(
-                "INSERT INTO runtime_gaps (from_ms, to_ms, clean, body) VALUES (?1, ?2, ?3, ?4)",
-                params![to_i64(gap.from_ms), to_i64(gap.to_ms), gap.clean, body],
+                "INSERT INTO runtime_gaps (from_ms, to_ms, clean, body) VALUES (?1, ?2, 1, ?3)",
+                params![to_i64(gap.from_ms), to_i64(gap.to_ms), body],
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
@@ -81,24 +82,6 @@ impl DoppelStore {
             )?;
             tx.commit()?;
             Ok(id)
-        })?)
-    }
-
-    /// Replace the stored record of gap `id` with `gap` (what was caught up
-    /// on after it). A gap no longer kept is left alone.
-    pub fn update_gap(&self, id: i64, gap: &RuntimeGap) -> Result<(), StoreError> {
-        let body = serde_json::to_string(&RuntimeGap {
-            id: 0,
-            ..gap.clone()
-        })
-        .map_err(DbError::from)?;
-        Ok(self.with_db(None, |conn| {
-            conn.execute(
-                "UPDATE runtime_gaps SET from_ms = ?2, to_ms = ?3, clean = ?4, body = ?5
-                 WHERE id = ?1",
-                params![id, to_i64(gap.from_ms), to_i64(gap.to_ms), gap.clean, body],
-            )?;
-            Ok(())
         })?)
     }
 

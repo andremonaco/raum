@@ -418,8 +418,8 @@ anyway: the project, what it is doing, and for how long. This is kept in memory 
 
 Quitting raum stops everything doppel runs in the background (looks,
 investigations, scouts, checks), so nothing of it keeps running after raum
-is gone. raum notes when it quit and what was cut off. The sessions you see
-in the grid are not stopped: they live in tmux.
+is gone. raum notes when it quit. The sessions you see in the grid are not
+stopped: they live in tmux.
 
 **Working for you.** A card doppel (or you) started a session for says so on
 its bubble: which harness is working on it, the fix's branch, **on its own**
@@ -1808,39 +1808,22 @@ each logged in the thread.
 ## When raum is closed
 
 doppel runs inside raum. When raum is closed, nothing is watched. Quitting
-raum stops what doppel runs in the background, and raum notes when it quit
-and what was cut off. If raum stopped without quitting (a crash, the
-machine turned off), it counts from the last minute doppel was running.
+raum stops what doppel runs in the background, and raum notes when it quit.
+If raum stopped without quitting (a crash, the machine turned off), it
+counts from the last minute doppel was running.
 
-When raum starts again after ten minutes or more, doppel catches up before
-anything else:
+When raum starts again:
 
-- What came due while raum was closed is noted: checks it owed you,
-  routines, and a focus that expired. Nothing it owes you is marked late in
-  its record; the next round of checks takes them up first, within your
-  budget.
-- A routine that was due while raum was closed fires once, and the look is
-  told it is late.
-- An investigation you asked for that quitting cut off is started again,
-  once, and its card says so. A fix that was being started is not started
-  again; its card says it was cut off. An exploration you clicked goes back
-  to its message for your next click. Anything else that was running is
-  only noted.
-
-The next briefing starts with it, in projects where doppel is on:
-
-- "raum was closed from 22:10 to 08:05; nothing was watched then." When
-  raum stopped without quitting: "raum stopped at about 22:10 and started
-  again at 08:05; nothing was watched then."
-- What came due meanwhile, one line each, with where a check it owed you
-  stands now: "e2e on abc was due at 06:00 while raum was closed; done."
-  (or started, or waiting). Routines and a focus that ran out are listed
-  the same way.
-- "Not watched while closed in shop: CI and issues. Checked again at
-  08:06."
-
-Its one-line summary in the chat starts with how long raum was closed. A
-briefing is shown for this even when nothing else happened.
+- An investigation you asked for that quitting (or a crash) cut off is
+  started again, once, and its card says so. An exploration you clicked
+  goes back to its message for your next click. Anything else that was
+  running is not started again; what is still due (checks it owes you,
+  routines, a focus) is taken up by the next round as always, within your
+  budget. A routine missed while raum was closed fires once.
+- After ten minutes or more, the next briefing starts with it, in projects
+  where doppel is on: "raum was closed from 22:10 to 08:05; nothing was
+  watched then." Its one-line summary in the chat starts with how long raum
+  was closed. A briefing is shown for this even when nothing else happened.
 
 A fix session keeps running in its pane while raum is closed, because it
 is a tmux session. After any start, short or long, raum picks up the fixes
@@ -1976,9 +1959,8 @@ every project, keyed by project slug:
   seen, with up to three cleaned-up examples of each group. Reads are kept
   8 days, groups 30 days after they were last seen.
 - `runtime_state` and `runtime_gaps`, for all projects together: when
-  doppel was last running, when raum last quit and what doppel was doing
-  then, and each span of ten minutes or more in which raum was closed (the
-  newest 100).
+  doppel was last running (or raum quit), and each span of ten minutes or
+  more in which raum was closed (the newest 100).
 
 Every row carries the full record as JSON in `body`, so `sqlite3 doppel.db`
 is enough to read it. Deleting the file while raum is closed resets doppel for

@@ -993,22 +993,19 @@ impl DoppelService {
         mut states: broadcast::Receiver<AgentStateChanged>,
         mut prompts: broadcast::Receiver<PromptUpdated>,
     ) {
-        // When doppel last ran: the span since then is stored as a gap.
-        // What came due meanwhile and what the quit cut off are caught up
-        // on before the first tick.
+        // When doppel was last alive: the span since then is stored as a
+        // gap. What the quit cut off is caught up on before the first tick.
         let now = now_ms();
-        let started = super::runtime::begin(&self.store, now);
-        if started.gap.is_some() || !started.interrupted.is_empty() {
-            let (svc, handle) = (self.clone(), app.clone());
-            tauri::async_runtime::spawn_blocking(move || {
-                let projects: Vec<(String, DoppelConfig)> = svc
-                    .active_projects(&handle)
-                    .into_iter()
-                    .map(|(slug, _, cfg)| (slug, cfg))
-                    .collect();
-                super::runtime::catch_up(&svc, &handle, &projects, started, now);
-            });
-        }
+        super::runtime::begin(&self.store, now);
+        let (svc, handle) = (self.clone(), app.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            let projects: Vec<String> = svc
+                .active_projects(&handle)
+                .into_iter()
+                .map(|(slug, _, _)| slug)
+                .collect();
+            super::runtime::catch_up(&svc, &handle, &projects, now);
+        });
         // Before any turn: config writes a restart cut short, then the
         // developer's messages it cut short.
         let env = chat::AppEnv { app: app.clone() };
@@ -1076,9 +1073,9 @@ impl DoppelService {
         });
     }
 
-    /// raum is quitting. Records when, and what doppel was doing then, and
-    /// kills every process doppel started (an investigation would outlive
-    /// raum otherwise: a quitting process does not drop its tasks). Only the
+    /// raum is quitting. Marks doppel alive until now, and kills every
+    /// process doppel started (an investigation would outlive raum
+    /// otherwise: a quitting process does not drop its tasks). Only the
     /// first call does anything. Called on the real exit, next to the review
     /// gate's shutdown.
     pub fn shutdown(&self) {
@@ -1090,30 +1087,14 @@ impl DoppelService {
         }
     }
 
-    /// Record the quit at `now`: when, and everything on the activity
-    /// board. `false` when it was recorded already.
+    /// Record the quit at `now`. `false` when it was recorded already.
     pub(super) fn record_quit(&self, now: u64) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         if self.inner.closing.swap(true, SeqCst) {
             return false;
         }
-        let running = self
-            .inner
-            .activity
-            .all()
-            .into_iter()
-            .map(
-                |(project, activity)| raum_core::doppel::runtime::Interrupted { project, activity },
-            )
-            .collect();
-        super::runtime::record_stop(&self.store, running, now);
+        super::runtime::mark_alive(&self.store, now);
         true
-    }
-
-    /// The activity board, for tests that cannot make an `AppHandle`.
-    #[cfg(test)]
-    pub(super) fn board(&self) -> &ActivityBoard {
-        &self.inner.activity
     }
 
     fn is_closing(&self) -> bool {
@@ -1512,19 +1493,7 @@ impl DoppelService {
             );
             for routine in &due {
                 info!(project = %slug, routine = %routine.id, "doppel: routine due");
-                let mut text = routine.report();
-                // Its slot fell while raum was closed: the look is told it
-                // is late.
-                if now.saturating_sub(routine.due_ms) > 2 * HEARTBEAT_TICK.as_millis() as u64
-                    && let Some(line) = raum_core::doppel::runtime::late_routine_line(
-                        routine.due_ms,
-                        &self.store.gaps_between(routine.due_ms, routine.due_ms),
-                        offset,
-                    )
-                {
-                    text.push('\n');
-                    text.push_str(&line);
-                }
+                let text = routine.report();
                 self.append_journal(
                     &slug,
                     JournalEntry {
@@ -3634,10 +3603,23 @@ impl DoppelService {
         .map_err(|_| RunSkip::UnknownProject)??;
 
         self.reserve_research(&key, cap)?;
-        // One doppel starts on its own is kept for learning; the
-        // developer's own request was kept as their click.
-        if let (false, Research::Item(id)) = (manual, &what) {
-            super::learning::acted_on_card(self, slug, id, Actor::Doppel, "research", None);
+        if let Research::Item(id) = &what {
+            // One doppel starts on its own is kept for learning; the
+            // developer's own request was kept as their click.
+            if !manual {
+                super::learning::acted_on_card(self, slug, id, Actor::Doppel, "research", None);
+            }
+            // Marked on the card while it runs: still marked at the next
+            // start, the quit cut it off (`runtime::catch_up`).
+            let (svc, owned, id) = (self.clone(), slug.to_string(), id.clone());
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                svc.mutate(&owned, |ledger, _| {
+                    ledger
+                        .item_mut(&id)
+                        .is_some_and(|item| !std::mem::replace(&mut item.research_running, true))
+                });
+            })
+            .await;
         }
         let (kind, about) = match &what {
             Research::Item(id) => (ActivityKind::Researching, Some(id.as_str())),
@@ -3704,6 +3686,9 @@ impl DoppelService {
         let attach = result.ok();
         let _ = tauri::async_runtime::spawn_blocking(move || {
             svc.mutate(&owned, |ledger, now| {
+                if let Some(item) = ledger.item_mut(&id) {
+                    item.research_running = false;
+                }
                 if let Some(report) = &attach {
                     let card_outside = ledger.items.iter().any(|i| i.id == id && i.outside_input);
                     // Whether it had the web, not who started it: one doppel

@@ -1527,8 +1527,6 @@ describe("<DoppelChat> first contact and an empty chat", () => {
       blind: [],
       duties: [],
       closed: [],
-      missed: [],
-      unwatched: [],
     });
     chat();
     const box = screen.getByTestId("doppel-chat-briefing");

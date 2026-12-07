@@ -2274,40 +2274,12 @@ export interface DoppelBriefing {
   /** When raum was closed in the window, oldest first: nothing was watched
    *  then. Said first. */
   closed: DoppelClosedSpan[];
-  /** What came due while raum was closed. */
-  missed: DoppelBriefMissed[];
-  /** Watches nobody looked at while raum was closed, per project. */
-  unwatched: DoppelBriefUnwatched[];
 }
 
-/** A span in which raum was closed. `clean`: it quit; otherwise it stopped
- *  without quitting and `fromMs` is its last sign of life. */
+/** A span in which raum was closed. */
 export interface DoppelClosedSpan {
   fromMs: number;
   toMs: number;
-  clean: boolean;
-}
-
-/** Something that came due while raum was closed. */
-export interface DoppelBriefMissed {
-  projectSlug: string;
-  what: "duty" | "routine" | "focus_expired";
-  dueMs: number;
-  /** The duty's title, the routine's name, the focus. */
-  note: string;
-  id?: string;
-  /** For a duty, what it is now. */
-  now?: "done" | "dropped" | "started" | "waiting";
-}
-
-/** The watches of one project nobody looked at while raum was closed. */
-export interface DoppelBriefUnwatched {
-  projectSlug: string;
-  watches: string[];
-  fromMs: number;
-  toMs: number;
-  /** When one of them answered again after raum started. */
-  checkedAgainMs?: number;
 }
 
 /** One duty in the briefing. */
@@ -2372,10 +2344,9 @@ export const setDoppelBriefing = (b: DoppelBriefing | null): void => {
 export const doppelBriefingOpen = (b: DoppelBriefing): DoppelBriefItem[] =>
   b.raised.filter((i) => i.status === "open");
 
-/** Nothing raised, handled, merged, followed or come due while the user
- *  was away. */
+/** Nothing raised, handled, merged or followed while the user was away. */
 export const doppelBriefingQuiet = (b: DoppelBriefing): boolean =>
-  b.raised.length + doppelBriefingWins(b).count + b.duties.length + b.missed.length === 0;
+  b.raised.length + doppelBriefingWins(b).count + b.duties.length === 0;
 
 /**
  * What got handled: cards closed as done (`handled` also lists cards the
@@ -2413,36 +2384,12 @@ export function doppelBriefingSummary(b: DoppelBriefing): string {
   return `While you were away (${lines.away}): ${[closed, what].filter(Boolean).join(" · ")}`;
 }
 
-/** What it is now, for a duty that came due while raum was closed. */
-const MISSED_NOW: Record<NonNullable<DoppelBriefMissed["now"]>, string> = {
-  done: "done",
-  dropped: "dropped",
-  started: "started",
-  waiting: "waiting",
-};
-
 /** When raum was closed, one sentence per span. */
 function closedLines(b: DoppelBriefing): string[] {
-  return b.closed.map((c) => {
-    const from = doppelWhen(c.fromMs, b.untilMs);
-    const to = doppelWhen(c.toMs, b.untilMs);
-    return c.clean
-      ? `raum was closed from ${from} to ${to}; nothing was watched then.`
-      : `raum stopped at about ${from} and started again at ${to}; nothing was watched then.`;
-  });
-}
-
-/** What came due while raum was closed, one sentence each. */
-function missedLine(m: DoppelBriefMissed, until: number): string {
-  const at = doppelWhen(m.dueMs, until);
-  switch (m.what) {
-    case "routine":
-      return `The routine “${m.note}” was due at ${at} while raum was closed.`;
-    case "focus_expired":
-      return `Your focus “${m.note}” ran out at ${at} while raum was closed.`;
-    default:
-      return `${m.note} was due at ${at} while raum was closed${m.now ? `; ${MISSED_NOW[m.now]}` : ""}.`;
-  }
+  return b.closed.map(
+    (c) =>
+      `raum was closed from ${doppelWhen(c.fromMs, b.untilMs)} to ${doppelWhen(c.toMs, b.untilMs)}; nothing was watched then.`,
+  );
 }
 
 /** How the face greets a briefing: pleased when something was handled,
@@ -2481,9 +2428,6 @@ export function doppelBriefingLines(
   quiet: string | null;
   /** When raum was closed: one sentence per span, said first. */
   closed: string[];
-  /** What came due meanwhile, and the watches nobody looked at, one
-   *  sentence each. */
-  missed: string[];
 } {
   const away = doppelAge(b.sinceMs, b.untilMs);
   const done = doppelBriefingWins(b).count;
@@ -2527,17 +2471,6 @@ export function doppelBriefingLines(
     cost: looks || cost ? [looks, cost].filter(Boolean).join(" · ") : null,
     quiet: doppelBriefingQuiet(b) ? "Nothing needed you." : null,
     closed: closedLines(b),
-    missed: [
-      ...b.missed.map((m) => missedLine(m, b.untilMs)),
-      ...b.unwatched.map((u) => {
-        const watches = listWords(inWatchOrder(u.watches).map(doppelWatchShort));
-        const again =
-          u.checkedAgainMs != null
-            ? `Checked again at ${doppelWhen(u.checkedAgainMs, b.untilMs)}.`
-            : "Not checked again yet.";
-        return `Not watched while closed in ${projectName(u.projectSlug)}: ${watches}. ${again}`;
-      }),
-    ],
   };
 }
 

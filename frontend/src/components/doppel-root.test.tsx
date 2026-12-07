@@ -303,8 +303,6 @@ const briefing = (over: Partial<DoppelBriefing> = {}): DoppelBriefing => ({
   blind: [],
   duties: [],
   closed: [],
-  missed: [],
-  unwatched: [],
   ...over,
 });
 
@@ -488,12 +486,7 @@ describe("<DoppelRoot> while you were away", () => {
       looks: 0,
       checked: [],
       costMicros: 0,
-      closed: [{ fromMs: at(2), toMs: at(8, 30), clean: true }],
-      missed: [
-        { projectSlug: "p", what: "duty", dueMs: at(6), note: "e2e on abc", now: "waiting" },
-        { projectSlug: "p", what: "routine", dueMs: at(7), note: "staging green" },
-        { projectSlug: "p", what: "focus_expired", dueMs: at(7, 30), note: "demo by Friday" },
-      ],
+      closed: [{ fromMs: at(2), toMs: at(8, 30) }],
     });
     backend({ since: b.sinceMs, briefing: b });
     render(() => <DoppelRoot />);
@@ -508,12 +501,8 @@ describe("<DoppelRoot> while you were away", () => {
     const view = screen.getByTestId("doppel-briefing");
     const closed = screen.getByTestId("doppel-briefing-closed");
     expect(view.firstElementChild).toBe(closed);
-    // The toast keeps two of what came due.
     expect(closed.textContent).toBe(
-      "raum was closed from 02:00 to 08:30; nothing was watched then." +
-        "e2e on abc was due at 06:00 while raum was closed; waiting." +
-        "The routine “staging green” was due at 07:00 while raum was closed." +
-        "and 1 more",
+      "raum was closed from 02:00 to 08:30; nothing was watched then.",
     );
   });
 });
