@@ -33,6 +33,8 @@ public typealias RaumGridEventCallback = @convention(c) (UnsafePointer<CChar>) -
 @MainActor
 enum GridRuntime {
     static var grid: GridView?
+    /// The picture over the webview while the window is out of sight.
+    static var cover: WebCover?
     static var callback: RaumGridEventCallback?
     /// A snapshot that arrived before the grid was created.
     static var pending: GridSnapshot?
@@ -84,6 +86,8 @@ public func raum_grid_create(_ window: UnsafeMutableRawPointer?, _ event: RaumGr
             if existing.window === nsWindow { return }
             existing.tearDown()
             GridRuntime.grid = nil
+            GridRuntime.cover?.tearDown()
+            GridRuntime.cover = nil
         }
         installEventMonitor()
         gridSessions.setFactory { GridRuntime.makeSession($0) }
@@ -93,6 +97,9 @@ public func raum_grid_create(_ window: UnsafeMutableRawPointer?, _ event: RaumGr
         grid.autoresizingMask = host.isFlipped ? [] : [.minYMargin]
         host.addSubview(grid, positioned: .above, relativeTo: nil)
         GridRuntime.grid = grid
+        GridRuntime.cover = WebCover(
+            window: nsWindow, page: WebKitPage { [weak grid] in grid?.webView() }, below: grid
+        )
         if let pending = GridRuntime.pending {
             GridRuntime.pending = nil
             grid.apply(pending)
@@ -268,6 +275,8 @@ public func raum_grid_destroy() {
     onMain {
         GridRuntime.grid?.tearDown()
         GridRuntime.grid = nil
+        GridRuntime.cover?.tearDown()
+        GridRuntime.cover = nil
         GridRuntime.callback = nil
         GridRuntime.pending = nil
         gridSessions.removeAll()

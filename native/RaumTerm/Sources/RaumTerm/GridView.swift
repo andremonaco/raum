@@ -228,10 +228,12 @@ final class GridView: CutoutView {
         }
 
         // The grid's own frame: `bounds`, CSS px from the content's top-left.
+        // (Qualified: WebKit, imported for `WebCover`, gives NSView a
+        // `webFrame` of its own.)
         let scale = window?.backingScaleFactor ?? 2
         let gridFrame = GridGeometry.snap(
-            webFrame(in: host, x: snap.bounds.x, y: snap.bounds.y,
-                     width: snap.bounds.width, height: snap.bounds.height),
+            RaumTerm.webFrame(in: host, x: snap.bounds.x, y: snap.bounds.y,
+                              width: snap.bounds.width, height: snap.bounds.height),
             scale: scale
         )
         if frame != gridFrame { frame = gridFrame }

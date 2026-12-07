@@ -273,6 +273,15 @@ JSON objects with a `type`. Rust adds nothing; it forwards to the frontend as
   tooltip over any part of it — header included — shows through. They can
   also cover canvas outside any pane (the empty-state screen when the layout
   has no panes is web and arrives as cut-outs).
+- **The webview never comes back black** (`WebCover.swift`). WebKit stops
+  drawing a page whose window is out of sight, and after long enough the
+  system reclaims its tiles: a window that returns would show them black
+  around the grid until the page process wakes. So when the window's
+  occlusion state loses `visible`, WebKit paints a snapshot of the page and
+  it is laid over the webview, under the grid; on the return it stays until
+  the page has drawn a frame (two `requestAnimationFrame`s in the client
+  world, at most 3 s), then fades out in 120 ms. It never takes the pointer,
+  and a window resized under it drops it.
 - **Look.** It must be indistinguishable from the web chrome it replaces. Take
   sizes, spacing, radii and states from `frontend/src/styles.css`
   (`.leaf-frame`, `.pane-header`, tab rules) and
