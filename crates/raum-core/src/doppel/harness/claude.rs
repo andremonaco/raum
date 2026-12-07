@@ -38,7 +38,6 @@ impl HeadlessHarness for ClaudeCode {
             // (see `worker_flags`): its permissions are tool lists, and the
             // user's own settings can widen them.
             isolated_worker: false,
-            isolated_review: false,
         }
     }
 

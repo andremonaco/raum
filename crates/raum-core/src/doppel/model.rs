@@ -231,9 +231,6 @@ pub struct DoppelItem {
     /// The commit raum pushed for that fix, last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_pushed: Option<String>,
-    /// Reviews of a reviewer's own commit on top of the fix so far (at most
-    /// two, then the fix is handed over).
-    pub fix_review_rounds: u32,
     /// The developer said no to pushing a commit of this fix: no automatic
     /// attempt starts on it until they start one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

@@ -1,7 +1,8 @@
-//! raum's publisher: no fix pushes itself. A fix session, and every
-//! reviewer that checks it, runs in a sandbox that can commit but never
-//! reach a remote. Once the fix's commit passed the review gate (when it is
-//! on), doppel asks once whether to push it (a `publish` duty), and Allow
+//! raum's publisher: no fix pushes itself. A fix session runs in a sandbox
+//! that can commit but never reach a remote. Once the fix's commit passed
+//! the review gate (when it is on, as `gh pr create` would wait for it; a
+//! reviewer's own commit on top counts as reviewed, as there), doppel asks
+//! once whether to push it (a `publish` duty), and Allow
 //! makes raum push exactly that commit to the destination recorded when the
 //! fix started and open the pull request. Where the developer let doppel
 //! push on its own (`[doppel] push = "auto"`, offered by `trust` after
@@ -38,12 +39,9 @@ use tracing::{info, warn};
 use super::DoppelService;
 use super::service::now_ms;
 use crate::commands::github::review_gate::{
-    GateStatus, ReviewGate, covers, git_common_dir, passed_exactly, service_handle,
+    GateStatus, ReviewGate, covers, git_common_dir, service_handle,
 };
 use crate::state::AppHandleState;
-
-/// Reviews of a reviewer's own commit on top of the fix before raum stops.
-const MAX_REVIEW_ROUNDS: u32 = 2;
 
 /// What one publish attempt came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +70,8 @@ pub(crate) trait PublishEnv: Send + Sync {
     /// The newest review record of `branch` in the repository whose shared
     /// git directory is `common`, worktree `path`.
     fn review(&self, common: &str, path: &str, branch: &str) -> Option<ReviewGate>;
-    /// Start an isolated review of exactly `head` in the worktree at `path`.
+    /// Ask the review gate to review `head` in the worktree at `path`, as
+    /// `gh pr create` there would.
     fn request_review(
         &self,
         path: &str,
@@ -127,7 +126,6 @@ struct Subject {
     taken_over: bool,
     live: bool,
     pushed: Option<String>,
-    review_rounds: u32,
     outside_input: bool,
     why: String,
     evidence: Vec<String>,
@@ -150,7 +148,6 @@ impl Subject {
                     taken_over: item.fix_taken_over,
                     live: item.status.is_live(),
                     pushed: item.fix_pushed.clone(),
-                    review_rounds: item.fix_review_rounds,
                     // Its own text, or an investigation that read web
                     // pages, which its fix brief carries (plan 70 A7).
                     outside_input: item.outside_input || item.research_is_outside(),
@@ -171,15 +168,11 @@ impl Subject {
         &self,
         svc: &DoppelService,
         slug: &str,
-        f: impl FnOnce(&mut bool, &mut u32, &mut Option<String>) -> bool,
+        f: impl FnOnce(&mut bool, &mut Option<String>) -> bool,
     ) {
         svc.mutate(slug, |ledger, now| match &self.kind {
             PublishKind::Fix(id) => ledger.item_mut(id).is_some_and(|i| {
-                let changed = f(
-                    &mut i.fix_handed_over,
-                    &mut i.fix_review_rounds,
-                    &mut i.fix_pushed,
-                );
+                let changed = f(&mut i.fix_handed_over, &mut i.fix_pushed);
                 if changed {
                     i.updated_at_ms = now;
                 }
@@ -325,6 +318,11 @@ pub(crate) async fn publish(
     if subject.pushed.as_deref() == Some(head.as_str()) {
         return PublishOutcome::Skipped("already pushed");
     }
+    // One question per fix: once its pull request is open, what lands on
+    // the branch is the pull request's, reviewed as any other.
+    if subject.pushed.is_some() {
+        return PublishOutcome::Skipped("its pull request is open");
+    }
     // Nowhere to push, or only to the branch the pull request targets.
     if dest.url.trim().is_empty() {
         return hand_over(svc, slug, &subject, rules::NO_REMOTE);
@@ -346,40 +344,23 @@ pub(crate) async fn publish(
     if autonomy == Autonomy::Off {
         return hand_over(svc, slug, &subject, rules::PUSH_OFF);
     }
-    // The review gate, when it is on: the question waits for its pass.
+    // The review gate, when it is on: the question waits for it, decided
+    // as the `gh` wrapper decides for `gh pr create`.
     let reviewed = env.gate_active();
     if reviewed {
-        let record = env
-            .review(&common, &worktree, &dest.branch)
-            .filter(|g| !g.interrupted());
-        match record {
-            Some(gate) if passed_exactly(&gate, &head) => {}
-            Some(gate) if covers(&gate, &head) => match gate.status {
-                GateStatus::Running => return PublishOutcome::Reviewing(head),
-                GateStatus::Failed | GateStatus::Error => {
-                    let reason = review_reason(&gate);
-                    return hand_over(svc, slug, &subject, &reason);
-                }
-                // A reviewer's own commit on top: the new head is reviewed
-                // again, at most twice.
-                GateStatus::Passed => {
-                    if subject.review_rounds >= MAX_REVIEW_ROUNDS {
-                        return hand_over(svc, slug, &subject, rules::REVIEW_ROUNDS);
-                    }
-                    subject.update(svc, slug, |_, rounds, _| {
-                        *rounds += 1;
-                        true
-                    });
-                    env.request_review(&worktree, &dest.branch, &head, &dest.base)
-                        .await;
-                    return PublishOutcome::Reviewing(head);
-                }
-                GateStatus::Overridden | GateStatus::Exempt => {
-                    env.request_review(&worktree, &dest.branch, &head, &dest.base)
-                        .await;
-                    return PublishOutcome::Reviewing(head);
-                }
-            },
+        match env.review(&common, &worktree, &dest.branch) {
+            // Whatever it reviews: a shipping reviewer may just have
+            // committed the head it will vouch for.
+            Some(gate) if gate.status == GateStatus::Running => {
+                return PublishOutcome::Reviewing(head);
+            }
+            Some(gate) if vouches(&gate, &head) => {}
+            Some(gate) if covers(&gate, &head) && !gate.interrupted() => {
+                let reason = review_reason(&gate);
+                return hand_over(svc, slug, &subject, &reason);
+            }
+            // None yet, one cut off by quitting, or one of an earlier
+            // commit.
             _ => {
                 env.request_review(&worktree, &dest.branch, &head, &dest.base)
                     .await;
@@ -396,6 +377,18 @@ pub(crate) async fn publish(
         return hand_over(svc, slug, &subject, rules::UNKNOWN_CHANGE);
     };
     ask(svc, slug, &subject, &dest, &worktree, &head, &changed)
+}
+
+/// The review gate lets `head` through, as it would let `gh pr create`
+/// through: a verdict that passed (or that the developer skipped, or a pull
+/// request from before the gate) and speaks for that commit (it started
+/// there, or its own reviewer committed it).
+pub(crate) fn vouches(gate: &ReviewGate, head: &str) -> bool {
+    covers(gate, head)
+        && matches!(
+            gate.status,
+            GateStatus::Passed | GateStatus::Overridden | GateStatus::Exempt
+        )
 }
 
 /// The files `merge_base..head` changes; `None` when git cannot say.
@@ -518,7 +511,7 @@ async fn push_and_open(
         }
     };
     let mut first = false;
-    subject.update(svc, slug, |_, _, pushed| {
+    subject.update(svc, slug, |_, pushed| {
         first = pushed.as_deref() != Some(sha);
         *pushed = Some(sha.to_string());
         first
@@ -712,7 +705,7 @@ pub(crate) async fn answer(
     let passed = !env.gate_active()
         || env
             .review(&common, &worktree, &dest.branch)
-            .is_some_and(|g| passed_exactly(&g, &sha));
+            .is_some_and(|g| vouches(&g, &sha));
     if !passed {
         return not_pushed(&format!(
             "the review gate has not passed commit {}.",
@@ -756,7 +749,7 @@ fn hand_over(svc: &DoppelService, slug: &str, subject: &Subject, reason: &str) -
 /// Mark it handed over; whether it was not already.
 fn first_hand_over(svc: &DoppelService, slug: &str, subject: &Subject) -> bool {
     let mut first = false;
-    subject.update(svc, slug, |handed, _, _| {
+    subject.update(svc, slug, |handed, _| {
         first = !*handed;
         *handed = true;
         first
@@ -905,7 +898,7 @@ impl<R: Runtime> PublishEnv for AppEnv<R> {
         );
         async move {
             if let Some(gate) = gate {
-                gate.request_publish_review(&path, &branch, &head, &base)
+                gate.request_pre_pr(&path, &branch, &head, Some(&base))
                     .await;
             }
         }

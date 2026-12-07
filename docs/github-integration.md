@@ -261,17 +261,11 @@ A custom slash command only works on a harness that has it — pin the harness
 when you use one. See
 [`[pull_requests.review_gate]`](./config.md#pull_requestsreview_gate).
 
-**doppel's fixes.** A branch a fix of doppel's runs on is reviewed
-*isolated*, before its pull request and after: every reviewer runs on raum's
-own flags only (never the ones you customised), in a sandbox without network,
-MCP servers or plugins. The ship role commits its fixes and does not push;
-the review role only reads. A reviewer whose harness cannot be kept from
-pushing (today every harness but Codex) is *skipped* and says so; it neither
-passes nor blocks. When none is left the review ends as an error: "No
-reviewer could run without push access." Only a finished, passing isolated
-review of exactly the commit counts; raum then pushes that commit and opens
-the pull request itself (see [doppel](./doppel.md), "What it may do on its
-own"). A run you skipped or one that was exempt never does.
+**doppel's fixes.** A branch a fix of doppel's runs on is reviewed like any
+other, before raum pushes it: raum waits for the gate as `gh pr create`
+would, and asks you once whether to push the commit it passed (see
+[doppel](./doppel.md), "What it may do on its own"). The branch has no
+upstream, so a shipping reviewer leaves its fixes committed for raum to push.
 
 **For agents.** raum's agent skill tells every harness: open pull requests
 with `gh pr create`; if it refuses, wait with `raum gate status --wait` and

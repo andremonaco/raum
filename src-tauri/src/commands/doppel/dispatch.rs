@@ -66,7 +66,7 @@ push the branch yourself when it is done.";
 /// Unset in a fix session's environment. An extra layer only: credential
 /// files stay reachable without the sandbox, which is what keeps it from
 /// pushing.
-pub(crate) const WORKER_UNSET_ENV: &[&str] = &[
+pub(super) const WORKER_UNSET_ENV: &[&str] = &[
     "SSH_AUTH_SOCK",
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -77,7 +77,7 @@ pub(crate) const WORKER_UNSET_ENV: &[&str] = &[
 
 /// Set in a fix session's environment: raum's `gh` refuses to open a pull
 /// request there, and git never prompts for a password.
-pub(crate) const WORKER_SET_ENV: &[(&str, &str)] =
+pub(super) const WORKER_SET_ENV: &[(&str, &str)] =
     &[(DOPPEL_WORKER_ENV, "1"), ("GIT_TERMINAL_PROMPT", "0")];
 
 /// Who asked for the fix.
@@ -367,7 +367,6 @@ pub(super) fn mark_fix_started(
     item.fix_taken_over = false;
     item.fix_handed_over = false;
     item.fix_pushed = None;
-    item.fix_review_rounds = 0;
     if origin == FixOrigin::User {
         // Their click is a new decision about this card.
         item.fix_declined = false;

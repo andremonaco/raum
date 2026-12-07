@@ -23,7 +23,6 @@ use super::search::pr_number;
 use super::types::{
     CheckBucket, DeploymentsResponse, PrTransitionKind, PullRequest, RawPr, RawRelease, RawRepo,
 };
-use raum_core::review::gate::GatePosture;
 
 /* ---------- fixtures ---------- */
 
@@ -650,7 +649,6 @@ fn gate_record(status: GateStatus) -> ReviewGate {
         started_at: 1,
         finished_at: Some(2),
         reviewers: vec![reviewer_run("codex-review", ReviewerStatus::Passed)],
-        posture: GatePosture::Normal,
     }
 }
 

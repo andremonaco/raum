@@ -48,7 +48,6 @@ impl HeadlessHarness for OpenCode {
             reports_cost: true,
             // No OS sandbox: tool lists in config only.
             isolated_worker: false,
-            isolated_review: false,
         }
     }
 

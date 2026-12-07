@@ -1588,7 +1588,6 @@ impl provides:
 | reports plan use    | yes | no² | no |
 | reports cost        | yes | no² | yes |
 | runs a fix that cannot push (`isolated_worker`) | no⁴ | yes | no |
-| runs a reviewer without network (`isolated_review`) | no⁴ | yes | no |
 
 ¹ Only on OpenCode's own provider, or when you enabled Exa search for
 OpenCode yourself; a scout then fetches registry and release pages directly.
@@ -1760,10 +1759,10 @@ in that line's ⋯ menu switches it back on. No message switches it on: only
 that Undo, or your config. An investigation or an exploration you click
 always uses the web.
 
-No fix pushes itself. A fix session doppel can keep from pushing, and every
-reviewer that checks it, runs in a sandbox without network: it changes the
-code and commits. When your review gate is on, the commit is reviewed first;
-if a reviewer changes something, the new commit is reviewed again. Then
+No fix pushes itself. A fix session doppel can keep from pushing runs in a
+sandbox without network: it changes the code and commits. When your review
+gate is on, the commit is reviewed first, as `gh pr create` would have it
+reviewed, and a reviewer's own commit on top counts as reviewed. Then
 doppel asks once in the chat: "The fix for "Key the cache by tenant" is
 committed on `doppel/…` (commit 0123456, 2 files). Push it and open the pull
 request?" **Allow** makes raum push exactly that commit and open the pull
@@ -1785,8 +1784,9 @@ raum pushes from its own process with your git login, to the remote recorded
 when the fix started, never forced, never to the default branch and without
 running any git hook. It leaves the fix to you, and says so on the card, when
 you typed into the fix session yourself, when the review did not pass, when
-the reviewers kept changing it, when the branch on the remote has commits
-nobody reviewed, or when pushing is off for the project (`push = "off"`).
+the branch on the remote has commits nobody reviewed, or when pushing is off
+for the project (`push = "off"`). Once its pull request is open, what lands
+on the branch is the pull request's: doppel asks nothing more about it.
 
 A fix set to *on its own* is still bounded: one in flight per project, two
 per project per day. Text written outside the project (an issue, someone

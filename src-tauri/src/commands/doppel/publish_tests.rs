@@ -17,7 +17,6 @@ use raum_core::provenance::PromptAuthor;
 use super::*;
 use crate::commands::doppel::dispatch::auto_fix_refusal;
 use crate::commands::github::review_gate::{ReviewerRun, ReviewerStatus, pre_pr_key};
-use raum_core::review::gate::GatePosture;
 
 const SLUG: &str = "p";
 const ITEM: &str = "aa0001";
@@ -114,7 +113,7 @@ impl PublishEnv for Env {
 }
 
 /// A review record of `head` in `status`.
-fn record(head: &str, status: GateStatus, posture: GatePosture) -> ReviewGate {
+fn record(head: &str, status: GateStatus) -> ReviewGate {
     ReviewGate {
         key: pre_pr_key("/repo/.git", BRANCH),
         number: 0,
@@ -126,12 +125,11 @@ fn record(head: &str, status: GateStatus, posture: GatePosture) -> ReviewGate {
         started_at: 1,
         finished_at: (status != GateStatus::Running).then_some(2),
         reviewers: Vec::new(),
-        posture,
     }
 }
 
 fn passed(head: &str) -> ReviewGate {
-    record(head, GateStatus::Passed, GatePosture::Isolated)
+    record(head, GateStatus::Passed)
 }
 
 fn git(cwd: &Path, args: &[&str]) -> String {
@@ -341,33 +339,31 @@ impl Fixture {
     }
 }
 
+/// The publisher reads a review as the `gh` wrapper does for `gh pr
+/// create`: a pass (or the developer's skip, or a pull request from before
+/// the gate) that speaks for the commit, never another commit's.
 #[test]
-fn passed_exactly_needs_a_finished_isolated_pass_on_that_sha() {
+fn a_review_vouches_for_a_commit_as_it_would_for_gh_pr_create() {
     let sha = "a".repeat(40);
-    assert!(passed_exactly(&passed(&sha), &sha));
-    let not = |gate: ReviewGate| assert!(!passed_exactly(&gate, &sha), "{gate:?}");
     for status in [
-        GateStatus::Running,
-        GateStatus::Failed,
-        GateStatus::Error,
+        GateStatus::Passed,
         GateStatus::Overridden,
         GateStatus::Exempt,
     ] {
-        not(record(&sha, status, GatePosture::Isolated));
+        assert!(vouches(&record(&sha, status), &sha), "{status:?}");
     }
-    // Passed, but not finished; not isolated; another sha; a reviewer
-    // commit on top.
-    not(ReviewGate {
-        finished_at: None,
-        ..passed(&sha)
-    });
-    not(record(&sha, GateStatus::Passed, GatePosture::Normal));
-    not(passed(&"b".repeat(40)));
-    not(ReviewGate {
+    for status in [GateStatus::Running, GateStatus::Failed, GateStatus::Error] {
+        assert!(!vouches(&record(&sha, status), &sha), "{status:?}");
+    }
+    assert!(!vouches(&passed(&"b".repeat(40)), &sha));
+    assert!(!vouches(&passed(""), ""));
+    // A shipping reviewer's own commit on top is what it vouches for.
+    let on_top = ReviewGate {
         reviewed_sha: Some("c".repeat(40)),
         ..passed(&sha)
-    });
-    assert!(!passed_exactly(&passed(""), ""));
+    };
+    assert!(vouches(&on_top, &"c".repeat(40)));
+    assert!(!vouches(&on_top, &"d".repeat(40)));
 }
 
 #[test]
@@ -384,25 +380,19 @@ fn nothing_is_pushed_while_the_review_runs() {
         );
         assert_eq!(env.requested(), std::slice::from_ref(&head));
         // It runs: nothing more is asked, nothing pushed.
-        env.set(record(&head, GateStatus::Running, GatePosture::Isolated));
+        env.set(record(&head, GateStatus::Running));
         assert_eq!(
             f.publish(&env).await,
             PublishOutcome::Reviewing(head.clone())
         );
         assert_eq!(env.requested().len(), 1);
-        // A normal review, a skipped one, an exempt one: none counts.
-        for status in [GateStatus::Overridden, GateStatus::Exempt] {
-            env.set(record(&head, status, GatePosture::Isolated));
-            assert_eq!(
-                f.publish(&env).await,
-                PublishOutcome::Reviewing(head.clone())
-            );
-        }
-        env.set(record(&head, GateStatus::Passed, GatePosture::Normal));
+        // A pass of another commit does not count: this one is reviewed.
+        env.set(passed(&"b".repeat(40)));
         assert_eq!(
             f.publish(&env).await,
             PublishOutcome::Reviewing(head.clone())
         );
+        assert_eq!(env.requested().len(), 2);
         assert_eq!(f.remote_head(&f.bare), None);
         assert_eq!(env.prs(), 0);
         assert!(f.events().is_empty(), "{:?}", f.events());
@@ -498,7 +488,7 @@ fn a_review_cut_off_by_quitting_is_asked_for_again() {
         let f = Fixture::new();
         let head = f.commit("src/cache.rs", "fn key() {}\n");
         let file = f.dir.join("review-gates.json");
-        let running = vec![record(&head, GateStatus::Running, GatePosture::Isolated)];
+        let running = vec![record(&head, GateStatus::Running)];
         std::fs::write(&file, serde_json::to_string(&running).unwrap()).unwrap();
         let loaded = crate::commands::github::review_gate::load_records(&file)
             .into_values()
@@ -541,55 +531,55 @@ fn a_push_the_quit_cut_off_is_finished_without_pushing_twice() {
     });
 }
 
+/// A shipping reviewer's own commit on top counts as reviewed, as for `gh
+/// pr create`: it is the commit asked about, with no second review.
 #[test]
-fn a_reviewer_commit_means_a_new_review_of_the_new_sha() {
+fn a_reviewer_commit_on_top_counts_as_reviewed() {
     let _path = path_lock();
     block_on(async {
         let f = Fixture::new();
-        let mut handed = f.commit("src/cache.rs", "fn key() {}\n");
-        let env = Env::default();
-        for round in 1..=2 {
-            // The isolated ship reviewer committed on top of what it was handed.
-            let on_top = f.commit("src/cache.rs", &format!("fn key() {{ {round} }}\n"));
-            env.set(ReviewGate {
-                reviewed_sha: Some(on_top.clone()),
-                ..passed(&handed)
-            });
-            assert_eq!(
-                f.publish(&env).await,
-                PublishOutcome::Reviewing(on_top.clone())
-            );
-            assert_eq!(env.requested().last(), Some(&on_top));
-            assert_eq!(f.item().fix_review_rounds, round);
-            handed = on_top;
-        }
-        // A third reviewer commit: raum stops and hands it over, once.
-        let on_top = f.commit("src/cache.rs", "fn key() { 3 }\n");
+        let handed = f.commit("src/cache.rs", "fn key() {}\n");
+        let on_top = f.commit("src/cache.rs", "fn key() { 1 }\n");
+        let gate = ReviewGate {
+            reviewed_sha: Some(on_top.clone()),
+            ..passed(&handed)
+        };
+        let env = Env::with(gate.clone());
+        assert_eq!(f.publish(&env).await, PublishOutcome::Asked(on_top.clone()));
+        assert!(env.requested().is_empty());
+        // Where doppel may push on its own, that commit is pushed.
+        let env = Env::auto(gate);
+        let f2 = Fixture::new();
+        let handed = f2.commit("src/cache.rs", "fn key() {}\n");
+        let on_top = f2.commit("src/cache.rs", "fn key() { 1 }\n");
         env.set(ReviewGate {
             reviewed_sha: Some(on_top.clone()),
             ..passed(&handed)
         });
-        assert_eq!(
-            f.publish(&env).await,
-            PublishOutcome::HandedOver(rules::REVIEW_ROUNDS.into())
-        );
-        assert_eq!(f.remote_head(&f.bare), None);
-        assert_eq!(f.events().len(), 1);
-        // The review of the reviewer's commit itself is what pushes.
+        assert_eq!(f2.publish(&env).await, PublishOutcome::Opened(7));
+        assert_eq!(f2.remote_head(&f2.bare), Some(on_top));
+        assert!(env.requested().is_empty());
+    });
+}
+
+/// One question per fix: once its pull request is open, a later commit on
+/// the branch is the pull request's, and raum asks nothing more.
+#[test]
+fn after_its_pull_request_opened_a_later_commit_is_not_asked_about() {
+    let _path = path_lock();
+    block_on(async {
         let f = Fixture::new();
-        let handed = f.commit("src/cache.rs", "fn key() {}\n");
-        let on_top = f.commit("src/cache.rs", "fn key() { 1 }\n");
-        let env = Env::auto(ReviewGate {
-            reviewed_sha: Some(on_top.clone()),
-            ..passed(&handed)
-        });
+        let head = f.commit("src/cache.rs", "fn key(tenant: u32) {}\n");
+        let env = Env::auto(passed(&head));
+        assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
+        let later = f.commit("src/cache.rs", "fn key(tenant: u64) {}\n");
+        env.set(passed(&later));
         assert_eq!(
             f.publish(&env).await,
-            PublishOutcome::Reviewing(on_top.clone())
+            PublishOutcome::Skipped("its pull request is open")
         );
-        env.set(passed(&on_top));
-        assert_eq!(f.publish(&env).await, PublishOutcome::Opened(7));
-        assert_eq!(f.remote_head(&f.bare), Some(on_top));
+        assert_eq!(f.pushes(), 1);
+        assert!(f.publish_duties().is_empty());
     });
 }
 
@@ -600,7 +590,7 @@ fn gate_failed_pushes_nothing() {
         for status in [GateStatus::Failed, GateStatus::Error] {
             let f = Fixture::new();
             let head = f.commit("src/cache.rs", "fn key() {}\n");
-            let mut gate = record(&head, status, GatePosture::Isolated);
+            let mut gate = record(&head, status);
             gate.reviewers = vec![ReviewerRun {
                 id: "codex-review".into(),
                 label: "Codex review".into(),
@@ -646,7 +636,7 @@ fn with_the_gate_off_it_always_asks() {
         let head = f.commit("src/cache.rs", "fn key() {}\n");
         let env = Env {
             off: true,
-            ..Env::auto(record(&head, GateStatus::Failed, GatePosture::Normal))
+            ..Env::auto(record(&head, GateStatus::Failed))
         };
         assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         assert!(env.requested().is_empty());
@@ -1047,7 +1037,7 @@ fn allow_is_bound_to_the_destination() {
         let env = Env::with(passed(&head));
         assert_eq!(f.publish(&env).await, PublishOutcome::Asked(head.clone()));
         let duty = f.publish_duties().remove(0);
-        env.set(record(&head, GateStatus::Running, GatePosture::Isolated));
+        env.set(record(&head, GateStatus::Running));
         let said = answer(&f.svc, &env, SLUG, &duty.id, true).await.unwrap();
         assert!(said.contains("the review gate has not passed"), "{said}");
         assert_eq!(f.remote_head(&f.bare), None);
@@ -1196,8 +1186,8 @@ fn an_unknown_author_in_the_worker_session_hands_over() {
 fn the_publisher_is_called_when_a_review_of_a_doppel_branch_ends() {
     let gate = include_str!("../github/review_gate.rs");
     let call = ["publish::", "after_review("].concat();
-    // At a run's end and when no reviewer could run at all.
-    assert_eq!(gate.matches(call.as_str()).count(), 2);
+    // At every run's end; the publisher leaves other branches alone.
+    assert_eq!(gate.matches(call.as_str()).count(), 1);
     let service = include_str!("service.rs");
     assert!(service.contains(&["publish::", "after_turn("].concat()));
 }

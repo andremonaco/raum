@@ -25,9 +25,6 @@
 //! marker is not a pass: a gate that opens when the reviewer forgot to answer
 //! is not a gate.
 
-use std::borrow::Cow;
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentKind;
@@ -86,37 +83,6 @@ of guessing.
 force-push, never rebase or amend commits that are already pushed, never merge.
 6. Report: what you found, what you fixed, and what is still open. A problem you found but \
 could not fix is blocking unless it is clearly minor.";
-
-/// How a gate run may act. Every review of a branch doppel's fix runs on is
-/// [`GatePosture::Isolated`]: before its pull request and after, on raum's
-/// own flags only, in a sandbox that cannot push.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GatePosture {
-    /// As configured: a shipping reviewer commits and pushes.
-    #[default]
-    Normal,
-    /// raum's isolated flags ([`HeadlessHarness::gate_isolated_flags`](crate::doppel::harness::HeadlessHarness::gate_isolated_flags)),
-    /// never the reviewer's own; a shipping reviewer commits and stops, and
-    /// raum pushes the reviewed commit.
-    Isolated,
-}
-
-/// Step 5 of the ship prompts in an isolated run.
-pub const ISOLATED_SHIP_STEP: &str = "5. Commit your fixes with clear messages. Do not push, and \
-never open, merge or close a pull request: raum pushes the reviewed commit itself.";
-
-/// What an isolated run appends to a reviewer's own prompt.
-const ISOLATED_CUSTOM_LINE: &str = "Commit your fixes with clear messages. Do not push, and never \
-open, merge or close a pull request: raum pushes the reviewed commit itself.";
-
-/// Where an isolated reviewer runs: its checkout and the git directories it
-/// may write ([`crate::doppel::harness::worker_git_dirs`]).
-#[derive(Debug, Clone, Copy)]
-pub struct IsolatedRun<'a> {
-    pub worktree: &'a Path,
-    pub git_dirs: &'a [String],
-}
 
 /// The built-in instructions of a [`GateRole::Review`] reviewer: the same
 /// read, without the hands.
@@ -221,46 +187,18 @@ pub fn expand_prompt(prompt: &str, vars: &GatePromptVars<'_>) -> String {
 
 /// The instructions `reviewer` runs with: its own prompt, or raum's built-in
 /// one for its role — the branch flavour before the pull request exists.
-/// In an [`GatePosture::Isolated`] run a ship prompt's step 5 says to commit
-/// and not push ([`ISOLATED_SHIP_STEP`]) and its first step reads the base
-/// it has (there is no network to fetch it); a reviewer's own prompt gets
-/// that sentence appended.
 #[must_use]
-pub fn reviewer_prompt(
-    reviewer: &GateReviewer,
-    before_pr: bool,
-    posture: GatePosture,
-) -> Cow<'_, str> {
+pub fn reviewer_prompt(reviewer: &GateReviewer, before_pr: bool) -> &str {
     let custom = reviewer.prompt.trim();
-    let isolated = posture == GatePosture::Isolated;
     if !custom.is_empty() {
-        return if isolated {
-            Cow::Owned(format!("{custom}\n\n{ISOLATED_CUSTOM_LINE}"))
-        } else {
-            Cow::Borrowed(custom)
-        };
+        return custom;
     }
-    let built_in = match (reviewer.role, before_pr) {
+    match (reviewer.role, before_pr) {
         (GateRole::Ship, false) => SHIP_PROMPT,
         (GateRole::Review, false) => REVIEW_PROMPT,
         (GateRole::Ship, true) => SHIP_BRANCH_PROMPT,
         (GateRole::Review, true) => REVIEW_BRANCH_PROMPT,
-    };
-    if !isolated || reviewer.role == GateRole::Review {
-        return Cow::Borrowed(built_in);
     }
-    let offline = built_in.replace(
-        "Run `git fetch origin {base}`, then read `git log",
-        "Read `git log",
-    );
-    let (Some(start), Some(end)) = (offline.find("\n5. "), offline.find("\n6. ")) else {
-        return Cow::Owned(format!("{offline}\n\n{ISOLATED_CUSTOM_LINE}"));
-    };
-    Cow::Owned(format!(
-        "{}\n{ISOLATED_SHIP_STEP}{}",
-        &offline[..start],
-        &offline[end..]
-    ))
 }
 
 /// raum's built-in permissions for an unattended `role` on `harness`; empty
@@ -315,10 +253,7 @@ pub fn render_gate_command(
     if !reviewer.is_runnable() {
         return None;
     }
-    let prompt = expand_prompt(
-        &reviewer_prompt(reviewer, vars.before_pr(), GatePosture::Normal),
-        vars,
-    );
+    let prompt = expand_prompt(reviewer_prompt(reviewer, vars.before_pr()), vars);
     Some(harness_for(harness)?.gate_command(&GateRun {
         role: reviewer.role,
         prompt: &prompt,
@@ -330,53 +265,6 @@ pub fn render_gate_command(
         flags: reviewer.flags.as_deref(),
         git_dir: vars.git_dir,
     }))
-}
-
-/// [`render_gate_command`] for an [`GatePosture::Isolated`] run: the
-/// isolated prompt and raum's isolated flags for the reviewer's role, never
-/// the reviewer's own. `None` also where the harness cannot run the role
-/// isolated (the gate skips that reviewer).
-#[must_use]
-pub fn render_isolated_gate_command(
-    reviewer: &GateReviewer,
-    harness: AgentKind,
-    vars: &GatePromptVars<'_>,
-    isolated: &IsolatedRun<'_>,
-) -> Option<String> {
-    if !reviewer.is_runnable() {
-        return None;
-    }
-    let h = harness_for(harness)?;
-    let flags = h.gate_isolated_flags(reviewer.role, isolated.worktree, isolated.git_dirs)?;
-    let prompt = expand_prompt(
-        &reviewer_prompt(reviewer, vars.before_pr(), GatePosture::Isolated),
-        vars,
-    );
-    Some(h.gate_command(&GateRun {
-        role: reviewer.role,
-        prompt: &prompt,
-        contract: if vars.before_pr() {
-            BRANCH_GATE_CONTRACT
-        } else {
-            GATE_CONTRACT
-        },
-        flags: Some(&flags),
-        git_dir: vars.git_dir,
-    }))
-}
-
-/// Whether `harness` can run a reviewer of `role` isolated: a shipping one
-/// needs [`Capabilities::isolated_worker`](crate::doppel::harness::Capabilities::isolated_worker),
-/// a read-only one [`Capabilities::isolated_review`](crate::doppel::harness::Capabilities::isolated_review).
-#[must_use]
-pub fn can_review_isolated(harness: AgentKind, role: GateRole) -> bool {
-    harness_for(harness).is_some_and(|h| {
-        let caps = h.capabilities();
-        match role {
-            GateRole::Ship => caps.isolated_worker,
-            GateRole::Review => caps.isolated_review,
-        }
-    })
 }
 
 /// How many non-empty lines may follow the verdict line at the end of a
@@ -459,10 +347,7 @@ mod tests {
     #[test]
     fn every_harness_gets_the_same_built_in_instructions() {
         for role in [GateRole::Ship, GateRole::Review] {
-            let expected = expand_prompt(
-                &reviewer_prompt(&reviewer(role, "", None), false, GatePosture::Normal),
-                &VARS,
-            );
+            let expected = expand_prompt(reviewer_prompt(&reviewer(role, "", None), false), &VARS);
             let first_line = expected.lines().next().unwrap();
             for harness in gate_harnesses() {
                 let cmd = render_gate_command(&reviewer(role, "", None), harness, &VARS).unwrap();
@@ -510,7 +395,7 @@ mod tests {
         }
         // A user's own prompt is theirs either way.
         let custom = reviewer(GateRole::Ship, "mine", None);
-        assert_eq!(reviewer_prompt(&custom, true, GatePosture::Normal), "mine");
+        assert_eq!(reviewer_prompt(&custom, true), "mine");
     }
 
     #[test]
@@ -1054,99 +939,5 @@ mod tests {
             parse_verdict("summary\nRAUM_GATE: PASS\n\nThanks!\n"),
             Some(GateVerdict::Pass)
         );
-    }
-
-    #[test]
-    fn the_isolated_ship_prompt_says_do_not_push() {
-        let ship = reviewer(GateRole::Ship, "", None);
-        for before_pr in [false, true] {
-            let p = reviewer_prompt(&ship, before_pr, GatePosture::Isolated);
-            assert!(p.contains(ISOLATED_SHIP_STEP), "{p}");
-            assert_eq!(p.matches("\n5. ").count(), 1, "{p}");
-            for gone in ["git push", "git fetch", "Push them only if", "5. Publish."] {
-                assert!(!p.contains(gone), "{gone}: {p}");
-            }
-            // The other steps are the normal ones.
-            let normal = reviewer_prompt(&ship, before_pr, GatePosture::Normal);
-            let tail = |p: &str| p[p.find("\n6. ").unwrap()..].to_string();
-            assert_eq!(tail(&p), tail(&normal));
-            assert!(p.contains("3. Fix what is really wrong."));
-            // The normal prompt is untouched.
-            assert!(normal.contains("git push") || normal.contains("Push them only if"));
-        }
-        // A read-only reviewer's prompt already says it must not push.
-        let review = reviewer(GateRole::Review, "", None);
-        assert_eq!(
-            reviewer_prompt(&review, false, GatePosture::Isolated),
-            REVIEW_PROMPT
-        );
-        // A reviewer's own prompt gets the sentence appended.
-        let custom = reviewer(GateRole::Ship, "Ship it and push.", None);
-        let p = reviewer_prompt(&custom, false, GatePosture::Isolated);
-        assert!(p.starts_with("Ship it and push.\n\n"), "{p}");
-        assert!(p.ends_with("Do not push, and never open, merge or close a pull request: raum pushes the reviewed commit itself."));
-        assert_eq!(
-            reviewer_prompt(&custom, false, GatePosture::Normal),
-            "Ship it and push."
-        );
-    }
-
-    #[test]
-    fn isolated_runs_ignore_a_reviewers_own_flags() {
-        let dirs = ["/repo/.git/objects".to_string()];
-        let iso = IsolatedRun {
-            worktree: Path::new("/repo-wt"),
-            git_dirs: &dirs,
-        };
-        for role in [GateRole::Ship, GateRole::Review] {
-            let mine = reviewer(
-                role,
-                "",
-                Some("--yolo -c sandbox_mode=\"danger-full-access\""),
-            );
-            for harness in gate_harnesses() {
-                let isolated = render_isolated_gate_command(&mine, harness, &VARS, &iso);
-                assert_eq!(
-                    isolated.is_some(),
-                    can_review_isolated(harness, role),
-                    "{harness:?} {role:?}"
-                );
-                let Some(cmd) = isolated else { continue };
-                assert!(!cmd.contains("--yolo"), "{cmd}");
-                assert!(!cmd.contains("danger-full-access"), "{cmd}");
-                assert!(!cmd.contains("network_access"), "{cmd}");
-                assert!(cmd.contains("approval_policy=\"never\""), "{cmd}");
-                assert!(cmd.contains("network.enabled=false"), "{cmd}");
-                // The normal run takes them, as before.
-                let normal = render_gate_command(&mine, harness, &VARS).unwrap();
-                assert!(normal.contains("--yolo"), "{normal}");
-            }
-        }
-        // Ship commits in the worker's sandbox, review reads in the read one.
-        let ship = render_isolated_gate_command(
-            &reviewer(GateRole::Ship, "", None),
-            AgentKind::Codex,
-            &VARS,
-            &iso,
-        )
-        .unwrap();
-        assert!(
-            ship.contains("default_permissions=\"raum_worker\""),
-            "{ship}"
-        );
-        assert!(ship.contains("\"/repo/.git/objects\"=\"write\""), "{ship}");
-        assert!(!ship.contains("--ask-for-approval"), "{ship}");
-        let review = render_isolated_gate_command(
-            &reviewer(GateRole::Review, "", None),
-            AgentKind::Codex,
-            &VARS,
-            &iso,
-        )
-        .unwrap();
-        assert!(
-            review.contains("default_permissions=\"raum_read\""),
-            "{review}"
-        );
-        assert!(!review.contains("\"write\""), "{review}");
     }
 }

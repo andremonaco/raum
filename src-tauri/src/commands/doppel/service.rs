@@ -462,20 +462,6 @@ impl DoppelService {
         ledger
     }
 
-    /// `branch` is one a fix of doppel's runs on in the repository whose
-    /// shared git directory is `common_dir`, in a project of `projects`
-    /// (slug and root).
-    pub fn is_doppel_branch(
-        &self,
-        common_dir: &str,
-        branch: &str,
-        projects: &[(String, std::path::PathBuf)],
-    ) -> bool {
-        !self
-            .published_on_branch(common_dir, branch, projects)
-            .is_empty()
-    }
-
     /// The fixes (their cards) whose commit is on `branch` in the
     /// repository whose shared git directory is `common_dir`, among
     /// `projects` (slug and root), with their project. Only projects with

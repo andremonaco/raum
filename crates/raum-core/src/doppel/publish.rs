@@ -53,9 +53,6 @@ pub const PUSH_OFF: &str = "Pushing doppel's fixes is off for this project.";
 pub const DEFAULT_BRANCH: &str = "The fix is on the default branch, and raum never pushes to that.";
 /// The project has nowhere to push.
 pub const NO_REMOTE: &str = "This project has no remote to push to.";
-/// Reviewers changed the fix again and again.
-pub const REVIEW_ROUNDS: &str =
-    "The reviewers kept changing it, so raum stopped; look at it before you push it.";
 /// The branch on the remote has commits that are not the fix's.
 pub const REMOTE_MOVED: &str =
     "The branch on the remote has commits raum did not review, so raum did not push.";
