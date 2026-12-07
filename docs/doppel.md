@@ -712,13 +712,12 @@ Closed items stay in the conversation as a quiet line for two days and can be re
 - **Once a week it says what it picked up**, in one message made by raum
   without a model: lessons that are new and not confirmed yet (with the
   days you typed what they rest on), confirmed, narrowed (with what they
-  said before) or dropped because you said otherwise. The message ends
-  with what it has counted here so far: lessons you deleted, and how many
-  changes from the chat you undid. It has no buttons and its **⋯** menu only **Reply**: answer it
-  to correct what it says. There is no message in a week where nothing
-  changed. The project's settings list the lessons under *What it has
-  learned about you*, each with **forget** and nothing more: how a lesson
-  stands and the counts are said in this message only.
+  said before) or dropped because you said otherwise. It has no buttons
+  and its **⋯** menu only **Reply**: answer it to correct what it says.
+  There is no message in a week where nothing changed. The project's
+  settings list the lessons under *What it has learned about you*, each
+  with **forget** and nothing more: how a lesson stands is said in this
+  message only.
 - **It remembers what you told it.** What you asked for is kept as
   instructions and cards. When it answers you it also looks up earlier
   messages on the same subject and says from when. Background looks see what

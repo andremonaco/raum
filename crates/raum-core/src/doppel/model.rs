@@ -973,9 +973,6 @@ pub struct Ledger {
     pub text_questions: Vec<TextQuestion>,
     /// When the weekly message on what doppel picked up was last posted.
     pub last_weekly_ms: u64,
-    /// When the first one was (what the counts of undone changes start
-    /// from); 0 until then.
-    pub first_weekly_ms: u64,
     /// When doppel last thought over how its reports were taken,
     /// successfully.
     pub last_reflect_ms: u64,

@@ -10,7 +10,6 @@
 //! `sessions` watch also stops doppel learning from prompts.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 
 use super::duty::Actor;
 use super::effects::{EffectState, SaidVerdict};
@@ -474,36 +473,8 @@ fn unlesson(ledger: &mut Ledger, id: Option<&str>) -> Result<String, Refusal> {
     Ok(id)
 }
 
-/// What doppel learned in a project so far, counted by code
-/// (plan 70 §3.1): the weekly message's last lines. Not shown in the
-/// project's settings, whose rows are a name and a control.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LearningCounts {
-    /// Lessons the developer deleted (their Forget clicks).
-    pub deleted: u32,
-    /// Lessons held now and deleted.
-    pub created: u32,
-    /// Changes from the chat the developer undid, of `receipts`.
-    pub undone: u32,
-    pub receipts: u32,
-}
-
-/// [`LearningCounts`] of `ledger`, with the developer's Forget clicks and
-/// `(applied, undone)` changes from the chat, which live in the store.
-#[must_use]
-pub fn counts(ledger: &Ledger, deleted: u32, receipts: (u32, u32)) -> LearningCounts {
-    let held = u32::try_from(ledger.lessons.len()).unwrap_or(u32::MAX);
-    LearningCounts {
-        deleted,
-        created: held.saturating_add(deleted),
-        undone: receipts.1,
-        receipts: receipts.0,
-    }
-}
-
 /// The weekly message: what changed in what doppel learned since
-/// `since_ms`, and the counts. Pure; no model.
+/// `since_ms`. Pure; no model.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WeeklyEntry {
     pub text: String,
@@ -521,7 +492,6 @@ const WEEKLY_LESSON_CHARS: usize = 160;
 pub fn weekly_entry(
     ledger: &Ledger,
     since_ms: u64,
-    counts: &LearningCounts,
     when: &dyn Fn(Cited) -> Option<u64>,
     day: &dyn Fn(u64) -> String,
 ) -> Option<WeeklyEntry> {
@@ -624,18 +594,8 @@ pub fn weekly_entry(
     if lesson_ids.is_empty() {
         return None;
     }
-    let mut out = String::from("What I picked up this week:\n");
-    for line in lines {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    let _ = write!(
-        out,
-        "So far here: {} lessons you deleted; {} of {} changes you undid.",
-        counts.deleted, counts.undone, counts.receipts
-    );
     Some(WeeklyEntry {
-        text: out,
+        text: format!("What I picked up this week:\n{}", lines.join("\n")),
         lesson_ids,
     })
 }

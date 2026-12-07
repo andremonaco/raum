@@ -494,23 +494,7 @@ fn reflect_input_reads_only_what_the_developer_did() {
 }
 
 #[test]
-fn forget_counts_as_deleted() {
-    let (_dir, svc) = service();
-    with_cards(&svc, &[]);
-    let ledger = svc.ledger(SLUG);
-    assert_eq!(learning_counts(&svc, SLUG, &ledger).deleted, 0);
-    forget_lesson(&svc, SLUG, "l1");
-    let ledger = svc.ledger(SLUG);
-    assert!(ledger.lessons.is_empty());
-    let counts = learning_counts(&svc, SLUG, &ledger);
-    assert_eq!((counts.deleted, counts.created), (1, 1));
-    // Forgetting what is gone counts nothing more.
-    forget_lesson(&svc, SLUG, "l1");
-    assert_eq!(learning_counts(&svc, SLUG, &svc.ledger(SLUG)).deleted, 1);
-}
-
-#[test]
-fn counts_are_made_without_a_model() {
+fn the_weekly_message_is_made_without_a_model() {
     let (_dir, svc) = service();
     let now = now_ms();
     // A lesson learned in the last week, from two typed prompts.
@@ -540,7 +524,6 @@ fn counts_are_made_without_a_model() {
     // No run was started for it.
     assert_eq!(ledger.runs.len(), runs_before);
     assert_eq!(ledger.last_weekly_ms, now);
-    assert_eq!(ledger.first_weekly_ms, now);
     let thread = svc.thread(SLUG, 100);
     assert_eq!(thread.len(), thread_before + 1);
     let weekly = thread.last().unwrap();
@@ -553,17 +536,11 @@ fn counts_are_made_without_a_model() {
         "{}",
         weekly.text
     );
-    assert!(
-        weekly
-            .text
-            .ends_with("So far here: 0 lessons you deleted; 0 of 0 changes you undid.")
-    );
     assert_eq!(weekly.lesson_ids, vec![ledger.lessons[0].id.clone()]);
     // Not again within the week; after it, nothing changed means no message.
     assert!(!post_weekly(&svc, SLUG, now + DAY));
     assert!(!post_weekly(&svc, SLUG, now + 8 * DAY));
     assert_eq!(svc.ledger(SLUG).last_weekly_ms, now + 8 * DAY);
-    assert_eq!(svc.ledger(SLUG).first_weekly_ms, now);
 }
 
 #[test]
