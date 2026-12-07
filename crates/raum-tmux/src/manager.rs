@@ -2195,7 +2195,8 @@ impl TmuxManager {
     /// %N:pause`). Output written meanwhile is discarded for those clients —
     /// tmux still applies it to the pane — and so is output tmux had queued
     /// for them but not yet written. Each paused client gets a `%pause`
-    /// notification, which the control bridge ignores.
+    /// notification after everything it was sent before, which the control
+    /// bridge takes as its fence (`ControlBridgeHandle::delivered_past_pause`).
     pub fn pause_control_clients(
         &self,
         pane_id: &str,
@@ -2258,7 +2259,10 @@ impl TmuxManager {
     /// With `resume` paused beforehand ([`Self::pause_control_clients`]),
     /// this is an exact cut of those clients' streams: everything they were
     /// sent before the pause is contained in the capture, everything after
-    /// the continue is not.
+    /// the continue is not. The cut falls where tmux's last read of the pane
+    /// ended, often inside a line (a program printing faster than tmux reads
+    /// blocks mid-write): the cursor's row then holds the line's start, and
+    /// the stream after the continue begins with its rest.
     ///
     /// On `Err` the continue may not have run: callers must follow up with
     /// [`Self::resume_control_clients`].
