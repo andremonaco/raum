@@ -46,9 +46,13 @@ Each names the code that enforces it. Never loosen one without a test.
   model sees them.
 - A fix doppel starts on its own runs sandboxed without network
   (`HeadlessHarness::worker_flags`, `Capabilities::isolated_worker`). raum
-  pushes only the exact commit a passing review covered
-  (`commands/doppel/publish.rs`), and only for a fix that recorded a
-  destination. A click on another harness starts an ordinary session with
+  pushes it only after the user's Allow on the one question per fix, or,
+  where the user accepted `trust`'s offer (`push = "auto"`), once the
+  review gate passed the commit; a fix whose brief came from outside text
+  always asks (`commands/doppel/publish.rs`). It pushes exactly the commit
+  asked about or reviewed, only for a fix that recorded a destination,
+  never to the default branch. No model output raises, answers or
+  redirects the question. A click on another harness starts an ordinary session with
   the user's own flags, which raum never pushes (`dispatch::worker_for`).
 - A reply on a duty never starts, spends or grants anything
   (`duty::work::apply_reply`).
@@ -59,8 +63,8 @@ Each names the code that enforces it. Never loosen one without a test.
   (`prompt::lessons_section`, `prompt::writing_lessons_section`). A
   project's `AGENTS.md` is study material (`hydrate.rs`), never
   instructions to doppel; only approved `DOPPEL.md` and `.raum.toml` text
-  steers it (`approval.rs`). A fix that changes those files is held for a
-  click (`HeldReason::AgentInstructions`).
+  steers it (`approval.rs`): a fix that changes `DOPPEL.md` or
+  `.raum.toml` steers doppel only after the user approves the new content.
 - doppel data outlives a project's removal: never call
   `DoppelStore::forget` there.
 - Schema changes are appended to `MIGRATIONS` in `store.rs`, never edited.
@@ -100,7 +104,7 @@ Each names the code that enforces it. Never loosen one without a test.
 - `model`: stored types.
 - `origin`: who stands behind what doppel keeps.
 - `prompt`: look prompts; `prompt/outside` for outside text.
-- `publish`: which commits are held, and why.
+- `publish`: where a fix's commit goes, and the push question.
 - `routines`: instructions on a schedule.
 - `runtime`: spans while raum was closed.
 - `secrets`: redaction and credential files.

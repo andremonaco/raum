@@ -1099,6 +1099,7 @@ fn capability_text(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "start investigations",
         Capability::Fix => "start fixes in a new worktree",
+        Capability::Push => "push reviewed fixes and open their pull requests",
         Capability::Observe => "run the read-only health checks I propose",
     }
 }

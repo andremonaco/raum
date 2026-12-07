@@ -2510,7 +2510,7 @@ describe("<DoppelChat> what doppel owes", () => {
     expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual(["Reply"]);
   });
 
-  it("a held push asks with Allow / Not this one and sends only the duty", async () => {
+  it("the push question asks with Allow / Not this one and sends only the duty", async () => {
     markDoppelIntroRead();
     invoke.mockImplementation(async (cmd: unknown) =>
       cmd === "doppel_publish_answer" ? "Pushed 0123456; pull request #7." : null,

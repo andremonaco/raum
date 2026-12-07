@@ -367,6 +367,7 @@ pub fn doing(capability: Capability) -> &'static str {
     match capability {
         Capability::Research => "investigating",
         Capability::Fix => "starting fixes",
+        Capability::Push => "pushing fixes",
         Capability::Observe => "running health checks",
     }
 }

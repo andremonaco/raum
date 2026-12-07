@@ -393,6 +393,7 @@ fn own_autonomy(store: &ConfigStore, slug: &str, capability: Capability) -> Opti
     match capability {
         Capability::Research => overlay.research,
         Capability::Fix => overlay.fix,
+        Capability::Push => overlay.push,
         Capability::Observe => overlay.observe,
     }
 }

@@ -378,9 +378,14 @@ pub struct DoppelConfig {
     /// developer clicks always may. A chat message can switch it off, never
     /// on; a committed `.raum.toml` likewise.
     pub research_web: bool,
-    /// May doppel dispatch the stronger agent to change code in a worktree
-    /// and open a pull request?
+    /// May doppel dispatch the stronger agent to change code in a worktree?
     pub fix: Autonomy,
+    /// May raum push a fix's reviewed commit and open its pull request
+    /// without asking? `ask` = one question per fix; `off` = raum never
+    /// pushes doppel's fixes. A fix whose brief came from outside text asks
+    /// even under `auto`. Only the developer's Allow on doppel's offer sets
+    /// `auto` (`doppel::trust`), or their own config.
+    pub push: Autonomy,
     /// May doppel run the read-only probes it proposes against the
     /// project's infrastructure? `ask` = each probe waits for one click.
     pub observe: Autonomy,
@@ -445,6 +450,7 @@ impl Default for DoppelConfig {
             // the developer takes that back (owner's decision, 2026-12-07).
             research_web: true,
             fix: Autonomy::Ask,
+            push: Autonomy::Ask,
             observe: Autonomy::Ask,
             auto_merge_dependabot: DependabotMerge::Off,
             instructions: Vec::new(),
@@ -682,6 +688,8 @@ pub struct DoppelOverlay {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub fix: Option<Autonomy>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub push: Option<Autonomy>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub observe: Option<Autonomy>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub auto_merge_dependabot: Option<DependabotMerge>,
@@ -816,6 +824,7 @@ fn apply_local_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut O
         research,
         research_web,
         fix,
+        push,
         observe,
         auto_merge_dependabot
     );
@@ -889,6 +898,7 @@ fn apply_repo_overlay(cfg: &mut DoppelConfig, o: &DoppelOverlay, report: &mut Ov
         research,
         research_web,
         fix,
+        push,
         observe,
         auto_merge_dependabot,
         max_open,
@@ -1016,11 +1026,11 @@ fn add_shared(
     }
 }
 
-/// Set one `[doppel]` capability (`research`, `fix`, `observe`) in the text
-/// of a `project.toml`, leaving every other key and comment as it is.
-/// Refuses a file that does not parse rather than rewriting it.
+/// Set one `[doppel]` capability (`research`, `fix`, `push`, `observe`) in
+/// the text of a `project.toml`, leaving every other key and comment as it
+/// is. Refuses a file that does not parse rather than rewriting it.
 pub fn set_overlay_autonomy(raw: &str, key: &str, to: Autonomy) -> Result<String, String> {
-    if !matches!(key, "research" | "fix" | "observe") {
+    if !matches!(key, "research" | "fix" | "push" | "observe") {
         return Err(format!("`{key}` is not something doppel asks about"));
     }
     let value = match to {
@@ -2376,6 +2386,19 @@ mod tests {
         let cfg = effective_doppel_config(&global, Some(&local), Some(&lower));
         assert_eq!(cfg.research, Autonomy::Ask);
         assert_eq!(cfg.fix, Autonomy::Off);
+        // Pushing doppel's fixes: a committed file may only lower it too.
+        let granted = overlay("[doppel]\npush = \"auto\"\n");
+        let raise = overlay("[doppel]\npush = \"auto\"\n");
+        let (cfg, report) = resolve_doppel_config(&global, None, Some(&raise));
+        assert_eq!(cfg.push, Autonomy::Ask, "cannot raise push");
+        assert!(report.ignored.iter().any(|k| k == "push"));
+        let off = overlay("[doppel]\npush = \"off\"\n");
+        let cfg = effective_doppel_config(&global, Some(&granted), Some(&off));
+        assert_eq!(cfg.push, Autonomy::Off);
+        assert_eq!(
+            effective_doppel_config(&global, Some(&granted), None).push,
+            Autonomy::Auto
+        );
         // Switching off and pausing are allowed; switching on is not.
         let off = overlay("[doppel]\nenabled = false\npaused = true\nheartbeat_minutes = 0\n");
         let cfg = effective_doppel_config(&global, None, Some(&off));

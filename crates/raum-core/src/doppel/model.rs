@@ -926,6 +926,11 @@ pub struct Ledger {
     /// "keep asking" for: doppel does not offer to do them on its own again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keep_asking: Vec<String>,
+    /// Commits of doppel's fixes the user allowed raum to push here, and
+    /// those they said "Not this one" to: what `trust` counts before it
+    /// offers to push on its own. Only `doppel_publish_answer` adds to them.
+    pub pushes_allowed: u32,
+    pub pushes_declined: u32,
     /// The user last opened the thread at this time; newer open items make
     /// the dot light up.
     pub seen_at_ms: u64,

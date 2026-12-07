@@ -108,8 +108,8 @@ pub enum DutyKind {
     Evolve,
     /// An error a log the developer allowed keeps showing.
     Operate,
-    /// A reviewed commit of doppel's that waits for the developer's click
-    /// before raum pushes it (plan 70): free, settled only by their answer.
+    /// A committed fix of doppel's that waits for the developer's click
+    /// before raum pushes it: free, settled only by their answer.
     Publish,
     /// Written by a newer raum. Also the default, which the store refuses
     /// to open: every duty names its kind.

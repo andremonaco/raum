@@ -5277,6 +5277,7 @@ fn write_location(
                 let slot = match capability {
                     Capability::Research => &mut cfg.doppel.research,
                     Capability::Fix => &mut cfg.doppel.fix,
+                    Capability::Push => &mut cfg.doppel.push,
                     Capability::Observe => &mut cfg.doppel.observe,
                 };
                 if *slot != to {

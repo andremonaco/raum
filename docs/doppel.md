@@ -610,7 +610,9 @@ session for everything else.
   not), make the change, run the checks and commit it with a message that
   says which checks it ran and how they went, and not to push. On an agent
   that can be kept from pushing (today Codex) it runs in a sandbox without
-  network and raum pushes its commit; on any other agent it runs with your
+  network, and once its commit is reviewed doppel asks you once whether
+  raum should push it (see [What it may do on its own](#what-it-may-do-on-its-own));
+  on any other agent it runs with your
   own agent settings, like a session you start, and you push it yourself
   (the card says so). raum starts it itself, so a fix doppel decides on
   starts even when the chat is not open; doppel starts one on its own only
@@ -1524,7 +1526,7 @@ for:
   only that the card was investigated, "not a real problem" asks you to
   close the card instead of closing it, doppel starts no fix for that card
   on its own, a session working on it counts as outside, and a fix's commit
-  for it waits for your Allow.
+  for it always waits for your Allow, even where doppel may push on its own.
 - *Fix in a worktree*: an ordinary interactive session you can watch and
   steer. On a harness that can be kept from pushing (today Codex) it cannot
   publish: an OS sandbox without network in which it may edit the worktree,
@@ -1717,10 +1719,11 @@ that it is holding back when it is.
 
 doppel asks before it acts, and it **learns what it may do** from what you
 do. When you started three of the investigations it suggested, started three
-of its fixes yourself, or allowed its checks three times without refusing
-them, it asks in the chat, once: "Should I … on my own in this
+of its fixes yourself, allowed three of its fixes to be pushed without saying
+no to one, or allowed its checks three times without refusing them, it asks
+in the chat, once: "Should I … on my own in this
 project from now on?" **Yes, on your own** writes that to the project's own
-`project.toml` (`[doppel] research` / `fix` / `observe` `= "auto"`) and the
+`project.toml` (`[doppel] research` / `fix` / `push` / `observe` `= "auto"`) and the
 chat says so; **Keep asking** ends the question for good. There is no list
 of this in Settings: ask doppel in the chat what it may do, and tell it
 there to ask again ("ask me before you fix anything"), which takes the
@@ -1738,7 +1741,8 @@ project's `project.toml`.
 | ---------------------------------- | -------------- | ------- |
 | Investigate with a stronger agent  | when I click   | `auto` / `ask` / `off` |
 | Use the web in an investigation it starts on its own | yes | `research_web = true` / `false` |
-| Fix in a worktree and open a PR    | when I click   | `auto` / `ask` / `off` |
+| Fix in a worktree                  | when I click   | `auto` / `ask` / `off` |
+| Push a fix's reviewed commit and open its PR | asks once per fix | `auto` / `ask` / `off` (`push`) |
 | Run read-only probes               | after I allow them | `auto` / `ask` / `off` |
 | Merge green Dependabot PRs         | never          | `off` / `patch` / `minor` |
 
@@ -1756,26 +1760,33 @@ in that line's ⋯ menu switches it back on. No message switches it on: only
 that Undo, or your config. An investigation or an exploration you click
 always uses the web.
 
-No fix doppel starts pushes itself. Such a fix session, and every reviewer
-that checks it, runs in a sandbox without network: it changes the code and
-commits. raum then pushes exactly the commit the review passed and opens the
-pull request; if a reviewer changes something, the new commit is reviewed
-again. A fix you click on an agent that cannot be kept from pushing is your
-own session: raum does not push it. When the fix
-changes how CI runs, how releases are published, what your agents read, git
-hooks or doppel's settings, adds something that looks like a secret, or
-when it was based on outside text, doppel asks
-you first, and Allow pushes that one commit. If none of your agents can run
-in such a sandbox, doppel does not start fixes itself; the card recommends
-the fix, and a click starts it as your own session.
+No fix pushes itself. A fix session doppel can keep from pushing, and every
+reviewer that checks it, runs in a sandbox without network: it changes the
+code and commits. When your review gate is on, the commit is reviewed first;
+if a reviewer changes something, the new commit is reviewed again. Then
+doppel asks once in the chat: "The fix for "Key the cache by tenant" is
+committed on `doppel/…` (commit 0123456, 2 files). Push it and open the pull
+request?" **Allow** makes raum push exactly that commit and open the pull
+request. **Not this one** leaves the branch where it is, says where, puts the
+card back as open, and doppel does not start another fix of it on its own.
+The question is written by raum from what it recorded: no model can ask it,
+answer it or change where the commit goes.
+
+When you allowed three pushes without saying no to one, doppel offers to
+push on its own in that project (`push = "auto"`). From then on a commit
+your review gate passed is pushed and its pull request opened without the
+question. It still asks when the review gate is off, and always for a fix
+based on outside text. A fix you click on an agent that cannot be kept from
+pushing is your own session: raum does not push it. If none of your agents
+can run in such a sandbox, doppel does not start fixes itself; the card
+recommends the fix, and a click starts it as your own session.
 
 raum pushes from its own process with your git login, to the remote recorded
-when the fix started, never forced and without running any git hook. It
-leaves the fix to you, and says so on the card, when you typed into the fix
-session yourself, when the review gate is off or the review did not pass,
-when the reviewers kept changing it, or when the branch on the remote has
-commits nobody reviewed. Not this one puts the card back as open, and doppel does not
-start another fix of it on its own.
+when the fix started, never forced, never to the default branch and without
+running any git hook. It leaves the fix to you, and says so on the card, when
+you typed into the fix session yourself, when the review did not pass, when
+the reviewers kept changing it, when the branch on the remote has commits
+nobody reviewed, or when pushing is off for the project (`push = "off"`).
 
 A fix set to *on its own* is still bounded: one in flight per project, two
 per project per day. Text written outside the project (an issue, someone

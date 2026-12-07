@@ -1761,6 +1761,7 @@ describe("what doppel may do on its own", () => {
     expect(DOPPEL_CAPABILITY_LABEL).toEqual({
       research: "start investigations",
       fix: "start fixes in a new worktree",
+      push: "push reviewed fixes and open their pull requests",
       observe: "run the read-only health checks it proposes",
     });
   });
@@ -2444,7 +2445,7 @@ describe("duties (plan 40)", () => {
     await expect(doppelDutySettle("p", "d1", "done")).rejects.toBe("doppel no longer has that.");
   });
 
-  it("a held push is a question only while it is live, and its answer names only the duty", async () => {
+  it("a push question is a question only while it is live, and its answer names only the duty", async () => {
     const held = duty({
       id: "p1",
       kind: "publish",
