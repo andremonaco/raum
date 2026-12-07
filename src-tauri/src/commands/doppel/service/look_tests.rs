@@ -1,8 +1,7 @@
-//! A look's decisions wired into the service (plan 20, P2.4): the schema
-//! is built from the look's own inputs, an answer that leaves one out or
-//! contradicts its ops is refused whole and the failure path holds the
-//! cursor, and a finished turn is judged only once what was decided about
-//! it holds.
+//! A look's inputs wired into the service (plan 20, P2.4): the schema is
+//! built from the look's own inputs, an answer need not name each of them,
+//! a failed look holds the cursor, and a finished turn followed on a claim
+//! is judged only once the claim holds.
 
 use std::collections::BTreeMap;
 
@@ -53,13 +52,6 @@ fn finished_turn(svc: &DoppelService) -> u64 {
     )
 }
 
-fn decided(pairs: &[(String, &str)]) -> BTreeMap<String, String> {
-    pairs
-        .iter()
-        .map(|(id, d)| (id.clone(), (*d).to_string()))
-        .collect()
-}
-
 fn add_for(input: &str) -> DoppelOp {
     DoppelOp {
         op: "add".into(),
@@ -84,12 +76,16 @@ fn verify_op(seq: u64, quote: &str, note: &str) -> DoppelOp {
     }
 }
 
-fn answer(dispositions: BTreeMap<String, String>, ops: Vec<DoppelOp>) -> Result<DoppelOps, String> {
+fn answer(ops: Vec<DoppelOp>) -> Result<DoppelOps, String> {
     Ok(DoppelOps {
-        dispositions,
         ops,
         ..DoppelOps::default()
     })
+}
+
+/// A look whose harness gave no usable answer.
+fn failed() -> Result<DoppelOps, String> {
+    Err("the harness gave no answer".into())
 }
 
 /// One look over what the journal holds after the cursor, as `run_turn`
@@ -112,21 +108,20 @@ fn run_look(
         }
     }
     let (mut verify_ops, mut followed) = (Vec::new(), Vec::new());
-    let result = answer.and_then(|ops| {
+    let result = answer.map(|ops| {
         let taken = take_look_answer(
             HeadlessOutput {
                 ops,
                 usage: RunUsage::default(),
             },
             &inputs,
-            false,
             &raum_core::config::Config::default(),
             None,
             SLUG,
-        )?;
+        );
         verify_ops = taken.verify_ops;
         followed = taken.followed;
-        Ok(taken.out)
+        taken.out
     });
     let applying = Applying {
         max_open: 10,
@@ -232,8 +227,7 @@ fn a_look_gets_a_schema_with_its_own_input_ids() {
     };
     let request = look_request(&ctx(&ledger, &[], &journal));
     let ids = ["j1", "j3", "j4", "c_ab12cd"];
-    let decisions = &request.schema["properties"]["dispositions"];
-    assert_eq!(strings(&decisions["required"]), ids);
+    assert_eq!(strings(&request.schema["required"]), ["ops"]);
     assert_eq!(
         request
             .inputs
@@ -249,12 +243,7 @@ fn a_look_gets_a_schema_with_its_own_input_ids() {
         .filter_map(|l| l.strip_prefix('[')?.split_once("] ").map(|(id, _)| id))
         .collect();
     assert_eq!(listed, ids, "{}", request.prompt);
-    // Each with its own values; an op may list only the journal ids.
-    assert_eq!(
-        strings(&decisions["properties"]["c_ab12cd"]["enum"]),
-        ["verified", "not_done", "cannot_tell"]
-    );
-    assert!(!strings(&decisions["properties"]["j1"]["enum"]).contains(&"covered".to_string()));
+    // An op may list only the journal ids.
     let item = &request.schema["properties"]["ops"]["items"]["properties"];
     assert_eq!(
         strings(&item["inputs"]["items"]["enum"]),
@@ -262,100 +251,51 @@ fn a_look_gets_a_schema_with_its_own_input_ids() {
     );
     assert!(!strings(&item["op"]["enum"]).contains(&"escalate".to_string()));
 
-    // A session working now: `covered` is offered; research allowed:
-    // `escalate` is.
-    let sessions = [ActiveSession {
-        id: "raum-claude-2".into(),
-        harness: AgentKind::ClaudeCode,
-        worktree: None,
-        state: "working".into(),
-        last_prompt: None,
-        covered: true,
-    }];
-    let mut c = ctx(&ledger, &sessions, &journal);
+    // Research allowed: `escalate` is offered.
+    let mut c = ctx(&ledger, &[], &journal);
     c.may_research = true;
     let request = look_request(&c);
-    assert!(request.any_working);
-    let decisions = &request.schema["properties"]["dispositions"];
-    assert!(strings(&decisions["properties"]["j1"]["enum"]).contains(&"covered".to_string()));
     let item = &request.schema["properties"]["ops"]["items"]["properties"];
     assert!(strings(&item["op"]["enum"]).contains(&"escalate".to_string()));
 
-    // Nothing to decide: no decisions in the schema at all.
+    // Nothing to decide: no input, and still only `ops`.
     let empty = Ledger::default();
     let request = look_request(&ctx(&empty, &[], &[]));
     assert!(request.inputs.is_empty());
-    assert!(request.schema["properties"].get("dispositions").is_none());
     assert_eq!(strings(&request.schema["required"]), ["ops"]);
 }
 
 #[test]
-fn a_look_that_skips_an_input_applies_nothing_and_keeps_the_cursor() {
+fn a_look_that_names_one_input_is_applied_and_moves_the_cursor() {
     let (_dir, svc) = service();
-    let asked = append(&svc, JournalKind::Prompt, "move the parser");
+    append(&svc, JournalKind::Prompt, "move the parser");
     let turn = finished_turn(&svc);
-    let card = format!("j{turn}");
-    // The prompt is left out: nothing of the answer is applied.
-    let report = run_look(
-        &svc,
-        &[],
-        answer(decided(&[(card.clone(), "new_card")]), vec![add_for(&card)]),
-    );
-    assert!(report.is_none(), "the look failed");
-    let ledger = svc.ledger(SLUG);
-    assert!(ledger.items.is_empty());
-    assert_eq!(ledger.journal_cursor, 0);
-    let run = ledger.runs.last().unwrap();
-    assert_eq!(run.outcome, RunOutcome::Failed);
-    assert_eq!(
-        run.error.as_deref(),
-        Some(format!("The look's answer was refused: left out decisions for j{asked}.").as_str())
-    );
-    // A card decided without the add it promises: refused too.
-    let report = run_look(
-        &svc,
-        &[],
-        answer(
-            decided(&[(format!("j{asked}"), "no_work"), (card.clone(), "new_card")]),
-            Vec::new(),
-        ),
-    );
-    assert!(report.is_none());
-    assert_eq!(svc.ledger(SLUG).journal_cursor, 0);
-
-    // The same entries, every one decided: applied, and the cursor moves.
-    let report = run_look(
-        &svc,
-        &[],
-        answer(
-            decided(&[(format!("j{asked}"), "no_work"), (card.clone(), "new_card")]),
-            vec![add_for(&card)],
-        ),
-    )
-    .expect("applied");
+    // Nothing is said about the prompt: the card is still applied.
+    let report = run_look(&svc, &[], answer(vec![add_for(&format!("j{turn}"))])).expect("applied");
     assert_eq!(report.added, 1);
     let ledger = svc.ledger(SLUG);
     assert_eq!(ledger.journal_cursor, turn);
     assert_eq!(ledger.items.len(), 1);
+    assert!(ledger.unjudged_turns.is_empty());
 }
 
 #[test]
-fn a_refused_look_three_times_in_a_row_keeps_its_finished_turns() {
+fn a_failed_look_three_times_in_a_row_keeps_its_finished_turns() {
     let (_dir, svc) = service();
     let seq = finished_turn(&svc);
     for _ in 0..2 {
-        assert!(run_look(&svc, &[], answer(BTreeMap::new(), Vec::new())).is_none());
+        assert!(run_look(&svc, &[], failed()).is_none());
         let ledger = svc.ledger(SLUG);
         assert_eq!(ledger.journal_cursor, 0);
         assert!(ledger.unjudged_turns.is_empty());
     }
-    // The third refusal moves the cursor past the turn and keeps it.
-    assert!(run_look(&svc, &[], answer(BTreeMap::new(), Vec::new())).is_none());
+    // The third failure moves the cursor past the turn and keeps it.
+    assert!(run_look(&svc, &[], failed()).is_none());
     let ledger = svc.ledger(SLUG);
     assert_eq!(ledger.journal_cursor, seq);
     assert!(ledger.unjudged_turns.contains_key(&seq));
 
-    // The next look must decide it: it is an input, marked earlier.
+    // The next look is shown it: an input, marked earlier.
     let journal = svc.store().journal_since(SLUG, ledger.journal_cursor);
     let verifying = Verifying::new(svc.store(), SLUG, ROOT, &ledger, &journal);
     let mut c = ctx(&ledger, &[], &journal);
@@ -364,35 +304,30 @@ fn a_refused_look_three_times_in_a_row_keeps_its_finished_turns() {
     assert_eq!(request.inputs.len(), 1);
     assert!(request.inputs[0].unjudged);
     assert_eq!(
-        strings(&request.schema["properties"]["dispositions"]["required"]),
+        strings(
+            &request.schema["properties"]["ops"]["items"]["properties"]["inputs"]["items"]["enum"]
+        ),
         [format!("j{seq}")]
     );
-    // Decided, it is judged.
-    run_look(
-        &svc,
-        &[],
-        answer(decided(&[(format!("j{seq}"), "no_work")]), Vec::new()),
-    )
-    .expect("applied");
+    // A look that answers, even with nothing, judges it.
+    run_look(&svc, &[], answer(Vec::new())).expect("applied");
     assert!(svc.ledger(SLUG).unjudged_turns.is_empty());
 }
 
 #[test]
-fn only_accepted_decisions_are_judged() {
+fn a_turn_followed_on_a_claim_that_holds_is_judged() {
     let (_dir, svc) = service();
-    let done = append(&svc, JournalKind::Completed, "All tests pass.");
+    append(&svc, JournalKind::Completed, "All tests pass.");
     let turn = finished_turn(&svc);
-    // `followed` rests on a claim whose quote is in the turn's message.
+    // The claim's quote is in the turn's message.
     run_look(
         &svc,
         &[],
-        answer(
-            decided(&[
-                (format!("j{done}"), "done"),
-                (format!("j{turn}"), "followed"),
-            ]),
-            vec![verify_op(turn, "I did not run cargo test", "cargo test")],
-        ),
+        answer(vec![verify_op(
+            turn,
+            "I did not run cargo test",
+            "cargo test",
+        )]),
     )
     .expect("applied");
     let ledger = svc.ledger(SLUG);
@@ -402,27 +337,21 @@ fn only_accepted_decisions_are_judged() {
 }
 
 #[test]
-fn an_unproven_followed_keeps_the_turn_unjudged() {
+fn an_unproven_claim_keeps_the_turn_unjudged() {
     let (_dir, svc) = service();
-    let done = append(&svc, JournalKind::Completed, "All tests pass.");
+    append(&svc, JournalKind::Completed, "All tests pass.");
     let turn = finished_turn(&svc);
     // A claim that names no check opens nothing: the turn is not followed.
     run_look(
         &svc,
         &[],
-        answer(
-            decided(&[
-                (format!("j{done}"), "done"),
-                (format!("j{turn}"), "followed"),
-            ]),
-            vec![verify_op(turn, "I did not run cargo test", "  ")],
-        ),
+        answer(vec![verify_op(turn, "I did not run cargo test", "  ")]),
     )
     .expect("the answer is applied");
     let ledger = svc.ledger(SLUG);
     assert_eq!(ledger.journal_cursor, turn, "the look succeeded");
     assert!(svc.store().duties(SLUG, DutyFilter::All).is_empty());
-    // Only the turn decided `done` was judged.
+    // Only the turn no op named was judged.
     assert_eq!(
         ledger.unjudged_turns.keys().copied().collect::<Vec<_>>(),
         [turn]
@@ -437,14 +366,11 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
     run_look(
         &svc,
         &[],
-        answer(
-            decided(&[(format!("j{turn}"), "followed")]),
-            vec![verify_op(
-                turn,
-                "cargo test was skipped on purpose",
-                "cargo test",
-            )],
-        ),
+        answer(vec![verify_op(
+            turn,
+            "cargo test was skipped on purpose",
+            "cargo test",
+        )]),
     )
     .expect("applied");
     let ledger = svc.ledger(SLUG);
@@ -467,10 +393,11 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
     run_look(
         &svc,
         &[],
-        answer(
-            decided(&[(format!("j{turn}"), "followed")]),
-            vec![verify_op(turn, "I did not run cargo test", "cargo test")],
-        ),
+        answer(vec![verify_op(
+            turn,
+            "I did not run cargo test",
+            "cargo test",
+        )]),
     )
     .expect("applied");
     assert!(svc.ledger(SLUG).unjudged_turns.is_empty());
@@ -478,29 +405,11 @@ fn followed_without_a_duty_or_an_applied_claim_stays_pending() {
 }
 
 #[test]
-fn followed_with_a_live_duty_resolves_the_turn() {
+fn a_turn_a_live_duty_follows_is_judged_without_a_claim() {
     let (_dir, svc) = service();
     let turn = finished_turn(&svc);
-    // A duty already follows the turn: no claim is needed, and it is
-    // judged.
-    run_look(
-        &svc,
-        &[turn],
-        answer(decided(&[(format!("j{turn}"), "followed")]), Vec::new()),
-    )
-    .expect("applied");
+    run_look(&svc, &[turn], answer(Vec::new())).expect("applied");
     let ledger = svc.ledger(SLUG);
     assert!(ledger.unjudged_turns.is_empty());
     assert_eq!(ledger.journal_cursor, turn);
-    // Without the duty, the same answer is refused: nothing follows it.
-    let (_dir, svc) = service();
-    let turn = finished_turn(&svc);
-    assert!(
-        run_look(
-            &svc,
-            &[],
-            answer(decided(&[(format!("j{turn}"), "followed")]), Vec::new()),
-        )
-        .is_none()
-    );
 }

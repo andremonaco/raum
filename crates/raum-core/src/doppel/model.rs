@@ -1344,11 +1344,6 @@ pub struct DoppelOps {
     /// What doppel says in the thread. Only used when the user wrote to it.
     pub reply: Option<String>,
     pub ops: Vec<DoppelOp>,
-    /// A look's decision for every id under "To decide" (`j41` →
-    /// `new_card`), checked by [`crate::doppel::look::check_dispositions`].
-    /// Empty on every other run and on answers from before decisions.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub dispositions: std::collections::BTreeMap<String, String>,
 }
 
 /// The five kinds of work doppel does, none privileged. A focus, a selection

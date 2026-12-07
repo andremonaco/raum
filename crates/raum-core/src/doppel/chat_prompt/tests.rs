@@ -98,9 +98,7 @@ fn the_ingest_prompt_holds_only_the_message_the_answer_and_the_instructions() {
             "# The doppel message it answers",
             "# Their standing instructions",
             "# Watches an instruction can switch off",
-            "# What doppel has as their current aim in this project",
             "# What this project releases or runs, as doppel saw it",
-            "# What doppel has noted about how this project works",
             "# Where a note can go",
             "# Your job",
         ],
@@ -144,10 +142,10 @@ fn the_ingest_prompt_holds_only_the_message_the_answer_and_the_instructions() {
          one.\n<answered>\nFound two things.\n</answered>\n"
     ));
     assert!(!p.contains("Card:"));
-    // No answered message: no section; no instructions: "(none)".
+    // No answered message, no instructions: neither section.
     let p = build_ingest_prompt(&input(&[], &watches, &[]));
     assert!(!p.contains("# The doppel message it answers"));
-    assert!(p.contains("# Their standing instructions\n(none)\n"));
+    assert!(!p.contains("# Their standing instructions"));
     assert!(p.starts_with("# The message\n"));
     // All projects.
     let p = build_ingest_prompt(&IngestInput {
@@ -304,10 +302,9 @@ fn the_ingest_prompt_shows_today_the_aim_and_what_the_project_offers() {
         ..input(&[], &watches, &[])
     });
     assert!(p.contains("\"Ship the importer\" (doppel's guess from their recent work)\n"));
-    // Nothing known: the aim is "(none)", and "it runs somewhere" is still
-    // offered.
+    // No aim: no section, and "it runs somewhere" is still offered.
     let p = build_ingest_prompt(&input(&[], &watches, &[]));
-    assert!(p.contains("in this project\n(none)\n"));
+    assert!(!p.contains("current aim"), "{p}");
     assert!(p.contains(
         "as doppel saw it\n- [service:files] It runs somewhere people use it, though doppel saw \
          no deployment\n"
@@ -559,19 +556,13 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("It is for raum."));
     assert!(p.contains(
         "Say that something was changed, recorded or started only if it is listed under \
-         \"Recorded for this message\"; you cannot change anything in this run, so never promise \
-         to."
+         \"Recorded for this message\"."
     ));
-    assert!(p.contains("`ops` may hold only:\n- `know` — "));
-    assert!(p.contains("\n- `probe` — one READ-ONLY command"));
+    assert!(p.contains("`ops` may hold:\n"));
+    assert!(p.contains("\n| `know` | "));
+    assert!(p.contains("\n| `probe` | one read-only command"));
     assert!(p.contains("reads log lines or prints secrets"));
-    for gone in [
-        "- `add`",
-        "- `rule`",
-        "- `escalate`",
-        "- `resolve`",
-        "- `ask`",
-    ] {
+    for gone in ["`add`", "`rule`", "`escalate`", "`resolve`", "`ask`"] {
         assert!(!p.contains(gone), "{gone}");
     }
     assert!(p.contains(
@@ -589,8 +580,8 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("It is for all their projects."));
     assert!(p.contains("# The message you answer now (#42, for all their projects)\n"));
     // The system prompt opens with the shared sentence and forbids acting.
-    assert!(CHAT_SYSTEM_PROMPT.starts_with(CHAT_OPENING));
-    assert!(CHAT_SYSTEM_PROMPT.contains("you cannot change, start or record anything"));
+    assert!(chat_system_prompt().starts_with(CHAT_OPENING));
+    assert!(chat_system_prompt().contains("you cannot change, start or record anything"));
 }
 
 #[test]
@@ -785,7 +776,8 @@ fn an_overlong_project_loses_its_shared_part_not_the_conversation_or_the_job() {
     assert!(p.contains("# Where this project stands\n"));
     assert!(p.contains("# The message you answer now (#42)"));
     assert!(p.contains("# Your job\n"));
-    assert!(p.contains("Set every field you do not use to null.\n"));
+    assert!(p.contains("Set every field you do not use to null."));
+    assert!(p.trim_end().ends_with("this project uses. |"));
 }
 
 /// An entry of the project model, as a study or the owner left it.
@@ -981,11 +973,11 @@ fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
     );
     assert!(at("# The checks doppel is asking to run") < at("# Where a note can go"));
     assert!(at("# Where a note can go") < at("# Your job"));
-    for op in ["- `note` —", "- `wrong` —", "- `leave_out` —"] {
-        assert!(at(op) < at("- `question` —"), "{op}");
+    for op in ["| `note` |", "| `wrong` |", "| `leave_out` |"] {
+        assert!(at(op) < at("| `question` |"), "{op}");
     }
 
-    // Nothing of the model under @all, and "(nothing yet)" for none.
+    // Nothing of the model under @all, and no section for an empty one.
     let p = build_ingest_prompt(&IngestInput {
         scope: MessageScope::All,
         message,
@@ -1002,7 +994,8 @@ fn the_ingest_prompt_lists_noted_entries_open_checks_and_slots() {
         message,
         ..input(&[], &[], &[])
     });
-    assert!(p.contains("# What doppel has noted about how this project works\n(nothing yet)\n"));
+    assert!(!p.contains("# What doppel has noted"), "{p}");
+    assert!(p.contains("# Where a note can go"), "{p}");
 }
 
 #[test]

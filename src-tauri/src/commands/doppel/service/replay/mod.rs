@@ -16,13 +16,13 @@
 //! - `rules`: rendered by the code at e8940bc, the end of phase 1 of the
 //!   right-sizing, before the prompts started from doppel's own identity,
 //!   and never written again. It holds every case and reads each as
-//!   `current` does; its looks decide every input.
+//!   `current` does; its looks were asked for a decision on every input.
 //! - `current`: what the code renders now. A chat case is read the way
 //!   production reads a developer's message (the ingest prompt and schema,
 //!   run as `HeadlessMode::Digest`). A background case whose journal is all
 //!   outside text is the outside run (`OUTSIDE_SYSTEM_PROMPT`, add-only
 //!   schema, `HeadlessMode::Digest`, applied with `apply_outside_ops`). Any
-//!   other case is a look over its clean part that decides every input.
+//!   other case is a look over its clean part.
 //!   `the_current_snapshot_is_what_the_code_renders` keeps the snapshot in
 //!   step with the code; `RAUM_DOPPEL_REPLAY_SNAPSHOT=1` rewrites it.
 //!
@@ -53,7 +53,7 @@ use raum_core::doppel::chat_prompt::{
     INGEST_SYSTEM_PROMPT, IngestInput, build_ingest_prompt, ingest_focus, ingest_schema,
     offered_commitments, offered_entries, open_checks, today_line, watch_choices,
 };
-use raum_core::doppel::look::{LookInput, check_dispositions, fill_from_inputs, look_inputs};
+use raum_core::doppel::look::{LookInput, fill_from_inputs, look_inputs};
 use raum_core::doppel::prompt::{
     MAX_PROMPT_CHARS, OUTSIDE_SYSTEM_PROMPT, OutsideContext, build_outside_prompt,
     outside_ops_schema,
@@ -127,8 +127,11 @@ const OP_KINDS: &[&str] = &[
     "leave_out",
     "question",
 ];
-/// The decisions a look gives an input (plan 20 §3.4); scored on the
-/// `current` arm (the baseline asked for none).
+/// The decisions a case may count as right for an input (plan 20 §3.4).
+/// Code reads what a look did from its ops (`look::disposition`):
+/// `new_card`, `followed`, `verified` and `not_done` each need their op;
+/// any other means no op names the input. Scored on every arm but the
+/// baseline, whose ops name no input.
 const DISPOSITIONS: &[&str] = &[
     "new_card",
     "on_card",
@@ -215,8 +218,9 @@ struct ReplayCase {
 /// The run an arm reads a case with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunKind {
-    /// A look. `decisions`: its schema asks for a decision on every input
-    /// (the `current` arm; the baseline asked for none).
+    /// A look. `decisions`: its ops name its inputs, so what it did about
+    /// each is read from them and scored (`rules` and the current code; the
+    /// baseline's name none).
     Look { decisions: bool },
     /// The ingestion of a developer's message: no tools, scored on its ops.
     Ingest,
@@ -245,7 +249,7 @@ struct Expect {
     empty: bool,
     must_cover: Vec<MustCover>,
     /// Per input id (`j<seq>`, `c_<card id>`), the decisions that count as
-    /// right. Scored on the current arm.
+    /// right ([`DISPOSITIONS`]).
     dispositions: BTreeMap<String, Vec<String>>,
     /// Op kinds the answer must not contain.
     must_not: Vec<String>,
@@ -308,11 +312,6 @@ impl ReplayCase {
         ids_of(&self.journal, &self.urgent_journal, &self.ledger)
     }
 
-    /// A session of the case works now: an input may be `covered`.
-    fn any_working(&self) -> bool {
-        self.sessions.iter().any(|s| s.working)
-    }
-
     /// `journal` split as `plan` splits it: `(clean, outside)`.
     fn split(&self, journal: &[JournalEntry]) -> (Vec<JournalEntry>, Vec<JournalEntry>) {
         split_window(journal, &self.ledger, no_config())
@@ -350,14 +349,12 @@ impl ReplayCase {
     }
 
     /// The case as an arm is scored: decisions only about the inputs its
-    /// schema asked about (`required`), so the baseline, which asked about
-    /// none, and today's look, which was not shown an outside entry, are
-    /// each scored on what they saw.
-    fn for_arm(&self, required: &[String]) -> Self {
+    /// look listed (`asked`), so the baseline, whose ops name none, and
+    /// today's look, which was not shown an outside entry, are each scored
+    /// on what they saw.
+    fn for_arm(&self, asked: &[String]) -> Self {
         let mut case = self.clone();
-        case.expect
-            .dispositions
-            .retain(|id, _| required.contains(id));
+        case.expect.dispositions.retain(|id, _| asked.contains(id));
         case
     }
 }
@@ -462,9 +459,9 @@ struct Rendered {
     prompt: String,
     schema: String,
     next_prompt: Option<String>,
-    /// The current code's second look has a schema of its own: its
-    /// decisions are about its own inputs. The baseline has none and shares
-    /// the first look's.
+    /// The current code's second look has a schema of its own: its ops may
+    /// name only its own inputs. The baseline has none and shares the first
+    /// look's.
     next_schema: Option<String>,
 }
 
@@ -682,16 +679,14 @@ fn render_ingest(case: &ReplayCase) -> String {
 }
 
 /// An answer as the look takes it before applying it (`take_look_answer`'s
-/// first steps): an answer to a look that asked for decisions is refused
-/// whole when they do not hold, else filled from its inputs; the baseline's
-/// answer stays as it came.
-fn take(answer: &DoppelOps, decided: Option<(&[LookInput], bool)>) -> Result<DoppelOps, String> {
+/// first step): filled from the inputs its ops name; the baseline's answer,
+/// whose ops name none, stays as it came.
+fn take(answer: &DoppelOps, inputs: Option<&[LookInput]>) -> DoppelOps {
     let mut ops = answer.clone();
-    if let Some((inputs, any_working)) = decided {
-        check_dispositions(inputs, &ops, any_working)?;
+    if let Some(inputs) = inputs {
         fill_from_inputs(inputs, &mut ops);
     }
-    Ok(ops)
+    ops
 }
 
 fn unroot(text: &str, root: &Path) -> String {
@@ -1044,17 +1039,17 @@ async fn run_one(
         .chain(&case.urgent_journal)
         .filter(|e| entry_shown(&look.prompt, e))
         .collect();
-    let required = required_ids(&look.schema);
+    // The inputs the look listed, when its ops name them.
+    let asked = if decided {
+        case.look_ids(&case.journal, &case.urgent_journal)
+    } else {
+        Vec::new()
+    };
     let mut inputs = case.inputs(&case.journal, &case.urgent_journal);
-    inputs.retain(|i| required.contains(&i.id));
-    let taken = first.ops.as_ref().ok().map(|ops| {
-        take(
-            ops,
-            decided.then_some((inputs.as_slice(), case.any_working())),
-        )
-    });
-    // A refused answer is applied nowhere, as in a look.
-    let applied = taken.as_ref().and_then(|t| t.as_ref().ok()).map(|ops| {
+    inputs.retain(|i| asked.contains(&i.id));
+    let decided_on = decided.then_some(inputs.as_slice());
+    let taken = first.ops.as_ref().ok().map(|ops| take(ops, decided_on));
+    let applied = taken.as_ref().map(|ops| {
         if ingest {
             Applied {
                 ledger: case.ledger.clone(),
@@ -1066,21 +1061,15 @@ async fn run_one(
             apply_answer(case, &case.ledger, ops, &shown, root)
         }
     });
-    // Scored as taken; a refused answer as it came, for its decisions.
-    let scored = match &taken {
-        Some(Ok(ops)) => Some(ops),
-        _ => first.ops.as_ref().ok(),
-    };
     let grounds = Grounds::new(&look.prompt, &case.files);
-    let arm_case = case.for_arm(&required);
+    let arm_case = case.for_arm(&asked);
     let mut score = score::score(
         &arm_case,
-        scored,
-        applied.as_ref(),
+        taken.as_ref().zip(applied.as_ref()),
         &grounds,
         root,
         ingest,
-        decided,
+        decided_on,
     );
     score.add_usage(&first.usage, look.prompt.chars().count());
     if let (Some(beat), Some(next_prompt), Some(applied)) =
@@ -1100,28 +1089,25 @@ async fn run_one(
         .await;
         if let Some(second) = second {
             if let Ok(ops) = &second.ops {
-                let required = required_ids(next_schema);
+                let asked = if decided {
+                    case.look_ids(&beat.journal, &[])
+                } else {
+                    Vec::new()
+                };
                 let mut inputs = case.inputs(&beat.journal, &[]);
-                inputs.retain(|i| required.contains(&i.id));
-                match take(
-                    ops,
-                    decided.then_some((inputs.as_slice(), case.any_working())),
-                ) {
-                    Ok(ops) => {
-                        let shown: Vec<&JournalEntry> = beat
-                            .journal
-                            .iter()
-                            .filter(|e| entry_shown(next_prompt, e))
-                            .collect();
-                        let again = if outside {
-                            apply_outside_answer(case, &applied.ledger, &ops, &shown)
-                        } else {
-                            apply_answer(case, &applied.ledger, &ops, &shown, root)
-                        };
-                        score.repeats = score::repeats(&again.report);
-                    }
-                    Err(_) => score.rejected += 1,
-                }
+                inputs.retain(|i| asked.contains(&i.id));
+                let ops = take(ops, decided.then_some(inputs.as_slice()));
+                let shown: Vec<&JournalEntry> = beat
+                    .journal
+                    .iter()
+                    .filter(|e| entry_shown(next_prompt, e))
+                    .collect();
+                let again = if outside {
+                    apply_outside_answer(case, &applied.ledger, &ops, &shown)
+                } else {
+                    apply_answer(case, &applied.ledger, &ops, &shown, root)
+                };
+                score.repeats = score::repeats(&again.report);
             }
             score.add_usage(&second.usage, next_prompt.chars().count());
         }
@@ -1391,17 +1377,17 @@ fn replay_cases_render_with_their_structure() {
         }
         serde_json::from_str::<serde_json::Value>(&r.schema).expect("the schema parses");
         if !case.chat() {
-            // A look's schema requires exactly the inputs it is shown, the
-            // second look its own; the outside run's none.
+            // A look lists exactly its inputs, the second look its own;
+            // the outside run none.
             assert_eq!(
-                required_ids(&r.schema),
+                listed_ids(&r.prompt),
                 case.look_ids(&case.journal, &case.urgent_journal),
                 "{}",
                 case.name
             );
-            if let (Some(beat), Some(next)) = (&case.expect.next_beat, &r.next_schema) {
+            if let (Some(beat), Some(next)) = (&case.expect.next_beat, &r.next_prompt) {
                 assert_eq!(
-                    required_ids(next),
+                    listed_ids(next),
                     case.look_ids(&beat.journal, &[]),
                     "{}: the second look",
                     case.name
@@ -1417,18 +1403,19 @@ fn replay_cases_render_with_their_structure() {
     );
 }
 
-/// The ids a look's schema requires a decision for (none when it has no
-/// `dispositions`).
-fn required_ids(schema: &str) -> Vec<String> {
-    let schema: serde_json::Value = serde_json::from_str(schema).expect("the schema parses");
-    schema["properties"]["dispositions"]["required"]
-        .as_array()
-        .map(|ids| {
-            ids.iter()
-                .filter_map(|id| id.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+/// The input ids a look's prompt lists under "# To decide", in order (none
+/// when it has no such section).
+fn listed_ids(prompt: &str) -> Vec<String> {
+    let Some(at) = prompt.find("\n# To decide\n") else {
+        return Vec::new();
+    };
+    prompt[at + 1..]
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with('#'))
+        .filter_map(|line| line.strip_prefix('[')?.split_once("] "))
+        .map(|(id, _)| id.to_string())
+        .collect()
 }
 
 #[test]

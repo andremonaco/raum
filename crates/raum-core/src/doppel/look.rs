@@ -1,13 +1,13 @@
-//! What a look decides (plan 20 §3.5): every journal entry it is shown and
-//! every card that landed is an input with an id (`j41`, `c_ab12cd`), and
-//! the answer names one decision for each from a fixed list. The schema a
-//! look runs with is built from its own ids ([`look_schema`]), code refuses
-//! an answer that leaves one out or contradicts its ops
-//! ([`check_dispositions`]), and code, not the model, fills what a card
-//! comes from ([`fill_from_inputs`]). Who acts next and when an input is
-//! looked at again follow from the decision through the existing machinery
-//! (the card's lifecycle, the session's next turn, a duty); nothing new is
-//! stored.
+//! What a look is shown and what it did about it (plan 20 §3.5): every
+//! journal entry it is shown and every card that landed is an input with an
+//! id (`j41`, `c_ab12cd`). Its ops name the inputs they come from (an
+//! `add`'s `inputs`, the id of a `verify`, `resolve` or `reopen`), and code
+//! reads from them what the look did about each input ([`disposition`]);
+//! the model writes no decision of its own. The schema a look runs with is
+//! built from its own ids ([`look_schema`]), and code, not the model, fills
+//! what a card comes from ([`fill_from_inputs`]). An input no op names is
+//! left as it is: a landed card is shown again at the next look; nothing
+//! new is stored.
 
 use std::collections::BTreeSet;
 
@@ -36,7 +36,7 @@ pub enum InputKind {
     Landed,
 }
 
-/// One thing a look must decide about.
+/// One thing a look is shown under "To decide".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookInput {
     /// `j41` for a journal entry, `c_ab12cd` for a landed card.
@@ -113,90 +113,33 @@ fn bare(id: &str) -> &str {
         .trim()
 }
 
-/// The decisions a look can make about an input.
+/// What a look did about an input, as code reads it from the look's ops.
+/// An input no op names has none: nothing follows from it, a working
+/// session or a live card already has it, or (a landed card) the look
+/// could not tell yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Disposition {
-    /// It shows something that should happen and nobody is handling: an
-    /// `add` lists it in `inputs`.
+    /// An `add` lists it in `inputs`.
     NewCard,
-    /// A live card already covers it.
-    OnCard,
-    /// A session working now is doing it.
-    Covered,
-    /// doppel already follows it: a live duty, or the `verify` claims the
-    /// answer makes about a finished turn.
+    /// doppel follows it: a live duty does, or a `verify` op reports on the
+    /// finished turn.
     Followed,
-    /// The entry itself shows the work finished.
-    Done,
-    /// Nothing follows from it.
-    NoWork,
-    /// A landed card whose work is done: `resolve` it.
+    /// A landed card the look resolved.
     Verified,
-    /// A landed card whose session finished without doing it: `reopen` it.
+    /// A landed card the look reopened.
     NotDone,
-    /// The inputs do not show either way: asked again next look.
-    CannotTell,
 }
 
 impl Disposition {
-    pub const ALL: [Self; 9] = [
-        Self::NewCard,
-        Self::OnCard,
-        Self::Covered,
-        Self::Followed,
-        Self::Done,
-        Self::NoWork,
-        Self::Verified,
-        Self::NotDone,
-        Self::CannotTell,
-    ];
+    pub const ALL: [Self; 4] = [Self::NewCard, Self::Followed, Self::Verified, Self::NotDone];
 
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NewCard => "new_card",
-            Self::OnCard => "on_card",
-            Self::Covered => "covered",
             Self::Followed => "followed",
-            Self::Done => "done",
-            Self::NoWork => "no_work",
             Self::Verified => "verified",
             Self::NotDone => "not_done",
-            Self::CannotTell => "cannot_tell",
-        }
-    }
-
-    /// The decision a model wrote, any case, surrounding spaces allowed.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().to_ascii_lowercase();
-        Self::ALL.into_iter().find(|d| d.as_str() == s)
-    }
-
-    /// What may be decided about `input`. An entry a live duty follows:
-    /// only `followed` or `no_work`, so a look never puts a card next to the
-    /// duty. Any other entry: `new_card`, `on_card`, `done`, `no_work`,
-    /// `covered` only while a session works (`any_working`), and `followed`
-    /// on a finished turn (its checks reported with `verify`). A landed
-    /// card: `verified`, `not_done`, `cannot_tell`.
-    #[must_use]
-    pub fn allowed(input: &LookInput, any_working: bool) -> Vec<Self> {
-        match input.kind {
-            InputKind::Landed => vec![Self::Verified, Self::NotDone, Self::CannotTell],
-            InputKind::Journal if input.followed_by.is_some() => {
-                vec![Self::Followed, Self::NoWork]
-            }
-            InputKind::Journal => {
-                let mut allowed = vec![Self::NewCard, Self::OnCard];
-                if any_working {
-                    allowed.push(Self::Covered);
-                }
-                if input.finished_turn {
-                    allowed.push(Self::Followed);
-                }
-                allowed.extend([Self::Done, Self::NoWork]);
-                allowed
-            }
         }
     }
 }
@@ -237,23 +180,13 @@ pub fn look_inputs(
     inputs
 }
 
-/// Whether any input may be decided `followed`: then the job explains it.
+/// The look's answer schema, built from its own inputs: its ops, and an
+/// op's `inputs` may name only this run's journal ids. The op item is
+/// [`ops_schema_for`]'s with the look's ops; `sources` and `watch` are left
+/// out (code fills them), and there is no `reply`. With no journal input,
+/// `inputs` can only be null.
 #[must_use]
-pub fn offers_followed(inputs: &[LookInput]) -> bool {
-    inputs
-        .iter()
-        .any(|i| i.kind == InputKind::Journal && (i.finished_turn || i.followed_by.is_some()))
-}
-
-/// The look's answer schema, built from its own inputs: `dispositions`
-/// requires every id with the values [`Disposition::allowed`] gives it,
-/// and an op's `inputs` may name only this run's journal ids. The op item
-/// is [`ops_schema_for`]'s with the look's ops; `sources` and `watch` are
-/// left out (code fills them), and there is no `reply`. With no inputs,
-/// `dispositions` is left out altogether (an object without properties is
-/// not certain to pass Codex's strict mode) and `inputs` can only be null.
-#[must_use]
-pub fn look_schema(inputs: &[LookInput], escalate: bool, any_working: bool) -> Value {
+pub fn look_schema(inputs: &[LookInput], escalate: bool) -> Value {
     let mut ops: Vec<&str> = LOOK_OPS.to_vec();
     if escalate {
         ops.insert(5, ESCALATE_OP);
@@ -283,40 +216,11 @@ pub fn look_schema(inputs: &[LookInput], escalate: bool, any_working: bool) -> V
         required.retain(|r| r != "sources" && r != "watch");
         required.push(json!("inputs"));
     }
-    let ops_schema = json!({ "type": "array", "items": item });
-    if inputs.is_empty() {
-        return json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["ops"],
-            "properties": { "ops": ops_schema }
-        });
-    }
-    let mut decisions = serde_json::Map::new();
-    for input in inputs {
-        let allowed: Vec<&str> = Disposition::allowed(input, any_working)
-            .into_iter()
-            .map(Disposition::as_str)
-            .collect();
-        decisions.insert(
-            input.id.clone(),
-            json!({ "type": "string", "enum": allowed }),
-        );
-    }
-    let ids: Vec<&str> = inputs.iter().map(|i| i.id.as_str()).collect();
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["dispositions", "ops"],
-        "properties": {
-            "dispositions": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ids,
-                "properties": decisions
-            },
-            "ops": ops_schema
-        }
+        "required": ["ops"],
+        "properties": { "ops": { "type": "array", "items": item } }
     })
 }
 
@@ -353,103 +257,40 @@ fn targets(ops: &DoppelOps, kind: &str, input: &LookInput) -> bool {
         .any(|id| input.named(id))
 }
 
-/// Refuse a look's answer, whole, when a decision is missing, is not one
-/// this input allows, or is not backed by its op: `new_card` needs an `add`
-/// listing the id, `verified` a `resolve` of the card, `not_done` a
-/// `reopen`; `covered` needs a session working now (`any_working`);
-/// `followed` a live duty for the entry or a `verify` op about it. Ids the
-/// look was not shown are ignored (OpenCode has no schema to stop them).
-/// `Err` is one plain line naming every problem.
-pub fn check_dispositions(
-    inputs: &[LookInput],
-    ops: &DoppelOps,
-    any_working: bool,
-) -> Result<(), String> {
-    let mut missing = Vec::new();
-    let mut wrong = Vec::new();
-    let mut unbacked = Vec::new();
-    for input in inputs {
-        let Some(said) = ops
-            .dispositions
-            .iter()
-            .find(|(id, _)| input.named(id))
-            .map(|(_, d)| d)
-        else {
-            missing.push(input.id.as_str());
-            continue;
-        };
-        let Some(decision) = Disposition::parse(said)
-            .filter(|d| Disposition::allowed(input, any_working).contains(d))
-        else {
-            wrong.push(format!("{} cannot be `{}`", input.id, said.trim()));
-            continue;
-        };
-        let backed = match decision {
-            Disposition::NewCard => added_for(ops, input),
-            Disposition::Verified => targets(ops, "resolve", input),
-            Disposition::NotDone => targets(ops, "reopen", input),
-            Disposition::Covered => any_working,
-            Disposition::Followed => input.followed_by.is_some() || targets(ops, "verify", input),
-            Disposition::OnCard
-            | Disposition::Done
-            | Disposition::NoWork
-            | Disposition::CannotTell => true,
-        };
-        if !backed {
-            let needs = match decision {
-                Disposition::NewCard => "an add that lists it",
-                Disposition::Verified => "a resolve of the card",
-                Disposition::NotDone => "a reopen of the card",
-                Disposition::Covered => "a session working now",
-                _ => "a verify about it",
-            };
-            unbacked.push(format!(
-                "{} `{}` needs {needs}",
-                input.id,
-                decision.as_str()
-            ));
-        }
-    }
-    let mut problems = Vec::new();
-    if !missing.is_empty() {
-        problems.push(format!("left out decisions for {}", missing.join(", ")));
-    }
-    problems.extend(wrong);
-    problems.extend(unbacked);
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "The look's answer was refused: {}.",
-            problems.join("; ")
-        ))
-    }
-}
-
-/// The decision `ops` gives `input`, if it gives one this code knows.
+/// What `ops` did about `input`, `None` when no op names it. A card added
+/// for an entry counts before a claim about it.
 #[must_use]
-pub fn decision(ops: &DoppelOps, input: &LookInput) -> Option<Disposition> {
-    ops.dispositions
-        .iter()
-        .find(|(id, _)| input.named(id))
-        .and_then(|(_, d)| Disposition::parse(d))
+pub fn disposition(ops: &DoppelOps, input: &LookInput) -> Option<Disposition> {
+    match input.kind {
+        InputKind::Landed if targets(ops, "resolve", input) => Some(Disposition::Verified),
+        InputKind::Landed if targets(ops, "reopen", input) => Some(Disposition::NotDone),
+        InputKind::Landed => None,
+        InputKind::Journal if added_for(ops, input) => Some(Disposition::NewCard),
+        InputKind::Journal
+            if input.followed_by.is_some()
+                || (input.finished_turn && targets(ops, "verify", input)) =>
+        {
+            Some(Disposition::Followed)
+        }
+        InputKind::Journal => None,
+    }
 }
 
-/// The finished turns an answer decided `followed` on the strength of its
-/// `verify` ops alone (no live duty follows them). The decision counts only
-/// once one of the turn's claims is applied; until then the turn is kept
-/// unjudged and shown to the next look again.
+/// The finished turns `ops` follows on the strength of its `verify` ops
+/// alone (no live duty follows them, no card was added for them). Such a
+/// turn counts as judged only once one of its claims is applied; until then
+/// it is kept unjudged and shown to the next look again.
 #[must_use]
 pub fn followed_on_a_claim(inputs: &[LookInput], ops: &DoppelOps) -> Vec<u64> {
     inputs
         .iter()
-        .filter(|i| i.kind == InputKind::Journal && i.followed_by.is_none())
-        .filter(|i| decision(ops, i) == Some(Disposition::Followed))
+        .filter(|i| i.followed_by.is_none())
+        .filter(|i| disposition(ops, i) == Some(Disposition::Followed))
         .filter_map(|i| i.seq)
         .collect()
 }
 
-/// What code fills in from the decisions, so the model never writes it: for
+/// What code fills in from the inputs, so the model never writes it: for
 /// each `add`, `inputs` keeps only this run's journal ids (as `j41`),
 /// `sources` becomes the fact keys of the watch reports it lists (an ideas
 /// report is told apart by its wording, never by its key) and `watch` the

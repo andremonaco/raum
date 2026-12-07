@@ -116,16 +116,16 @@ fn verify_op_in_schema() {
     let p = build_prompt(&ctx(&ledger, &[]));
     assert!(
         p.contains(
-            "- `verify` — for each finished agent turn under \"To decide\" that changed code, say \
+            "| `verify` | for each finished agent turn under \"To decide\" that changed code, say \
              whether the checks for that change were run."
         ),
         "{p}"
     );
     assert!(p.contains(
         "A turn whose checks you report this way is `followed`, or `done` when every check \
-         passed.\n"
+         passed. |\n"
     ));
-    let schema = crate::doppel::look::look_schema(&[], false, false);
+    let schema = crate::doppel::look::look_schema(&[], false);
     let ops = schema["properties"]["ops"]["items"]["properties"]["op"]["enum"]
         .as_array()
         .unwrap();
@@ -159,17 +159,11 @@ fn followed_checks_reach_a_look_and_what_is_owed_a_chat_answer() {
     assert!(!p.contains("already follows"), "nothing followed: no line");
     c.follows.owed = &owed;
     let look = build_prompt(&c);
+    // In the job's uncut tail, right before the job.
     assert!(
         look.contains(
-            "- add what a session under \"Sessions working now\" covers, or what doppel \
-             already follows;\n"
-        ),
-        "{look}"
-    );
-    assert!(
-        look.contains(
-            "nobody told you.\nChecks and fixes doppel already follows (not new cards):\n- \
-             doppel: cargo test not confirmed on main at a1b2c3d (since 3h)\n"
+            "\n# Checks and fixes doppel already follows\n- doppel: cargo test not confirmed on \
+             main at a1b2c3d (since 3h)\n\n# Your job\n"
         ),
         "{look}"
     );

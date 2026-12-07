@@ -776,21 +776,17 @@ fn study_job_text_is_exact() {
         .map(|p| p.key)
         .collect();
     assert!(providers.contains(&"fly") && !providers.contains(&"app_insights"));
+    // The job's text is the file's (`prompts/study.md`): a files pass answers
+    // the checklist, with `unknown` and without `know`. What code adds is the
+    // questions, the providers and the cap.
     let job = format!(
-        "\n# Your job\n\
-Answer every question below from the material. For each one write an `entry` with where it is written, or `absent` with the reason it does not apply here (a library is not deployed), or `unknown` with what you would need to see. Any question may be answered from any file you were shown. If a file names a service (Sentry, Application Insights) and you cannot tell which one, say so in `unknown` and cite the line.\n\
-Return `reply: null` and `ops` containing only `entry`, `absent`, `unknown` and `forget` operations.\n\
-- `entry`: one thing the material above shows, for one question listed below. Needs:\n  \
-- `kind`: the question, as `stage.question`;\n  \
-- `note`: one plain sentence with the project's real names;\n  \
-- `evidence`: where it is written, each as `path:line \"a few words copied exactly from that line\"`, or `chat N` for chat number N above. At least one. raum checks every quote against the file.\n  \
-- for a question marked (part) only: `title` as `provider:name`, with a provider from the list below, and in `sources` each value the files spell out, as `key=value path:line`. Never guess a name or a value. A service that is not on the list goes in the note, with `title` null.\n\
-- `absent`: the question does not apply here (a library is not deployed). Needs `kind`, `note` saying why, and `evidence` as above.\n\
-- `unknown`: the material does not answer the question. Needs `kind` and `note` saying what you would need to see; `evidence` as above when a line points at it.\n\
-- `forget`: an entry under \"What you have noted\" that the material above shows is wrong. Needs `id`.\n\
-Questions:\n{}\
-Providers: {}\n\
-At most 40 entries. Record names of variables and secret stores, never their values. Set every field you do not use to null. Do not invent anything.\n",
+        "\n{}\n{}\n{}\nQuestions:\n{}Providers: {}\n{}\n",
+        crate::doppel::prompts::fill(
+            crate::doppel::prompts::block!(STUDY, "job"),
+            &[("rule", crate::doppel::prompts::block!(STUDY, "checklist"))]
+        ),
+        crate::doppel::prompts::block!(STUDY, "job.unknown"),
+        crate::doppel::prompts::block!(STUDY, "job.forget"),
         super::super::stage_slots(LifeStage::Deploy)
             .map(|s| {
                 let part = if s.part { " (part)" } else { "" };
@@ -798,7 +794,8 @@ At most 40 entries. Record names of variables and secret stores, never their val
             })
             .collect::<Vec<_>>()
             .concat(),
-        providers.join(", ")
+        providers.join(", "),
+        crate::doppel::prompts::block!(STUDY, "job.end").replace("{max}", "40")
     );
     assert!(p.prompt.ends_with(&job), "{}", p.prompt);
     // What it showed is what it can be held to.
@@ -950,14 +947,32 @@ fn the_developers_entries_are_shown_to_every_study_as_theirs() {
         .note_from_owner("observe.monitoring", "Sentry project web", None, 4, NOW)
         .unwrap();
     let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
-    assert!(
-        shown.starts_with(
-            "# The developer said (never contradict, never restate)\n\
-             These are theirs, true even where a file says otherwise. Note nothing else for a \
-             question they answered, and never again a part they said is wrong (\"Not …\").\n\
+    // Their heading and its line are the file's (`prompts/study.md`); with
+    // nothing else noted and nothing unknown, "# What you have noted" is
+    // left out.
+    let developer = crate::doppel::prompts::block!(STUDY, "developer");
+    assert!(developer.starts_with("# The developer said (never contradict, never restate)\n"));
+    assert_eq!(
+        shown,
+        format!(
+            "{developer}\n\
              - `deploy.targets`: Not Fly.io app `shop-web` (part: fly:shop-web)\n\
-             - `observe.monitoring`: Sentry project web\n\n\
-             # What you have noted\n(nothing yet)\n"
+             - `observe.monitoring`: Sentry project web\n\n"
+        )
+    );
+    // What a study could not find follows theirs, under its own heading.
+    ledger.understanding.unknown.push(super::super::Unknown {
+        stage: LifeStage::Release,
+        slot: "process".into(),
+        text: "No release workflow".into(),
+        cites: vec![],
+        at_ms: NOW,
+    });
+    let shown = crate::doppel::hydrate::render_model_for_study(&ledger, false);
+    assert!(
+        shown.ends_with(
+            "Sentry project web\n\n# What you have noted\nNot found yet:\n\
+             - `release.process`: No release workflow\n\n"
         ),
         "{shown}"
     );

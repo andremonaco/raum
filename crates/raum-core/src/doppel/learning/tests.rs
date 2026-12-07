@@ -743,13 +743,11 @@ fn reflect_prompt_shows_ids_and_hides_learned_mutes_as_instructions() {
         "{p}"
     );
     // The developer's own instruction, never doppel's learned mute.
-    assert!(p.contains(
-        "# Standing instructions they gave you (never restate one as a lesson)\n- Answer in German\n"
-    ));
+    assert!(p.contains("# Standing instructions they gave you\n- Answer in German\n"));
     assert!(!p.contains("Dependabot"), "{p}");
     // An answer corrects a lesson in the same run.
-    assert!(p.contains("their answer outranks every count"), "{p}");
-    assert!(p.ends_with("At\nmost one op per lesson.\n"), "{p}");
+    assert!(crate::doppel::REFLECT_SYSTEM_PROMPT.contains("their answer outranks every count"));
+    assert!(p.ends_with("never restate one as a lesson.\n"), "{p}");
 }
 
 #[test]

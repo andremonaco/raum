@@ -4,7 +4,8 @@
 //! One ranking across five rungs, in this order: work the developer
 //! accepted that is due ([`Rung::Due`]), a commitment about to be missed,
 //! someone waiting (demand), what the developer is working toward (focus),
-//! then upkeep. Duties arrive as [`Candidate`]s, the one selector input type
+//! then upkeep; inside a rung, the earliest due date, then the oldest.
+//! Duties arrive as [`Candidate`]s, the one selector input type
 //! every duty kind adapts to; looks come from the situation and the watch
 //! facts ([`Signal`]). An empty ranking is the right answer when there is
 //! nothing to go on. Reasons are made by code from fixed templates out of
@@ -16,6 +17,7 @@
 use std::cmp::Reverse;
 
 use super::model::{Ledger, WorkKind};
+use super::prompts::block;
 use super::situation::{
     Action, Commitment, CommitmentKind, DAY_MS, FocusSource, HOUR_MS, RELEASE_ID, Rung, Selection,
     Situation, Support, clean_label, day_label,
@@ -56,8 +58,8 @@ pub struct Candidate {
     pub since_ms: u64,
 }
 
-/// What a watch fact says, for ranking. Declaration order is severity, most
-/// severe first.
+/// What a watch fact says: it sets the rung and the kind of work a look at
+/// it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SignalKind {
     DeploymentFailing,
@@ -110,10 +112,10 @@ pub struct SelectInput<'a> {
     pub owner_focus_gap_ms: u64,
 }
 
-/// Ranking order inside [`rank_work`]: rung, a date (`u64::MAX` = none),
-/// duty before look, severity, age, then an id; the reason last so equal
-/// keys never depend on input order.
-type RankKey = (Rung, u64, u8, u8, u64, String, String);
+/// Ranking order inside [`rank_work`]: rung, then the earliest due date
+/// (`u64::MAX` = none), then the oldest, then the subject; the reason last
+/// so equal keys never depend on input order.
+type RankKey = (Rung, u64, u64, String, String);
 
 /// Everything worth doing in one project, best first, at most one entry per
 /// subject. Empty means nothing to go on ("focus unknown"). The result does
@@ -144,10 +146,6 @@ pub fn rank_work(input: &SelectInput<'_>) -> Vec<Selection> {
         } else {
             (c.reason.clone(), c.because.clone())
         };
-        let date = match rung {
-            Rung::Due | Rung::Commitment => c.due_ms.unwrap_or(u64::MAX),
-            Rung::Demand | Rung::Focus | Rung::Upkeep => 0,
-        };
         let selection = Selection {
             rung,
             kind: c.kind,
@@ -162,11 +160,9 @@ pub fn rank_work(input: &SelectInput<'_>) -> Vec<Selection> {
         };
         let key = (
             rung,
-            date,
-            0,
-            0,
+            c.due_ms.unwrap_or(u64::MAX),
             c.since_ms,
-            c.duty_id.clone(),
+            selection.subject.clone(),
             selection.reason.clone(),
         );
         entries.push((key, selection));
@@ -211,10 +207,8 @@ pub fn rank_work(input: &SelectInput<'_>) -> Vec<Selection> {
         let key = (
             Rung::Commitment,
             due,
-            1,
-            0,
             promise.at_ms,
-            promise.id.clone(),
+            selection.subject.clone(),
             selection.reason.clone(),
         );
         entries.push((key, selection));
@@ -273,19 +267,12 @@ pub fn rank_work(input: &SelectInput<'_>) -> Vec<Selection> {
             evidence_at_ms: signal.since_ms,
             guess: false,
         };
-        let date = if rung == Rung::Commitment {
-            u64::MAX
-        } else {
-            0
-        };
         let key = (
             rung,
-            date,
-            1,
-            signal.kind as u8,
+            u64::MAX,
             signal.since_ms,
-            signal.key.clone(),
             selection.subject.clone(),
+            selection.reason.clone(),
         );
         entries.push((key, selection));
     }
@@ -339,7 +326,13 @@ pub fn rank_work(input: &SelectInput<'_>) -> Vec<Selection> {
                 evidence_at_ms,
                 guess: guessed_focus,
             };
-            let key = (Rung::Focus, 0, 1, 0, 0, subject, String::new());
+            let key = (
+                Rung::Focus,
+                u64::MAX,
+                evidence_at_ms,
+                subject,
+                selection.reason.clone(),
+            );
             entries.push((key, selection));
         }
     }
@@ -665,41 +658,31 @@ pub fn may_start_on_its_own(selection: Option<&Selection>) -> bool {
     selection.is_none_or(|s| !s.guess)
 }
 
-/// What the run is for, the `{what}` of "This run: {what}, because …".
+/// What the run is for, the `{what}` of "This run: {what}, because …"
+/// (`prompts/look.md`).
 pub fn what(selection: &Selection) -> &'static str {
     match (selection.rung, selection.kind) {
-        (Rung::Due, _) => "settle work the developer accepted earlier",
-        (Rung::Commitment, _) => "keep a commitment of this project",
-        (Rung::Demand, WorkKind::Respond) => "help someone who is waiting",
-        (Rung::Demand, WorkKind::Maintain) => "keep the project working",
-        (Rung::Demand, WorkKind::Operate) => "keep what runs healthy",
-        (Rung::Demand, WorkKind::Tidy | WorkKind::Evolve) => "deal with what is waiting",
-        (Rung::Focus, _) => "take one step toward what the developer is working toward",
-        (Rung::Upkeep, _) => "tidy what has piled up",
+        (Rung::Due, _) => block!(LOOK, "what.due"),
+        (Rung::Commitment, _) => block!(LOOK, "what.commitment"),
+        (Rung::Demand, WorkKind::Respond) => block!(LOOK, "what.respond"),
+        (Rung::Demand, WorkKind::Maintain) => block!(LOOK, "what.maintain"),
+        (Rung::Demand, WorkKind::Operate) => block!(LOOK, "what.operate"),
+        (Rung::Demand, WorkKind::Tidy | WorkKind::Evolve) => block!(LOOK, "what.demand"),
+        (Rung::Focus, _) => block!(LOOK, "what.focus"),
+        (Rung::Upkeep, _) => block!(LOOK, "what.upkeep"),
     }
 }
 
-/// What the run may rest on, the line under "This run: …".
+/// What the run may rest on, the line under "This run: …"
+/// (`prompts/look.md`).
 pub fn basis(selection: &Selection) -> &'static str {
     match selection.rung {
-        Rung::Due => {
-            "You accepted this work earlier and it is due now. Settle it or say what blocks it."
-        }
-        Rung::Commitment => {
-            "Something this project promised its users is at risk. Judge what it needs first."
-        }
-        Rung::Demand => {
-            "Someone is waiting on the developer or the project. Judge what would unblock them."
-        }
-        Rung::Focus if selection.guess => {
-            "This focus is a guess from what the developer typed, not something they told you. Propose at most one cheap, read-only next step, and do not ask for a fix."
-        }
-        Rung::Focus => {
-            "This is what the developer told you they are working toward. Look for one concrete next step toward it that nobody is handling, with a pointer."
-        }
-        Rung::Upkeep => {
-            "Nothing here is urgent. Tidy only what has clearly piled up, and say in one line what you left alone."
-        }
+        Rung::Due => block!(LOOK, "basis.due"),
+        Rung::Commitment => block!(LOOK, "basis.commitment"),
+        Rung::Demand => block!(LOOK, "basis.demand"),
+        Rung::Focus if selection.guess => block!(LOOK, "basis.focus.guess"),
+        Rung::Focus => block!(LOOK, "basis.focus"),
+        Rung::Upkeep => block!(LOOK, "basis.upkeep"),
     }
 }
 
