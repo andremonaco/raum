@@ -17,8 +17,8 @@
 use std::future::Future;
 
 use raum_core::doppel::chat_prompt::{
-    CHAT_OPS, CHAT_SYSTEM_PROMPT, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt,
-    build_ingest_prompt, chat_schema, ingest_focus, ingest_schema, offered_commitments,
+    CHAT_OPS, INGEST_SYSTEM_PROMPT, IngestInput, build_chat_prompt, build_ingest_prompt,
+    chat_schema, chat_system_prompt, ingest_focus, ingest_schema, offered_commitments,
     offered_entries, open_checks, recorded_lines, today_line, watch_choices,
 };
 use raum_core::doppel::context::gather_context;
@@ -1406,7 +1406,7 @@ impl DoppelService {
                 schema: &chat_schema(),
             },
             model.as_ref(),
-            CHAT_SYSTEM_PROMPT,
+            &chat_system_prompt(),
             &prompt,
             &root,
             &scratch,

@@ -3,7 +3,7 @@
 //! when they are empty, and a job whose examples code would accept.
 
 use super::*;
-use crate::doppel::chat_prompt::CHAT_SYSTEM_PROMPT;
+use crate::doppel::chat_prompt::chat_system_prompt;
 use crate::doppel::look::{InputKind, check_dispositions};
 use crate::doppel::model::{DoppelOps, ItemStatus, ThreadMessage, ThreadRole};
 
@@ -91,7 +91,7 @@ fn the_look_system_prompt_opens_with_the_identity_and_says_what_it_can_do() {
     // The chat answer shares the sentence; the reflection keeps its own
     // until plan 70 rewrites it, so the identity never ships beside the old
     // job.
-    assert!(CHAT_SYSTEM_PROMPT.starts_with(IDENTITY));
+    assert!(chat_system_prompt().starts_with(IDENTITY));
     assert!(!REFLECT_SYSTEM_PROMPT.starts_with(IDENTITY));
 }
 

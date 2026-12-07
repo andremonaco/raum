@@ -100,6 +100,8 @@ Each names the code that enforces it. Never loosen one without a test.
 - `model`: stored types.
 - `origin`: who stands behind what doppel keeps.
 - `prompt`: look prompts; `prompt/outside` for outside text.
+- `prompts`: what doppel is told, as text files in `prompts/`; its README
+  says which run reads which file.
 - `publish`: which commits are held, and why.
 - `routines`: instructions on a schedule.
 - `runtime`: spans while raum was closed.

@@ -589,8 +589,8 @@ fn the_chat_prompt_lists_what_was_recorded_and_forbids_promises() {
     assert!(p.contains("It is for all their projects."));
     assert!(p.contains("# The message you answer now (#42, for all their projects)\n"));
     // The system prompt opens with the shared sentence and forbids acting.
-    assert!(CHAT_SYSTEM_PROMPT.starts_with(CHAT_OPENING));
-    assert!(CHAT_SYSTEM_PROMPT.contains("you cannot change, start or record anything"));
+    assert!(chat_system_prompt().starts_with(CHAT_OPENING));
+    assert!(chat_system_prompt().contains("you cannot change, start or record anything"));
 }
 
 #[test]

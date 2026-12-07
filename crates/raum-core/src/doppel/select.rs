@@ -16,6 +16,7 @@
 use std::cmp::Reverse;
 
 use super::model::{Ledger, WorkKind};
+use super::prompts::block;
 use super::situation::{
     Action, Commitment, CommitmentKind, DAY_MS, FocusSource, HOUR_MS, RELEASE_ID, Rung, Selection,
     Situation, Support, clean_label, day_label,
@@ -665,41 +666,31 @@ pub fn may_start_on_its_own(selection: Option<&Selection>) -> bool {
     selection.is_none_or(|s| !s.guess)
 }
 
-/// What the run is for, the `{what}` of "This run: {what}, because …".
+/// What the run is for, the `{what}` of "This run: {what}, because …"
+/// (`prompts/look.md`).
 pub fn what(selection: &Selection) -> &'static str {
     match (selection.rung, selection.kind) {
-        (Rung::Due, _) => "settle work the developer accepted earlier",
-        (Rung::Commitment, _) => "keep a commitment of this project",
-        (Rung::Demand, WorkKind::Respond) => "help someone who is waiting",
-        (Rung::Demand, WorkKind::Maintain) => "keep the project working",
-        (Rung::Demand, WorkKind::Operate) => "keep what runs healthy",
-        (Rung::Demand, WorkKind::Tidy | WorkKind::Evolve) => "deal with what is waiting",
-        (Rung::Focus, _) => "take one step toward what the developer is working toward",
-        (Rung::Upkeep, _) => "tidy what has piled up",
+        (Rung::Due, _) => block!(LOOK, "what.due"),
+        (Rung::Commitment, _) => block!(LOOK, "what.commitment"),
+        (Rung::Demand, WorkKind::Respond) => block!(LOOK, "what.respond"),
+        (Rung::Demand, WorkKind::Maintain) => block!(LOOK, "what.maintain"),
+        (Rung::Demand, WorkKind::Operate) => block!(LOOK, "what.operate"),
+        (Rung::Demand, WorkKind::Tidy | WorkKind::Evolve) => block!(LOOK, "what.demand"),
+        (Rung::Focus, _) => block!(LOOK, "what.focus"),
+        (Rung::Upkeep, _) => block!(LOOK, "what.upkeep"),
     }
 }
 
-/// What the run may rest on, the line under "This run: …".
+/// What the run may rest on, the line under "This run: …"
+/// (`prompts/look.md`).
 pub fn basis(selection: &Selection) -> &'static str {
     match selection.rung {
-        Rung::Due => {
-            "You accepted this work earlier and it is due now. Settle it or say what blocks it."
-        }
-        Rung::Commitment => {
-            "Something this project promised its users is at risk. Judge what it needs first."
-        }
-        Rung::Demand => {
-            "Someone is waiting on the developer or the project. Judge what would unblock them."
-        }
-        Rung::Focus if selection.guess => {
-            "This focus is a guess from what the developer typed, not something they told you. Propose at most one cheap, read-only next step, and do not ask for a fix."
-        }
-        Rung::Focus => {
-            "This is what the developer told you they are working toward. Look for one concrete next step toward it that nobody is handling, with a pointer."
-        }
-        Rung::Upkeep => {
-            "Nothing here is urgent. Tidy only what has clearly piled up, and say in one line what you left alone."
-        }
+        Rung::Due => block!(LOOK, "basis.due"),
+        Rung::Commitment => block!(LOOK, "basis.commitment"),
+        Rung::Demand => block!(LOOK, "basis.demand"),
+        Rung::Focus if selection.guess => block!(LOOK, "basis.focus.guess"),
+        Rung::Focus => block!(LOOK, "basis.focus"),
+        Rung::Upkeep => block!(LOOK, "basis.upkeep"),
     }
 }
 

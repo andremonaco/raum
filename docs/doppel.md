@@ -2026,7 +2026,10 @@ ledger that no longer parses is moved to the `quarantine` table.
 
 ## Code
 
-- `crates/raum-core/src/doppel/` — model, ledger rules, prompts; `harness/`
+- `crates/raum-core/src/doppel/` — model, ledger rules, prompts;
+  `prompts/` holds what doppel is told as plain text files, compiled in:
+  `identity.md` opens every run doppel makes as itself, and one file per
+  kind of run follows it (its README says which run reads which); `harness/`
   holds the harness contract and one impl per harness; `sources.rs` the
   source registry, custom watches, consent and their state; `routines.rs`
   the schedules; `hydrate.rs` studying a project (in code "hydration" — not

@@ -1,0 +1,22 @@
+# doppel's instructions
+
+What doppel is told, as plain text. The files are compiled in
+(`../prompts.rs`); a block starts on a line `<!-- name -->`, and `{name}` is
+filled by code. Rust only puts the blocks together with the project's data.
+
+| File | Read by |
+|---|---|
+| `identity.md` | Every run doppel makes as itself: it opens their system prompt. |
+| `look.md` | A look at one project (`prompt::build_look`), and the "# This run" block of a run the picker started (`select::what`, `select::basis`, also a duty step). |
+| `outside.md` | The run that reads text written outside the project (`prompt::outside`). |
+| `chat_ingest.md` | The tool-less run that sorts a chat message into effects (`chat_prompt::build_ingest_prompt`). |
+| `chat_reply.md` | The read-only run that answers a chat message (`chat_prompt::build_chat_prompt`). |
+| `study.md` | Every pass of studying a project: files, chats, gaps (`hydrate::build_study_prompt`). |
+| `reflect.md` | The reflection on how the developer works (`prompt::build_reflect_prompt`). |
+| `focus.md` | The guess at what the developer is working toward (`situation::build_focus_prompt`). |
+| `scout.md` | A scout about one dependency (`prompt::build_scout_prompt`); not doppel itself. |
+| `research.md` | The stronger agent investigating one card (`prompt::build_research_prompt`); not doppel itself. |
+| `fix.md` | How a fix session's brief ends (`prompt::build_fix_prompt`); not doppel itself. |
+
+A duty step's own text is still in `duty/` (`duty::work::DUTY_SYSTEM_PROMPT`
+and each kind's step); it opens with `identity.md` too.
